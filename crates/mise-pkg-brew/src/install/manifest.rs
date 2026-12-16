@@ -33,7 +33,6 @@ pub(super) fn verify(
         || !bottle.dependencies.is_empty()
         || bottle.revision != 0
         || bottle.rebuild != 0
-        || !component(&bottle.name)
         || !component(&bottle.version)
     {
         return Err(invalid("expected an unrevisioned x86_64_linux leaf bottle"));
@@ -44,11 +43,7 @@ pub(super) fn verify(
     let digest = hex::encode(Sha256::digest(archive));
     if manifest_sha256 != hex::encode(Sha256::digest(manifest))
         || bottle.sha256 != digest
-        || bottle.url
-            != format!(
-                "https://ghcr.io/v2/homebrew/core/{}/blobs/sha256:{digest}",
-                bottle.name
-            )
+        || !crate::valid_core_bottle(&bottle.name, &digest, &bottle.url)
     {
         return Err(invalid("bottle or manifest identity mismatch"));
     }

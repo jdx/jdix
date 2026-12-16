@@ -29,19 +29,27 @@ fn append_file(builder: &mut Builder<GzEncoder<Vec<u8>>>, path: &str, content: &
 }
 
 fn archive(target: &str) -> Vec<u8> {
-    archive_with_extra(target, None)
+    archive_with_extra("zlib", target, None)
 }
 
-fn archive_with_extra(target: &str, extra: Option<&str>) -> Vec<u8> {
+fn archive_with_extra(formula: &str, target: &str, extra: Option<&str>) -> Vec<u8> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = Builder::new(encoder);
-    append_file(&mut builder, "zlib/1.4/include/zlib.h", b"header\n");
     append_file(
         &mut builder,
-        "zlib/1.4/lib/pkgconfig/zlib.pc",
-        format!("prefix=@@HOMEBREW_PREFIX@@/opt/zlib\n{PC_BODY}").as_bytes(),
+        &format!("{formula}/1.4/include/zlib.h"),
+        b"header\n",
     );
-    append_file(&mut builder, "zlib/1.4/lib/libz.a", b"static library\n");
+    append_file(
+        &mut builder,
+        &format!("{formula}/1.4/lib/pkgconfig/zlib.pc"),
+        format!("prefix=@@HOMEBREW_PREFIX@@/opt/{formula}\n{PC_BODY}").as_bytes(),
+    );
+    append_file(
+        &mut builder,
+        &format!("{formula}/1.4/lib/libz.a"),
+        b"static library\n",
+    );
     for (name, target) in [("libchain.a", "libalias.a"), ("libalias.a", target)] {
         let mut header = Header::new_gnu();
         header.set_entry_type(EntryType::Symlink);
@@ -50,7 +58,11 @@ fn archive_with_extra(target: &str, extra: Option<&str>) -> Vec<u8> {
         header.set_link_name(target).unwrap();
         header.set_cksum();
         builder
-            .append_data(&mut header, format!("zlib/1.4/lib/{name}"), io::empty())
+            .append_data(
+                &mut header,
+                format!("{formula}/1.4/lib/{name}"),
+                io::empty(),
+            )
             .unwrap();
     }
     if let Some(path) = extra {
@@ -364,7 +376,7 @@ fn case_distinct_directories_are_preserved_or_rejected() {
     let prefix = secure_prefix(dir.path());
     fs::create_dir(dir.path().join("probe")).unwrap();
     let insensitive = dir.path().join("PROBE").exists();
-    let archive = archive_with_extra("libz.a", Some("zlib/1.4/Include/other.h"));
+    let archive = archive_with_extra("zlib", "libz.a", Some("zlib/1.4/Include/other.h"));
     let manifest = manifest(&archive, &[], "2.39");
     let result = bottle(&archive).install_linux_x86_64(
         &sha256(&manifest),
@@ -391,9 +403,13 @@ fn retry_reclaims_empty_and_marked_stages() {
     fs::create_dir(&empty).unwrap();
     let interrupted = dir.path().join(".mise-pkg-brew-stage-0123456789abcdef");
     fs::create_dir_all(interrupted.join("payload/Cellar")).unwrap();
-    fs::write(interrupted.join(".mise-pkg-brew-owner"), "0123456789abcdef").unwrap();
+    fs::create_dir(interrupted.join(".mise-pkg-brew-owner-0123456789abcdef")).unwrap();
+    let marked = dir.path().join(".mise-pkg-brew-stage-2222222222222222");
+    fs::create_dir_all(marked.join(".mise-pkg-brew-owner-2222222222222222")).unwrap();
     let unrelated = dir.path().join(".mise-pkg-brew-stage-ffffffffffffffff");
     fs::create_dir(&unrelated).unwrap();
+    fs::create_dir(unrelated.join(".mise-pkg-brew-owner-0123456789abcdef")).unwrap();
+    fs::create_dir(unrelated.join("payload")).unwrap();
     fs::write(unrelated.join("keep"), "data").unwrap();
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
@@ -402,6 +418,8 @@ fn retry_reclaims_empty_and_marked_stages() {
         .unwrap();
     assert!(!empty.exists());
     assert!(!interrupted.exists());
+    assert!(!marked.exists());
+    assert!(unrelated.join("payload").exists());
     assert!(unrelated.join("keep").is_file());
 }
 
@@ -421,4 +439,54 @@ fn refuses_a_symlink_in_place_of_the_lock() {
     );
     assert!(!prefix.exists());
     assert_eq!(fs::read(&other).unwrap(), b"preserve");
+}
+
+#[test]
+fn planner_identity_and_ghcr_path_survive_private_install() {
+    use mise_pkg_brew::Index;
+    use mise_pkg_core::{Availability, PackageRequest};
+    let formula = "example+@1";
+    let archive = archive_with_extra(formula, "libz.a", None);
+    let digest = sha256(&archive);
+    let mut oci: serde_json::Value =
+        serde_json::from_slice(&manifest(&archive, &[], "2.39")).unwrap();
+    oci["annotations"]["org.opencontainers.image.title"] = formula.into();
+    let manifest = serde_json::to_vec(&oci).unwrap();
+    let entry = serde_json::json!({
+        "name": formula,
+        "versions": {"stable": "1.4"},
+        "revision": 0,
+        "disabled": false,
+        "post_install_defined": false,
+        "dependencies": [],
+        "uses_from_macos": [],
+        "aliases": [],
+        "bottle": {"stable": {
+            "rebuild": 0,
+            "files": {(TAG): {
+                "cellar": ":any",
+                "url": format!("https://ghcr.io/v2/homebrew/core/examplex/1/blobs/sha256:{digest}"),
+                "sha256": digest
+            }}
+        }}
+    });
+    let index = Index::from_reader(serde_json::to_vec(&[entry]).unwrap().as_slice()).unwrap();
+    let request = PackageRequest {
+        name: formula.into(),
+        version: "latest".into(),
+        outputs: vec![],
+    };
+    let Availability::Available(plan) = index.plan(TAG, &[request]).unwrap() else {
+        panic!("expected a bottle plan")
+    };
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    plan[0]
+        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+        .unwrap();
+    assert_eq!(
+        fs::read_link(prefix.join("opt/example+@1")).unwrap(),
+        Path::new("../Cellar/example+@1/1.4")
+    );
+    assert!(prefix.join("opt/example+@1/include/zlib.h").is_file());
 }

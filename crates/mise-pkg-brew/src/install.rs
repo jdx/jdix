@@ -12,7 +12,42 @@ mod manifest;
 
 const LOCK: &str = ".mise-pkg-brew.lock";
 const STAGE: &str = ".mise-pkg-brew-stage-";
-const MARKER: &str = ".mise-pkg-brew-owner";
+fn marker(stage: &Path) -> PathBuf {
+    // Both the stage builder and recovery scan require an ASCII suffix.
+    let name = stage.file_name().unwrap().to_str().unwrap();
+    stage.join(format!(".mise-pkg-brew-owner-{}", &name[STAGE.len()..]))
+}
+
+// An interrupted creator must never leave an unreadable lock at its final
+// name, even if umask masked every owner bit. Racing creators reopen the
+// winner's inode. Avoid a hard-link fallback, which can leave nlink > 1.
+fn open_lock(parent: &Path, directory: &fs::File) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let open_existing = || openat(directory, LOCK, flags, Mode::empty()).map(fs::File::from);
+    match open_existing() {
+        Ok(file) => return Ok(file),
+        Err(Errno::NOENT) => {}
+        Err(err) => return Err(err.into()),
+    }
+    let candidate = tempfile::NamedTempFile::new_in(parent)?;
+    candidate
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    match renameat_with(
+        CWD,
+        candidate.path(),
+        directory,
+        LOCK,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Ok(candidate.into_file()),
+        Err(Errno::EXIST) => Ok(open_existing()?),
+        Err(err) => Err(err.into()),
+    }
+}
 
 // Serialize staging per private parent. The kernel releases the lock even
 // after a crash. Only remove marked staging containers, never a published keg.
@@ -27,14 +62,7 @@ fn lock_parent(parent: &Path) -> io::Result<fs::File> {
     }
     // Exclusive locks on NFS require a writable descriptor. Never unlink
     // the lock file, since a waiting publisher may already have it open.
-    let flags =
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let lock = fs::File::from(rustix::fs::openat(
-        &directory,
-        LOCK,
-        flags,
-        Mode::RUSR | Mode::WUSR,
-    )?);
+    let lock = open_lock(parent, &directory)?;
     let meta = lock.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw() {
         return Err(invalid("expected a private lock file"));
@@ -53,11 +81,9 @@ fn lock_parent(parent: &Path) -> io::Result<fs::File> {
         {
             continue;
         }
-        let marker = entry.path().join(MARKER);
-        if marker
+        if marker(&entry.path())
             .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == 16)
-            && fs::read(marker)? == suffix
+            .is_ok_and(|m| m.is_dir())
         {
             cleanup(&entry.path())?;
         } else {
@@ -81,7 +107,7 @@ fn cleanup(stage: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    fs::remove_file(stage.join(MARKER))?;
+    fs::remove_dir(marker(stage))?;
     fs::remove_dir(stage)
 }
 
@@ -180,8 +206,8 @@ impl Bottle {
             .rand_bytes(16)
             .tempdir_in(parent)?;
         fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
-        let suffix = &stage.path().file_name().unwrap().as_encoded_bytes()[STAGE.len()..];
-        write_private(&stage.path().join(MARKER), suffix)?;
+        // A single mkdir publishes the complete marker before any payload.
+        private_dir(&marker(stage.path()))?;
         let stage = Stage(stage.keep());
         let payload = stage.0.join("payload");
         private_dir(&payload)?;
@@ -207,5 +233,39 @@ impl Bottle {
             prefix: prefix.into(),
             environment,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn racing_lock_creators_share_one_reopenable_inode() {
+        let parent = tempfile::tempdir().unwrap();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = fs::File::open(parent.path()).unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let creators: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        open_lock(parent.path(), &directory).unwrap()
+                    })
+                })
+                .collect();
+            let locks: Vec<_> = creators.into_iter().map(|t| t.join().unwrap()).collect();
+            let winner = fs::File::open(parent.path().join(LOCK))
+                .unwrap()
+                .metadata()
+                .unwrap();
+            assert_eq!(winner.mode() & 0o777, 0o600);
+            assert_eq!(winner.nlink(), 1);
+            for lock in locks {
+                assert_eq!(lock.metadata().unwrap().ino(), winner.ino());
+            }
+        });
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
     }
 }

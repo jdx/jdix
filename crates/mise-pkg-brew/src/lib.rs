@@ -196,17 +196,7 @@ impl Formula {
             other => return Err(Unsupported(format!("fixed or unknown cellar {other}"))),
         };
         let digest = &file.sha256;
-        let repo = name.replace('@', "/").replace('+', "x");
-        if digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"@+._-".contains(&b))
-            || repo.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || file.url != format!("https://ghcr.io/v2/homebrew/core/{repo}/blobs/sha256:{digest}")
-        {
+        if !valid_core_bottle(name, digest, &file.url) {
             return Err(Invalid("invalid core bottle URL or SHA-256".into()));
         }
         Ok(Bottle {
@@ -221,4 +211,19 @@ impl Formula {
             dependencies: vec![],
         })
     }
+}
+
+// Only the registry repository is escaped. The formula, keg directory and
+// OCI title all retain the canonical name.
+fn valid_core_bottle(name: &str, digest: &str, url: &str) -> bool {
+    let repo = name.replace('@', "/").replace('+', "x");
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@+._-".contains(&b))
+        && repo.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && url == format!("https://ghcr.io/v2/homebrew/core/{repo}/blobs/sha256:{digest}")
 }
