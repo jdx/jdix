@@ -1,6 +1,7 @@
 use crate::metadata::{ALPHABET, PREFIX};
 use crate::{Client, Compression, Error, Object};
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
@@ -27,6 +28,8 @@ impl Client {
     /// created with mode 0700 if absent. Existing objects are rehashed without
     /// downloading their archives. The store reserves the `.mise-pkg-stage-`
     /// prefix. Cleanup reclaims interrupted stages and skips locked ones.
+    /// On macOS, if the filesystem denies renaming a read-only directory,
+    /// publication requires atomic directory cloning on that filesystem.
     /// No relocation or execution takes place.
     ///
     /// Each object may contain up to 100,000 nodes, nested at most 64 levels.
@@ -66,6 +69,10 @@ impl Client {
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+fn context(operation: &'static str) -> impl FnOnce(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("{operation}: {error}"))
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
@@ -119,7 +126,6 @@ fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
 // follows its inode through rename and is released on process exit.
 fn try_lock_stage(path: &Path) -> io::Result<Option<File>> {
     use rustix::fs::{Mode, OFlags, open};
-    use rustix::io::Errno;
 
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let directory = match open(path, flags, Mode::empty()) {
@@ -140,6 +146,13 @@ fn try_lock_stage(path: &Path) -> io::Result<Option<File>> {
     };
     let locked = directory.metadata()?;
     Ok((current.dev() == locked.dev() && current.ino() == locked.ino()).then_some(directory))
+}
+
+enum Publication {
+    Renamed,
+    // Another installer won the race or macOS created a separate clone.
+    // In both cases the original stage still needs cleanup.
+    VerifyDestination,
 }
 
 struct Stage {
@@ -167,6 +180,32 @@ impl Stage {
             "could not reserve a staging directory",
         ))
     }
+
+    fn publish(&self, tree: &Path, path: &Path) -> io::Result<Publication> {
+        match renameat_with(CWD, tree, CWD, path, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(Publication::Renamed),
+            Err(Errno::EXIST) => Ok(Publication::VerifyDestination),
+            #[cfg(target_os = "macos")]
+            Err(Errno::ACCESS) if tree == self.dir.path() => self.clone_directory(path),
+            Err(e) => Err(context("rename verified object without replacement")(
+                e.into(),
+            )),
+        }
+    }
+
+    // macOS 14 can require write permission on a directory even for a
+    // same-parent rename. Never expose a writable root. Clone the sealed
+    // tree from its locked descriptor in one exclusive filesystem operation.
+    #[cfg(target_os = "macos")]
+    fn clone_directory(&self, path: &Path) -> io::Result<Publication> {
+        use rustix::fs::{CloneFlags, fclonefileat};
+        match fclonefileat(&self._lock, CWD, path, CloneFlags::empty()) {
+            Ok(()) | Err(Errno::EXIST) => Ok(Publication::VerifyDestination),
+            Err(e) => Err(context(
+                "clone verified directory after rename permission denied",
+            )(e.into())),
+        }
+    }
 }
 
 fn install_one<R: Read>(
@@ -176,7 +215,7 @@ fn install_one<R: Read>(
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
 ) -> io::Result<()> {
     match path.symlink_metadata() {
-        Ok(_) => return verify_existing(object, path),
+        Ok(_) => return verify_existing(object, path).map_err(context("verify cached object")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -199,7 +238,7 @@ fn install_one<R: Read>(
             transfer
         }
     };
-    let store_dir = File::open(store)?;
+    let store_dir = File::open(store).map_err(context("open store directory"))?;
     let basename = &object.store_path[PREFIX.len()..];
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(
@@ -207,40 +246,50 @@ fn install_one<R: Read>(
         store,
         basename.len(),
         &mut directories,
-    )?;
+    )
+    .map_err(context("extract NAR"))?;
     let published = directories
         .iter()
         // Extraction records directories in postorder. Flush their entries
         // after the files and children, before publishing the root.
         .try_for_each(|dir| {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
-            fsync(File::open(dir)?).map_err(io::Error::from)
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555))
+                .map_err(context("seal staged directory"))?;
+            let fd = File::open(dir).map_err(context("open sealed directory"))?;
+            fsync(fd)
+                .map_err(io::Error::from)
+                .map_err(context("sync staged directory"))
         })
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
-        .and_then(|()| verify_existing(object, &tree))
-        .and_then(|()| {
-            renameat_with(CWD, &tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
-        });
-    if let Err(error) = published {
-        // Restore writable staging directories so TempDir can remove the tree.
-        for dir in directories {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        .and_then(|()| verify_existing(object, &tree).map_err(context("verify staged object")))
+        .and_then(|()| stage.publish(&tree, path));
+    match published {
+        Ok(Publication::Renamed) => {
+            if tree == stage.dir.path() {
+                let _ = stage.dir.keep();
+            } else {
+                // A regular-file root leaves the empty staging directory behind.
+                stage.dir.close().map_err(context("remove empty stage"))?;
+            }
         }
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            // A concurrent installer won publication. Verify its tree too.
-            return verify_existing(object, path);
+        result => {
+            // Only the unpublished stage is made writable, still under lock.
+            for dir in directories {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                    .map_err(context("restore staged directory for cleanup"))?;
+            }
+            result?;
+            stage
+                .dir
+                .close()
+                .map_err(context("remove unpublished stage"))?;
+            verify_existing(object, path).map_err(context("verify published object"))?;
         }
-        return Err(error);
     }
-    if tree == stage.dir.path() {
-        let _ = stage.dir.keep();
-    } else {
-        // A regular-file root leaves the empty staging directory behind.
-        drop(stage);
-    }
-    fsync(&store_dir)?;
-    Ok(())
+    fsync(&store_dir)
+        .map_err(io::Error::from)
+        .map_err(context("sync store directory"))
 }
 
 fn verify_existing(object: &Object, path: &Path) -> io::Result<()> {

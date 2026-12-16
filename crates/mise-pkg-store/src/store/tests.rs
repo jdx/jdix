@@ -133,6 +133,75 @@ fn concurrent_publish_and_warm_verification() {
 }
 
 #[test]
+fn a_racing_empty_directory_is_never_replaced_or_trusted() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let path = store.join(NAME);
+    let bytes = tree("bin", "bin");
+    let cache = Cache::new(&bytes, &bytes);
+    let err = cache
+        .client
+        .install(ROOT, &store, |key| {
+            // The cold lookup has already missed. Even an empty directory
+            // (which a plain rename could replace) must survive publication.
+            if key.starts_with("nar/") {
+                fs::create_dir(&path)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o555))?;
+            }
+            Ok(cache.fetch(key))
+        })
+        .unwrap_err();
+    let Error::Store { source, .. } = err else {
+        panic!("{err}")
+    };
+    assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+    assert!(source.to_string().contains("verify published object"));
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+    assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o555);
+}
+
+// Exercise the fallback even on newer macOS versions where rename succeeds.
+#[cfg(target_os = "macos")]
+#[test]
+fn clone_preserves_the_sealed_tree_and_recovery_only_removes_the_stage() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    private_dir(&store).unwrap();
+    let bytes = tree("bin", "bin");
+    let cache = Cache::new(&bytes, &bytes);
+    let object = cache
+        .client
+        .resolve(ROOT, |key| Ok(cache.fetch(key)))
+        .unwrap()
+        .remove(0);
+    let mut dirs = Vec::new();
+    let (stage, root) = nar::extract(bytes.as_slice(), &store, NAME.len(), &mut dirs).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    verify_existing(&object, &root).unwrap();
+    let path = store.join(NAME);
+    stage.clone_directory(&path).unwrap();
+    verify_existing(&object, &path).unwrap();
+    assert_ne!(
+        path.metadata().unwrap().ino(),
+        root.metadata().unwrap().ino()
+    );
+    let occupied = store.join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    stage.clone_directory(&occupied).unwrap();
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 0);
+
+    // Simulate interruption after the clone and before stage cleanup.
+    let abandoned = stage.dir.keep();
+    drop(stage._lock);
+    private_dir(&store).unwrap();
+    assert!(!abandoned.exists());
+    verify_existing(&object, &path).unwrap();
+    assert_eq!(fs::read(path.join("link")).unwrap(), b"data");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
 fn uncompressed_file_roots_are_read_only_and_reused() {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
