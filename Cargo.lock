@@ -1102,6 +1102,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mise-pkg-cli"
+version = "0.0.1"
+dependencies = [
+ "ed25519-dalek",
+ "mise-pkg-index",
+ "serde_json",
+ "tempfile",
+ "usage-rs",
+]
+
+[[package]]
 name = "mise-pkg-compat"
 version = "0.0.1"
 dependencies = [
@@ -2014,6 +2025,43 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_derive",
+]
+
+[[package]]
+name = "usage-argv"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "326e499eaf97fc7e509e4a3219fec88966bf60444b30e826d6dd6c2eddc78e98"
+
+[[package]]
+name = "usage-derive"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6362e5edef953f51a3db40215d57866429f607f79e85a3b769d2ab063c0f77d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "usage-rs"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1de2663e6c91f52a6f6370eb42a3c949aa18734d39b987136536a11e891bab3d"
+dependencies = [
+ "usage-argv",
+ "usage-derive",
+ "usage-test",
+]
+
+[[package]]
+name = "usage-test"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed36d6941d3c9798453878257225cee8ed348cb84ee0b1509db91b646e69bd68"
+dependencies = [
+ "usage-argv",
 ]
 
 [[package]]

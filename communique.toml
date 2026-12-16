@@ -1,0 +1,16 @@
+context = """
+mise-pkg is a pre-1.0 Rust package manager embedded in mise. Its workspace
+ships one set of release notes for all published crates. The internal CLI
+helps developers inspect the package index.
+"""
+
+system_extra = """
+Explain what changed for people using the library. Call out compatibility
+breaks and tested platforms. Distinguish features available in this library
+from features that have shipped in mise. Describe experimental limitations
+plainly and avoid marketing language. Link the relevant PRs. Credit reporters
+and contributors other than @jdx by username when the source supports it.
+"""
+
+[defaults]
+emoji = false

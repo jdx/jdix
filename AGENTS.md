@@ -11,7 +11,7 @@ Development is pre-1.0. Keep changes focused and testable. No external PRs.
   includes new crates. Inherit workspace version, license, repository and edition.
   Use path and version dependencies between crates. Regenerate Cargo.lock with Cargo,
   preserving unrelated resolutions. The integration lead owns shared interfaces,
-  release automation, workspace configuration and merges.
+  release automation and workspace configuration. Coordinate merges with the lead.
 - Each provider handles its own version semantics and solves an entire explicit group.
   Honor explicit selections and compatible locks. An unsupported package can be
   skipped. A failed verification, network request or locked install must fail closed.
@@ -31,7 +31,12 @@ Development is pre-1.0. Keep changes focused and testable. No external PRs.
 
 Use cargo fmt --all, cargo clippy --workspace --all-targets --all-features --locked
 -- -D warnings, cargo test --workspace --locked and cargo deny check licenses.
-Use mise run ci for the combined checks. No Clippy exclusions. Use conventional commits.
+Use mise run ci for the combined checks. Use usage-rs for the internal CLI in
+crates/mise-pkg-cli and update mise-pkg.usage.kdl with mise run render. Keep CLI
+dependencies out of the library. Use Communiqué for GitHub release notes.
+Keep action SHAs pinned and regenerate .github/workflows/actions.lock with
+gh-actions-lock --no-narrow after changes to action references.
+No Clippy exclusions. Use conventional commits.
 Use separate codex/ branches and ready-for-review PRs against main. Monitor each PR
 through successful checks and address actionable review feedback. Follow jdx's
 AI disclosure rules for GitHub content. Coordinate Cargo.lock conflicts through the

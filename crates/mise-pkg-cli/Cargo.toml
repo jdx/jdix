@@ -1,0 +1,20 @@
+[package]
+name = "mise-pkg-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "mise-pkg"
+path = "src/main.rs"
+
+[dependencies]
+mise-pkg-index = { version = "=0.0.1", path = "../mise-pkg-index" }
+usage-rs = { version = "7", features = ["completions", "diagnostics"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false }
+serde_json = "1"
+tempfile = "3"

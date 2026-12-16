@@ -74,6 +74,8 @@ jobs:
       contents: write
       id-token: write
       pull-requests: read
+    outputs:
+      tag: ${{ steps.root.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,8 +85,110 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo package --workspace --locked
       - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        id: publish
         with:
           command: release
           version: 0.5.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      - name: Select the workspace release
+        id: root
+        env:
+          RELEASES: ${{ steps.publish.outputs.releases }}
+        run: |
+          set -euo pipefail
+          expected=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "mise-pkg") | "v" + .version')
+          tag=$(jq -r '.[] | select(.package_name == "mise-pkg") | .tag // empty' <<<"$RELEASES")
+          if [[ -z "$tag" ]]; then
+            # On a rerun release-plz skips crates it already published. The full
+            # checkout includes the earlier tag. Never use a different commit.
+            tag=$(git tag --points-at HEAD --list "$expected")
+            [[ -n "$tag" ]] || exit 0
+          fi
+          [[ "$tag" == "$expected" ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  enhance-release:
+    name: Enhance release notes
+    needs: release
+    if: needs.release.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    outputs:
+      body: ${{ steps.notes.outputs.body }}
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          install_args: communique
+          cache: false
+        env:
+          MISE_LOCKED: "1"
+      - name: Prepare release notes with Communiqué
+        id: notes
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [[ -z "$ANTHROPIC_API_KEY" ]]; then
+            echo "::warning::Keeping release-plz notes because ANTHROPIC_API_KEY is unavailable"
+            exit 0
+          fi
+          report="$RUNNER_TEMP/communique-coverage.md"
+          trap 'if [[ -f "$report" ]]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi' EXIT
+          set -euo pipefail
+          draft="$RUNNER_TEMP/notes.json"
+          communique generate "$TAG" --draft "$draft" --review-report "$report" >/dev/null
+          # Only the Markdown is passed to the writer, never a target URL or tag.
+          body=$(jq -er --arg tag "$TAG" 'select(.tag == $tag) | .release_body |
+            select(type == "string" and test("\\S") and utf8bytelength <= 90000) | @base64' "$draft")
+          echo "body=$body" >> "$GITHUB_OUTPUT"
+
+  publish-notes:
+    name: Create the workspace release
+    needs: [release, enhance-release]
+    # Always publish the tag's release even if optional generation failed.
+    if: >-
+      !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create once without editing existing release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.event.pull_request.merge_commit_sha }}
+          TAG: ${{ needs.release.outputs.tag }}
+          BODY: ${{ needs.enhance-release.outputs.body }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$COMMIT" ]]
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Leaving the existing release for $TAG unchanged."
+            exit 0
+          fi
+          args=(--generate-notes)
+          if [[ -n "$BODY" ]]; then
+            printf '%s' "$BODY" | base64 --decode > notes.md
+            test -s notes.md
+            args=(--title "$TAG" --notes-file notes.md)
+          fi
+          # A dash in build metadata alone does not indicate a prerelease.
+          if [[ "${TAG%%+*}" == *-* ]]; then
+            args+=(--prerelease --latest=false)
+          fi
+          # A concurrent creation can only cause this command to fail.
+          gh release create "$TAG" --verify-tag "${args[@]}"

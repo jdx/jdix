@@ -10,4 +10,4 @@ git_release_enable = false
 name = "mise-pkg"
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
-git_release_enable = true
+# The workflow creates the GitHub release once the notes are ready.

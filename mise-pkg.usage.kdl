@@ -1,0 +1,34 @@
+name mise-pkg
+bin mise-pkg
+about "Inspect a local mise package index"
+unknown_flags error
+subcommand_required #true
+flag "-h --help" help="Print help" action=help builtin=#true
+flag "-V --version" help="Print version" action=version builtin=#true
+cmd lookup help="Print the Nix store path for an exact output after verifying its index signature and shard digest" effect=read {
+    flag --index help="Directory with manifest.json, manifest.sig and shards/<sha256>" required=#true {
+        arg <INDEX>
+    }
+    flag --key help="Independently trusted file containing a raw 32-byte Ed25519 public key" required=#true {
+        arg <KEY>
+    }
+    flag --system help="Nix system, e.g. x86_64-linux" required=#true {
+        arg <SYSTEM>
+    }
+    flag --attr help="Flake attribute (defaults to the tool name)" {
+        arg <ATTR>
+    }
+    flag --output help="Output name, e.g. bin or out" required=#true {
+        arg <OUTPUT>
+    }
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg <TOOL>
+    arg <RELEASE> help="Exact provider version"
+}
+cmd completion help="Generate a shell completion script" effect=read {
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg <SHELL>
+}
+cmd usage help="Print the CLI specification" hide=#true effect=read {
+    flag "-h --help" help="Print help" action=help builtin=#true
+}
