@@ -10,6 +10,7 @@ pub struct PackagePlan {
     pub name: String,
     pub system: String,
     pub builder: String,
+    /// One string per outer argument. Nested lists stay within that argument.
     pub args: Vec<String>,
 }
 
@@ -19,7 +20,9 @@ pub struct PackagePlan {
 /// with only an empty `root` node. The lock does not pin the root source itself.
 /// The caller owns the source identity. External inputs, reading `self`,
 /// and derivation attributes beyond name, system, builder and args are
-/// unsupported. No lock generation, fetching, build or fallback occurs.
+/// unsupported. Argument list items may be strings, integers, booleans, null
+/// or nested lists of those values. Required attributes remain strings.
+/// No lock generation, fetching, build or fallback occurs.
 pub fn plan_locked_package(
     source: &str,
     lock: &str,
@@ -65,7 +68,7 @@ pub fn plan_locked_package(
     }
     let args = match attrs.remove("args") {
         None => Vec::new(),
-        Some(Value::List(items)) => items.into_iter().map(string).collect::<Result<_>>()?,
+        Some(Value::List(items)) => items.into_iter().map(argument).collect::<Result<_>>()?,
         Some(_) => return Err(Error::Type("derivation argument list")),
     };
     if !attrs.is_empty() {
@@ -87,6 +90,41 @@ fn string(value: Value) -> Result<String> {
         Value::String(text) => Ok(text),
         _ => Err(Error::Type("string derivation attribute or argument")),
     }
+}
+
+fn argument(value: Value) -> Result<String> {
+    if matches!(value, Value::String(_)) {
+        return string(value);
+    }
+    let mut text = String::new();
+    append_argument(value, &mut text)?;
+    Ok(text)
+}
+
+// Materialization already bounds depth, charges for all string bytes and
+// reserves 128 units per list item (more than a decimal i64 and separator).
+// Write into one buffer per argument so nesting never recopies entire sublists.
+fn append_argument(value: Value, text: &mut String) -> Result<()> {
+    match value {
+        Value::String(_) => text.push_str(&string(value)?),
+        Value::Int(n) => text.push_str(&n.to_string()),
+        Value::Bool(true) => text.push('1'),
+        Value::Bool(false) | Value::Null => {}
+        Value::List(items) => {
+            let mut separate = false;
+            for item in items {
+                if separate {
+                    text.push(' ');
+                }
+                // Only an empty list omits its following separator. Even a
+                // nonempty list that renders as "" keeps the separator.
+                separate = !matches!(&item, Value::List(inner) if inner.is_empty());
+                append_argument(item, text)?;
+            }
+        }
+        Value::Attrs(_) => return Err(Error::Type("plain derivation argument")),
+    }
+    Ok(())
 }
 
 fn check_flake(expr: &Expr) -> Result<()> {
