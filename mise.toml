@@ -1,6 +1,7 @@
 min_version = "2026.12.0"
 
 [tools]
+cargo-deny = { version = "latest", lazy = true }
 communique = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 jactionlint = "latest"
@@ -24,12 +25,16 @@ run = "cargo test --workspace --all-features --locked"
 run = [
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
-  "cargo deny check licenses",
+  "mise x cargo-deny -- cargo-deny --workspace --locked check bans licenses sources",
   "jactionlint",
 ]
 
 [tasks.lint-fix]
 run = "cargo fmt --all"
+
+[tasks.advisories]
+description = "Check the locked workspace against RustSec"
+run = "mise x cargo-deny -- cargo-deny --workspace --locked check advisories"
 
 [tasks.ci]
 depends = ["lint", "test"]
