@@ -314,3 +314,22 @@ fn case_distinct_directories_are_preserved_or_rejected() {
         assert!(!prefix.join("opt/zlib/include/other.h").exists());
     }
 }
+
+#[test]
+fn retry_reclaims_only_marked_stages() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let interrupted = dir.path().join(".mise-pkg-brew-stage-0123456789abcdef");
+    fs::create_dir_all(interrupted.join("payload/Cellar")).unwrap();
+    fs::write(interrupted.join(".mise-pkg-brew-owner"), "0123456789abcdef").unwrap();
+    let unrelated = dir.path().join(".mise-pkg-brew-stage-ffffffffffffffff");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join("keep"), "data").unwrap();
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &[], "2.39");
+    bottle(&archive, &manifest)
+        .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+        .unwrap();
+    assert!(!interrupted.exists());
+    assert!(unrelated.join("keep").is_file());
+}

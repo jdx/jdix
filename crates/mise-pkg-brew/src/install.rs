@@ -10,6 +10,45 @@ mod archive;
 mod elf;
 mod manifest;
 
+const STAGE: &str = ".mise-pkg-brew-stage-";
+const MARKER: &str = ".mise-pkg-brew-owner";
+
+// Serialize staging per private parent. The kernel releases the lock even
+// after a crash. Only remove marked staging containers, never a published keg.
+fn lock_parent(parent: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = fs::File::from(open(parent, flags, Mode::empty())?);
+    let meta = directory.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(invalid("expected a private, user-owned parent directory"));
+    }
+    directory.lock()?;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.as_encoded_bytes().strip_prefix(STAGE.as_bytes()) else {
+            continue;
+        };
+        if suffix.len() != 16
+            || !suffix.iter().all(u8::is_ascii_alphanumeric)
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let marker = entry.path().join(MARKER);
+        if marker
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == 16)
+            && fs::read(marker)? == suffix
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(directory)
+}
+
 /// Local, relocated output. Only the caller's original bottle and manifest
 /// digests identify upstream bytes. Never serialize these paths into a lock.
 #[derive(Debug)]
@@ -32,6 +71,8 @@ impl Bottle {
     /// simple sibling links and supported pkg-config/ELF edits are accepted.
     ///
     /// Supply a new absolute prefix under a trusted, private user-owned directory.
+    /// The parent reserves names starting with `.mise-pkg-brew-stage-`.
+    /// Calls sharing it serialize to reclaim interrupted stages on retry.
     /// A successful call publishes the complete prefix in one no-replace rename.
     /// Existing paths are never reused. No Brew commands or hooks run.
     ///
@@ -62,21 +103,28 @@ impl Bottle {
         {
             return Err(invalid("ambiguous package discovery path"));
         }
-        let meta = parent.symlink_metadata()?;
-        if !meta.is_dir()
-            || meta.uid() != rustix::process::geteuid().as_raw()
-            || meta.mode() & 0o077 != 0
+        if prefix
+            .file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .starts_with(STAGE.as_bytes())
         {
-            return Err(invalid("expected a private, user-owned parent directory"));
+            return Err(invalid("reserved staging name"));
         }
+        let _lock = lock_parent(parent)?;
         let stage = tempfile::Builder::new()
-            .prefix(".brew-")
+            .prefix(STAGE)
+            .rand_bytes(16)
             .tempdir_in(parent)?;
-        let cellar = stage.path().join("Cellar");
+        let suffix = &stage.path().file_name().unwrap().as_encoded_bytes()[STAGE.len()..];
+        fs::write(stage.path().join(MARKER), suffix)?;
+        let payload = stage.path().join("payload");
+        fs::create_dir(&payload)?;
+        let cellar = payload.join("Cellar");
         fs::create_dir(&cellar)?;
         let keg = Path::new(&self.name).join(&self.version);
         archive::extract(&cellar, &keg, archive, tab)?;
-        let opt = stage.path().join("opt");
+        let opt = payload.join("opt");
         fs::create_dir(&opt)?;
         symlink(Path::new("../Cellar").join(&keg), opt.join(&self.name))?;
 
@@ -89,7 +137,7 @@ impl Bottle {
             runtime_dirs: vec![lib],
             cmake_prefixes: vec![path],
         };
-        renameat_with(CWD, stage.path(), CWD, prefix, RenameFlags::NOREPLACE)?;
+        renameat_with(CWD, payload, CWD, prefix, RenameFlags::NOREPLACE)?;
         Ok(Installed {
             prefix: prefix.into(),
             environment,
