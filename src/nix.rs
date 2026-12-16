@@ -2,6 +2,7 @@
 pub use mise_pkg_relocate::Report;
 pub use mise_pkg_store::Client;
 
+pub mod catalog;
 mod paths;
 mod stage;
 #[cfg(test)]
