@@ -114,3 +114,17 @@ fn plan_enabled_features_from_a_lazy_package_table() {
     .unwrap();
     assert_eq!(plan.args, ["json,tls"]);
 }
+
+#[test]
+fn list_to_attrs_checks_all_names_before_looking_up_values() {
+    for source in [
+        r#"builtins.listToAttrs [ { name = "x"; } (throw "later") ]"#,
+        r#"builtins.listToAttrs [ { name = "x"; } { name = throw "later"; } ]"#,
+    ] {
+        assert_eq!(evaluate(source), Err(Error::Throw("later".into())));
+    }
+    assert_eq!(
+        evaluate(r#"builtins.listToAttrs [ { name = "x"; } { name = "x"; value = 1; } ]"#),
+        Err(Error::Missing("value".into()))
+    );
+}

@@ -536,17 +536,18 @@ impl<'a> Eval<'a> {
                 return Err(Error::Type("string name in listToAttrs"));
             };
             self.charge_insert(&name, result.len())?;
-            // A later duplicate need not even provide a value.
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                result.entry(Cow::Owned(name.to_string()))
-            {
-                let value = self
-                    .lookup(&fields, "value")?
-                    .ok_or_else(|| Error::Missing("value".into()))?;
-                slot.insert(value);
-            }
+            result.entry(Cow::Owned(name.to_string())).or_insert(fields);
         }
-        Ok(Head::Set(Rc::new(result.into_iter().collect())))
+        // Nix demands all names before checking that each winning record
+        // contains a value. A later duplicate need not even provide one.
+        let mut fields = Fields::new();
+        for (name, record) in result {
+            let value = self
+                .lookup(&record, "value")?
+                .ok_or_else(|| Error::Missing("value".into()))?;
+            fields.push((name, value));
+        }
+        Ok(Head::Set(Rc::new(fields)))
     }
 
     fn map(&mut self, function: Id, list: Id, depth: usize) -> Result<Head<'a>> {
