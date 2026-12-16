@@ -1179,6 +1179,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mise-pkg-catalog"
+version = "0.0.1"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "mise-pkg-index",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "mise-pkg-cli"
 version = "0.0.1"
 dependencies = [
