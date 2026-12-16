@@ -335,3 +335,79 @@ fn rejects_alias_outside_closure_even_when_final_target_is_allowed() {
     symlink("../../alias/bin/real", &shell).unwrap();
     assert!(f.plan().is_err());
 }
+
+#[test]
+fn runtime_plan_checks_metadata_and_keeps_isolation_distinct() {
+    let f = Fixture::new("exit 1");
+    let derivation = f.json["derivations"][DRV].clone();
+    let mut runtime = mise_pkg_nix_runtime::DerivationPlan {
+        drv_path: format!("/nix/store/{DRV}"),
+        outputs: [(
+            "out".into(),
+            derivation["env"]["out"].as_str().unwrap().to_owned(),
+        )]
+        .into(),
+        derivation,
+    };
+    let prepare = |plan: &mise_pkg_nix_runtime::DerivationPlan| {
+        BuildPlan::from_runtime(plan, &f.store, &f.inputs)
+    };
+    if !cfg!(target_os = "linux") {
+        assert!(matches!(prepare(&runtime), Err(BuildError::Unsupported(_))));
+        return;
+    }
+    let isolated = prepare(&runtime).unwrap();
+    assert_ne!(isolated.recipe_id(), f.plan().unwrap().recipe_id());
+    assert!(!isolated.output_path().parent().unwrap().exists());
+    assert!(BuildPlan::from_runtime(&runtime, &f.store, &[]).is_err());
+
+    runtime.drv_path = DRV.into();
+    assert!(matches!(prepare(&runtime), Err(BuildError::Invalid(_))));
+    runtime.drv_path = format!("/nix/store/{DRV}");
+    runtime
+        .outputs
+        .insert("out".into(), format!("/nix/store/{TOOL}"));
+    assert!(matches!(prepare(&runtime), Err(BuildError::Invalid(_))));
+    runtime.derivation["outputs"]["out"] = json!({"method":"flat","hash":"sha256:fixed"});
+    assert!(matches!(prepare(&runtime), Err(BuildError::Unsupported(_))));
+}
+
+#[test]
+fn binding_commits_to_complete_relocation_report() {
+    use mise_pkg_relocate::{RelocatedObject, Report, StoreObject, TRANSFORM_VERSION};
+    let f = Fixture::new(":");
+    let mut report = Report {
+        transform_version: TRANSFORM_VERSION,
+        objects: f
+            .inputs
+            .iter()
+            .map(|input| RelocatedObject {
+                source: StoreObject {
+                    store_path: format!("/nix/store/{}", input.store_name),
+                    nar_hash: format!("sha256:{}", "0".repeat(52)),
+                },
+                path: input.path.clone(),
+                tree_sha256: input.receipt_sha256,
+            })
+            .collect(),
+        ..Report::default()
+    };
+    let path = format!("/nix/store/{TOOL}");
+    let bind =
+        |report: &Report| StagedInput::from_relocation(f.inputs[0].input.clone(), &path, report);
+    let staged = bind(&report).unwrap();
+    assert_eq!(staged.path, f.inputs[0].path);
+    assert_eq!(staged.closure, [f.inputs[1].path.clone()].into());
+    report.objects.reverse();
+    assert_eq!(bind(&report).unwrap().receipt_sha256, staged.receipt_sha256);
+    report.objects[0].tree_sha256[31] ^= 1;
+    assert_ne!(bind(&report).unwrap().receipt_sha256, staged.receipt_sha256);
+    assert!(StagedInput::from_relocation(Input::Source(SCRIPT.into()), &path, &report).is_err());
+    report.transform_version += 1;
+    assert!(bind(&report).is_err());
+    report.transform_version = TRANSFORM_VERSION;
+    report.objects[0].path = report.objects[1].path.clone();
+    assert!(bind(&report).is_err());
+    report.objects.pop();
+    assert!(bind(&report).is_err());
+}

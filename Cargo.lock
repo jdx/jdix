@@ -1265,6 +1265,9 @@ version = "0.0.1"
 dependencies = [
  "hex",
  "memchr",
+ "mise-pkg-nix-runtime",
+ "mise-pkg-relocate",
+ "mise-pkg-store",
  "serde",
  "serde_json",
  "sha2 0.10.9",

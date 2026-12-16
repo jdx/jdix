@@ -1,8 +1,9 @@
 //! Execute a trusted, already evaluated Nix derivation in a private prefix.
 //!
 //! The caller owns evaluation, verification, relocation (including scripts and
-//! symlinks), process isolation and publication. This crate runs arbitrary code
-//! as the current user. A clean environment is **not** a sandbox.
+//! symlinks) and publication. [BuildPlan::from_runtime] requires Linux
+//! Bubblewrap. [BuildPlan::from_json] relies on caller-provided isolation.
+//! Only execute trusted code. Neither mode provides resource limits.
 //!
 //! Supply the direct inputs of a single v4 `nix derivation show` result, from
 //! the same verified graph. Keep their entire closures immutable and live for
@@ -19,6 +20,8 @@
 mod derivation;
 mod output;
 mod paths;
+mod runtime;
+mod sandbox;
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +43,8 @@ pub enum BuildError {
     Failed(ExitStatus),
     #[error("invalid private output: {0}")]
     Output(PathBuf),
+    #[error("could not launch /usr/bin/bwrap for isolated build: {0}")]
+    Isolation(#[source] std::io::Error),
     #[error("private build I/O: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -74,6 +79,7 @@ pub struct StagedInput {
 #[derive(Debug)]
 pub struct BuildPlan {
     id: String,
+    isolated: bool,
     directory: PathBuf,
     builder: PathBuf,
     args: Vec<String>,
@@ -90,7 +96,7 @@ pub struct BuiltOutput {
 }
 
 impl BuildPlan {
-    /// SHA-256 over this executor's recipe format, the original JSON bytes,
+    /// SHA-256 over the executor and isolation policy, v4 document bytes,
     /// physical store prefix and ordered private input bindings.
     pub fn recipe_id(&self) -> &str {
         &self.id
@@ -131,7 +137,6 @@ impl BuildPlan {
         command
             .args(&self.args)
             .current_dir(&work)
-            .stdin(Stdio::null())
             .env_clear()
             .envs(&self.env)
             .env("HOME", "/homeless-shelter")
@@ -141,7 +146,14 @@ impl BuildPlan {
         for name in ["PWD", "NIX_BUILD_TOP", "TMP", "TEMP", "TMPDIR", "TEMPDIR"] {
             command.env(name, &work);
         }
-        let status = command.status()?;
+        let status = if self.isolated {
+            self.isolate(&command)?
+                .stdin(Stdio::null())
+                .status()
+                .map_err(BuildError::Isolation)?
+        } else {
+            command.stdin(Stdio::null()).status()?
+        };
         if !status.success() {
             return Err(BuildError::Failed(status));
         }
