@@ -1,6 +1,9 @@
 //! Shared contracts for native packages. Providers own version matching and solving.
 #![forbid(unsafe_code)]
 
+mod policy;
+
+pub use policy::{GroupPolicy, SelectionReason};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -47,6 +50,7 @@ pub struct Selection<T> {
 
 /// Select a single provider for the entire group, in preference order. Pass a
 /// singleton for an explicit source. Replay compatible locks before calling this.
+/// [GroupPolicy::select] handles both steps for callers with provider locks.
 pub fn select_group<T, E>(
     preference: &[Provider],
     mut solve: impl FnMut(Provider) -> Result<Availability<T>, E>,
