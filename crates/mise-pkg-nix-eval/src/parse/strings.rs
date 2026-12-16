@@ -1,58 +1,6 @@
 use super::{Expr, Parser};
 use crate::{Error, Result};
 
-#[derive(Clone, Copy)]
-pub(super) enum Quote {
-    Double,
-    Indented,
-}
-
-impl Quote {
-    // Return the byte length through the delimiter and whether it opens
-    // an interpolation. Skip escapes before looking for the next delimiter.
-    pub(super) fn segment(self, text: &str, offset: usize) -> Result<(usize, bool)> {
-        let mut chars = text.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
-            match (self, c) {
-                (Self::Double, '"') => return Ok((i + 1, false)),
-                (Self::Double, '\\') => {
-                    chars.next();
-                }
-                (Self::Indented, '\0') => {
-                    return Err(Error::Syntax {
-                        offset,
-                        expected: "indented string without raw NUL",
-                    });
-                }
-                (Self::Indented, '\'') if chars.next_if(|(_, c)| *c == '\'').is_some() => {
-                    match chars.peek() {
-                        Some((_, '\'' | '$')) => {
-                            chars.next();
-                        }
-                        Some((_, '\\')) => {
-                            chars.next();
-                            chars.next();
-                        }
-                        _ => return Ok((i + 2, false)),
-                    }
-                }
-                (_, '$') => match chars.peek() {
-                    Some((_, '$')) => {
-                        chars.next();
-                    }
-                    Some((_, '{')) => return Ok((i + 2, true)),
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        Err(Error::Syntax {
-            offset,
-            expected: "closing quote",
-        })
-    }
-}
-
 fn unescape(text: &str) -> Result<String> {
     let mut result = String::new();
     let mut chars = text.chars().peekable();
