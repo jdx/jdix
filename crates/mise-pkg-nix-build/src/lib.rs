@@ -5,7 +5,7 @@
 //! Bubblewrap. [BuildPlan::from_json] relies on caller-provided isolation.
 //! Only execute trusted code. Neither mode provides resource limits.
 //!
-//! Supply the direct inputs of a single v4 `nix derivation show` result, from
+//! [BuildGraph] schedules a v4 graph directly on Linux. Supply staged inputs from
 //! the same verified graph. Keep their entire closures immutable and live for
 //! the lifetime of the output. Return values describe local builds only.
 //!
@@ -22,6 +22,8 @@ mod output;
 mod paths;
 mod runtime;
 mod sandbox;
+
+pub use derivation::{BuildCache, BuildGraph};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};

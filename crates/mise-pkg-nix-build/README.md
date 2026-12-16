@@ -1,12 +1,34 @@
 # mise-pkg-nix-build
 
-Build a trusted, native, single-output derivation locally with pre-relocated inputs. Evaluation and execution are separate. Planning never runs a builder.
+Build trusted native derivations locally with pre-relocated inputs and one output per derivation. Evaluation and execution are separate. Planning never runs a builder.
 
 On Linux, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pkg_nix_runtime::DerivationPlan`. Bind each source or derivation output with `StagedInput::from_relocation(edge, original_store_path, &report)`. The caller must authenticate the graph, including the mapping from a derivation and output name to the original store path. Nix's top-level JSON alone cannot establish that mapping. Use a trusted `mise_pkg_relocate::Report` containing only verified dependencies of this build. Keep those private trees immutable and available for the lifetime of the result.
 
 `execute_trusted()` on a runtime plan requires `/usr/bin/bwrap`. It runs the staged builder in new namespaces with no external network, read-only input trees, a writable private build directory, and private proc and dev mounts. No host shell or system Nix is mounted. The current implementation requires a self-contained builder. Missing isolation fails the build. The older `from_json` entry point still requires caller-provided isolation and uses a distinct recipe identity.
 
 Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. The executor rejects structured attributes, dynamic inputs, fixed-output or content-addressed builds, multiple outputs and custom sandbox policies.
+
+## Build a local graph on Linux
+
+Pass a trusted v4 JSON document containing the root and exactly the derivations to build locally. Use the bare `.drv` key for the root. Supply each external output and source once as a verified `StagedInput`. The graph executor needs no Nix executable. It requires the same Bubblewrap isolation as a runtime plan.
+
+```rust
+use mise_pkg_nix_build::{BuildCache, BuildGraph};
+
+let graph = BuildGraph::from_json(&json, root, &store, &staged)?;
+let mut cache = BuildCache::default();
+let output = graph.execute_trusted(&mut cache)?;
+```
+
+`graph.order()` lists each local derivation once, dependencies first. A node sees its declared inputs and their closures. Its private recipe ID covers its own derivation, store location and staged bindings. For locally built inputs the binding includes both the child's recipe ID and its actual output digest. A change on one branch leaves independent siblings reusable.
+
+Keep the store exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `BuildCache` between builds in that store. The executor audits each cached tree again before reuse. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
+
+To run the synthetic four-node graph offline, point `MISE_PKG_TEST_STATIC_SH` at a trusted statically linked shell that works when installed as `bin/sh`. The test copies it into a disposable private store and runs it only inside Bubblewrap.
+
+```sh
+cargo test --offline --locked -p mise-pkg-nix-build --lib isolated_diamond -- --ignored
+```
 
 ## Reproduce the offline integration test
 
