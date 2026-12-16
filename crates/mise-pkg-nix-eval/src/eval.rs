@@ -11,7 +11,8 @@ fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<(
         Expr::Var(name) => {
             if !scopes.iter().rev().any(|s| s.contains(name.as_str())) {
                 match name.as_str() {
-                    "true" | "false" | "null" | "throw" | "builtins" | "import" | "derivation" => {}
+                    "true" | "false" | "null" | "throw" | "builtins" | "import" | "derivation"
+                    | "map" | "toString" => {}
                     _ => return Err(Error::Undefined(name.clone())),
                 }
             }
@@ -129,6 +130,7 @@ impl<'a> Scope<'a> {
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
     Inherited(Id, &'a str),
+    Mapped { function: Id, argument: Id },
     UnavailableSelf,
     Busy,
     Done(Head<'a>),
@@ -145,6 +147,8 @@ enum Head<'a> {
     Builtins,
     Length,
     ElemAt(Option<Id>),
+    Map(Option<Id>),
+    ToString,
     Derivation,
     Recipe(Id),
     Closure(&'a Param, &'a Expr, Env<'a>),
@@ -245,6 +249,11 @@ impl<'a> Eval<'a> {
                 self.heap[id] = Thunk::Busy;
                 self.evaluate(expr, &env, depth + 1)?
             }
+            Thunk::Mapped { function, argument } => {
+                self.heap[id] = Thunk::Busy;
+                let func = self.force(function, depth + 1)?;
+                self.apply(func, argument, depth + 1)?
+            }
             Thunk::Inherited(source, name) => {
                 if depth >= MAX_EVAL_DEPTH {
                     return Err(Error::Limit);
@@ -324,6 +333,8 @@ impl<'a> Eval<'a> {
             Head::Builtins => match name {
                 "length" => Ok(Some(Head::Length)),
                 "elemAt" => Ok(Some(Head::ElemAt(None))),
+                "map" => Ok(Some(Head::Map(None))),
+                "toString" => Ok(Some(Head::ToString)),
                 "derivation" if self.planning => Ok(Some(Head::Derivation)),
                 _ => Err(Error::Unsupported("built-in")),
             },
@@ -357,9 +368,20 @@ impl<'a> Eval<'a> {
     }
 
     fn apply(&mut self, func: Head<'a>, arg: Id, depth: usize) -> Result<Head<'a>> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::Limit);
+        }
         let (param, body, env) = match func {
             Head::Closure(param, body, env) => (param, body, env),
             Head::Derivation => return Ok(Head::Recipe(arg)),
+            Head::Map(None) => return Ok(Head::Map(Some(arg))),
+            Head::Map(Some(function)) => return self.map(function, arg, depth),
+            Head::ToString => {
+                let value = self.force(arg, depth)?;
+                let mut output = String::new();
+                self.stringify(value, &mut output, &mut Vec::new(), depth + 1)?;
+                return Ok(Head::String(output.into()));
+            }
             Head::Length => {
                 let Head::List(items) = self.force(arg, depth)? else {
                     return Err(Error::Type("list argument to length"));
@@ -393,6 +415,105 @@ impl<'a> Eval<'a> {
         };
         let scope = self.bind_argument(param, arg, &env, depth)?;
         self.evaluate(body, &scope, depth + 1)
+    }
+
+    fn map(&mut self, function: Id, list: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::List(items) = self.force(list, depth)? else {
+            return Err(Error::Type("list argument to map"));
+        };
+        // An empty list does not demand the function. Otherwise check it now,
+        // but defer each application until the corresponding result is forced.
+        if items.is_empty() {
+            return Ok(Head::List(items));
+        }
+        match self.force(function, depth)? {
+            Head::Closure(..)
+            | Head::Throw
+            | Head::Length
+            | Head::ElemAt(_)
+            | Head::Derivation
+            | Head::Map(_)
+            | Head::ToString => {}
+            Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
+                return Err(Error::Unsupported("callable attribute sets"));
+            }
+            _ => return Err(Error::Type("function argument to map")),
+        }
+        self.charge(128 * items.len())?;
+        let mapped = items
+            .iter()
+            .map(|&argument| self.push(Thunk::Mapped { function, argument }))
+            .collect();
+        Ok(Head::List(Rc::new(mapped)))
+    }
+
+    // Explicit toString permits more conversions than string interpolation.
+    // Append directly into one bounded buffer, even for deeply nested lists.
+    fn stringify(
+        &mut self,
+        value: Head<'a>,
+        output: &mut String,
+        ancestors: &mut Vec<Head<'a>>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::Limit);
+        }
+        // Covers a scalar (including any decimal i64), separators and new thunks.
+        self.charge(128)?;
+        match value {
+            Head::Null | Head::Bool(false) => {}
+            Head::Bool(true) => output.push('1'),
+            Head::Int(n) => output.push_str(&n.to_string()),
+            Head::String(text) => {
+                self.charge(text.len())?;
+                output.push_str(&text);
+            }
+            Head::List(items) => {
+                if ancestors
+                    .iter()
+                    .any(|v| matches!(v, Head::List(xs) if Rc::ptr_eq(xs, &items)))
+                {
+                    return Err(Error::Recursion);
+                }
+                ancestors.push(Head::List(items.clone()));
+                for (i, id) in items.iter().enumerate() {
+                    let item = self.force(*id, depth)?;
+                    // Nix skips the separator after a literal empty list, but
+                    // retains it after other values that render as empty strings.
+                    let empty = matches!(&item, Head::List(xs) if xs.is_empty());
+                    self.stringify(item, output, ancestors, depth + 1)?;
+                    if !empty && i + 1 < items.len() {
+                        output.push(' ');
+                    }
+                }
+                ancestors.pop();
+            }
+            Head::Set(fields) => {
+                if ancestors
+                    .iter()
+                    .any(|v| matches!(v, Head::Set(xs) if Rc::ptr_eq(xs, &fields)))
+                {
+                    return Err(Error::Recursion);
+                }
+                ancestors.push(Head::Set(fields.clone()));
+                let result = if let Some(id) = self.lookup(&fields, "__toString")? {
+                    let function = self.force(id, depth)?;
+                    let this = self.push(Thunk::Done(Head::Set(fields)));
+                    self.apply(function, this, depth + 1)?
+                } else if let Some(id) = self.lookup(&fields, "outPath")? {
+                    self.force(id, depth)?
+                } else {
+                    return Err(Error::Type("set with __toString or outPath"));
+                };
+                self.stringify(result, output, ancestors, depth + 1)?;
+                ancestors.pop();
+            }
+            Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),
+            Head::Builtins => return Err(Error::Unsupported("builtins attribute set")),
+            _ => return Err(Error::Type("string-coercible value")),
+        }
+        Ok(())
     }
 
     fn bind_argument(
@@ -473,6 +594,8 @@ impl<'a> Eval<'a> {
                     "null" => Ok(Head::Null),
                     "throw" => Ok(Head::Throw),
                     "builtins" => Ok(Head::Builtins),
+                    "map" => Ok(Head::Map(None)),
+                    "toString" => Ok(Head::ToString),
                     "derivation" if self.planning => Ok(Head::Derivation),
                     "import" | "derivation" => Err(Error::Unsupported("built-in")),
                     _ => Err(Error::Undefined(name.clone())),
@@ -673,9 +796,13 @@ impl<'a> Eval<'a> {
             }
             Head::Builtins => Err(Error::Unsupported("builtins attribute set")),
             Head::Recipe(_) => Err(Error::Unsupported("nested derivation")),
-            Head::Closure(..) | Head::Throw | Head::Length | Head::ElemAt(_) | Head::Derivation => {
-                Err(Error::Type("plain data, found function"))
-            }
+            Head::Closure(..)
+            | Head::Throw
+            | Head::Length
+            | Head::ElemAt(_)
+            | Head::Map(_)
+            | Head::ToString
+            | Head::Derivation => Err(Error::Type("plain data, found function")),
         }
     }
 }
