@@ -1,0 +1,343 @@
+use super::*;
+use base64::prelude::*;
+use ed25519_dalek::{Signer, SigningKey};
+use std::os::unix::fs::symlink;
+use std::sync::Barrier;
+
+const NAME: &str = "00000000000000000000000000000000-example";
+const ROOT: &str = "/nix/store/00000000000000000000000000000000-example";
+
+// Generate independent test inputs, including the signature, without Nix or a network.
+fn nar(tokens: &[&str]) -> Vec<u8> {
+    let mut bytes = vec![];
+    for token in std::iter::once(&"nix-archive-1").chain(tokens) {
+        bytes.extend((token.len() as u64).to_le_bytes());
+        bytes.extend(token.as_bytes());
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+    }
+    bytes
+}
+
+fn tree(name: &str, target: &str) -> Vec<u8> {
+    nar(&[
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        name,
+        "node",
+        "(",
+        "type",
+        "regular",
+        "executable",
+        "",
+        "contents",
+        "data",
+        ")",
+        ")",
+        "entry",
+        "(",
+        "name",
+        "link",
+        "node",
+        "(",
+        "type",
+        "symlink",
+        "target",
+        target,
+        ")",
+        ")",
+        ")",
+    ])
+}
+
+struct Cache {
+    client: Client,
+    info: String,
+    file: Vec<u8>,
+}
+
+impl Cache {
+    fn new(signed: &[u8], payload: &[u8]) -> Self {
+        let signer = SigningKey::from_bytes(&[7; 32]);
+        let public = BASE64_STANDARD.encode(signer.verifying_key().as_bytes());
+        let client = Client::new(&format!("test:{public}")).unwrap();
+        let file = zstd::encode_all(payload, 1).unwrap();
+        let file_hash = nix_hash(&Sha256::digest(&file).into());
+        let size = signed.len();
+        let hash = nix_hash(&Sha256::digest(signed).into());
+        let signature = signer.sign(format!("1;{ROOT};{hash};{size};").as_bytes());
+        let sig = BASE64_STANDARD.encode(signature.to_bytes());
+        let info = format!(
+            "StorePath: {ROOT}\nNarHash: {hash}\nNarSize: {size}\n\
+            FileSize: {}\nFileHash: {file_hash}\nCompression: zstd\n\
+            URL: nar/{}.nar.zst\nSig: test:{sig}\n",
+            file.len(),
+            &hash[7..]
+        );
+        Self { client, info, file }
+    }
+
+    fn fetch(&self, key: &str) -> &[u8] {
+        if key.starts_with("nar/") {
+            &self.file
+        } else {
+            self.info.as_bytes()
+        }
+    }
+
+    fn install(&self, store: &Path) -> Result<Vec<Installed>, Error> {
+        self.client.install(ROOT, store, |key| Ok(self.fetch(key)))
+    }
+}
+
+#[test]
+fn concurrent_publish_and_warm_verification() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("bin", "bin");
+    let cache = Cache::new(&bytes, &bytes);
+    let barrier = Barrier::new(2);
+    let install = || {
+        cache
+            .client
+            .install(ROOT, &store, |key| {
+                if key.starts_with("nar/") {
+                    barrier.wait();
+                }
+                Ok(cache.fetch(key))
+            })
+            .unwrap()
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(install);
+        assert_eq!(install(), other.join().unwrap());
+    });
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    let root = store.join(NAME);
+    let file = root.join("bin");
+    assert_eq!(fs::read(root.join("link")).unwrap(), b"data");
+    for path in [&file, &root] {
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o555);
+    }
+
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&file, b"edit").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+    let err = cache.install(&store).unwrap_err();
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+    assert_eq!(fs::read(file).unwrap(), b"edit");
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn uncompressed_file_roots_are_read_only_and_reused() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let mut cache = Cache::new(&bytes, &bytes);
+    // Fixed digest computed independently of the store's base32 implementation.
+    let hash = "1wqx8a5qs99r29xk5zqwq3gbm4f9ffq1g54wj3qwjckia6036l2m";
+    let sig = cache.info.lines().last().unwrap();
+    cache.info = format!(
+        "StorePath: {ROOT}\nNarHash: sha256:{hash}\nNarSize: 120\n\
+         FileSize: 120\nFileHash: sha256:{hash}\nCompression: none\n\
+         URL: nar/{hash}.nar\nSig: unknown:garbage\n{sig}\n"
+    );
+    cache.file = bytes;
+    let installed = cache.install(&store).unwrap();
+    assert_eq!(store.join(NAME).metadata().unwrap().mode() & 0o777, 0o444);
+    let again = cache
+        .client
+        .install(ROOT, &store, |key| {
+            assert!(key.ends_with(".narinfo"));
+            Ok(cache.info.as_bytes())
+        })
+        .unwrap();
+    assert_eq!(installed, again);
+}
+
+#[test]
+fn transport_and_signed_bytes_are_both_checked_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("bin", "bin");
+    let mut corrupt = Cache::new(&bytes, &bytes);
+    corrupt.file[0] ^= 1;
+    let mut extra = Cache::new(&bytes, &bytes);
+    extra.file.push(0);
+    for (cache, reason) in [
+        (corrupt, "SHA-256 mismatch"),
+        (extra, "size exceeded"),
+        (Cache::new(&bytes, &tree("bad", "bad")), "SHA-256 mismatch"),
+        (Cache::new(&bytes, &[0; 65536]), "size exceeded"),
+        (Cache::new(&bytes, b"short"), "size mismatch"),
+    ] {
+        assert!(
+            cache
+                .install(&store)
+                .unwrap_err()
+                .to_string()
+                .contains(reason)
+        );
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn even_signed_malformed_archives_never_escape_or_publish() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let mut padding = tree("bin", "bin");
+    padding[23] = 1;
+    let mut trailing = tree("bin", "bin");
+    trailing.push(0);
+    let mut deep = vec![];
+    for _ in 0..66 {
+        deep.extend(["(", "type", "directory", "entry", "(", "name", "d", "node"]);
+    }
+    for bytes in [
+        padding,
+        trailing,
+        u64::MAX.to_le_bytes().to_vec(),
+        nar(&deep),
+        tree("../escape", "bin"),
+        tree(".", "bin"),
+        tree("", "bin"),
+        tree("a/b", "bin"),
+        tree("link", "bin"),
+        tree("out-of-order", "bin"),
+        tree("bin", "/etc/passwd"),
+        tree("bin", "../escape"),
+        tree("bin", "bin/../escape"),
+        nar(&["(", "type", "regular", "contents", "data"]),
+    ] {
+        let cache = Cache::new(&bytes, &bytes);
+        assert!(cache.install(&store).is_err());
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn reject_nonprivate_store_and_preexisting_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("bin", "bin");
+    let cache = Cache::new(&bytes, &bytes);
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(cache.install(&store).is_err());
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = temp.path().join("alias");
+    symlink(&store, &alias).unwrap();
+    for path in [alias.clone(), alias.join(""), alias.join(".")] {
+        assert!(cache.install(&path).is_err(), "{}", path.display());
+    }
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    symlink(temp.path(), store.join(NAME)).unwrap();
+    assert!(cache.install(&store).is_err());
+    assert!(store.join(NAME).is_symlink());
+}
+
+#[test]
+fn reclaims_abandoned_read_only_stages_without_following_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    private_dir(&store).unwrap();
+    let other = store.join("other");
+    fs::create_dir(&other).unwrap();
+    let stage = store.join(format!("{STAGE_PREFIX}{}", "x".repeat(32)));
+    let nested = stage.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    symlink(&other, nested.join("link")).unwrap();
+    for path in [&other, &nested, &stage] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let active = try_lock_stage(&stage).unwrap().unwrap();
+    private_dir(&store).unwrap();
+    assert!(stage.exists());
+    drop(active);
+    private_dir(&store).unwrap();
+    assert!(!stage.exists());
+    assert_eq!(other.metadata().unwrap().mode() & 0o777, 0o555);
+}
+
+#[test]
+fn rejects_descendants_that_only_fit_under_a_short_stage_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let path_max = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    // The last directory would need exactly PATH_MAX bytes at its final
+    // location, leaving no space for the terminating NUL.
+    let mut left = path_max - store.join(NAME).as_os_str().len();
+    let mut names = Vec::new();
+    while left > 0 {
+        let component = left.min(240);
+        let component = if left == component + 1 {
+            component - 1
+        } else {
+            component
+        };
+        names.push("x".repeat(component - 1));
+        left -= component;
+    }
+    let mut tokens = vec!["(", "type", "directory"];
+    for name in &names {
+        tokens.extend(["entry", "(", "name", name, "node", "(", "type", "directory"]);
+    }
+    tokens.extend(std::iter::repeat_n(")", names.len() * 2 + 1));
+    let bytes = nar(&tokens);
+    let cache = Cache::new(&bytes, &bytes);
+    assert!(cache.install(&store).is_err());
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+}
+
+#[test]
+fn stalled_cleanup_does_not_block_an_unrelated_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    private_dir(&store).unwrap();
+    let busy = Stage::new(&store, NAME.len()).unwrap();
+    let abandoned = Stage::new(&store, NAME.len()).unwrap().dir.keep();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let installed = Cache::new(&bytes, &bytes).install(&store).unwrap();
+    assert_eq!(fs::read(&installed[0].path).unwrap(), b"data");
+    assert!(busy.dir.path().is_dir());
+    assert!(!abandoned.exists());
+}
+
+#[test]
+fn file_and_directory_stages_match_the_final_path_length() {
+    let store = tempfile::tempdir().unwrap();
+    for bytes in [
+        nar(&["(", "type", "regular", "contents", "data", ")"]),
+        nar(&["(", "type", "directory", ")"]),
+    ] {
+        for len in [34, 244] {
+            let (_stage, tree) =
+                nar::extract(bytes.as_slice(), store.path(), len, &mut vec![]).unwrap();
+            assert_eq!(
+                tree.as_os_str().len(),
+                store.path().as_os_str().len() + 1 + len
+            );
+        }
+    }
+}
+
+#[test]
+fn relative_store_returns_absolute_paths() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let relative = Path::new(dir.path().file_name().unwrap()).join("store");
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let installed = Cache::new(&bytes, &bytes).install(&relative).unwrap();
+    assert_eq!(
+        installed[0].path,
+        std::env::current_dir().unwrap().join(relative).join(NAME)
+    );
+}

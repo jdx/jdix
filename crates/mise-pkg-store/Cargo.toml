@@ -1,0 +1,18 @@
+[package]
+name = "mise-pkg-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Verify signed Nix binary cache closures and materialize private store objects"
+
+[dependencies]
+base64 = "0.23"
+ed25519-dalek = { version = "2", default-features = false }
+thiserror = "2"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+sha2 = "0.10"
+tempfile = "3"
+zstd = { version = "0.14", default-features = false }

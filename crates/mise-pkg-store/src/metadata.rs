@@ -1,0 +1,163 @@
+use crate::{Client, Compression, Error, Object};
+use base64::prelude::*;
+use ed25519_dalek::{Signature, VerifyingKey};
+use std::collections::HashMap;
+
+pub(crate) const PREFIX: &str = "/nix/store/";
+pub(crate) const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+
+pub(crate) fn path_hash(path: &str) -> Option<&str> {
+    let (hash, name) = path.strip_prefix(PREFIX)?.split_once('-')?;
+    (hash.len() == 32
+        && hash.bytes().all(|b| ALPHABET.contains(&b))
+        && (1..=211).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && !name.starts_with(".-")
+        && !name.starts_with("..-")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)))
+    .then_some(hash)
+}
+
+fn digest(hash: &str) -> bool {
+    hash.len() == 52
+        && matches!(hash.as_bytes()[0], b'0' | b'1')
+        && hash.bytes().all(|b| ALPHABET.contains(&b))
+}
+
+impl Client {
+    /// Use a trusted key in `name:base64` form, supplied independently of the cache.
+    pub fn new(public_key: &str) -> Result<Self, Error> {
+        let (name, encoded) = public_key.split_once(':').ok_or(Error::InvalidKey)?;
+        let bytes = BASE64_STANDARD
+            .decode(encoded)
+            .map_err(|_| Error::InvalidKey)?;
+        let key = VerifyingKey::from_bytes(&bytes.try_into().map_err(|_| Error::InvalidKey)?)
+            .map_err(|_| Error::InvalidKey)?;
+        if name.is_empty() || key.is_weak() {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self {
+            name: name.into(),
+            key,
+        })
+    }
+
+    fn verifies(&self, fingerprint: &str, sig: &str) -> bool {
+        let Some((name, encoded)) = sig.split_once(':') else {
+            return false;
+        };
+        name == self.name
+            && BASE64_STANDARD
+                .decode(encoded)
+                .ok()
+                .and_then(|bytes| Signature::from_slice(&bytes).ok())
+                .is_some_and(|signature| {
+                    self.key
+                        .verify_strict(fingerprint.as_bytes(), &signature)
+                        .is_ok()
+                })
+    }
+
+    pub(crate) fn parse(&self, path: &str, text: &str) -> Result<Object, &'static str> {
+        let mut fields = HashMap::new();
+        let mut signatures = Vec::new();
+        for line in text.lines() {
+            let (key, value) = line.split_once(": ").ok_or("malformed narinfo")?;
+            if key == "Sig" {
+                if signatures.len() >= 16 {
+                    return Err("too many signatures");
+                }
+                signatures.push(value);
+            } else if fields.insert(key, value).is_some() {
+                return Err("duplicate narinfo field");
+            }
+        }
+        let field = |key| fields.get(key).copied().ok_or("missing narinfo field");
+        if field("StorePath")? != path {
+            return Err("store path mismatch");
+        }
+        let hash = |key| {
+            let value = field(key)?;
+            if !value.strip_prefix("sha256:").is_some_and(digest) {
+                return Err("expected a SHA-256 hash in Nix base32");
+            }
+            Ok(value.to_owned())
+        };
+        let size = |key| {
+            let value = field(key)?;
+            let size = value.parse::<u64>().map_err(|_| "invalid size")?;
+            if !(1..=1 << 30).contains(&size) || size.to_string() != value {
+                return Err("invalid or excessive size");
+            }
+            Ok(size)
+        };
+        let nar_hash = hash("NarHash")?;
+        let nar_size = size("NarSize")?;
+        let mut references = Vec::new();
+        for name in fields
+            .get("References")
+            .copied()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+        {
+            let reference = format!("{PREFIX}{name}");
+            path_hash(&reference).ok_or("invalid reference")?;
+            references.push(reference);
+        }
+        references.sort_unstable();
+        if references.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("duplicate reference");
+        }
+        let fingerprint = format!("1;{path};{nar_hash};{nar_size};{}", references.join(","));
+        if !signatures
+            .iter()
+            .any(|sig| self.verifies(&fingerprint, sig))
+        {
+            return Err("no valid trusted signature");
+        }
+
+        // Transport fields are unsigned. Never hand arbitrary URLs to the caller.
+        let (compression, suffix) = match field("Compression")? {
+            "zstd" => (Compression::Zstd, ".nar.zst"),
+            "none" => (Compression::None, ".nar"),
+            _ => return Err("unsupported compression"),
+        };
+        let url = field("URL")?;
+        if !url
+            .strip_prefix("nar/")
+            .and_then(|s| s.strip_suffix(suffix))
+            .is_some_and(digest)
+        {
+            return Err("invalid archive URL");
+        }
+        Ok(Object {
+            store_path: path.into(),
+            nar_hash,
+            nar_size,
+            references,
+            url: url.into(),
+            compression,
+            file_hash: hash("FileHash")?,
+            file_size: size("FileSize")?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leading_periods_are_allowed_except_for_reserved_names() {
+        let valid =
+            |name| path_hash(&format!("{PREFIX}00000000000000000000000000000000-{name}")).is_some();
+        for name in [".foo", "..foo", "...", ".config-1"] {
+            assert!(valid(name));
+        }
+        for name in [".", "..", ".-foo", "..-foo", "../nested"] {
+            assert!(!valid(name));
+        }
+    }
+}

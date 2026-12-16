@@ -1,0 +1,137 @@
+//! Verify a Nix binary cache closure rooted at an exact, independently pinned store path.
+//!
+//! The caller provides a reader for each relative cache key. For HTTPS, keep requests
+//! (including redirects) on a trusted origin and set timeouts. Signatures authenticate
+//! the store path, NAR digest and size, and references. Callers must independently
+//! pin the package-to-path mapping. A transport may change compression or mirrors
+//! without changing any of the signed fields.
+//!
+//! This client accepts zstd and uncompressed archives with SHA-256 hashes. The
+//! Linux and macOS installer stages unmodified files under the private store and
+//! leaves all embedded Nix paths intact.
+//!
+//! ```no_run
+//! use mise_pkg_store::Client;
+//! use std::{fs::File, path::Path};
+//! # fn example(root: &str, cache: &Path, private_store: &Path) -> Result<(), mise_pkg_store::Error> {
+//! let client = Client::default();
+//! let fetch = |key: &str| File::open(cache.join(key));
+//! let objects = client.resolve(root, fetch)?;
+//! assert_eq!(objects[0].store_path, root);
+//! // install also resolves the closure, so the preceding inspection is optional.
+//! # #[cfg(any(target_os = "linux", target_os = "macos"))]
+//! let installed = client.install(root, private_store, fetch)?;
+//! # Ok(())
+//! # }
+//! ```
+#![forbid(unsafe_code)]
+
+mod metadata;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod store;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use store::Installed;
+
+use ed25519_dalek::VerifyingKey;
+use std::collections::{HashSet, VecDeque};
+use std::io::{self, Read};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid binary cache key")]
+    InvalidKey,
+    #[error("invalid store path")]
+    InvalidPath,
+    #[error("cache request {key} failed: {source}")]
+    Fetch { key: String, source: io::Error },
+    #[error("{path}: {reason}")]
+    Metadata { path: String, reason: &'static str },
+    #[error("binary cache closure exceeds limits")]
+    Limit,
+    #[error("private store {path}: {source}")]
+    Store { path: String, source: io::Error },
+}
+
+/// Upstream identity and transfer information. Only the path, NAR hash, NAR
+/// size and references are signed. Hashes use Nix base32 with a sha256: prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    pub store_path: String,
+    pub nar_hash: String,
+    pub nar_size: u64,
+    /// Full store paths in fingerprint order, including self references.
+    pub references: Vec<String>,
+    pub url: String,
+    pub compression: Compression,
+    pub file_hash: String,
+    pub file_size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    Zstd,
+    None,
+}
+
+/// A single named Ed25519 trust anchor. Defaults to cache.nixos.org-1.
+pub struct Client {
+    name: String,
+    key: VerifyingKey,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self::new("cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=")
+            .expect("built-in cache signing key")
+    }
+}
+
+impl Client {
+    /// Verify every reachable narinfo once, returning the root first in breadth-first
+    /// order. The graph may contain cycles. Limits are 4096 paths, 64 KiB per
+    /// narinfo and 16 MiB of metadata. Transfer and NAR sizes each have a
+    /// 1 GiB limit per object and a 16 GiB limit per closure.
+    pub fn resolve<R: Read>(
+        &self,
+        root: &str,
+        mut fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Vec<Object>, Error> {
+        const MAX_INFO: u64 = 64 * 1024;
+        let mut pending = VecDeque::from([root.to_owned()]);
+        let mut seen = HashSet::from([root.to_owned()]);
+        let mut objects = Vec::new();
+        let mut metadata_size = 0;
+        let mut file_size = 0;
+        let mut nar_size = 0;
+        while let Some(path) = pending.pop_front() {
+            let hash = metadata::path_hash(&path).ok_or(Error::InvalidPath)?;
+            let key = format!("{hash}.narinfo");
+            let mut text = String::new();
+            fetch(&key)
+                .and_then(|r| r.take(MAX_INFO + 1).read_to_string(&mut text))
+                .map_err(|source| Error::Fetch { key, source })?;
+            metadata_size += text.len();
+            if text.len() as u64 > MAX_INFO || metadata_size > 16 << 20 {
+                return Err(Error::Limit);
+            }
+            let object = self
+                .parse(&path, &text)
+                .map_err(|reason| Error::Metadata { path, reason })?;
+            file_size += object.file_size;
+            nar_size += object.nar_size;
+            if file_size > 16_u64 << 30 || nar_size > 16_u64 << 30 {
+                return Err(Error::Limit);
+            }
+            for reference in &object.references {
+                if seen.insert(reference.clone()) {
+                    if seen.len() > 4096 {
+                        return Err(Error::Limit);
+                    }
+                    pending.push_back(reference.clone());
+                }
+            }
+            objects.push(object);
+        }
+        Ok(objects)
+    }
+}
