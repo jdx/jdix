@@ -7,6 +7,10 @@
 //! Activation itself never runs a command or changes the process environment.
 #![forbid(unsafe_code)]
 
+mod outputs;
+
+pub use outputs::from_output_roots;
+
 use mise_pkg_core::PackageEnvironment;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
@@ -101,6 +105,37 @@ pub fn build_flags(packages: &[PackageEnvironment]) -> io::Result<BuildFlags> {
         cppflags: flags("-I", directories(packages, |p| &p.include_dirs)?),
         ldflags: flags("-L", directories(packages, |p| &p.library_dirs)?),
     })
+}
+
+/// Opt in to embedding absolute runtime library paths in a local executable.
+///
+/// Pass these arguments only to the final Unix compiler driver link command.
+/// The installed outputs must stay in place for the lifetime of the executable.
+/// Separate linker arguments preserve spaces and commas in directory names.
+/// Reject paths that could add search entries or expand dynamic loader tokens.
+#[cfg(unix)]
+pub fn rpath_args(packages: &[PackageEnvironment]) -> io::Result<Vec<OsString>> {
+    let mut args = Vec::new();
+    for path in unique(directories(packages, |p| &p.runtime_dirs)?) {
+        if path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|b| matches!(b, b':' | b'$'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("ambiguous runtime library directory {path:?}"),
+            ));
+        }
+        args.extend([
+            OsString::from("-Xlinker"),
+            OsString::from("-rpath"),
+            OsString::from("-Xlinker"),
+            path.as_os_str().to_owned(),
+        ]);
+    }
+    Ok(args)
 }
 
 fn directories(

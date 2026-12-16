@@ -1168,6 +1168,7 @@ name = "mise-pkg-env"
 version = "0.0.1"
 dependencies = [
  "mise-pkg-core",
+ "tempfile",
 ]
 
 [[package]]
