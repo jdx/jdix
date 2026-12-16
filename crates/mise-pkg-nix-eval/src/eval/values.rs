@@ -1,0 +1,109 @@
+use super::{Eval, Fields, Head, Thunk};
+use crate::{Error, Result, Value};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+impl<'a> Eval<'a> {
+    pub(super) fn input_set(
+        &mut self,
+        input: &'a BTreeMap<String, Value>,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        if depth >= 64 {
+            return Err(Error::Limit);
+        }
+        let mut fields = Fields::new();
+        for (name, value) in input {
+            self.charge(128 + name.len())?;
+            let head = self.input(value, depth + 1)?;
+            fields.push((name.as_str().into(), self.push(Thunk::Done(head))));
+        }
+        Ok(Head::Set(Rc::new(fields)))
+    }
+
+    fn input(&mut self, value: &'a Value, depth: usize) -> Result<Head<'a>> {
+        if depth >= 64 {
+            return Err(Error::Limit);
+        }
+        Ok(match value {
+            Value::Int(n) => Head::Int(*n),
+            Value::Bool(b) => Head::Bool(*b),
+            Value::Null => Head::Null,
+            Value::String(s) => {
+                self.charge(s.len())?;
+                Head::String(s.as_str().into())
+            }
+            Value::Attrs(set) => self.input_set(set, depth)?,
+            Value::List(items) => {
+                let mut ids = Vec::new();
+                for item in items {
+                    self.charge(128)?;
+                    let head = self.input(item, depth + 1)?;
+                    ids.push(self.push(Thunk::Done(head)));
+                }
+                Head::List(Rc::new(ids))
+            }
+        })
+    }
+
+    pub(super) fn materialize(
+        &mut self,
+        head: Head<'a>,
+        ancestors: &mut Vec<Head<'a>>,
+    ) -> Result<Value> {
+        let depth = ancestors.len();
+        if depth >= 64 {
+            return Err(Error::Limit);
+        }
+        match head {
+            Head::Null => Ok(Value::Null),
+            Head::Bool(b) => Ok(Value::Bool(b)),
+            Head::Int(n) => Ok(Value::Int(n)),
+            Head::String(s) => {
+                self.charge(s.len())?;
+                Ok(Value::String(s.to_string()))
+            }
+            Head::List(items) => {
+                if ancestors
+                    .iter()
+                    .any(|value| matches!(value, Head::List(parent) if Rc::ptr_eq(parent, &items)))
+                {
+                    return Err(Error::Recursion);
+                }
+                ancestors.push(Head::List(items.clone()));
+                let mut result = Vec::new();
+                for &id in items.iter() {
+                    self.charge(128)?;
+                    let value = self.force(id, depth)?;
+                    result.push(self.materialize(value, ancestors)?);
+                }
+                ancestors.pop();
+                Ok(Value::List(result))
+            }
+            Head::Set(fields) => {
+                // A productive cycle can be selected through, but cannot be
+                // represented by a finite Value. Sharing across siblings is fine.
+                if ancestors
+                    .iter()
+                    .any(|value| matches!(value, Head::Set(parent) if Rc::ptr_eq(parent, &fields)))
+                {
+                    return Err(Error::Recursion);
+                }
+                ancestors.push(Head::Set(fields.clone()));
+                let mut result = BTreeMap::new();
+                for (name, id) in fields.iter() {
+                    self.charge(128 + name.len())?;
+                    let value = self.force(*id, depth)?;
+                    result.insert(name.to_string(), self.materialize(value, ancestors)?);
+                }
+                ancestors.pop();
+                Ok(Value::Attrs(result))
+            }
+            Head::Builtins => Err(Error::Unsupported("builtins attribute set")),
+            Head::Recipe(_) => Err(Error::Unsupported("nested derivation")),
+            Head::Closure(..) | Head::Primitive(_) => {
+                Err(Error::Type("plain data, found function"))
+            }
+        }
+    }
+}
