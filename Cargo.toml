@@ -1,0 +1,8 @@
+[package]
+name = "mise-nix"
+version = "0.0.1"
+edition = "2024"
+description = "Nix binary cache utilities for mise-nix"
+license = "MIT"
+repository = "https://github.com/jdx/mise-nix"
+include = ["src/**", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
