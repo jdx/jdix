@@ -273,7 +273,11 @@ fn rejects_wrong_keg_and_trailing_gzip_data_without_leaving_a_stage() {
                 .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
                 .is_err()
         );
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let remaining: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(remaining, [".mise-pkg-brew.lock"]);
     }
 }
 
@@ -332,4 +336,22 @@ fn retry_reclaims_only_marked_stages() {
         .unwrap();
     assert!(!interrupted.exists());
     assert!(unrelated.join("keep").is_file());
+}
+
+#[test]
+fn refuses_a_symlink_in_place_of_the_lock() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let other = dir.path().join("other");
+    fs::write(&other, b"preserve").unwrap();
+    std::os::unix::fs::symlink(&other, dir.path().join(".mise-pkg-brew.lock")).unwrap();
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &[], "2.39");
+    assert!(
+        bottle(&archive, &manifest)
+            .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+            .is_err()
+    );
+    assert!(!prefix.exists());
+    assert_eq!(fs::read(&other).unwrap(), b"preserve");
 }

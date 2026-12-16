@@ -10,6 +10,7 @@ mod archive;
 mod elf;
 mod manifest;
 
+const LOCK: &str = ".mise-pkg-brew.lock";
 const STAGE: &str = ".mise-pkg-brew-stage-";
 const MARKER: &str = ".mise-pkg-brew-owner";
 
@@ -24,7 +25,21 @@ fn lock_parent(parent: &Path) -> io::Result<fs::File> {
     if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
         return Err(invalid("expected a private, user-owned parent directory"));
     }
-    directory.lock()?;
+    // Exclusive locks on NFS require a writable descriptor. Never unlink
+    // the lock file, since a waiting publisher may already have it open.
+    let flags =
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let lock = fs::File::from(rustix::fs::openat(
+        &directory,
+        LOCK,
+        flags,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let meta = lock.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(invalid("expected a private lock file"));
+    }
+    lock.lock()?;
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -43,10 +58,31 @@ fn lock_parent(parent: &Path) -> io::Result<fs::File> {
             .is_ok_and(|m| m.is_file() && m.len() == 16)
             && fs::read(marker)? == suffix
         {
-            fs::remove_dir_all(entry.path())?;
+            cleanup(&entry.path())?;
         }
     }
-    Ok(directory)
+    Ok(lock)
+}
+
+// Preserve the marker across interrupted cleanup so the next attempt can
+// distinguish an abandoned payload from unrelated files in the same parent.
+fn cleanup(stage: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(stage.join("payload")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::remove_file(stage.join(MARKER))?;
+    fs::remove_dir(stage)
+}
+
+struct Stage(PathBuf);
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        // After publication, a cleanup failure must not report a failed install.
+        let _ = cleanup(&self.0);
+    }
 }
 
 /// Local, relocated output. Only the caller's original bottle and manifest
@@ -71,7 +107,7 @@ impl Bottle {
     /// simple sibling links and supported pkg-config/ELF edits are accepted.
     ///
     /// Supply a new absolute prefix under a trusted, private user-owned directory.
-    /// The parent reserves names starting with `.mise-pkg-brew-stage-`.
+    /// The parent reserves the `.mise-pkg-brew` namespace for locks and stages.
     /// Calls sharing it serialize to reclaim interrupted stages on retry.
     /// A successful call publishes the complete prefix in one no-replace rename.
     /// Existing paths are never reused. No Brew commands or hooks run.
@@ -107,7 +143,7 @@ impl Bottle {
             .file_name()
             .unwrap()
             .as_encoded_bytes()
-            .starts_with(STAGE.as_bytes())
+            .starts_with(b".mise-pkg-brew")
         {
             return Err(invalid("reserved staging name"));
         }
@@ -118,7 +154,8 @@ impl Bottle {
             .tempdir_in(parent)?;
         let suffix = &stage.path().file_name().unwrap().as_encoded_bytes()[STAGE.len()..];
         fs::write(stage.path().join(MARKER), suffix)?;
-        let payload = stage.path().join("payload");
+        let stage = Stage(stage.keep());
+        let payload = stage.0.join("payload");
         fs::create_dir(&payload)?;
         let cellar = payload.join("Cellar");
         fs::create_dir(&cellar)?;
