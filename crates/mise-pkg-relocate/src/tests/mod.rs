@@ -1,5 +1,6 @@
 mod compact;
 mod support;
+mod universal;
 
 use crate::{Report, StoreObject, TRANSFORM_VERSION, binary, paths::Paths, relocate};
 use std::fs;
@@ -353,6 +354,18 @@ fn macho_load_paths_are_rewritten_and_require_signing() {
 #[cfg(target_os = "macos")]
 #[test]
 fn signs_a_real_macho_with_an_embedded_rpath() {
+    check_signed_rpath(&[]);
+    check_signed_rpath(&[
+        "-arch",
+        "arm64",
+        "-arch",
+        "x86_64",
+        "-mmacosx-version-min=11.0",
+    ]);
+}
+
+#[cfg(target_os = "macos")]
+fn check_signed_rpath(arch_flags: &[&str]) {
     use std::process::Command;
     let objects = jq();
     let source = private();
@@ -362,6 +375,7 @@ fn signs_a_real_macho_with_an_embedded_rpath() {
     let binary = input(source.path(), &objects[0]);
     assert!(
         Command::new("/usr/bin/cc")
+            .args(arch_flags)
             .arg(&file)
             .arg("-o")
             .arg(&binary)

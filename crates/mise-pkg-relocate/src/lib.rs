@@ -15,7 +15,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 2;
+pub const TRANSFORM_VERSION: u32 = 3;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,8 +64,11 @@ pub struct Report {
 /// names can change with closure membership. Use the full source identities
 /// in the report for comparisons.
 ///
-/// This version handles UTF-8 text, little-endian ELF64 and thin little-endian
-/// Mach-O 64 (with ad hoc signing on macOS). Files are limited to 256 MiB.
+/// This version handles UTF-8 text, little-endian ELF64 and little-endian
+/// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
+/// universal executables, dylibs and bundles must have identical entitlement
+/// blobs in both slices. Changed Mach-O files require ad hoc signing on macOS.
+/// Files are limited to 256 MiB.
 /// Unrecognized binaries without store references are copied unchanged.
 ///
 /// [ErrorKind::Unsupported] indicates a relocation limitation. Invalid inputs,
