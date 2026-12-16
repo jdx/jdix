@@ -75,7 +75,7 @@ fn planning_is_inert_and_binds_the_pins_selection_and_receipt() {
     selection.package = "missing";
     assert!(matches!(
         f.plan(&selection, EXE),
-        Err(BuildError::Evaluation(_))
+        Err(BuildError::Invalid(_))
     ));
     let mut flake = f.flake();
     flake.source_sha256[0] ^= 1;
@@ -117,7 +117,7 @@ fn rejects_unsupported_packages_and_unbound_paths() {
     f.source = original.replace("inherit system;", "inherit system; PATH = \"\";");
     assert!(matches!(
         f.plan(&f.flake(), EXE),
-        Err(BuildError::Evaluation(_))
+        Err(BuildError::Unsupported(_))
     ));
     f.source = original.replace("40 + 2", "/nix/store/unbound");
     assert!(f.plan(&f.flake(), EXE).is_err());
@@ -126,10 +126,7 @@ fn rejects_unsupported_packages_and_unbound_paths() {
     let mut flake = f.flake();
     flake.lock = "{}";
     flake.lock_sha256 = Sha256::digest("{}").into();
-    assert!(matches!(
-        f.plan(&flake, EXE),
-        Err(BuildError::Evaluation(_))
-    ));
+    assert!(matches!(f.plan(&flake, EXE), Err(BuildError::Invalid(_))));
     let path = f.input.path.join("bin/sh");
     fs::remove_file(&path).unwrap();
     symlink("/bin/sh", path).unwrap();

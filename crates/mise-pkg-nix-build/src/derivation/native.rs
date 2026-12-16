@@ -51,7 +51,11 @@ impl BuildPlan {
             flake.lock,
             &host_system(),
             flake.package,
-        )?;
+        )
+        .map_err(|err| match err {
+            mise_pkg_nix_eval::Error::Unsupported(feature) => Unsupported(feature.into()),
+            other => Invalid(format!("native package evaluation: {other}")),
+        })?;
         if package.args.iter().any(|arg| arg.contains(STORE)) {
             return Err(Unsupported("store reference in native argument".into()));
         }

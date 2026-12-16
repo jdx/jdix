@@ -35,8 +35,6 @@ use std::process::{Command, ExitStatus, Stdio};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    #[error("native package evaluation: {0}")]
-    Evaluation(#[from] mise_pkg_nix_eval::Error),
     #[error("invalid or unsupported derivation JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("unsupported derivation: {0}")]
