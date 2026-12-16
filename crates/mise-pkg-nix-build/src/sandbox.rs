@@ -54,6 +54,7 @@ mod tests {
             isolated: true,
             directory: "/private/build".into(),
             builder: "/private/tool/bin/build".into(),
+            builder_sha256: None,
             args: vec!["--bind".into(), "two words".into()],
             env: Default::default(),
             inputs: vec!["/private/tool".into()],

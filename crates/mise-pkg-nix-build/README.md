@@ -8,6 +8,29 @@ On Linux, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pk
 
 Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. The executor rejects structured attributes, dynamic inputs, fixed-output or content-addressed builds, multiple outputs and custom sandbox policies.
 
+## Build a self-contained locked flake on Linux
+
+`BuildPlan::from_locked_flake` evaluates one package with the native evaluator. It reads the supplied strings in memory and never invokes Nix. The v7 lock must contain just the empty root. Pin both files independently because the lock does not authenticate the root source. The supported package has `name`, the host `system`, an approved `builder` and optional string `args`. Additional derivation attributes, external flake inputs and literal `/nix/store/` references in arguments are unsupported.
+
+Supply the original executable path and a trusted SHA-256 digest of the relocated executable. Use `StagedInput::from_relocation(Input::Source(store_name), original_store_path, &report)` with the bare object name, its full original store path and its verified closure. Only this source object and its closure are mounted as inputs. The caller authenticates that mapping and keeps the private store exclusively held and immutable throughout the build.
+
+```rust
+use mise_pkg_nix_build::{BuildPlan, LockedFlake, StagedBuilder};
+
+let flake = LockedFlake { source, source_sha256, lock, lock_sha256, package: "default" };
+let builder = StagedBuilder { executable, executable_sha256, input: &staged };
+let plan = BuildPlan::from_locked_flake(&flake, &store, &builder)?;
+let output = plan.execute_trusted()?;
+```
+
+Planning checks the file pins, selects the package, and checks the builder's path and digest. Only the explicit execution call starts the builder. It rechecks the executable and requires Bubblewrap. The private recipe ID includes both file pins, the package selection and evaluated attributes, the builder digest, staging receipt and store location.
+
+The offline test uses a trusted static shell supplied via `MISE_PKG_TEST_STATIC_SH`. It checks the sandbox environment and writes `42` to the private output.
+
+```sh
+cargo test --offline --locked -p mise-pkg-nix-build --test native -- --include-ignored
+```
+
 ## Build a local graph on Linux
 
 Pass a trusted v4 JSON document containing the root and exactly the derivations to build locally. Use the bare `.drv` key for the root. Supply each external output and source once as a verified `StagedInput`. The graph executor needs no Nix executable. It requires the same Bubblewrap isolation as a runtime plan.

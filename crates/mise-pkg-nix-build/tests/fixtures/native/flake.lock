@@ -1,0 +1,9 @@
+{
+  "version": 7,
+  "root": "root",
+  "nodes": {
+    "root": {
+      "inputs": {}
+    }
+  }
+}
