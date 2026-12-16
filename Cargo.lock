@@ -1096,6 +1096,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mise-pkg-compat"
+version = "0.0.1"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "mise-pkg-conda"
 version = "0.0.1"
 dependencies = [

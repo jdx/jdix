@@ -1,0 +1,57 @@
+//! Local compatibility probes for staged package trees. See README.md for limits.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::run;
+
+/// All paths refer to the sandbox. Use only public test arguments and data.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Case {
+    pub program: String,
+    pub args: Vec<String>,
+    pub stdout: Vec<u8>,
+    /// Exact set of executable file mappings, including libc.
+    pub libraries: BTreeSet<String>,
+    /// Expected successful descendant execs, including duplicates, in any order.
+    pub children: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Key {
+    pub schema: u32,
+    pub artifact_sha256: String,
+    pub tree_sha256: String,
+    pub host: String,
+    pub relocation_version: String,
+    pub case: Case,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    Exit,
+    Stdout,
+    Libraries,
+    Children,
+    ChildExit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub key: Key,
+    pub artifact_bytes: u64,
+    pub tree_bytes: u64,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    /// Wall time including tracing and sandbox startup, excluding hashing.
+    pub elapsed_us: u64,
+    pub exit_code: Option<i32>,
+    pub libraries: BTreeSet<String>,
+    pub children: Vec<String>,
+    /// Empty only when all expectations matched.
+    pub failures: Vec<Failure>,
+}
