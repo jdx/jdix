@@ -44,6 +44,12 @@ fn nested_shared_values_have_identity_but_top_level_functions_do_not() {
         "let f = x: x; in f != f",
         "let f = x: x; in [f] == [f]",
         "with { f = x: x; }; [f] != [f]",
+        // Nix 2.35.2 and 2.36.0 keep dynamic references distinct even after
+        // demanding the scope. The global map binding has lexical identity.
+        "with { f = x: x; }; if f true then [f] != [f] else false",
+        "with { f = x: x; }; if f true then { a = f; } != { a = f; } else false",
+        "with builtins; if length [] == 0 then [length] != [length] else false",
+        "with builtins; [map] == [map]",
         "with { f = x: x; }; let g = f; in [g] == [g]",
         "with { f = x: x; }; let g = f; in [g] != [f]",
         "let f = x: x; in [f] != [(if true then f else f)]",
