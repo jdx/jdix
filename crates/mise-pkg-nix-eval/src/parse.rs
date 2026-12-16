@@ -2,7 +2,8 @@ mod strings;
 
 use self::strings::Quote;
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 pub(crate) enum Name {
     Static(String),
@@ -50,6 +51,13 @@ pub(crate) enum Expr {
         fallback: Option<Box<Expr>>,
     },
     Update(Vec<Expr>),
+    With(Box<Expr>, Box<Expr>),
+    Equal {
+        left: Box<Expr>,
+        right: Box<Expr>,
+        negate: bool,
+        order: Rc<HashMap<String, usize>>,
+    },
     Lambda(Param, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     Add(Vec<Expr>),
@@ -61,7 +69,20 @@ pub(crate) fn parse(source: &str) -> Result<Expr> {
         return Err(Error::Limit);
     }
     let tokens = tokenize(source)?;
-    let mut parser = Parser { tokens: &tokens };
+    // Set equality can stop before forcing later fields. Preserve the first
+    // appearance of identifier tokens, including names from enclosing scopes.
+    let mut order = HashMap::new();
+    if tokens.iter().any(|t| matches!(t.text, "==" | "!=")) {
+        for token in &tokens {
+            if identifier(token.text) {
+                order.entry(token.text.to_owned()).or_insert(token.offset);
+            }
+        }
+    }
+    let mut parser = Parser {
+        tokens: &tokens,
+        order: Rc::new(order),
+    };
     let expr = parser.expression(0)?;
     parser.expect("", "end of expression")?;
     Ok(expr)
@@ -165,7 +186,8 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
             b'.' if rest.starts_with("./") || rest.starts_with("../") => {
                 return Err(Error::Unsupported("paths"));
             }
-            b'=' if rest.starts_with("==") => return Err(Error::Unsupported("equality")),
+            b'=' if rest.starts_with("==") => 2,
+            b'!' if rest.starts_with("!=") => 2,
             b'+' if rest.starts_with("++") => 2,
             b'/' if rest.starts_with("//") => 2,
             b'?' => 1,
@@ -195,6 +217,7 @@ fn identifier(text: &str) -> bool {
 }
 
 struct Parser<'a> {
+    order: Rc<HashMap<String, usize>>,
     tokens: &'a [Token<'a>],
 }
 
@@ -236,6 +259,14 @@ impl<'a> Parser<'a> {
         if depth >= 64 {
             return Err(Error::Limit);
         }
+        if self.eat("with") {
+            let source = self.expression(depth + 1)?;
+            self.expect(";", "semicolon after with scope")?;
+            return Ok(Expr::With(
+                Box::new(source),
+                Box::new(self.expression(depth + 1)?),
+            ));
+        }
         if self.eat("let") {
             if self.peek(0) == "{" {
                 return Err(Error::Unsupported("legacy let expression"));
@@ -268,6 +299,22 @@ impl<'a> Parser<'a> {
             let pattern = self.pattern(depth)?;
             return Ok(Expr::Lambda(pattern, Box::new(self.expression(depth + 1)?)));
         }
+        // Equality is non-associative and has lower precedence than //.
+        let left = self.update(depth)?;
+        if !matches!(self.peek(0), "==" | "!=") {
+            return Ok(left);
+        }
+        let negate = self.take() == "!=";
+        let right = self.update(depth)?;
+        Ok(Expr::Equal {
+            left: Box::new(left),
+            right: Box::new(right),
+            negate,
+            order: self.order.clone(),
+        })
+    }
+
+    fn update(&mut self, depth: usize) -> Result<Expr> {
         let first = self.add(depth)?;
         if !self.eat("//") {
             return Ok(first);
@@ -395,7 +442,7 @@ impl<'a> Parser<'a> {
                     fields: self.bindings("}", depth)?,
                 }
             }
-            "with" | "assert" => return Err(Error::Unsupported("with or assert")),
+            "assert" => return Err(Error::Unsupported("assert")),
             name if identifier(name) => Expr::Var(self.take().to_owned()),
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,

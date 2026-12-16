@@ -1,4 +1,5 @@
 mod builtins;
+mod equality;
 mod validate;
 mod values;
 
@@ -22,6 +23,7 @@ type Env<'a> = Rc<Scope<'a>>;
 #[derive(Default)]
 struct Scope<'a> {
     parent: Option<Env<'a>>,
+    with_source: Option<Id>,
     fields: Rc<Fields<'a>>,
 }
 
@@ -29,6 +31,7 @@ impl<'a> Scope<'a> {
     fn extend(self: &Rc<Self>, fields: Rc<Fields<'a>>) -> Env<'a> {
         Rc::new(Self {
             parent: Some(self.clone()),
+            with_source: None,
             fields,
         })
     }
@@ -39,7 +42,10 @@ enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
     Inherited(Id, &'a str),
     Mapped { function: Id, argument: Id },
-    UnavailableSelf,
+    // A forced variable alias points directly at the memoized target. Nested
+    // equality distinguishes a shared value from two equivalent expressions.
+    Alias(Id),
+    Unsupported(&'static str),
     Busy,
     Done(Head<'a>),
 }
@@ -69,8 +75,8 @@ pub(crate) fn run(
     inputs: Option<&BTreeMap<String, Value>>,
     path: &[&str],
 ) -> Result<Value> {
-    let mut eval = Eval::new(expr, false)?;
-    let mut head = eval.evaluate(expr, &Env::default(), 0)?;
+    let (mut eval, globals) = Eval::new(expr, false)?;
+    let mut head = eval.evaluate(expr, &globals, 0)?;
     if let Some(inputs) = inputs {
         let outputs = eval.select(head, "outputs", 0)?;
         let args = eval.input_set(inputs, 0)?;
@@ -84,11 +90,11 @@ pub(crate) fn run(
 }
 
 pub(crate) fn package(expr: &Expr, system: &str, name: &str) -> Result<Value> {
-    let mut eval = Eval::new(expr, true)?;
-    let root = eval.evaluate(expr, &Env::default(), 0)?;
+    let (mut eval, globals) = Eval::new(expr, true)?;
+    let root = eval.evaluate(expr, &globals, 0)?;
     let outputs = eval.select(root, "outputs", 0)?;
     // Root-only flakes can bind self, but reading it needs the recursive graph.
-    let this = eval.push(Thunk::UnavailableSelf);
+    let this = eval.push(Thunk::Unsupported("recursive flake self"));
     let args = eval.push(Thunk::Done(Head::Set(Rc::new(vec![("self".into(), this)]))));
     let mut result = eval.apply(outputs, args, 0)?;
     for component in ["packages", system, name] {
@@ -102,13 +108,44 @@ pub(crate) fn package(expr: &Expr, system: &str, name: &str) -> Result<Value> {
 }
 
 impl<'a> Eval<'a> {
-    fn new(expr: &Expr, planning: bool) -> Result<Self> {
-        validate(expr, &mut Vec::new())?;
-        Ok(Self {
+    fn new(expr: &Expr, planning: bool) -> Result<(Self, Env<'a>)> {
+        // Globals are lexical bindings too. They take precedence over with.
+        let mut eval = Self {
             heap: Vec::new(),
             budget: 8 * 1024 * 1024,
             planning,
-        })
+        };
+        let globals = BTreeMap::from([
+            ("builtins", Thunk::Done(Head::Builtins)),
+            (
+                "derivation",
+                if planning {
+                    Thunk::Done(Head::Primitive(Primitive::Derivation))
+                } else {
+                    Thunk::Unsupported("built-in")
+                },
+            ),
+            ("false", Thunk::Done(Head::Bool(false))),
+            ("import", Thunk::Unsupported("built-in")),
+            ("map", Thunk::Done(Head::Primitive(Primitive::Map(None)))),
+            ("null", Thunk::Done(Head::Null)),
+            ("throw", Thunk::Done(Head::Primitive(Primitive::Throw))),
+            (
+                "toString",
+                Thunk::Done(Head::Primitive(Primitive::ToString)),
+            ),
+            ("true", Thunk::Done(Head::Bool(true))),
+        ]);
+        validate(expr, &mut vec![globals.keys().copied().collect()])?;
+        let fields = globals
+            .into_iter()
+            .map(|(name, thunk)| (name.into(), eval.push(thunk)))
+            .collect();
+        let scope = Rc::new(Scope {
+            fields: Rc::new(fields),
+            ..Scope::default()
+        });
+        Ok((eval, scope))
     }
 
     // Bound work, including expansion of shared subtrees and repeated concatenation.
@@ -143,11 +180,66 @@ impl<'a> Eval<'a> {
         id
     }
 
+    fn lexical(&mut self, name: &str, env: &Env<'a>) -> Result<Option<Id>> {
+        let frames = std::iter::successors(Some(env.as_ref()), |scope| scope.parent.as_deref());
+        for frame in frames {
+            if let Some(id) = self.lookup(&frame.fields, name)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_with(&mut self, name: &str, env: &Env<'a>, depth: usize) -> Result<Head<'a>> {
+        let frames = std::iter::successors(Some(env.as_ref()), |scope| scope.parent.as_deref());
+        // Only consult the nearest dynamic scopes after all lexical bindings
+        // have been checked, and only demand a scope as far as a set.
+        for source in frames.filter_map(|scope| scope.with_source) {
+            let set = self.force(source, depth)?;
+            match set {
+                Head::Set(fields) => {
+                    if let Some(id) = self.lookup(&fields, name)? {
+                        return self.force(id, depth);
+                    }
+                }
+                Head::Builtins => return self.select(set, name, depth),
+                Head::Recipe(_) => {
+                    return Err(Error::Unsupported("derivation attribute selection"));
+                }
+                _ => return Err(Error::Type("attribute set in with")),
+            }
+        }
+        Err(Error::Undefined(name.into()))
+    }
+
+    fn identity(&self, id: Id) -> Id {
+        match self.heap[id] {
+            Thunk::Alias(target) => target,
+            _ => id,
+        }
+    }
+
     fn force(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
         let result = match self.heap[id].clone() {
-            Thunk::UnavailableSelf => return Err(Error::Unsupported("recursive flake self")),
+            Thunk::Unsupported(feature) => return Err(Error::Unsupported(feature)),
+            Thunk::Alias(target) => return self.force(target, depth),
             Thunk::Busy => return Err(Error::Recursion),
             Thunk::Done(value) => return Ok(value),
+            Thunk::Pending(Expr::Var(name), env) => {
+                if depth + 1 >= MAX_EVAL_DEPTH {
+                    return Err(Error::Limit);
+                }
+                self.charge(128)?;
+                self.heap[id] = Thunk::Busy;
+                if let Some(target) = self.lexical(name, &env)? {
+                    let value = self.force(target, depth + 1)?;
+                    self.heap[id] = Thunk::Alias(self.identity(target));
+                    return Ok(value);
+                }
+                // Each dynamic lookup is a distinct expression, even when
+                // two lookups happen to choose the same field.
+                self.resolve_with(name, &env, depth + 1)?
+            }
             Thunk::Pending(expr, env) => {
                 self.heap[id] = Thunk::Busy;
                 self.evaluate(expr, &env, depth + 1)?
@@ -354,27 +446,27 @@ impl<'a> Eval<'a> {
                 self.charge(s.len())?;
                 Ok(Head::String(s.as_str().into()))
             }
-            Expr::Var(name) => {
-                // A memoized value still requires a name lookup in each scope.
-                let mut scope = Some(env.as_ref());
-                while let Some(frame) = scope {
-                    if let Some(id) = self.lookup(&frame.fields, name)? {
-                        return self.force(id, depth);
-                    }
-                    scope = frame.parent.as_deref();
-                }
-                match name.as_str() {
-                    "true" => Ok(Head::Bool(true)),
-                    "false" => Ok(Head::Bool(false)),
-                    "null" => Ok(Head::Null),
-                    "throw" => Ok(Head::Primitive(Primitive::Throw)),
-                    "builtins" => Ok(Head::Builtins),
-                    "map" => Ok(Head::Primitive(Primitive::Map(None))),
-                    "toString" => Ok(Head::Primitive(Primitive::ToString)),
-                    "derivation" if self.planning => Ok(Head::Primitive(Primitive::Derivation)),
-                    "import" | "derivation" => Err(Error::Unsupported("built-in")),
-                    _ => Err(Error::Undefined(name.clone())),
-                }
+            Expr::Var(name) => match self.lexical(name, env)? {
+                Some(id) => self.force(id, depth),
+                None => self.resolve_with(name, env, depth),
+            },
+            Expr::With(source, body) => {
+                let scope = Rc::new(Scope {
+                    parent: Some(env.clone()),
+                    with_source: Some(self.push(Thunk::Pending(source, env.clone()))),
+                    ..Scope::default()
+                });
+                self.evaluate(body, &scope, depth + 1)
+            }
+            Expr::Equal {
+                left,
+                right,
+                negate,
+                order,
+            } => {
+                let lhs = self.evaluate(left, env, depth + 1)?;
+                let rhs = self.evaluate(right, env, depth + 1)?;
+                Ok(Head::Bool(self.equal(lhs, rhs, depth, order)? != *negate))
             }
             Expr::Let(fields, body) => {
                 let bindings = self.bind(fields, env, true, depth)?;

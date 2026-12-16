@@ -1,0 +1,103 @@
+use mise_pkg_nix_eval::{Error, Value, evaluate};
+
+#[test]
+fn equality_is_typed_and_binds_after_update_and_addition() {
+    for expr in [
+        "2 + 3 == 5",
+        r#"2 != "2""#,
+        "true != 1",
+        "null != false",
+        "null == null",
+        "({ a = 1; } // { b = 2; }) == { b = 2; a = 1; }",
+        "{ a = 1; } // { b = 2; } == { a = 1; } // { b = 2; }",
+        r#"[ [ true null ] { a = "x"; } ] == [ [ true null ] { a = "x"; } ]"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    for expr in ["1 == 1 != false", "true != false != true"] {
+        assert!(matches!(evaluate(expr), Err(Error::Syntax { .. })));
+    }
+}
+
+#[test]
+fn compare_only_demanded_values_and_propagate_the_first_error() {
+    for expr in [
+        r#"[ (throw "unused") ] != [1 2]"#,
+        r#"[ 1 (throw "unused") ] != [2 3]"#,
+        r#"{ x = throw "unused"; } != {}"#,
+        r#"{ a = 1; b = throw "unused"; } != { a = 2; b = 0; }"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    for expr in [
+        r#"(throw "left") == (throw "right")"#,
+        r#"let x = [ (throw "left") ]; in x == x"#,
+        r#"let x = throw "left"; in [x] == [x]"#,
+    ] {
+        assert_eq!(evaluate(expr), Err(Error::Throw("left".into())));
+    }
+}
+
+#[test]
+fn nested_shared_values_have_identity_but_top_level_functions_do_not() {
+    for expr in [
+        "let f = x: x; in f != f",
+        "let f = x: x; in [f] == [f]",
+        "with { f = x: x; }; [f] != [f]",
+        "with { f = x: x; }; let g = f; in [g] == [g]",
+        "with { f = x: x; }; let g = f; in [g] != [f]",
+        "let f = x: x; in [f] != [(if true then f else f)]",
+        "let x = { link = x; }; in x == x",
+        "let x = [ x ]; in x == x",
+        r#"let x = { bad = throw "unused"; }; in [x] == [x]"#,
+        "[(x: x)] != [(x: x)]",
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+}
+
+#[test]
+fn derivation_like_sets_compare_output_paths_when_both_are_present() {
+    assert_eq!(
+        evaluate(
+            r#"let a = { type = "derivation"; outPath = "a"; }; in a == (a // { unused = throw "unused"; })"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        evaluate(
+            r#"let a = { type = "derivation"; outPath = "a"; }; in a != (a // { outPath = "b"; })"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        evaluate(r#"{ type = "derivation"; x = 1; } != { type = "derivation"; x = 2; }"#),
+        Ok(Value::Bool(true))
+    );
+}
+
+#[test]
+fn distinct_recursive_structures_and_repeated_comparisons_are_bounded() {
+    assert_eq!(
+        evaluate("let x = [x]; y = [y]; in x == y"),
+        Err(Error::Limit)
+    );
+    let expr = format!(
+        r#"let x = "{}"; y = "{}"; in [{}] == [{}]"#,
+        "a".repeat(100_000),
+        "a".repeat(100_000),
+        "x ".repeat(100),
+        "y ".repeat(100)
+    );
+    assert_eq!(evaluate(&expr), Err(Error::Limit));
+}
+
+#[test]
+fn set_equality_visits_ordinary_identifiers_in_first_use_order() {
+    let comparison = r#"{ zulu = 1; alpha = throw "early"; } == { alpha = 0; zulu = 2; }"#;
+    assert_eq!(evaluate(comparison), Ok(Value::Bool(false)));
+    assert_eq!(
+        evaluate(&format!("let alpha = 0; in {comparison}")),
+        Err(Error::Throw("early".into()))
+    );
+}

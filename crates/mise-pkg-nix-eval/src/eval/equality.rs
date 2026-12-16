@@ -1,0 +1,107 @@
+use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH};
+use crate::{Error, Result};
+use std::collections::HashMap;
+
+impl<'a> Eval<'a> {
+    fn equal_item(
+        &mut self,
+        left: Id,
+        right: Id,
+        depth: usize,
+        order: &HashMap<String, usize>,
+    ) -> Result<bool> {
+        self.charge(32)?;
+        let lhs = self.force(left, depth)?;
+        let rhs = self.force(right, depth)?;
+        // Nix uses identity only within a container, and only after both
+        // elements have been forced. A shared throw still raises its error.
+        if self.identity(left) == self.identity(right) {
+            return Ok(true);
+        }
+        self.equal(lhs, rhs, depth, order)
+    }
+
+    pub(super) fn equal(
+        &mut self,
+        left: Head<'a>,
+        right: Head<'a>,
+        depth: usize,
+        order: &HashMap<String, usize>,
+    ) -> Result<bool> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::Limit);
+        }
+        match (left, right) {
+            (Head::Null, Head::Null) | (Head::Builtins, Head::Builtins) => Ok(true),
+            (Head::Bool(a), Head::Bool(b)) => Ok(a == b),
+            (Head::Int(a), Head::Int(b)) => Ok(a == b),
+            (Head::String(a), Head::String(b)) => {
+                self.charge(a.len().min(b.len()))?;
+                Ok(a == b)
+            }
+            (Head::List(a), Head::List(b)) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    if !self.equal_item(x, y, depth + 1, order)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Head::Set(a), Head::Set(b)) => {
+                // Ordinary sets marked as derivations can carry plain output
+                // paths. A real recipe would require store identity instead.
+                if self.is_derivation(&a, depth)?
+                    && self.is_derivation(&b, depth)?
+                    && let (Some(x), Some(y)) =
+                        (self.lookup(&a, "outPath")?, self.lookup(&b, "outPath")?)
+                {
+                    return self.equal_item(x, y, depth + 1, order);
+                }
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                let left = self.comparison_order(&a, order)?;
+                let right = self.comparison_order(&b, order)?;
+                for ((ka, x), (kb, y)) in left.into_iter().zip(right) {
+                    self.charge(1 + ka.len().min(kb.len()))?;
+                    if ka != kb || !self.equal_item(x, y, depth + 1, order)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Head::Recipe(_), _) | (_, Head::Recipe(_)) => {
+                Err(Error::Unsupported("derivation comparison"))
+            }
+            (Head::Builtins, Head::Set(_)) | (Head::Set(_), Head::Builtins) => {
+                Err(Error::Unsupported("builtins comparison"))
+            }
+            // Different types and directly compared functions are unequal.
+            _ => Ok(false),
+        }
+    }
+
+    fn comparison_order<'s>(
+        &mut self,
+        fields: &'s Fields<'a>,
+        order: &HashMap<String, usize>,
+    ) -> Result<Vec<(&'s str, Id)>> {
+        let mut sorted = Vec::new();
+        for (name, id) in fields {
+            self.charge(64 + name.len())?;
+            sorted.push((name.as_ref(), *id));
+        }
+        sorted.sort_by_cached_key(|(name, _)| order.get(*name).copied().unwrap_or(usize::MAX));
+        Ok(sorted)
+    }
+
+    fn is_derivation(&mut self, fields: &Fields<'a>, depth: usize) -> Result<bool> {
+        let Some(id) = self.lookup(fields, "type")? else {
+            return Ok(false);
+        };
+        Ok(matches!(self.force(id, depth)?, Head::String(tag) if &*tag == "derivation"))
+    }
+}

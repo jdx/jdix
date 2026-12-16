@@ -7,12 +7,15 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
     match expr {
         Expr::Var(name) => {
             if !scopes.iter().rev().any(|s| s.contains(name.as_str())) {
-                match name.as_str() {
-                    "true" | "false" | "null" | "throw" | "builtins" | "import" | "derivation"
-                    | "map" | "toString" => {}
-                    _ => return Err(Error::Undefined(name.clone())),
-                }
+                return Err(Error::Undefined(name.clone()));
             }
+        }
+        // Any free variable in the body may resolve dynamically. The source
+        // itself is checked in the enclosing environment.
+        Expr::With(source, _) => validate(source, scopes)?,
+        Expr::Equal { left, right, .. } => {
+            validate(left, scopes)?;
+            validate(right, scopes)?;
         }
         Expr::Let(fields, _) | Expr::Set { fields, .. } => {
             for field in fields.named.values() {
