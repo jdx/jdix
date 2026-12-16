@@ -24,6 +24,10 @@ download() {
 case $(uname -sm) in
   'Darwin arm64')
     sw_vers
+    export PATH="/opt/homebrew/bin:$PATH"
+    if ! command -v pkg-config >/dev/null; then
+      HOMEBREW_NO_AUTO_UPDATE=1 brew install pkgconf
+    fi
     platform=macos-arm64
     checksum=45d5e43764a2382a7e8eb32341d38b5d1fd7269eb3208ded959fdf02a6c06c50
     if ! command -v rustup >/dev/null; then
@@ -36,9 +40,9 @@ case $(uname -sm) in
   'Linux x86_64')
     platform=linux-x64
     checksum=05e5e54d05d5babc491f7eae3173a55d73a17101c0391d0d9102b09578db1119
-    if ! command -v cc >/dev/null || ! command -v shellcheck >/dev/null; then
+    if ! command -v cc >/dev/null || ! command -v shellcheck >/dev/null || ! command -v pkg-config >/dev/null; then
       apt-get update -qq
-      apt-get install -y --no-install-recommends build-essential shellcheck
+      apt-get install -y --no-install-recommends build-essential shellcheck pkg-config
     fi
     ;;
   *) echo "Unsupported Buildkite agent" >&2; exit 1 ;;
@@ -51,6 +55,7 @@ tar -xzf "$tmp/mise.tar.gz" -C "$tmp" mise/bin/mise
 export PATH="$tmp/mise/bin:$PATH"
 
 rustc --version
+pkg-config --version
 PATH="$host_path" "$agent" cache restore --registry mise-pkg --name mbx || echo "Continuing with a cold compiler cache"
 mise install mr-boxington
 mbx=$(mise which mbx)
