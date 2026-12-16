@@ -100,6 +100,10 @@ pub(super) fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
             }
             b'=' if rest.starts_with("==") => 2,
             b'!' if rest.starts_with("!=") => 2,
+            b'&' if rest.starts_with("&&") => 2,
+            b'|' if rest.starts_with("||") => 2,
+            b'-' if rest.starts_with("->") => 2,
+            b'!' => 1,
             b'+' if rest.starts_with("++") => 2,
             b'/' if rest.starts_with("//") => 2,
             b'?' | b'@' => 1,

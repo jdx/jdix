@@ -148,7 +148,6 @@ fn unsupported_features_do_not_consult_the_host() {
         "import ./default.nix",
         r#"let key = "x"; ${key} = 1; in key"#,
         "builtins.readFile \"/tmp/example\"",
-        "assert true; 0",
         "1 * 2",
     ] {
         assert!(

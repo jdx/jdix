@@ -3,7 +3,8 @@
 //! Supports recursive let bindings, plain and recursive attribute sets, static
 //! and computed paths, both forms of `inherit`, updates (`//`), fallbacks (`or`),
 //! attribute tests (`?`), functions with name or set parameters (including
-//! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, integer/string addition,
+//! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
+//! boolean operators (`!`, `&&`, `||`, `->`), integer/string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
 //!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
@@ -77,6 +78,7 @@ pub enum Error {
     InvalidPackage(&'static str),
     Overflow,
     Throw(String),
+    AssertionFailed,
     Recursion,
     Limit,
 }
@@ -98,6 +100,7 @@ impl fmt::Display for Error {
             Self::InvalidPackage(reason) => write!(f, "invalid package: {reason}"),
             Self::Overflow => f.write_str("integer overflow"),
             Self::Throw(message) => f.write_str(message),
+            Self::AssertionFailed => f.write_str("assertion failed"),
             Self::Recursion => f.write_str("infinite recursion"),
             Self::Limit => f.write_str("Nix expression exceeds evaluator limits"),
         }
