@@ -25,6 +25,7 @@ pub struct Case {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Key {
     pub schema: u32,
     pub artifact_sha256: String,
@@ -63,6 +64,24 @@ pub struct Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_keys_distinguish_input_bytes() {
+        let mut json = serde_json::json!({
+            "schema": 2, "artifact_sha256": "artifact", "tree_sha256": "tree",
+            "host": "host", "relocation_version": "test",
+            "case": {
+                "program": "/filter", "args": [], "stdin": [0], "stdout": [],
+                "libraries": [], "children": []
+            }
+        });
+        let first: Key = serde_json::from_value(json.clone()).unwrap();
+        json["case"]["stdin"] = serde_json::json!([1]);
+        let second: Key = serde_json::from_value(json.clone()).unwrap();
+        assert_ne!(first, second);
+        json["unknown_dimension"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Key>(json).is_err());
+    }
 
     #[test]
     fn legacy_case_round_trips_and_misspelled_input_is_rejected() {

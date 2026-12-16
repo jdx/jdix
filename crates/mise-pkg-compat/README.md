@@ -12,6 +12,11 @@ digest (relative paths, modes, file contents and symlink targets), kernel
 release, architecture, a fingerprint of the first CPU's model, features and
 microcode where available, relocation version and expectations. Tree bytes
 count regular files per path. Timing includes tracing and sandbox startup.
+When combining reports from different versions, group by the complete JSON
+`key` or check `key.schema` before decoding with a typed reader. Readers built
+before schema 2 silently discard `case.stdin` and can group different inputs
+together. Only send schema 1 reports to those readers.
+
 An empty failure list means success. Setup errors and incomplete traces return
 an I/O error and must never count as a pass.
 
