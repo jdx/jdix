@@ -1,0 +1,107 @@
+//! Evaluate a small, pure subset of Nix in memory.
+//!
+//! Supports recursive let bindings, plain and recursive attribute sets, static
+//! attribute paths, lexical functions (single names and required set fields,
+//! optionally with `...`), conditionals, `throw`, and integer/string addition.
+//! The language is intentionally incomplete. In particular there are no imports,
+//! paths, derivations, lists, string interpolation, or access to host state.
+//!
+//! Semantics follow the published Nix language reference on
+//! [syntax](https://nix.dev/manual/nix/2.35/language/syntax.html),
+//! [operators](https://nix.dev/manual/nix/2.35/language/operators.html) and
+//! [evaluation](https://nix.dev/manual/nix/2.35/language/evaluation.html).
+#![forbid(unsafe_code)]
+
+mod eval;
+mod parse;
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Fully evaluated data at the boundary. Functions stay inside the evaluator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    String(String),
+    Attrs(BTreeMap<String, Value>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    Syntax {
+        offset: usize,
+        expected: &'static str,
+    },
+    Unsupported(&'static str),
+    Duplicate(String),
+    Undefined(String),
+    Missing(String),
+    Unexpected(String),
+    Type(&'static str),
+    Overflow,
+    Throw(String),
+    Recursion,
+    Limit,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax { offset, expected } => write!(f, "expected {expected} at byte {offset}"),
+            Self::Unsupported(feature) => write!(f, "unsupported Nix feature: {feature}"),
+            Self::Duplicate(name) => write!(f, "duplicate binding {name:?}"),
+            Self::Undefined(name) => write!(f, "undefined variable {name:?}"),
+            Self::Missing(name) => write!(f, "missing attribute {name:?}"),
+            Self::Unexpected(name) => write!(f, "unexpected argument {name:?}"),
+            Self::Type(expected) => write!(f, "expected {expected}"),
+            Self::Overflow => f.write_str("integer overflow"),
+            Self::Throw(message) => f.write_str(message),
+            Self::Recursion => f.write_str("infinite recursion"),
+            Self::Limit => f.write_str("Nix expression exceeds evaluator limits"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// Evaluate an expression and force the entire result to plain data.
+///
+/// ```
+/// use mise_pkg_nix_eval::{Value, evaluate};
+/// assert_eq!(evaluate("let id = x: x; in id { n = 42; }.n"), Ok(Value::Int(42)));
+/// ```
+pub fn evaluate(source: &str) -> Result<Value> {
+    let expr = parse::parse(source)?;
+    eval::run(&expr, None, &[])
+}
+
+/// Apply a flake's `outputs` function to explicit data, then force only the
+/// selected subtree. Each path component is a literal attribute name. The caller
+/// supplies all inputs (including `self` if needed). No fetching, locking, or
+/// construction of the recursive flake graph takes place here.
+///
+/// ```
+/// use mise_pkg_nix_eval::{Value, evaluate_output};
+/// let source = r#"{
+///   outputs = { release, ... }: {
+///     packages.x86_64-linux.default = { name = "jq-" + release; };
+///     checks = throw "unrequested";
+///   };
+/// }"#;
+/// let inputs = [("release".into(), Value::String("1.8".into()))].into();
+/// let path = ["packages", "x86_64-linux", "default", "name"];
+/// assert_eq!(evaluate_output(source, &inputs, &path), Ok(Value::String("jq-1.8".into())));
+/// ```
+pub fn evaluate_output(
+    source: &str,
+    inputs: &BTreeMap<String, Value>,
+    path: &[&str],
+) -> Result<Value> {
+    let expr = parse::parse(source)?;
+    eval::run(&expr, Some(inputs), path)
+}
