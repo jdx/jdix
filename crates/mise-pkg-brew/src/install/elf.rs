@@ -31,7 +31,8 @@ fn library_name(tail: &[u8]) -> io::Result<&str> {
                 && suffix[1..]
                     .split('.')
                     .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
-        || SYSTEM_LIBRARIES.iter().any(|lib| tail.starts_with(lib))
+        // The target directory may use case-insensitive lookup.
+        || SYSTEM_LIBRARIES.iter().any(|lib| tail[..=name.len()].eq_ignore_ascii_case(lib))
     {
         return Err(invalid("unsupported SONAME"));
     }

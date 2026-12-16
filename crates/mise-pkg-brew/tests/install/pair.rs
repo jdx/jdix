@@ -52,6 +52,22 @@ impl Fixture {
             b"header",
         );
         append_file(&mut builder, &format!("{name}/1.4/lib/lib{name}.so"), elf);
+        // Omit the entire discovery tree, including aliases to skipped files.
+        let metadata = format!("{name}/1.4/lib/pkgconfig");
+        append_file(
+            &mut builder,
+            &format!("{metadata}/actual.pc"),
+            b"@@HOMEBREW_PREFIX@@",
+        );
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        link.set_link_name("actual.pc").unwrap();
+        link.set_cksum();
+        builder
+            .append_data(&mut link, format!("{metadata}/alias.pc"), std::io::empty())
+            .unwrap();
         let archive = builder.into_inner().unwrap().finish().unwrap();
         let mut bottle = bottle(&archive);
         bottle.name = name.into();
@@ -64,7 +80,7 @@ impl Fixture {
         let tab = &mut index["manifests"][0]["annotations"]["sh.brew.tab"];
         *tab = json!({
             "arch":"x86_64","runtime_dependencies":deps,"binary_relocation_files":[],
-            "changed_files":[], "linkage_files":[format!("lib/lib{name}.so")]
+            "changed_files":["lib/pkgconfig/actual.pc"], "linkage_files":[format!("lib/lib{name}.so")]
         })
         .to_string()
         .into();
@@ -75,6 +91,16 @@ impl Fixture {
             index,
             archive,
         }
+    }
+
+    fn edit_tab(&mut self, update: impl FnOnce(&mut Value)) {
+        let mut index: Value = serde_json::from_slice(&self.index).unwrap();
+        let encoded = &mut index["manifests"][0]["annotations"]["sh.brew.tab"];
+        let mut tab: Value = serde_json::from_str(encoded.as_str().unwrap()).unwrap();
+        update(&mut tab);
+        *encoded = tab.to_string().into();
+        self.index = serde_json::to_vec(&index).unwrap();
+        self.pin = sha256(&self.index);
     }
 
     fn input(&self) -> BottleInput<'_> {
@@ -122,16 +148,50 @@ fn publishes_both_libraries_once_with_scoped_compiler_arguments() {
                 .join(format!("opt/{name}/include/{name}.h"))
                 .is_file()
         );
+        assert!(!prefix.join(format!("opt/{name}/lib/pkgconfig")).exists());
         let lib = prefix.join("lib").join(soname);
         assert!(lib.is_file());
-        assert!(pair.cc_args.contains(&lib.into_os_string()));
     }
-    assert!(pair.cc_args.contains(&prefix.join("lib").into_os_string()));
-    assert!(
-        pair.cc_args
-            .iter()
-            .any(|s| s == "-Wl,--push-state,--no-as-needed")
-    );
+    let lib = prefix.join("lib");
+    let expected: Vec<std::ffi::OsString> = vec![
+        "-I".into(),
+        prefix.join("opt/app/include").into(),
+        "-I".into(),
+        prefix.join("opt/dep/include").into(),
+        "-Xlinker".into(),
+        "-rpath".into(),
+        "-Xlinker".into(),
+        lib.clone().into(),
+        "-Wl,--push-state,--no-as-needed".into(),
+        lib.join("libapp.so.1").into(),
+        lib.join("libdep.so.1").into(),
+        "-Wl,--pop-state".into(),
+    ];
+    assert_eq!(pair.cc_args, expected);
+}
+
+#[test]
+fn validates_unlisted_pair_objects_without_rewriting_them() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let dep = dependency();
+    let good = shared_library("libapp.so.1", "libdep.so.1");
+    let unlisted = |elf: &[u8]| {
+        let mut app = Fixture::new("app", "app.h", elf, record());
+        app.edit_tab(|tab| tab["linkage_files"] = json!([]));
+        app
+    };
+    let mut placeholder = good.clone();
+    placeholder.extend_from_slice(b"@@HOMEBREW_PREFIX@@");
+    for bad in [placeholder, shared_library("libapp.so.1", "libdep.so.2")] {
+        assert!(
+            install_pair_linux_x86_64(dep.input(), unlisted(&bad).input(), (2, 39), &prefix)
+                .is_err()
+        );
+        assert!(!prefix.exists());
+    }
+    install_pair_linux_x86_64(dep.input(), unlisted(&good).input(), (2, 39), &prefix).unwrap();
+    assert_eq!(fs::read(prefix.join("lib/libapp.so.1")).unwrap(), good);
 }
 
 #[test]
@@ -193,6 +253,7 @@ fn second_bottle_failure_leaves_no_partial_prefix() {
         ("app.h", shared_library("libapp.so.1", "libdep.so.2")),
         ("app.h", shared_library("libapp.so.1", "libc.so.6")),
         ("app.h", shared_library("libdep.so.1", "libdep.so.1")),
+        ("app.h", shared_library("libC.so.6", "libdep.so.1")),
         ("app.h", shared_library("lib../bad.so", "libdep.so.1")),
     ] {
         let app = Fixture::new("app", header, &elf, record());
@@ -213,15 +274,11 @@ fn missing_legacy_inventories_require_a_skip_relocation_leaf_and_valid_elf() {
         record(),
     );
     let mut leaf = dependency();
-    let mut index: Value = serde_json::from_slice(&leaf.index).unwrap();
-    let encoded = &mut index["manifests"][0]["annotations"]["sh.brew.tab"];
-    let mut tab: Value = serde_json::from_str(encoded.as_str().unwrap()).unwrap();
-    for field in ["linkage_files", "binary_relocation_files"] {
-        tab.as_object_mut().unwrap().remove(field);
-    }
-    *encoded = tab.to_string().into();
-    leaf.index = serde_json::to_vec(&index).unwrap();
-    leaf.pin = sha256(&leaf.index);
+    leaf.edit_tab(|tab| {
+        for field in ["linkage_files", "binary_relocation_files"] {
+            tab.as_object_mut().unwrap().remove(field);
+        }
+    });
     assert!(install_pair_linux_x86_64(leaf.input(), app.input(), (2, 39), &prefix).is_err());
     leaf.bottle.cellar = Cellar::AnySkipRelocation;
     install_pair_linux_x86_64(leaf.input(), app.input(), (2, 39), &prefix).unwrap();

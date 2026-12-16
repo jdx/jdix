@@ -65,9 +65,22 @@ pub(super) fn extract(
         let relative = path
             .strip_prefix(keg)
             .map_err(|_| invalid("invalid keg path"))?;
+        let kind = entry.header().entry_type();
+        // Pair installs expose headers and directly linked DSOs only. Skip
+        // discovery metadata and its aliases together before collecting links.
+        if pair.is_some()
+            && (relative.starts_with("lib/cmake") || relative.starts_with("lib/pkgconfig"))
+            && (kind == EntryType::Regular
+                || (size == 0 && matches!(kind, EntryType::Directory | EntryType::Symlink)))
+        {
+            let name = relative
+                .to_str()
+                .ok_or_else(|| invalid("non-UTF8 bottle path"))?;
+            tab.changed_files.remove(name);
+            continue;
+        }
         // Create each spelling once. If the filesystem aliases two Linux
         // directories, the second exclusive mkdir fails before publication.
-        let kind = entry.header().entry_type();
         let directory = if kind == EntryType::Directory {
             path.as_path()
         } else {
@@ -87,12 +100,6 @@ pub(super) fn extract(
                     .to_str()
                     .ok_or_else(|| invalid("non-UTF8 bottle path"))?;
                 if let Some(library) = pair.as_deref_mut() {
-                    // This mode exposes headers and directly linked DSOs only.
-                    // Never publish stale upstream package discovery scripts.
-                    if relative.starts_with("lib/cmake") || relative.starts_with("lib/pkgconfig") {
-                        tab.changed_files.remove(name);
-                        continue;
-                    }
                     if relative.starts_with("include") {
                         library.headers.insert(relative.to_owned());
                     }
@@ -195,14 +202,20 @@ fn relocate(
     if tab.linkage_files.remove(name) || (tab.scan_linkage && data.starts_with(b"\x7fELF")) {
         elf::relocate(&mut data, pair)?;
         return Ok(data);
-    } else if data.starts_with(b"\x7fELF") {
-        return Err(invalid("unlisted ELF file"));
     }
     if data
         .windows(b"@@HOMEBREW".len())
         .any(|s| s == b"@@HOMEBREW")
     {
         return Err(invalid("unresolved Homebrew placeholder"));
+    }
+    if data.starts_with(b"\x7fELF") {
+        if pair.is_none() {
+            return Err(invalid("unlisted ELF file"));
+        }
+        // No placeholders means no search path can be rewritten. Still
+        // validate the pair's architecture, SONAME and dependency edge.
+        elf::relocate(&mut data, pair)?;
     }
     Ok(data)
 }
