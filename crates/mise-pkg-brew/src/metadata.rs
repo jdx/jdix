@@ -88,6 +88,7 @@ pub(super) struct Bottles {
 #[derive(Deserialize)]
 pub(super) struct Stable {
     pub rebuild: u32,
+    pub manifest_sha256: Option<String>,
     pub files: HashMap<String, File>,
 }
 

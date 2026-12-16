@@ -5,10 +5,15 @@
 //! host. A bottle can record a different dependency version than the current
 //! formula index and require a newer glibc than the host provides.
 //!
-//! No host probing, downloads, verification of artifact bytes or formula execution.
+//! On Linux and macOS, dependency-free x86-64 Linux libraries can be staged
+//! from pinned OCI index and bottle bytes. No downloads or formula execution.
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod install;
 mod metadata;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use install::Installed;
 
 use Failure::{Invalid, Unsupported};
 use metadata::{Entry, Formula, Variants};
@@ -27,6 +32,8 @@ pub struct Bottle {
     pub tag: String,
     pub url: String,
     pub sha256: String,
+    /// SHA-256 of the OCI image index. Required for installation.
+    pub manifest_sha256: Option<String>,
     pub cellar: Cellar,
     /// Canonical direct runtime dependencies, in declaration order.
     pub dependencies: Vec<String>,
@@ -43,8 +50,8 @@ pub struct Index {
     names: HashMap<String, String>,
 }
 
-fn invalid(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 impl Index {
@@ -212,6 +219,7 @@ impl Formula {
             tag: tag.into(),
             url: file.url.clone(),
             sha256: digest.clone(),
+            manifest_sha256: stable.manifest_sha256.clone(),
             cellar,
             dependencies: vec![],
         })

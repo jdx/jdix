@@ -1,0 +1,265 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use flate2::{Compression, write::GzEncoder};
+use mise_pkg_brew::{Bottle, Cellar};
+use mise_pkg_core::PackageEnvironment;
+use sha2::{Digest, Sha256};
+use std::{fs, io, path::Path};
+use tar::{Builder, EntryType, Header};
+use tempfile::tempdir;
+
+const TAG: &str = "x86_64_linux";
+
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn append_file(builder: &mut Builder<GzEncoder<Vec<u8>>>, path: &str, content: &[u8]) {
+    let mut header = Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append_data(&mut header, path, content).unwrap();
+}
+
+fn archive(target: &str) -> Vec<u8> {
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = Builder::new(encoder);
+    append_file(&mut builder, "zlib/1.4/include/zlib.h", b"header\n");
+    append_file(
+        &mut builder,
+        "zlib/1.4/lib/pkgconfig/zlib.pc",
+        b"prefix=@@HOMEBREW_PREFIX@@/opt/zlib\n",
+    );
+    append_file(&mut builder, "zlib/1.4/lib/libz.a", b"static library\n");
+    {
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_link_name(target).unwrap();
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "zlib/1.4/lib/libalias.a", io::empty())
+            .unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+fn manifest(archive: &[u8], runtime_dependencies: &[&str], glibc: &str) -> Vec<u8> {
+    let tab = serde_json::json!({
+        "arch": "x86_64",
+        "runtime_dependencies": runtime_dependencies,
+        "binary_relocation_files": [],
+        "linkage_files": [],
+        "changed_files": ["lib/pkgconfig/zlib.pc"]
+    });
+    serde_json::to_vec(&serde_json::json!({
+        "annotations": {
+            "org.opencontainers.image.title": "zlib",
+            "org.opencontainers.image.version": "1.4",
+            "org.opencontainers.image.ref.name": "1.4"
+        },
+        "manifests": [{
+            "platform": {"os": "linux", "architecture": "amd64"},
+            "annotations": {
+                "org.opencontainers.image.ref.name": format!("1.4.{TAG}"),
+                "sh.brew.bottle.digest": sha256(archive),
+                "sh.brew.bottle.size": archive.len().to_string(),
+                "sh.brew.bottle.glibc.version": glibc,
+                "sh.brew.bottle.cpu.variant": "core2",
+                "sh.brew.tab": serde_json::to_string(&tab).unwrap()
+            }
+        }]
+    }))
+    .unwrap()
+}
+
+fn bottle(archive: &[u8], manifest: &[u8]) -> Bottle {
+    Bottle {
+        name: "zlib".into(),
+        version: "1.4".into(),
+        revision: 0,
+        rebuild: 0,
+        tag: TAG.into(),
+        url: format!(
+            "https://ghcr.io/v2/homebrew/core/zlib/blobs/sha256:{}",
+            sha256(archive)
+        ),
+        sha256: sha256(archive),
+        manifest_sha256: Some(sha256(manifest)),
+        cellar: Cellar::Any,
+        dependencies: vec![],
+    }
+}
+
+fn secure_prefix(parent: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    parent.join("private")
+}
+
+#[test]
+fn installs_verified_bottle_into_private_prefix_and_reports_environment() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &[], "2.39");
+    let bottle = bottle(&archive, &manifest);
+
+    let installed = bottle
+        .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+        .unwrap();
+    assert_eq!(installed.prefix, prefix);
+    let opt = prefix.join("opt/zlib");
+    assert_eq!(
+        fs::read_link(opt.join("lib/libalias.a")).unwrap(),
+        Path::new("libz.a")
+    );
+    assert_eq!(fs::read(opt.join("include/zlib.h")).unwrap(), b"header\n");
+    assert_eq!(
+        fs::read(opt.join("lib/libz.a")).unwrap(),
+        b"static library\n"
+    );
+    assert_eq!(
+        fs::read_to_string(opt.join("lib/pkgconfig/zlib.pc")).unwrap(),
+        "prefix=${pcfiledir}/../..\n"
+    );
+    assert_eq!(
+        installed.environment,
+        PackageEnvironment {
+            include_dirs: vec![opt.join("include")],
+            library_dirs: vec![opt.join("lib")],
+            pkg_config_dirs: vec![opt.join("lib/pkgconfig")],
+            cmake_prefixes: vec![opt.clone()],
+            runtime_dirs: vec![opt.join("lib")],
+        }
+    );
+}
+
+#[test]
+fn refuses_existing_prefix_without_touching_it() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    fs::create_dir(&prefix).unwrap();
+    fs::write(prefix.join("keep"), b"existing").unwrap();
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &[], "2.39");
+    let bottle = bottle(&archive, &manifest);
+    assert!(
+        bottle
+            .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+            .is_err()
+    );
+    assert_eq!(fs::read(prefix.join("keep")).unwrap(), b"existing");
+    assert!(!prefix.join("opt/zlib/include/zlib.h").exists());
+}
+
+#[test]
+fn rejects_tampered_manifest_and_archive() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &[], "2.39");
+    let bottle = bottle(&archive, &manifest);
+    let mut tampered_manifest = manifest.clone();
+    tampered_manifest.push(b' ');
+    assert!(
+        bottle
+            .install_linux_x86_64(&tampered_manifest, &archive, (2, 39), &prefix)
+            .is_err()
+    );
+    assert!(!prefix.exists());
+
+    let mut tampered_archive = archive.clone();
+    tampered_archive[4] ^= 1;
+    assert!(
+        bottle
+            .install_linux_x86_64(&manifest, &tampered_archive, (2, 39), &prefix)
+            .is_err()
+    );
+    assert!(!prefix.exists());
+}
+
+#[test]
+fn rejects_untrusted_symlink_target() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let archive = archive("../../../../outside");
+    let manifest = manifest(&archive, &[], "2.39");
+    let bottle = bottle(&archive, &manifest);
+    assert!(
+        bottle
+            .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+            .is_err()
+    );
+    assert!(!prefix.exists());
+}
+
+#[test]
+fn rejects_bottle_for_newer_glibc() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &[], "2.39");
+    let bottle = bottle(&archive, &manifest);
+    assert!(
+        bottle
+            .install_linux_x86_64(&manifest, &archive, (2, 38), &prefix)
+            .is_err()
+    );
+    assert!(!prefix.exists());
+}
+
+#[test]
+fn rejects_unplanned_runtime_dependencies() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &["openssl@3"], "2.39");
+    let bottle = bottle(&archive, &manifest);
+    assert!(
+        bottle
+            .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+            .is_err()
+    );
+    assert!(!prefix.exists());
+}
+
+#[test]
+fn verifies_oci_binding_even_when_both_inputs_match_their_pins() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let archive = archive("libz.a");
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&manifest(&archive, &[], "2.39")).unwrap();
+    index["manifests"][0]["annotations"]["sh.brew.bottle.digest"] = "a".repeat(64).into();
+    let manifest = serde_json::to_vec(&index).unwrap();
+    let bottle = bottle(&archive, &manifest);
+    let err = bottle
+        .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+        .unwrap_err();
+    assert!(err.to_string().contains("OCI bottle"));
+    assert!(!prefix.exists());
+}
+
+#[test]
+fn rejects_wrong_keg_and_trailing_gzip_data_without_leaving_a_stage() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+    append_file(&mut builder, "other/1.4/include/zlib.h", b"header");
+    let wrong = builder.into_inner().unwrap().finish().unwrap();
+    let mut trailing = archive("libz.a");
+    trailing.extend_from_slice(&wrong);
+    for archive in [wrong, trailing] {
+        let manifest = manifest(&archive, &[], "2.39");
+        let bottle = bottle(&archive, &manifest);
+        assert!(
+            bottle
+                .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
