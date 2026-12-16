@@ -40,7 +40,7 @@ run = "cargo test --workspace --all-features --locked"
 run = [
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
-  "mise x cargo-deny -- cargo-deny --workspace --locked check bans licenses sources",
+  "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings bans licenses sources",
   "jactionlint",
 ]
 
@@ -49,7 +49,7 @@ run = "cargo fmt --all"
 
 [tasks.advisories]
 description = "Check the locked workspace against RustSec"
-run = "mise x cargo-deny -- cargo-deny --workspace --locked check advisories"
+run = "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings advisories"
 
 [tasks.ci]
 depends = ["lint", "test"]

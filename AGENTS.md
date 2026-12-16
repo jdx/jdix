@@ -30,7 +30,8 @@ Development is pre-1.0. Keep changes focused and testable. No external PRs.
 ## Development
 
 Use cargo fmt --all, cargo clippy --workspace --all-targets --all-features --locked
--- -D warnings, cargo test --workspace --locked and cargo-deny --workspace --locked check bans licenses sources.
+-- -D warnings, cargo test --workspace --locked and cargo-deny --workspace --locked check -D warnings
+bans licenses sources. Clippy and cargo-deny warnings fail CI.
 Run mise run advisories when changing dependencies or deny.toml.
 Use mise run ci for the combined checks. Use usage-rs for the internal CLI in
 crates/mise-pkg-cli and update mise-pkg.usage.kdl with mise run render. Keep CLI

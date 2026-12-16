@@ -21,10 +21,13 @@ caches:
     target_paths:
       - /tmp/mise-pkg-ci/mise
   # Lint and test compile different artifacts, so each step keeps its own.
+  # Results only apply to the compiler that built them, so a new rustc starts
+  # a new entry. run.sh sets CI_RUSTC_COMMIT before restoring this cache.
   - name: mbx
     cache_key:
-      - mbx-v2
+      - mbx-v3
       - agent: step
+      - env: CI_RUSTC_COMMIT
       - agent: os
       - agent: arch
         fallback_limit: true
