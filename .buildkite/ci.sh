@@ -2,6 +2,8 @@
 # Hosted images include extra mise shims. Prefer the tools pinned by this repo.
 set -euo pipefail
 agent=$(command -v buildkite-agent)
+# Hosted cache storage runs the agent's nsc helper, found on the original PATH.
+host_path=$PATH
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export RUSTUP_TOOLCHAIN=stable CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
 export MBX_CACHE_DIR="$PWD/.cache-mbx" MBX_REMOTE_URL=""
@@ -49,7 +51,7 @@ tar -xzf "$tmp/mise.tar.gz" -C "$tmp" mise/bin/mise
 export PATH="$tmp/mise/bin:$PATH"
 
 rustc --version
-"$agent" cache restore --registry mise-pkg --name mbx || echo "Continuing with a cold compiler cache"
+PATH="$host_path" "$agent" cache restore --registry mise-pkg --name mbx || echo "Continuing with a cold compiler cache"
 mise install mr-boxington
 mbx=$(mise which mbx)
 "$mbx" --version
@@ -72,4 +74,4 @@ if [[ $platform == linux-x64 ]]; then
 fi
 
 # The registry scopes writes to this branch. A cold cache is always valid.
-"$agent" cache save --registry mise-pkg --name mbx || echo "Compiler cache was not saved"
+PATH="$host_path" "$agent" cache save --registry mise-pkg --name mbx || echo "Compiler cache was not saved"
