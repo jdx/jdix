@@ -1,0 +1,33 @@
+name: comment release fixes
+
+# release-plz.yml calls the shared workflow itself, because a release created
+# with GITHUB_TOKEN does not emit a release event. This covers releases
+# published by hand, and repairs through workflow_dispatch.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag: { required: true, type: string }
+      dry_run: { required: false, type: boolean, default: true }
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+  # Shared with release-plz.yml, whose pending run must not be replaced.
+  queue: max
+
+jobs:
+  comment:
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      discussions: write
+    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+    with:
+      tag: ${{ inputs.tag || github.event.release.tag_name }}
+      marker_prefix: mise-pkg-fixed-in
+      dry_run: ${{ inputs.dry_run || false }}
