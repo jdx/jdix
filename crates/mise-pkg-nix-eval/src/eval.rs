@@ -145,14 +145,29 @@ enum Head<'a> {
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
+    Primitive(Primitive),
+    Recipe(Id),
+    Closure(&'a Param, &'a Expr, Env<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum Primitive {
     Length,
     ElemAt(Option<Id>),
     Map(Option<Id>),
     ToString,
     Derivation,
-    Recipe(Id),
-    Closure(&'a Param, &'a Expr, Env<'a>),
     Throw,
+    Filter(Option<Id>),
+    ConcatStringsSep(Option<Id>),
+    AttrNames,
+    ListToAttrs,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Coercion {
+    Explicit,
+    StringOnly,
 }
 
 struct Eval<'a> {
@@ -330,14 +345,18 @@ impl<'a> Eval<'a> {
     fn try_select(&mut self, set: &Head<'a>, name: &str, depth: usize) -> Result<Option<Head<'a>>> {
         self.charge(1 + name.len())?;
         match set {
-            Head::Builtins => match name {
-                "length" => Ok(Some(Head::Length)),
-                "elemAt" => Ok(Some(Head::ElemAt(None))),
-                "map" => Ok(Some(Head::Map(None))),
-                "toString" => Ok(Some(Head::ToString)),
-                "derivation" if self.planning => Ok(Some(Head::Derivation)),
-                _ => Err(Error::Unsupported("built-in")),
-            },
+            Head::Builtins => Ok(Some(Head::Primitive(match name {
+                "length" => Primitive::Length,
+                "elemAt" => Primitive::ElemAt(None),
+                "map" => Primitive::Map(None),
+                "toString" => Primitive::ToString,
+                "filter" => Primitive::Filter(None),
+                "concatStringsSep" => Primitive::ConcatStringsSep(None),
+                "attrNames" => Primitive::AttrNames,
+                "listToAttrs" => Primitive::ListToAttrs,
+                "derivation" if self.planning => Primitive::Derivation,
+                _ => return Err(Error::Unsupported("built-in")),
+            }))),
             Head::Recipe(_) => Err(Error::Unsupported("derivation attribute selection")),
             Head::Set(fields) => self
                 .lookup(fields, name)?
@@ -371,25 +390,52 @@ impl<'a> Eval<'a> {
         if depth >= MAX_EVAL_DEPTH {
             return Err(Error::Limit);
         }
-        let (param, body, env) = match func {
-            Head::Closure(param, body, env) => (param, body, env),
-            Head::Derivation => return Ok(Head::Recipe(arg)),
-            Head::Map(None) => return Ok(Head::Map(Some(arg))),
-            Head::Map(Some(function)) => return self.map(function, arg, depth),
-            Head::ToString => {
+        match func {
+            Head::Closure(param, body, env) => {
+                let scope = self.bind_argument(param, arg, &env, depth)?;
+                self.evaluate(body, &scope, depth + 1)
+            }
+            Head::Primitive(op) => self.apply_primitive(op, arg, depth),
+            Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
+                Err(Error::Unsupported("callable attribute sets"))
+            }
+            _ => Err(Error::Type("function")),
+        }
+    }
+
+    fn apply_primitive(&mut self, op: Primitive, arg: Id, depth: usize) -> Result<Head<'a>> {
+        match op {
+            Primitive::Derivation => Ok(Head::Recipe(arg)),
+            Primitive::Map(None) => Ok(Head::Primitive(Primitive::Map(Some(arg)))),
+            Primitive::Map(Some(function)) => self.map(function, arg, depth),
+            Primitive::Filter(None) => Ok(Head::Primitive(Primitive::Filter(Some(arg)))),
+            Primitive::Filter(Some(predicate)) => self.filter(predicate, arg, depth),
+            Primitive::ConcatStringsSep(None) => {
+                Ok(Head::Primitive(Primitive::ConcatStringsSep(Some(arg))))
+            }
+            Primitive::ConcatStringsSep(Some(sep)) => self.join(sep, arg, depth),
+            Primitive::AttrNames => self.attr_names(arg, depth),
+            Primitive::ListToAttrs => self.list_to_attrs(arg, depth),
+            Primitive::ToString => {
                 let value = self.force(arg, depth)?;
                 let mut output = String::new();
-                self.stringify(value, &mut output, &mut Vec::new(), depth + 1)?;
-                return Ok(Head::String(output.into()));
+                self.stringify(
+                    value,
+                    &mut output,
+                    &mut Vec::new(),
+                    depth + 1,
+                    Coercion::Explicit,
+                )?;
+                Ok(Head::String(output.into()))
             }
-            Head::Length => {
+            Primitive::Length => {
                 let Head::List(items) = self.force(arg, depth)? else {
                     return Err(Error::Type("list argument to length"));
                 };
-                return Ok(Head::Int(items.len() as i64));
+                Ok(Head::Int(items.len() as i64))
             }
-            Head::ElemAt(None) => return Ok(Head::ElemAt(Some(arg))),
-            Head::ElemAt(Some(list)) => {
+            Primitive::ElemAt(None) => Ok(Head::Primitive(Primitive::ElemAt(Some(arg)))),
+            Primitive::ElemAt(Some(list)) => {
                 let Head::List(items) = self.force(list, depth)? else {
                     return Err(Error::Type("list argument to elemAt"));
                 };
@@ -400,21 +446,108 @@ impl<'a> Eval<'a> {
                     .ok()
                     .and_then(|i| items.get(i))
                     .ok_or(Error::Index(index))?;
-                return self.force(*id, depth);
+                self.force(*id, depth)
             }
-            Head::Throw => {
-                return match self.force(arg, depth)? {
-                    Head::String(message) => Err(Error::Throw(message.to_string())),
-                    _ => Err(Error::Type("string argument to throw")),
-                };
-            }
-            Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
-                return Err(Error::Unsupported("callable attribute sets"));
-            }
-            _ => return Err(Error::Type("function")),
+            Primitive::Throw => match self.force(arg, depth)? {
+                Head::String(message) => Err(Error::Throw(message.to_string())),
+                _ => Err(Error::Type("string argument to throw")),
+            },
+        }
+    }
+
+    fn filter(&mut self, predicate: Id, list: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::List(items) = self.force(list, depth)? else {
+            return Err(Error::Type("list argument to filter"));
         };
-        let scope = self.bind_argument(param, arg, &env, depth)?;
-        self.evaluate(body, &scope, depth + 1)
+        if items.is_empty() {
+            return Ok(Head::List(items));
+        }
+        let func = self.force(predicate, depth)?;
+        let mut kept = Vec::new();
+        for &id in items.iter() {
+            self.charge(128)?;
+            let Head::Bool(keep) = self.apply(func.clone(), id, depth + 1)? else {
+                return Err(Error::Type("boolean filter predicate result"));
+            };
+            if keep {
+                kept.push(id);
+            }
+        }
+        Ok(Head::List(Rc::new(kept)))
+    }
+
+    fn join(&mut self, separator: Id, list: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::String(sep) = self.force(separator, depth)? else {
+            return Err(Error::Type("string separator"));
+        };
+        let Head::List(items) = self.force(list, depth)? else {
+            return Err(Error::Type("list argument to concatStringsSep"));
+        };
+        let mut output = String::new();
+        let mut ancestors = Vec::new();
+        for (index, &id) in items.iter().enumerate() {
+            if index > 0 {
+                self.charge(sep.len())?;
+                output.push_str(&sep);
+            }
+            let item = self.force(id, depth)?;
+            self.stringify(
+                item,
+                &mut output,
+                &mut ancestors,
+                depth + 1,
+                Coercion::StringOnly,
+            )?;
+        }
+        Ok(Head::String(output.into()))
+    }
+
+    fn ordinary_fields(&mut self, arg: Id, depth: usize) -> Result<Rc<Fields<'a>>> {
+        match self.force(arg, depth)? {
+            Head::Set(fields) => Ok(fields),
+            Head::Recipe(_) | Head::Builtins => {
+                Err(Error::Unsupported("enumerating derivations or builtins"))
+            }
+            _ => Err(Error::Type("attribute set")),
+        }
+    }
+
+    fn attr_names(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let fields = self.ordinary_fields(arg, depth)?;
+        let mut names = Vec::new();
+        for (name, _) in fields.iter() {
+            self.charge(128 + name.len())?;
+            names.push(self.push(Thunk::Done(Head::String(name.as_ref().into()))));
+        }
+        Ok(Head::List(Rc::new(names)))
+    }
+
+    fn list_to_attrs(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::List(items) = self.force(arg, depth)? else {
+            return Err(Error::Type("list argument to listToAttrs"));
+        };
+        let mut result = BTreeMap::new();
+        for &id in items.iter() {
+            let fields = self.ordinary_fields(id, depth)?;
+            let name_id = self
+                .lookup(&fields, "name")?
+                .ok_or_else(|| Error::Missing("name".into()))?;
+            let Head::String(name) = self.force(name_id, depth)? else {
+                return Err(Error::Type("string name in listToAttrs"));
+            };
+            self.charge_insert(&name, result.len())?;
+            result.entry(Cow::Owned(name.to_string())).or_insert(fields);
+        }
+        // Nix demands all names before checking that each winning record
+        // contains a value. A later duplicate need not even provide one.
+        let mut fields = Fields::new();
+        for (name, record) in result {
+            let value = self
+                .lookup(&record, "value")?
+                .ok_or_else(|| Error::Missing("value".into()))?;
+            fields.push((name, value));
+        }
+        Ok(Head::Set(Rc::new(fields)))
     }
 
     fn map(&mut self, function: Id, list: Id, depth: usize) -> Result<Head<'a>> {
@@ -427,13 +560,7 @@ impl<'a> Eval<'a> {
             return Ok(Head::List(items));
         }
         match self.force(function, depth)? {
-            Head::Closure(..)
-            | Head::Throw
-            | Head::Length
-            | Head::ElemAt(_)
-            | Head::Derivation
-            | Head::Map(_)
-            | Head::ToString => {}
+            Head::Closure(..) | Head::Primitive(_) => {}
             Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
                 return Err(Error::Unsupported("callable attribute sets"));
             }
@@ -455,6 +582,7 @@ impl<'a> Eval<'a> {
         output: &mut String,
         ancestors: &mut Vec<Head<'a>>,
         depth: usize,
+        mode: Coercion,
     ) -> Result<()> {
         if depth >= MAX_EVAL_DEPTH {
             return Err(Error::Limit);
@@ -462,6 +590,11 @@ impl<'a> Eval<'a> {
         // Covers a scalar (including any decimal i64), separators and new thunks.
         self.charge(128)?;
         match value {
+            Head::Null | Head::Bool(_) | Head::Int(_) | Head::List(_)
+                if mode == Coercion::StringOnly =>
+            {
+                return Err(Error::Type("string element in concatStringsSep"));
+            }
             Head::Null | Head::Bool(false) => {}
             Head::Bool(true) => output.push('1'),
             Head::Int(n) => output.push_str(&n.to_string()),
@@ -482,7 +615,7 @@ impl<'a> Eval<'a> {
                     // Nix skips the separator after a literal empty list, but
                     // retains it after other values that render as empty strings.
                     let empty = matches!(&item, Head::List(xs) if xs.is_empty());
-                    self.stringify(item, output, ancestors, depth + 1)?;
+                    self.stringify(item, output, ancestors, depth + 1, mode)?;
                     if !empty && i + 1 < items.len() {
                         output.push(' ');
                     }
@@ -506,7 +639,7 @@ impl<'a> Eval<'a> {
                 } else {
                     return Err(Error::Type("set with __toString or outPath"));
                 };
-                self.stringify(result, output, ancestors, depth + 1)?;
+                self.stringify(result, output, ancestors, depth + 1, mode)?;
                 ancestors.pop();
             }
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),
@@ -592,11 +725,11 @@ impl<'a> Eval<'a> {
                     "true" => Ok(Head::Bool(true)),
                     "false" => Ok(Head::Bool(false)),
                     "null" => Ok(Head::Null),
-                    "throw" => Ok(Head::Throw),
+                    "throw" => Ok(Head::Primitive(Primitive::Throw)),
                     "builtins" => Ok(Head::Builtins),
-                    "map" => Ok(Head::Map(None)),
-                    "toString" => Ok(Head::ToString),
-                    "derivation" if self.planning => Ok(Head::Derivation),
+                    "map" => Ok(Head::Primitive(Primitive::Map(None))),
+                    "toString" => Ok(Head::Primitive(Primitive::ToString)),
+                    "derivation" if self.planning => Ok(Head::Primitive(Primitive::Derivation)),
                     "import" | "derivation" => Err(Error::Unsupported("built-in")),
                     _ => Err(Error::Undefined(name.clone())),
                 }
@@ -796,13 +929,9 @@ impl<'a> Eval<'a> {
             }
             Head::Builtins => Err(Error::Unsupported("builtins attribute set")),
             Head::Recipe(_) => Err(Error::Unsupported("nested derivation")),
-            Head::Closure(..)
-            | Head::Throw
-            | Head::Length
-            | Head::ElemAt(_)
-            | Head::Map(_)
-            | Head::ToString
-            | Head::Derivation => Err(Error::Type("plain data, found function")),
+            Head::Closure(..) | Head::Primitive(_) => {
+                Err(Error::Type("plain data, found function"))
+            }
         }
     }
 }
