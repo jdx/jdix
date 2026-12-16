@@ -8,7 +8,7 @@
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
 //!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
-//! `map`, `filter`, `concatStringsSep`, `attrNames`, `hasAttr`,
+//! `map`, `filter`, `concatLists`, `concatStringsSep`, `attrNames`, `hasAttr`,
 //! `getAttr` and `listToAttrs`. Both `map` and `toString` are available without
 //! the `builtins.` prefix. Explicit `toString` accepts plain values and sets
 //! with `__toString` or `outPath`.

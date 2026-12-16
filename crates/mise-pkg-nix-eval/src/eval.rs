@@ -2,6 +2,7 @@ mod attributes;
 mod builtins;
 mod equality;
 mod imports;
+mod lists;
 mod validate;
 mod values;
 
@@ -514,17 +515,7 @@ impl<'a> Eval<'a> {
                     .collect();
                 Ok(Head::List(Rc::new(ids)))
             }
-            Expr::Concat(terms) => {
-                let mut ids = Vec::new();
-                for term in terms {
-                    let Head::List(items) = self.evaluate(term, env, depth + 1)? else {
-                        return Err(Error::Type("list operands for ++"));
-                    };
-                    self.charge(items.len() * size_of::<Id>())?;
-                    ids.extend_from_slice(&items);
-                }
-                Ok(Head::List(Rc::new(ids)))
-            }
+            Expr::Concat(terms) => self.concat(terms, env, depth),
             Expr::Interpolate(parts) => {
                 let mut output = String::new();
                 for part in parts {

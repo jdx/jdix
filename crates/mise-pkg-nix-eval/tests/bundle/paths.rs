@@ -1,4 +1,4 @@
-use super::{Error, named, plan};
+use super::{Error, PACKAGE, fixture, named, plan};
 
 #[test]
 fn relative_literals_are_single_tokens() {
@@ -67,4 +67,19 @@ fn path_values_obey_strictness_and_cycle_checks() {
     assert_eq!(plan(&files), Err(Error::Recursion));
     files.insert("lib/value".into(), "let p = ../../escape; in 1".into());
     assert_eq!(plan(&files), Err(Error::InvalidSourcePath));
+}
+
+#[test]
+fn build_arguments_can_come_from_multiple_imported_lists() {
+    let mut files = fixture();
+    let source = PACKAGE.replace(
+        r#"[ "build ${label}" ]"#,
+        "builtins.concatLists (map import [ ./flags.nix args/default.nix ])",
+    );
+    files.insert("package.nix".into(), source);
+    files.insert("flags.nix".into(), r#"[ "--mode" "fast" ]"#.into());
+    files.insert("args/default.nix".into(), r#"[ "tiny" 3 ]"#.into());
+    assert_eq!(plan(&files).unwrap().args, ["--mode", "fast", "tiny", "3"]);
+    files.insert("args/default.nix".into(), "true".into());
+    assert!(matches!(plan(&files), Err(Error::Type(_))));
 }
