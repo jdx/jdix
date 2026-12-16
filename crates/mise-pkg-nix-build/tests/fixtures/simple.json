@@ -1,0 +1,41 @@
+{
+  "version": 4,
+  "derivations": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo.drv": {
+      "version": 4,
+      "system": "x86_64-linux",
+      "name": "demo",
+      "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+      "args": [
+        "-e",
+        "/nix/store/cccccccccccccccccccccccccccccccc-script"
+      ],
+      "env": {
+        "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+        "name": "demo",
+        "system": "x86_64-linux",
+        "outputs": "out",
+        "out": "/nix/store/dddddddddddddddddddddddddddddddd-demo",
+        "DEP": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool"
+      },
+      "inputs": {
+        "drvs": {
+          "ffffffffffffffffffffffffffffffff-tool.drv": {
+            "dynamicOutputs": {},
+            "outputs": [
+              "out"
+            ]
+          }
+        },
+        "srcs": [
+          "cccccccccccccccccccccccccccccccc-script"
+        ]
+      },
+      "outputs": {
+        "out": {
+          "path": "dddddddddddddddddddddddddddddddd-demo"
+        }
+      }
+    }
+  }
+}

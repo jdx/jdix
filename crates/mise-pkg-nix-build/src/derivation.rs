@@ -1,0 +1,348 @@
+use crate::{BuildError, BuildPlan, Input, StagedInput};
+use BuildError::{Invalid, Unsupported};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+const STORE: &str = "/nix/store/";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    version: u32,
+    derivations: BTreeMap<String, Derivation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Derivation {
+    version: u32,
+    name: String,
+    system: String,
+    builder: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    inputs: Inputs,
+    outputs: BTreeMap<String, Output>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inputs {
+    srcs: Vec<String>,
+    drvs: BTreeMap<String, Dependency>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Dependency {
+    outputs: Vec<String>,
+    dynamic_outputs: BTreeMap<String, serde_json::Value>,
+}
+
+// Fixed-output and content-addressed outputs carry extra fields or no path.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Output {
+    path: String,
+}
+
+fn name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"+-._?=".contains(&c)
+}
+
+fn check_name(name: &str) -> Result<(), BuildError> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 34
+        || !bytes[..32]
+            .iter()
+            .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(b))
+        || bytes[32] != b'-'
+        || !bytes[33..].iter().copied().all(name_byte)
+    {
+        return Err(Invalid(format!("bad store name {name}")));
+    }
+    Ok(())
+}
+
+fn host_system() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    format!("{}-{os}", std::env::consts::ARCH)
+}
+
+impl Derivation {
+    fn validate(&self) -> Result<&str, BuildError> {
+        if self.system != host_system() || !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(Unsupported(format!("system {}", self.system)));
+        }
+        let out = self
+            .outputs
+            .get("out")
+            .filter(|_| self.outputs.len() == 1)
+            .ok_or_else(|| Unsupported("expected one output named out".into()))?;
+        check_name(&out.path)?;
+        for (key, value) in &self.env {
+            if key.is_empty() || key.contains(['=', '\0']) {
+                return Err(Invalid(format!("bad environment key {key:?}")));
+            }
+            match key.as_str() {
+                "builder" if value == &self.builder => (),
+                "system" if value == &self.system => (),
+                "name" if value == &self.name => (),
+                "outputs" if value == "out" => (),
+                "builder" | "system" | "name" | "outputs" => return Err(Invalid(key.clone())),
+                "__darwinAllowLocalNetworking"
+                | "__structuredAttrs"
+                | "__sandboxProfile"
+                | "__propagatedSandboxProfile"
+                | "__propagatedImpureHostDeps"
+                | "passAsFile"
+                | "requiredSystemFeatures"
+                    if value.is_empty() => {}
+                // Ordinary Darwin stdenv declares these system files even for
+                // a pure build. No additional host paths or profiles.
+                "__impureHostDeps"
+                    if self.system.ends_with("-darwin")
+                        && value.split_whitespace().all(|p| {
+                            matches!(
+                                p,
+                                "/bin/sh"
+                                    | "/usr/lib/libSystem.B.dylib"
+                                    | "/usr/lib/system/libunc.dylib"
+                                    | "/dev/zero"
+                                    | "/dev/random"
+                                    | "/dev/urandom"
+                            )
+                        }) => {}
+                "passAsFile"
+                | "requiredSystemFeatures"
+                | "exportReferencesGraph"
+                | "allowedReferences"
+                | "allowedRequisites"
+                | "disallowedReferences"
+                | "disallowedRequisites"
+                | "outputChecks"
+                | "unsafeDiscardReferences"
+                | "outputHash"
+                | "outputHashMode"
+                | "outputHashAlgo"
+                | "impureEnvVars" => return Err(Unsupported(key.clone())),
+                "PATH"
+                | "HOME"
+                | "NIX_STORE"
+                | "NIX_BUILD_TOP"
+                | "NIX_BUILD_CORES"
+                | "NIX_ATTRS_JSON_FILE"
+                | "NIX_ATTRS_SH_FILE"
+                | "PWD"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "TEMPDIR" => return Err(Unsupported(key.clone())),
+                _ if key.starts_with("__") => return Err(Unsupported(key.clone())),
+                _ => (),
+            }
+        }
+        if self.env.get("out").and_then(|p| p.strip_prefix(STORE)) != Some(&out.path) {
+            return Err(Invalid("out does not match output path".into()));
+        }
+        Ok(&out.path)
+    }
+}
+
+impl Inputs {
+    fn required(&self) -> Result<BTreeSet<Input>, BuildError> {
+        let mut required = BTreeSet::new();
+        for src in &self.srcs {
+            check_name(src)?;
+            if !required.insert(Input::Source(src.clone())) {
+                return Err(Invalid(format!("duplicate input {src}")));
+            }
+        }
+        for (drv, dep) in &self.drvs {
+            check_name(drv)?;
+            if !drv.ends_with(".drv") || dep.outputs.is_empty() || !dep.dynamic_outputs.is_empty() {
+                return Err(Unsupported(format!("input derivation {drv}")));
+            }
+            for output in &dep.outputs {
+                if output.is_empty()
+                    || !required.insert(Input::Output {
+                        drv: drv.clone(),
+                        output: output.clone(),
+                    })
+                {
+                    return Err(Invalid(format!("invalid input {drv}:{output}")));
+                }
+            }
+        }
+        Ok(required)
+    }
+}
+
+fn physical(path: &Path) -> Result<&str, BuildError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| Invalid("non-UTF-8 prefix".into()))?;
+    let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+        return Err(Invalid(format!("expected a private object path: {text}")));
+    };
+    // The object itself may be a symlink within the verified closure.
+    if !path.is_absolute()
+        || path.starts_with("/nix")
+        || parent.canonicalize()?.join(name).as_os_str() != path.as_os_str()
+        || !text
+            .bytes()
+            .all(|b| b"/._+-".contains(&b) || b.is_ascii_alphanumeric())
+    {
+        return Err(Invalid(format!(
+            "expected a canonical private path: {text}"
+        )));
+    }
+    Ok(text)
+}
+
+// Consume a complete store name, never a substring of a longer one. Do not
+// reinterpret a replacement as another reference.
+fn rewrite(mut value: &str, paths: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
+    if value.contains('\0') {
+        return Err(Invalid("NUL in argument or environment".into()));
+    }
+    let mut result = String::new();
+    while let Some((before, rest)) = value.split_once(STORE) {
+        result.push_str(before);
+        let len = rest.bytes().take_while(|&c| name_byte(c)).count();
+        let (name, after) = rest.split_at(len);
+        let mapped = paths
+            .get(name)
+            .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?;
+        result.push_str(mapped);
+        value = after;
+    }
+    result.push_str(value);
+    Ok(result)
+}
+
+impl BuildPlan {
+    /// Prepare a native, single-output plan from official v4 derivation JSON.
+    /// The store must be an existing canonical private directory. Bind exactly
+    /// the direct inputs, in any order. No builder runs during preparation.
+    /// Prefixes and staged paths must use ASCII letters, digits, slash, dot,
+    /// underscore, plus and hyphen to allow literal substitution in scripts.
+    pub fn from_json(
+        json: &[u8],
+        store: &Path,
+        staged: &[StagedInput],
+    ) -> Result<Self, BuildError> {
+        let doc: Document = serde_json::from_slice(json)?;
+        if doc.version != 4 || doc.derivations.len() != 1 {
+            return Err(Unsupported("expected one v4 derivation".into()));
+        }
+        let (name, drv) = doc.derivations.into_iter().next().unwrap();
+        check_name(&name)?;
+        if !name.ends_with(".drv") || drv.version != 4 {
+            return Err(Unsupported("expected v4 .drv".into()));
+        }
+        let out = drv.validate()?;
+        let prefix = physical(store)?;
+        if !store.is_dir() || store.is_symlink() {
+            return Err(Invalid("expected a private store directory".into()));
+        }
+        let mut required = drv.inputs.required()?;
+        let mut bindings = BTreeMap::new();
+        let mut ordered = Vec::new();
+        let mut receipts = BTreeMap::new();
+        let mut roots = BTreeSet::new();
+        for item in staged {
+            check_name(&item.store_name)?;
+            let path = physical(&item.path)?;
+            if !required.remove(&item.input)
+                || matches!(&item.input, Input::Source(src) if src != &item.store_name)
+                || !item.path.starts_with(store)
+                || item.path == store
+                || item.store_name == out
+            {
+                return Err(Invalid(format!("invalid binding for {:?}", item.input)));
+            }
+            // Multiple derivation edges can resolve to one fixed-output
+            // artifact. Its store name, location and receipt must all agree.
+            let name = item.store_name.as_str();
+            let receipt = (name, item.receipt_sha256, &item.closure);
+            if bindings.insert(name, path).is_some_and(|old| old != path)
+                || receipts
+                    .insert(path, receipt)
+                    .is_some_and(|old| old != receipt)
+            {
+                return Err(Invalid(format!("conflicting staging for {name}")));
+            }
+            roots.insert(item.path.clone());
+            roots.extend(item.closure.iter().cloned());
+            ordered.push(item);
+        }
+        if let Some(input) = required.first() {
+            return Err(Invalid(format!("missing binding for {input:?}")));
+        }
+        let inputs: Vec<_> = roots.into_iter().collect();
+        for root in &inputs {
+            physical(root)?;
+            if !root.starts_with(store) || root == store {
+                return Err(Invalid(format!(
+                    "outside private store: {}",
+                    root.display()
+                )));
+            }
+            let meta = root.symlink_metadata()?;
+            if !(meta.is_file()
+                || meta.is_dir()
+                || (meta.is_symlink() && crate::paths::resolve(root, &inputs).is_ok()))
+            {
+                return Err(Invalid(format!("invalid staged root {}", root.display())));
+            }
+        }
+        ordered.sort_by_key(|i| &i.input);
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&(
+            "mise-pkg-nix-build-v2",
+            prefix,
+            ordered,
+        ))?);
+        hash.update(json);
+        let id = hex::encode(hash.finalize());
+        let directory = store.join(&id);
+        let output = directory.join("out");
+        let builder = Path::new(&drv.builder);
+        if !drv.builder.starts_with(STORE)
+            || builder
+                .components()
+                .any(|part| part == Component::ParentDir)
+        {
+            return Err(Unsupported(format!("builder {}", drv.builder)));
+        }
+        let builder = PathBuf::from(rewrite(&drv.builder, &bindings)?);
+        if !crate::paths::resolve(&builder, &inputs).is_ok_and(|p| p.is_file()) {
+            return Err(Invalid("expected a builder in the staged closure".into()));
+        }
+        bindings.insert(out, output.to_str().unwrap());
+        let args = drv
+            .args
+            .iter()
+            .map(|arg| rewrite(arg, &bindings))
+            .collect::<Result<_, _>>()?;
+        let env = drv
+            .env
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), rewrite(v, &bindings)?)))
+            .collect::<Result<_, BuildError>>()?;
+        Ok(Self {
+            id,
+            directory,
+            builder,
+            args,
+            env,
+            inputs,
+        })
+    }
+}
