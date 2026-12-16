@@ -1,10 +1,41 @@
+# Caches for run.sh, stored in the branch-scoped mise-pkg registry. Saves skip
+# keys that already exist, so each key ends in the file whose change should
+# refresh it. A miss on that file falls back to the newest entry for the agent.
 caches:
+  - name: cargo
+    cache_key:
+      - cargo-v1
+      - agent: os
+      - agent: arch
+        fallback_limit: true
+      - checksum: Cargo.lock
+    target_paths:
+      - /tmp/mise-pkg-ci/cargo
+  - name: mise
+    cache_key:
+      - mise-v1
+      - agent: os
+      - agent: arch
+        fallback_limit: true
+      - checksum: mise.lock
+    target_paths:
+      - /tmp/mise-pkg-ci/mise
+  # Lint and test compile different artifacts, so each step keeps its own.
   - name: mbx
     cache_key:
-      - "mbx-v1"
-      - agent: "os"
-      - agent: "arch"
+      - mbx-v2
+      - agent: step
+      - agent: os
+      - agent: arch
         fallback_limit: true
-      - checksum: "Cargo.lock"
+      - checksum: Cargo.lock
     target_paths:
-      - ".cache-mbx"
+      - /tmp/mise-pkg-ci/mbx
+  # macOS only. Main builds replace it, which picks up new stable releases.
+  - name: rustup
+    cache_key:
+      - rustup-v1
+      - agent: os
+      - agent: arch
+    target_paths:
+      - /tmp/mise-pkg-ci/rustup

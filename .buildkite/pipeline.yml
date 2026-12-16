@@ -1,13 +1,38 @@
+# Uploaded by the pipeline's "Load CI" step, which reports the whole build to
+# GitHub as the final check. Each step runs one mise task through run.sh.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
 steps:
-  - label: Linux tests, Bats and lint
-    key: linux
+  - label: ":linux: lint"
+    key: lint
     agents:
       queue: linux
     timeout_in_minutes: 20
-    command: bash .buildkite/ci.sh
-  - label: macOS tests
-    key: macos
+    command: bash .buildkite/run.sh lint
+    # Retry only when the hosted agent goes away, not when a check fails.
+    retry: &retry
+      automatic:
+        - exit_status: -1
+          limit: 2
+        - signal_reason: agent_stop
+          limit: 2
+
+  - label: ":linux: test"
+    key: linux-test
+    agents:
+      queue: linux
+    timeout_in_minutes: 25
+    command: bash .buildkite/run.sh test
+    retry: *retry
+
+  # Bats runs on Linux only, as before.
+  - label: ":mac: test"
+    key: macos-test
     agents:
       queue: macos
-    timeout_in_minutes: 20
-    command: bash .buildkite/ci.sh
+    timeout_in_minutes: 25
+    command: bash .buildkite/run.sh test:cargo
+    retry: *retry
