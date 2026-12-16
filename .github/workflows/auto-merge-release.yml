@@ -89,7 +89,19 @@ jobs:
             echo "PR #${number} has an empty body; leaving it for the next run"
             exit 0
           fi
-          # main has no required checks, so `gh pr merge` alone would not wait.
+          # The merge token may bypass branch protection. Require Buildkite's
+          # own check on the exact commit passed to --match-head-commit.
+          # If the CI provider changes, update this app ID and the required
+          # final check on main together. A missing report must block release.
+          if ! GH_TOKEN="$READ_TOKEN" gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/commits/$head/check-runs?check_name=final&filter=latest&per_page=100" |
+            jq -se --arg head "$head" '
+              [.[].check_runs[] | select(.app.id == 805657 and .name == "final" and .head_sha == $head)]
+              | length > 0 and all(.conclusion == "success")
+            ' >/dev/null; then
+            echo "::warning::PR #${number} has no successful Buildkite final check for $head; not merging"
+            exit 0
+          fi
           # Read the buckets rather than the exit status, which does not
           # treat a cancelled check as a failure. No checks at all is an error.
           if ! checks=$(GH_TOKEN="$READ_TOKEN" gh pr checks "$number" -R "$GITHUB_REPOSITORY" \

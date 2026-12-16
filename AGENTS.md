@@ -37,8 +37,16 @@ crates/mise-pkg-cli and update mise-pkg.usage.kdl with mise run render. Keep CLI
 dependencies out of the library. Use Communiqué for GitHub release notes.
 Keep action SHAs pinned and regenerate .github/workflows/actions.lock with
 gh-actions-lock --no-narrow after changes to action references.
+Buildkite runs .buildkite/pipeline.yml and reports one final GitHub check.
+The hosted pipeline loads it with buildkite-agent pipeline upload. Keep both
+platform jobs in that file. GitHub Actions handles releases and daily audits.
 No Clippy exclusions. Use conventional commits.
 Use separate codex/ branches and ready-for-review PRs against main. Monitor each PR
 through successful checks and address actionable review feedback. Follow jdx's
 AI disclosure rules for GitHub content. Coordinate Cargo.lock conflicts through the
 integration lead. No releases from subsystem branches.
+
+<!-- entire-agent:begin -->
+Read .entire/agent-guide.md for this repository's workflow, source inspection, and verification guidance.
+@.entire/agent-guide.md
+<!-- entire-agent:end -->
