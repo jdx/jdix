@@ -1,4 +1,4 @@
-use super::{Env, Eval, Head, Primitive};
+use super::{Env, Eval, Head, Kind, Primitive};
 use crate::parse::{Expr, Name};
 use crate::{Error, Result};
 
@@ -70,6 +70,16 @@ impl<'a> Eval<'a> {
         self.charge(1 + name.len())?;
         match set {
             Head::Builtins => Ok(Some(Head::Primitive(match name {
+                "typeOf" => Primitive::TypeOf,
+                "isAttrs" => Primitive::Is(Kind::Set),
+                "isBool" => Primitive::Is(Kind::Bool),
+                "isFloat" => Primitive::Is(Kind::Float),
+                "isFunction" => Primitive::Is(Kind::Lambda),
+                "isInt" => Primitive::Is(Kind::Int),
+                "isList" => Primitive::Is(Kind::List),
+                "isNull" => Primitive::Is(Kind::Null),
+                "isPath" => Primitive::Is(Kind::Path),
+                "isString" => Primitive::Is(Kind::String),
                 "length" => Primitive::Length,
                 "elemAt" => Primitive::ElemAt(None),
                 "map" => Primitive::Map(None),

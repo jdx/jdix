@@ -83,3 +83,36 @@ fn build_arguments_can_come_from_multiple_imported_lists() {
     files.insert("args/default.nix".into(), "true".into());
     assert!(matches!(plan(&files), Err(Error::Type(_))));
 }
+
+#[test]
+fn path_guards_need_no_file_or_conversion() {
+    let expr = r#"let p = lib/missing.nix; in
+        if builtins.isPath p && !builtins.isString p then builtins.typeOf p else "bad""#;
+    assert_eq!(plan(&named(expr)).unwrap().name, "path");
+    assert_eq!(
+        plan(&named("builtins.typeOf (import lib/missing.nix)")),
+        Err(Error::MissingSource("lib/missing.nix".into()))
+    );
+    assert_eq!(
+        plan(&named("builtins.typeOf lib/../../outside")),
+        Err(Error::InvalidSourcePath)
+    );
+}
+
+#[test]
+fn derivation_guards_demand_the_argument_set_but_leave_fields_lazy() {
+    let expr = r#"builtins.typeOf (derivation { name = throw "unused"; })"#;
+    assert_eq!(plan(&named(expr)).unwrap().name, "set");
+    assert_eq!(
+        plan(&named(r#"builtins.typeOf (derivation (throw "demanded"))"#)),
+        Err(Error::Throw("demanded".into()))
+    );
+    assert!(matches!(
+        plan(&named("builtins.typeOf (derivation 1)")),
+        Err(Error::Type(_))
+    ));
+    assert!(matches!(
+        plan(&named("builtins.typeOf (derivation { outputs = []; })")),
+        Err(Error::Unsupported(_))
+    ));
+}

@@ -3,6 +3,7 @@ mod bindings;
 mod builtins;
 mod equality;
 mod imports;
+mod inspect;
 mod lists;
 mod validate;
 mod values;
@@ -13,6 +14,7 @@ use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
 use imports::Imports;
+use inspect::Kind;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -148,6 +150,10 @@ impl<'a> Eval<'a> {
                 } else {
                     Thunk::Unsupported("built-in")
                 },
+            ),
+            (
+                "isNull",
+                Thunk::Done(Head::Primitive(Primitive::Is(Kind::Null))),
             ),
             ("map", Thunk::Done(Head::Primitive(Primitive::Map(None)))),
             ("null", Thunk::Done(Head::Null)),
