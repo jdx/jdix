@@ -1,0 +1,171 @@
+use super::{elf, manifest::Tab};
+use crate::invalid;
+use flate2::bufread::GzDecoder;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read};
+use std::os::unix::fs::symlink;
+use std::path::{Component, Path};
+use tar::EntryType;
+
+const MAX_BYTES: u64 = 128 << 20;
+const MAX_ENTRIES: usize = 10_000;
+
+pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -> io::Result<()> {
+    // Consume the gzip trailer (including CRC) and reject extra gzip members.
+    let mut decoder = GzDecoder::new(archive);
+    let mut bytes = Vec::new();
+    decoder
+        .by_ref()
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES || !decoder.into_inner().is_empty() {
+        return Err(invalid("oversized bottle or trailing gzip data"));
+    }
+    let mut tar = tar::Archive::new(bytes.as_slice());
+    let mut seen = HashSet::new();
+    let mut directories = HashSet::new();
+    let mut files = HashSet::new();
+    let mut links = HashMap::new();
+    let mut end = 0;
+    let formula = keg
+        .parent()
+        .and_then(Path::to_str)
+        .ok_or_else(|| invalid("invalid formula"))?;
+    let expected_prefix = format!("prefix=@@HOMEBREW_PREFIX@@/opt/{formula}");
+    let mut has_header = false;
+    let mut has_library = false;
+    let mut has_pc = false;
+    // Raw entries only. No PAX, GNU path extensions, ownership, modes or xattrs.
+    for entry in tar.entries()?.raw(true) {
+        let entry = entry?;
+        let path = entry.path()?.into_owned();
+        if !path.starts_with(keg)
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            || seen.len() >= MAX_ENTRIES
+            || !seen.insert(path.clone())
+        {
+            return Err(invalid("unexpected or duplicate keg path"));
+        }
+        let start = entry.raw_file_position() as usize;
+        let size = usize::try_from(entry.size()).map_err(|_| invalid("oversized entry"))?;
+        let data = bytes
+            .get(start..)
+            .and_then(|s| s.get(..size))
+            .ok_or_else(|| invalid("truncated bottle entry"))?;
+        end = (start + size).next_multiple_of(512);
+        let output = cellar.join(&path);
+        let relative = path
+            .strip_prefix(keg)
+            .map_err(|_| invalid("invalid keg path"))?;
+        // Create each spelling once. If the filesystem aliases two Linux
+        // directories, the second exclusive mkdir fails before publication.
+        let kind = entry.header().entry_type();
+        let directory = if kind == EntryType::Directory {
+            path.as_path()
+        } else {
+            path.parent().unwrap()
+        };
+        let mut current = cellar.to_owned();
+        for part in directory {
+            current.push(part);
+            if directories.insert(current.clone()) {
+                super::private_dir(&current)?;
+            }
+        }
+        match kind {
+            EntryType::Directory if size == 0 => {}
+            EntryType::Regular if !relative.as_os_str().is_empty() => {
+                let name = relative
+                    .to_str()
+                    .ok_or_else(|| invalid("non-UTF8 bottle path"))?;
+                let content = relocate(name, data, &mut tab, &expected_prefix)?;
+                has_header |= name.starts_with("include/") && !data.is_empty();
+                has_library |= relative.parent() == Some(Path::new("lib"))
+                    && (name.ends_with(".a") || data.starts_with(b"\x7fELF"))
+                    && !data.is_empty();
+                has_pc |= relative.parent() == Some(Path::new("lib/pkgconfig"))
+                    && name.ends_with(".pc")
+                    && !data.is_empty();
+                super::write_private(&output, &content)?;
+                files.insert(output);
+            }
+            EntryType::Symlink if size == 0 && !relative.as_os_str().is_empty() => {
+                let target = entry
+                    .link_name()?
+                    .ok_or_else(|| invalid("missing link target"))?
+                    .into_owned();
+                if target.file_name() != Some(target.as_os_str()) {
+                    return Err(invalid("expected a sibling symlink"));
+                }
+                links.insert(output, target);
+            }
+            _ => return Err(invalid("unsupported tar entry")),
+        }
+    }
+    if !bytes
+        .get(end..)
+        .is_some_and(|rest| rest.len() >= 1024 && rest.iter().all(|&b| b == 0))
+    {
+        return Err(invalid("missing tar terminator or trailing data"));
+    }
+    if !tab.changed_files.is_empty() || !tab.linkage_files.is_empty() {
+        return Err(invalid("missing relocation inputs"));
+    }
+    if !has_header || !has_library || !has_pc {
+        return Err(invalid(
+            "expected a development library with pkg-config metadata",
+        ));
+    }
+    // Validate aliases before creating any links. A linker name can point
+    // through a SONAME to a versioned file. Bound the work even for cycles.
+    for link in links.keys() {
+        let mut current = link.clone();
+        for _ in 0..16 {
+            let Some(target) = links.get(&current) else {
+                break;
+            };
+            current.set_file_name(target);
+        }
+        if !files.contains(&current) {
+            return Err(invalid(
+                "expected a short sibling link chain to a regular file",
+            ));
+        }
+    }
+    for (link, target) in links {
+        symlink(target, link)?;
+    }
+    Ok(())
+}
+
+fn relocate(name: &str, bytes: &[u8], tab: &mut Tab, expected_prefix: &str) -> io::Result<Vec<u8>> {
+    let mut data = bytes.to_vec();
+    if tab.changed_files.remove(name) {
+        if Path::new(name).parent() != Some(Path::new("lib/pkgconfig")) || !name.ends_with(".pc") {
+            return Err(invalid("unsupported text relocation"));
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid("invalid pkg-config file"))?;
+        let (prefix, rest) = text
+            .split_once('\n')
+            .ok_or_else(|| invalid("missing pkg-config prefix"))?;
+        if prefix != expected_prefix {
+            return Err(invalid("unsupported pkg-config prefix"));
+        }
+        data = format!("prefix=${{pcfiledir}}/../..\n{rest}").into_bytes();
+    }
+    if tab.linkage_files.remove(name) {
+        elf::relocate(&mut data)?;
+        return Ok(data);
+    } else if data.starts_with(b"\x7fELF") {
+        return Err(invalid("unlisted ELF file"));
+    }
+    if data
+        .windows(b"@@HOMEBREW".len())
+        .any(|s| s == b"@@HOMEBREW")
+    {
+        return Err(invalid("unresolved Homebrew placeholder"));
+    }
+    Ok(data)
+}

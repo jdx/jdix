@@ -5,10 +5,15 @@
 //! host. A bottle can record a different dependency version than the current
 //! formula index and require a newer glibc than the host provides.
 //!
-//! No host probing, downloads, verification of artifact bytes or formula execution.
+//! On Linux and macOS, dependency-free x86-64 Linux libraries can be staged
+//! from pinned OCI index and bottle bytes. No downloads or formula execution.
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod install;
 mod metadata;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use install::Installed;
 
 use Failure::{Invalid, Unsupported};
 use metadata::{Entry, Formula, Variants};
@@ -43,8 +48,8 @@ pub struct Index {
     names: HashMap<String, String>,
 }
 
-fn invalid(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 impl Index {
@@ -191,17 +196,7 @@ impl Formula {
             other => return Err(Unsupported(format!("fixed or unknown cellar {other}"))),
         };
         let digest = &file.sha256;
-        let repo = name.replace('@', "/").replace('+', "x");
-        if digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"@+._-".contains(&b))
-            || repo.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || file.url != format!("https://ghcr.io/v2/homebrew/core/{repo}/blobs/sha256:{digest}")
-        {
+        if !valid_core_bottle(name, digest, &file.url) {
             return Err(Invalid("invalid core bottle URL or SHA-256".into()));
         }
         Ok(Bottle {
@@ -216,4 +211,19 @@ impl Formula {
             dependencies: vec![],
         })
     }
+}
+
+// Only the registry repository is escaped. The formula, keg directory and
+// OCI title all retain the canonical name.
+fn valid_core_bottle(name: &str, digest: &str, url: &str) -> bool {
+    let repo = name.replace('@', "/").replace('+', "x");
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@+._-".contains(&b))
+        && repo.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && url == format!("https://ghcr.io/v2/homebrew/core/{repo}/blobs/sha256:{digest}")
 }
