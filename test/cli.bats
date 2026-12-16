@@ -1,0 +1,90 @@
+#!/usr/bin/env bats
+
+setup() {
+  bats_require_minimum_version 1.12.0
+  export NO_COLOR=1
+  local target="${CARGO_TARGET_DIR:-target}"
+  local bin
+  bin=$(cd "$target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}debug" && pwd)
+  cli="$bin/mise-pkg"
+  "$bin/examples/bats_index"
+  cd "$BATS_TEST_TMPDIR/lookup fixtures" || return 1
+  index="$PWD/local index"
+  key="$PWD/trusted key"
+  lookup=("$cli" lookup jq 1.8.2 --system x86_64-linux --output bin --index "$index" --key "$key")
+}
+
+# A successful downstream consumer must not hide a lookup error or receive
+# diagnostic bytes. Check the file too, since Bash strips trailing newlines.
+reject_lookup() {
+  run -1 --separate-stderr bats_pipe "${lookup[@]}" \| tee received
+  [[ -f received && ! -s received ]]
+  [[ "$stderr" == "mise-pkg: "*"$1"* ]]
+}
+
+@test "signed lookup handles spaces and pipes exactly one store path" {
+  printf '%s\n' /nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin > expected
+  run -0 --separate-stderr bats_pipe "${lookup[@]}" \| cmp expected -
+  [ -z "$stderr" ]
+}
+
+@test "unknown flags and extra positional arguments are usage errors before any file reads" {
+  rm "$key"
+  for arg in --unknown unexpected; do
+    run -2 --separate-stderr "${lookup[@]}" "$arg"
+    [ -z "$output" ]
+    [[ "$stderr" == *"$arg"* ]]
+    [[ "$stderr" == *"Usage: mise-pkg lookup"* ]]
+  done
+}
+
+@test "unsupported completion shells cannot feed diagnostics into a shell" {
+  run -1 --separate-stderr bats_pipe "$cli" completion nonexistent \| tee received
+  [[ -f received && ! -s received ]]
+  [[ "$stderr" == *"unsupported shell"* ]]
+}
+
+@test "missing files identify the exact path, even when it contains spaces" {
+  rm "$key"
+  reject_lookup "$key"
+  mv "other key" "$key"
+  rm "$index/manifest.sig"
+  reject_lookup "$index/manifest.sig"
+}
+
+@test "short raw public keys and signatures are rejected before verification" {
+  cp "$key" valid
+  printf short > "$key"
+  reject_lookup "32-byte public key"
+  mv valid "$key"
+  printf short > "$index/manifest.sig"
+  reject_lookup "64-byte signature"
+}
+
+@test "a trailing byte exceeds the key and signature limits" {
+  cp "$key" valid
+  printf '\n' >> "$key"
+  reject_lookup "$key exceeds 32 bytes"
+  mv valid "$key"
+  printf '\n' >> "$index/manifest.sig"
+  reject_lookup "$index/manifest.sig exceeds 64 bytes"
+}
+
+@test "oversized manifest and shard report the offending file" {
+  for file in "$index"/shards/* "$index/manifest.json"; do
+    dd if=/dev/zero of="$file" bs=1 count=1 seek=16777216 2>/dev/null
+    reject_lookup "$file exceeds 16777216 bytes"
+  done
+}
+
+@test "malformed JSON is diagnosed only after authentication" {
+  mv malformed.json "$index/manifest.json"
+  reject_lookup "signature"
+  mv malformed.sig "$index/manifest.sig"
+  reject_lookup "invalid index JSON"
+}
+
+@test "an unrelated public key cannot authorize the index" {
+  mv "other key" "$key"
+  reject_lookup "signature"
+}

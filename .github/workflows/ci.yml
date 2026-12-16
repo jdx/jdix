@@ -24,6 +24,17 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --workspace --locked
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        if: runner.os == 'Linux'
+        with:
+          min_version: 2026.12.0
+          install_args: bats
+          cache: false
+        env:
+          MISE_LOCKED: "1"
+      # cargo test already built the CLI and its example fixture generator.
+      - run: bats test
+        if: runner.os == 'Linux'
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
