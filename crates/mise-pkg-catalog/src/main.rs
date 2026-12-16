@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use mise_pkg_index::{Manifest, Resolution, generate};
+use mise_pkg_index::{Manifest, Resolution, generate, generate_install};
+mod install;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -13,6 +14,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const LIMIT: u64 = 16 << 20; // Match mise-pkg lookup's manifest and shard limits.
 const FORMAT: &str = "mise-pkg-snapshot-v1";
 const USAGE: &str = "mise-pkg-catalog stage DEST SEQUENCE ISSUED EXPIRES ROW.json... < seed.raw
+mise-pkg-catalog stage-install DEST SEQUENCE ISSUED EXPIRES CACHE ROW.json... < seed.raw
 mise-pkg-catalog verify CATALOG PUBLIC.key NOW new|SEQUENCE:SNAPSHOT_SHA256
 Times are Unix seconds. The seed must contain exactly 32 raw bytes.";
 
@@ -53,16 +55,22 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     if !path.symlink_metadata()?.is_file() {
-        return Err(format!("expected a regular file at {}", path.display()).into());
+        return Err(io::Error::other(format!(
+            "expected a regular file at {}",
+            path.display()
+        )));
     }
     let mut data = Vec::new();
     fs::File::open(path)?
         .take(limit + 1)
         .read_to_end(&mut data)?;
     if data.len() as u64 > limit {
-        return Err(format!("{} exceeds {limit} bytes", path.display()).into());
+        return Err(io::Error::other(format!(
+            "{} exceeds {limit} bytes",
+            path.display()
+        )));
     }
     Ok(data)
 }
@@ -124,6 +132,7 @@ fn stage(
     sequence: u64,
     issued: u64,
     expires: u64,
+    cache: Option<&Path>,
     files: &[String],
 ) -> Result<String> {
     let rows = files
@@ -133,7 +142,14 @@ fn stage(
                 .map_err(|err| format!("{file}: {err}"))?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let bundle = generate(rows)?;
+    let bundle = match cache {
+        Some(cache) => generate_install(
+            rows.into_iter()
+                .map(|row| install::record(cache, row))
+                .collect::<Result<_>>()?,
+        )?,
+        None => generate(rows)?,
+    };
     let snapshot = Snapshot {
         format: FORMAT.into(),
         sequence,
@@ -180,12 +196,20 @@ fn stage(
 fn run() -> Result<String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [cmd, dest, seq, issued, expires, files @ ..] if cmd == "stage" && !files.is_empty() => {
+        [cmd, dest, seq, issued, expires, args @ ..] if !args.is_empty() => {
+            let (cache, files) = match (cmd.as_str(), args) {
+                ("stage", [_, ..]) => (None, args),
+                ("stage-install", [cache, files @ ..]) if !files.is_empty() => {
+                    (Some(Path::new(cache)), files)
+                }
+                _ => return Err(USAGE.into()),
+            };
             stage(
                 Path::new(dest),
                 seq.parse()?,
                 issued.parse()?,
                 expires.parse()?,
+                cache,
                 files,
             )
         }

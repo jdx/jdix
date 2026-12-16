@@ -12,7 +12,8 @@ Never trust this seed for distribution.
 ```sh
 cargo build --offline --locked -p mise-pkg-catalog -p mise-pkg-cli
 out=$(mktemp -d)/jq
-head -c 32 /dev/zero | target/debug/mise-pkg-catalog stage "$out" 1 100 200 \
+head -c 32 /dev/zero | target/debug/mise-pkg-catalog stage-install "$out" 1 100 200 \
+  tests/fixtures/jq-1.8.2/cache \
   tests/fixtures/jq-1.8.2/resolution.json
 target/debug/mise-pkg-catalog verify "$out/catalog" "$out/public.key" 150 new
 target/debug/mise-pkg lookup --index "$out/catalog" --key "$out/public.key" \
@@ -21,9 +22,25 @@ target/debug/mise-pkg lookup --index "$out/catalog" --key "$out/public.key" \
 
 The last command prints `/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin`.
 
+## Installer metadata
+
+Use `stage-install DEST SEQUENCE ISSUED EXPIRES CACHE ROW.json...` to build
+a v2 index. Supply a local directory of raw `<hash>.narinfo` files. The store
+client checks the pinned path and cache.nixos.org-1 signatures for every
+reachable object before signing. Missing or invalid metadata aborts staging.
+No archives or network access are needed.
+
+The catalog pins the exact root narinfo bytes, including transport fields
+outside the cache signature. A transport change requires a new catalog.
+For each distinct store path length in the verified closure, staging reserves
+a slash and enough base32 alias bytes for all objects of that length. The
+smallest remaining budget is the maximum prefix length in bytes. For jq the
+shortest dependency path has 52 bytes and leaves 50 bytes.
+
 ## Artifacts
 
-`stage DEST SEQUENCE ISSUED EXPIRES ROW.json...` reads exactly 32 raw Ed25519
+`stage DEST SEQUENCE ISSUED EXPIRES ROW.json...` creates a path-only v1 index.
+Both commands read exactly 32 raw Ed25519
 seed bytes from standard input. Use a fresh destination under a private,
 single-writer parent directory. The tool prepares a sibling temporary tree,
 checks it at the issue time and renames it into place. Input order, filenames
@@ -33,7 +50,7 @@ and the host clock have no effect on artifact bytes.
 DEST/
   public.key                 raw 32-byte verification key
   catalog/
-    manifest.json            mise-pkg-index-v1
+    manifest.json            mise-pkg-index-v1 or mise-pkg-index-v2
     manifest.sig             raw 64-byte Ed25519 signature over manifest.json
     shards/<sha256>          one per tool and system
     snapshot.json            mise-pkg-snapshot-v1
