@@ -199,7 +199,9 @@ impl Stage {
     #[cfg(target_os = "macos")]
     fn clone_directory(&self, path: &Path) -> io::Result<Publication> {
         use rustix::fs::{CloneFlags, fclonefileat};
-        match fclonefileat(&self._lock, CWD, path, CloneFlags::empty()) {
+        // Without NOFOLLOW a racing dangling symlink can redirect the clone
+        // to a missing target outside the store, despite the exclusive create.
+        match fclonefileat(&self._lock, CWD, path, CloneFlags::NOFOLLOW) {
             Ok(()) | Err(Errno::EXIST) => Ok(Publication::VerifyDestination),
             Err(e) => Err(context(
                 "clone verified directory after rename permission denied",

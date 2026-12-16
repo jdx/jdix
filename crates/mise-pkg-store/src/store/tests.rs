@@ -191,6 +191,16 @@ fn clone_preserves_the_sealed_tree_and_recovery_only_removes_the_stage() {
     stage.clone_directory(&occupied).unwrap();
     assert_eq!(fs::read_dir(&occupied).unwrap().count(), 0);
 
+    let link = store.join("dangling");
+    let outside = temp.path().join("outside");
+    symlink(&outside, &link).unwrap();
+    stage.clone_directory(&link).unwrap();
+    assert_eq!(fs::read_link(&link).unwrap(), outside);
+    assert_eq!(
+        outside.symlink_metadata().unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
     // Simulate interruption after the clone and before stage cleanup.
     let abandoned = stage.dir.keep();
     drop(stage._lock);
