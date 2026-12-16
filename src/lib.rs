@@ -1,6 +1,10 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+pub use mise_pkg_core::{
+    Availability, PackageEnvironment, PackageRequest, Provider, Selection, select_group,
+};
+
 /// Return the relative binary cache metadata path for a store object.
 ///
 /// Accepts a direct child of `/nix/store` with a 32-character Nix base32

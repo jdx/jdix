@@ -1,0 +1,10 @@
+StorePath: /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25
+URL: nar/0fr2nsbz2dnfhanm1flhgm8wr0adqk05zip2q6li5z87jk6s6b63.nar.zst
+Compression: zstd
+FileHash: sha256:0cqw70c2is8j410s84wd0ay0xyimgiqhbzv2qz32cgbmhn6scxm6
+FileSize: 10427318
+NarHash: sha256:0fr2nsbz2dnfhanm1flhgm8wr0adqk05zip2q6li5z87jk6s6b63
+NarSize: 35578272
+References: g60m3aky9f59wgy1gi0y06xwmbw19d6m-xgcc-16.2.0-libgcc h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25 q0lbdx5yv93a3md74kjhm0v2kljjii89-libidn2-2.3.8
+Deriver: 09d60qm2zsaynsl70arr35zj055zdzl3-glibc-2.44-25.drv
+Sig: cache.nixos.org-1:J5eLWBFS78oBp5aaAtccDDtL8f7v7USQMIynVrxdsIZ0t2tSMXlbe0gRDbp3geBPoFraKg8DAJPkSMfBkEv9Dg==

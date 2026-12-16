@@ -1,0 +1,9 @@
+StorePath: /nix/store/g60m3aky9f59wgy1gi0y06xwmbw19d6m-xgcc-16.2.0-libgcc
+URL: nar/02crsn39w9wxan1z3dz9g1zb76l09jb462qzb3q8r8zic4p2k6rg.nar.zst
+Compression: zstd
+FileHash: sha256:0g7d21y86dzgsyczmic55v51w07b1zq2wwi25lhk9l19ii0lcgmr
+FileSize: 95571
+NarHash: sha256:02crsn39w9wxan1z3dz9g1zb76l09jb462qzb3q8r8zic4p2k6rg
+NarSize: 202272
+Deriver: 8xikahr8dncb033rwcgswj0ckhn7dmzr-xgcc-16.2.0.drv
+Sig: cache.nixos.org-1:fszrCRtfaaRN7PggNCEXYb+aaTZV06BcQHnE5hjr6BbwYNFX/RPd+BnQYT6zTlQkE8kYqTD93Ef88FfEJnxfAQ==

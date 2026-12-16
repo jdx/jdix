@@ -1,0 +1,15 @@
+[tasks.test]
+run = "cargo test --workspace --locked"
+
+[tasks.lint]
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
+  "cargo deny check licenses",
+]
+
+[tasks.lint-fix]
+run = "cargo fmt --all"
+
+[tasks.ci]
+depends = ["lint", "test"]

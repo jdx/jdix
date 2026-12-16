@@ -1,8 +1,25 @@
-[package]
-name = "mise-pkg"
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
 version = "0.0.1"
 edition = "2024"
-description = "Native package management for mise"
 license = "MIT"
 repository = "https://github.com/jdx/mise-pkg"
+
+[workspace.dependencies]
+mise-pkg-core = { version = "=0.0.1", path = "crates/mise-pkg-core" }
+serde = { version = "1", features = ["derive"] }
+
+[package]
+name = "mise-pkg"
+version.workspace = true
+edition.workspace = true
+description = "Native package management for mise"
+license.workspace = true
+repository.workspace = true
 include = ["src/**", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
+
+[dependencies]
+mise-pkg-core.workspace = true

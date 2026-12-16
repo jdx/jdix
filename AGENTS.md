@@ -1,0 +1,38 @@
+# mise-pkg
+
+A Rust library for mise. Keep provider behavior independent of the host CLI.
+The first target is a cached jq installation in a private prefix without system Nix.
+Development is pre-1.0. Keep changes focused and testable. No external PRs.
+
+## Workspace
+
+- The root crate exposes the public API. Shared types and group selection live in
+  mise-pkg-core. Each subsystem owns its own crate under crates/. Cargo automatically
+  includes new crates. Inherit workspace version, license, repository and edition.
+  Use path and version dependencies between crates. Regenerate Cargo.lock with Cargo,
+  preserving unrelated resolutions. The integration lead owns shared interfaces,
+  release automation, workspace configuration and merges.
+- Each provider handles its own version semantics and solves an entire explicit group.
+  Honor explicit selections and compatible locks. An unsupported package can be
+  skipped. A failed verification, network request or locked install must fail closed.
+- Keep upstream identities separate from local transformed outputs. Use full hashes
+  and immutable source identities. No credentials or machine-local paths in locks.
+  Never collect system packages or modify a user's profiles during private installs.
+- Never run package code during shell activation. Test third-party artifacts only
+  with isolated homes, no credentials, restricted writes and no network during execution.
+  Use synthetic fixtures for CI. No hosted builds of user flakes.
+- The MIT project owns its implementations. Do not depend on crates from other Nix
+  implementations. Reimplement from published formats and behavioral tests. No
+  GPL or LGPL code or copied fixtures. For vendored permissive code record provenance,
+  commit, license, notices and local changes. Check transitive dependencies with
+  cargo deny. Never lower the license checks to add a dependency.
+
+## Development
+
+Use cargo fmt --all, cargo clippy --workspace --all-targets --all-features --locked
+-- -D warnings, cargo test --workspace --locked and cargo deny check licenses.
+Use mise run ci for the combined checks. No Clippy exclusions. Use conventional commits.
+Use separate codex/ branches and ready-for-review PRs against main. Monitor each PR
+through successful checks and address actionable review feedback. Follow jdx's
+AI disclosure rules for GitHub content. Coordinate Cargo.lock conflicts through the
+integration lead. No releases from subsystem branches.
