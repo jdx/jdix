@@ -66,7 +66,9 @@ pub struct Report {
 ///
 /// This version handles UTF-8 text, little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
-/// Mach-O files require ad hoc signing on macOS. Files are limited to 256 MiB.
+/// universal executables, dylibs and bundles must have identical entitlement
+/// blobs in both slices. Changed Mach-O files require ad hoc signing on macOS.
+/// Files are limited to 256 MiB.
 /// Unrecognized binaries without store references are copied unchanged.
 ///
 /// [ErrorKind::Unsupported] indicates a relocation limitation. Invalid inputs,

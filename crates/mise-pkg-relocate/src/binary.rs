@@ -160,6 +160,11 @@ fn check_universal<A: FatArch>(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
     ) {
         return Err(unsupported("expected a loadable universal Mach-O image"));
     }
+    // We sign the entire container in one codesign invocation. Do not
+    // risk applying one architecture's privileges to the other.
+    if slices[0].entitlements != slices[1].entitlements {
+        return Err(unsupported("different entitlements across Mach-O slices"));
+    }
     Ok(slices)
 }
 

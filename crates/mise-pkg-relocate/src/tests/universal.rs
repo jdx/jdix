@@ -71,6 +71,52 @@ fn rewrites_both_universal_macho_slices_in_place() {
     }
 }
 
+// Add a third load command pointing at a one-slot signature superblob.
+// Mach-O load commands are little-endian, the signature is big-endian.
+fn with_entitlements(mut slice: Vec<u8>, xml: &[u8]) -> Vec<u8> {
+    use object::macho;
+    let offset = slice.len() as u32 + 16;
+    let length = 28 + xml.len() as u32;
+    slice[16..20].copy_from_slice(&3_u32.to_le_bytes());
+    slice[20..24].copy_from_slice(&(offset - 32).to_le_bytes());
+    for word in [macho::LC_CODE_SIGNATURE.0, 16, offset, length] {
+        slice.extend(word.to_le_bytes());
+    }
+    for word in [
+        macho::CSMAGIC_EMBEDDED_SIGNATURE,
+        length,
+        1,
+        macho::CSSLOT_ENTITLEMENTS.0,
+        20,
+        macho::CSMAGIC_EMBEDDED_ENTITLEMENTS,
+        length - 20,
+    ] {
+        slice.extend(word.to_be_bytes());
+    }
+    slice.extend(xml);
+    slice
+}
+
+#[test]
+fn rejects_different_universal_macho_entitlements_before_signing() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/Users/test/.p"), &objects).unwrap();
+    let [arm, x86] = slices(&objects[0].store_path);
+    let sandbox = b"<dict><key>com.apple.security.app-sandbox</key><true/></dict>";
+    let empty = b"<dict/>";
+    let arm = with_entitlements(arm, sandbox);
+    let mut matched = universal(
+        false,
+        [arm.clone(), with_entitlements(x86.clone(), sandbox)],
+    );
+    assert!(binary::rewrite(&mut matched, &paths, &mut Report::default()).unwrap());
+    for other in [with_entitlements(x86.clone(), empty), x86] {
+        let mut bytes = universal(false, [arm.clone(), other]);
+        let error = binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+}
+
 #[test]
 fn rejects_malformed_universal_macho() {
     const SECOND_ENTRY: usize = HEADER_SIZE + FAT32_ENTRY_SIZE;
