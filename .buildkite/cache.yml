@@ -10,10 +10,13 @@
 # speed trade-off; drop a cache here rather than weaken that policy.
 caches:
   # Only downloaded crates and git sources. Cargo's config, credentials and
-  # installed binaries in CARGO_HOME are never restored.
+  # installed binaries in CARGO_HOME are never restored. Keyed per step, like
+  # mise and mbx: main saves overwrite, so a shared key would hold only what
+  # the last step to finish downloaded.
   - name: cargo
     cache_key:
-      - cargo-v2
+      - cargo-v3
+      - agent: step
       - agent: os
       - agent: arch
         fallback_limit: true
@@ -22,9 +25,11 @@ caches:
       - /tmp/mise-pkg-ci/cargo/registry/index
       - /tmp/mise-pkg-ci/cargo/registry/cache
       - /tmp/mise-pkg-ci/cargo/git/db
+  # Each task installs only its own tools (run.sh), so each step keeps its own.
   - name: mise
     cache_key:
-      - mise-v1
+      - mise-v2
+      - agent: step
       - agent: os
       - agent: arch
         fallback_limit: true
