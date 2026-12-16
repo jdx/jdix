@@ -81,18 +81,26 @@ fn lockable(record: &RepoDataRecord) -> bool {
         && safe_component(&id.build_string)
 }
 
+// Keep raw match specs, which may include credentials, out of the lock.
+fn dependencies_sha256(
+    depends: &[String],
+    constrains: &[String],
+    extras: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<String, Error> {
+    let rules =
+        serde_json::to_vec(&(depends, constrains, extras)).map_err(|_| Error::InvalidDependency)?;
+    Ok(hex::encode(Sha256::digest(rules)))
+}
+
 fn locked(record: &RepoDataRecord) -> Result<LockedPackage, Error> {
     let package = &record.package_record;
     let id = &record.identifier.identifier;
-    // Keep raw match specs, which may include credentials, out of the lock.
-    let rules = serde_json::to_vec(&(
-        &package.depends,
-        &package.constrains,
-        &package.extra_depends,
-    ))
-    .map_err(|_| Error::InvalidDependency)?;
     Ok(LockedPackage {
-        dependencies_sha256: hex::encode(Sha256::digest(rules)),
+        dependencies_sha256: dependencies_sha256(
+            &package.depends,
+            &package.constrains,
+            &package.extra_depends,
+        )?,
         name: package.name.as_normalized().to_owned(),
         version: id.version.clone(),
         build: id.build_string.clone(),
@@ -338,3 +346,8 @@ fn prepare(record: &RepoDataRecord) -> Result<Cow<'_, RepoDataRecord>, Error> {
     }
     Ok(prepared)
 }
+
+#[cfg(unix)]
+mod materialize;
+#[cfg(unix)]
+pub use materialize::{InstalledGroup, MaterializeError};

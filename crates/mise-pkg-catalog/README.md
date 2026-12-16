@@ -1,0 +1,66 @@
+# Stage an offline package catalog
+
+This private tool consumes one local `mise_pkg_index::Resolution` JSON object
+per file. It never fetches upstream data or uploads the result. The jq input
+pins nixpkgs revision `39ad350a0602fa0a58a544344e3e9187526ea45c`.
+The publisher is responsible for checking each mapping against its source.
+
+From the workspace root, with dependencies already cached, reproduce the
+fixture using an intentionally public all-zero **test seed** and a fixed clock.
+Never trust this seed for distribution.
+
+```sh
+cargo build --offline --locked -p mise-pkg-catalog -p mise-pkg-cli
+out=$(mktemp -d)/jq
+head -c 32 /dev/zero | target/debug/mise-pkg-catalog stage "$out" 1 100 200 \
+  tests/fixtures/jq-1.8.2/resolution.json
+target/debug/mise-pkg-catalog verify "$out/catalog" "$out/public.key" 150 new
+target/debug/mise-pkg lookup --index "$out/catalog" --key "$out/public.key" \
+  --system x86_64-linux --output bin jq 1.8.2
+```
+
+The last command prints `/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin`.
+
+## Artifacts
+
+`stage DEST SEQUENCE ISSUED EXPIRES ROW.json...` reads exactly 32 raw Ed25519
+seed bytes from standard input. Use a fresh destination under a private,
+single-writer parent directory. The tool prepares a sibling temporary tree,
+checks it at the issue time and renames it into place. Input order, filenames
+and the host clock have no effect on artifact bytes.
+
+```text
+DEST/
+  public.key                 raw 32-byte verification key
+  catalog/
+    manifest.json            mise-pkg-index-v1
+    manifest.sig             raw 64-byte Ed25519 signature over manifest.json
+    shards/<sha256>          one per tool and system
+    snapshot.json            mise-pkg-snapshot-v1
+    snapshot.sig             raw 64-byte Ed25519 signature over snapshot.json
+```
+
+Only the contents of `catalog/` belong in a distribution tree. Pin the key
+independently through a trusted channel. Both signatures cover exact file
+bytes. The snapshot signs a positive sequence, issue and expiry times in Unix
+seconds and the full lowercase SHA-256 digest of the manifest. Each manifest
+and shard is limited to 16 MiB to match the lookup client.
+
+## Freshness and rollback
+
+Run `verify CATALOG PUBLIC.key NOW CHECKPOINT` against a private, stable copy.
+Supply trusted current Unix time. Verification requires `issued <= NOW < expires`,
+checks both signatures and every shard, and prints
+`sequence:sha256-of-snapshot-json` on success. The existing `mise-pkg lookup`
+checks the manifest and selected shard only. Run verification before activation.
+
+Use `new` only for initial trust with no prior state. A first client can accept
+any unexpired signed snapshot, so ship a trusted minimum checkpoint with the
+key when initial rollback protection matters. Persist the last accepted
+checkpoint outside the catalog per trusted feed. Serialize updates and
+atomically replace that checkpoint after verification, before exposing the
+verified catalog. A missing checkpoint after bootstrap must stop the update.
+A lower sequence or a different snapshot at the same sequence fails. Advance
+the sequence for every renewal, including a deliberate return to older rows.
+Key rotation requires independent trust provisioning. This tool leaves
+checkpoint storage, clock trust and promotion to the caller.

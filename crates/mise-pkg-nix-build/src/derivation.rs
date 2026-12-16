@@ -237,6 +237,15 @@ impl BuildPlan {
         store: &Path,
         staged: &[StagedInput],
     ) -> Result<Self, BuildError> {
+        Self::prepare(json, store, staged, false)
+    }
+
+    pub(super) fn prepare(
+        json: &[u8],
+        store: &Path,
+        staged: &[StagedInput],
+        isolated: bool,
+    ) -> Result<Self, BuildError> {
         let doc: Document = serde_json::from_slice(json)?;
         if doc.version != 4 || doc.derivations.len() != 1 {
             return Err(Unsupported("expected one v4 derivation".into()));
@@ -305,7 +314,11 @@ impl BuildPlan {
         ordered.sort_by_key(|i| &i.input);
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(&(
-            "mise-pkg-nix-build-v2",
+            if isolated {
+                "mise-pkg-nix-build-bwrap-v1"
+            } else {
+                "mise-pkg-nix-build-v2"
+            },
             prefix,
             ordered,
         ))?);
@@ -338,6 +351,7 @@ impl BuildPlan {
             .collect::<Result<_, BuildError>>()?;
         Ok(Self {
             id,
+            isolated,
             directory,
             builder,
             args,

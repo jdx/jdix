@@ -1,0 +1,157 @@
+use crate::parse::{Expr, Param};
+use crate::{Error, Result, Value, eval, parse};
+use serde::Deserialize;
+
+/// Evaluated input attributes for a single ordinary derivation. These are
+/// untrusted data. No builder has been run, store identity computed, or
+/// source, output or executable verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagePlan {
+    pub name: String,
+    pub system: String,
+    pub builder: String,
+    pub args: Vec<String>,
+}
+
+/// Inspect `packages.<system>.<package>` of a self-contained locked flake.
+///
+/// Accepts a [version 7 lock](https://nix.dev/manual/nix/2.35/command-ref/new-cli/nix3-flake.html)
+/// with only an empty `root` node. The lock does not pin the root source itself.
+/// The caller owns the source identity. External inputs, reading `self`,
+/// and derivation attributes beyond name, system, builder and args are
+/// unsupported. No lock generation, fetching, build or fallback occurs.
+pub fn plan_locked_package(
+    source: &str,
+    lock: &str,
+    system: &str,
+    package: &str,
+) -> Result<PackagePlan> {
+    check_lock(lock)?;
+    let expr = parse::parse(source)?;
+    check_flake(&expr)?;
+    let Value::Attrs(mut attrs) = eval::package(&expr, system, package)? else {
+        return Err(Error::Type("derivation attribute set"));
+    };
+    let mut required = |key: &str| {
+        let value = attrs
+            .remove(key)
+            .ok_or_else(|| Error::Missing(key.into()))?;
+        let text = string(value)?;
+        if text.is_empty() {
+            return Err(Error::InvalidPackage("empty required attribute"));
+        }
+        Ok(text)
+    };
+    let name = required("name")?;
+    // Leave room for the .drv suffix in a 211-byte store object name.
+    if name.len() > 207
+        || matches!(name.split('-').next(), Some("." | ".."))
+        || name.ends_with(".drv")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
+    {
+        return Err(Error::InvalidPackage("invalid ordinary derivation name"));
+    }
+    let target = required("system")?;
+    let builder = required("builder")?;
+    if builder.starts_with("builtin:") {
+        return Err(Error::Unsupported("internal Nix builder"));
+    }
+    if target != system {
+        return Err(Error::InvalidPackage(
+            "system differs from requested package system",
+        ));
+    }
+    let args = match attrs.remove("args") {
+        None => Vec::new(),
+        Some(Value::List(items)) => items.into_iter().map(string).collect::<Result<_>>()?,
+        Some(_) => return Err(Error::Type("derivation argument list")),
+    };
+    if !attrs.is_empty() {
+        return Err(Error::Unsupported("extra derivation attributes"));
+    }
+    Ok(PackagePlan {
+        name,
+        system: target,
+        builder,
+        args,
+    })
+}
+
+fn string(value: Value) -> Result<String> {
+    match value {
+        Value::String(text) if text.contains('\0') => {
+            Err(Error::InvalidPackage("NUL in derivation string"))
+        }
+        Value::String(text) => Ok(text),
+        _ => Err(Error::Type("string derivation attribute or argument")),
+    }
+}
+
+fn check_flake(expr: &Expr) -> Result<()> {
+    let Expr::Set {
+        recursive: false,
+        fields,
+    } = expr
+    else {
+        return Err(Error::Unsupported("non-literal flake root"));
+    };
+    for (name, value) in fields {
+        match (name.as_str(), value) {
+            ("description", Expr::String(_)) => {}
+            ("inputs", Expr::Set { fields, .. }) if fields.is_empty() => {}
+            ("inputs", _) => return Err(Error::Unsupported("external flake inputs")),
+            ("outputs", Expr::Lambda(Param::Fields { names, .. }, _))
+                if names.iter().any(|n| n != "self") =>
+            {
+                return Err(Error::Unsupported("implicit flake inputs"));
+            }
+            ("outputs", Expr::Lambda(..)) => {}
+            ("outputs", _) => return Err(Error::Type("flake outputs function")),
+            _ => return Err(Error::Unsupported("flake metadata")),
+        }
+    }
+    Ok(())
+}
+
+fn check_lock(lock: &str) -> Result<()> {
+    // Use typed fields to reject duplicate JSON keys even for the root node.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Lock {
+        version: u64,
+        root: String,
+        #[serde(rename = "nodes")]
+        _nodes: Nodes,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Nodes {
+        #[serde(rename = "root")]
+        _root: Root,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Root {
+        #[serde(default, rename = "inputs")]
+        _inputs: Empty,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+
+    if lock.len() > 16 * 1024 {
+        return Err(Error::Limit);
+    }
+    // Serde also accepts positional arrays for structs. This lock subset
+    // consists solely of objects and fixed scalar values.
+    if lock.contains('[') {
+        return Err(Error::InvalidLock);
+    }
+    let lock: Lock = serde_json::from_str(lock).map_err(|_| Error::InvalidLock)?;
+    if lock.version != 7 || lock.root != "root" {
+        return Err(Error::InvalidLock);
+    }
+    Ok(())
+}

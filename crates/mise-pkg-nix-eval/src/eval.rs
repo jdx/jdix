@@ -43,7 +43,11 @@ fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<(
             scopes.pop();
         }
         Expr::Select(set, _) => validate(set, scopes)?,
-        Expr::Call(_, terms) | Expr::Add(terms) => {
+        Expr::Call(_, terms)
+        | Expr::Add(terms)
+        | Expr::List(terms)
+        | Expr::Concat(terms)
+        | Expr::Interpolate(terms) => {
             if let Expr::Call(func, _) = expr {
                 validate(func, scopes)?;
             }
@@ -86,6 +90,7 @@ impl<'a> Scope<'a> {
 
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
+    UnavailableSelf,
     Busy,
     Done(Head<'a>),
 }
@@ -97,6 +102,12 @@ enum Head<'a> {
     Int(i64),
     String(Rc<str>),
     Set(Rc<Fields<'a>>),
+    List(Rc<Vec<Id>>),
+    Builtins,
+    Length,
+    ElemAt(Option<Id>),
+    Derivation,
+    Recipe(Id),
     Closure(&'a Param, &'a Expr, Env<'a>),
     Throw,
 }
@@ -104,6 +115,7 @@ enum Head<'a> {
 struct Eval<'a> {
     heap: Vec<Thunk<'a>>,
     budget: usize,
+    planning: bool,
 }
 
 pub(crate) fn run(
@@ -111,11 +123,7 @@ pub(crate) fn run(
     inputs: Option<&BTreeMap<String, Value>>,
     path: &[&str],
 ) -> Result<Value> {
-    validate(expr, &mut Vec::new())?;
-    let mut eval = Eval {
-        heap: Vec::new(),
-        budget: 8 * 1024 * 1024,
-    };
+    let mut eval = Eval::new(expr, false)?;
     let mut head = eval.evaluate(expr, &Env::default(), 0)?;
     if let Some(inputs) = inputs {
         let outputs = eval.select(head, "outputs", 0)?;
@@ -129,7 +137,34 @@ pub(crate) fn run(
     eval.materialize(head, &mut Vec::new())
 }
 
+pub(crate) fn package(expr: &Expr, system: &str, name: &str) -> Result<Value> {
+    let mut eval = Eval::new(expr, true)?;
+    let root = eval.evaluate(expr, &Env::default(), 0)?;
+    let outputs = eval.select(root, "outputs", 0)?;
+    // Root-only flakes can bind self, but reading it needs the recursive graph.
+    let this = eval.push(Thunk::UnavailableSelf);
+    let args = eval.push(Thunk::Done(Head::Set(Rc::new(vec![("self", this)]))));
+    let mut result = eval.apply(outputs, args, 0)?;
+    for component in ["packages", system, name] {
+        result = eval.select(result, component, 0)?;
+    }
+    let Head::Recipe(id) = result else {
+        return Err(Error::Type("derivation package"));
+    };
+    let attrs = eval.force(id, 0)?;
+    eval.materialize(attrs, &mut Vec::new())
+}
+
 impl<'a> Eval<'a> {
+    fn new(expr: &Expr, planning: bool) -> Result<Self> {
+        validate(expr, &mut Vec::new())?;
+        Ok(Self {
+            heap: Vec::new(),
+            budget: 8 * 1024 * 1024,
+            planning,
+        })
+    }
+
     // Bound work, including expansion of shared subtrees and repeated concatenation.
     fn charge(&mut self, cost: usize) -> Result<()> {
         self.budget = self.budget.checked_sub(cost).ok_or(Error::Limit)?;
@@ -159,6 +194,7 @@ impl<'a> Eval<'a> {
 
     fn force(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
         match &self.heap[id] {
+            Thunk::UnavailableSelf => Err(Error::Unsupported("recursive flake self")),
             Thunk::Busy => Err(Error::Recursion),
             Thunk::Done(value) => Ok(value.clone()),
             Thunk::Pending(expr, env) => {
@@ -198,6 +234,17 @@ impl<'a> Eval<'a> {
 
     fn select(&mut self, set: Head<'a>, name: &str, depth: usize) -> Result<Head<'a>> {
         self.charge(1 + name.len())?;
+        if matches!(set, Head::Builtins) {
+            return match name {
+                "length" => Ok(Head::Length),
+                "elemAt" => Ok(Head::ElemAt(None)),
+                "derivation" if self.planning => Ok(Head::Derivation),
+                _ => Err(Error::Unsupported("built-in")),
+            };
+        }
+        if matches!(set, Head::Recipe(_)) {
+            return Err(Error::Unsupported("derivation attribute selection"));
+        }
         let Head::Set(fields) = set else {
             return Err(Error::Type("attribute set"));
         };
@@ -210,6 +257,27 @@ impl<'a> Eval<'a> {
     fn apply(&mut self, func: Head<'a>, arg: Id, depth: usize) -> Result<Head<'a>> {
         let (param, body, env) = match func {
             Head::Closure(param, body, env) => (param, body, env),
+            Head::Derivation => return Ok(Head::Recipe(arg)),
+            Head::Length => {
+                let Head::List(items) = self.force(arg, depth)? else {
+                    return Err(Error::Type("list argument to length"));
+                };
+                return Ok(Head::Int(items.len() as i64));
+            }
+            Head::ElemAt(None) => return Ok(Head::ElemAt(Some(arg))),
+            Head::ElemAt(Some(list)) => {
+                let Head::List(items) = self.force(list, depth)? else {
+                    return Err(Error::Type("list argument to elemAt"));
+                };
+                let Head::Int(index) = self.force(arg, depth)? else {
+                    return Err(Error::Type("integer list index"));
+                };
+                let id = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| items.get(i))
+                    .ok_or(Error::Index(index))?;
+                return self.force(*id, depth);
+            }
             Head::Throw => {
                 return match self.force(arg, depth)? {
                     Head::String(message) => Err(Error::Throw(message.to_string())),
@@ -273,7 +341,9 @@ impl<'a> Eval<'a> {
                     "false" => Ok(Head::Bool(false)),
                     "null" => Ok(Head::Null),
                     "throw" => Ok(Head::Throw),
-                    "builtins" | "import" | "derivation" => Err(Error::Unsupported("built-in")),
+                    "builtins" => Ok(Head::Builtins),
+                    "derivation" if self.planning => Ok(Head::Derivation),
+                    "import" | "derivation" => Err(Error::Unsupported("built-in")),
                     _ => Err(Error::Undefined(name.clone())),
                 }
             }
@@ -297,6 +367,41 @@ impl<'a> Eval<'a> {
                     head = self.apply(head, id, depth)?;
                 }
                 Ok(head)
+            }
+            Expr::List(items) => {
+                self.charge(128 * items.len())?;
+                let ids = items
+                    .iter()
+                    .map(|e| self.push(Thunk::Pending(e, env.clone())))
+                    .collect();
+                Ok(Head::List(Rc::new(ids)))
+            }
+            Expr::Concat(terms) => {
+                let mut ids = Vec::new();
+                for term in terms {
+                    let Head::List(items) = self.evaluate(term, env, depth + 1)? else {
+                        return Err(Error::Type("list operands for ++"));
+                    };
+                    self.charge(items.len() * size_of::<Id>())?;
+                    ids.extend_from_slice(&items);
+                }
+                Ok(Head::List(Rc::new(ids)))
+            }
+            Expr::Interpolate(parts) => {
+                let mut output = String::new();
+                for part in parts {
+                    match self.evaluate(part, env, depth + 1)? {
+                        Head::String(s) => {
+                            self.charge(s.len())?;
+                            output.push_str(&s);
+                        }
+                        Head::Set(_) | Head::Recipe(_) => {
+                            return Err(Error::Unsupported("attribute set string coercion"));
+                        }
+                        _ => return Err(Error::Type("string in interpolation")),
+                    }
+                }
+                Ok(Head::String(output.into()))
             }
             Expr::Add(terms) => {
                 let mut sum = self.evaluate(&terms[0], env, depth + 1)?;
@@ -330,26 +435,38 @@ impl<'a> Eval<'a> {
         let mut fields = Fields::new();
         for (name, value) in input {
             self.charge(128 + name.len())?;
-            let head = match value {
-                Value::Int(n) => Head::Int(*n),
-                Value::Bool(b) => Head::Bool(*b),
-                Value::Null => Head::Null,
-                Value::String(s) => {
-                    self.charge(s.len())?;
-                    Head::String(s.as_str().into())
-                }
-                Value::Attrs(set) => self.input_set(set, depth + 1)?,
-            };
+            let head = self.input(value, depth + 1)?;
             fields.push((name.as_str(), self.push(Thunk::Done(head))));
         }
         Ok(Head::Set(Rc::new(fields)))
     }
 
-    fn materialize(
-        &mut self,
-        head: Head<'a>,
-        ancestors: &mut Vec<Rc<Fields<'a>>>,
-    ) -> Result<Value> {
+    fn input(&mut self, value: &'a Value, depth: usize) -> Result<Head<'a>> {
+        if depth >= 64 {
+            return Err(Error::Limit);
+        }
+        Ok(match value {
+            Value::Int(n) => Head::Int(*n),
+            Value::Bool(b) => Head::Bool(*b),
+            Value::Null => Head::Null,
+            Value::String(s) => {
+                self.charge(s.len())?;
+                Head::String(s.as_str().into())
+            }
+            Value::Attrs(set) => self.input_set(set, depth)?,
+            Value::List(items) => {
+                let mut ids = Vec::new();
+                for item in items {
+                    self.charge(128)?;
+                    let head = self.input(item, depth + 1)?;
+                    ids.push(self.push(Thunk::Done(head)));
+                }
+                Head::List(Rc::new(ids))
+            }
+        })
+    }
+
+    fn materialize(&mut self, head: Head<'a>, ancestors: &mut Vec<Head<'a>>) -> Result<Value> {
         let depth = ancestors.len();
         if depth >= 64 {
             return Err(Error::Limit);
@@ -362,13 +479,33 @@ impl<'a> Eval<'a> {
                 self.charge(s.len())?;
                 Ok(Value::String(s.to_string()))
             }
+            Head::List(items) => {
+                if ancestors
+                    .iter()
+                    .any(|value| matches!(value, Head::List(parent) if Rc::ptr_eq(parent, &items)))
+                {
+                    return Err(Error::Recursion);
+                }
+                ancestors.push(Head::List(items.clone()));
+                let mut result = Vec::new();
+                for &id in items.iter() {
+                    self.charge(128)?;
+                    let value = self.force(id, depth)?;
+                    result.push(self.materialize(value, ancestors)?);
+                }
+                ancestors.pop();
+                Ok(Value::List(result))
+            }
             Head::Set(fields) => {
                 // A productive cycle can be selected through, but cannot be
                 // represented by a finite Value. Sharing across siblings is fine.
-                if ancestors.iter().any(|set| Rc::ptr_eq(set, &fields)) {
+                if ancestors
+                    .iter()
+                    .any(|value| matches!(value, Head::Set(parent) if Rc::ptr_eq(parent, &fields)))
+                {
                     return Err(Error::Recursion);
                 }
-                ancestors.push(fields.clone());
+                ancestors.push(Head::Set(fields.clone()));
                 let mut result = BTreeMap::new();
                 for &(name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
@@ -378,7 +515,11 @@ impl<'a> Eval<'a> {
                 ancestors.pop();
                 Ok(Value::Attrs(result))
             }
-            Head::Closure(..) | Head::Throw => Err(Error::Type("plain data, found function")),
+            Head::Builtins => Err(Error::Unsupported("builtins attribute set")),
+            Head::Recipe(_) => Err(Error::Unsupported("nested derivation")),
+            Head::Closure(..) | Head::Throw | Head::Length | Head::ElemAt(_) | Head::Derivation => {
+                Err(Error::Type("plain data, found function"))
+            }
         }
     }
 }

@@ -8,18 +8,20 @@
 //!
 //! # Private provisioning
 //!
-//! A future provisioner should pin each official release by platform, version
-//! and authenticated archive digest. Verify the complete archive before safe
-//! extraction into private staging, then atomically publish the runtime under
-//! its digest. Never run its installer. On Linux pass the unpacked store to
-//! `with_linux_store`. On Darwin a relocated runtime needs a separate receipt
-//! for its rewritten and re-signed bytes. Only a successfully verified runtime
-//! should reach [NixRuntime::new].
+//! Linux x86-64 and AArch64 callers can use `NixRuntime::provision_linux`
+//! to install and reuse a verified private runtime. The caller provides the
+//! archive transport. No installer runs and no system store is needed.
+//! Darwin still requires a separately trusted executable and dependencies.
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
 mod capture;
 mod plan;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod provision;
 mod sandbox;
 
 pub use plan::DerivationPlan;
