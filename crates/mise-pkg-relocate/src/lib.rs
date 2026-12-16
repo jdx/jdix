@@ -15,7 +15,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 1;
+pub const TRANSFORM_VERSION: u32 = 2;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,9 +57,15 @@ pub struct Report {
 /// and exclusively held by the caller. Use a short, stable absolute prefix
 /// such as `$HOME/.p`. No fallback to shared locations is attempted.
 ///
+/// Reserve a separate prefix for each complete closure. Every store path must
+/// leave room for a slash and at least one alias byte after the prefix. When
+/// fewer than 26 bytes remain for the alias, paths of that width are numbered
+/// in store path order using base32 (up to 32 objects for one byte). These
+/// names can change with closure membership. Use the full source identities
+/// in the report for comparisons.
+///
 /// This version handles UTF-8 text, little-endian ELF64 and thin little-endian
 /// Mach-O 64 (with ad hoc signing on macOS). Files are limited to 256 MiB.
-/// Paths must fit a fixed-width alias with at least 26 bytes after the prefix.
 /// Unrecognized binaries without store references are copied unchanged.
 ///
 /// [ErrorKind::Unsupported] indicates a relocation limitation. Invalid inputs,

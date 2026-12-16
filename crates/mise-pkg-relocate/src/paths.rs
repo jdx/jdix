@@ -1,4 +1,4 @@
-use crate::{StoreObject, TRANSFORM_VERSION, invalid, unsupported};
+use crate::{StoreObject, invalid, unsupported};
 use data_encoding::BASE32_NOPAD;
 use memchr::memmem;
 use sha2::{Digest, Sha256};
@@ -10,6 +10,41 @@ use std::path::{Component, Path, PathBuf};
 
 const STORE: &str = "/nix/store/";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+
+// Keep existing hash aliases stable across the introduction of compact names.
+const HASH_ALIAS_VERSION: u32 = 1;
+const MIN_HASH_LEN: usize = 26;
+
+fn hash_alias(path: &str, nar_hash: &str, len: usize) -> String {
+    let digest = Sha256::new()
+        .chain_update(HASH_ALIAS_VERSION.to_be_bytes())
+        .chain_update(path)
+        .chain_update(nar_hash)
+        .finalize();
+    let mut alias = BASE32_NOPAD.encode(&digest);
+    alias.truncate(len);
+    if len > alias.len() {
+        alias.extend(std::iter::repeat_n('_', len - alias.len()));
+    }
+    alias
+}
+
+// Use the same single-case alphabet as hash aliases. Dividing out one
+// digit at a time avoids computing 32^len, which can overflow usize.
+fn compact_alias(len: usize, mut rank: usize) -> io::Result<String> {
+    const DIGITS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut alias = vec![0; len];
+    for byte in alias.iter_mut().rev() {
+        *byte = DIGITS[rank % DIGITS.len()];
+        rank /= DIGITS.len();
+    }
+    if rank != 0 {
+        return Err(unsupported(format!(
+            "too many objects for {len}-byte aliases, use a shorter prefix"
+        )));
+    }
+    Ok(String::from_utf8(alias).expect("ASCII base32 digits"))
+}
 
 fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
@@ -38,8 +73,7 @@ impl Paths {
         {
             return Err(unsupported("prefix contains unsafe characters"));
         }
-        let mut paths = BTreeMap::new();
-        let mut names = BTreeSet::new();
+        let mut sources = BTreeMap::new();
         for object in closure {
             let path = &object.store_path;
             let Some((hash, name)) = path.strip_prefix(STORE).and_then(|s| s.split_once('-'))
@@ -62,32 +96,36 @@ impl Paths {
                 return Err(invalid(format!("invalid NAR hash for {path}")));
             }
 
-            // Only the local alias is shortened. Use at least 130 bits, check
-            // collisions, and never infer identity from a local directory name.
+            if sources.insert(path, &object.nar_hash).is_some() {
+                return Err(invalid(format!("duplicate store path {path}")));
+            }
+        }
+
+        // Each width has an independent namespace inside this empty prefix.
+        // BTreeMap visits full store paths in canonical order regardless of
+        // the caller's traversal order. Adding an object can change ranks.
+        let mut next_rank = [0; MIN_HASH_LEN];
+        let mut paths = BTreeMap::new();
+        let mut names = BTreeSet::new();
+        for (path, nar_hash) in sources {
             let len = path.len().saturating_sub(root.len() + 1);
-            if !(26..=255).contains(&len) {
+            if !(1..=255).contains(&len) {
                 return Err(unsupported(format!(
                     "prefix cannot fit {path} (maximum {} bytes)",
-                    path.len() - 27
+                    path.len() - 2
                 )));
             }
-            let digest = Sha256::new()
-                .chain_update(TRANSFORM_VERSION.to_be_bytes())
-                .chain_update(path)
-                .chain_update(object.nar_hash.as_bytes())
-                .finalize();
-            let mut alias = BASE32_NOPAD.encode(&digest);
-            alias.truncate(len);
-            if len > alias.len() {
-                alias.extend(std::iter::repeat_n('_', len - alias.len()));
+            let alias = if len < MIN_HASH_LEN {
+                let alias = compact_alias(len, next_rank[len])?;
+                next_rank[len] += 1;
+                alias
+            } else {
+                hash_alias(path, nar_hash, len)
+            };
+            if !names.insert(alias.clone()) {
+                return Err(invalid(format!("alias collision for {path}")));
             }
-            if !names.insert(alias.clone())
-                || paths.insert(path.clone(), prefix.join(&alias)).is_some()
-            {
-                return Err(invalid(format!(
-                    "duplicate path or alias collision for {path}"
-                )));
-            }
+            paths.insert(path.clone(), prefix.join(alias));
         }
         Ok(Self { by_source: paths })
     }
