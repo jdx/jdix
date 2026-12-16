@@ -1,0 +1,10 @@
+[package]
+name = "mise-pkg-env"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Scoped native dependency discovery and build flags for mise"
+
+[dependencies]
+mise-pkg-core.workspace = true

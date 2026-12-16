@@ -157,6 +157,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mise-pkg-env"
+version = "0.0.1"
+dependencies = [
+ "mise-pkg-core",
+]
+
+[[package]]
 name = "mise-pkg-index"
 version = "0.0.1"
 dependencies = [

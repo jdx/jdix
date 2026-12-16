@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/../prefix
+exec_prefix=${prefix}
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: fixture-native
+Description: Synthetic package-config discovery fixture
+Version: 1.2.3
+Libs: -L${libdir} -lfixture_native
+Cflags: -I${includedir}
