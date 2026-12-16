@@ -132,3 +132,57 @@ fn reject_signed_but_inconsistent_indexes() {
         Err(Error::Manifest)
     ));
 }
+
+#[test]
+fn installer_requires_pins_and_uses_provider_order() {
+    use mise_pkg_index::{InstallRecord, generate_install};
+    let root = |version| InstallRecord {
+        resolution: row(version, "bin"),
+        narinfo_sha256: "ab".repeat(32),
+        max_prefix_bytes: 48,
+    };
+    let bundle = generate_install(vec![root("edge"), root("2024.01")]).unwrap();
+    assert_eq!(
+        generate_install(vec![root("2024.01"), root("edge")]).unwrap(),
+        bundle
+    );
+    let open = |bundle: &mise_pkg_index::Bundle| {
+        signed(&bundle.manifest)
+            .unwrap()
+            .open(
+                "demo",
+                "aarch64-linux",
+                bundle.shards.values().next().unwrap(),
+            )
+            .unwrap()
+    };
+    let shard = open(&bundle);
+    for order in [["edge", "2024.01"], ["2024.01", "edge"]] {
+        assert_eq!(
+            shard.select_install("pkgs.demo", order, "bin").unwrap(),
+            Some(&root(order[0]))
+        );
+    }
+    assert!(
+        shard
+            .select_install("pkgs.demo", ["edge"], "dev")
+            .unwrap()
+            .is_none()
+    );
+    let legacy = open(&generate(vec![row("edge", "bin")]).unwrap());
+    assert_eq!(
+        legacy.lookup("pkgs.demo", "edge", "bin"),
+        shard.lookup("pkgs.demo", "edge", "bin")
+    );
+    assert!(matches!(
+        legacy.select_install("pkgs.demo", ["edge"], "bin"),
+        Err(Error::MissingInstallMetadata)
+    ));
+
+    let mut invalid = root("edge");
+    invalid.max_prefix_bytes = invalid.resolution.store_path.len() - 1;
+    assert!(generate_install(vec![invalid]).is_err());
+    let mut invalid = root("edge");
+    invalid.narinfo_sha256 = "ab".repeat(31);
+    assert!(generate_install(vec![invalid]).is_err());
+}

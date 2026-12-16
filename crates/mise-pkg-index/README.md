@@ -35,3 +35,26 @@ Changing one shard leaves unrelated shard keys intact.
 
 Providers still own group solving, lock compatibility and verification of
 downloaded store objects.
+
+## Installer records
+
+For installation, use a `mise-pkg-index-v2` manifest. Its directory layout
+and ordering match v1. Each shard row wraps a full v1 `resolution` with
+`narinfo_sha256` (lowercase hex SHA-256 of the raw root narinfo) and
+`max_prefix_bytes` (the relocation transform 2 prefix budget for that closure).
+The catalog's `stage-install` command verifies cache metadata before calling
+`generate_install`. The encoder itself only checks structure and ordering.
+
+After checking freshness, verifying the manifest and opening the tool/system
+shard, call `shard.select_install("jq", ["1.8.2"], "bin")?`. Supply concrete
+versions in provider preference order. A missing match yields `None`. A v1
+shard returns `Error::MissingInstallMetadata`. Existing path lookups work
+with either version.
+
+Use the returned record's `resolution.store_path` as the pinned root. Compare
+the absolute prefix byte length with `max_prefix_bytes` before installation.
+Require `record.matches_narinfo(bytes)` on the exact root response passed to
+the store client, including the final newline. Stop on mismatch. Continue to
+verify the full closure and archives during installation. The prefix budget
+only describes alias capacity. The relocator still checks the actual prefix
+and binaries.

@@ -19,6 +19,8 @@ pub enum Error {
     Missing,
     #[error("shard SHA-256 mismatch")]
     Digest,
+    #[error("index has no authenticated installer metadata")]
+    MissingInstallMetadata,
     #[error("invalid or ambiguous resolution in shard for {tool} on {system}")]
     InvalidShard { tool: String, system: String },
 }
@@ -122,6 +124,58 @@ impl Entry {
 }
 
 const FORMAT: &str = "mise-pkg-index-v1";
+const INSTALL_FORMAT: &str = "mise-pkg-index-v2";
+
+/// Installer pins from the catalog publisher. Only use records obtained through
+/// a signature-verified manifest and its digest-checked shard.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallRecord {
+    pub resolution: Resolution,
+    /// Lowercase SHA-256 hex of the complete, unmodified root narinfo file.
+    pub narinfo_sha256: String,
+    /// Absolute relocation prefix budget in bytes across the whole closure.
+    pub max_prefix_bytes: usize,
+}
+
+impl InstallRecord {
+    /// Check the exact response that will be passed on to the store client.
+    pub fn matches_narinfo(&self, bytes: &[u8]) -> bool {
+        digest(bytes) == self.narinfo_sha256
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Row {
+    Path(Resolution),
+    Install(InstallRecord),
+}
+
+impl Row {
+    fn resolution(&self) -> &Resolution {
+        match self {
+            Self::Path(row) => row,
+            Self::Install(record) => &record.resolution,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        self.resolution().valid()
+            && match self {
+                Self::Path(_) => true,
+                Self::Install(record) => {
+                    valid_digest(&record.narinfo_sha256)
+                        && (2..=record.resolution.store_path.len() - 2)
+                            .contains(&record.max_prefix_bytes)
+                }
+            }
+    }
+}
+
+fn valid_digest(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -129,20 +183,30 @@ fn digest(bytes: &[u8]) -> String {
 
 /// Generate byte-identical JSON for any permutation of the same unique rows.
 pub fn generate(rows: Vec<Resolution>) -> Result<Bundle, Error> {
+    encode(FORMAT, rows.into_iter().map(Row::Path))
+}
+
+/// Generate installer shards from publisher-verified closure metadata.
+pub fn generate_install(rows: Vec<InstallRecord>) -> Result<Bundle, Error> {
+    encode(INSTALL_FORMAT, rows.into_iter().map(Row::Install))
+}
+
+fn encode(format: &str, rows: impl Iterator<Item = Row>) -> Result<Bundle, Error> {
     let mut groups = BTreeMap::new();
     for row in rows {
+        let identity = row.resolution();
         groups
-            .entry((row.tool.clone(), row.system.clone()))
+            .entry((identity.tool.clone(), identity.system.clone()))
             .or_insert_with(Vec::new)
             .push(row);
     }
     let mut doc = Document {
-        format: FORMAT.into(),
+        format: format.into(),
         shards: Vec::new(),
     };
     let mut shards = BTreeMap::new();
     for ((tool, system), mut rows) in groups {
-        rows.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+        rows.sort_unstable_by(|a, b| a.resolution().key().cmp(&b.resolution().key()));
         validate(&tool, &system, &rows)?;
         let bytes = serde_json::to_vec(&rows)?;
         let sha256 = digest(&bytes);
@@ -159,13 +223,13 @@ pub fn generate(rows: Vec<Resolution>) -> Result<Bundle, Error> {
     })
 }
 
-fn validate(tool: &str, system: &str, rows: &[Resolution]) -> Result<(), Error> {
+fn validate(tool: &str, system: &str, rows: &[Row]) -> Result<(), Error> {
     if rows.is_empty()
         || rows
             .iter()
-            .any(|r| r.tool != tool || r.system != system || !r.valid())
+            .any(|r| r.resolution().tool != tool || r.resolution().system != system || !r.valid())
         || rows.windows(2).any(|pair| {
-            let (a, b) = (&pair[0], &pair[1]);
+            let (a, b) = (pair[0].resolution(), pair[1].resolution());
             a.key() >= b.key() || (a.attr == b.attr && a.version == b.version && a.flake != b.flake)
         })
     {
@@ -191,7 +255,7 @@ impl Manifest {
             .and_then(|key| key.verify_strict(bytes, &Signature::from_bytes(signature)))
             .map_err(|_| Error::Signature)?;
         let doc: Document = serde_json::from_slice(bytes)?;
-        if doc.format != FORMAT
+        if !matches!(doc.format.as_str(), FORMAT | INSTALL_FORMAT)
             || doc
                 .shards
                 .windows(2)
@@ -199,11 +263,7 @@ impl Manifest {
             || doc.shards.iter().any(|entry| {
                 !valid_name(&entry.tool)
                     || !valid_name(&entry.system)
-                    || entry.sha256.len() != 64
-                    || !entry
-                        .sha256
-                        .bytes()
-                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    || !valid_digest(&entry.sha256)
             })
         {
             return Err(Error::Manifest);
@@ -224,30 +284,66 @@ impl Manifest {
         if self.digest(tool, system).ok_or(Error::Missing)? != digest(bytes) {
             return Err(Error::Digest);
         }
-        let rows: Vec<Resolution> = serde_json::from_slice(bytes)?;
+        let rows: Vec<Row> = if self.0.format == INSTALL_FORMAT {
+            serde_json::from_slice::<Vec<InstallRecord>>(bytes)?
+                .into_iter()
+                .map(Row::Install)
+                .collect()
+        } else {
+            serde_json::from_slice::<Vec<Resolution>>(bytes)?
+                .into_iter()
+                .map(Row::Path)
+                .collect()
+        };
         validate(tool, system, &rows)?;
         Ok(Shard(rows))
     }
 }
 
 /// Verified resolutions for one tool and system.
-pub struct Shard(Vec<Resolution>);
+pub struct Shard(Vec<Row>);
 
 impl Shard {
     /// Enumerate distinct opaque candidates. Storage order implies no preference.
     pub fn versions<'a>(&'a self, attr: &'a str) -> impl Iterator<Item = &'a str> {
         self.0
-            .chunk_by(|a, b| a.attr == b.attr && a.version == b.version)
-            .filter(move |group| group[0].attr == attr)
-            .map(|group| group[0].version.as_str())
+            .chunk_by(|a, b| {
+                let (a, b) = (a.resolution(), b.resolution());
+                a.attr == b.attr && a.version == b.version
+            })
+            .filter(move |group| group[0].resolution().attr == attr)
+            .map(|group| group[0].resolution().version.as_str())
     }
 
     pub fn lookup(&self, attr: &str, version: &str, output: &str) -> Option<&Resolution> {
+        self.row(attr, version, output).map(Row::resolution)
+    }
+
+    fn row(&self, attr: &str, version: &str, output: &str) -> Option<&Row> {
         let index = self
             .0
-            .binary_search_by(|r| r.key().cmp(&(attr, version, output)))
+            .binary_search_by(|r| r.resolution().key().cmp(&(attr, version, output)))
             .ok()?;
         Some(&self.0[index])
+    }
+
+    /// Select the first matching root in provider order. A path-only v1 shard
+    /// cannot safely supply installer inputs, even when no versions match.
+    pub fn select_install<'a>(
+        &self,
+        attr: &str,
+        versions: impl IntoIterator<Item = &'a str>,
+        output: &str,
+    ) -> Result<Option<&InstallRecord>, Error> {
+        if matches!(self.0.first(), Some(Row::Path(_))) {
+            return Err(Error::MissingInstallMetadata);
+        }
+        Ok(versions
+            .into_iter()
+            .find_map(|version| match self.row(attr, version, output) {
+                Some(Row::Install(record)) => Some(record),
+                _ => None,
+            }))
     }
 
     /// Try concrete versions in provider order. All requested outputs must be

@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use mise_pkg_index::{Manifest, Resolution, generate};
+use mise_pkg_index::{Bundle, Manifest, Resolution, generate, generate_install};
+mod install;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -13,7 +14,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const LIMIT: u64 = 16 << 20; // Match mise-pkg lookup's manifest and shard limits.
 const FORMAT: &str = "mise-pkg-snapshot-v1";
 const USAGE: &str = "mise-pkg-catalog stage DEST SEQUENCE ISSUED EXPIRES ROW.json... < seed.raw
+mise-pkg-catalog stage-install DEST SEQUENCE ISSUED EXPIRES CACHE ROW.json... < seed.raw
 mise-pkg-catalog verify CATALOG PUBLIC.key NOW new|SEQUENCE:SNAPSHOT_SHA256
+mise-pkg-catalog verify-install CATALOG PUBLIC.key NOW CHECKPOINT CACHE ROW.json...
 Times are Unix seconds. The seed must contain exactly 32 raw bytes.";
 
 #[derive(Serialize, Deserialize)]
@@ -53,16 +56,22 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     if !path.symlink_metadata()?.is_file() {
-        return Err(format!("expected a regular file at {}", path.display()).into());
+        return Err(io::Error::other(format!(
+            "expected a regular file at {}",
+            path.display()
+        )));
     }
     let mut data = Vec::new();
     fs::File::open(path)?
         .take(limit + 1)
         .read_to_end(&mut data)?;
     if data.len() as u64 > limit {
-        return Err(format!("{} exceeds {limit} bytes", path.display()).into());
+        return Err(io::Error::other(format!(
+            "{} exceeds {limit} bytes",
+            path.display()
+        )));
     }
     Ok(data)
 }
@@ -90,7 +99,7 @@ fn file_count(path: &Path) -> Result<usize> {
     Ok(fs::read_dir(path)?.try_fold(0, |count, entry| entry.map(|_| count + 1))?)
 }
 
-fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<String> {
+fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<(String, String)> {
     let bytes = read(&dir.join("snapshot.json"), 4096)?;
     let signature = Signature::from_bytes(&raw(&dir.join("snapshot.sig"))?);
     VerifyingKey::from_bytes(key)
@@ -116,16 +125,10 @@ fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<String
         let hash = manifest.digest(&tool, &system).ok_or("missing shard")?;
         manifest.open(&tool, &system, &read(&shards.join(hash), LIMIT)?)?;
     }
-    Ok(checkpoint)
+    Ok((checkpoint, snapshot.manifest_sha256))
 }
 
-fn stage(
-    dest: &Path,
-    sequence: u64,
-    issued: u64,
-    expires: u64,
-    files: &[String],
-) -> Result<String> {
+fn build(cache: Option<&Path>, files: &[String]) -> Result<Bundle> {
     let rows = files
         .iter()
         .map(|file| -> Result<Resolution> {
@@ -133,7 +136,26 @@ fn stage(
                 .map_err(|err| format!("{file}: {err}"))?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let bundle = generate(rows)?;
+    let bundle = match cache {
+        Some(cache) => generate_install(
+            rows.into_iter()
+                .map(|row| install::record(cache, row))
+                .collect::<Result<_>>()?,
+        )?,
+        None => generate(rows)?,
+    };
+    Ok(bundle)
+}
+
+fn stage(
+    dest: &Path,
+    sequence: u64,
+    issued: u64,
+    expires: u64,
+    cache: Option<&Path>,
+    files: &[String],
+) -> Result<String> {
+    let bundle = build(cache, files)?;
     let snapshot = Snapshot {
         format: FORMAT.into(),
         sequence,
@@ -168,7 +190,7 @@ fn stage(
         )?;
         fs::write(catalog.join(format!("{name}.json")), bytes)?;
     }
-    let checkpoint = verify(&catalog, &public, issued, "new")?;
+    let (checkpoint, _) = verify(&catalog, &public, issued, "new")?;
     if !matches!(dest.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return Err("destination already exists".into());
     }
@@ -180,21 +202,44 @@ fn stage(
 fn run() -> Result<String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [cmd, dest, seq, issued, expires, files @ ..] if cmd == "stage" && !files.is_empty() => {
+        [cmd, dir, key, now, previous, extra @ ..]
+            if cmd == "verify" || cmd == "verify-install" =>
+        {
+            let (checkpoint, hash) = verify(
+                Path::new(dir),
+                &raw(Path::new(key))?,
+                now.parse()?,
+                previous,
+            )?;
+            match (cmd.as_str(), extra) {
+                ("verify", []) => (),
+                ("verify-install", [cache, files @ ..]) if !files.is_empty() => {
+                    let rebuilt = build(Some(Path::new(cache)), files)?;
+                    if digest(&rebuilt.manifest) != hash {
+                        return Err("catalog differs from the supplied resolutions or serving cache metadata".into());
+                    }
+                }
+                _ => return Err(USAGE.into()),
+            }
+            Ok(checkpoint)
+        }
+        [cmd, dest, seq, issued, expires, args @ ..] => {
+            let (cache, files) = match (cmd.as_str(), args) {
+                ("stage", [_, ..]) => (None, args),
+                ("stage-install", [cache, files @ ..]) if !files.is_empty() => {
+                    (Some(Path::new(cache)), files)
+                }
+                _ => return Err(USAGE.into()),
+            };
             stage(
                 Path::new(dest),
                 seq.parse()?,
                 issued.parse()?,
                 expires.parse()?,
+                cache,
                 files,
             )
         }
-        [cmd, dir, key, now, previous] if cmd == "verify" => verify(
-            Path::new(dir),
-            &raw(Path::new(key))?,
-            now.parse()?,
-            previous,
-        ),
         _ => Err(USAGE.into()),
     }
 }
