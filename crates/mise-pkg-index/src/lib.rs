@@ -1,0 +1,271 @@
+//! Immutable Nix package resolutions. See the crate README for the wire format.
+//! Only verified manifests can open shards. Providers decide version preference.
+#![forbid(unsafe_code)]
+
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid index manifest signature or public key")]
+    Signature,
+    #[error("invalid index JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid or unsupported index manifest")]
+    Manifest,
+    #[error("shard absent from manifest")]
+    Missing,
+    #[error("shard SHA-256 mismatch")]
+    Digest,
+    #[error("invalid or ambiguous resolution in shard for {tool} on {system}")]
+    InvalidShard { tool: String, system: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Flake {
+    Github {
+        owner: String,
+        repo: String,
+        rev: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolution {
+    pub tool: String,
+    pub version: String,
+    pub system: String,
+    pub flake: Flake,
+    pub attr: String,
+    pub output: String,
+    pub store_path: String,
+}
+
+fn valid_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\'])
+        && !name.contains(char::is_control)
+}
+
+fn github_component(name: &str) -> bool {
+    valid_name(name)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+impl Resolution {
+    fn key(&self) -> (&str, &str, &str) {
+        (&self.attr, &self.version, &self.output)
+    }
+
+    fn valid(&self) -> bool {
+        let Flake::Github { owner, repo, rev } = &self.flake;
+        let Some((hash, name)) = self
+            .store_path
+            .strip_prefix("/nix/store/")
+            .and_then(|s| s.split_once('-'))
+        else {
+            return false;
+        };
+        [&self.tool, &self.system, &self.attr, &self.output]
+            .into_iter()
+            .all(|s| valid_name(s))
+            && !self.version.is_empty()
+            && !self.version.contains(char::is_control)
+            && github_component(owner)
+            && github_component(repo)
+            && rev.len() == 40
+            && rev.bytes().all(|b| b.is_ascii_hexdigit())
+            && hash.len() == 32
+            && hash
+                .bytes()
+                .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))
+            && !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
+    }
+}
+
+/// Unsigned generation result. Sign the exact manifest bytes outside this crate.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Bundle {
+    pub manifest: Vec<u8>,
+    /// Full lowercase SHA-256 hex digest to shard bytes.
+    pub shards: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    format: String,
+    shards: Vec<Entry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    tool: String,
+    system: String,
+    sha256: String,
+}
+
+impl Entry {
+    fn key(&self) -> (&str, &str) {
+        (&self.tool, &self.system)
+    }
+}
+
+const FORMAT: &str = "mise-pkg-index-v1";
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Generate byte-identical JSON for any permutation of the same unique rows.
+pub fn generate(rows: Vec<Resolution>) -> Result<Bundle, Error> {
+    let mut groups = BTreeMap::new();
+    for row in rows {
+        groups
+            .entry((row.tool.clone(), row.system.clone()))
+            .or_insert_with(Vec::new)
+            .push(row);
+    }
+    let mut doc = Document {
+        format: FORMAT.into(),
+        shards: Vec::new(),
+    };
+    let mut shards = BTreeMap::new();
+    for ((tool, system), mut rows) in groups {
+        rows.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+        validate(&tool, &system, &rows)?;
+        let bytes = serde_json::to_vec(&rows)?;
+        let sha256 = digest(&bytes);
+        shards.insert(sha256.clone(), bytes);
+        doc.shards.push(Entry {
+            tool,
+            system,
+            sha256,
+        });
+    }
+    Ok(Bundle {
+        manifest: serde_json::to_vec(&doc)?,
+        shards,
+    })
+}
+
+fn validate(tool: &str, system: &str, rows: &[Resolution]) -> Result<(), Error> {
+    if rows.is_empty()
+        || rows
+            .iter()
+            .any(|r| r.tool != tool || r.system != system || !r.valid())
+        || rows.windows(2).any(|pair| {
+            let (a, b) = (&pair[0], &pair[1]);
+            a.key() >= b.key() || (a.attr == b.attr && a.version == b.version && a.flake != b.flake)
+        })
+    {
+        return Err(Error::InvalidShard {
+            tool: tool.into(),
+            system: system.into(),
+        });
+    }
+    Ok(())
+}
+
+/// Signature-verified directory of immutable shards.
+pub struct Manifest(Document);
+
+impl Manifest {
+    /// Authenticate before parsing. The trust anchor must come from outside the index.
+    pub fn verify(
+        bytes: &[u8],
+        signature: &[u8; 64],
+        trusted_key: &[u8; 32],
+    ) -> Result<Self, Error> {
+        VerifyingKey::from_bytes(trusted_key)
+            .and_then(|key| key.verify_strict(bytes, &Signature::from_bytes(signature)))
+            .map_err(|_| Error::Signature)?;
+        let doc: Document = serde_json::from_slice(bytes)?;
+        if doc.format != FORMAT
+            || doc
+                .shards
+                .windows(2)
+                .any(|pair| pair[0].key() >= pair[1].key())
+            || doc.shards.iter().any(|entry| {
+                !valid_name(&entry.tool)
+                    || !valid_name(&entry.system)
+                    || entry.sha256.len() != 64
+                    || !entry
+                        .sha256
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+        {
+            return Err(Error::Manifest);
+        }
+        Ok(Self(doc))
+    }
+
+    pub fn digest(&self, tool: &str, system: &str) -> Option<&str> {
+        let entries = &self.0.shards;
+        let index = entries
+            .binary_search_by(|e| e.key().cmp(&(tool, system)))
+            .ok()?;
+        Some(&entries[index].sha256)
+    }
+
+    /// Check the exact bytes against this entry before decoding any resolutions.
+    pub fn open(&self, tool: &str, system: &str, bytes: &[u8]) -> Result<Shard, Error> {
+        if self.digest(tool, system).ok_or(Error::Missing)? != digest(bytes) {
+            return Err(Error::Digest);
+        }
+        let rows: Vec<Resolution> = serde_json::from_slice(bytes)?;
+        validate(tool, system, &rows)?;
+        Ok(Shard(rows))
+    }
+}
+
+/// Verified resolutions for one tool and system.
+pub struct Shard(Vec<Resolution>);
+
+impl Shard {
+    /// Enumerate distinct opaque candidates. Storage order implies no preference.
+    pub fn versions<'a>(&'a self, attr: &'a str) -> impl Iterator<Item = &'a str> {
+        self.0
+            .chunk_by(|a, b| a.attr == b.attr && a.version == b.version)
+            .filter(move |group| group[0].attr == attr)
+            .map(|group| group[0].version.as_str())
+    }
+
+    pub fn lookup(&self, attr: &str, version: &str, output: &str) -> Option<&Resolution> {
+        let index = self
+            .0
+            .binary_search_by(|r| r.key().cmp(&(attr, version, output)))
+            .ok()?;
+        Some(&self.0[index])
+    }
+
+    /// Try concrete versions in provider order. All requested outputs must be
+    /// present at one revision. Providers must expand default outputs first.
+    pub fn select<'a>(
+        &self,
+        attr: &str,
+        versions: impl IntoIterator<Item = &'a str>,
+        outputs: &[&str],
+    ) -> Option<Vec<&Resolution>> {
+        if outputs.is_empty() {
+            return None;
+        }
+        versions.into_iter().find_map(|version| {
+            outputs
+                .iter()
+                .map(|output| self.lookup(attr, version, output))
+                .collect()
+        })
+    }
+}

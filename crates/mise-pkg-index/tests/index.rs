@@ -1,0 +1,134 @@
+use ed25519_dalek::{Signer, SigningKey};
+use mise_pkg_index::{Error, Flake, Manifest, Resolution, generate};
+
+fn row(version: &str, output: &str) -> Resolution {
+    Resolution {
+        tool: "demo".into(),
+        system: "aarch64-linux".into(),
+        attr: "pkgs.demo".into(),
+        version: version.into(),
+        output: output.into(),
+        flake: Flake::Github {
+            owner: "example".into(),
+            repo: "packages".into(),
+            rev: "a".repeat(40),
+        },
+        store_path: format!("/nix/store/{}-demo-{output}", "0".repeat(32)),
+    }
+}
+
+fn signed(bytes: &[u8]) -> Result<Manifest, Error> {
+    let key = SigningKey::from_bytes(&[42; 32]);
+    Manifest::verify(
+        bytes,
+        &key.sign(bytes).to_bytes(),
+        &key.verifying_key().to_bytes(),
+    )
+}
+
+#[test]
+fn generation_is_independent_of_input_and_provider_order() {
+    let mut other = row("edge", "bin");
+    other.system = "x86_64-linux".into();
+    let mut rows = vec![
+        other,
+        row("edge", "bin"),
+        row("2024.01", "bin"),
+        row("edge", "dev"),
+    ];
+    let bundle = generate(rows.clone()).unwrap();
+    rows.reverse();
+    assert_eq!(generate(rows).unwrap(), bundle);
+    assert_eq!(bundle.shards.len(), 2);
+    let manifest = signed(&bundle.manifest).unwrap();
+    let digest = manifest.digest("demo", "aarch64-linux").unwrap();
+    let bytes = &bundle.shards[digest];
+    assert!(matches!(
+        manifest.open("demo", "x86_64-linux", bytes),
+        Err(Error::Digest)
+    ));
+    let shard = manifest.open("demo", "aarch64-linux", bytes).unwrap();
+    let attr = "pkgs.demo";
+    assert_eq!(shard.versions(attr).count(), 2);
+    for order in [["edge", "2024.01"], ["2024.01", "edge"]] {
+        assert_eq!(
+            shard.select(attr, order, &["bin"]).unwrap()[0].version,
+            order[0]
+        );
+        let both = shard.select(attr, order, &["dev", "bin"]).unwrap();
+        assert_eq!(both, [&row("edge", "dev"), &row("edge", "bin")]);
+    }
+    assert!(shard.select(attr, ["2024.01"], &["dev"]).is_none());
+    assert!(shard.select(attr, ["edge"], &[]).is_none());
+}
+
+#[test]
+fn reject_ambiguous_or_unpinned_rows() {
+    let bin = row("edge", "bin");
+    let mut dev = row("edge", "dev");
+    let Flake::Github { rev, .. } = &mut dev.flake;
+    *rev = "b".repeat(40);
+    assert!(generate(vec![bin.clone(), dev]).is_err());
+    assert!(generate(vec![bin.clone(), bin.clone()]).is_err());
+    let mut nested = bin.clone();
+    nested.store_path.push_str("/bin");
+    assert!(generate(vec![nested]).is_err());
+    let mut unpinned = bin;
+    let Flake::Github { rev, .. } = &mut unpinned.flake;
+    *rev = "main".into();
+    assert!(generate(vec![unpinned]).is_err());
+}
+
+#[test]
+fn verify_before_parsing() {
+    let bundle = generate(vec![row("edge", "bin")]).unwrap();
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let signature = key.sign(&bundle.manifest).to_bytes();
+    let wrong = SigningKey::from_bytes(&[43; 32]);
+    assert!(matches!(
+        Manifest::verify(
+            &bundle.manifest,
+            &signature,
+            &wrong.verifying_key().to_bytes()
+        ),
+        Err(Error::Signature)
+    ));
+    assert!(matches!(
+        Manifest::verify(b"invalid", &signature, &key.verifying_key().to_bytes()),
+        Err(Error::Signature)
+    ));
+    let manifest = signed(&bundle.manifest).unwrap();
+    assert!(matches!(
+        manifest.open("demo", "aarch64-linux", b"invalid"),
+        Err(Error::Digest)
+    ));
+    assert!(matches!(
+        manifest.open("other", "aarch64-linux", b"invalid"),
+        Err(Error::Missing)
+    ));
+}
+
+#[test]
+fn reject_signed_but_inconsistent_indexes() {
+    let bundle = generate(vec![row("edge", "bin")]).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_slice(&bundle.manifest).unwrap();
+    let entry = doc["shards"][0].clone();
+    doc["shards"][0]["tool"] = "other".into();
+    let manifest = signed(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    let bytes = bundle.shards.values().next().unwrap();
+    assert!(matches!(
+        manifest.open("other", "aarch64-linux", bytes),
+        Err(Error::InvalidShard { .. })
+    ));
+    doc["shards"] = serde_json::json!([entry, entry]);
+    assert!(matches!(
+        signed(&serde_json::to_vec(&doc).unwrap()),
+        Err(Error::Manifest)
+    ));
+    doc["shards"] = serde_json::json!([entry]);
+    doc["format"] = "future".into();
+    assert!(matches!(
+        signed(&serde_json::to_vec(&doc).unwrap()),
+        Err(Error::Manifest)
+    ));
+}
