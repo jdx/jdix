@@ -28,7 +28,20 @@ restore cargo mise rustup
 echo "--- Bootstrap"
 # shellcheck source=.buildkite/bootstrap.sh
 source .buildkite/bootstrap.sh
-mise install
+# Install only what this task runs, so a failed install of an unrelated tool
+# (communique, hk) cannot stop it. mise run and mise x would otherwise install
+# every tool in mise.toml first. The cargo wrapper needs mr-boxington.
+case $task in
+  lint) tools=(mr-boxington cargo-deny jactionlint) ;;
+  test) tools=(mr-boxington bats) ;;
+  test:cargo) tools=(mr-boxington) ;;
+  *)
+    echo "No CI tool list for task $task" >&2
+    exit 1
+    ;;
+esac
+export MISE_TASK_RUN_AUTO_INSTALL=0 MISE_EXEC_AUTO_INSTALL=0
+mise install "${tools[@]}"
 
 # mbx results only apply to the compiler that produced them. Key the cache on
 # it, so a new stable release starts a new entry instead of reusing a stale one.
