@@ -1,10 +1,12 @@
 //! Evaluate a small, pure subset of Nix in memory.
 //!
-//! Supports recursive let bindings, plain and recursive attribute sets, static
-//! attribute paths, lexical functions (single names and required set fields,
-//! optionally with `...`), conditionals, `throw`, integer/string addition,
-//! double-quoted string interpolation, lists, `++`, `builtins.length` and
-//! `builtins.elemAt`. Interpolated expressions must produce plain strings.
+//! Supports recursive let bindings, plain and recursive attribute sets,
+//! static and computed attribute paths, both forms of `inherit`, lexical functions
+//! (single names and required set fields, optionally with `...`), conditionals,
+//! `throw`, integer/string addition, double-quoted string interpolation, lists,
+//! `++`, `builtins.length` and `builtins.elemAt`. Interpolated expressions must
+//! produce plain strings. A computed null name omits the field in a definition.
+//! Only static names introduce variables in a recursive set.
 //! The language is intentionally incomplete. In particular there are no imports,
 //! paths, store operations or access to host state. See [plan_locked_package]
 //! for the restricted form of derivation inspection.

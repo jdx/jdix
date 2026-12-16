@@ -1,4 +1,4 @@
-use crate::parse::{Expr, Param};
+use crate::parse::{Binding, Expr, Param};
 use crate::{Error, Result, Value, eval, parse};
 use serde::Deserialize;
 
@@ -97,10 +97,19 @@ fn check_flake(expr: &Expr) -> Result<()> {
     else {
         return Err(Error::Unsupported("non-literal flake root"));
     };
-    for (name, value) in fields {
+    if !fields.dynamic.is_empty() || !fields.sources.is_empty() {
+        return Err(Error::Unsupported("non-literal flake root"));
+    }
+    for (name, binding) in &fields.named {
+        let Binding::Value(value) = binding else {
+            return Err(Error::Unsupported("inherited flake metadata"));
+        };
         match (name.as_str(), value) {
             ("description", Expr::String(_)) => {}
-            ("inputs", Expr::Set { fields, .. }) if fields.is_empty() => {}
+            ("inputs", Expr::Set { fields, .. })
+                if fields.named.is_empty()
+                    && fields.dynamic.is_empty()
+                    && fields.sources.is_empty() => {}
             ("inputs", _) => return Err(Error::Unsupported("external flake inputs")),
             ("outputs", Expr::Lambda(Param::Fields { names, .. }, _))
                 if names.iter().any(|n| n != "self") =>
