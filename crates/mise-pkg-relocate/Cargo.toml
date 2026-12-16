@@ -1,0 +1,17 @@
+[package]
+name = "mise-pkg-relocate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Relocate verified Nix closures into private package prefixes"
+
+[dependencies]
+data-encoding = "2"
+memchr = "2"
+object = { version = "0.41", default-features = false, features = ["read_core", "unaligned", "elf", "macho"] }
+rustix = { version = "1", features = ["process"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

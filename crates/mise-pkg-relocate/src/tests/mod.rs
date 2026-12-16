@@ -1,0 +1,396 @@
+mod support;
+
+use crate::{Report, StoreObject, TRANSFORM_VERSION, binary, paths::Paths, relocate};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use tempfile::{Builder, TempDir};
+
+fn private() -> TempDir {
+    let dir = Builder::new()
+        .prefix("r")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn jq() -> Vec<StoreObject> {
+    let mut objects: Vec<_> = fs::read_dir("../../tests/fixtures/jq-1.8.2/cache")
+        .unwrap()
+        .map(|entry| {
+            let info = fs::read_to_string(entry.unwrap().path()).unwrap();
+            let field = |name| {
+                info.lines()
+                    .find_map(|s| s.strip_prefix(name))
+                    .unwrap()
+                    .to_owned()
+            };
+            StoreObject {
+                store_path: field("StorePath: "),
+                nar_hash: field("NarHash: "),
+            }
+        })
+        .collect();
+    objects.sort_by_key(|o| o.store_path.clone());
+    assert_eq!(objects.len(), 7);
+    objects
+}
+
+fn input(root: &Path, object: &StoreObject) -> PathBuf {
+    root.join(object.store_path.strip_prefix("/nix/store/").unwrap())
+}
+
+#[test]
+fn jq_closure_relocates_loader_text_and_links_without_mutating_sources() {
+    let objects = jq();
+    let source = private();
+    let output = private();
+    let prefix = private();
+    for object in &objects {
+        fs::create_dir(input(source.path(), object)).unwrap();
+    }
+    let [libjq, onig, _, libc, _, jq, _] = objects.as_slice() else {
+        unreachable!()
+    };
+    let root = input(source.path(), jq);
+    let interp = format!("{}/lib/ld-linux-x86-64.so.2", libc.store_path);
+    let runpath = format!("{}/lib:{}/lib", libjq.store_path, onig.store_path);
+    let binary = support::elf(&interp, &runpath);
+    fs::write(root.join("jq"), &binary).unwrap();
+    fs::set_permissions(root.join("jq"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        root.join("wrapper"),
+        format!("#!{}/jq\n{}\n", jq.store_path, runpath),
+    )
+    .unwrap();
+    symlink(
+        format!("{}/lib/libjq.so", libjq.store_path),
+        root.join("absolute"),
+    )
+    .unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    symlink("../jq", root.join("bin/relative")).unwrap();
+    let first = relocate(source.path(), output.path(), prefix.path(), &objects).unwrap();
+    assert_eq!(first.transform_version, TRANSFORM_VERSION);
+    assert_eq!(
+        (
+            first.elf_files_changed,
+            first.text_files_changed,
+            first.links_changed
+        ),
+        (1, 1, 1)
+    );
+    for (object, local) in objects.iter().zip(&first.objects) {
+        assert_eq!(object, &local.source);
+        assert_eq!(local.path.as_os_str().len(), object.store_path.len());
+        assert!(local.path.starts_with(prefix.path()));
+    }
+    let path = |index: usize| first.objects[index].path.display();
+    let root_copy = output
+        .path()
+        .join(first.objects[5].path.file_name().unwrap());
+    let local_interp = format!("{}/lib/ld-linux-x86-64.so.2", path(3));
+    let local_runpath = format!("{}/lib:{}/lib", path(0), path(1));
+    assert_eq!(
+        fs::read(root_copy.join("jq")).unwrap(),
+        support::elf(&local_interp, &local_runpath)
+    );
+    assert_ne!(
+        fs::metadata(root_copy.join("jq"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o100,
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(root_copy.join("wrapper")).unwrap(),
+        format!("#!{}/jq\n{local_runpath}\n", path(5))
+    );
+    assert_eq!(
+        fs::read_link(root_copy.join("absolute")).unwrap(),
+        first.objects[0].path.join("lib/libjq.so")
+    );
+    assert_eq!(
+        fs::read_link(root_copy.join("bin/relative")).unwrap(),
+        Path::new("../jq")
+    );
+    assert_eq!(fs::read(root.join("jq")).unwrap(), binary);
+
+    // Staging paths and enumeration order never affect names or digests.
+    let mut reversed = objects.clone();
+    reversed.reverse();
+    let mut second = relocate(source.path(), private().path(), prefix.path(), &reversed).unwrap();
+    second.objects.reverse();
+    assert_eq!(first, second);
+    fs::write(root.join("wrapper"), "different").unwrap();
+    let third = relocate(source.path(), prefix.path(), prefix.path(), &objects).unwrap();
+    assert_ne!(first.objects[5].tree_sha256, third.objects[5].tree_sha256);
+}
+
+#[test]
+fn identity_includes_the_entire_path_and_nar_hash() {
+    let mut one = jq().remove(0);
+    let mut two = one.clone();
+    two.store_path.pop();
+    two.store_path.push('3');
+    let prefix = Path::new("/home/user/.p");
+    let paths = Paths::new(prefix, &[one.clone(), two.clone()]).unwrap();
+    assert_ne!(
+        paths.by_source[&one.store_path],
+        paths.by_source[&two.store_path]
+    );
+    let mut text = format!("{}:{}", one.store_path, two.store_path).into_bytes();
+    paths.rewrite(&mut text).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "{}:{}",
+            paths.by_source[&one.store_path].display(),
+            paths.by_source[&two.store_path].display()
+        )
+        .as_bytes()
+    );
+    one.nar_hash.pop();
+    one.nar_hash.push('0');
+    let other = Paths::new(prefix, &[one.clone()]).unwrap();
+    assert_ne!(
+        paths.by_source[&one.store_path],
+        other.by_source[&one.store_path]
+    );
+    assert!(Paths::new(prefix, &[one.clone(), one]).is_err());
+    two.store_path.push_str("/../escape");
+    assert!(Paths::new(prefix, &[two]).is_err());
+}
+
+#[test]
+fn unsafe_roots_and_existing_destinations_are_rejected() {
+    let objects = jq();
+    let source = private();
+    let output = private();
+    let root = output.path();
+    let attempt = |p| {
+        relocate(source.path(), root, p, &objects)
+            .unwrap_err()
+            .kind()
+    };
+    assert_eq!(attempt(Path::new("/nix/store")), ErrorKind::InvalidData);
+    assert_eq!(
+        attempt(Path::new("/a/very/long/user/owned/prefix/that/cannot/fit")),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        attempt(Path::new("/home/unsafe:path")),
+        ErrorKind::Unsupported
+    );
+    fs::set_permissions(root, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(attempt(root), ErrorKind::InvalidData);
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(source.path(), root.join("occupied")).unwrap();
+    assert_eq!(attempt(root), ErrorKind::InvalidData);
+    assert_eq!(fs::read_link(root.join("occupied")).unwrap(), source.path());
+}
+
+#[test]
+fn reject_external_links_missing_references_and_opaque_binaries() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    for link in [
+        "/etc/passwd",
+        "../../outside",
+        "dir/../outside",
+        "/nix/store/missing",
+    ] {
+        assert!(paths.link(Path::new(link), 2).is_err());
+    }
+    let path = &objects[0].store_path;
+    let mut unmapped = format!("{path}-extra/lib").into_bytes();
+    assert!(paths.rewrite(&mut unmapped).is_err());
+    let mut scrubbed = b"/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bootstrap/lib".to_vec();
+    assert!(!paths.rewrite(&mut scrubbed).unwrap());
+    let mut report = Report::default();
+    for magic in [b"\0bin", b"\xca\xfe\xba\xbe"] {
+        let mut data = [magic.as_slice(), path.as_bytes()].concat();
+        assert_eq!(
+            binary::rewrite(&mut data, &paths, &mut report)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+    }
+    let mut data = support::elf(path, path);
+    data.truncate(0x355);
+    assert_eq!(
+        binary::rewrite(&mut data, &paths, &mut report)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn preserve_store_mentions_and_directory_required_link_suffixes() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    let source = &objects[0].store_path;
+    let local = paths.by_source[source].display();
+    let mut text = format!("Packages live in /nix/store/. See {source}/bin").into_bytes();
+    paths.rewrite(&mut text).unwrap();
+    assert_eq!(
+        text,
+        format!("Packages live in /nix/store/. See {local}/bin").as_bytes()
+    );
+    let name = source.strip_prefix("/nix/store/").unwrap();
+    for prefix in [
+        "/nix/store/",
+        "/nix/store//",
+        "/nix//store/./",
+        "/./nix/./store//",
+    ] {
+        for suffix in ["", "/", "/.", "/bin/tool/", "/bin/tool/.", "//bin/./tool"] {
+            let target = paths
+                .link(Path::new(&format!("{prefix}{name}{suffix}")), 1)
+                .unwrap();
+            assert_eq!(
+                target.as_os_str(),
+                std::ffi::OsStr::new(&format!("{local}{suffix}"))
+            );
+        }
+    }
+    assert!(
+        paths
+            .link(Path::new(&format!("{source}/../outside")), 1)
+            .is_err()
+    );
+}
+
+#[test]
+fn output_modes_match_the_receipt_even_with_a_restrictive_umask() {
+    let objects = jq();
+    let source = private();
+    let output = private();
+    let root = input(source.path(), &objects[0]);
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    for (name, mode) in [("program", 0o700), ("data", 0o600)] {
+        fs::write(root.join(name), b"fixture").unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
+    let dest = &report.objects[0].path;
+    for (name, mode) in [(".", 0o700), ("program", 0o755), ("data", 0o644)] {
+        assert_eq!(
+            fs::metadata(dest.join(name)).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
+}
+
+#[test]
+fn accept_empty_runpath_and_reject_unterminated_dynamic_string() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    let interp = &objects[0].store_path;
+    let mut report = Report::default();
+    let mut empty = support::elf(interp, "");
+    binary::rewrite(&mut empty, &paths, &mut report).unwrap();
+    let mut broken = support::elf(interp, "/lib");
+    broken[0x301 + "/lib".len()] = b'x';
+    assert_eq!(
+        binary::rewrite(&mut broken, &paths, &mut report)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn macho_load_paths_are_rewritten_and_require_signing() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/Users/test/.p"), &objects).unwrap();
+    let source = &objects[0].store_path;
+    let local = paths.by_source[source].display();
+    let mut bytes = support::macho(
+        &format!("{source}/lib/libjq.dylib"),
+        &format!("{source}/lib"),
+    );
+    let mut report = Report::default();
+    assert!(binary::rewrite(&mut bytes, &paths, &mut report).unwrap());
+    assert_eq!(
+        bytes,
+        support::macho(&format!("{local}/lib/libjq.dylib"), &format!("{local}/lib"))
+    );
+    let mut invalid = support::macho(source, source);
+    invalid[36..40].fill(0);
+    assert!(binary::rewrite(&mut invalid, &paths, &mut report).is_err());
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        binary::sign(Path::new("unused"), Path::new("unused"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn signs_a_real_macho_with_an_embedded_rpath() {
+    use std::process::Command;
+    let objects = jq();
+    let source = private();
+    let output = private();
+    let file = source.path().join("main.c");
+    fs::write(&file, "int main(void) { return 0; }").unwrap();
+    let binary = input(source.path(), &objects[0]);
+    assert!(
+        Command::new("/usr/bin/cc")
+            .arg(&file)
+            .arg("-o")
+            .arg(&binary)
+            .arg(format!("-Wl,-rpath,{}/lib", objects[0].store_path))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let plist = source.path().join("entitlements.plist");
+    fs::write(
+        &plist,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--entitlements"])
+            .arg(&plist)
+            .arg(&binary)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let entitlements = |path: &Path| {
+        let result = Command::new("/usr/bin/codesign")
+            .args(["--display", "--entitlements", "-"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(!result.stdout.is_empty());
+        result.stdout
+    };
+    let original = entitlements(&binary);
+    let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
+    assert_eq!(report.macho_files_signed, 1);
+    assert_eq!(original, entitlements(&report.objects[0].path));
+    assert!(
+        Command::new("/usr/bin/codesign")
+            .arg("--verify")
+            .arg(&report.objects[0].path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
