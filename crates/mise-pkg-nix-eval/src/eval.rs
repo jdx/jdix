@@ -5,7 +5,7 @@ mod imports;
 mod validate;
 mod values;
 
-use crate::bundle::Bundle;
+use crate::bundle::{Bundle, SourcePath};
 use crate::parse::{Binding, Bindings, Expr, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
@@ -61,6 +61,7 @@ enum Head<'a> {
     Bool(bool),
     Int(i64),
     String(Rc<str>),
+    Path(&'a SourcePath),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
@@ -442,7 +443,7 @@ impl<'a> Eval<'a> {
         }
         self.charge(128)?;
         match expr {
-            Expr::Path(_) => Err(Error::Unsupported("path outside literal import")),
+            Expr::Path(path) => Ok(Head::Path(path)),
             Expr::Int(n) => Ok(Head::Int(*n)),
             Expr::String(s) => {
                 self.charge(s.len())?;
@@ -532,6 +533,7 @@ impl<'a> Eval<'a> {
                             self.charge(s.len())?;
                             output.push_str(&s);
                         }
+                        Head::Path(_) => return Err(Error::Unsupported("path interpolation")),
                         Head::Set(_) | Head::Recipe(_) => {
                             return Err(Error::Unsupported("attribute set string coercion"));
                         }
@@ -550,6 +552,9 @@ impl<'a> Eval<'a> {
                         (Head::String(x), Head::String(y)) => {
                             self.charge(x.len() + y.len())?;
                             Head::String(format!("{x}{y}").into())
+                        }
+                        (Head::Path(_), _) | (_, Head::Path(_)) => {
+                            return Err(Error::Unsupported("path addition"));
                         }
                         _ => return Err(Error::Type("two integers or two strings")),
                     };
