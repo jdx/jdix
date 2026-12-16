@@ -1193,6 +1193,15 @@ name = "mise-pkg-nix-eval"
 version = "0.0.1"
 
 [[package]]
+name = "mise-pkg-nix-runtime"
+version = "0.0.1"
+dependencies = [
+ "rustix",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mise-pkg-relocate"
 version = "0.0.1"
 dependencies = [
