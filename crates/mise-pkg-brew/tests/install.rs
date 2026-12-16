@@ -23,6 +23,10 @@ fn append_file(builder: &mut Builder<GzEncoder<Vec<u8>>>, path: &str, content: &
 }
 
 fn archive(target: &str) -> Vec<u8> {
+    archive_with_extra(target, None)
+}
+
+fn archive_with_extra(target: &str, extra: Option<&str>) -> Vec<u8> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = Builder::new(encoder);
     append_file(&mut builder, "zlib/1.4/include/zlib.h", b"header\n");
@@ -42,6 +46,9 @@ fn archive(target: &str) -> Vec<u8> {
         builder
             .append_data(&mut header, "zlib/1.4/lib/libalias.a", io::empty())
             .unwrap();
+    }
+    if let Some(path) = extra {
+        append_file(&mut builder, path, b"extra");
     }
     builder.into_inner().unwrap().finish().unwrap()
 }
@@ -261,5 +268,43 @@ fn rejects_wrong_keg_and_trailing_gzip_data_without_leaving_a_stage() {
                 .is_err()
         );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn rejects_ambiguous_discovery_paths_before_publication() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &[], "2.39");
+    let bottle = bottle(&archive, &manifest);
+    for name in ["one:two", "one;two"] {
+        let path = prefix.with_file_name(name);
+        assert!(
+            bottle
+                .install_linux_x86_64(&manifest, &archive, (2, 39), &path)
+                .is_err()
+        );
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn case_distinct_directories_are_preserved_or_rejected() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    fs::create_dir(dir.path().join("probe")).unwrap();
+    let insensitive = dir.path().join("PROBE").exists();
+    let archive = archive_with_extra("libz.a", Some("zlib/1.4/Include/other.h"));
+    let manifest = manifest(&archive, &[], "2.39");
+    let result =
+        bottle(&archive, &manifest).install_linux_x86_64(&manifest, &archive, (2, 39), &prefix);
+    if insensitive {
+        assert!(result.is_err());
+        assert!(!prefix.exists());
+    } else {
+        result.unwrap();
+        assert!(prefix.join("opt/zlib/Include/other.h").is_file());
+        assert!(!prefix.join("opt/zlib/include/other.h").exists());
     }
 }

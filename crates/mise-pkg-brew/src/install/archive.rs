@@ -24,6 +24,8 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
     }
     let mut tar = tar::Archive::new(bytes.as_slice());
     let mut seen = HashSet::new();
+    let mut directories = HashSet::new();
+    let mut files = HashSet::new();
     let mut links = Vec::new();
     let mut end = 0;
     let formula = keg
@@ -58,8 +60,23 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
         let relative = path
             .strip_prefix(keg)
             .map_err(|_| invalid("invalid keg path"))?;
-        match entry.header().entry_type() {
-            EntryType::Directory if size == 0 => fs::create_dir_all(output)?,
+        // Create each spelling once. If the filesystem aliases two Linux
+        // directories, the second exclusive mkdir fails before publication.
+        let kind = entry.header().entry_type();
+        let directory = if kind == EntryType::Directory {
+            path.as_path()
+        } else {
+            path.parent().unwrap()
+        };
+        let mut current = cellar.to_owned();
+        for part in directory {
+            current.push(part);
+            if directories.insert(current.clone()) {
+                fs::create_dir(&current)?;
+            }
+        }
+        match kind {
+            EntryType::Directory if size == 0 => {}
             EntryType::Regular if !relative.as_os_str().is_empty() => {
                 let name = relative
                     .to_str()
@@ -72,8 +89,8 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
                 has_pc |= relative.parent() == Some(Path::new("lib/pkgconfig"))
                     && name.ends_with(".pc")
                     && !data.is_empty();
-                fs::create_dir_all(output.parent().unwrap())?;
-                fs::File::create_new(output)?.write_all(&content)?;
+                fs::File::create_new(&output)?.write_all(&content)?;
+                files.insert(output);
             }
             EntryType::Symlink if size == 0 && !relative.as_os_str().is_empty() => {
                 let target = entry
@@ -105,7 +122,7 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
     // No archive-controlled links exist during writes. Only permit aliases to
     // real files, never other links or directories.
     for (link, target) in links {
-        if !link.with_file_name(&target).symlink_metadata()?.is_file() {
+        if !files.contains(&link.with_file_name(&target)) {
             return Err(invalid("expected regular file for link target"));
         }
         symlink(target, link)?;
@@ -130,6 +147,7 @@ fn relocate(name: &str, bytes: &[u8], tab: &mut Tab, expected_prefix: &str) -> i
     }
     if tab.linkage_files.remove(name) {
         elf::relocate(&mut data)?;
+        return Ok(data);
     } else if data.starts_with(b"\x7fELF") {
         return Err(invalid("unlisted ELF file"));
     }

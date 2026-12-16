@@ -43,6 +43,16 @@ impl Bottle {
             .parent()
             .filter(|_| prefix.is_absolute() && prefix.file_name().is_some())
             .ok_or_else(|| invalid("expected an absolute installation prefix"))?;
+        // Both pkg-config and CMake consume path lists. CMake additionally
+        // treats semicolons as list separators on Unix.
+        if prefix
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|b| matches!(b, b':' | b';'))
+        {
+            return Err(invalid("ambiguous package discovery path"));
+        }
         let meta = parent.symlink_metadata()?;
         if !meta.is_dir()
             || meta.uid() != rustix::process::geteuid().as_raw()

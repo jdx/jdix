@@ -43,8 +43,20 @@ fn pinned_zlib() {
         )
         .unwrap();
     let lib = fs::read(installed.environment.library_dirs[0].join("libz.so")).unwrap();
-    assert!(lib.windows(8).any(|s| s == b"$ORIGIN\0"));
-    assert!(!lib.windows(10).any(|s| s == b"@@HOMEBREW"));
+    use object::read::elf::{Dyn, FileHeader, ProgramHeader};
+    use object::{LittleEndian as LE, elf};
+    let header = elf::FileHeader64::<LE>::parse(&*lib).unwrap();
+    let dynamic = header
+        .program_headers(LE, &*lib)
+        .unwrap()
+        .iter()
+        .find_map(|p| p.dynamic(LE, &*lib).unwrap())
+        .unwrap();
+    assert!(
+        !dynamic
+            .iter()
+            .any(|d| matches!(d.tag(LE), elf::DT_RPATH | elf::DT_RUNPATH))
+    );
     assert!(
         installed.environment.include_dirs[0]
             .join("zlib.h")

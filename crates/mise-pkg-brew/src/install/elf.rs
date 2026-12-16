@@ -4,7 +4,7 @@ use object::{LittleEndian as LE, elf};
 use std::io;
 
 // Follow the loader's dynamic string table, including on stripped libraries.
-// A leaf library can use its own directory in place of Homebrew's search path.
+// A libc-only leaf needs no Homebrew search path.
 pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
     let malformed = |err: object::Error| invalid(err.to_string());
     let header = elf::FileHeader64::<LE>::parse(&*bytes).map_err(malformed)?;
@@ -19,9 +19,10 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
         return Err(invalid("ELF executables are unsupported"));
     }
     let mut tables = segments.iter().filter(|p| p.p_type(LE) == elf::PT_DYNAMIC);
-    let dynamic = tables
+    let segment = tables
         .next()
-        .ok_or_else(|| invalid("missing dynamic segment"))?
+        .ok_or_else(|| invalid("missing dynamic segment"))?;
+    let dynamic = segment
         .dynamic(LE, &*bytes)
         .map_err(malformed)?
         .ok_or_else(|| invalid("missing dynamic entries"))?;
@@ -48,7 +49,7 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
         .find_map(|p| p.data_range(LE, &*bytes, addr, size).ok().flatten())
         .ok_or_else(|| invalid("invalid dynamic string table"))?;
     let mut search = None;
-    for entry in entries.iter().filter(|d| d.is_string(LE)) {
+    for (index, entry) in entries.iter().enumerate().filter(|(_, d)| d.is_string(LE)) {
         let tail = strings
             .get(entry.val(LE) as usize..)
             .ok_or_else(|| invalid("invalid dynamic string"))?;
@@ -64,15 +65,25 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
                     return Err(invalid("unsupported ELF search path"));
                 }
                 let offset = tail.as_ptr() as usize - bytes.as_ptr() as usize;
-                search = Some(offset..offset + value.len());
+                search = Some((index, offset..offset + value.len()));
             }
             _ => {}
         }
     }
-    if let Some(range) = search {
-        let slot = &mut bytes[range];
-        slot.fill(0);
-        slot[..7].copy_from_slice(b"$ORIGIN");
+    let has_placeholder = |slice: &[u8]| slice.windows(10).any(|s| s == b"@@HOMEBREW");
+    if let Some((index, range)) = search {
+        if has_placeholder(&bytes[..range.start]) || has_placeholder(&bytes[range.end..]) {
+            return Err(invalid("unexpected ELF placeholder"));
+        }
+        // Linkers can share any suffix of the search path with an exported
+        // symbol. Remove just the dynamic tag, shifting through DT_NULL, and
+        // leave the entire string table intact.
+        let base = segment.p_offset(LE) as usize;
+        let width = std::mem::size_of_val(&dynamic[0]);
+        let start = base + index * width;
+        bytes.copy_within(start + width..base + (end + 1) * width, start);
+    } else if has_placeholder(bytes) {
+        return Err(invalid("unexpected ELF placeholder"));
     }
     Ok(())
 }
@@ -116,11 +127,29 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_only_the_search_path() {
+    fn removes_search_tag_without_changing_shared_suffixes() {
+        let mut data = shared_object();
+        // DT_SONAME shares "lib" at the end of the RPATH string.
+        data.splice(256..256, [0; 16]);
+        data[184..192].copy_from_slice(&272u64.to_le_bytes());
+        data[152] = 96;
+        let len = data.len() as u64;
+        data[96..104].copy_from_slice(&len.to_le_bytes());
+        data[104..112].copy_from_slice(&len.to_le_bytes());
+        data[240..248].copy_from_slice(&(elf::DT_SONAME.0 as u64).to_le_bytes());
+        data[248..256].copy_from_slice(&(len - 272 - 4).to_le_bytes());
+        let original = data.clone();
+        relocate(&mut data).unwrap();
+        assert_eq!(&data[224..256], &original[240..272]);
+        assert_eq!(&data[272..], &original[272..]);
+        assert!(data.ends_with(b"lib\0"));
+    }
+
+    #[test]
+    fn removes_final_search_tag() {
         let mut data = shared_object();
         relocate(&mut data).unwrap();
-        assert_eq!(&data[256..275], b"\0libc.so.6\0$ORIGIN\0");
-        assert!(data[275..].iter().all(|&b| b == 0));
+        assert_eq!(&data[224..240], &[0; 16]);
     }
 
     #[test]
