@@ -2,16 +2,18 @@
 //!
 //! Supports recursive let bindings, plain and recursive attribute sets, static
 //! and computed paths, both forms of `inherit`, updates (`//`), fallbacks (`or`),
-//! functions with name or set parameters (including defaults and `...`), `with`,
-//! conditionals, `throw`, integer/string addition, equality (`==` and `!=`),
-//! double-quoted and indented strings, interpolation, lists and `++`.
+//! attribute tests (`?`), functions with name or set parameters (including
+//! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, integer/string addition,
+//! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
 //!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
-//! `map`, `filter`, `concatStringsSep`, `attrNames` and `listToAttrs`. Both `map`
-//! and `toString` are also available without the `builtins.` prefix. Explicit
-//! `toString` accepts plain values and sets with `__toString` or `outPath`.
+//! `map`, `filter`, `concatStringsSep`, `attrNames`, `hasAttr`,
+//! `getAttr` and `listToAttrs`. Both `map` and `toString` are available without
+//! the `builtins.` prefix. Explicit `toString` accepts plain values and sets
+//! with `__toString` or `outPath`.
 //! Interpolation requires strings. A computed null name omits the field in a
-//! definition. Only static names introduce variables in a recursive set.
+//! definition. A pattern alias retains the original set without filling in defaults.
+//! Only static names introduce variables in a recursive set.
 //! A `with` expression consults sets lazily after lexical lookup. Opening
 //! `builtins` as a scope only exposes supported names. For any other name
 //! the evaluator reports an unsupported built-in before probing outer sets.

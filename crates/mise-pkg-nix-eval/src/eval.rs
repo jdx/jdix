@@ -1,10 +1,12 @@
+mod attributes;
 mod builtins;
 mod equality;
 mod validate;
 mod values;
 
-use crate::parse::{Binding, Bindings, Expr, Name, Param};
+use crate::parse::{Binding, Bindings, Expr, Param};
 use crate::{Error, Result, Value};
+use attributes::Access;
 use builtins::Primitive;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -312,40 +314,6 @@ impl<'a> Eval<'a> {
         Ok(Rc::new(all.into_iter().collect()))
     }
 
-    fn select(&mut self, set: Head<'a>, name: &str, depth: usize) -> Result<Head<'a>> {
-        self.try_select(&set, name, depth)?
-            .ok_or_else(|| match set {
-                Head::Set(_) => Error::Missing(name.to_owned()),
-                _ => Error::Type("attribute set"),
-            })
-    }
-
-    // Only failure to traverse the path permits a fallback. Forcing an existing
-    // field can itself fail with Missing or Type, which must propagate.
-    fn try_select(&mut self, set: &Head<'a>, name: &str, depth: usize) -> Result<Option<Head<'a>>> {
-        self.charge(1 + name.len())?;
-        match set {
-            Head::Builtins => Ok(Some(Head::Primitive(match name {
-                "length" => Primitive::Length,
-                "elemAt" => Primitive::ElemAt(None),
-                "map" => Primitive::Map(None),
-                "toString" => Primitive::ToString,
-                "filter" => Primitive::Filter(None),
-                "concatStringsSep" => Primitive::ConcatStringsSep(None),
-                "attrNames" => Primitive::AttrNames,
-                "listToAttrs" => Primitive::ListToAttrs,
-                "derivation" if self.planning => Primitive::Derivation,
-                _ => return Err(Error::Unsupported("built-in")),
-            }))),
-            Head::Recipe(_) => Err(Error::Unsupported("derivation attribute selection")),
-            Head::Set(fields) => self
-                .lookup(fields, name)?
-                .map(|id| self.force(id, depth))
-                .transpose(),
-            _ => Ok(None),
-        }
-    }
-
     fn update(&mut self, terms: &'a [Expr], env: &Env<'a>, depth: usize) -> Result<Head<'a>> {
         // Nix evaluates the right operand first. Retain its field IDs on
         // collisions without forcing values or rebuilding intermediate sets.
@@ -393,7 +361,7 @@ impl<'a> Eval<'a> {
         let mut defaults = Vec::new();
         let bindings = match param {
             Param::Name(name) => [(name.as_str().into(), arg)].into(),
-            Param::Fields { names, open } => {
+            Param::Fields { names, open, alias } => {
                 let Head::Set(fields) = self.force(arg, depth)? else {
                     return Err(Error::Type("attribute set argument"));
                 };
@@ -420,6 +388,14 @@ impl<'a> Eval<'a> {
                             return Err(Error::Unexpected(name.to_string()));
                         }
                     }
+                }
+                // The alias names the raw argument. It is not an accepted
+                // keyword and does not acquire any absent default fields.
+                if let Some(name) = alias {
+                    self.charge_insert(name, bindings.len())?;
+                    let position =
+                        bindings.partition_point(|(key, _)| key.as_ref() < name.as_str());
+                    bindings.insert(position, (name.as_str().into(), arg));
                 }
                 bindings
             }
@@ -475,35 +451,24 @@ impl<'a> Eval<'a> {
             Expr::Set { recursive, fields } => {
                 Ok(Head::Set(self.bind(fields, env, *recursive, depth)?))
             }
+            Expr::HasAttr(set, paths) => {
+                let mut head = self.evaluate(set, env, depth + 1)?;
+                for path in paths {
+                    head = self.access(head, path, Access::Presence, env, depth)?;
+                }
+                Ok(head)
+            }
             Expr::Update(terms) => self.update(terms, env, depth),
             Expr::Select {
                 set,
                 path,
                 fallback,
             } => {
-                let mut head = self.evaluate(set, env, depth + 1)?;
-                for name in path {
-                    let computed;
-                    let key = match name {
-                        Name::Static(key) => key.as_str(),
-                        Name::Dynamic(expr) => {
-                            let Head::String(key) = self.evaluate(expr, env, depth + 1)? else {
-                                return Err(Error::Type("string attribute name"));
-                            };
-                            computed = key;
-                            &computed
-                        }
-                    };
-                    head = if let Some(default) = fallback {
-                        let Some(value) = self.try_select(&head, key, depth)? else {
-                            return self.evaluate(default, env, depth + 1);
-                        };
-                        value
-                    } else {
-                        self.select(head, key, depth)?
-                    };
-                }
-                Ok(head)
+                let head = self.evaluate(set, env, depth + 1)?;
+                let mode = fallback
+                    .as_deref()
+                    .map_or(Access::Required, Access::Fallback);
+                self.access(head, path, mode, env, depth)
             }
             Expr::Lambda(param, body) => Ok(Head::Closure(param, body, env.clone())),
             Expr::Call(func, args) => {

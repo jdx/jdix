@@ -1,0 +1,94 @@
+use super::{Env, Eval, Head, Primitive};
+use crate::parse::{Expr, Name};
+use crate::{Error, Result};
+
+pub(super) enum Access<'a> {
+    Required,
+    Fallback(&'a Expr),
+    Presence,
+}
+
+impl<'a> Eval<'a> {
+    pub(super) fn access(
+        &mut self,
+        mut head: Head<'a>,
+        path: &'a [Name],
+        mode: Access<'a>,
+        env: &Env<'a>,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        for (index, name) in path.iter().enumerate() {
+            let computed;
+            let key = match name {
+                Name::Static(key) => key.as_str(),
+                Name::Dynamic(expr) => {
+                    let Head::String(key) = self.evaluate(expr, env, depth + 1)? else {
+                        return Err(Error::Type("string attribute name"));
+                    };
+                    computed = key;
+                    &computed
+                }
+            };
+            head = match mode {
+                Access::Required => self.select(head, key, depth)?,
+                Access::Presence if index + 1 == path.len() => {
+                    return Ok(Head::Bool(self.has_field(&head, key, depth)?));
+                }
+                _ => {
+                    let Some(value) = self.try_select(&head, key, depth)? else {
+                        return match mode {
+                            Access::Fallback(default) => self.evaluate(default, env, depth + 1),
+                            _ => Ok(Head::Bool(false)),
+                        };
+                    };
+                    value
+                }
+            };
+        }
+        Ok(head)
+    }
+
+    pub(super) fn has_field(&mut self, set: &Head<'a>, key: &str, depth: usize) -> Result<bool> {
+        if let Head::Set(fields) = set {
+            self.charge(1 + key.len())?;
+            return Ok(self.lookup(fields, key)?.is_some());
+        }
+        Ok(self.try_select(set, key, depth)?.is_some())
+    }
+
+    pub(super) fn select(&mut self, set: Head<'a>, name: &str, depth: usize) -> Result<Head<'a>> {
+        self.try_select(&set, name, depth)?
+            .ok_or_else(|| match set {
+                Head::Set(_) => Error::Missing(name.to_owned()),
+                _ => Error::Type("attribute set"),
+            })
+    }
+
+    // Only failure to traverse the path permits a fallback. Forcing an existing
+    // field can itself fail with Missing or Type, which must propagate.
+    fn try_select(&mut self, set: &Head<'a>, name: &str, depth: usize) -> Result<Option<Head<'a>>> {
+        self.charge(1 + name.len())?;
+        match set {
+            Head::Builtins => Ok(Some(Head::Primitive(match name {
+                "length" => Primitive::Length,
+                "elemAt" => Primitive::ElemAt(None),
+                "map" => Primitive::Map(None),
+                "toString" => Primitive::ToString,
+                "filter" => Primitive::Filter(None),
+                "concatStringsSep" => Primitive::ConcatStringsSep(None),
+                "attrNames" => Primitive::AttrNames,
+                "hasAttr" => Primitive::HasAttr(None),
+                "getAttr" => Primitive::GetAttr(None),
+                "listToAttrs" => Primitive::ListToAttrs,
+                "derivation" if self.planning => Primitive::Derivation,
+                _ => return Err(Error::Unsupported("built-in")),
+            }))),
+            Head::Recipe(_) => Err(Error::Unsupported("derivation attribute selection")),
+            Head::Set(fields) => self
+                .lookup(fields, name)?
+                .map(|id| self.force(id, depth))
+                .transpose(),
+            _ => Ok(None),
+        }
+    }
+}

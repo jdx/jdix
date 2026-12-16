@@ -149,7 +149,7 @@ fn unsupported_features_do_not_consult_the_host() {
         r#"let key = "x"; ${key} = 1; in key"#,
         "builtins.readFile \"/tmp/example\"",
         "assert true; 0",
-        "{} ? x",
+        "1 * 2",
     ] {
         assert!(
             matches!(evaluate(source), Err(Error::Unsupported(_))),
