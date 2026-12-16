@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Sourced by run.sh. Prepares a Buildkite hosted agent to run this repo's mise
-# tasks. Linux uses the image's Rust; macOS installs rustup into the cache.
+# tasks with cached tools and the current stable Rust.
 
 ci_dir=/tmp/mise-pkg-ci
 export CARGO_HOME="$ci_dir/cargo"
@@ -49,14 +49,8 @@ case $(uname -sm) in
   'Linux x86_64')
     mise_platform=linux-x64
     mise_checksum=05e5e54d05d5babc491f7eae3173a55d73a17101c0391d0d9102b09578db1119
-    # The hosted image installs Rust for root under ~/.cargo.
-    [[ -d $HOME/.cargo/bin ]] && export PATH="$HOME/.cargo/bin:$PATH"
-    for cmd in rustc cargo; do
-      if missing "$cmd"; then
-        echo "The Linux agent image has no $cmd. Use an image with stable Rust." >&2
-        exit 1
-      fi
-    done
+    rust_target=x86_64-unknown-linux-gnu
+    rustup_checksum=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
     # jactionlint uses shellcheck for workflow scripts. Native tests need
     # pkg-config and a C toolchain. Install only what the image lacks.
     packages=()
@@ -71,32 +65,34 @@ case $(uname -sm) in
   'Darwin arm64')
     mise_platform=macos-arm64
     mise_checksum=45d5e43764a2382a7e8eb32341d38b5d1fd7269eb3208ded959fdf02a6c06c50
+    rust_target=aarch64-apple-darwin
+    rustup_checksum=63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f
     export PATH="/opt/homebrew/bin:$PATH"
     if missing pkg-config; then
       HOMEBREW_NO_AUTO_UPDATE=1 brew install pkgconf
     fi
-    # macOS images cannot be customized. Keep rustup in a cached directory,
-    # apart from CARGO_HOME, so the toolchain survives between builds.
-    export RUSTUP_HOME="$ci_dir/rustup/home" RUSTUP_TOOLCHAIN=stable
-    rustup_bin="$ci_dir/rustup/cargo/bin"
-    export PATH="$rustup_bin:$PATH"
-    if [[ ! -x $rustup_bin/rustup ]]; then
-      download https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-apple-darwin/rustup-init \
-        "$tmp/rustup-init" 63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f
-      chmod 700 "$tmp/rustup-init"
-      # Homebrew's Rust in /opt/homebrew/bin stays behind rustup on PATH.
-      CARGO_HOME="$ci_dir/rustup/cargo" RUSTUP_INIT_SKIP_PATH_CHECK=yes \
-        "$tmp/rustup-init" -y --no-modify-path \
-        --profile minimal --default-toolchain none
-    fi
-    # Follow the current stable release. A cached toolchain makes this a check.
-    rustup toolchain install stable --profile minimal --no-self-update
     ;;
   *)
     echo "Unsupported Buildkite agent: $(uname -sm)" >&2
     exit 1
     ;;
 esac
+
+# Images ship Rust that lags the stable release, and macOS images cannot be
+# customized. Keep rustup in a cached directory, apart from CARGO_HOME, and
+# follow stable. With a cached toolchain, the install is only a version check.
+export RUSTUP_HOME="$ci_dir/rustup/home" RUSTUP_TOOLCHAIN=stable
+rustup_bin="$ci_dir/rustup/cargo/bin"
+export PATH="$rustup_bin:$PATH"
+if [[ ! -x $rustup_bin/rustup ]]; then
+  download "https://static.rust-lang.org/rustup/archive/1.29.3/$rust_target/rustup-init" \
+    "$tmp/rustup-init" "$rustup_checksum"
+  chmod 700 "$tmp/rustup-init"
+  # Any Rust the image has stays behind rustup on PATH.
+  CARGO_HOME="$ci_dir/rustup/cargo" RUSTUP_INIT_SKIP_PATH_CHECK=yes \
+    "$tmp/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
+fi
+rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
 
 download "https://github.com/jdx/mise/releases/download/v$mise_version/mise-v$mise_version-$mise_platform.tar.gz" \
   "$tmp/mise.tar.gz" "$mise_checksum"

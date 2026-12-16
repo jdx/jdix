@@ -4,8 +4,7 @@
 set -euo pipefail
 task=$1
 
-caches=(cargo mise mbx)
-[[ $(uname -s) == Darwin ]] && caches+=(rustup)
+caches=(cargo mise mbx rustup)
 cache_args=(--registry mise-pkg)
 for name in "${caches[@]}"; do
   cache_args+=(--name "$name")
@@ -18,10 +17,6 @@ echo "--- Bootstrap"
 # shellcheck source=.buildkite/bootstrap.sh
 source .buildkite/bootstrap.sh
 mise install
-if [[ $task == lint ]] && ! { rustfmt --version && cargo-clippy --version; }; then
-  echo "Lint needs the rustfmt and clippy components of the agent's Rust." >&2
-  exit 1
-fi
 
 # RustSec changes without any commit here, so pull requests check advisories
 # only when they touch dependencies. Branch builds always check them.

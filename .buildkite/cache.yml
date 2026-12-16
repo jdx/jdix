@@ -31,7 +31,7 @@ caches:
       - checksum: Cargo.lock
     target_paths:
       - /tmp/mise-pkg-ci/mbx
-  # macOS only. Main builds replace it, which picks up new stable releases.
+  # Main builds replace it, so other branches restore the newest stable.
   - name: rustup
     cache_key:
       - rustup-v1
