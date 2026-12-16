@@ -90,7 +90,7 @@ fn fail_closed_on_unsupported_inputs_or_derivation_fields() {
         Err(Error::InvalidPackage(_))
     ));
     assert!(matches!(
-        plan(&SOURCE.replace("flags ++", "[ 7 ] ++")),
+        plan(&SOURCE.replace("flags ++", "[ {} ] ++")),
         Err(Error::Type(_))
     ));
     assert!(matches!(
@@ -175,6 +175,23 @@ fn plan_variants_from_a_shared_recipe_without_importing_inputs() {
                 builder: "/bin/sh".into(),
                 args: vec!["-c".into(), format!("printf '%s' '{greeting}' > $out")],
             })
+        );
+    }
+}
+
+#[test]
+fn argument_coercion_does_not_apply_to_required_attributes() {
+    for (field, replacement) in [
+        ("name = tool", "name = 42"),
+        (r#"system = "x86_64-linux""#, "system = true"),
+        (r#"builder = "/bin/sh""#, "builder = [ 1 ]"),
+    ] {
+        assert!(
+            matches!(
+                plan(&SOURCE.replace(field, replacement)),
+                Err(Error::Type(_))
+            ),
+            "{field}"
         );
     }
 }
