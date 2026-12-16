@@ -295,7 +295,7 @@ fn rejects_mismatched_link_metadata_and_rolls_back() {
                 let link = &mut manifest["paths"][1];
                 match field {
                     "sha256" => link[field] = json!("00".repeat(32)),
-                    "size_in_bytes" => link[field] = json!(0),
+                    "size_in_bytes" => link[field] = json!("libapp.so.1".len()),
                     "prefix_placeholder" => {
                         link[field] = json!("/build/prefix");
                         link["file_mode"] = json!("text");

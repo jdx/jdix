@@ -98,18 +98,19 @@ fn add_tar<'a>(files: &mut Files<'a>, bytes: &'a [u8], info: Option<bool>) -> Re
             || path.contains('\0')
             || path.contains('\\')
             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || match info {
-                Some(true) => path != "info" && !path.starts_with("info/"),
-                // Some .conda writers put license files in the payload tar.
-                // These remain inert metadata and are never installed.
-                Some(false) => {
-                    (path == "info" || path.starts_with("info/"))
-                        && !(kind.is_file() && path.starts_with("info/licenses/"))
-                }
-                None => false,
-            }
         {
             return Err(Error::Format);
+        }
+        let metadata = path == "info" || path.starts_with("info/");
+        if info.is_some_and(|expected| expected != metadata) {
+            // Some .conda writers put inert license metadata and its parent
+            // directories in the payload tar. Never install these entries.
+            let license = path.starts_with("info/licenses/");
+            let license_dir =
+                kind.is_dir() && (license || matches!(path, "info" | "info/licenses"));
+            if !(license_dir || kind.is_file() && license) {
+                return Err(Error::Format);
+            }
         }
         super::check_policy(path)?;
         let start = usize::try_from(entry.raw_file_position()).map_err(|_| Error::Limit)?;
@@ -182,21 +183,28 @@ mod tests {
     }
 
     #[test]
-    fn payload_accepts_only_regular_license_files_under_info() {
-        for (path, accepted) in [
-            ("info/licenses/LICENSE", true),
-            ("info/licenses/../index.json", false),
-            ("info/licenses-other/file", false),
-            ("info/index.json", false),
-            ("info/paths.json", false),
+    fn payload_accepts_license_files_and_their_parent_directories() {
+        use tar::EntryType::{Directory, Regular, Symlink};
+        for (path, kind, accepted) in [
+            ("info/", Directory, true),
+            ("info/licenses/", Directory, true),
+            ("info/licenses/pkg/", Directory, true),
+            ("info/licenses/pkg/LICENSE", Regular, true),
+            ("info/licenses/LICENSE", Symlink, false),
+            ("info/recipe/", Directory, false),
+            ("info/licenses/../index.json", Regular, false),
+            ("info/licenses-other/file", Regular, false),
+            ("info/index.json", Regular, false),
+            ("info/paths.json", Regular, false),
         ] {
             let mut tar = tar::Builder::new(Vec::new());
             tar.append_pax_extensions([("path", path.as_bytes())])
                 .unwrap();
             let mut header = tar::Header::new_ustar();
-            header.set_size(1);
+            header.set_entry_type(kind);
+            header.set_size(0);
             header.set_mode(0o644);
-            tar.append_data(&mut header, "placeholder", &b"x"[..])
+            tar.append_data(&mut header, "placeholder", std::io::empty())
                 .unwrap();
             let bytes = tar.into_inner().unwrap();
             assert_eq!(

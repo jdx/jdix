@@ -278,7 +278,8 @@ fn install(
     for (entry, target) in links {
         let path = Path::new(&entry.path);
         let sibling = path.with_file_name(&target);
-        // Conda records the target's size and digest for a softlink.
+        // CEP 34 (info/paths.json) requires both the digest and size of the
+        // target file. A link-name length is not a valid substitute.
         if regular.get(&sibling) != Some(&(entry.size_in_bytes, entry.sha256)) {
             return Err(MaterializeError::Format);
         }
