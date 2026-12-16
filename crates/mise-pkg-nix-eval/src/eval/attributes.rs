@@ -87,6 +87,8 @@ impl<'a> Eval<'a> {
                 "filter" => Primitive::Filter(None),
                 "concatLists" => Primitive::ConcatLists,
                 "concatStringsSep" => Primitive::ConcatStringsSep(None),
+                "functionArgs" => Primitive::FunctionArgs,
+                "intersectAttrs" => Primitive::IntersectAttrs(None),
                 "attrNames" => Primitive::AttrNames,
                 "hasAttr" => Primitive::HasAttr(None),
                 "getAttr" => Primitive::GetAttr(None),

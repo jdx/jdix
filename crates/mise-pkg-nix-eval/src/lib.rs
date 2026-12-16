@@ -9,7 +9,9 @@
 //!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
 //! `map`, `filter`, `concatLists`, `concatStringsSep`, `attrNames`, `hasAttr`,
-//! `getAttr` and `listToAttrs`. `builtins.typeOf` and the `isAttrs`, `isBool`,
+//! `getAttr`, `listToAttrs` and `intersectAttrs` on ordinary attribute sets.
+//! `builtins.functionArgs` reports named parameters and whether each has a
+//! default, without evaluating the defaults. `builtins.typeOf` and the `isAttrs`, `isBool`,
 //! `isFloat`, `isFunction`, `isInt`, `isList`, `isNull`, `isPath` and `isString`
 //! predicates inspect only the outer type. Float values remain unsupported.
 //! `map`, `isNull` and `toString` are available without

@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 pub(super) enum Primitive {
+    FunctionArgs,
+    IntersectAttrs(Option<Id>),
     TypeOf,
     Is(Kind),
     Length,
@@ -38,6 +40,11 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            Primitive::FunctionArgs => self.function_args(arg, depth),
+            Primitive::IntersectAttrs(None) => {
+                Ok(Head::Primitive(Primitive::IntersectAttrs(Some(arg))))
+            }
+            Primitive::IntersectAttrs(Some(keys)) => self.intersect_attrs(keys, arg, depth),
             Primitive::TypeOf => Ok(Head::String(self.kind(arg, depth)?.name().into())),
             Primitive::Is(expected) => Ok(Head::Bool(self.kind(arg, depth)? == expected)),
             Primitive::Import => self.import(arg, depth),
@@ -141,6 +148,28 @@ impl<'a> Eval<'a> {
             }
             _ => Err(Error::Type("attribute set")),
         }
+    }
+
+    fn intersect_attrs(&mut self, keys: Id, values: Id, depth: usize) -> Result<Head<'a>> {
+        let left = self.ordinary_fields(keys, depth)?;
+        let right = self.ordinary_fields(values, depth)?;
+        // Scan the smaller set in key order. In either direction retain
+        // exactly the right-hand thunks without forcing either set's fields.
+        let scan_left = left.len() <= right.len();
+        let (small, large) = if scan_left {
+            (&left, &right)
+        } else {
+            (&right, &left)
+        };
+        let mut result = Fields::new();
+        for (name, id) in small.iter() {
+            self.charge(32)?;
+            if let Some(other) = self.lookup(large, name)? {
+                self.charge(64 + name.len())?;
+                result.push((name.clone(), if scan_left { other } else { *id }));
+            }
+        }
+        Ok(Head::Set(Rc::new(result)))
     }
 
     fn attr_names(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {

@@ -1,5 +1,7 @@
-use super::{Eval, Head, Id, MAX_EVAL_DEPTH};
+use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH, Primitive, Thunk};
+use crate::parse::Param;
 use crate::{Error, Result};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -77,5 +79,29 @@ impl<'a> Eval<'a> {
             Head::Closure(..) | Head::Primitive(_) => Kind::Lambda,
             Head::Set(_) | Head::Builtins | Head::Recipe(_) => Kind::Set,
         })
+    }
+
+    pub(super) fn function_args(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let mut fields = Fields::new();
+        match self.inspect(arg, depth)? {
+            Head::Closure(Param::Fields { names, .. }, ..) => {
+                // Formal names are already sorted. Neither the alias nor
+                // the ellipsis introduces a keyword. Defaults stay unevaluated.
+                for (name, default) in names {
+                    self.charge(128 + name.len())?;
+                    let id = self.push(Thunk::Done(Head::Bool(default.is_some())));
+                    fields.push((name.as_str().into(), id));
+                }
+            }
+            // Nix exposes derivation as a pattern function. Reflecting this
+            // default does not enable explicit outputs in package plans.
+            Head::Primitive(Primitive::Derivation) => {
+                self.charge(128)?;
+                fields.push(("outputs".into(), self.push(Thunk::Done(Head::Bool(true)))));
+            }
+            Head::Closure(Param::Name(_), ..) | Head::Primitive(_) => {}
+            _ => return Err(Error::Type("function argument to functionArgs")),
+        }
+        Ok(Head::Set(Rc::new(fields)))
     }
 }
