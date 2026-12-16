@@ -14,6 +14,7 @@ pub(super) enum Primitive {
     Import,
     Throw,
     Filter(Option<Id>),
+    ConcatLists,
     ConcatStringsSep(Option<Id>),
     AttrNames,
     HasAttr(Option<Id>),
@@ -41,6 +42,7 @@ impl<'a> Eval<'a> {
             Primitive::Map(Some(function)) => self.map(function, arg, depth),
             Primitive::Filter(None) => Ok(Head::Primitive(Primitive::Filter(Some(arg)))),
             Primitive::Filter(Some(predicate)) => self.filter(predicate, arg, depth),
+            Primitive::ConcatLists => self.concat_lists(arg, depth),
             Primitive::ConcatStringsSep(None) => {
                 Ok(Head::Primitive(Primitive::ConcatStringsSep(Some(arg))))
             }
@@ -99,27 +101,6 @@ impl<'a> Eval<'a> {
                 _ => Err(Error::Type("string argument to throw")),
             },
         }
-    }
-
-    fn filter(&mut self, predicate: Id, list: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::List(items) = self.force(list, depth)? else {
-            return Err(Error::Type("list argument to filter"));
-        };
-        if items.is_empty() {
-            return Ok(Head::List(items));
-        }
-        let func = self.force(predicate, depth)?;
-        let mut kept = Vec::new();
-        for &id in items.iter() {
-            self.charge(128)?;
-            let Head::Bool(keep) = self.apply(func.clone(), id, depth + 1)? else {
-                return Err(Error::Type("boolean filter predicate result"));
-            };
-            if keep {
-                kept.push(id);
-            }
-        }
-        Ok(Head::List(Rc::new(kept)))
     }
 
     fn join(&mut self, separator: Id, list: Id, depth: usize) -> Result<Head<'a>> {
@@ -194,30 +175,6 @@ impl<'a> Eval<'a> {
             fields.push((name, value));
         }
         Ok(Head::Set(Rc::new(fields)))
-    }
-
-    fn map(&mut self, function: Id, list: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::List(items) = self.force(list, depth)? else {
-            return Err(Error::Type("list argument to map"));
-        };
-        // An empty list does not demand the function. Otherwise check it now,
-        // but defer each application until the corresponding result is forced.
-        if items.is_empty() {
-            return Ok(Head::List(items));
-        }
-        match self.force(function, depth)? {
-            Head::Closure(..) | Head::Primitive(_) => {}
-            Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
-                return Err(Error::Unsupported("callable attribute sets"));
-            }
-            _ => return Err(Error::Type("function argument to map")),
-        }
-        self.charge(128 * items.len())?;
-        let mapped = items
-            .iter()
-            .map(|&argument| self.push(Thunk::Mapped { function, argument }))
-            .collect();
-        Ok(Head::List(Rc::new(mapped)))
     }
 
     // Explicit toString permits more conversions than string interpolation.

@@ -75,6 +75,7 @@ impl<'a> Eval<'a> {
                 "map" => Primitive::Map(None),
                 "toString" => Primitive::ToString,
                 "filter" => Primitive::Filter(None),
+                "concatLists" => Primitive::ConcatLists,
                 "concatStringsSep" => Primitive::ConcatStringsSep(None),
                 "attrNames" => Primitive::AttrNames,
                 "hasAttr" => Primitive::HasAttr(None),

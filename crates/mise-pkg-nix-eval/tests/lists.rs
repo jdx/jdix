@@ -95,7 +95,7 @@ fn concatenate_without_forcing_items() {
 #[test]
 fn list_expansion_and_nesting_are_bounded() {
     assert_eq!(evaluate(&"[".repeat(5_000)), Err(Error::Limit));
-    for body in ["[ x x ]", "x ++ x"] {
+    for body in ["[ x x ]", "x ++ x", "builtins.concatLists [ x x ]"] {
         let source = format!(
             "let dup = x: {body}; in {} [ 1 ] {}",
             "dup (".repeat(22),
@@ -103,4 +103,54 @@ fn list_expansion_and_nesting_are_bounded() {
         );
         assert_eq!(evaluate(&source), Err(Error::Limit));
     }
+}
+
+#[test]
+fn concat_lists_removes_one_layer_and_shares_items() {
+    assert_eq!(evaluate("builtins.concatLists []"), Ok(Value::List(vec![])));
+    assert_eq!(
+        evaluate("builtins.concatLists [ [] [ 1 [ 2 ] ] [] [ 3 ] ]"),
+        evaluate("[ 1 [ 2 ] 3 ]")
+    );
+    // Functions compare equal inside a list only when they share identity.
+    assert_eq!(
+        evaluate("let items = [ (x: x) ]; in builtins.concatLists [ [] items ] == items"),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        evaluate("let xs = builtins.concatLists [ [ xs ] [ 2 ] ]; in builtins.length xs"),
+        Ok(Value::Int(2))
+    );
+}
+
+#[test]
+fn concat_lists_demands_every_list_in_order_but_leaves_elements_lazy() {
+    assert_eq!(
+        evaluate(r#"builtins.elemAt (builtins.concatLists [ [ (throw "item") ] [ 2 ] ]) 1"#),
+        Ok(Value::Int(2))
+    );
+    assert_eq!(
+        evaluate(r#"builtins.elemAt (builtins.concatLists [ [ 1 ] (throw "later") ]) 0"#),
+        Err(Error::Throw("later".into()))
+    );
+    for expr in [
+        "builtins.concatLists true",
+        r#"builtins.concatLists [ 1 (throw "later") ]"#,
+    ] {
+        assert!(matches!(evaluate(expr), Err(Error::Type(_))), "{expr}");
+    }
+    assert_eq!(
+        evaluate("let xs = builtins.concatLists [ [ 1 ] xs ]; in builtins.length xs"),
+        Err(Error::Recursion)
+    );
+}
+
+#[test]
+fn repeated_empty_lists_still_consume_work() {
+    let empty_lists = "empty ".repeat(2000);
+    let repeats = "xs ".repeat(150);
+    let expr = format!(
+        "let empty = []; xs = [ {empty_lists} ]; in builtins.length (builtins.concatLists (builtins.concatLists [ {repeats} ]))"
+    );
+    assert_eq!(evaluate(&expr), Err(Error::Limit));
 }
