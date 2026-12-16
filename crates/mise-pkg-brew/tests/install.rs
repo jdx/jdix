@@ -9,6 +9,12 @@ use tar::{Builder, EntryType, Header};
 use tempfile::tempdir;
 
 const TAG: &str = "x86_64_linux";
+const PC_BODY: &str = "Name: zlib
+Description: Synthetic compression library
+Version: 1.4
+Libs: -L${prefix}/lib -lz
+Cflags: -I${prefix}/include
+";
 
 fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -33,7 +39,7 @@ fn archive_with_extra(target: &str, extra: Option<&str>) -> Vec<u8> {
     append_file(
         &mut builder,
         "zlib/1.4/lib/pkgconfig/zlib.pc",
-        b"prefix=@@HOMEBREW_PREFIX@@/opt/zlib\n",
+        format!("prefix=@@HOMEBREW_PREFIX@@/opt/zlib\n{PC_BODY}").as_bytes(),
     );
     append_file(&mut builder, "zlib/1.4/lib/libz.a", b"static library\n");
     {
@@ -130,7 +136,7 @@ fn installs_verified_bottle_into_private_prefix_and_reports_environment() {
     );
     assert_eq!(
         fs::read_to_string(opt.join("lib/pkgconfig/zlib.pc")).unwrap(),
-        "prefix=${pcfiledir}/../..\n"
+        format!("prefix=${{pcfiledir}}/../..\n{PC_BODY}")
     );
     assert_eq!(
         installed.environment,

@@ -15,6 +15,9 @@ mod manifest;
 #[derive(Debug)]
 pub struct Installed {
     pub prefix: PathBuf,
+    /// Candidate discovery paths. Before using these paths for a build, the
+    /// caller must verify that its scoped pkg-config resolves the expected
+    /// module and version and selects headers and libraries from this prefix.
     pub environment: PackageEnvironment,
 }
 
@@ -31,6 +34,12 @@ impl Bottle {
     /// Supply a new absolute prefix under a trusted, private user-owned directory.
     /// A successful call publishes the complete prefix in one no-replace rename.
     /// Existing paths are never reused. No Brew commands or hooks run.
+    ///
+    /// Success verifies artifact identity and stages the files. The installer
+    /// does not execute pkg-config or interpret arbitrary flags in .pc files.
+    /// Check discovery separately as described on [Installed::environment]
+    /// before activating the package. In particular, a pinned .pc file can
+    /// contain absolute paths outside this prefix.
     pub fn install_linux_x86_64(
         &self,
         manifest: &[u8],
