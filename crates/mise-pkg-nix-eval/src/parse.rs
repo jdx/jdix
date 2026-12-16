@@ -29,6 +29,7 @@ pub(crate) enum Param {
     Name(String),
     Fields {
         names: BTreeMap<String, Option<Expr>>,
+        alias: Option<String>,
         open: bool,
     },
 }
@@ -51,6 +52,7 @@ pub(crate) enum Expr {
         fallback: Option<Box<Expr>>,
     },
     Update(Vec<Expr>),
+    HasAttr(Box<Expr>, Vec<Vec<Name>>),
     With(Box<Expr>, Box<Expr>),
     Equal {
         left: Box<Expr>,
@@ -190,9 +192,8 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
             b'!' if rest.starts_with("!=") => 2,
             b'+' if rest.starts_with("++") => 2,
             b'/' if rest.starts_with("//") => 2,
-            b'?' => 1,
+            b'?' | b'@' => 1,
             b'[' | b']' | b'(' | b')' | b'.' | b',' | b':' | b'=' | b';' | b'+' | b'-' => 1,
-            b'@' => return Err(Error::Unsupported("@ patterns")),
             _ => return Err(Error::Unsupported("token outside the supported grammar")),
         };
         let (text, after) = rest.split_at(len);
@@ -291,12 +292,14 @@ impl<'a> Parser<'a> {
             ));
         }
         // Distinguish a field pattern from a set before consuming its opening brace.
-        if self.peek(0) == "{"
-            && (self.peek(1) == "..."
-                || (self.peek(1) == "}" && self.peek(2) == ":")
-                || (identifier(self.peek(1)) && matches!(self.peek(2), "," | "}" | "?")))
+        let prefix = identifier(self.peek(0)) && self.peek(1) == "@";
+        if prefix
+            || (self.peek(0) == "{"
+                && (self.peek(1) == "..."
+                    || (self.peek(1) == "}" && matches!(self.peek(2), ":" | "@"))
+                    || (identifier(self.peek(1)) && matches!(self.peek(2), "," | "}" | "?"))))
         {
-            let pattern = self.pattern(depth)?;
+            let pattern = self.pattern(depth, prefix)?;
             return Ok(Expr::Lambda(pattern, Box::new(self.expression(depth + 1)?)));
         }
         // Equality is non-associative and has lower precedence than //.
@@ -338,8 +341,15 @@ impl<'a> Parser<'a> {
         Ok(Expr::Add(terms))
     }
 
-    fn pattern(&mut self, depth: usize) -> Result<Param> {
-        self.take();
+    fn pattern(&mut self, depth: usize, prefix: bool) -> Result<Param> {
+        let mut alias = if prefix {
+            let name = self.take().to_owned();
+            self.expect("@", "@")?;
+            Some(name)
+        } else {
+            None
+        };
+        self.expect("{", "opening brace")?;
         let mut names = BTreeMap::new();
         let open = loop {
             if self.eat("...") {
@@ -362,20 +372,44 @@ impl<'a> Parser<'a> {
             }
         };
         self.expect("}", "closing brace")?;
+        if alias.is_none() && self.eat("@") {
+            if !identifier(self.peek(0)) {
+                return Err(self.syntax("argument name"));
+            }
+            alias = Some(self.take().to_owned());
+        }
+        if let Some(name) = &alias
+            && names.contains_key(name)
+        {
+            return Err(Error::Duplicate(name.clone()));
+        }
         self.expect(":", "colon")?;
-        Ok(Param::Fields { names, open })
+        Ok(Param::Fields { names, open, alias })
     }
 
     fn concat(&mut self, depth: usize) -> Result<Expr> {
-        let first = self.operand(depth)?;
+        let first = self.presence(depth)?;
         if !self.eat("++") {
             return Ok(first);
         }
-        let mut terms = vec![first, self.operand(depth)?];
+        let mut terms = vec![first, self.presence(depth)?];
         while self.eat("++") {
-            terms.push(self.operand(depth)?);
+            terms.push(self.presence(depth)?);
         }
         Ok(Expr::Concat(terms))
+    }
+
+    fn presence(&mut self, depth: usize) -> Result<Expr> {
+        let first = self.operand(depth)?;
+        let mut paths = Vec::new();
+        while self.eat("?") {
+            paths.push(self.path(depth)?);
+        }
+        if paths.is_empty() {
+            Ok(first)
+        } else {
+            Ok(Expr::HasAttr(Box::new(first), paths))
+        }
     }
 
     fn operand(&mut self, depth: usize) -> Result<Expr> {
@@ -403,9 +437,6 @@ impl<'a> Parser<'a> {
                 break;
             }
             args.push(self.selection(depth)?);
-        }
-        if self.peek(0) == "?" {
-            return Err(Error::Unsupported("attribute tests"));
         }
         if args.is_empty() {
             Ok(first)
@@ -451,13 +482,10 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.syntax("expression")),
         };
-        let mut path = Vec::new();
-        while self.eat(".") {
-            path.push(self.name(depth)?);
-        }
-        if path.is_empty() {
+        if !self.eat(".") {
             return Ok(value);
         }
+        let path = self.path(depth)?;
         // The fallback is itself a selection. Application and infix operators
         // outside parentheses apply to the result of the entire selection.
         let fallback = if self.eat("or") {
@@ -470,6 +498,14 @@ impl<'a> Parser<'a> {
             path,
             fallback,
         })
+    }
+
+    fn path(&mut self, depth: usize) -> Result<Vec<Name>> {
+        let mut path = vec![self.name(depth)?];
+        while self.eat(".") {
+            path.push(self.name(depth)?);
+        }
+        Ok(path)
     }
 
     fn name(&mut self, depth: usize) -> Result<Name> {

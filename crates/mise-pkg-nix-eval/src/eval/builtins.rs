@@ -15,6 +15,8 @@ pub(super) enum Primitive {
     Filter(Option<Id>),
     ConcatStringsSep(Option<Id>),
     AttrNames,
+    HasAttr(Option<Id>),
+    GetAttr(Option<Id>),
     ListToAttrs,
 }
 
@@ -41,6 +43,21 @@ impl<'a> Eval<'a> {
                 Ok(Head::Primitive(Primitive::ConcatStringsSep(Some(arg))))
             }
             Primitive::ConcatStringsSep(Some(sep)) => self.join(sep, arg, depth),
+            Primitive::HasAttr(None) => Ok(Head::Primitive(Primitive::HasAttr(Some(arg)))),
+            Primitive::GetAttr(None) => Ok(Head::Primitive(Primitive::GetAttr(Some(arg)))),
+            Primitive::HasAttr(Some(key)) | Primitive::GetAttr(Some(key)) => {
+                let Head::String(key) = self.force(key, depth)? else {
+                    return Err(Error::Type("string attribute name"));
+                };
+                let set = self.force(arg, depth)?;
+                if matches!(op, Primitive::GetAttr(_)) {
+                    return self.select(set, &key, depth);
+                }
+                if !matches!(set, Head::Set(_) | Head::Builtins | Head::Recipe(_)) {
+                    return Err(Error::Type("attribute set"));
+                }
+                Ok(Head::Bool(self.has_field(&set, &key, depth)?))
+            }
             Primitive::AttrNames => self.attr_names(arg, depth),
             Primitive::ListToAttrs => self.list_to_attrs(arg, depth),
             Primitive::ToString => {

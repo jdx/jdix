@@ -55,7 +55,11 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
         Expr::Lambda(param, body) => {
             scopes.push(match param {
                 Param::Name(name) => [name.as_str()].into(),
-                Param::Fields { names, .. } => names.keys().map(String::as_str).collect(),
+                Param::Fields { names, alias, .. } => names
+                    .keys()
+                    .chain(alias.iter())
+                    .map(String::as_str)
+                    .collect(),
             });
             if let Param::Fields { names, .. } = param {
                 for default in names.values().flatten() {
@@ -64,6 +68,14 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
             }
             validate(body, scopes)?;
             scopes.pop();
+        }
+        Expr::HasAttr(set, paths) => {
+            validate(set, scopes)?;
+            for name in paths.iter().flatten() {
+                if let Name::Dynamic(key) = name {
+                    validate(key, scopes)?;
+                }
+            }
         }
         Expr::Select {
             set,
