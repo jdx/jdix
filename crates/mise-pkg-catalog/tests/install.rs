@@ -85,14 +85,18 @@ fn stage_install_authenticates_and_selects_jq() {
     assert!(manifest.open("jq", "x86_64-linux", &corrupted).is_err());
 }
 
+fn copy_cache(dest: &Path) {
+    for entry in fs::read_dir(fixture().join("cache")).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+    }
+}
+
 #[test]
 fn reject_invalid_transitive_metadata_before_staging() {
     let tmp = tempdir().unwrap();
     let dest = tmp.path().join("output");
-    for entry in fs::read_dir(fixture().join("cache")).unwrap() {
-        let entry = entry.unwrap();
-        fs::copy(entry.path(), tmp.path().join(entry.file_name())).unwrap();
-    }
+    copy_cache(tmp.path());
     let dep = tmp.path().join("042fq58lpkzcshky0g3ccyaw49q067q7.narinfo");
     let bytes = fs::read_to_string(&dep).unwrap();
     let corrupt = bytes.replace("NarSize: ", "NarSize: 1");
@@ -103,4 +107,35 @@ fn reject_invalid_transitive_metadata_before_staging() {
     fs::remove_file(dep).unwrap();
     assert!(!stage(&dest, tmp.path()).status.success());
     assert!(!dest.exists());
+}
+
+#[test]
+fn preflight_rejects_a_valid_but_different_transport_record() {
+    let tmp = tempdir().unwrap();
+    let dest = tmp.path().join("output");
+    copy_cache(tmp.path());
+    let root = tmp.path().join("m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo");
+    let bytes = fs::read_to_string(&root).unwrap();
+    fs::write(root, bytes.replace("FileSize: 12569", "FileSize: 12570")).unwrap();
+    let staged = stage(&dest, tmp.path());
+    assert!(staged.status.success());
+
+    let preflight = |cache: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
+            .arg("verify-install")
+            .arg(dest.join("catalog"))
+            .arg(dest.join("public.key"))
+            .args(["150", "new"])
+            .arg(cache)
+            .arg(fixture().join("resolution.json"))
+            .output()
+            .unwrap()
+    };
+    let matching = preflight(tmp.path());
+    assert!(matching.status.success());
+    assert_eq!(matching.stdout, staged.stdout);
+    let serving = preflight(&fixture().join("cache"));
+    assert!(!serving.status.success());
+    assert!(serving.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&serving.stderr).contains("catalog differs"));
 }

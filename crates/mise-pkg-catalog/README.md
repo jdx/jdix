@@ -15,7 +15,8 @@ out=$(mktemp -d)/jq
 head -c 32 /dev/zero | target/debug/mise-pkg-catalog stage-install "$out" 1 100 200 \
   tests/fixtures/jq-1.8.2/cache \
   tests/fixtures/jq-1.8.2/resolution.json
-target/debug/mise-pkg-catalog verify "$out/catalog" "$out/public.key" 150 new
+target/debug/mise-pkg-catalog verify-install "$out/catalog" "$out/public.key" 150 new \
+  tests/fixtures/jq-1.8.2/cache tests/fixtures/jq-1.8.2/resolution.json
 target/debug/mise-pkg lookup --index "$out/catalog" --key "$out/public.key" \
   --system x86_64-linux --output bin jq 1.8.2
 ```
@@ -32,6 +33,15 @@ No archives or network access are needed.
 
 The catalog pins the exact root narinfo bytes, including transport fields
 outside the cache signature. A transport change requires a new catalog.
+Before promotion, run `verify-install CATALOG PUBLIC.key NOW CHECKPOINT CACHE ROW.json...`
+with an independent, fresh capture of raw metadata from the intended serving
+cache and the approved resolutions. This checks the signed tree, rebuilds the
+index offline without a seed and requires an identical manifest digest before
+printing the checkpoint. Only the offline example reuses the same fixture.
+Ordinary `verify` checks internal consistency and cannot detect a staging copy
+that already differs from the serving cache. Stop promotion on a mismatch.
+For an already published discrepancy, issue corrected pins at a higher sequence.
+
 For each distinct store path length in the verified closure, staging reserves
 a slash and enough base32 alias bytes for all objects of that length. The
 smallest remaining budget is the maximum prefix length in bytes. For jq the

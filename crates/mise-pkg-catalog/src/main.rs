@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use mise_pkg_index::{Manifest, Resolution, generate, generate_install};
+use mise_pkg_index::{Bundle, Manifest, Resolution, generate, generate_install};
 mod install;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,7 @@ const FORMAT: &str = "mise-pkg-snapshot-v1";
 const USAGE: &str = "mise-pkg-catalog stage DEST SEQUENCE ISSUED EXPIRES ROW.json... < seed.raw
 mise-pkg-catalog stage-install DEST SEQUENCE ISSUED EXPIRES CACHE ROW.json... < seed.raw
 mise-pkg-catalog verify CATALOG PUBLIC.key NOW new|SEQUENCE:SNAPSHOT_SHA256
+mise-pkg-catalog verify-install CATALOG PUBLIC.key NOW CHECKPOINT CACHE ROW.json...
 Times are Unix seconds. The seed must contain exactly 32 raw bytes.";
 
 #[derive(Serialize, Deserialize)]
@@ -98,7 +99,7 @@ fn file_count(path: &Path) -> Result<usize> {
     Ok(fs::read_dir(path)?.try_fold(0, |count, entry| entry.map(|_| count + 1))?)
 }
 
-fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<String> {
+fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<(String, String)> {
     let bytes = read(&dir.join("snapshot.json"), 4096)?;
     let signature = Signature::from_bytes(&raw(&dir.join("snapshot.sig"))?);
     VerifyingKey::from_bytes(key)
@@ -124,17 +125,10 @@ fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<String
         let hash = manifest.digest(&tool, &system).ok_or("missing shard")?;
         manifest.open(&tool, &system, &read(&shards.join(hash), LIMIT)?)?;
     }
-    Ok(checkpoint)
+    Ok((checkpoint, snapshot.manifest_sha256))
 }
 
-fn stage(
-    dest: &Path,
-    sequence: u64,
-    issued: u64,
-    expires: u64,
-    cache: Option<&Path>,
-    files: &[String],
-) -> Result<String> {
+fn build(cache: Option<&Path>, files: &[String]) -> Result<Bundle> {
     let rows = files
         .iter()
         .map(|file| -> Result<Resolution> {
@@ -150,6 +144,18 @@ fn stage(
         )?,
         None => generate(rows)?,
     };
+    Ok(bundle)
+}
+
+fn stage(
+    dest: &Path,
+    sequence: u64,
+    issued: u64,
+    expires: u64,
+    cache: Option<&Path>,
+    files: &[String],
+) -> Result<String> {
+    let bundle = build(cache, files)?;
     let snapshot = Snapshot {
         format: FORMAT.into(),
         sequence,
@@ -184,7 +190,7 @@ fn stage(
         )?;
         fs::write(catalog.join(format!("{name}.json")), bytes)?;
     }
-    let checkpoint = verify(&catalog, &public, issued, "new")?;
+    let (checkpoint, _) = verify(&catalog, &public, issued, "new")?;
     if !matches!(dest.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return Err("destination already exists".into());
     }
@@ -196,7 +202,28 @@ fn stage(
 fn run() -> Result<String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [cmd, dest, seq, issued, expires, args @ ..] if !args.is_empty() => {
+        [cmd, dir, key, now, previous, extra @ ..]
+            if cmd == "verify" || cmd == "verify-install" =>
+        {
+            let (checkpoint, hash) = verify(
+                Path::new(dir),
+                &raw(Path::new(key))?,
+                now.parse()?,
+                previous,
+            )?;
+            match (cmd.as_str(), extra) {
+                ("verify", []) => (),
+                ("verify-install", [cache, files @ ..]) if !files.is_empty() => {
+                    let rebuilt = build(Some(Path::new(cache)), files)?;
+                    if digest(&rebuilt.manifest) != hash {
+                        return Err("catalog differs from the supplied resolutions or serving cache metadata".into());
+                    }
+                }
+                _ => return Err(USAGE.into()),
+            }
+            Ok(checkpoint)
+        }
+        [cmd, dest, seq, issued, expires, args @ ..] => {
             let (cache, files) = match (cmd.as_str(), args) {
                 ("stage", [_, ..]) => (None, args),
                 ("stage-install", [cache, files @ ..]) if !files.is_empty() => {
@@ -213,12 +240,6 @@ fn run() -> Result<String> {
                 files,
             )
         }
-        [cmd, dir, key, now, previous] if cmd == "verify" => verify(
-            Path::new(dir),
-            &raw(Path::new(key))?,
-            now.parse()?,
-            previous,
-        ),
         _ => Err(USAGE.into()),
     }
 }
