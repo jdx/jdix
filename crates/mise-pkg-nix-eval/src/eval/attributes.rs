@@ -80,6 +80,7 @@ impl<'a> Eval<'a> {
                 "hasAttr" => Primitive::HasAttr(None),
                 "getAttr" => Primitive::GetAttr(None),
                 "listToAttrs" => Primitive::ListToAttrs,
+                "import" if self.imports.is_some() => Primitive::Import,
                 "derivation" if self.planning => Primitive::Derivation,
                 _ => return Err(Error::Unsupported("built-in")),
             }))),

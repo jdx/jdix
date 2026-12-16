@@ -19,15 +19,16 @@
 //! `builtins` as a scope only exposes supported names. For any other name
 //! the evaluator reports an unsupported built-in before probing outer sets.
 //!
-//! Set equality visits ordinary identifiers in order of first use. For names
+//! Set equality visits ordinary identifiers in order of first use across
+//! parsed files, including imports as they are demanded. For names
 //! known to Nix before parsing, quoted keys, or computed keys, evaluation order
 //! can differ when one field fails and another would decide the comparison.
 //! Nested comparisons treat lexical variable aliases as shared values. Nix
 //! can give forward references distinct identities during recursive binding.
 //!
-//! The language is intentionally incomplete. In particular there are no imports,
-//! paths, store operations or access to host state. See [plan_locked_package]
-//! for the restricted form of derivation inspection.
+//! Only [plan_locked_package_bundle] supports imports, using relative literals
+//! and caller-supplied sources. Single-source evaluation and [plan_locked_package]
+//! reject paths. No API consults host state or performs store operations.
 //!
 //! Sources are limited to 1 MiB and 131,072 tokens. Parsing, evaluation and
 //! conversion enforce nesting limits. Evaluation charges work per invocation,
@@ -40,11 +41,12 @@
 //! [evaluation](https://nix.dev/manual/nix/2.35/language/evaluation.html).
 #![forbid(unsafe_code)]
 
+mod bundle;
 mod eval;
 mod parse;
 mod plan;
 
-pub use plan::{PackagePlan, plan_locked_package};
+pub use plan::{PackagePlan, plan_locked_package, plan_locked_package_bundle};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -75,6 +77,8 @@ pub enum Error {
     Type(&'static str),
     Index(i64),
     InvalidLock,
+    InvalidSourcePath,
+    MissingSource(String),
     InvalidPackage(&'static str),
     Overflow,
     Throw(String),
@@ -94,6 +98,8 @@ impl fmt::Display for Error {
             Self::Unexpected(name) => write!(f, "unexpected argument {name:?}"),
             Self::Type(expected) => write!(f, "expected {expected}"),
             Self::Index(n) => write!(f, "list index {n} out of bounds"),
+            Self::InvalidSourcePath => f.write_str("invalid virtual source path"),
+            Self::MissingSource(path) => write!(f, "missing source file {path:?}"),
             Self::InvalidLock => {
                 f.write_str("expected a version 7 flake lock with only the root node")
             }

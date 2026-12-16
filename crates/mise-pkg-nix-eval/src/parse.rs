@@ -2,7 +2,9 @@ mod lexer;
 mod strings;
 
 use self::lexer::{Token, identifier, tokenize};
+use crate::bundle::SourcePath;
 use crate::{Error, Result};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -42,6 +44,7 @@ pub(crate) enum Expr {
     List(Vec<Expr>),
     Concat(Vec<Expr>),
     Var(String),
+    Path(SourcePath),
     Let(Box<Bindings>, Box<Expr>),
     Set {
         recursive: bool,
@@ -59,7 +62,7 @@ pub(crate) enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
         negate: bool,
-        order: Rc<HashMap<String, usize>>,
+        order: Rc<IdentifierOrder>,
     },
     Lambda(Param, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
@@ -72,24 +75,65 @@ pub(crate) enum Expr {
     If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
-pub(crate) fn parse(source: &str) -> Result<Expr> {
-    if source.len() > 1024 * 1024 {
-        return Err(Error::Limit);
-    }
-    let tokens = tokenize(source)?;
-    // Set equality can stop before forcing later fields. Preserve the first
-    // appearance of identifier tokens, including names from enclosing scopes.
-    let mut order = HashMap::new();
-    if tokens.iter().any(|t| matches!(t.text, "==" | "!=")) {
-        for token in &tokens {
+pub(crate) const MAX_SOURCE: usize = 1024 * 1024;
+const MAX_TOKENS: usize = 131_072;
+
+#[derive(Default)]
+pub(crate) struct IdentifierOrder(RefCell<HashMap<String, usize>>);
+
+impl IdentifierOrder {
+    fn record(&self, tokens: &[Token<'_>]) {
+        let mut order = self.0.borrow_mut();
+        for token in tokens {
             if identifier(token.text) {
-                order.entry(token.text.to_owned()).or_insert(token.offset);
+                let next = order.len();
+                order.entry(token.text.to_owned()).or_insert(next);
             }
         }
     }
+
+    pub(crate) fn rank(&self, name: &str) -> usize {
+        self.0.borrow().get(name).copied().unwrap_or(usize::MAX)
+    }
+}
+
+pub(crate) struct ParseState {
+    remaining: Cell<usize>,
+    order: Rc<IdentifierOrder>,
+}
+
+impl ParseState {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: Cell::new(MAX_TOKENS),
+            order: Rc::default(),
+        }
+    }
+}
+
+pub(crate) fn parse(source: &str) -> Result<Expr> {
+    parse_file(source, None, &ParseState::new())
+}
+
+pub(crate) fn parse_file(source: &str, origin: Option<&str>, state: &ParseState) -> Result<Expr> {
+    if source.len() > MAX_SOURCE {
+        return Err(Error::Limit);
+    }
+    let tokens = tokenize(source, origin.is_some(), state.remaining.get())?;
+    // The sentinel marking the end of a file does not consume a token.
+    state
+        .remaining
+        .set(state.remaining.get() - (tokens.len() - 1));
+    // A set comparison may stop before forcing later fields. Even a file
+    // without comparisons can establish identifier order for another file.
+    // Record names in parse order, never in the order of the source map.
+    if origin.is_some() || tokens.iter().any(|t| matches!(t.text, "==" | "!=")) {
+        state.order.record(&tokens);
+    }
     let mut parser = Parser {
         tokens: &tokens,
-        order: Rc::new(order),
+        origin: origin.map(Rc::from),
+        order: state.order.clone(),
     };
     let expr = parser.expression(0)?;
     parser.expect("", "end of expression")?;
@@ -97,7 +141,8 @@ pub(crate) fn parse(source: &str) -> Result<Expr> {
 }
 
 struct Parser<'a> {
-    order: Rc<HashMap<String, usize>>,
+    origin: Option<Rc<str>>,
+    order: Rc<IdentifierOrder>,
     tokens: &'a [Token<'a>],
 }
 
@@ -331,6 +376,7 @@ impl<'a> Parser<'a> {
         loop {
             let next = self.peek(0);
             if !identifier(next)
+                && !lexer::relative_path(next)
                 && !matches!(next, "rec" | "{" | "(" | "[")
                 && !next.starts_with('"')
                 && !next.starts_with("''")
@@ -376,6 +422,10 @@ impl<'a> Parser<'a> {
                 }
             }
             name if identifier(name) => Expr::Var(self.take().to_owned()),
+            text if lexer::relative_path(text) => Expr::Path(SourcePath::parse(
+                self.origin.clone().ok_or(Error::Unsupported("paths"))?,
+                self.take(),
+            )?),
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,
             text if text.starts_with(|c: char| c.is_ascii_digit()) => {

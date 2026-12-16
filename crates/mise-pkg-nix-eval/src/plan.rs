@@ -1,6 +1,8 @@
+use crate::bundle::{Bundle, ROOT};
 use crate::parse::{Binding, Expr, Param};
 use crate::{Error, Result, Value, eval, parse};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// Evaluated input attributes for a single ordinary derivation. These are
 /// untrusted data. No builder has been run, store identity computed, or
@@ -31,8 +33,47 @@ pub fn plan_locked_package(
 ) -> Result<PackagePlan> {
     check_lock(lock)?;
     let expr = parse::parse(source)?;
-    check_flake(&expr)?;
-    let Value::Attrs(mut attrs) = eval::package(&expr, system, package)? else {
+    plan(&expr, None, system, package)
+}
+
+/// Plan a package from an in-memory bundle rooted at `flake.nix`.
+///
+/// The [single-source planner](plan_locked_package) restrictions still apply
+/// except that `import ./package.nix` and `builtins.import ./dir` can read
+/// sources from the supplied map. A directory resolves to its `default.nix`.
+/// Imports use the containing file's directory. Leading `../` components may
+/// ascend within the virtual root. Literals are checked when parsing, even
+/// in unused branches. Strings, computed paths, absolute paths
+/// and search paths are unsupported. There is no filesystem fallback.
+///
+/// Use at most 128 files with canonical slash-separated names up to 512
+/// bytes each. Components contain ASCII letters, digits, `+`, `-`, `.` or `_`
+/// and must not be `.` or `..`. The 1 MiB source limit covers the entire map.
+/// Only demanded files are parsed, sharing the token and evaluation limits.
+///
+/// The map is unverified input. The caller must authenticate **all** files
+/// independently. The root-only lock does not establish their identity and
+/// a returned [PackagePlan] does not authorize execution.
+pub fn plan_locked_package_bundle(
+    sources: &BTreeMap<String, String>,
+    lock: &str,
+    system: &str,
+    package: &str,
+) -> Result<PackagePlan> {
+    check_lock(lock)?;
+    let bundle = Bundle::new(sources)?;
+    let (_, expr) = bundle.load(ROOT)?;
+    plan(expr, Some(&bundle), system, package)
+}
+
+fn plan(
+    expr: &Expr,
+    bundle: Option<&Bundle<'_>>,
+    system: &str,
+    package: &str,
+) -> Result<PackagePlan> {
+    check_flake(expr)?;
+    let Value::Attrs(mut attrs) = eval::package(expr, bundle, system, package)? else {
         return Err(Error::Type("derivation attribute set"));
     };
     let mut required = |key: &str| {

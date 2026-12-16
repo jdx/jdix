@@ -11,6 +11,7 @@ pub(super) enum Primitive {
     Map(Option<Id>),
     ToString,
     Derivation,
+    Import,
     Throw,
     Filter(Option<Id>),
     ConcatStringsSep(Option<Id>),
@@ -34,6 +35,7 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            Primitive::Import => self.import(arg, depth),
             Primitive::Derivation => Ok(Head::Recipe(arg)),
             Primitive::Map(None) => Ok(Head::Primitive(Primitive::Map(Some(arg)))),
             Primitive::Map(Some(function)) => self.map(function, arg, depth),

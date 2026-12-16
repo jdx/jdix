@@ -1,13 +1,16 @@
 mod attributes;
 mod builtins;
 mod equality;
+mod imports;
 mod validate;
 mod values;
 
+use crate::bundle::Bundle;
 use crate::parse::{Binding, Bindings, Expr, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
+use imports::Imports;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -70,6 +73,7 @@ struct Eval<'a> {
     heap: Vec<Thunk<'a>>,
     budget: usize,
     planning: bool,
+    imports: Option<Imports<'a>>,
 }
 
 pub(crate) fn run(
@@ -77,7 +81,7 @@ pub(crate) fn run(
     inputs: Option<&BTreeMap<String, Value>>,
     path: &[&str],
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, false)?;
+    let (mut eval, globals) = Eval::new(expr, false, None)?;
     let mut head = eval.evaluate(expr, &globals, 0)?;
     if let Some(inputs) = inputs {
         let outputs = eval.select(head, "outputs", 0)?;
@@ -91,8 +95,13 @@ pub(crate) fn run(
     eval.materialize(head, &mut Vec::new())
 }
 
-pub(crate) fn package(expr: &Expr, system: &str, name: &str) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, true)?;
+pub(crate) fn package(
+    expr: &Expr,
+    bundle: Option<&Bundle<'_>>,
+    system: &str,
+    name: &str,
+) -> Result<Value> {
+    let (mut eval, globals) = Eval::new(expr, true, bundle)?;
     let root = eval.evaluate(expr, &globals, 0)?;
     let outputs = eval.select(root, "outputs", 0)?;
     // Root-only flakes can bind self, but reading it needs the recursive graph.
@@ -110,12 +119,13 @@ pub(crate) fn package(expr: &Expr, system: &str, name: &str) -> Result<Value> {
 }
 
 impl<'a> Eval<'a> {
-    fn new(expr: &Expr, planning: bool) -> Result<(Self, Env<'a>)> {
+    fn new(expr: &Expr, planning: bool, bundle: Option<&'a Bundle<'a>>) -> Result<(Self, Env<'a>)> {
         // Globals are lexical bindings too. They take precedence over with.
         let mut eval = Self {
             heap: Vec::new(),
             budget: 8 * 1024 * 1024,
             planning,
+            imports: None,
         };
         let globals = BTreeMap::from([
             ("builtins", Thunk::Done(Head::Builtins)),
@@ -128,7 +138,14 @@ impl<'a> Eval<'a> {
                 },
             ),
             ("false", Thunk::Done(Head::Bool(false))),
-            ("import", Thunk::Unsupported("built-in")),
+            (
+                "import",
+                if bundle.is_some() {
+                    Thunk::Done(Head::Primitive(Primitive::Import))
+                } else {
+                    Thunk::Unsupported("built-in")
+                },
+            ),
             ("map", Thunk::Done(Head::Primitive(Primitive::Map(None)))),
             ("null", Thunk::Done(Head::Null)),
             ("throw", Thunk::Done(Head::Primitive(Primitive::Throw))),
@@ -147,6 +164,7 @@ impl<'a> Eval<'a> {
             fields: Rc::new(fields),
             ..Scope::default()
         });
+        eval.imports = bundle.map(|bundle| Imports::new(bundle, scope.clone()));
         Ok((eval, scope))
     }
 
@@ -424,6 +442,7 @@ impl<'a> Eval<'a> {
         }
         self.charge(128)?;
         match expr {
+            Expr::Path(_) => Err(Error::Unsupported("path outside literal import")),
             Expr::Int(n) => Ok(Head::Int(*n)),
             Expr::String(s) => {
                 self.charge(s.len())?;
