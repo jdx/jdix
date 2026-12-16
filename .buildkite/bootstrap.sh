@@ -95,24 +95,25 @@ esac
 export RUSTUP_HOME="$ci_dir/rustup/home" RUSTUP_TOOLCHAIN=stable
 rustup_bin="$ci_dir/rustup/cargo/bin"
 
+# The commands rustup 1.29.3 installs beside itself, each a link to rustup.
+rustup_proxies=(cargo cargo-clippy cargo-fmt cargo-miri clippy-driver rls rust-analyzer
+  rust-gdb rust-gdbgui rust-lldb rustc rustdoc rustfmt)
+
 # rustup installs itself unchanged, so a restored copy must match the pinned
-# installer. Every other entry in its bin directory must be one of rustup's
-# own commands, linked to it. This runs before that directory joins PATH, so
-# nothing restored can run or shadow a tool first.
+# installer. Its bin directory must hold exactly rustup and its own commands,
+# so none can be missing and fall through to the image's Rust. This runs
+# before that directory joins PATH, so nothing restored runs or shadows a tool.
 rustup_verified() {
-  local cmd
+  local cmd entries=0
   [[ -x $rustup_bin/rustup && ! -L $rustup_bin/rustup ]] || return 1
   [[ $(sha256 "$rustup_bin/rustup") == "$rustup_checksum" ]] || return 1
-  for cmd in "$rustup_bin"/*; do
-    case ${cmd##*/} in
-      rustup) ;;
-      cargo | cargo-clippy | cargo-fmt | cargo-miri | clippy-driver | rls | rust-analyzer | \
-        rust-gdb | rust-gdbgui | rust-lldb | rustc | rustdoc | rustfmt)
-        [[ -L $cmd && $(readlink "$cmd") == rustup ]] || return 1
-        ;;
-      *) return 1 ;;
-    esac
+  for cmd in "${rustup_proxies[@]}"; do
+    [[ -L $rustup_bin/$cmd && $(readlink "$rustup_bin/$cmd") == rustup ]] || return 1
   done
+  for cmd in "$rustup_bin"/*; do
+    entries=$((entries + 1))
+  done
+  ((entries == ${#rustup_proxies[@]} + 1))
 }
 install_rustup() {
   rm -rf "$ci_dir/rustup"
@@ -128,7 +129,7 @@ install_stable() {
 }
 
 if ! rustup_verified; then
-  [[ -e $rustup_bin/rustup ]] && echo "Cached rustup does not match the pinned installer"
+  [[ -e $rustup_bin/rustup ]] && echo "Cached rustup failed verification; reinstalling"
   install_rustup
 fi
 export PATH="$rustup_bin:$PATH"
@@ -139,6 +140,13 @@ if ! install_stable; then
   install_rustup
   install_stable
 fi
+hash -r
+for cmd in cargo rustc rustfmt cargo-clippy; do
+  if [[ $(command -v "$cmd") != "$rustup_bin/$cmd" ]]; then
+    echo "$cmd resolves to $(command -v "$cmd"), not the provisioned stable Rust" >&2
+    exit 1
+  fi
+done
 
 download "https://github.com/jdx/mise/releases/download/v$mise_version/mise-v$mise_version-$mise_platform.tar.gz" \
   "$tmp/mise.tar.gz" "$mise_checksum"
