@@ -1,0 +1,17 @@
+[package]
+name = "mise-pkg-conda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offline Conda group resolution for mise-pkg"
+
+[dependencies]
+hex = "0.4"
+mise-pkg-core.workspace = true
+rattler_conda_types = "0.58"
+rattler_solve = "13"
+serde.workspace = true
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
