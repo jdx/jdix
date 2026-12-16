@@ -1,0 +1,10 @@
+caches:
+  - name: mbx
+    cache_key:
+      - "mbx-v1"
+      - agent: "os"
+      - agent: "arch"
+        fallback_limit: true
+      - checksum: "Cargo.lock"
+    target_paths:
+      - ".cache-mbx"
