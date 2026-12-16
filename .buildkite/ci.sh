@@ -47,7 +47,7 @@ case $(uname -sm) in
 esac
 
 if ! command -v rustup >/dev/null; then
-  download "https://static.rust-lang.org/rustup/dist/$rust_target/rustup-init" "$tmp/rustup-init" "$rustup_checksum"
+  download "https://static.rust-lang.org/rustup/archive/1.29.3/$rust_target/rustup-init" "$tmp/rustup-init" "$rustup_checksum"
   chmod 700 "$tmp/rustup-init"
   "$tmp/rustup-init" -y --profile minimal --no-modify-path --default-toolchain stable
 elif ! rustup run stable rustc --version >/dev/null 2>&1; then

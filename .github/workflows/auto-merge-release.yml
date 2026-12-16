@@ -91,6 +91,8 @@ jobs:
           fi
           # The merge token may bypass branch protection. Require Buildkite's
           # own check on the exact commit passed to --match-head-commit.
+          # If the CI provider changes, update this app ID and the required
+          # final check on main together. A missing report must block release.
           if ! GH_TOKEN="$READ_TOKEN" gh api --paginate \
             "repos/$GITHUB_REPOSITORY/commits/$head/check-runs?check_name=final&filter=latest&per_page=100" |
             jq -se --arg head "$head" '
