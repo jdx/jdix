@@ -10,6 +10,19 @@ use tar::EntryType;
 const MAX_BYTES: u64 = 128 << 20;
 const MAX_ENTRIES: usize = 10_000;
 
+const DISCOVERY_DIRS: [&str; 2] = ["lib/cmake", "lib/pkgconfig"];
+
+fn is_discovery_metadata(path: &Path) -> bool {
+    DISCOVERY_DIRS.iter().any(|dir| {
+        let mut parts = path.iter();
+        Path::new(dir).iter().all(|part| {
+            parts
+                .next()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(part))
+        })
+    })
+}
+
 pub(super) fn extract(
     cellar: &Path,
     keg: &Path,
@@ -69,7 +82,7 @@ pub(super) fn extract(
         // Pair installs expose headers and directly linked DSOs only. Skip
         // discovery metadata and its aliases together before collecting links.
         if pair.is_some()
-            && (relative.starts_with("lib/cmake") || relative.starts_with("lib/pkgconfig"))
+            && is_discovery_metadata(relative)
             && (kind == EntryType::Regular
                 || (size == 0 && matches!(kind, EntryType::Directory | EntryType::Symlink)))
         {
@@ -99,18 +112,15 @@ pub(super) fn extract(
                 let name = relative
                     .to_str()
                     .ok_or_else(|| invalid("non-UTF8 bottle path"))?;
-                if let Some(library) = pair.as_deref_mut() {
-                    if relative.starts_with("include") {
-                        library.headers.insert(relative.to_owned());
+                if let Some(library) = pair.as_deref_mut()
+                    && data.starts_with(b"\x7fELF")
+                {
+                    if !library.object.as_os_str().is_empty()
+                        || relative.parent() != Some(Path::new("lib"))
+                    {
+                        return Err(invalid("expected one shared library in lib/"));
                     }
-                    if data.starts_with(b"\x7fELF") {
-                        if !library.object.as_os_str().is_empty()
-                            || relative.parent() != Some(Path::new("lib"))
-                        {
-                            return Err(invalid("expected one shared library in lib/"));
-                        }
-                        library.object = output.clone();
-                    }
+                    library.object = output.clone();
                 }
                 let content =
                     relocate(name, data, &mut tab, &expected_prefix, pair.as_deref_mut())?;
@@ -131,11 +141,6 @@ pub(super) fn extract(
                     .into_owned();
                 if target.file_name() != Some(target.as_os_str()) {
                     return Err(invalid("expected a sibling symlink"));
-                }
-                if let Some(library) = pair.as_deref_mut()
-                    && relative.starts_with("include")
-                {
-                    library.headers.insert(relative.to_owned());
                 }
                 links.insert(output, target);
             }
@@ -174,6 +179,14 @@ pub(super) fn extract(
     }
     for (link, target) in links {
         symlink(target, link)?;
+    }
+    if pair.is_some() {
+        // Also catch filesystem aliases beyond ASCII case folding.
+        for dir in DISCOVERY_DIRS {
+            if cellar.join(keg).join(dir).try_exists()? {
+                return Err(invalid("discovery metadata alias in bottle pair"));
+            }
+        }
     }
     Ok(())
 }

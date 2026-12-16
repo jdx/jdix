@@ -65,9 +65,11 @@ pub fn install_pair_linux_x86_64(
         private_dir(&lib)?;
         let dep = stage(payload, dependency, dep_tab, None)?;
         let root = stage(payload, consumer, root_tab, Some(&dep.soname))?;
-        if !root.headers.is_disjoint(&dep.headers) {
-            return Err(invalid("ambiguous header in bottle pair"));
-        }
+        let opt = payload.join("opt");
+        check_headers(
+            &opt.join(&consumer.bottle.name).join("include"),
+            &opt.join(&dependency.bottle.name).join("include"),
+        )?;
         let dir = prefix.join("lib");
         let cc_args = vec![
             "-I".into(),
@@ -98,11 +100,31 @@ pub fn install_pair_linux_x86_64(
     })
 }
 
+// Ask the staging filesystem about aliases (including case folding and
+// normalization). Shared directories are fine, overlapping files are not.
+// Extraction has already restricted all links to sibling regular files.
+fn check_headers(consumer: &Path, dependency: &Path) -> io::Result<()> {
+    let mut pending = vec![(consumer.to_owned(), dependency.to_owned())];
+    while let Some((left, right)) = pending.pop() {
+        for entry in std::fs::read_dir(left)? {
+            let entry = entry?;
+            let other = right.join(entry.file_name());
+            if !other.try_exists()? {
+                continue;
+            }
+            if !entry.file_type()?.is_dir() || !other.is_dir() {
+                return Err(invalid("ambiguous header in bottle pair"));
+            }
+            pending.push((entry.path(), other));
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Library<'a> {
     pub needed: Option<&'a str>,
     pub soname: String,
     pub object: PathBuf,
-    pub headers: std::collections::HashSet<PathBuf>,
 }
 
 fn stage<'a>(
@@ -116,7 +138,6 @@ fn stage<'a>(
         needed,
         soname: String::new(),
         object: PathBuf::new(),
-        headers: Default::default(),
     };
     archive::extract(
         &payload.join("Cellar"),

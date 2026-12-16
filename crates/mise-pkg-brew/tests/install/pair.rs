@@ -53,6 +53,16 @@ impl Fixture {
         );
         append_file(&mut builder, &format!("{name}/1.4/lib/lib{name}.so"), elf);
         // Omit the entire discovery tree, including aliases to skipped files.
+        append_file(
+            &mut builder,
+            &format!("{name}/1.4/LiB/CMake/config.cmake"),
+            b"metadata",
+        );
+        append_file(
+            &mut builder,
+            &format!("{name}/1.4/lib/PkgConfig/other.pc"),
+            b"metadata",
+        );
         let metadata = format!("{name}/1.4/lib/pkgconfig");
         append_file(
             &mut builder,
@@ -149,6 +159,8 @@ fn publishes_both_libraries_once_with_scoped_compiler_arguments() {
                 .is_file()
         );
         assert!(!prefix.join(format!("opt/{name}/lib/pkgconfig")).exists());
+        assert!(!prefix.join(format!("opt/{name}/LiB/CMake")).exists());
+        assert!(!prefix.join(format!("opt/{name}/lib/PkgConfig")).exists());
         let lib = prefix.join("lib").join(soname);
         assert!(lib.is_file());
     }
@@ -240,6 +252,23 @@ fn checks_dependency_metadata_and_both_pins_before_staging() {
 }
 
 #[test]
+fn header_aliases_follow_target_filesystem_lookup() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    fs::write(dir.path().join("dep.h"), b"").unwrap();
+    let aliases = dir.path().join("DEP.h").try_exists().unwrap();
+    let app = Fixture::new(
+        "app",
+        "DEP.h",
+        &shared_library("libapp.so.1", "libdep.so.1"),
+        record(),
+    );
+    let result = install_pair_linux_x86_64(dependency().input(), app.input(), (2, 39), &prefix);
+    assert_eq!(result.is_err(), aliases);
+    assert_eq!(prefix.exists(), !aliases);
+}
+
+#[test]
 fn second_bottle_failure_leaves_no_partial_prefix() {
     let dir = tempdir().unwrap();
     let prefix = secure_prefix(dir.path());
@@ -248,6 +277,7 @@ fn second_bottle_failure_leaves_no_partial_prefix() {
     let mut wrong_arch = good.clone();
     wrong_arch[18..20].copy_from_slice(&elf::EM_AARCH64.0.to_le_bytes());
     for (header, elf) in [
+        ("dep.h/nested.h", good.clone()),
         ("dep.h", good),
         ("app.h", wrong_arch),
         ("app.h", shared_library("libapp.so.1", "libdep.so.2")),
