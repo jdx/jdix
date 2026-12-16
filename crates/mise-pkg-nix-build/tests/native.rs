@@ -161,3 +161,6 @@ fn locked_flake_builds_offline_without_nix() {
     assert_eq!(built.path, out);
     assert_eq!(fs::read(out).unwrap(), b"42\n");
 }
+
+#[path = "native/bundle.rs"]
+mod bundle;
