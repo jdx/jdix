@@ -34,6 +34,23 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
         .position(|d| d.tag(LE) == elf::DT_NULL)
         .ok_or_else(|| invalid("unterminated dynamic table"))?;
     let entries = &dynamic[..end];
+    // Filters and audit modules can pull in shared objects without a
+    // DT_NEEDED entry. Removing their search path could change what loads.
+    for entry in entries {
+        match entry.tag(LE) {
+            elf::DT_FILTER
+            | elf::DT_AUXILIARY
+            | elf::DT_AUDIT
+            | elf::DT_DEPAUDIT
+            | elf::DT_CONFIG => {
+                return Err(invalid("unsupported ELF loader directive"));
+            }
+            elf::DT_FLAGS_1 if entry.val(LE) & elf::DF_1_NODEFLIB.0 != 0 => {
+                return Err(invalid("ELF disables system library lookup"));
+            }
+            _ => {}
+        }
+    }
     let get = |tag| {
         entries
             .iter()
@@ -150,6 +167,23 @@ mod tests {
         let mut data = shared_object();
         relocate(&mut data).unwrap();
         assert_eq!(&data[224..240], &[0; 16]);
+    }
+
+    #[test]
+    fn rejects_loader_directives_before_mutating_the_library() {
+        for tag in [
+            elf::DT_FILTER,
+            elf::DT_AUXILIARY,
+            elf::DT_AUDIT,
+            elf::DT_DEPAUDIT,
+            elf::DT_CONFIG,
+        ] {
+            let mut data = shared_object();
+            data[208..216].copy_from_slice(&(tag.0 as u64).to_le_bytes());
+            let original = data.clone();
+            assert!(relocate(&mut data).is_err());
+            assert_eq!(data, original);
+        }
     }
 
     #[test]
