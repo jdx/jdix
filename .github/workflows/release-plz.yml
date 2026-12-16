@@ -208,6 +208,7 @@ jobs:
     continue-on-error: true
     outputs:
       body: ${{ steps.notes.outputs.body }}
+      title: ${{ steps.notes.outputs.title }}
     permissions:
       contents: read
       pull-requests: read
@@ -244,6 +245,16 @@ jobs:
           body=$(jq -er --arg tag "$TAG" 'select(.tag == $tag) | .release_body |
             select(type == "string" and test("\\S") and utf8bytelength <= 90000) | @base64' "$draft")
           echo "body=$body" >> "$GITHUB_OUTPUT"
+          # Communiqué writes titles as "<tag>: <description>". Anything else,
+          # including a multi-line or oversized title, falls back to the tag.
+          title=$(jq -r --arg tag "$TAG" 'select(.tag == $tag) | .release_title |
+            select(type == "string" and startswith($tag + ": ") and
+              (test("[[:cntrl:]]") | not) and utf8bytelength <= 200) |
+            @base64' "$draft")
+          if [[ -z "$title" ]]; then
+            echo "::warning::Using the tag as the release title because Communiqué returned no usable title"
+          fi
+          echo "title=$title" >> "$GITHUB_OUTPUT"
 
   publish-notes:
     name: Create the workspace release
@@ -263,6 +274,7 @@ jobs:
           COMMIT: ${{ needs.release.outputs.commit }}
           TAG: ${{ needs.release.outputs.tag }}
           BODY: ${{ needs.enhance-release.outputs.body }}
+          TITLE: ${{ needs.enhance-release.outputs.title }}
         run: |
           set -euo pipefail
           [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$COMMIT" ]]
@@ -274,7 +286,11 @@ jobs:
           if [[ -n "$BODY" ]]; then
             printf '%s' "$BODY" | base64 --decode > notes.md
             test -s notes.md
-            args=(--title "$TAG" --notes-file notes.md)
+            title=$TAG
+            if [[ -n "$TITLE" ]]; then
+              title=$(printf '%s' "$TITLE" | base64 --decode)
+            fi
+            args=(--title "$title" --notes-file notes.md)
           fi
           # A dash in build metadata alone does not indicate a prerelease.
           if [[ "${TAG%%+*}" == *-* ]]; then
