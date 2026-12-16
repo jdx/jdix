@@ -65,6 +65,31 @@ fn imported_function_builds_a_plan_from_explicit_arguments() {
 }
 
 #[test]
+fn path_literals_allow_adjacent_tokens_and_comments() {
+    for expr in [
+        "import ./id.nix{}",
+        "import/* comment */./id.nix(1)",
+        "(import)./id.nix[1]",
+        r#"import ./id.nix"argument""#,
+        "import ./id.nix''argument''",
+        "import ./id.nix# comment\n{}",
+        r#"if import ./value.nix=="ok" then "ok" else "bad""#,
+        r#"({ x ?./absent }: "ok") {}"#,
+        r#"let f = {}:./absent; in "ok""#,
+        r#"let f = assert true;./absent; in "ok""#,
+    ] {
+        let mut files = named(expr);
+        files.insert("id.nix".into(), r#"_: "ok""#.into());
+        files.insert("value.nix".into(), r#""ok""#.into());
+        assert_eq!(
+            plan(&files).map(|result| result.name),
+            Ok("ok".into()),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
 fn nested_imports_are_relative_to_the_defining_file_even_in_returned_functions() {
     let mut files = named(r#"builtins.import ./src "source""#);
     files.insert("src/default.nix".into(), "name: (import ./lib) name".into());
