@@ -1,7 +1,7 @@
 use super::{elf, manifest::Tab};
 use crate::invalid;
 use flate2::bufread::GzDecoder;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::os::unix::fs::symlink;
 use std::path::{Component, Path};
@@ -25,7 +25,7 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
     let mut seen = HashSet::new();
     let mut directories = HashSet::new();
     let mut files = HashSet::new();
-    let mut links = Vec::new();
+    let mut links = HashMap::new();
     let mut end = 0;
     let formula = keg
         .parent()
@@ -99,7 +99,7 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
                 if target.file_name() != Some(target.as_os_str()) {
                     return Err(invalid("expected a sibling symlink"));
                 }
-                links.push((output, target));
+                links.insert(output, target);
             }
             _ => return Err(invalid("unsupported tar entry")),
         }
@@ -118,12 +118,23 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
             "expected a development library with pkg-config metadata",
         ));
     }
-    // No archive-controlled links exist during writes. Only permit aliases to
-    // real files, never other links or directories.
-    for (link, target) in links {
-        if !files.contains(&link.with_file_name(&target)) {
-            return Err(invalid("expected regular file for link target"));
+    // Validate aliases before creating any links. A linker name can point
+    // through a SONAME to a versioned file. Bound the work even for cycles.
+    for link in links.keys() {
+        let mut current = link.clone();
+        for _ in 0..16 {
+            let Some(target) = links.get(&current) else {
+                break;
+            };
+            current.set_file_name(target);
         }
+        if !files.contains(&current) {
+            return Err(invalid(
+                "expected a short sibling link chain to a regular file",
+            ));
+        }
+    }
+    for (link, target) in links {
         symlink(target, link)?;
     }
     Ok(())

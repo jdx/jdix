@@ -4,7 +4,16 @@ use object::{LittleEndian as LE, elf};
 use std::io;
 
 // Follow the loader's dynamic string table, including on stripped libraries.
-// A libc-only leaf needs no Homebrew search path.
+// These glibc libraries need no Homebrew search path. Other runtimes
+// (including libgcc_s) need a separate compatibility check or a pinned bottle.
+const SYSTEM_LIBRARIES: &[&[u8]] = &[
+    b"libc.so.6\0",
+    b"libm.so.6\0",
+    b"libpthread.so.0\0",
+    b"libdl.so.2\0",
+    b"librt.so.1\0",
+];
+
 pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
     let malformed = |err: object::Error| invalid(err.to_string());
     let header = elf::FileHeader64::<LE>::parse(&*bytes).map_err(malformed)?;
@@ -79,7 +88,7 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
         }
         let tail = &strings[offset..];
         match entry.tag(LE) {
-            elf::DT_NEEDED if !tail.starts_with(b"libc.so.6\0") => {
+            elf::DT_NEEDED if !SYSTEM_LIBRARIES.iter().any(|lib| tail.starts_with(lib)) => {
                 return Err(invalid("unexpected ELF dependency"));
             }
             elf::DT_RPATH | elf::DT_RUNPATH => {
@@ -209,6 +218,13 @@ mod tests {
         let mut data = shared_object();
         *data.last_mut().unwrap() = b'x';
         assert!(relocate(&mut data).is_err());
+    }
+
+    #[test]
+    fn accepts_glibc_math_library() {
+        let mut data = shared_object();
+        data[260] = b'm';
+        relocate(&mut data).unwrap();
     }
 
     #[test]

@@ -42,7 +42,7 @@ fn archive_with_extra(target: &str, extra: Option<&str>) -> Vec<u8> {
         format!("prefix=@@HOMEBREW_PREFIX@@/opt/zlib\n{PC_BODY}").as_bytes(),
     );
     append_file(&mut builder, "zlib/1.4/lib/libz.a", b"static library\n");
-    {
+    for (name, target) in [("libchain.a", "libalias.a"), ("libalias.a", target)] {
         let mut header = Header::new_gnu();
         header.set_entry_type(EntryType::Symlink);
         header.set_size(0);
@@ -50,7 +50,7 @@ fn archive_with_extra(target: &str, extra: Option<&str>) -> Vec<u8> {
         header.set_link_name(target).unwrap();
         header.set_cksum();
         builder
-            .append_data(&mut header, "zlib/1.4/lib/libalias.a", io::empty())
+            .append_data(&mut header, format!("zlib/1.4/lib/{name}"), io::empty())
             .unwrap();
     }
     if let Some(path) = extra {
@@ -150,6 +150,10 @@ fn installs_verified_bottle_into_private_prefix_and_reports_environment() {
         fs::read_link(opt.join("lib/libalias.a")).unwrap(),
         Path::new("libz.a")
     );
+    assert_eq!(
+        fs::read(opt.join("lib/libchain.a")).unwrap(),
+        b"static library\n"
+    );
     assert_eq!(fs::read(opt.join("include/zlib.h")).unwrap(), b"header\n");
     assert_eq!(
         fs::read(opt.join("lib/libz.a")).unwrap(),
@@ -245,15 +249,23 @@ fn rejects_tampered_manifest_and_archive() {
 fn rejects_untrusted_symlink_target() {
     let dir = tempdir().unwrap();
     let prefix = secure_prefix(dir.path());
-    let archive = archive("../../../../outside");
-    let manifest = manifest(&archive, &[], "2.39");
-    let bottle = bottle(&archive);
-    assert!(
-        bottle
-            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
-            .is_err()
-    );
-    assert!(!prefix.exists());
+    for target in [
+        "../../../../outside",
+        "libchain.a",
+        "libalias.a",
+        "missing",
+        "pkgconfig",
+    ] {
+        let archive = archive(target);
+        let manifest = manifest(&archive, &[], "2.39");
+        let bottle = bottle(&archive);
+        assert!(
+            bottle
+                .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+                .is_err()
+        );
+        assert!(!prefix.exists());
+    }
 }
 
 #[test]
