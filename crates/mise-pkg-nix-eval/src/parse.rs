@@ -1,5 +1,9 @@
+mod strings;
+
+use self::strings::Quote;
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 pub(crate) enum Name {
     Static(String),
@@ -47,6 +51,13 @@ pub(crate) enum Expr {
         fallback: Option<Box<Expr>>,
     },
     Update(Vec<Expr>),
+    With(Box<Expr>, Box<Expr>),
+    Equal {
+        left: Box<Expr>,
+        right: Box<Expr>,
+        negate: bool,
+        order: Rc<HashMap<String, usize>>,
+    },
     Lambda(Param, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     Add(Vec<Expr>),
@@ -58,7 +69,20 @@ pub(crate) fn parse(source: &str) -> Result<Expr> {
         return Err(Error::Limit);
     }
     let tokens = tokenize(source)?;
-    let mut parser = Parser { tokens: &tokens };
+    // Set equality can stop before forcing later fields. Preserve the first
+    // appearance of identifier tokens, including names from enclosing scopes.
+    let mut order = HashMap::new();
+    if tokens.iter().any(|t| matches!(t.text, "==" | "!=")) {
+        for token in &tokens {
+            if identifier(token.text) {
+                order.entry(token.text.to_owned()).or_insert(token.offset);
+            }
+        }
+    }
+    let mut parser = Parser {
+        tokens: &tokens,
+        order: Rc::new(order),
+    };
     let expr = parser.expression(0)?;
     parser.expect("", "end of expression")?;
     Ok(expr)
@@ -67,58 +91,6 @@ pub(crate) fn parse(source: &str) -> Result<Expr> {
 struct Token<'a> {
     text: &'a str,
     offset: usize,
-}
-
-#[derive(Clone, Copy)]
-enum Quote {
-    Double,
-    Indented,
-}
-
-impl Quote {
-    // Return the byte length through the delimiter and whether it opens
-    // an interpolation. Skip escapes before looking for the next delimiter.
-    fn segment(self, text: &str, offset: usize) -> Result<(usize, bool)> {
-        let mut chars = text.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
-            match (self, c) {
-                (Self::Double, '"') => return Ok((i + 1, false)),
-                (Self::Double, '\\') => {
-                    chars.next();
-                }
-                (Self::Indented, '\0') => {
-                    return Err(Error::Syntax {
-                        offset,
-                        expected: "indented string without raw NUL",
-                    });
-                }
-                (Self::Indented, '\'') if chars.next_if(|(_, c)| *c == '\'').is_some() => {
-                    match chars.peek() {
-                        Some((_, '\'' | '$')) => {
-                            chars.next();
-                        }
-                        Some((_, '\\')) => {
-                            chars.next();
-                            chars.next();
-                        }
-                        _ => return Ok((i + 2, false)),
-                    }
-                }
-                (_, '$') => match chars.peek() {
-                    Some((_, '$')) => {
-                        chars.next();
-                    }
-                    Some((_, '{')) => return Ok((i + 2, true)),
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        Err(Error::Syntax {
-            offset,
-            expected: "closing quote",
-        })
-    }
 }
 
 fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
@@ -214,7 +186,8 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
             b'.' if rest.starts_with("./") || rest.starts_with("../") => {
                 return Err(Error::Unsupported("paths"));
             }
-            b'=' if rest.starts_with("==") => return Err(Error::Unsupported("equality")),
+            b'=' if rest.starts_with("==") => 2,
+            b'!' if rest.starts_with("!=") => 2,
             b'+' if rest.starts_with("++") => 2,
             b'/' if rest.starts_with("//") => 2,
             b'?' => 1,
@@ -243,94 +216,8 @@ fn identifier(text: &str) -> bool {
     )
 }
 
-fn unescape(text: &str) -> Result<String> {
-    let mut result = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        result.push(if c == '\r' {
-            chars.next_if_eq(&'\n');
-            '\n'
-        } else if c == '\\' {
-            match chars.next() {
-                Some('n') => '\n',
-                Some('t') => '\t',
-                Some('r') => '\r',
-                Some(c @ ('"' | '\\' | '$')) => c,
-                _ => return Err(Error::Unsupported("string escape")),
-            }
-        } else {
-            c
-        });
-    }
-    Ok(result)
-}
-
-// Measure indentation on source lines while decoding escapes. Each
-// interpolation and escape counts as content, even if it yields a newline
-// or an empty string. The segment after an interpolation starts mid-line.
-fn indented_text(text: &str, first: bool, last: bool, minimum: &mut usize) -> Result<String> {
-    let mut result = String::with_capacity(text.len());
-    let mut leading = first.then_some(0);
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\n' => leading = Some(0),
-            ' ' => {
-                if let Some(spaces) = &mut leading {
-                    *spaces += 1;
-                }
-            }
-            _ => {
-                if let Some(spaces) = leading.take() {
-                    *minimum = (*minimum).min(spaces);
-                }
-            }
-        }
-        if c == '\'' && chars.next_if_eq(&'\'').is_some() {
-            match chars.next() {
-                Some('\'') => result.push_str("''"),
-                Some('$') => result.push('$'),
-                Some('\\') => result.push(match chars.next() {
-                    Some('n') => '\n',
-                    Some('r') => '\r',
-                    Some('t') => '\t',
-                    Some(other) => other,
-                    None => return Err(Error::Unsupported("incomplete indented string escape")),
-                }),
-                _ => return Err(Error::Unsupported("indented string escape")),
-            }
-        } else {
-            result.push(c);
-        }
-    }
-    if let Some(spaces) = leading {
-        if last {
-            // A spaces-only closing line contributes no text.
-            result.truncate(result.len() - spaces);
-        } else {
-            *minimum = (*minimum).min(spaces);
-        }
-    }
-    Ok(result)
-}
-
-// Strip on decoded lines, including newlines produced by an escape.
-// Interpolated values never pass through here.
-fn dedent(mut text: String, first: bool, indent: usize) -> String {
-    let mut remaining = if first { indent } else { 0 };
-    text.retain(|c| {
-        if c == ' ' && remaining > 0 {
-            remaining -= 1;
-            false
-        } else {
-            remaining = if c == '\n' { indent } else { 0 };
-            true
-        }
-    });
-    text
-}
-
 struct Parser<'a> {
+    order: Rc<HashMap<String, usize>>,
     tokens: &'a [Token<'a>],
 }
 
@@ -372,6 +259,14 @@ impl<'a> Parser<'a> {
         if depth >= 64 {
             return Err(Error::Limit);
         }
+        if self.eat("with") {
+            let source = self.expression(depth + 1)?;
+            self.expect(";", "semicolon after with scope")?;
+            return Ok(Expr::With(
+                Box::new(source),
+                Box::new(self.expression(depth + 1)?),
+            ));
+        }
         if self.eat("let") {
             if self.peek(0) == "{" {
                 return Err(Error::Unsupported("legacy let expression"));
@@ -404,6 +299,22 @@ impl<'a> Parser<'a> {
             let pattern = self.pattern(depth)?;
             return Ok(Expr::Lambda(pattern, Box::new(self.expression(depth + 1)?)));
         }
+        // Equality is non-associative and has lower precedence than //.
+        let left = self.update(depth)?;
+        if !matches!(self.peek(0), "==" | "!=") {
+            return Ok(left);
+        }
+        let negate = self.take() == "!=";
+        let right = self.update(depth)?;
+        Ok(Expr::Equal {
+            left: Box::new(left),
+            right: Box::new(right),
+            negate,
+            order: self.order.clone(),
+        })
+    }
+
+    fn update(&mut self, depth: usize) -> Result<Expr> {
         let first = self.add(depth)?;
         if !self.eat("//") {
             return Ok(first);
@@ -478,73 +389,6 @@ impl<'a> Parser<'a> {
         self.application(depth)
     }
 
-    fn string(&mut self, depth: usize) -> Result<Expr> {
-        let mut parts = Vec::new();
-        loop {
-            let token = self.take();
-            let segment = &token[1..];
-            if let Some(text) = segment.strip_suffix('"') {
-                let tail = Expr::String(unescape(text)?);
-                if parts.is_empty() {
-                    return Ok(tail);
-                }
-                if !text.is_empty() {
-                    parts.push(tail);
-                }
-                return Ok(Expr::Interpolate(parts));
-            }
-            // The only other segment terminator is an interpolation opener.
-            let text = &segment[..segment.len() - 2];
-            if !text.is_empty() {
-                parts.push(Expr::String(unescape(text)?));
-            }
-            parts.push(self.interpolation(depth)?);
-        }
-    }
-
-    fn interpolation(&mut self, depth: usize) -> Result<Expr> {
-        let value = self.expression(depth + 1)?;
-        if !self.peek(0).starts_with('}') || self.peek(0) == "}" {
-            return Err(self.syntax("closing interpolation brace"));
-        }
-        Ok(value)
-    }
-
-    fn indented_string(&mut self, depth: usize) -> Result<Expr> {
-        let opening = &self.take()[2..];
-        let mut segment = opening
-            .trim_start_matches(' ')
-            .strip_prefix('\n')
-            .unwrap_or(opening);
-        let mut pieces = Vec::new();
-        let mut indent = usize::MAX;
-        while let Some(text) = segment.strip_suffix("${") {
-            let text = indented_text(text, pieces.is_empty(), false, &mut indent)?;
-            pieces.push((text, self.interpolation(depth)?));
-            segment = &self.take()[1..];
-        }
-        let tail = segment
-            .strip_suffix("''")
-            .ok_or_else(|| self.syntax("closing ''"))?;
-        let tail = indented_text(tail, pieces.is_empty(), true, &mut indent)?;
-        let tail = dedent(tail, pieces.is_empty(), indent);
-        if pieces.is_empty() {
-            return Ok(Expr::String(tail));
-        }
-        let mut parts = Vec::new();
-        for (index, (text, value)) in pieces.into_iter().enumerate() {
-            let literal = dedent(text, index == 0, indent);
-            if !literal.is_empty() {
-                parts.push(Expr::String(literal));
-            }
-            parts.push(value);
-        }
-        if !tail.is_empty() {
-            parts.push(Expr::String(tail));
-        }
-        Ok(Expr::Interpolate(parts))
-    }
-
     fn application(&mut self, depth: usize) -> Result<Expr> {
         let first = self.selection(depth)?;
         let mut args = Vec::new();
@@ -598,7 +442,7 @@ impl<'a> Parser<'a> {
                     fields: self.bindings("}", depth)?,
                 }
             }
-            "with" | "assert" => return Err(Error::Unsupported("with or assert")),
+            "assert" => return Err(Error::Unsupported("assert")),
             name if identifier(name) => Expr::Var(self.take().to_owned()),
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,

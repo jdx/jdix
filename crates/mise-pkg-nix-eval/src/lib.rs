@@ -1,13 +1,27 @@
 //! Evaluate a small, pure subset of Nix in memory.
 //!
-//! Supports recursive let bindings, plain and recursive attribute sets,
-//! static and computed attribute paths, both forms of `inherit`, shallow set
-//! updates (`//`), selection fallbacks (`or`), lexical functions (single names or
-//! set patterns with optional defaults and `...`), conditionals,
-//! `throw`, integer/string addition, double-quoted string interpolation, lists,
-//! `++`, `builtins.length` and `builtins.elemAt`. Interpolated expressions must
-//! produce plain strings. A computed null name omits the field in a definition.
-//! Only static names introduce variables in a recursive set.
+//! Supports recursive let bindings, plain and recursive attribute sets, static
+//! and computed paths, both forms of `inherit`, updates (`//`), fallbacks (`or`),
+//! functions with name or set parameters (including defaults and `...`), `with`,
+//! conditionals, `throw`, integer/string addition, equality (`==` and `!=`),
+//! double-quoted and indented strings, interpolation, lists and `++`.
+//!
+//! Supported list and attribute operations include `builtins.length`, `elemAt`,
+//! `map`, `filter`, `concatStringsSep`, `attrNames` and `listToAttrs`. Both `map`
+//! and `toString` are also available without the `builtins.` prefix. Explicit
+//! `toString` accepts plain values and sets with `__toString` or `outPath`.
+//! Interpolation requires strings. A computed null name omits the field in a
+//! definition. Only static names introduce variables in a recursive set.
+//! A `with` expression consults sets lazily after lexical lookup. Opening
+//! `builtins` as a scope only exposes supported names. For any other name
+//! the evaluator reports an unsupported built-in before probing outer sets.
+//!
+//! Set equality visits ordinary identifiers in order of first use. For names
+//! known to Nix before parsing, quoted keys, or computed keys, evaluation order
+//! can differ when one field fails and another would decide the comparison.
+//! Nested comparisons treat lexical variable aliases as shared values. Nix
+//! can give forward references distinct identities during recursive binding.
+//!
 //! The language is intentionally incomplete. In particular there are no imports,
 //! paths, store operations or access to host state. See [plan_locked_package]
 //! for the restricted form of derivation inspection.
