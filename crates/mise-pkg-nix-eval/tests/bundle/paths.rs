@@ -1,0 +1,70 @@
+use super::{Error, named, plan};
+
+#[test]
+fn relative_literals_are_single_tokens() {
+    for path in [
+        "src/file.nix",
+        "1.0/lib",
+        ".hidden/foo",
+        ".../foo",
+        "a+./b",
+        "import./file",
+    ] {
+        let mut files = named(&format!("import {path}"));
+        files.insert(path.into(), r#""found""#.into());
+        assert_eq!(plan(&files).unwrap().name, "found", "{path}");
+    }
+    for expr in [
+        r#"(x: "ok")++./absent"#,
+        r#"let x = { value = "ok"; }; in (x//{}).value"#,
+        r#"let x = { value = "ok"; }; in x/* comment */.value"#,
+        r#"if "src/file" == "src/file" then "ok" else "bad""#,
+    ] {
+        assert_eq!(plan(&named(expr)).unwrap().name, "ok", "{expr}");
+    }
+}
+
+#[test]
+fn lazy_paths_keep_the_directory_of_their_literal() {
+    for (expr, expected) in [
+        ("let p = ./name; in builtins.import p", "root"),
+        ("(import lib/read) ./name", "root"),
+        ("import (import lib/path)", "lib"),
+        (
+            "import (if true then lib/name else throw \"unused\")",
+            "lib",
+        ),
+        ("import ({ p = lib/name; }.p or ./missing)", "lib"),
+        (
+            "builtins.elemAt (map import [ ./absent lib/name ]) 1",
+            "lib",
+        ),
+        ("import ((import lib/defaultArg) {})", "lib"),
+    ] {
+        let mut files = named(expr);
+        files.insert("name".into(), r#""root""#.into());
+        files.insert("lib/name".into(), r#""lib""#.into());
+        files.insert("lib/read".into(), "p: import p".into());
+        files.insert("lib/path".into(), "./name".into());
+        files.insert("lib/defaultArg".into(), "{ p ? ./name }: p".into());
+        assert_eq!(plan(&files).unwrap().name, expected, "{expr}");
+    }
+}
+
+#[test]
+fn path_values_obey_strictness_and_cycle_checks() {
+    assert_eq!(
+        plan(&named(r#"import (throw "demanded")"#)),
+        Err(Error::Throw("demanded".into()))
+    );
+    assert_eq!(
+        plan(&named("let p = p; in import p")),
+        Err(Error::Recursion)
+    );
+    let mut files = named("let p = lib/value; in import p");
+    assert_eq!(plan(&files), Err(Error::MissingSource("lib/value".into())));
+    files.insert("lib/value".into(), "let p = ./value; in import p".into());
+    assert_eq!(plan(&files), Err(Error::Recursion));
+    files.insert("lib/value".into(), "let p = ../../escape; in 1".into());
+    assert_eq!(plan(&files), Err(Error::InvalidSourcePath));
+}

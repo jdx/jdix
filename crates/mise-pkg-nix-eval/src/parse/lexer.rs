@@ -5,13 +5,31 @@ pub(super) struct Token<'a> {
     pub(super) offset: usize,
 }
 
+fn component_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"+-._".contains(&b)
+}
+
+// Only called on whole tokens. Quoted text and // also can contain slashes.
 pub(super) fn relative_path(text: &str) -> bool {
-    text.starts_with("./") || text.starts_with("../")
+    text.as_bytes().first().copied().is_some_and(component_byte) && text.contains('/')
+}
+
+// Look ahead through the first component before treating dots as selection,
+// digits as numbers or + as addition. Remember failed lookahead so a long
+// a.b.c chain is scanned once, not once per identifier.
+fn starts_path(bytes: &[u8], offset: usize, scanned: &mut usize) -> bool {
+    if offset < *scanned || !component_byte(bytes[0]) {
+        return false;
+    }
+    let first = bytes.iter().take_while(|&&b| component_byte(b)).count();
+    *scanned = offset + first;
+    bytes.get(first) == Some(&b'/') && !matches!(bytes.get(first + 1), Some(b'/' | b'*'))
 }
 
 pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<Token<'_>>> {
     let mut tokens = Vec::new();
     let mut rest = source;
+    let mut scanned = 0;
     // Each open interpolation tracks its own unmatched expression braces.
     // String segments include their delimiters, so offsets stay source-relative.
     let mut interpolations = Vec::<(Quote, usize)>::new();
@@ -22,6 +40,20 @@ pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<T
         let offset = source.len() - rest.len();
         let bytes = rest.as_bytes();
         let len = match bytes[0] {
+            _ if starts_path(bytes, offset, &mut scanned) => {
+                if !bundle {
+                    return Err(Error::Unsupported("paths"));
+                }
+                let len = bytes
+                    .iter()
+                    .take_while(|&&b| b == b'/' || component_byte(b))
+                    .count();
+                // Never split a dynamic path into a literal and another token.
+                if bytes.get(len) == Some(&b'$') {
+                    return Err(Error::InvalidSourcePath);
+                }
+                len
+            }
             b' ' | b'\t' | b'\r' | b'\n' => {
                 rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
                 continue;
@@ -99,32 +131,6 @@ pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<T
                 start + len
             }
             b'.' if rest.starts_with("...") => 3,
-            b'.' if relative_path(rest) => {
-                if !bundle {
-                    return Err(Error::Unsupported("paths"));
-                }
-                // Reject suffixes of longer path components (import./file).
-                // A preceding slash already consumed by the lexer belongs
-                // to a block comment or the // operator.
-                let component = |b: u8| b.is_ascii_alphanumeric() || b"+-._".contains(&b);
-                if source.as_bytes()[..offset]
-                    .last()
-                    .copied()
-                    .is_some_and(component)
-                {
-                    return Err(Error::InvalidSourcePath);
-                }
-                let len = bytes
-                    .iter()
-                    .take_while(|&&b| b == b'/' || component(b))
-                    .count();
-                // Leave adjacent arguments, operators and comments for the
-                // next token, but never interpret a computed path as a prefix.
-                if bytes.get(len) == Some(&b'$') {
-                    return Err(Error::InvalidSourcePath);
-                }
-                len
-            }
             b'=' if rest.starts_with("==") => 2,
             b'!' if rest.starts_with("!=") => 2,
             b'&' if rest.starts_with("&&") => 2,
@@ -152,10 +158,11 @@ pub(super) fn identifier(text: &str) -> bool {
     matches!(
         text.as_bytes().first(),
         Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
-    ) && !matches!(
-        text,
-        "let" | "in" | "rec" | "if" | "then" | "else" | "with" | "assert" | "inherit" | "or"
-    )
+    ) && !relative_path(text)
+        && !matches!(
+            text,
+            "let" | "in" | "rec" | "if" | "then" | "else" | "with" | "assert" | "inherit" | "or"
+        )
 }
 
 #[derive(Clone, Copy)]

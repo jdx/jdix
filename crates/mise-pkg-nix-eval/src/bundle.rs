@@ -102,7 +102,7 @@ pub(crate) struct SourcePath {
 
 impl SourcePath {
     pub(crate) fn parse(importer: Rc<str>, relative: &str) -> Result<Self> {
-        if !relative.starts_with("./") && !relative.starts_with("../") {
+        if !relative.contains('/') {
             return Err(Error::InvalidSourcePath);
         }
         // Normalize lexically before lookup. A parent first cancels a literal

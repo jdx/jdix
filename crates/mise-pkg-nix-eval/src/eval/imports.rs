@@ -1,6 +1,5 @@
 use super::{Env, Eval, Head, Id, Thunk, validate};
 use crate::bundle::Bundle;
-use crate::parse::Expr;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 
@@ -22,12 +21,10 @@ impl<'a> Imports<'a> {
 
 impl<'a> Eval<'a> {
     pub(super) fn import(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        // Accept only a literal path from a parsed bundle file. Never coerce
-        // a value to a host path, or expose paths as plain strings.
-        let Thunk::Pending(Expr::Path(literal), _) = &self.heap[arg] else {
-            return Err(Error::Unsupported(
-                "import requires a literal relative path",
-            ));
+        // Force the argument just far enough to obtain a typed literal.
+        // Its origin belongs to the defining file, even across function calls.
+        let Head::Path(literal) = self.force(arg, depth)? else {
+            return Err(Error::Unsupported("import requires a relative path value"));
         };
         let path = literal.name();
         self.charge(128 + path.len())?;

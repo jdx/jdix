@@ -288,6 +288,7 @@ impl<'a> Eval<'a> {
                 self.stringify(result, output, ancestors, depth + 1, mode)?;
                 ancestors.pop();
             }
+            Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),
             Head::Builtins => return Err(Error::Unsupported("builtins attribute set")),
             _ => return Err(Error::Type("string-coercible value")),

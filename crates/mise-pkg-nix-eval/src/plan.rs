@@ -43,9 +43,11 @@ pub fn plan_locked_package(
 /// sources from the supplied map. A directory resolves to its `default.nix`.
 /// Imports resolve relative to the containing file. Each `.` or `..`
 /// component is normalized before lookup, staying inside the virtual root
-/// at every step. Literals are checked when parsing, even
-/// in unused branches. Strings, computed paths, absolute paths
-/// and search paths are unsupported. There is no filesystem fallback.
+/// at every step. Relative literals such as `lib/pkg.nix` can pass through
+/// variables, functions and lists to `import`. Their origin stays fixed.
+/// Literals are checked when parsing, even in unused branches. Paths cannot
+/// be constructed from strings, compared, coerced or returned in a plan.
+/// Absolute and search paths are unsupported. There is no filesystem fallback.
 ///
 /// Use at most 128 files with canonical slash-separated names up to 512
 /// bytes each. Components contain ASCII letters, digits, `+`, `-`, `.` or `_`

@@ -3,6 +3,9 @@ use mise_pkg_nix_eval::{
 };
 use std::collections::BTreeMap;
 
+#[path = "bundle/paths.rs"]
+mod paths;
+
 const SYSTEM: &str = "x86_64-linux";
 const LOCK: &str = include_str!("fixtures/locked/flake.lock");
 const ROOT: &str = include_str!("fixtures/bundle/flake.nix");
@@ -185,6 +188,8 @@ fn single_source_entry_points_never_enable_paths() {
     for expr in [
         "import ./package.nix",
         "builtins.import ./package.nix",
+        "import src/package.nix",
+        "let p = src/package.nix; in 1",
         "if false then ./missing else 1",
     ] {
         assert!(matches!(evaluate(expr), Err(Error::Unsupported(_))));
@@ -200,7 +205,7 @@ fn single_source_entry_points_never_enable_paths() {
 }
 
 #[test]
-fn refuse_external_paths_and_computed_imports() {
+fn refuse_external_paths_and_path_coercion() {
     for source in [
         "import ../outside",
         r#"if false then import ../outside else "safe""#,
@@ -218,8 +223,16 @@ fn refuse_external_paths_and_computed_imports() {
         "import ~/file",
         "import./package.nix",
         r#"import "./package.nix""#,
-        "import (if true then ./a else ./b)",
-        "let file = ./a; in import file",
+        "import lib/../../outside",
+        r#"import lib/${"/a"}"#,
+        r#"import (if true then "./a" else ./b)"#,
+        r#"let p = "./"; in import (p + "a")"#,
+        r#"import (./. + "/a")"#,
+        r#"import { outPath = "./a"; }"#,
+        r#""${./a}""#,
+        "let file = ./a; in file",
+        r#"if ./a == ./a then "yes" else "no""#,
+        r#"let p = ./a; in if [ p ] == [ p ] then "yes" else "no""#,
         "toString ./a",
         "builtins.readFile ./a",
     ] {
