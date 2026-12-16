@@ -26,6 +26,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod gc;
 mod metadata;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod store;
