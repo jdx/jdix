@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "getrandom",
  "mise-pkg-core",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-brew"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "flate2",
  "hex",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-catalog"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ed25519-dalek",
  "mise-pkg-index",
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-compat"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "hex",
  "serde",
@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-conda"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bzip2",
  "hex",
@@ -1268,14 +1268,14 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mise-pkg-env"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "mise-pkg-core",
  "tempfile",
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-index"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-nix-build"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "hex",
  "memchr",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-nix-eval"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-nix-runtime"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "lzma-rust2",
  "rustix",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-relocate"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "data-encoding",
  "memchr",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "mise-pkg-store"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64",
  "ed25519-dalek",
