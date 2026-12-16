@@ -1,9 +1,12 @@
 use crate::{BuildError, BuildPlan, Input, StagedInput};
 use BuildError::{Invalid, Unsupported};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+
+mod graph;
+pub use graph::{BuildCache, BuildGraph};
 
 const STORE: &str = "/nix/store/";
 
@@ -14,7 +17,7 @@ struct Document {
     derivations: BTreeMap<String, Derivation>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Derivation {
     version: u32,
@@ -27,14 +30,14 @@ struct Derivation {
     outputs: BTreeMap<String, Output>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Inputs {
     srcs: Vec<String>,
     drvs: BTreeMap<String, Dependency>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Dependency {
     outputs: Vec<String>,
@@ -42,7 +45,7 @@ struct Dependency {
 }
 
 // Fixed-output and content-addressed outputs carry extra fields or no path.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Output {
     path: String,
@@ -75,7 +78,18 @@ fn host_system() -> String {
 }
 
 impl Derivation {
-    fn validate(&self) -> Result<&str, BuildError> {
+    fn validate(&self, name: &str) -> Result<&str, BuildError> {
+        check_name(name)?;
+        if !name.ends_with(".drv") || self.version != 4 {
+            return Err(Unsupported("expected v4 .drv".into()));
+        }
+        if !self.builder.starts_with(STORE)
+            || Path::new(&self.builder)
+                .components()
+                .any(|part| part == Component::ParentDir)
+        {
+            return Err(Unsupported(format!("builder {}", self.builder)));
+        }
         if self.system != host_system() || !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(format!("system {}", self.system)));
         }
@@ -226,6 +240,70 @@ fn rewrite(mut value: &str, paths: &BTreeMap<&str, &str>) -> Result<String, Buil
     Ok(result)
 }
 
+struct Bindings<'a> {
+    prefix: &'a str,
+    paths: BTreeMap<&'a str, &'a str>,
+    inputs: Vec<PathBuf>,
+}
+
+fn validate_staged<'a>(
+    store: &'a Path,
+    staged: impl IntoIterator<Item = &'a StagedInput>,
+) -> Result<Bindings<'a>, BuildError> {
+    let prefix = physical(store)?;
+    if !store.is_dir() || store.is_symlink() {
+        return Err(Invalid("expected a private store directory".into()));
+    }
+    let mut bindings = BTreeMap::new();
+    let mut receipts = BTreeMap::new();
+    let mut roots = BTreeSet::new();
+    for item in staged {
+        check_name(&item.store_name)?;
+        let path = physical(&item.path)?;
+        if matches!(&item.input, Input::Source(src) if src != &item.store_name)
+            || !item.path.starts_with(store)
+            || item.path == store
+        {
+            return Err(Invalid(format!("invalid binding for {:?}", item.input)));
+        }
+        // Multiple derivation edges can resolve to one fixed-output
+        // artifact. Its store name, location and receipt must all agree.
+        let name = item.store_name.as_str();
+        let receipt = (name, item.receipt_sha256, &item.closure);
+        if bindings.insert(name, path).is_some_and(|old| old != path)
+            || receipts
+                .insert(path, receipt)
+                .is_some_and(|old| old != receipt)
+        {
+            return Err(Invalid(format!("conflicting staging for {name}")));
+        }
+        roots.insert(item.path.clone());
+        roots.extend(item.closure.iter().cloned());
+    }
+    let inputs: Vec<_> = roots.into_iter().collect();
+    for root in &inputs {
+        physical(root)?;
+        if !root.starts_with(store) || root == store {
+            return Err(Invalid(format!(
+                "outside private store: {}",
+                root.display()
+            )));
+        }
+        let meta = root.symlink_metadata()?;
+        if !(meta.is_file()
+            || meta.is_dir()
+            || (meta.is_symlink() && crate::paths::resolve(root, &inputs).is_ok()))
+        {
+            return Err(Invalid(format!("invalid staged root {}", root.display())));
+        }
+    }
+    Ok(Bindings {
+        prefix,
+        paths: bindings,
+        inputs,
+    })
+}
+
 impl BuildPlan {
     /// Prepare a native, single-output plan from official v4 derivation JSON.
     /// The store must be an existing canonical private directory. Bind exactly
@@ -251,67 +329,33 @@ impl BuildPlan {
             return Err(Unsupported("expected one v4 derivation".into()));
         }
         let (name, drv) = doc.derivations.into_iter().next().unwrap();
-        check_name(&name)?;
-        if !name.ends_with(".drv") || drv.version != 4 {
-            return Err(Unsupported("expected v4 .drv".into()));
-        }
-        let out = drv.validate()?;
-        let prefix = physical(store)?;
-        if !store.is_dir() || store.is_symlink() {
-            return Err(Invalid("expected a private store directory".into()));
-        }
+        drv.validate(&name)?;
+        Self::prepare_one(&drv, json, store, staged.iter().collect(), isolated)
+    }
+
+    fn prepare_one(
+        drv: &Derivation,
+        identity: &[u8],
+        store: &Path,
+        mut staged: Vec<&StagedInput>,
+        isolated: bool,
+    ) -> Result<Self, BuildError> {
+        let out = drv.outputs["out"].path.as_str();
+        let Bindings {
+            prefix,
+            mut paths,
+            inputs,
+        } = validate_staged(store, staged.iter().copied())?;
         let mut required = drv.inputs.required()?;
-        let mut bindings = BTreeMap::new();
-        let mut ordered = Vec::new();
-        let mut receipts = BTreeMap::new();
-        let mut roots = BTreeSet::new();
-        for item in staged {
-            check_name(&item.store_name)?;
-            let path = physical(&item.path)?;
-            if !required.remove(&item.input)
-                || matches!(&item.input, Input::Source(src) if src != &item.store_name)
-                || !item.path.starts_with(store)
-                || item.path == store
-                || item.store_name == out
-            {
+        for item in &staged {
+            if !required.remove(&item.input) || item.store_name == out {
                 return Err(Invalid(format!("invalid binding for {:?}", item.input)));
             }
-            // Multiple derivation edges can resolve to one fixed-output
-            // artifact. Its store name, location and receipt must all agree.
-            let name = item.store_name.as_str();
-            let receipt = (name, item.receipt_sha256, &item.closure);
-            if bindings.insert(name, path).is_some_and(|old| old != path)
-                || receipts
-                    .insert(path, receipt)
-                    .is_some_and(|old| old != receipt)
-            {
-                return Err(Invalid(format!("conflicting staging for {name}")));
-            }
-            roots.insert(item.path.clone());
-            roots.extend(item.closure.iter().cloned());
-            ordered.push(item);
         }
         if let Some(input) = required.first() {
             return Err(Invalid(format!("missing binding for {input:?}")));
         }
-        let inputs: Vec<_> = roots.into_iter().collect();
-        for root in &inputs {
-            physical(root)?;
-            if !root.starts_with(store) || root == store {
-                return Err(Invalid(format!(
-                    "outside private store: {}",
-                    root.display()
-                )));
-            }
-            let meta = root.symlink_metadata()?;
-            if !(meta.is_file()
-                || meta.is_dir()
-                || (meta.is_symlink() && crate::paths::resolve(root, &inputs).is_ok()))
-            {
-                return Err(Invalid(format!("invalid staged root {}", root.display())));
-            }
-        }
-        ordered.sort_by_key(|i| &i.input);
+        staged.sort_by_key(|i| &i.input);
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(&(
             if isolated {
@@ -320,34 +364,26 @@ impl BuildPlan {
                 "mise-pkg-nix-build-v2"
             },
             prefix,
-            ordered,
+            staged,
         ))?);
-        hash.update(json);
+        hash.update(identity);
         let id = hex::encode(hash.finalize());
         let directory = store.join(&id);
         let output = directory.join("out");
-        let builder = Path::new(&drv.builder);
-        if !drv.builder.starts_with(STORE)
-            || builder
-                .components()
-                .any(|part| part == Component::ParentDir)
-        {
-            return Err(Unsupported(format!("builder {}", drv.builder)));
-        }
-        let builder = PathBuf::from(rewrite(&drv.builder, &bindings)?);
+        let builder = PathBuf::from(rewrite(&drv.builder, &paths)?);
         if !crate::paths::resolve(&builder, &inputs).is_ok_and(|p| p.is_file()) {
             return Err(Invalid("expected a builder in the staged closure".into()));
         }
-        bindings.insert(out, output.to_str().unwrap());
+        paths.insert(out, output.to_str().unwrap());
         let args = drv
             .args
             .iter()
-            .map(|arg| rewrite(arg, &bindings))
+            .map(|arg| rewrite(arg, &paths))
             .collect::<Result<_, _>>()?;
         let env = drv
             .env
             .iter()
-            .map(|(k, v)| Ok((k.clone(), rewrite(v, &bindings)?)))
+            .map(|(k, v)| Ok((k.clone(), rewrite(v, &paths)?)))
             .collect::<Result<_, BuildError>>()?;
         Ok(Self {
             id,

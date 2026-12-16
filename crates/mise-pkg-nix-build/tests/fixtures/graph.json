@@ -1,0 +1,153 @@
+{
+  "version": 4,
+  "derivations": {
+    "11111111111111111111111111111111-seed.drv": {
+      "version": 4,
+      "system": "x86_64-linux",
+      "name": "seed",
+      "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+      "args": [
+        "-eu",
+        "-c",
+        "printf '21\\n' > \"$out\""
+      ],
+      "env": {
+        "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+        "name": "seed",
+        "system": "x86_64-linux",
+        "outputs": "out",
+        "out": "/nix/store/55555555555555555555555555555555-seed"
+      },
+      "inputs": {
+        "drvs": {
+          "ffffffffffffffffffffffffffffffff-tool.drv": {
+            "dynamicOutputs": {},
+            "outputs": ["out"]
+          }
+        },
+        "srcs": []
+      },
+      "outputs": {
+        "out": {
+          "path": "55555555555555555555555555555555-seed"
+        }
+      }
+    },
+    "22222222222222222222222222222222-left.drv": {
+      "version": 4,
+      "system": "x86_64-linux",
+      "name": "left",
+      "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+      "args": [
+        "-eu",
+        "-c",
+        "IFS= read -r value < \"$VALUE\"\nprintf '%s\\n' \"$value\" > \"$out\""
+      ],
+      "env": {
+        "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+        "name": "left",
+        "system": "x86_64-linux",
+        "outputs": "out",
+        "out": "/nix/store/66666666666666666666666666666666-left",
+        "VALUE": "/nix/store/55555555555555555555555555555555-seed"
+      },
+      "inputs": {
+        "drvs": {
+          "11111111111111111111111111111111-seed.drv": {
+            "dynamicOutputs": {},
+            "outputs": ["out"]
+          },
+          "ffffffffffffffffffffffffffffffff-tool.drv": {
+            "dynamicOutputs": {},
+            "outputs": ["out"]
+          }
+        },
+        "srcs": []
+      },
+      "outputs": {
+        "out": {
+          "path": "66666666666666666666666666666666-left"
+        }
+      }
+    },
+    "33333333333333333333333333333333-right.drv": {
+      "version": 4,
+      "system": "x86_64-linux",
+      "name": "right",
+      "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+      "args": [
+        "-eu",
+        "-c",
+        "IFS= read -r value < \"$VALUE\"\nprintf '%s\\n' \"$value\" > \"$out\""
+      ],
+      "env": {
+        "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+        "name": "right",
+        "system": "x86_64-linux",
+        "outputs": "out",
+        "out": "/nix/store/77777777777777777777777777777777-right",
+        "VALUE": "/nix/store/55555555555555555555555555555555-seed"
+      },
+      "inputs": {
+        "drvs": {
+          "11111111111111111111111111111111-seed.drv": {
+            "dynamicOutputs": {},
+            "outputs": ["out"]
+          },
+          "ffffffffffffffffffffffffffffffff-tool.drv": {
+            "dynamicOutputs": {},
+            "outputs": ["out"]
+          }
+        },
+        "srcs": []
+      },
+      "outputs": {
+        "out": {
+          "path": "77777777777777777777777777777777-right"
+        }
+      }
+    },
+    "44444444444444444444444444444444-root.drv": {
+      "version": 4,
+      "system": "x86_64-linux",
+      "name": "root",
+      "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+      "args": [
+        "-eu",
+        "-c",
+        "IFS= read -r left < \"$LEFT\"\nIFS= read -r right < \"$RIGHT\"\nprintf '%s\\n' \"$((left + right))\" > \"$out\""
+      ],
+      "env": {
+        "builder": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh",
+        "name": "root",
+        "system": "x86_64-linux",
+        "outputs": "out",
+        "out": "/nix/store/88888888888888888888888888888888-root",
+        "LEFT": "/nix/store/66666666666666666666666666666666-left",
+        "RIGHT": "/nix/store/77777777777777777777777777777777-right"
+      },
+      "inputs": {
+        "drvs": {
+          "22222222222222222222222222222222-left.drv": {
+            "dynamicOutputs": {},
+            "outputs": ["out"]
+          },
+          "33333333333333333333333333333333-right.drv": {
+            "dynamicOutputs": {},
+            "outputs": ["out"]
+          },
+          "ffffffffffffffffffffffffffffffff-tool.drv": {
+            "dynamicOutputs": {},
+            "outputs": ["out"]
+          }
+        },
+        "srcs": []
+      },
+      "outputs": {
+        "out": {
+          "path": "88888888888888888888888888888888-root"
+        }
+      }
+    }
+  }
+}
