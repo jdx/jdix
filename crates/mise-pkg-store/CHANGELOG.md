@@ -7,12 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.2](https://github.com/jdx/mise-pkg/compare/mise-pkg-store-v0.0.1...mise-pkg-store-v0.0.2) - 2026-12-16
+## 0.0.2 - 2026-12-16
 
 ### Added
 
-- *(store)* verify and install signed Nix binary cache closures ([#11](https://github.com/jdx/mise-pkg/pull/11))
+- *(store)* verify and install signed Nix binary cache closures ([97ee2bd](https://github.com/jdx/mise-pkg/commit/97ee2bd5b4300f317e4d430a59456f7774fc6015))
 
 ### Other
 
-- check the full workspace with cargo-deny and report advisory failures ([#28](https://github.com/jdx/mise-pkg/pull/28))
+- check the full workspace with cargo-deny and report advisory failures ([e10f95b](https://github.com/jdx/mise-pkg/commit/e10f95b8e451f4f2e84f039b8bb1f7135a489e75))

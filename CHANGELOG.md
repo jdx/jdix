@@ -7,30 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.2](https://github.com/jdx/mise-pkg/compare/v0.0.1...v0.0.2) - 2026-12-16
+## 0.0.2 - 2026-12-16
 
 ### Added
 
-- *(nix)* build trusted runtime plans with relocated inputs on Linux ([#20](https://github.com/jdx/mise-pkg/pull/20))
-- *(catalog)* stage and verify signed package catalogs offline ([#17](https://github.com/jdx/mise-pkg/pull/17))
-- *(nix-eval)* inspect locked packages with lists and string interpolation ([#19](https://github.com/jdx/mise-pkg/pull/19))
-- *(nix)* provision a verified private runtime on Linux ([#22](https://github.com/jdx/mise-pkg/pull/22))
-- *(conda)* materialize verified groups in private prefixes ([#18](https://github.com/jdx/mise-pkg/pull/18))
-- *(env)* discover native libraries from installed output roots ([#16](https://github.com/jdx/mise-pkg/pull/16))
-- *(nix)* install verified closures into private prefixes atomically ([#13](https://github.com/jdx/mise-pkg/pull/13))
-- *(nix)* plan locked local flakes with an isolated Nix runtime ([#9](https://github.com/jdx/mise-pkg/pull/9))
-- *(store)* verify and install signed Nix binary cache closures ([#11](https://github.com/jdx/mise-pkg/pull/11))
-- *(cli)* inspect signed indexes and generate release notes with Communiqué ([#12](https://github.com/jdx/mise-pkg/pull/12))
-- *(relocate)* relocate verified Nix closures into private prefixes ([#10](https://github.com/jdx/mise-pkg/pull/10))
-- *(nix-eval)* evaluate lazy Nix expressions and select pure flake outputs ([#8](https://github.com/jdx/mise-pkg/pull/8))
-- *(conda)* solve and lock package groups offline with Rattler ([#4](https://github.com/jdx/mise-pkg/pull/4))
-- *(nix)* execute trusted single-output derivations with staged inputs ([#7](https://github.com/jdx/mise-pkg/pull/7))
-- *(env)* scope native dependency discovery to projects and tasks ([#3](https://github.com/jdx/mise-pkg/pull/3))
-- *(brew)* plan private Homebrew bottles for package groups ([#5](https://github.com/jdx/mise-pkg/pull/5))
-- *(index)* generate and verify immutable package resolution shards ([#2](https://github.com/jdx/mise-pkg/pull/2))
+- *(nix)* build trusted runtime plans with relocated inputs on Linux ([4bdfdac](https://github.com/jdx/mise-pkg/commit/4bdfdac93a9e93997d978b07315d0231bf5e9d36))
+- *(catalog)* stage and verify signed package catalogs offline ([e23c2a6](https://github.com/jdx/mise-pkg/commit/e23c2a629585b8badc71681f54fd3ed2ab37dc5b))
+- *(nix-eval)* inspect locked packages with lists and string interpolation ([579e446](https://github.com/jdx/mise-pkg/commit/579e4463c0298f5cba14dafe1d883b7b669b5f4f))
+- *(nix)* provision a verified private runtime on Linux ([c73d2a7](https://github.com/jdx/mise-pkg/commit/c73d2a7663769c68f4ae6213e3546786b09c7a0e))
+- *(conda)* materialize verified groups in private prefixes ([9be4ee8](https://github.com/jdx/mise-pkg/commit/9be4ee837d267bcaf0b1ed428e1cb8685db570ef))
+- *(env)* discover native libraries from installed output roots ([464f9ff](https://github.com/jdx/mise-pkg/commit/464f9ffd925eeef1ae9b0ab7f42b8df67da85239))
+- *(nix)* install verified closures into private prefixes atomically ([05a861e](https://github.com/jdx/mise-pkg/commit/05a861ec825966984d66c5f1906647ace3265508))
+- *(nix)* plan locked local flakes with an isolated Nix runtime ([1e78c55](https://github.com/jdx/mise-pkg/commit/1e78c554b61d3d02ea0c346a63a817f1de247011))
+- *(store)* verify and install signed Nix binary cache closures ([97ee2bd](https://github.com/jdx/mise-pkg/commit/97ee2bd5b4300f317e4d430a59456f7774fc6015))
+- *(cli)* inspect signed indexes and generate release notes with Communiqué ([1db3f3b](https://github.com/jdx/mise-pkg/commit/1db3f3b0580e28c0871940176f6a1e120ac44b42))
+- *(relocate)* relocate verified Nix closures into private prefixes ([9eb3467](https://github.com/jdx/mise-pkg/commit/9eb3467442ebac1266d2451b48ac07a44808f344))
+- *(nix-eval)* evaluate lazy Nix expressions and select pure flake outputs ([f738701](https://github.com/jdx/mise-pkg/commit/f73870182d494c1d14cd50e318fa4ead2d89b981))
+- *(conda)* solve and lock package groups offline with Rattler ([a05387d](https://github.com/jdx/mise-pkg/commit/a05387d6ee41c352d1f22d9d7ac69657791b9348))
+- *(nix)* execute trusted single-output derivations with staged inputs ([f28dd0a](https://github.com/jdx/mise-pkg/commit/f28dd0a6bc0e3b2a22e128cd69db5140ee7e4cf2))
+- *(env)* scope native dependency discovery to projects and tasks ([d0e4ef2](https://github.com/jdx/mise-pkg/commit/d0e4ef26b1b6c0db518d79ffd963c7f19e3bc546))
+- *(brew)* plan private Homebrew bottles for package groups ([50599dc](https://github.com/jdx/mise-pkg/commit/50599dcac34ebc8adf55835fd1105daee901fd8b))
+- *(index)* generate and verify immutable package resolution shards ([2059615](https://github.com/jdx/mise-pkg/commit/205961507f06235cffd506c208be911a5989be1f))
 - add native package workspace and provider selection for groups
 
 ### Other
 
-- check the full workspace with cargo-deny and report advisory failures ([#28](https://github.com/jdx/mise-pkg/pull/28))
-- *(compat)* add isolated Linux probes for staged package trees ([#6](https://github.com/jdx/mise-pkg/pull/6))
+- check the full workspace with cargo-deny and report advisory failures ([e10f95b](https://github.com/jdx/mise-pkg/commit/e10f95b8e451f4f2e84f039b8bb1f7135a489e75))
+- *(compat)* add isolated Linux probes for staged package trees ([d945ef0](https://github.com/jdx/mise-pkg/commit/d945ef0cadb753f49f6b9750b5c9b339638f1d69))

@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.2](https://github.com/jdx/mise-pkg/compare/mise-pkg-nix-runtime-v0.0.1...mise-pkg-nix-runtime-v0.0.2) - 2026-12-16
+## 0.0.2 - 2026-12-16
 
 ### Added
 
-- *(nix)* provision a verified private runtime on Linux ([#22](https://github.com/jdx/mise-pkg/pull/22))
+- *(nix)* provision a verified private runtime on Linux ([c73d2a7](https://github.com/jdx/mise-pkg/commit/c73d2a7663769c68f4ae6213e3546786b09c7a0e))

@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.2](https://github.com/jdx/mise-pkg/compare/mise-pkg-nix-eval-v0.0.1...mise-pkg-nix-eval-v0.0.2) - 2026-12-16
+## 0.0.2 - 2026-12-16
 
 ### Added
 
-- *(nix-eval)* inspect locked packages with lists and string interpolation ([#19](https://github.com/jdx/mise-pkg/pull/19))
+- *(nix-eval)* inspect locked packages with lists and string interpolation ([579e446](https://github.com/jdx/mise-pkg/commit/579e4463c0298f5cba14dafe1d883b7b669b5f4f))

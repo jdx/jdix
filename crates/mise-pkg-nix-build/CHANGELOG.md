@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.2](https://github.com/jdx/mise-pkg/compare/mise-pkg-nix-build-v0.0.1...mise-pkg-nix-build-v0.0.2) - 2026-12-16
+## 0.0.2 - 2026-12-16
 
 ### Added
 
-- *(nix)* build trusted runtime plans with relocated inputs on Linux ([#20](https://github.com/jdx/mise-pkg/pull/20))
+- *(nix)* build trusted runtime plans with relocated inputs on Linux ([4bdfdac](https://github.com/jdx/mise-pkg/commit/4bdfdac93a9e93997d978b07315d0231bf5e9d36))
