@@ -11,7 +11,9 @@ export MISE_LOCKED=1 MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
 export MISE_CONFIG_DIR="$ci_dir/config" MISE_GLOBAL_CONFIG_FILE="$ci_dir/config/config.toml"
 export MISE_SYSTEM_CONFIG_DIR="$ci_dir/config/system"
 export MISE_SYSTEM_CONFIG_FILE="$ci_dir/config/system/config.toml" MISE_CEILING_PATHS="${PWD%/*}"
-mkdir -p "$CARGO_HOME" "$MISE_DATA_DIR" "$MBX_CACHE_DIR"
+# The cargo cache holds only Cargo's downloads, never its config or binaries.
+mkdir -p "$CARGO_HOME/registry/index" "$CARGO_HOME/registry/cache" "$CARGO_HOME/git/db" \
+  "$MISE_DATA_DIR" "$MBX_CACHE_DIR"
 
 # Hosted images put an older mise's shims on PATH. A shim would pass for an
 # installed tool, such as shellcheck, then fail on this repo's mise.toml.
@@ -92,15 +94,24 @@ esac
 # The cache only restores entries saved by this branch's or main's own builds.
 export RUSTUP_HOME="$ci_dir/rustup/home" RUSTUP_TOOLCHAIN=stable
 rustup_bin="$ci_dir/rustup/cargo/bin"
-export PATH="$rustup_bin:$PATH"
 
 # rustup installs itself unchanged, so a restored copy must match the pinned
-# installer, and every other command in its bin directory must link to it.
+# installer. Every other entry in its bin directory must be one of rustup's
+# own commands, linked to it. This runs before that directory joins PATH, so
+# nothing restored can run or shadow a tool first.
 rustup_verified() {
   local cmd
-  [[ -x $rustup_bin/rustup && $(sha256 "$rustup_bin/rustup") == "$rustup_checksum" ]] || return 1
+  [[ -x $rustup_bin/rustup && ! -L $rustup_bin/rustup ]] || return 1
+  [[ $(sha256 "$rustup_bin/rustup") == "$rustup_checksum" ]] || return 1
   for cmd in "$rustup_bin"/*; do
-    [[ $cmd == "$rustup_bin/rustup" || $(readlink "$cmd") == rustup ]] || return 1
+    case ${cmd##*/} in
+      rustup) ;;
+      cargo | cargo-clippy | cargo-fmt | cargo-miri | clippy-driver | rls | rust-analyzer | \
+        rust-gdb | rust-gdbgui | rust-lldb | rustc | rustdoc | rustfmt)
+        [[ -L $cmd && $(readlink "$cmd") == rustup ]] || return 1
+        ;;
+      *) return 1 ;;
+    esac
   done
 }
 install_rustup() {
@@ -120,6 +131,7 @@ if ! rustup_verified; then
   [[ -e $rustup_bin/rustup ]] && echo "Cached rustup does not match the pinned installer"
   install_rustup
 fi
+export PATH="$rustup_bin:$PATH"
 # Start over once if the restored toolchain cannot be updated, so a bad cache
 # entry cannot fail every later build.
 if ! install_stable; then

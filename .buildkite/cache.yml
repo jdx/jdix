@@ -2,15 +2,19 @@
 # keys that already exist, so each key ends in the file whose change should
 # refresh it. A miss on that file falls back to the newest entry for the agent.
 caches:
+  # Only downloaded crates and git sources. Cargo's config, credentials and
+  # installed binaries in CARGO_HOME are never restored.
   - name: cargo
     cache_key:
-      - cargo-v1
+      - cargo-v2
       - agent: os
       - agent: arch
         fallback_limit: true
       - checksum: Cargo.lock
     target_paths:
-      - /tmp/mise-pkg-ci/cargo
+      - /tmp/mise-pkg-ci/cargo/registry/index
+      - /tmp/mise-pkg-ci/cargo/registry/cache
+      - /tmp/mise-pkg-ci/cargo/git/db
   - name: mise
     cache_key:
       - mise-v1
