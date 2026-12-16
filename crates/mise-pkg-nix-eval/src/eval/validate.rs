@@ -1,0 +1,101 @@
+use crate::parse::{Binding, Expr, Name, Param};
+use crate::{Error, Result};
+use std::collections::BTreeSet;
+
+// Check lexical scope before evaluation. Even a dead branch must bind its names.
+pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<()> {
+    match expr {
+        Expr::Var(name) => {
+            if !scopes.iter().rev().any(|s| s.contains(name.as_str())) {
+                match name.as_str() {
+                    "true" | "false" | "null" | "throw" | "builtins" | "import" | "derivation"
+                    | "map" | "toString" => {}
+                    _ => return Err(Error::Undefined(name.clone())),
+                }
+            }
+        }
+        Expr::Let(fields, _) | Expr::Set { fields, .. } => {
+            for field in fields.named.values() {
+                if let Binding::Outer(var) = field {
+                    validate(var, scopes)?;
+                }
+            }
+            let recursive = !matches!(
+                expr,
+                Expr::Set {
+                    recursive: false,
+                    ..
+                }
+            );
+            if recursive {
+                scopes.push(fields.named.keys().map(String::as_str).collect());
+            }
+            for source in &fields.sources {
+                validate(source, scopes)?;
+            }
+            for field in fields.named.values() {
+                if let Binding::Value(value) = field {
+                    validate(value, scopes)?;
+                }
+            }
+            for (key, value) in &fields.dynamic {
+                validate(key, scopes)?;
+                validate(value, scopes)?;
+            }
+            if let Expr::Let(_, body) = expr {
+                validate(body, scopes)?;
+            }
+            if recursive {
+                scopes.pop();
+            }
+        }
+        Expr::Lambda(param, body) => {
+            scopes.push(match param {
+                Param::Name(name) => [name.as_str()].into(),
+                Param::Fields { names, .. } => names.keys().map(String::as_str).collect(),
+            });
+            if let Param::Fields { names, .. } = param {
+                for default in names.values().flatten() {
+                    validate(default, scopes)?;
+                }
+            }
+            validate(body, scopes)?;
+            scopes.pop();
+        }
+        Expr::Select {
+            set,
+            path,
+            fallback,
+        } => {
+            validate(set, scopes)?;
+            for name in path {
+                if let Name::Dynamic(key) = name {
+                    validate(key, scopes)?;
+                }
+            }
+            if let Some(default) = fallback {
+                validate(default, scopes)?;
+            }
+        }
+        Expr::Call(_, terms)
+        | Expr::Update(terms)
+        | Expr::Add(terms)
+        | Expr::List(terms)
+        | Expr::Concat(terms)
+        | Expr::Interpolate(terms) => {
+            if let Expr::Call(func, _) = expr {
+                validate(func, scopes)?;
+            }
+            for term in terms {
+                validate(term, scopes)?;
+            }
+        }
+        Expr::If(test, yes, no) => {
+            validate(test, scopes)?;
+            validate(yes, scopes)?;
+            validate(no, scopes)?;
+        }
+        Expr::Int(_) | Expr::String(_) => {}
+    }
+    Ok(())
+}
