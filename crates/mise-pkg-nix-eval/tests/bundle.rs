@@ -77,6 +77,7 @@ fn path_literals_allow_adjacent_tokens_and_comments() {
         r#"({ x ?./absent }: "ok") {}"#,
         r#"let f = {}:./absent; in "ok""#,
         r#"let f = assert true;./absent; in "ok""#,
+        r#"let f = {}//./absent; in "ok""#,
     ] {
         let mut files = named(expr);
         files.insert("id.nix".into(), r#"_: "ok""#.into());

@@ -103,17 +103,21 @@ pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<T
                 if !bundle {
                     return Err(Error::Unsupported("paths"));
                 }
-                // A path character immediately before the dot can make
-                // this part of a longer path (import./file). A block comment
-                // separates tokens even though its last byte is a slash.
-                let path_byte = |b: u8| b.is_ascii_alphanumeric() || b"+-._/".contains(&b);
-                let prefix = &source[..offset];
-                if prefix.as_bytes().last().copied().is_some_and(path_byte)
-                    && !prefix.ends_with("*/")
+                // Reject suffixes of longer path components (import./file).
+                // A preceding slash already consumed by the lexer belongs
+                // to a block comment or the // operator.
+                let component = |b: u8| b.is_ascii_alphanumeric() || b"+-._".contains(&b);
+                if source.as_bytes()[..offset]
+                    .last()
+                    .copied()
+                    .is_some_and(component)
                 {
                     return Err(Error::InvalidSourcePath);
                 }
-                let len = bytes.iter().take_while(|&&b| path_byte(b)).count();
+                let len = bytes
+                    .iter()
+                    .take_while(|&&b| b == b'/' || component(b))
+                    .count();
                 // Leave adjacent arguments, operators and comments for the
                 // next token, but never interpret a computed path as a prefix.
                 if bytes.get(len) == Some(&b'$') {
