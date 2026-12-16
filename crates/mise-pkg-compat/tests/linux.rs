@@ -64,6 +64,7 @@ fn isolated_probe() {
     let case = Case {
         program: "/probe".into(),
         args: vec![],
+        stdin: vec![],
         stdout: b"value=42\nchild\n".to_vec(),
         libraries: ["/expected/libfixture.so".into(), "/libc.so.6".into()].into(),
         children: vec!["/child".into()],
@@ -82,8 +83,20 @@ fn isolated_probe() {
     println!("{json}");
     assert_eq!(serde_json::from_str::<Report>(&json).unwrap(), good);
     assert!(good.failures.is_empty());
+    assert_eq!(good.key.schema, 1);
     assert_eq!(good.stdout_bytes, 15);
     assert!(good.elapsed_us > 0 && good.tree_bytes > good.artifact_bytes);
+    let mut filter = case.clone();
+    filter.stdin = b"hello\0world\n".to_vec();
+    filter.stdout.extend_from_slice(&filter.stdin);
+    let piped = probe(filter.clone());
+    assert!(piped.failures.is_empty());
+    assert_eq!(piped.key.schema, 2);
+    filter.stdin[0] = b'H';
+    let changed = probe(filter);
+    assert_eq!(changed.failures, [Failure::Stdout]);
+    assert_ne!(piped.key, changed.key);
+
     fs::remove_file(root.join("expected/libfixture.so")).unwrap();
     let fallback = probe(case.clone());
     assert_eq!(fallback.failures, [Failure::Libraries]);

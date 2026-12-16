@@ -2,11 +2,11 @@ use super::{Case, Failure, Key, Report};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 fn hash_file(mut input: impl Read, hash: &mut Sha256) -> io::Result<u64> {
@@ -135,6 +135,23 @@ fn parse(log: &str, program: &str) -> io::Result<Trace> {
     Ok(trace)
 }
 
+// A single Linux PIPE_BUF fits in a fresh empty pipe. Preload it and close
+// the writer so even probes that read to EOF or exit early need no feeder.
+fn probe_input(input: &[u8]) -> io::Result<Stdio> {
+    if input.is_empty() {
+        return Ok(Stdio::null());
+    }
+    if input.len() > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "probe stdin exceeds 4096 bytes",
+        ));
+    }
+    let (reader, mut writer) = io::pipe()?;
+    writer.write_all(input)?;
+    Ok(reader.into())
+}
+
 /// Probe a small, immutable, self-contained root with a ten-second deadline.
 /// Supply the original artifact stream and the exact relocation implementation ID.
 /// Setup and missing trace evidence are errors, never compatibility passes.
@@ -153,6 +170,7 @@ pub fn run(
             "expected staged root, relocation version and absolute program",
         ));
     }
+    let stdin = probe_input(&case.stdin)?;
     case.children.sort();
     let mut hash = Sha256::new();
     let artifact_bytes = hash_file(artifact, &mut hash)?;
@@ -185,6 +203,7 @@ pub fn run(
     let start = Instant::now();
     let output = Command::new("/usr/bin/timeout")
         .env_clear()
+        .stdin(stdin)
         .args([
             "-s",
             "KILL",
@@ -248,7 +267,7 @@ pub fn run(
     }
     Ok(Report {
         key: Key {
-            schema: 1,
+            schema: if case.stdin.is_empty() { 1 } else { 2 },
             artifact_sha256,
             tree_sha256,
             host,
@@ -270,6 +289,15 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_input_is_bounded_before_launch() {
+        probe_input(&[0; 4096]).unwrap();
+        assert_eq!(
+            probe_input(&[0; 4097]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 
     const START: &str = r#"1 execve("/usr/bin/bwrap", [], []) = 0
 1 mmap(NULL, 4096, PROT_EXEC, MAP_PRIVATE, 3</host/lib.so>, 0) = 0x1000

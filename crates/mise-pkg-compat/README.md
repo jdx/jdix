@@ -27,6 +27,36 @@ paths. A threaded re-exec may expose only a resumed syscall without a path.
 The probe does not cover fork-only work, `execveat`, main process re-exec,
 later `mprotect` changes or per-process library attribution.
 
+## Replay a filter locally
+
+The Linux example reads a JSON case and prints a JSON report. It exits nonzero
+on mismatches or setup errors. Verify and stage the artifact separately before
+running the example. It hashes the supplied bytes but cannot authenticate them.
+
+For example, with a statically linked echo filter at `/filter` in the staged
+root, this case checks that the filter copies `42` and a newline unchanged.
+
+```json
+{
+  "program": "/filter",
+  "args": [],
+  "stdin": [52, 50, 10],
+  "stdout": [52, 50, 10],
+  "libraries": [],
+  "children": []
+}
+```
+
+```sh
+cargo run --offline --locked -p mise-pkg-compat --example probe -- \
+  "$root" "$artifact" "$relocation_version" case.json
+```
+
+Use byte arrays for both streams. Schema 2 records nonempty stdin in the key
+and sends up to 4096 bytes over a pipe followed by EOF. Larger inputs fail
+before launch. Omit stdin or use an empty array for the original schema 1
+behavior with stdin connected to `/dev/null`. Keep fixture data public.
+
 ## Local proof
 
 On x86-64 glibc Linux with cc, bubblewrap user namespaces and a recent strace,

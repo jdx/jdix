@@ -10,9 +10,13 @@ pub use linux::run;
 
 /// All paths refer to the sandbox. Use only public test arguments and data.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Case {
     pub program: String,
     pub args: Vec<String>,
+    /// Public bytes piped to the program (at most 4096). Empty uses /dev/null.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stdin: Vec<u8>,
     pub stdout: Vec<u8>,
     /// Exact set of executable file mappings, including libc.
     pub libraries: BTreeSet<String>,
@@ -54,4 +58,21 @@ pub struct Report {
     pub children: Vec<String>,
     /// Empty only when all expectations matched.
     pub failures: Vec<Failure>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_case_round_trips_and_misspelled_input_is_rejected() {
+        let mut json = serde_json::json!({
+            "program": "/filter", "args": [], "stdout": [], "libraries": [], "children": []
+        });
+        let case: Case = serde_json::from_value(json.clone()).unwrap();
+        assert!(case.stdin.is_empty());
+        assert_eq!(serde_json::to_value(case).unwrap(), json);
+        json["stdinn"] = serde_json::json!([42]);
+        assert!(serde_json::from_value::<Case>(json).is_err());
+    }
 }
