@@ -73,6 +73,9 @@ fi
 # branch and skips keys it already has. On main, replace them so other branches
 # restore current tools and builds.
 echo "--- Save caches"
+# Drop managed targets left by earlier jobs' checkouts and other stale state,
+# so the saved mbx cache does not grow with every build that replaces it.
+mise x mr-boxington -- mbx gc || echo "mbx gc failed; saving the cache as it is"
 caches=(cargo mise rustup mbx)
 if [[ ${BUILDKITE_BRANCH:-} == main && ${BUILDKITE_PULL_REQUEST:-false} == false ]]; then
   cache save --force "${caches[@]}" || echo "Caches were not saved"
