@@ -14,6 +14,16 @@ pub fn custom_archive(
     modern: bool,
     edit: impl FnOnce(&mut Value, &mut Value),
 ) -> Vec<u8> {
+    archive_with_links(name, files, &[], modern, edit)
+}
+
+pub fn archive_with_links(
+    name: &str,
+    files: &[(&str, &[u8])],
+    links: &[(&str, &str, &[u8])],
+    modern: bool,
+    edit: impl FnOnce(&mut Value, &mut Value),
+) -> Vec<u8> {
     let mut index = json!({
         "name": name,
         "version": "1",
@@ -28,10 +38,16 @@ pub fn custom_archive(
         .partition(|(path, _)| path.starts_with("info/"));
     let entries: Vec<_> = payload_files
         .iter()
-        .map(|(path, bytes)| {
+        .map(|(path, bytes)| (path, "hardlink", bytes))
+        .chain(
+            links
+                .iter()
+                .map(|(path, _, bytes)| (path, "softlink", bytes)),
+        )
+        .map(|(path, path_type, bytes)| {
             json!({
                 "_path": path,
-                "path_type": "hardlink",
+                "path_type": path_type,
                 "sha256": hex::encode(Sha256::digest(bytes)),
                 "size_in_bytes": bytes.len(),
             })
@@ -49,6 +65,14 @@ pub fn custom_archive(
     let info_files = metadata.into_iter().chain(info_files);
 
     let mut payload = tar::Builder::new(Vec::new());
+    for (path, target, _) in links {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_link_name_literal(target).unwrap();
+        header.set_mode(0o777);
+        header.set_size(0);
+        payload.append_data(&mut header, path, &[][..]).unwrap();
+    }
     append_files(&mut payload, payload_files);
     if modern {
         let mut info = tar::Builder::new(Vec::new());

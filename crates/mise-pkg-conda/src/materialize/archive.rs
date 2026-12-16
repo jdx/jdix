@@ -15,6 +15,7 @@ pub(super) struct Archive {
 pub(super) struct File<'a> {
     pub bytes: &'a [u8],
     pub executable: bool,
+    pub target: Option<String>,
 }
 
 pub(super) type Files<'a> = BTreeMap<String, File<'a>>;
@@ -97,10 +98,19 @@ fn add_tar<'a>(files: &mut Files<'a>, bytes: &'a [u8], info: Option<bool>) -> Re
             || path.contains('\0')
             || path.contains('\\')
             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || info
-                .is_some_and(|expected| expected != (path == "info" || path.starts_with("info/")))
         {
             return Err(Error::Format);
+        }
+        let metadata = path == "info" || path.starts_with("info/");
+        if info.is_some_and(|expected| expected != metadata) {
+            // Some .conda writers put inert license metadata and its parent
+            // directories in the payload tar. Never install these entries.
+            let license = path.starts_with("info/licenses/");
+            let license_dir =
+                kind.is_dir() && (license || matches!(path, "info" | "info/licenses"));
+            if !(license_dir || kind.is_file() && license) {
+                return Err(Error::Format);
+            }
         }
         super::check_policy(path)?;
         let start = usize::try_from(entry.raw_file_position()).map_err(|_| Error::Limit)?;
@@ -110,14 +120,26 @@ fn add_tar<'a>(files: &mut Files<'a>, bytes: &'a [u8], info: Option<bool>) -> Re
         if kind.is_dir() && size == 0 {
             continue;
         }
-        if !kind.is_file() || entry.link_name_bytes().is_some() {
-            return Err(Error::Unsupported("tar link or special entry"));
-        }
+        let target = match entry.link_name_bytes() {
+            None if kind.is_file() => None,
+            Some(name) if kind.is_symlink() && size == 0 && !path.starts_with("info/") => {
+                let name = std::str::from_utf8(&name).map_err(|_| Error::Format)?;
+                if matches!(name, "" | "." | "..")
+                    || name.len() > 255
+                    || name.contains(['/', '\\', '\0'])
+                {
+                    return Err(Error::Unsupported("non-sibling symlink"));
+                }
+                Some(name.to_owned())
+            }
+            _ => return Err(Error::Unsupported("tar link or special entry")),
+        };
         if files.len() >= MAX_ENTRIES {
             return Err(Error::Limit);
         }
         let file = File {
             bytes: contents,
+            target,
             executable: entry.header().mode()? & 0o111 != 0,
         };
         if files.insert(path.to_owned(), file).is_some() {
@@ -157,6 +179,39 @@ mod tests {
             tar.append(&header, std::io::empty()).unwrap();
             let data = tar.into_inner().unwrap();
             assert!(add_tar(&mut Files::new(), &data, None).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn payload_accepts_license_files_and_their_parent_directories() {
+        use tar::EntryType::{Directory, Regular, Symlink};
+        for (path, kind, accepted) in [
+            ("info/", Directory, true),
+            ("info/licenses/", Directory, true),
+            ("info/licenses/pkg/", Directory, true),
+            ("info/licenses/pkg/LICENSE", Regular, true),
+            ("info/licenses/LICENSE", Symlink, false),
+            ("info/recipe/", Directory, false),
+            ("info/licenses/../index.json", Regular, false),
+            ("info/licenses-other/file", Regular, false),
+            ("info/index.json", Regular, false),
+            ("info/paths.json", Regular, false),
+        ] {
+            let mut tar = tar::Builder::new(Vec::new());
+            tar.append_pax_extensions([("path", path.as_bytes())])
+                .unwrap();
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, "placeholder", std::io::empty())
+                .unwrap();
+            let bytes = tar.into_inner().unwrap();
+            assert_eq!(
+                add_tar(&mut Files::new(), &bytes, Some(false)).is_ok(),
+                accepted,
+                "{path}"
+            );
         }
     }
 

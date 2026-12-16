@@ -61,7 +61,8 @@ impl GroupLock {
     /// Archives are limited to 128 MiB compressed and 256 MiB expanded per package,
     /// with 1 GiB of installed files per group. Supports regular files with
     /// paths.json v1 in .conda and .tar.bz2, including text prefix replacement.
-    /// Links, binary relocation, hook scripts and Python environments are rejected.
+    /// Symlinks must name a regular sibling in the same archive. Other links,
+    /// binary relocation, hook scripts and Python environments are rejected.
     /// The archive's dependency rules must match the lock exactly, so channel
     /// patches that change those rules are currently unsupported.
     pub fn materialize(
@@ -210,8 +211,19 @@ fn install(
     if manifest.paths_version != 1 || manifest.paths.len() != files.len() {
         return Err(MaterializeError::Format);
     }
+    // Only link to verified regular files from this package. Never resolve a
+    // link through the filesystem or hash a large target again for each alias.
+    let mut regular = std::collections::BTreeMap::new();
+    let mut links = Vec::new();
     for entry in manifest.paths {
         let file = files.remove(&entry.path).ok_or(MaterializeError::Format)?;
+        if let Some(target) = file.target {
+            if entry.path_type != PathType::SoftLink || !entry.prefix_placeholder.is_empty() {
+                return Err(MaterializeError::Format);
+            }
+            links.push((entry, target));
+            continue;
+        }
         if entry.path_type != PathType::HardLink
             || file.bytes.len() as u64 != entry.size_in_bytes
             || hex::encode(Sha256::digest(file.bytes)) != entry.sha256
@@ -219,6 +231,12 @@ fn install(
             return Err(MaterializeError::Format);
         }
         let path = prefix.join(&entry.path);
+        if entry.prefix_placeholder.is_empty() {
+            regular.insert(
+                PathBuf::from(entry.path),
+                (entry.size_in_bytes, entry.sha256),
+            );
+        }
         fs::create_dir_all(path.parent().ok_or(MaterializeError::Format)?)?;
         // Never follow or overwrite a previous package's output.
         let mut output = io::BufWriter::new(fs::File::create_new(path)?);
@@ -256,6 +274,16 @@ fn install(
             } else {
                 0o644
             }))?;
+    }
+    for (entry, target) in links {
+        let path = Path::new(&entry.path);
+        let sibling = path.with_file_name(&target);
+        // CEP 34 (info/paths.json) requires both the digest and size of the
+        // target file. A link-name length is not a valid substitute.
+        if regular.get(&sibling) != Some(&(entry.size_in_bytes, entry.sha256)) {
+            return Err(MaterializeError::Format);
+        }
+        std::os::unix::fs::symlink(target, prefix.join(path))?;
     }
     Ok(())
 }

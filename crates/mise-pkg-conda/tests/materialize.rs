@@ -7,7 +7,7 @@ use rattler_conda_types::{RepoDataRecord, Subdir};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
-use support::{archive, custom_archive};
+use support::{archive, archive_with_links, custom_archive};
 
 const TARGET: Subdir = Subdir::Linux64;
 
@@ -212,6 +212,101 @@ fn rejects_mismatched_index_manifest_and_unsupported_relocation() {
         });
         assert!(single(parent.path(), bytes).is_err(), "case {case}");
         assert_eq!(parent.path().read_dir().unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn materializes_links_listed_before_targets_in_the_archive() {
+    let parent = tempfile::tempdir().unwrap();
+    for modern in [true, false] {
+        let bytes = archive_with_links(
+            "app",
+            &[("lib/libapp.so.1", b"library")],
+            &[("lib/libapp.so", "libapp.so.1", b"library")],
+            modern,
+            |_, _| {},
+        );
+        let prefix = single(parent.path(), bytes).unwrap().prefix;
+        let link = prefix.join("lib/libapp.so");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("libapp.so.1"));
+        assert_eq!(fs::read(link).unwrap(), b"library");
+    }
+}
+
+#[test]
+fn rejects_unsupported_link_targets_and_rolls_back() {
+    let parent = tempfile::tempdir().unwrap();
+    for target in [
+        "missing.so",
+        "../lib/libapp.so.1",
+        "/lib/libapp.so.1",
+        "./libapp.so.1",
+        "alias.so",
+    ] {
+        let bytes = archive_with_links(
+            "app",
+            &[("lib/libapp.so.1", b"library")],
+            &[
+                ("lib/libapp.so", target, b"library"),
+                ("lib/alias.so", "libapp.so.1", b"library"),
+            ],
+            true,
+            |_, _| {},
+        );
+        assert!(single(parent.path(), bytes).is_err(), "{target}");
+        assert_eq!(parent.path().read_dir().unwrap().count(), 0, "{target}");
+    }
+}
+
+#[test]
+fn rejects_links_to_another_package_even_if_the_target_is_installed() {
+    let parent = tempfile::tempdir().unwrap();
+    let app = app();
+    let dep = archive_with_links(
+        "dep",
+        &[],
+        &[("bin/alias", "app", b"synthetic")],
+        true,
+        |_, _| {},
+    );
+    let records = [record("dep", &dep, &[]), record("app", &app, &["dep >=1"])];
+    let result =
+        solve(&records).materialize(&requests(), TARGET, &[], &records, parent.path(), |pkg| {
+            Ok(if pkg.name == "app" {
+                app.clone()
+            } else {
+                dep.clone()
+            })
+        });
+    assert!(matches!(result, Err(MaterializeError::Format)));
+    assert_eq!(parent.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn rejects_mismatched_link_metadata_and_rolls_back() {
+    let parent = tempfile::tempdir().unwrap();
+    for field in ["sha256", "size_in_bytes", "prefix_placeholder", "path_type"] {
+        let bytes = archive_with_links(
+            "app",
+            &[("lib/libapp.so.1", b"library")],
+            &[("lib/libapp.so", "libapp.so.1", b"library")],
+            true,
+            |_, manifest| {
+                let link = &mut manifest["paths"][1];
+                match field {
+                    "sha256" => link[field] = json!("00".repeat(32)),
+                    "size_in_bytes" => link[field] = json!("libapp.so.1".len()),
+                    "prefix_placeholder" => {
+                        link[field] = json!("/build/prefix");
+                        link["file_mode"] = json!("text");
+                    }
+                    "path_type" => link[field] = json!("hardlink"),
+                    _ => unreachable!(),
+                }
+            },
+        );
+        assert!(single(parent.path(), bytes).is_err(), "{field}");
+        assert_eq!(parent.path().read_dir().unwrap().count(), 0, "{field}");
     }
 }
 
