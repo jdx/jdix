@@ -146,8 +146,8 @@ fn unsupported_features_do_not_consult_the_host() {
     for source in [
         r#"builtins.getEnv "USER""#,
         "import ./default.nix",
-        "[ 1 ]",
-        r#""value ${1}""#,
+        r#"{ "${"name"}" = 1; }"#,
+        "builtins.readFile \"/tmp/example\"",
         "with {}; 0",
         "{ x ? 1 }: x",
     ] {
