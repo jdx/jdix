@@ -1,6 +1,13 @@
 # Caches for run.sh, stored in the branch-scoped mise-pkg registry. Saves skip
 # keys that already exist, so each key ends in the file whose change should
 # refresh it. A miss on that file falls back to the newest entry for the agent.
+#
+# Trust: these caches restore code that later jobs run (mise tools, the Rust
+# toolchain, mbx build outputs). Only rustup itself can be checked against a
+# pinned checksum. The registry policy restores only entries saved by the same
+# branch or by main, and fork builds are off, so writing an entry already takes
+# push access, which can run code in CI anyway. Caching them is a deliberate
+# speed trade-off; drop a cache here rather than weaken that policy.
 caches:
   # Only downloaded crates and git sources. Cargo's config, credentials and
   # installed binaries in CARGO_HOME are never restored.
