@@ -102,13 +102,41 @@ fn lock_parent(parent: &Path) -> io::Result<fs::File> {
 // Preserve the marker across interrupted cleanup so the next attempt can
 // distinguish an abandoned payload from unrelated files in the same parent.
 fn cleanup(stage: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(stage.join("payload")) {
+    let payload = stage.join("payload");
+    match fs::remove_dir_all(&payload) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            restore_directory_access(&payload)?;
+            fs::remove_dir_all(payload)?;
+        }
         Err(e) => return Err(e),
     }
     fs::remove_dir(marker(stage))?;
     fs::remove_dir(stage)
+}
+
+// A crash between mkdir and chmod can leave even the owner unable to
+// traverse a directory. Only repair directories inside the locked, marked
+// payload. A link (including a link at the payload root) is never followed.
+fn restore_directory_access(payload: &Path) -> io::Result<()> {
+    let mut pending = vec![payload.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir() {
+            continue;
+        }
+        if meta.mode() & 0o700 != 0o700 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 // Creation modes are filtered by umask, even for the owner's bits.

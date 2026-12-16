@@ -490,3 +490,34 @@ fn planner_identity_and_ghcr_path_survive_private_install() {
     );
     assert!(prefix.join("opt/example+@1/include/zlib.h").is_file());
 }
+
+#[test]
+fn retry_recovers_unreadable_payload_directories_without_following_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    let stage = dir.path().join(".mise-pkg-brew-stage-0123456789abcdef");
+    fs::create_dir_all(stage.join(".mise-pkg-brew-owner-0123456789abcdef")).unwrap();
+    let payload = stage.join("payload");
+    let nested = payload.join("Cellar");
+    fs::create_dir_all(&nested).unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+    symlink(&outside, nested.join("link")).unwrap();
+    for path in [&nested, &payload] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &[], "2.39");
+    bottle(&archive)
+        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+        .unwrap();
+    assert!(!stage.exists());
+    assert_eq!(
+        fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+}
