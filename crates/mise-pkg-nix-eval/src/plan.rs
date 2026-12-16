@@ -41,8 +41,9 @@ pub fn plan_locked_package(
 /// The [single-source planner](plan_locked_package) restrictions still apply
 /// except that `import ./package.nix` and `builtins.import ./dir` can read
 /// sources from the supplied map. A directory resolves to its `default.nix`.
-/// Imports use the containing file's directory. Leading `../` components may
-/// ascend within the virtual root. Literals are checked when parsing, even
+/// Imports resolve relative to the containing file. Each `.` or `..`
+/// component is normalized before lookup, staying inside the virtual root
+/// at every step. Literals are checked when parsing, even
 /// in unused branches. Strings, computed paths, absolute paths
 /// and search paths are unsupported. There is no filesystem fallback.
 ///

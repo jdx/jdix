@@ -112,6 +112,40 @@ fn nested_imports_are_relative_to_the_defining_file_even_in_returned_functions()
 }
 
 #[test]
+fn normalize_before_looking_up_files_and_directory_defaults() {
+    let mut files = named(
+        "(import ./.) + (import ./lib/.) + (import ./lib/deep) + (import ./missing/../suffix.nix/.)",
+    );
+    files.insert("default.nix".into(), r#""root-""#.into());
+    files.insert("lib/default.nix".into(), r#""lib-""#.into());
+    files.insert("lib/deep/default.nix".into(), "import ../.".into());
+    files.insert("suffix.nix".into(), r#""done""#.into());
+    assert_eq!(plan(&files).unwrap().name, "root-lib-lib-done");
+    files.insert(
+        "lib/deep/default.nix".into(),
+        "import ././x/../../../.".into(),
+    );
+    assert_eq!(plan(&files).unwrap().name, "root-lib-root-done");
+    files.insert("default.nix".into(), "import ./lib/..".into());
+    assert_eq!(plan(&files), Err(Error::Recursion));
+}
+
+#[test]
+fn directory_import_requires_its_own_default_file() {
+    assert_eq!(
+        plan(&named("import ./.")),
+        Err(Error::MissingSource("default.nix".into()))
+    );
+    let mut files = named("import ./lib/./other/..");
+    files.insert("lib/other".into(), "null".into());
+    files.insert("lib/default.nix/default.nix".into(), r#""wrong""#.into());
+    assert_eq!(
+        plan(&files),
+        Err(Error::MissingSource("lib/default.nix".into()))
+    );
+}
+
+#[test]
 fn imports_cannot_capture_caller_names_or_dynamic_scopes() {
     for expr in [
         r#"let secret = "caller"; in import ./value.nix"#,
@@ -173,9 +207,9 @@ fn refuse_external_paths_and_computed_imports() {
         "import ./x/../../outside",
         "import ./dir//file",
         "import ./dir/",
-        "import ./.",
         "import ./..",
-        "import ./dir/./file",
+        "import ./dir/./../../dir/file",
+        r#"if false then import ./x/../../x else "ok""#,
         r#"import ./${"file"}"#,
         r#"import ./a${"file"}"#,
         r#"import ./x\file"#,
@@ -309,7 +343,7 @@ fn import_cache_uses_canonical_file_names_and_a_shared_work_budget() {
         "z".repeat(4096),
         "s + ".repeat(47)
     );
-    let mut files = named("(import ./dir) + (import ./dir/default.nix)");
+    let mut files = named("(import ./x/../dir/.) + (import ./dir/default.nix)");
     files.insert("dir/default.nix".into(), costly.clone());
     assert_eq!(plan(&files).unwrap().name, "xx");
     let mut files = named("(import ./a) + (import ./b)");
