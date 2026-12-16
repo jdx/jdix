@@ -26,15 +26,23 @@ mise_version=2026.12.10
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+sha256() {
+  if command -v sha256sum >/dev/null; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
 # Fetch a release artifact over HTTPS and check it against a pinned SHA-256.
 download() {
   curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
     --location --retry 2 "$1" -o "$2"
-  if command -v sha256sum >/dev/null; then
-    echo "$3  $2" | sha256sum -c -
-  else
-    echo "$3  $2" | shasum -a 256 -c -
+  if [[ $(sha256 "$2") != "$3" ]]; then
+    echo "Checksum mismatch for $1" >&2
+    return 1
   fi
+  echo "$2: OK"
 }
 
 missing() {
@@ -81,18 +89,44 @@ esac
 # Images ship Rust that lags the stable release, and macOS images cannot be
 # customized. Keep rustup in a cached directory, apart from CARGO_HOME, and
 # follow stable. With a cached toolchain, the install is only a version check.
+# The cache only restores entries saved by this branch's or main's own builds.
 export RUSTUP_HOME="$ci_dir/rustup/home" RUSTUP_TOOLCHAIN=stable
 rustup_bin="$ci_dir/rustup/cargo/bin"
 export PATH="$rustup_bin:$PATH"
-if [[ ! -x $rustup_bin/rustup ]]; then
+
+# rustup installs itself unchanged, so a restored copy must match the pinned
+# installer, and every other command in its bin directory must link to it.
+rustup_verified() {
+  local cmd
+  [[ -x $rustup_bin/rustup && $(sha256 "$rustup_bin/rustup") == "$rustup_checksum" ]] || return 1
+  for cmd in "$rustup_bin"/*; do
+    [[ $cmd == "$rustup_bin/rustup" || $(readlink "$cmd") == rustup ]] || return 1
+  done
+}
+install_rustup() {
+  rm -rf "$ci_dir/rustup"
   download "https://static.rust-lang.org/rustup/archive/1.29.3/$rust_target/rustup-init" \
     "$tmp/rustup-init" "$rustup_checksum"
   chmod 700 "$tmp/rustup-init"
   # Any Rust the image has stays behind rustup on PATH.
   CARGO_HOME="$ci_dir/rustup/cargo" RUSTUP_INIT_SKIP_PATH_CHECK=yes \
     "$tmp/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
+}
+install_stable() {
+  rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+}
+
+if ! rustup_verified; then
+  [[ -e $rustup_bin/rustup ]] && echo "Cached rustup does not match the pinned installer"
+  install_rustup
 fi
-rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+# Start over once if the restored toolchain cannot be updated, so a bad cache
+# entry cannot fail every later build.
+if ! install_stable; then
+  echo "Reinstalling Rust without the cached toolchain"
+  install_rustup
+  install_stable
+fi
 
 download "https://github.com/jdx/mise/releases/download/v$mise_version/mise-v$mise_version-$mise_platform.tar.gz" \
   "$tmp/mise.tar.gz" "$mise_checksum"
