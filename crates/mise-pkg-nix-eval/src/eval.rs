@@ -411,6 +411,13 @@ impl<'a> Eval<'a> {
         Ok(scope)
     }
 
+    fn condition(&mut self, expr: &'a Expr, env: &Env<'a>, depth: usize) -> Result<bool> {
+        let Head::Bool(value) = self.evaluate(expr, env, depth + 1)? else {
+            return Err(Error::Type("boolean condition"));
+        };
+        Ok(value)
+    }
+
     fn evaluate(&mut self, expr: &'a Expr, env: &Env<'a>, depth: usize) -> Result<Head<'a>> {
         if depth >= MAX_EVAL_DEPTH {
             return Err(Error::Limit);
@@ -530,10 +537,30 @@ impl<'a> Eval<'a> {
                 }
                 Ok(sum)
             }
+            Expr::Not(value) => Ok(Head::Bool(!self.condition(value, env, depth)?)),
+            Expr::And(terms) | Expr::Or(terms) | Expr::Imply(terms) => {
+                // In a right-associated implication any false premise makes
+                // the whole chain true. Only all-true premises need the tail.
+                let (last, prefix) = terms.split_last().expect("infix expressions have operands");
+                for term in prefix {
+                    let value = self.condition(term, env, depth)?;
+                    match expr {
+                        Expr::And(_) if !value => return Ok(Head::Bool(false)),
+                        Expr::Or(_) if value => return Ok(Head::Bool(true)),
+                        Expr::Imply(_) if !value => return Ok(Head::Bool(true)),
+                        _ => {}
+                    }
+                }
+                Ok(Head::Bool(self.condition(last, env, depth)?))
+            }
+            Expr::Assert(test, body) => {
+                if !self.condition(test, env, depth)? {
+                    return Err(Error::AssertionFailed);
+                }
+                self.evaluate(body, env, depth + 1)
+            }
             Expr::If(test, yes, no) => {
-                let Head::Bool(test) = self.evaluate(test, env, depth + 1)? else {
-                    return Err(Error::Type("boolean condition"));
-                };
+                let test = self.condition(test, env, depth)?;
                 self.evaluate(if test { yes } else { no }, env, depth + 1)
             }
         }

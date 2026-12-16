@@ -64,6 +64,11 @@ pub(crate) enum Expr {
     Lambda(Param, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     Add(Vec<Expr>),
+    Not(Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    Imply(Vec<Expr>),
+    Assert(Box<Expr>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
@@ -134,6 +139,14 @@ impl<'a> Parser<'a> {
         if depth >= 64 {
             return Err(Error::Limit);
         }
+        if self.eat("assert") {
+            let test = self.expression(depth + 1)?;
+            self.expect(";", "semicolon after assertion")?;
+            return Ok(Expr::Assert(
+                Box::new(test),
+                Box::new(self.expression(depth + 1)?),
+            ));
+        }
         if self.eat("with") {
             let source = self.expression(depth + 1)?;
             self.expect(";", "semicolon after with scope")?;
@@ -176,6 +189,38 @@ impl<'a> Parser<'a> {
             let pattern = self.pattern(depth, prefix)?;
             return Ok(Expr::Lambda(pattern, Box::new(self.expression(depth + 1)?)));
         }
+        self.chain(depth, "->", Self::disjunction, Expr::Imply)
+    }
+
+    // Keep infix runs flat so a long chain cannot exhaust the call stack
+    // during parsing, validation, evaluation or drop.
+    fn chain(
+        &mut self,
+        depth: usize,
+        operator: &str,
+        operand: fn(&mut Self, usize) -> Result<Expr>,
+        build: fn(Vec<Expr>) -> Expr,
+    ) -> Result<Expr> {
+        let first = operand(self, depth)?;
+        if !self.eat(operator) {
+            return Ok(first);
+        }
+        let mut terms = vec![first, operand(self, depth)?];
+        while self.eat(operator) {
+            terms.push(operand(self, depth)?);
+        }
+        Ok(build(terms))
+    }
+
+    fn disjunction(&mut self, depth: usize) -> Result<Expr> {
+        self.chain(depth, "||", Self::conjunction, Expr::Or)
+    }
+
+    fn conjunction(&mut self, depth: usize) -> Result<Expr> {
+        self.chain(depth, "&&", Self::equality, Expr::And)
+    }
+
+    fn equality(&mut self, depth: usize) -> Result<Expr> {
         // Equality is non-associative and has lower precedence than //.
         let left = self.update(depth)?;
         if !matches!(self.peek(0), "==" | "!=") {
@@ -192,27 +237,11 @@ impl<'a> Parser<'a> {
     }
 
     fn update(&mut self, depth: usize) -> Result<Expr> {
-        let first = self.add(depth)?;
-        if !self.eat("//") {
-            return Ok(first);
-        }
-        let mut terms = vec![first, self.add(depth)?];
-        while self.eat("//") {
-            terms.push(self.add(depth)?);
-        }
-        Ok(Expr::Update(terms))
+        self.chain(depth, "//", Self::add, Expr::Update)
     }
 
     fn add(&mut self, depth: usize) -> Result<Expr> {
-        let first = self.concat(depth)?;
-        if !self.eat("+") {
-            return Ok(first);
-        }
-        let mut terms = vec![first, self.concat(depth)?];
-        while self.eat("+") {
-            terms.push(self.concat(depth)?);
-        }
-        Ok(Expr::Add(terms))
+        self.chain(depth, "+", Self::concat, Expr::Add)
     }
 
     fn pattern(&mut self, depth: usize, prefix: bool) -> Result<Param> {
@@ -262,15 +291,7 @@ impl<'a> Parser<'a> {
     }
 
     fn concat(&mut self, depth: usize) -> Result<Expr> {
-        let first = self.presence(depth)?;
-        if !self.eat("++") {
-            return Ok(first);
-        }
-        let mut terms = vec![first, self.presence(depth)?];
-        while self.eat("++") {
-            terms.push(self.presence(depth)?);
-        }
-        Ok(Expr::Concat(terms))
+        self.chain(depth, "++", Self::presence, Expr::Concat)
     }
 
     fn presence(&mut self, depth: usize) -> Result<Expr> {
@@ -287,6 +308,13 @@ impl<'a> Parser<'a> {
     }
 
     fn operand(&mut self, depth: usize) -> Result<Expr> {
+        if self.eat("!") {
+            // Negation takes a sum (including ++ and ?) but stops at //.
+            if depth + 1 >= 64 {
+                return Err(Error::Limit);
+            }
+            return Ok(Expr::Not(Box::new(self.add(depth + 1)?)));
+        }
         if self.eat("-") {
             if !self.peek(0).starts_with(|c: char| c.is_ascii_digit()) {
                 return Err(Error::Unsupported("non-literal negation"));
@@ -347,7 +375,6 @@ impl<'a> Parser<'a> {
                     fields: self.bindings("}", depth)?,
                 }
             }
-            "assert" => return Err(Error::Unsupported("assert")),
             name if identifier(name) => Expr::Var(self.take().to_owned()),
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,
