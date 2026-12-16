@@ -63,6 +63,17 @@ fn rejects_unterminated_strings_and_invalid_interpolations() {
 }
 
 #[test]
+fn rejects_raw_nul_in_indented_text_even_when_unused() {
+    for source in ["''a\0b''", "let unused = ''a\0b''; in 1", "''${\"a\"}\0b''"] {
+        assert!(
+            matches!(evaluate(source), Err(Error::Syntax { .. })),
+            "{source:?}"
+        );
+    }
+    assert_eq!(evaluate("''ab''"), Ok(Value::String("ab".into())));
+}
+
+#[test]
 fn bounds_nested_indented_string_interpolation() {
     let source = format!("{}\"leaf\"{}", "''${".repeat(256), "}''".repeat(256));
     assert_eq!(evaluate(&source), Err(Error::Limit));
@@ -155,5 +166,21 @@ fn locked_package_script_is_data_and_preserves_shell_substitutions() {
     assert_eq!(
         plan.args,
         ["-c", "echo \"sample\"\necho \"${HOME}\" > \"$out\"\n"]
+    );
+}
+
+// Nix 2.36.0 permits an indented expression inside a computed name, but
+// rejects an indented string in the grammar position for a quoted name.
+#[test]
+fn attribute_names_require_the_computed_form() {
+    for source in ["{ ''name'' = 1; }", "{ name = 1; }.''name''"] {
+        assert!(
+            matches!(evaluate(source), Err(Error::Syntax { .. })),
+            "{source}"
+        );
+    }
+    assert_eq!(
+        evaluate("{ ${''name''} = 42; }.${''name''}"),
+        Ok(Value::Int(42))
     );
 }

@@ -86,6 +86,12 @@ impl Quote {
                 (Self::Double, '\\') => {
                     chars.next();
                 }
+                (Self::Indented, '\0') => {
+                    return Err(Error::Syntax {
+                        offset,
+                        expected: "indented string without raw NUL",
+                    });
+                }
                 (Self::Indented, '\'') if chars.next_if(|(_, c)| *c == '\'').is_some() => {
                     match chars.peek() {
                         Some((_, '\'' | '$')) => {
