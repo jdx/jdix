@@ -10,6 +10,10 @@ export MBX_CACHE_DIR="$ci_dir/mbx"
 # per-agent folder (macOS), and the agent changes every job. rustc discards
 # incremental state from another path, so storing it only grows the cache.
 export MBX_SHARED_INCREMENTAL=0
+# mbx collects garbage in the background after a build returns, which deleted
+# files while the cache save was archiving them. run.sh collects in the
+# foreground before saving instead.
+export MBX_GC_AUTO=0
 export MISE_LOCKED=1 MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
 # Read only this repository's mise config, not any the image or user provides.
 export MISE_CONFIG_DIR="$ci_dir/config" MISE_GLOBAL_CONFIG_FILE="$ci_dir/config/config.toml"
