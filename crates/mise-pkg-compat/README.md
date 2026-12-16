@@ -6,16 +6,24 @@ libraries, program and empty `tmp/`, a reader for the original artifact bytes,
 an exact relocation implementation ID, and a `Case`. Paths are absolute inside
 the sandbox. Use only public fixture data in the case, including arguments.
 
-Serialize the returned `Report` with Serde. Compare the entire `key` when grouping
+Serialize the returned `Report` as JSON. Compare the entire `key` when grouping
 results. Schema 1 includes SHA-256 of the input stream, a separate staged tree
 digest (relative paths, modes, file contents and symlink targets), kernel
 release, architecture, a fingerprint of the first CPU's model, features and
 microcode where available, relocation version and expectations. Tree bytes
 count regular files per path. Timing includes tracing and sandbox startup.
+
 When combining reports from different versions, group by the complete JSON
 `key` or check `key.schema` before decoding with a typed reader. Schema 1 uses
 the JSON number `1`. Schema 2 uses the string `"stdin-v2"` so older numeric
 readers reject these reports before they can silently drop `case.stdin`.
+
+JSON is the supported exchange format. The new reader needs a self-describing
+format to distinguish the two tags. Before upgrading from a binary format
+such as bincode, use the original reader to export schema 1 reports to JSON.
+Keep the originals until the new reader decodes every report and you have
+compared the keys and failure lists with the original reader's output.
+Treat an unreadable report as missing evidence.
 
 An empty failure list means success. Setup errors and incomplete traces return
 an I/O error and must never count as a pass.
