@@ -74,17 +74,34 @@ jobs:
             base=$(gh api "$repo/compare/$sha...$GITHUB_SHA" --jq .merge_base_commit.sha)
             [[ "$base" == "$sha" ]] || { echo "::error::Commit is outside main"; exit 1; }
           fi
-          pulls=$(gh api --paginate --slurp "$repo/commits/$sha/pulls")
-          if jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$sha" '
-            any(.[][]; .merged_at != null and .merge_commit_sha == $sha and
-              .base.ref == "main" and .base.repo.full_name == $repo and
-              .head.repo.full_name == $repo and (.head.ref | startswith("release-plz-")))
-          ' <<<"$pulls" >/dev/null; then
-            echo "commit=$sha" >> "$GITHUB_OUTPUT"
-          elif [[ -n "$RETRY" ]]; then
-            echo "::error::Expected the merge commit of a release PR"
-            exit 1
+          # GitHub can index a squash merge after delivering the push. Wait
+          # for a matching merged PR before deciding which job may run.
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            pulls=$(gh api --paginate --slurp "$repo/commits/$sha/pulls")
+            source=$(jq -r --arg repo "$GITHUB_REPOSITORY" --arg sha "$sha" '
+              first(.[][] | select(.merged_at != null and .merge_commit_sha == $sha and
+                .base.ref == "main" and .base.repo.full_name == $repo) |
+                if .head.repo.full_name == $repo and (.head.ref | startswith("release-plz-"))
+                then "release" else "ordinary" end) // empty
+            ' <<<"$pulls")
+            if [[ "$source" == release ]]; then
+              echo "commit=$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif [[ "$source" == ordinary ]]; then
+              [[ -z "$RETRY" ]] && exit 0
+              break
+            fi
+          done
+          # A direct push has no PR. It cannot have bumped the workspace
+          # version if the root manifest is unchanged from the first parent.
+          if [[ -z "$RETRY" ]]; then
+            before=$(gh api "$repo/contents/Cargo.toml?ref=$sha~1" --jq .sha)
+            after=$(gh api "$repo/contents/Cargo.toml?ref=$sha" --jq .sha)
+            [[ -n "$before" && "$before" == "$after" ]] && exit 0
           fi
+          echo "::error::Could not confirm a matching merge. Rerun after GitHub indexes it, or dispatch release_pr for a direct manifest change."
+          exit 1
 
   release-pr:
     needs: select
