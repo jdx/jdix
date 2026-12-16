@@ -4,16 +4,22 @@
 set -euo pipefail
 task=$1
 
-cache_names() {
-  local name
+# Run `buildkite-agent cache <action> [--force]` on the named caches. Plain
+# loops keep this working under macOS's /bin/bash 3.2, which has no mapfile.
+cache() {
+  local args=("$1" --registry mise-pkg) name
+  shift
+  if [[ ${1:-} == --force ]]; then
+    args+=(--force)
+    shift
+  fi
   for name; do
-    printf -- '--name\n%s\n' "$name"
+    args+=(--name "$name")
   done
+  buildkite-agent cache "${args[@]}"
 }
 restore() {
-  local args
-  mapfile -t args < <(cache_names "$@")
-  buildkite-agent cache restore --registry mise-pkg "${args[@]}" || echo "Continuing without cached $*"
+  cache restore "$@" || echo "Continuing without cached $*"
 }
 
 echo "--- Restore tool caches"
@@ -54,7 +60,10 @@ fi
 # branch and skips keys it already has. On main, replace them so other branches
 # restore current tools and builds.
 echo "--- Save caches"
-mapfile -t save_args < <(cache_names cargo mise rustup mbx)
-[[ ${BUILDKITE_BRANCH:-} == main && ${BUILDKITE_PULL_REQUEST:-false} == false ]] && save_args+=(--force)
-buildkite-agent cache save --registry mise-pkg "${save_args[@]}" || echo "Caches were not saved"
+caches=(cargo mise rustup mbx)
+if [[ ${BUILDKITE_BRANCH:-} == main && ${BUILDKITE_PULL_REQUEST:-false} == false ]]; then
+  cache save --force "${caches[@]}" || echo "Caches were not saved"
+else
+  cache save "${caches[@]}" || echo "Caches were not saved"
+fi
 exit "$status"
