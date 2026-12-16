@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "mise-nix"
+name = "mise-pkg"
 version = "0.0.1"
