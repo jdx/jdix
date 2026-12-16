@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 mod archive;
 mod elf;
 mod manifest;
+mod pair;
+pub use pair::{BottleInput, InstalledPair, install_pair_linux_x86_64};
 
 const LOCK: &str = ".mise-pkg-brew.lock";
 const STAGE: &str = ".mise-pkg-brew-stage-";
@@ -205,63 +207,83 @@ impl Bottle {
         glibc: (u32, u32),
         prefix: &Path,
     ) -> io::Result<Installed> {
-        let tab = manifest::verify(self, manifest_sha256, manifest, archive, glibc)?;
-        let parent = prefix
-            .parent()
-            .filter(|_| prefix.is_absolute() && prefix.file_name().is_some())
-            .ok_or_else(|| invalid("expected an absolute installation prefix"))?;
-        // Both pkg-config and CMake consume path lists. CMake additionally
-        // treats semicolons as list separators on Unix.
-        if prefix
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|b| matches!(b, b':' | b';'))
-        {
-            return Err(invalid("ambiguous package discovery path"));
-        }
-        if prefix
-            .file_name()
-            .unwrap()
-            .as_encoded_bytes()
-            .starts_with(b".mise-pkg-brew")
-        {
-            return Err(invalid("reserved staging name"));
-        }
-        let _lock = lock_parent(parent)?;
-        let stage = tempfile::Builder::new()
-            .prefix(STAGE)
-            .rand_bytes(16)
-            .tempdir_in(parent)?;
-        fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
-        // A single mkdir publishes the complete marker before any payload.
-        private_dir(&marker(stage.path()))?;
-        let stage = Stage(stage.keep());
-        let payload = stage.0.join("payload");
-        private_dir(&payload)?;
-        let cellar = payload.join("Cellar");
-        private_dir(&cellar)?;
-        let keg = Path::new(&self.name).join(&self.version);
-        archive::extract(&cellar, &keg, archive, tab)?;
-        let opt = payload.join("opt");
-        private_dir(&opt)?;
-        symlink(Path::new("../Cellar").join(&keg), opt.join(&self.name))?;
-
-        let path = prefix.join("opt").join(&self.name);
-        let lib = path.join("lib");
-        let environment = PackageEnvironment {
-            include_dirs: vec![path.join("include")],
-            library_dirs: vec![lib.clone()],
-            pkg_config_dirs: vec![lib.join("pkgconfig")],
-            runtime_dirs: vec![lib],
-            cmake_prefixes: vec![path],
-        };
-        renameat_with(CWD, payload, CWD, prefix, RenameFlags::NOREPLACE)?;
-        Ok(Installed {
-            prefix: prefix.into(),
-            environment,
+        let tab = manifest::verify(
+            self,
+            manifest_sha256,
+            manifest,
+            archive,
+            glibc,
+            manifest::Role::Single,
+        )?;
+        publish(prefix, |payload| {
+            let keg = prepare_keg(payload, self)?;
+            archive::extract(&payload.join("Cellar"), &keg, archive, tab, None)?;
+            let path = prefix.join("opt").join(&self.name);
+            let lib = path.join("lib");
+            let environment = PackageEnvironment {
+                include_dirs: vec![path.join("include")],
+                library_dirs: vec![lib.clone()],
+                pkg_config_dirs: vec![lib.join("pkgconfig")],
+                runtime_dirs: vec![lib],
+                cmake_prefixes: vec![path],
+            };
+            Ok(Installed {
+                prefix: prefix.into(),
+                environment,
+            })
         })
     }
+}
+
+fn prepare_keg(payload: &Path, bottle: &Bottle) -> io::Result<PathBuf> {
+    let keg = Path::new(&bottle.name).join(&bottle.version);
+    symlink(
+        Path::new("../Cellar").join(&keg),
+        payload.join("opt").join(&bottle.name),
+    )?;
+    Ok(keg)
+}
+
+fn publish<T>(prefix: &Path, stage_contents: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    let parent = prefix
+        .parent()
+        .filter(|_| prefix.is_absolute() && prefix.file_name().is_some())
+        .ok_or_else(|| invalid("expected an absolute installation prefix"))?;
+    // Both pkg-config and CMake consume path lists. CMake additionally
+    // treats semicolons as list separators on Unix.
+    if prefix
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|b| matches!(b, b':' | b';'))
+    {
+        return Err(invalid("ambiguous package discovery path"));
+    }
+    if prefix
+        .file_name()
+        .unwrap()
+        .as_encoded_bytes()
+        .starts_with(b".mise-pkg-brew")
+    {
+        return Err(invalid("reserved staging name"));
+    }
+    let _lock = lock_parent(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix(STAGE)
+        .rand_bytes(16)
+        .tempdir_in(parent)?;
+    fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
+    // A single mkdir publishes the complete marker before any payload.
+    private_dir(&marker(stage.path()))?;
+    let stage = Stage(stage.keep());
+    let payload = stage.0.join("payload");
+    private_dir(&payload)?;
+    let cellar = payload.join("Cellar");
+    private_dir(&cellar)?;
+    private_dir(&payload.join("opt"))?;
+    let result = stage_contents(&payload)?;
+    renameat_with(CWD, payload, CWD, prefix, RenameFlags::NOREPLACE)?;
+    Ok(result)
 }
 
 #[cfg(test)]

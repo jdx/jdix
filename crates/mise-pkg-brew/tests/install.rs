@@ -521,3 +521,6 @@ fn retry_recovers_unreadable_payload_directories_without_following_links() {
         0o500
     );
 }
+
+#[path = "install/pair.rs"]
+mod pair;
