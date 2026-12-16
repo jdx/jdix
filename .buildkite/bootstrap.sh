@@ -13,6 +13,15 @@ export MISE_SYSTEM_CONFIG_DIR="$ci_dir/config/system"
 export MISE_SYSTEM_CONFIG_FILE="$ci_dir/config/system/config.toml" MISE_CEILING_PATHS="${PWD%/*}"
 mkdir -p "$CARGO_HOME" "$MISE_DATA_DIR" "$MBX_CACHE_DIR"
 
+# Hosted images put an older mise's shims on PATH. A shim would pass for an
+# installed tool, such as shellcheck, then fail on this repo's mise.toml.
+path=
+IFS=: read -ra dirs <<<"$PATH"
+for dir in "${dirs[@]}"; do
+  [[ $dir == */mise/shims ]] || path+=${path:+:}$dir
+done
+export PATH=$path
+
 mise_version=2026.12.10
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -75,7 +84,9 @@ case $(uname -sm) in
       download https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-apple-darwin/rustup-init \
         "$tmp/rustup-init" 63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f
       chmod 700 "$tmp/rustup-init"
-      CARGO_HOME="$ci_dir/rustup/cargo" "$tmp/rustup-init" -y --no-modify-path \
+      # Homebrew's Rust in /opt/homebrew/bin stays behind rustup on PATH.
+      CARGO_HOME="$ci_dir/rustup/cargo" RUSTUP_INIT_SKIP_PATH_CHECK=yes \
+        "$tmp/rustup-init" -y --no-modify-path \
         --profile minimal --default-toolchain none
     fi
     # Follow the current stable release. A cached toolchain makes this a check.
