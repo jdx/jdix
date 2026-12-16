@@ -5,7 +5,7 @@
 //! host. A bottle can record a different dependency version than the current
 //! formula index and require a newer glibc than the host provides.
 //!
-//! On Linux and macOS, dependency-free x86-64 Linux libraries can be staged
+//! On Linux and macOS, individual x86-64 Linux libraries or a linked pair can be staged
 //! from pinned OCI index and bottle bytes. No downloads or formula execution.
 #![forbid(unsafe_code)]
 
@@ -13,7 +13,7 @@
 mod install;
 mod metadata;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use install::Installed;
+pub use install::{BottleInput, Installed, InstalledPair, install_pair_linux_x86_64};
 
 use Failure::{Invalid, Unsupported};
 use metadata::{Entry, Formula, Variants};

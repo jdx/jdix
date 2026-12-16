@@ -10,7 +10,26 @@ use tar::EntryType;
 const MAX_BYTES: u64 = 128 << 20;
 const MAX_ENTRIES: usize = 10_000;
 
-pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -> io::Result<()> {
+const DISCOVERY_DIRS: [&str; 2] = ["lib/cmake", "lib/pkgconfig"];
+
+fn is_discovery_metadata(path: &Path) -> bool {
+    DISCOVERY_DIRS.iter().any(|dir| {
+        let mut parts = path.iter();
+        Path::new(dir).iter().all(|part| {
+            parts
+                .next()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(part))
+        })
+    })
+}
+
+pub(super) fn extract(
+    cellar: &Path,
+    keg: &Path,
+    archive: &[u8],
+    mut tab: Tab,
+    mut pair: Option<&mut super::pair::Library<'_>>,
+) -> io::Result<()> {
     // Consume the gzip trailer (including CRC) and reject extra gzip members.
     let mut decoder = GzDecoder::new(archive);
     let mut bytes = Vec::new();
@@ -59,9 +78,22 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
         let relative = path
             .strip_prefix(keg)
             .map_err(|_| invalid("invalid keg path"))?;
+        let kind = entry.header().entry_type();
+        // Pair installs expose headers and directly linked DSOs only. Skip
+        // discovery metadata and its aliases together before collecting links.
+        if pair.is_some()
+            && is_discovery_metadata(relative)
+            && (kind == EntryType::Regular
+                || (size == 0 && matches!(kind, EntryType::Directory | EntryType::Symlink)))
+        {
+            let name = relative
+                .to_str()
+                .ok_or_else(|| invalid("non-UTF8 bottle path"))?;
+            tab.changed_files.remove(name);
+            continue;
+        }
         // Create each spelling once. If the filesystem aliases two Linux
         // directories, the second exclusive mkdir fails before publication.
-        let kind = entry.header().entry_type();
         let directory = if kind == EntryType::Directory {
             path.as_path()
         } else {
@@ -80,7 +112,18 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
                 let name = relative
                     .to_str()
                     .ok_or_else(|| invalid("non-UTF8 bottle path"))?;
-                let content = relocate(name, data, &mut tab, &expected_prefix)?;
+                if let Some(library) = pair.as_deref_mut()
+                    && data.starts_with(b"\x7fELF")
+                {
+                    if !library.object.as_os_str().is_empty()
+                        || relative.parent() != Some(Path::new("lib"))
+                    {
+                        return Err(invalid("expected one shared library in lib/"));
+                    }
+                    library.object = output.clone();
+                }
+                let content =
+                    relocate(name, data, &mut tab, &expected_prefix, pair.as_deref_mut())?;
                 has_header |= name.starts_with("include/") && !data.is_empty();
                 has_library |= relative.parent() == Some(Path::new("lib"))
                     && (name.ends_with(".a") || data.starts_with(b"\x7fELF"))
@@ -113,7 +156,7 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
     if !tab.changed_files.is_empty() || !tab.linkage_files.is_empty() {
         return Err(invalid("missing relocation inputs"));
     }
-    if !has_header || !has_library || !has_pc {
+    if !has_header || !has_library || (pair.is_none() && !has_pc) {
         return Err(invalid(
             "expected a development library with pkg-config metadata",
         ));
@@ -137,10 +180,24 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
     for (link, target) in links {
         symlink(target, link)?;
     }
+    if pair.is_some() {
+        // Also catch filesystem aliases beyond ASCII case folding.
+        for dir in DISCOVERY_DIRS {
+            if cellar.join(keg).join(dir).try_exists()? {
+                return Err(invalid("discovery metadata alias in bottle pair"));
+            }
+        }
+    }
     Ok(())
 }
 
-fn relocate(name: &str, bytes: &[u8], tab: &mut Tab, expected_prefix: &str) -> io::Result<Vec<u8>> {
+fn relocate(
+    name: &str,
+    bytes: &[u8],
+    tab: &mut Tab,
+    expected_prefix: &str,
+    pair: Option<&mut super::pair::Library<'_>>,
+) -> io::Result<Vec<u8>> {
     let mut data = bytes.to_vec();
     if tab.changed_files.remove(name) {
         if Path::new(name).parent() != Some(Path::new("lib/pkgconfig")) || !name.ends_with(".pc") {
@@ -155,17 +212,23 @@ fn relocate(name: &str, bytes: &[u8], tab: &mut Tab, expected_prefix: &str) -> i
         }
         data = format!("prefix=${{pcfiledir}}/../..\n{rest}").into_bytes();
     }
-    if tab.linkage_files.remove(name) {
-        elf::relocate(&mut data)?;
+    if tab.linkage_files.remove(name) || (tab.scan_linkage && data.starts_with(b"\x7fELF")) {
+        elf::relocate(&mut data, pair)?;
         return Ok(data);
-    } else if data.starts_with(b"\x7fELF") {
-        return Err(invalid("unlisted ELF file"));
     }
     if data
         .windows(b"@@HOMEBREW".len())
         .any(|s| s == b"@@HOMEBREW")
     {
         return Err(invalid("unresolved Homebrew placeholder"));
+    }
+    if data.starts_with(b"\x7fELF") {
+        if pair.is_none() {
+            return Err(invalid("unlisted ELF file"));
+        }
+        // No placeholders means no search path can be rewritten. Still
+        // validate the pair's architecture, SONAME and dependency edge.
+        elf::relocate(&mut data, pair)?;
     }
     Ok(data)
 }

@@ -1,4 +1,4 @@
-use crate::{Bottle, invalid};
+use crate::{Bottle, Cellar, invalid};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -6,12 +6,35 @@ use std::collections::HashSet;
 use std::io;
 
 #[derive(Deserialize)]
-pub(super) struct Tab {
+struct RawTab {
     arch: String,
-    runtime_dependencies: Vec<Value>,
-    binary_relocation_files: Vec<String>,
+    runtime_dependencies: Vec<RuntimeDependency>,
+    changed_files: HashSet<String>,
+    #[serde(default, deserialize_with = "inventory")]
+    linkage_files: Option<HashSet<String>>,
+    #[serde(default, deserialize_with = "inventory")]
+    binary_relocation_files: Option<HashSet<String>>,
+}
+
+// Absent inventories are meaningful on old bottles. Explicit null is invalid.
+fn inventory<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<HashSet<String>>, D::Error> {
+    HashSet::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct RuntimeDependency {
+    full_name: String,
+    version: String,
+    pkg_version: String,
+    revision: u32,
+    bottle_rebuild: u32,
+    declared_directly: bool,
+}
+
+pub(super) struct Tab {
     pub changed_files: HashSet<String>,
     pub linkage_files: HashSet<String>,
+    pub scan_linkage: bool,
 }
 
 const REF: &str = "org.opencontainers.image.ref.name";
@@ -22,20 +45,33 @@ fn component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Role<'a> {
+    Single,
+    Dependency,
+    Consumer(&'a Bottle),
+}
+
 pub(super) fn verify(
     bottle: &Bottle,
     manifest_sha256: &str,
     manifest: &[u8],
     archive: &[u8],
     glibc: (u32, u32),
+    role: Role,
 ) -> io::Result<Tab> {
     if bottle.tag != "x86_64_linux"
-        || !bottle.dependencies.is_empty()
+        || match role {
+            Role::Consumer(dep) => {
+                bottle.dependencies.as_slice() != std::slice::from_ref(&dep.name)
+            }
+            _ => !bottle.dependencies.is_empty(),
+        }
         || bottle.revision != 0
         || bottle.rebuild != 0
         || !component(&bottle.version)
     {
-        return Err(invalid("expected an unrevisioned x86_64_linux leaf bottle"));
+        return Err(invalid("unexpected x86_64_linux bottle or dependency list"));
     }
     if manifest.len() > 4 << 20 || archive.len() > 64 << 20 {
         return Err(invalid("oversized bottle input"));
@@ -88,18 +124,42 @@ pub(super) fn verify(
             required.0, required.1
         )));
     }
-    let tab: Tab = serde_json::from_str(
+    let raw: RawTab = serde_json::from_str(
         a["sh.brew.tab"]
             .as_str()
             .ok_or_else(|| invalid("missing sh.brew.tab"))?,
     )?;
-    if tab.arch != "x86_64"
-        || !tab.runtime_dependencies.is_empty()
-        || !tab.binary_relocation_files.is_empty()
-    {
+    let matches_plan = match (role, raw.runtime_dependencies.as_slice()) {
+        (Role::Single | Role::Dependency, []) => true,
+        (Role::Consumer(dep), [record]) => {
+            record.full_name == dep.name
+                && record.version == dep.version
+                && record.pkg_version == dep.version
+                && record.revision == dep.revision
+                && record.bottle_rebuild == dep.rebuild
+                && record.declared_directly
+        }
+        _ => false,
+    };
+    if raw.arch != "x86_64" || !matches_plan {
         return Err(invalid(
-            "unsupported bottle architecture, dependencies or binary relocation",
+            "bottle architecture or runtime dependency mismatch",
         ));
     }
-    Ok(tab)
+    // Older skip-relocation leaf bottles omit both inventories. In pair
+    // mode we inspect every installed ELF file and reject unknown placeholders.
+    let (linkage_files, scan_linkage) = match (raw.linkage_files, raw.binary_relocation_files) {
+        (Some(files), Some(binary)) if binary.is_empty() => (files, false),
+        (None, None)
+            if matches!(role, Role::Dependency) && bottle.cellar == Cellar::AnySkipRelocation =>
+        {
+            (HashSet::new(), true)
+        }
+        _ => return Err(invalid("unsupported bottle relocation inventory")),
+    };
+    Ok(Tab {
+        changed_files: raw.changed_files,
+        linkage_files,
+        scan_linkage,
+    })
 }

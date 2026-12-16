@@ -14,7 +14,35 @@ const SYSTEM_LIBRARIES: &[&[u8]] = &[
     b"librt.so.1\0",
 ];
 
-pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
+fn library_name(tail: &[u8]) -> io::Result<&str> {
+    let name = std::ffi::CStr::from_bytes_until_nul(&tail[..tail.len().min(256)])
+        .ok()
+        .and_then(|s| s.to_str().ok())
+        .ok_or_else(|| invalid("invalid SONAME"))?;
+    let (stem, suffix) = name
+        .rsplit_once(".so")
+        .ok_or_else(|| invalid("missing .so suffix"))?;
+    if !stem.starts_with("lib")
+        || !stem
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        || !(suffix.is_empty()
+            || suffix.starts_with('.')
+                && suffix[1..]
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        // The target directory may use case-insensitive lookup.
+        || SYSTEM_LIBRARIES.iter().any(|lib| tail[..=name.len()].eq_ignore_ascii_case(lib))
+    {
+        return Err(invalid("unsupported SONAME"));
+    }
+    Ok(name)
+}
+
+pub(super) fn relocate(
+    bytes: &mut [u8],
+    pair: Option<&mut super::pair::Library<'_>>,
+) -> io::Result<()> {
     let malformed = |err: object::Error| invalid(err.to_string());
     let header = elf::FileHeader64::<LE>::parse(&*bytes).map_err(malformed)?;
     if !bytes.starts_with(b"\x7fELF\x02\x01")
@@ -81,6 +109,8 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
     // termination in O(1) per offset and only scan the single search path.
     let last_nul = strings.iter().rposition(|&b| b == 0);
     let mut search = None;
+    let mut soname = None;
+    let mut expected = pair.as_ref().and_then(|library| library.needed);
     for (index, entry) in entries.iter().enumerate().filter(|(_, d)| d.is_string(LE)) {
         let offset = entry.val(LE) as usize;
         if last_nul.is_none_or(|last| offset > last) {
@@ -89,7 +119,22 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
         let tail = &strings[offset..];
         match entry.tag(LE) {
             elf::DT_NEEDED if !SYSTEM_LIBRARIES.iter().any(|lib| tail.starts_with(lib)) => {
-                return Err(invalid("unexpected ELF dependency"));
+                if pair.is_some() && tail.starts_with(b"ld-linux-x86-64.so.2\0") {
+                    continue;
+                }
+                let Some(name) = expected.take() else {
+                    return Err(invalid("unexpected ELF dependency"));
+                };
+                if tail.strip_prefix(name.as_bytes()).and_then(|s| s.first()) != Some(&0) {
+                    return Err(invalid("ELF dependency does not match pinned SONAME"));
+                }
+            }
+            elf::DT_SONAME if pair.is_some() => {
+                if soname.is_some() {
+                    return Err(invalid("multiple ELF SONAMEs"));
+                }
+                let name = library_name(tail)?;
+                soname = Some(name.to_owned());
             }
             elf::DT_RPATH | elf::DT_RUNPATH => {
                 if search.is_some() || !tail.starts_with(b"@@HOMEBREW_PREFIX@@/") {
@@ -103,6 +148,12 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
             }
             _ => {}
         }
+    }
+    if let Some(library) = pair {
+        if expected.is_some() {
+            return Err(invalid("consumer does not need the declared library"));
+        }
+        library.soname = soname.ok_or_else(|| invalid("missing ELF SONAME"))?;
     }
     let has_placeholder = |slice: &[u8]| slice.windows(10).any(|s| s == b"@@HOMEBREW");
     if let Some((index, range)) = search {
@@ -173,7 +224,7 @@ mod tests {
         data[240..248].copy_from_slice(&(elf::DT_SONAME.0 as u64).to_le_bytes());
         data[248..256].copy_from_slice(&(len - 272 - 4).to_le_bytes());
         let original = data.clone();
-        relocate(&mut data).unwrap();
+        relocate(&mut data, None).unwrap();
         assert_eq!(&data[224..256], &original[240..272]);
         assert_eq!(&data[272..], &original[272..]);
         assert!(data.ends_with(b"lib\0"));
@@ -182,7 +233,7 @@ mod tests {
     #[test]
     fn removes_final_search_tag() {
         let mut data = shared_object();
-        relocate(&mut data).unwrap();
+        relocate(&mut data, None).unwrap();
         assert_eq!(&data[224..240], &[0; 16]);
     }
 
@@ -198,7 +249,7 @@ mod tests {
             let mut data = shared_object();
             data[208..216].copy_from_slice(&(tag.0 as u64).to_le_bytes());
             let original = data.clone();
-            assert!(relocate(&mut data).is_err());
+            assert!(relocate(&mut data, None).is_err());
             assert_eq!(data, original);
         }
     }
@@ -209,7 +260,7 @@ mod tests {
         data[208..216].copy_from_slice(&(elf::DT_FLAGS_1.0 as u64).to_le_bytes());
         data[216..224].copy_from_slice(&elf::DF_1_PIE.0.to_le_bytes());
         let original = data.clone();
-        assert!(relocate(&mut data).is_err());
+        assert!(relocate(&mut data, None).is_err());
         assert_eq!(data, original);
     }
 
@@ -217,14 +268,14 @@ mod tests {
     fn rejects_unterminated_shared_strings() {
         let mut data = shared_object();
         *data.last_mut().unwrap() = b'x';
-        assert!(relocate(&mut data).is_err());
+        assert!(relocate(&mut data, None).is_err());
     }
 
     #[test]
     fn accepts_glibc_math_library() {
         let mut data = shared_object();
         data[260] = b'm';
-        relocate(&mut data).unwrap();
+        relocate(&mut data, None).unwrap();
     }
 
     #[test]
@@ -232,7 +283,7 @@ mod tests {
         for offset in [257, 232] {
             let mut data = shared_object();
             data[offset] = 0xff;
-            assert!(relocate(&mut data).is_err());
+            assert!(relocate(&mut data, None).is_err());
         }
     }
 }
