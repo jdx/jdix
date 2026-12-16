@@ -1122,6 +1122,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+dependencies = [
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1258,8 +1267,11 @@ version = "0.0.1"
 name = "mise-pkg-nix-runtime"
 version = "0.0.1"
 dependencies = [
+ "lzma-rust2",
  "rustix",
  "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
 ]
 
