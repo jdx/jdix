@@ -30,4 +30,4 @@ TOML
 export CARGO_TARGET_DIR="$PWD/target/nix-differential"
 manifest="$probe/Cargo.toml"
 cargo test --offline --release --manifest-path "$manifest" >&2
-cargo run --offline --locked --release --manifest-path "$manifest"
+cargo run --offline --locked --release --manifest-path "$manifest" -- "$@"

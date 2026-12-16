@@ -18,6 +18,33 @@ an unpublished scratch package offline from local crates and a copy of the
 workspace lockfile. Its tests and reference runs are opt-in. It adds no edges
 to the workspace dependency graph. Use the same Git commit for a repeat run.
 
+## Choose a suite
+
+The default, also available as `run.sh baseline`, preserves the original 24
+expressions, two output selections and six package cases. Keep those results
+separate from the 32 harder package plans in `composition`.
+
+```sh
+bash crates/mise-pkg-nix-runtime/tests/differential/run.sh composition > composition.jsonl
+jq -c 'select(.status == "value-mismatch")' composition.jsonl
+```
+
+The first 28 composition cases each vary a derivation’s argument list. The
+last four are complete flakes. `flake-defaults` and `flake-profiles` check
+interacting defaults, overrides, computed keys and laziness. The remaining
+two exercise several features together. For a rejected flake, use the smaller
+cases to distinguish missing features from problems with their interaction.
+
+Suggested order for closing the gaps on the original evaluator (b5d733a)
+
+1. Lazy `map` and explicit `toString` unlock `flake-release`. Check empty and
+   partially demanded maps. Keep implicit derivation argument coercion separate.
+2. Equality, `with` lookup and indented strings unlock `flake-manifest`. Check
+   short-circuiting, lexical precedence and literal interpolation escapes.
+3. Pattern aliases and list and attribute helpers cover package selection and
+   flag generation. Check that aliases exclude defaults, unused values stay
+   lazy and duplicate table keys keep the first value.
+
 ## What is compared
 
 - For plain expressions the native side calls `evaluate`. For output selection
@@ -36,6 +63,7 @@ to the workspace dependency graph. Use the same Git commit for a repeat run.
   `native-only` flags over-acceptance. `both-rejected` compares acceptance only.
   Only the named negative case permits the expected reference rejection.
   Unexpected reference errors and unstable repetitions fail the run.
+  Each differing successful result also emits an immediate warning on stderr.
   Differences are data and do not change the exit status. Discard partial
   output if the run fails.
 
