@@ -2,7 +2,9 @@ mod lexer;
 mod strings;
 
 use self::lexer::{Token, identifier, tokenize};
+use crate::bundle::SourcePath;
 use crate::{Error, Result};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -42,6 +44,7 @@ pub(crate) enum Expr {
     List(Vec<Expr>),
     Concat(Vec<Expr>),
     Var(String),
+    Path(SourcePath),
     Let(Box<Bindings>, Box<Expr>),
     Set {
         recursive: bool,
@@ -72,11 +75,24 @@ pub(crate) enum Expr {
     If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
+pub(crate) const MAX_SOURCE: usize = 1024 * 1024;
+pub(crate) const MAX_TOKENS: usize = 131_072;
+
 pub(crate) fn parse(source: &str) -> Result<Expr> {
-    if source.len() > 1024 * 1024 {
+    parse_file(source, None, &Cell::new(MAX_TOKENS))
+}
+
+pub(crate) fn parse_file(
+    source: &str,
+    origin: Option<&str>,
+    remaining: &Cell<usize>,
+) -> Result<Expr> {
+    if source.len() > MAX_SOURCE {
         return Err(Error::Limit);
     }
-    let tokens = tokenize(source)?;
+    let tokens = tokenize(source, origin.is_some(), remaining.get())?;
+    // The sentinel marking the end of a file does not consume a token.
+    remaining.set(remaining.get() - (tokens.len() - 1));
     // Set equality can stop before forcing later fields. Preserve the first
     // appearance of identifier tokens, including names from enclosing scopes.
     let mut order = HashMap::new();
@@ -89,6 +105,7 @@ pub(crate) fn parse(source: &str) -> Result<Expr> {
     }
     let mut parser = Parser {
         tokens: &tokens,
+        origin: origin.map(Rc::from),
         order: Rc::new(order),
     };
     let expr = parser.expression(0)?;
@@ -97,6 +114,7 @@ pub(crate) fn parse(source: &str) -> Result<Expr> {
 }
 
 struct Parser<'a> {
+    origin: Option<Rc<str>>,
     order: Rc<HashMap<String, usize>>,
     tokens: &'a [Token<'a>],
 }
@@ -331,6 +349,7 @@ impl<'a> Parser<'a> {
         loop {
             let next = self.peek(0);
             if !identifier(next)
+                && !lexer::relative_path(next)
                 && !matches!(next, "rec" | "{" | "(" | "[")
                 && !next.starts_with('"')
                 && !next.starts_with("''")
@@ -376,6 +395,10 @@ impl<'a> Parser<'a> {
                 }
             }
             name if identifier(name) => Expr::Var(self.take().to_owned()),
+            text if lexer::relative_path(text) => Expr::Path(SourcePath::parse(
+                self.origin.clone().ok_or(Error::Unsupported("paths"))?,
+                self.take(),
+            )?),
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,
             text if text.starts_with(|c: char| c.is_ascii_digit()) => {

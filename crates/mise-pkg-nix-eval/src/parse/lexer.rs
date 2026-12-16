@@ -5,14 +5,18 @@ pub(super) struct Token<'a> {
     pub(super) offset: usize,
 }
 
-pub(super) fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
+pub(super) fn relative_path(text: &str) -> bool {
+    text.starts_with("./") || text.starts_with("../")
+}
+
+pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<Token<'_>>> {
     let mut tokens = Vec::new();
     let mut rest = source;
     // Each open interpolation tracks its own unmatched expression braces.
     // String segments include their delimiters, so offsets stay source-relative.
     let mut interpolations = Vec::<(Quote, usize)>::new();
     while !rest.is_empty() {
-        if tokens.len() >= 131_072 {
+        if tokens.len() >= limit {
             return Err(Error::Limit);
         }
         let offset = source.len() - rest.len();
@@ -95,8 +99,28 @@ pub(super) fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
                 start + len
             }
             b'.' if rest.starts_with("...") => 3,
-            b'.' if rest.starts_with("./") || rest.starts_with("../") => {
-                return Err(Error::Unsupported("paths"));
+            b'.' if relative_path(rest) => {
+                if !bundle {
+                    return Err(Error::Unsupported("paths"));
+                }
+                // Do not split an unsupported longer path into separate tokens
+                // or reinterpret a path such as import./file as an application.
+                if offset != 0
+                    && !matches!(
+                        source.as_bytes()[offset - 1],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'(' | b'[' | b'='
+                    )
+                {
+                    return Err(Error::InvalidSourcePath);
+                }
+                let len = bytes
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || b"+-._/".contains(b))
+                    .count();
+                if bytes.get(len).is_some_and(|b| !b" \t\r\n;),]}".contains(b)) {
+                    return Err(Error::InvalidSourcePath);
+                }
+                len
             }
             b'=' if rest.starts_with("==") => 2,
             b'!' if rest.starts_with("!=") => 2,
