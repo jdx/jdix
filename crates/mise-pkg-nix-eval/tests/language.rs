@@ -146,7 +146,7 @@ fn unsupported_features_do_not_consult_the_host() {
     for source in [
         r#"builtins.getEnv "USER""#,
         "import ./default.nix",
-        r#"{ "${"name"}" = 1; }"#,
+        r#"let key = "x"; ${key} = 1; in key"#,
         "builtins.readFile \"/tmp/example\"",
         "with {}; 0",
         "{ x ? 1 }: x",

@@ -64,6 +64,10 @@ fn fail_closed_on_unsupported_inputs_or_derivation_fields() {
             "outputs =",
             "inputs.dep.url = \"github:example/dep\"; outputs =",
         ),
+        SOURCE.replace("outputs =", r#"${"in" + "puts"} = {}; outputs ="#),
+        SOURCE.replace("outputs =", r#"inputs.${null} = {}; outputs ="#),
+        SOURCE.replace("outputs =", "inherit ({}); outputs ="),
+        SOURCE.replace("outputs =", "inherit inputs; outputs ="),
         SOURCE.replace("{ self }", "{ self, dep }"),
         SOURCE.replace("name = tool", "name = self.rev"),
         SOURCE.replace("name = tool", "name = builtins.readFile \"data\""),
@@ -129,4 +133,25 @@ fn require_an_ordinary_store_object_name() {
         let source = SOURCE.replace("name = tool", &format!("name = \"{name}\""));
         assert_eq!(plan(&source).unwrap().name, name);
     }
+}
+
+#[test]
+fn plan_multi_system_flake_with_computed_packages_and_shared_metadata() {
+    let source = include_str!("fixtures/systems/flake.nix");
+    let lock = include_str!("fixtures/systems/flake.lock");
+    for system in [SYSTEM, "aarch64-darwin"] {
+        assert_eq!(
+            plan_locked_package(source, lock, system, "default"),
+            Ok(PackagePlan {
+                name: "platform".into(),
+                system: system.into(),
+                builder: "/bin/sh".into(),
+                args: vec!["-c".into(), format!("printf '%s' '{system}' > $out")],
+            })
+        );
+    }
+    assert_eq!(
+        plan_locked_package(source, lock, "aarch64-linux", "default"),
+        Err(Error::Missing("aarch64-linux".into()))
+    );
 }

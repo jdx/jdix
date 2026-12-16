@@ -1,5 +1,6 @@
-use crate::parse::{Bindings, Expr, Param};
+use crate::parse::{Binding, Bindings, Expr, Name, Param};
 use crate::{Error, Result, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -15,23 +16,39 @@ fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<(
                 }
             }
         }
-        Expr::Let(fields, _)
-        | Expr::Set {
-            fields,
-            recursive: true,
-        } => {
-            scopes.push(fields.keys().map(String::as_str).collect());
-            for field in fields.values() {
-                validate(field, scopes)?;
+        Expr::Let(fields, _) | Expr::Set { fields, .. } => {
+            for field in fields.named.values() {
+                if let Binding::Outer(var) = field {
+                    validate(var, scopes)?;
+                }
+            }
+            let recursive = !matches!(
+                expr,
+                Expr::Set {
+                    recursive: false,
+                    ..
+                }
+            );
+            if recursive {
+                scopes.push(fields.named.keys().map(String::as_str).collect());
+            }
+            for source in &fields.sources {
+                validate(source, scopes)?;
+            }
+            for field in fields.named.values() {
+                if let Binding::Value(value) = field {
+                    validate(value, scopes)?;
+                }
+            }
+            for (key, value) in &fields.dynamic {
+                validate(key, scopes)?;
+                validate(value, scopes)?;
             }
             if let Expr::Let(_, body) = expr {
                 validate(body, scopes)?;
             }
-            scopes.pop();
-        }
-        Expr::Set { fields, .. } => {
-            for field in fields.values() {
-                validate(field, scopes)?;
+            if recursive {
+                scopes.pop();
             }
         }
         Expr::Lambda(param, body) => {
@@ -42,7 +59,14 @@ fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<(
             validate(body, scopes)?;
             scopes.pop();
         }
-        Expr::Select(set, _) => validate(set, scopes)?,
+        Expr::Select(set, path) => {
+            validate(set, scopes)?;
+            for name in path {
+                if let Name::Dynamic(key) = name {
+                    validate(key, scopes)?;
+                }
+            }
+        }
         Expr::Call(_, terms)
         | Expr::Add(terms)
         | Expr::List(terms)
@@ -68,9 +92,9 @@ fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<(
 // Environments and attribute sets only hold indices into the evaluation's
 // thunk arena. Even mutually recursive closures are released with the arena.
 type Id = usize;
-// Inputs, bindings, and pattern names come from ordered maps or sets.
-// Preserve that order to support metered binary search without sorting again.
-type Fields<'a> = Vec<(&'a str, Id)>;
+const MAX_EVAL_DEPTH: usize = 96;
+// Sorted for metered binary search. Only computed names need owned storage.
+type Fields<'a> = Vec<(Cow<'a, str>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;
 
 #[derive(Default)]
@@ -88,8 +112,10 @@ impl<'a> Scope<'a> {
     }
 }
 
+#[derive(Clone)]
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
+    Inherited(Id, &'a str),
     UnavailableSelf,
     Busy,
     Done(Head<'a>),
@@ -143,7 +169,7 @@ pub(crate) fn package(expr: &Expr, system: &str, name: &str) -> Result<Value> {
     let outputs = eval.select(root, "outputs", 0)?;
     // Root-only flakes can bind self, but reading it needs the recursive graph.
     let this = eval.push(Thunk::UnavailableSelf);
-    let args = eval.push(Thunk::Done(Head::Set(Rc::new(vec![("self", this)]))));
+    let args = eval.push(Thunk::Done(Head::Set(Rc::new(vec![("self".into(), this)]))));
     let mut result = eval.apply(outputs, args, 0)?;
     for component in ["packages", system, name] {
         result = eval.select(result, component, 0)?;
@@ -172,13 +198,13 @@ impl<'a> Eval<'a> {
     }
 
     // Charge before each comparison, including repeated long common prefixes.
-    fn lookup(&mut self, mut fields: &[(&str, Id)], name: &str) -> Result<Option<Id>> {
+    fn lookup(&mut self, mut fields: &[(Cow<'_, str>, Id)], name: &str) -> Result<Option<Id>> {
         while !fields.is_empty() {
             let mid = fields.len() / 2;
-            let (key, id) = fields[mid];
+            let (key, id) = &fields[mid];
             self.charge(1 + key.len().min(name.len()))?;
             match name.cmp(key) {
-                Ordering::Equal => return Ok(Some(id)),
+                Ordering::Equal => return Ok(Some(*id)),
                 Ordering::Less => fields = &fields[..mid],
                 Ordering::Greater => fields = &fields[mid + 1..],
             }
@@ -193,18 +219,25 @@ impl<'a> Eval<'a> {
     }
 
     fn force(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
-        match &self.heap[id] {
-            Thunk::UnavailableSelf => Err(Error::Unsupported("recursive flake self")),
-            Thunk::Busy => Err(Error::Recursion),
-            Thunk::Done(value) => Ok(value.clone()),
+        let result = match self.heap[id].clone() {
+            Thunk::UnavailableSelf => return Err(Error::Unsupported("recursive flake self")),
+            Thunk::Busy => return Err(Error::Recursion),
+            Thunk::Done(value) => return Ok(value),
             Thunk::Pending(expr, env) => {
-                let (expr, env) = (*expr, env.clone());
                 self.heap[id] = Thunk::Busy;
-                let result = self.evaluate(expr, &env, depth + 1)?;
-                self.heap[id] = Thunk::Done(result.clone());
-                Ok(result)
+                self.evaluate(expr, &env, depth + 1)?
             }
-        }
+            Thunk::Inherited(source, name) => {
+                if depth >= MAX_EVAL_DEPTH {
+                    return Err(Error::Limit);
+                }
+                self.heap[id] = Thunk::Busy;
+                let set = self.force(source, depth + 1)?;
+                self.select(set, name, depth + 1)?
+            }
+        };
+        self.heap[id] = Thunk::Done(result.clone());
+        Ok(result)
     }
 
     fn bind(
@@ -212,24 +245,50 @@ impl<'a> Eval<'a> {
         fields: &'a Bindings,
         env: &Env<'a>,
         recursive: bool,
+        depth: usize,
     ) -> Result<Rc<Fields<'a>>> {
         let mut ids = Fields::new();
-        for (name, id) in fields.keys().zip(self.heap.len()..) {
+        for (name, id) in fields.named.keys().zip(self.heap.len()..) {
             self.charge(128 + name.len())?;
-            ids.push((name.as_str(), id));
+            ids.push((name.as_str().into(), id));
         }
+        // Only static names introduce lexical bindings, even in a recursive set.
         let ids = Rc::new(ids);
         let scope = if recursive {
             env.extend(ids.clone())
         } else {
             env.clone()
         };
-        self.heap.extend(
-            fields
-                .values()
-                .map(|expr| Thunk::Pending(expr, scope.clone())),
-        );
-        Ok(ids)
+        self.charge(128 * fields.sources.len())?;
+        let source_base = self.heap.len() + ids.len();
+        for (name, binding) in &fields.named {
+            self.push(match binding {
+                Binding::Value(expr) => Thunk::Pending(expr, scope.clone()),
+                Binding::Outer(var) => Thunk::Pending(var, env.clone()),
+                Binding::From(index) => Thunk::Inherited(source_base + index, name),
+            });
+        }
+        for source in &fields.sources {
+            self.push(Thunk::Pending(source, scope.clone()));
+        }
+        if fields.dynamic.is_empty() {
+            return Ok(ids);
+        }
+        let mut all: BTreeMap<_, _> = ids.iter().cloned().collect();
+        for (key, value) in &fields.dynamic {
+            let name = match self.evaluate(key, &scope, depth + 1)? {
+                Head::Null => continue,
+                Head::String(name) => name,
+                _ => return Err(Error::Type("string or null attribute name")),
+            };
+            // Include the copy and comparisons along the insertion path.
+            self.charge(128 + name.len() * (2 + (all.len() + 1).ilog2() as usize))?;
+            let id = self.push(Thunk::Pending(value, scope.clone()));
+            if all.insert(Cow::Owned(name.to_string()), id).is_some() {
+                return Err(Error::Duplicate(name.to_string()));
+            }
+        }
+        Ok(Rc::new(all.into_iter().collect()))
     }
 
     fn select(&mut self, set: Head<'a>, name: &str, depth: usize) -> Result<Head<'a>> {
@@ -290,7 +349,7 @@ impl<'a> Eval<'a> {
             _ => return Err(Error::Type("function")),
         };
         let bindings = match param {
-            Param::Name(name) => [(name.as_str(), arg)].into(),
+            Param::Name(name) => [(name.as_str().into(), arg)].into(),
             Param::Fields { names, open } => {
                 let Head::Set(fields) = self.force(arg, depth)? else {
                     return Err(Error::Type("attribute set argument"));
@@ -301,12 +360,12 @@ impl<'a> Eval<'a> {
                     let id = self
                         .lookup(&fields, name)?
                         .ok_or_else(|| Error::Missing(name.clone()))?;
-                    bindings.push((name.as_str(), id));
+                    bindings.push((name.as_str().into(), id));
                 }
                 if !open && fields.len() != names.len() {
-                    for &(name, _) in fields.iter() {
+                    for (name, _) in fields.iter() {
                         if self.lookup(&bindings, name)?.is_none() {
-                            return Err(Error::Unexpected(name.to_owned()));
+                            return Err(Error::Unexpected(name.to_string()));
                         }
                     }
                 }
@@ -317,7 +376,7 @@ impl<'a> Eval<'a> {
     }
 
     fn evaluate(&mut self, expr: &'a Expr, env: &Env<'a>, depth: usize) -> Result<Head<'a>> {
-        if depth >= 96 {
+        if depth >= MAX_EVAL_DEPTH {
             return Err(Error::Limit);
         }
         self.charge(128)?;
@@ -348,14 +407,24 @@ impl<'a> Eval<'a> {
                 }
             }
             Expr::Let(fields, body) => {
-                let bindings = self.bind(fields, env, true)?;
+                let bindings = self.bind(fields, env, true, depth)?;
                 self.evaluate(body, &env.extend(bindings), depth + 1)
             }
-            Expr::Set { recursive, fields } => Ok(Head::Set(self.bind(fields, env, *recursive)?)),
+            Expr::Set { recursive, fields } => {
+                Ok(Head::Set(self.bind(fields, env, *recursive, depth)?))
+            }
             Expr::Select(set, path) => {
                 let mut head = self.evaluate(set, env, depth + 1)?;
                 for name in path {
-                    head = self.select(head, name, depth)?;
+                    head = match name {
+                        Name::Static(key) => self.select(head, key, depth)?,
+                        Name::Dynamic(expr) => {
+                            let Head::String(key) = self.evaluate(expr, env, depth + 1)? else {
+                                return Err(Error::Type("string attribute name"));
+                            };
+                            self.select(head, &key, depth)?
+                        }
+                    };
                 }
                 Ok(head)
             }
@@ -436,7 +505,7 @@ impl<'a> Eval<'a> {
         for (name, value) in input {
             self.charge(128 + name.len())?;
             let head = self.input(value, depth + 1)?;
-            fields.push((name.as_str(), self.push(Thunk::Done(head))));
+            fields.push((name.as_str().into(), self.push(Thunk::Done(head))));
         }
         Ok(Head::Set(Rc::new(fields)))
     }
@@ -507,10 +576,10 @@ impl<'a> Eval<'a> {
                 }
                 ancestors.push(Head::Set(fields.clone()));
                 let mut result = BTreeMap::new();
-                for &(name, id) in fields.iter() {
+                for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
-                    let value = self.force(id, depth)?;
-                    result.insert(name.to_owned(), self.materialize(value, ancestors)?);
+                    let value = self.force(*id, depth)?;
+                    result.insert(name.to_string(), self.materialize(value, ancestors)?);
                 }
                 ancestors.pop();
                 Ok(Value::Attrs(result))

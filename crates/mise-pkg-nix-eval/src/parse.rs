@@ -1,7 +1,25 @@
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) type Bindings = BTreeMap<String, Expr>;
+pub(crate) enum Name {
+    Static(String),
+    Dynamic(Expr),
+}
+
+#[derive(Default)]
+pub(crate) struct Bindings {
+    pub named: BTreeMap<String, Binding>,
+    pub sources: Vec<Expr>,
+    pub dynamic: Vec<(Expr, Expr)>,
+}
+
+pub(crate) enum Binding {
+    Value(Expr),
+    // Plain inherit reads a variable in the enclosing lexical scope.
+    Outer(Expr),
+    // Fields in one inherit (expr) group share a single lazy source.
+    From(usize),
+}
 
 pub(crate) enum Param {
     Name(String),
@@ -15,9 +33,12 @@ pub(crate) enum Expr {
     List(Vec<Expr>),
     Concat(Vec<Expr>),
     Var(String),
-    Let(Bindings, Box<Expr>),
-    Set { recursive: bool, fields: Bindings },
-    Select(Box<Expr>, Vec<String>),
+    Let(Box<Bindings>, Box<Expr>),
+    Set {
+        recursive: bool,
+        fields: Box<Bindings>,
+    },
+    Select(Box<Expr>, Vec<Name>),
     Lambda(Param, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     Add(Vec<Expr>),
@@ -94,11 +115,12 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
                 }
                 n
             }
-            b'{' => {
+            b'$' if !rest.starts_with("${") => return Err(Error::Unsupported("bare dollar")),
+            b'{' | b'$' => {
                 if let Some(level) = interpolations.last_mut() {
                     *level += 1;
                 }
-                1
+                if bytes[0] == b'$' { 2 } else { 1 }
             }
             b'}' if interpolations.last() != Some(&0) => {
                 if let Some(level) = interpolations.last_mut() {
@@ -150,7 +172,6 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
                     "@ patterns, defaults or attribute tests",
                 ));
             }
-            b'$' => return Err(Error::Unsupported("dynamic attributes")),
             _ => return Err(Error::Unsupported("token outside the supported grammar")),
         };
         let (text, after) = rest.split_at(len);
@@ -413,7 +434,7 @@ impl<'a> Parser<'a> {
         };
         let mut path = Vec::new();
         while self.eat(".") {
-            path.push(self.name()?);
+            path.push(self.name(depth)?);
         }
         if self.peek(0) == "or" {
             return Err(Error::Unsupported("selection defaults"));
@@ -425,62 +446,110 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn name(&mut self) -> Result<String> {
+    fn name(&mut self, depth: usize) -> Result<Name> {
         if identifier(self.peek(0)) || self.peek(0) == "or" {
-            Ok(self.take().to_owned())
-        } else if self.peek(0).starts_with('"') {
-            let text = self.take();
-            let literal = text[1..]
-                .strip_suffix('"')
-                .ok_or(Error::Unsupported("dynamic attributes"))?;
-            unescape(literal)
-        } else {
-            Err(self.syntax("attribute name"))
+            return Ok(Name::Static(self.take().to_owned()));
         }
+        let expr = if self.eat("${") {
+            let expr = self.expression(depth + 1)?;
+            self.expect("}", "closing attribute brace")?;
+            expr
+        } else if self.peek(0).starts_with('"') {
+            self.string(depth)?
+        } else {
+            return Err(self.syntax("attribute name"));
+        };
+        Ok(match expr {
+            Expr::String(text) => Name::Static(text),
+            other => Name::Dynamic(other),
+        })
     }
 
-    fn bindings(&mut self, end: &str, depth: usize) -> Result<Bindings> {
-        let mut fields = Bindings::new();
+    fn bindings(&mut self, end: &str, depth: usize) -> Result<Box<Bindings>> {
+        let mut fields = Box::<Bindings>::default();
         while !self.eat(end) {
-            if self.peek(0) == "inherit" {
-                return Err(Error::Unsupported("inherit"));
+            if self.eat("inherit") {
+                let source = if self.eat("(") {
+                    fields.sources.push(self.expression(depth + 1)?);
+                    self.expect(")", "closing parenthesis")?;
+                    Some(fields.sources.len() - 1)
+                } else {
+                    None
+                };
+                while !self.eat(";") {
+                    let Name::Static(name) = self.name(depth)? else {
+                        return Err(Error::Unsupported("dynamic inherit name"));
+                    };
+                    let binding = match source {
+                        Some(index) => Binding::From(index),
+                        None => Binding::Outer(Expr::Var(name.clone())),
+                    };
+                    fields.insert(name, binding)?;
+                }
+                continue;
             }
-            let name = self.name()?;
+            let name = self.name(depth)?;
+            if end == "in" && matches!(name, Name::Dynamic(_)) {
+                return Err(Error::Unsupported("dynamic let binding"));
+            }
             let mut path = Vec::new();
             while self.eat(".") {
                 if depth + path.len() + 2 >= 64 {
                     return Err(Error::Limit);
                 }
-                path.push(self.name()?);
+                path.push(self.name(depth + path.len() + 1)?);
             }
             self.expect("=", "equals sign")?;
             let mut expr = self.expression(depth + path.len() + 1)?;
             self.expect(";", "semicolon")?;
             for component in path.into_iter().rev() {
+                let mut nested = Box::<Bindings>::default();
+                nested.assign(component, expr)?;
                 expr = Expr::Set {
                     recursive: false,
-                    fields: [(component, expr)].into(),
+                    fields: nested,
                 };
             }
-            insert_binding(&mut fields, name, expr)?;
+            fields.assign(name, expr)?;
         }
         Ok(fields)
     }
 }
 
-// Dotted bindings and literal sets can both contribute to one subtree.
-// As in Nix 2.35, the first declaration determines that subtree's rec flag.
-fn insert_binding(fields: &mut Bindings, name: String, expr: Expr) -> Result<()> {
-    match (fields.get_mut(&name), expr) {
-        (None, value) => {
-            fields.insert(name, value);
-        }
-        (Some(Expr::Set { fields, .. }), Expr::Set { fields: more, .. }) => {
-            for (key, value) in more {
-                insert_binding(fields, key, value)?;
+impl Bindings {
+    fn assign(&mut self, name: Name, expr: Expr) -> Result<()> {
+        match name {
+            Name::Static(key) => self.insert(key, Binding::Value(expr)),
+            Name::Dynamic(key) => {
+                self.dynamic.push((key, expr));
+                Ok(())
             }
         }
-        _ => return Err(Error::Duplicate(name)),
     }
-    Ok(())
+
+    // Dotted bindings and literal sets can both contribute to one subtree.
+    // As in Nix 2.35, the first declaration determines that subtree's rec flag.
+    fn insert(&mut self, name: String, binding: Binding) -> Result<()> {
+        match (self.named.get_mut(&name), binding) {
+            (None, value) => {
+                self.named.insert(name, value);
+            }
+            (
+                Some(Binding::Value(Expr::Set { fields, .. })),
+                Binding::Value(Expr::Set { fields: more, .. }),
+            ) => {
+                let offset = fields.sources.len();
+                fields.sources.extend(more.sources);
+                fields.dynamic.extend(more.dynamic);
+                for (key, mut value) in more.named {
+                    if let Binding::From(index) = &mut value {
+                        *index += offset;
+                    }
+                    fields.insert(key, value)?;
+                }
+            }
+            _ => return Err(Error::Duplicate(name)),
+        }
+        Ok(())
+    }
 }
