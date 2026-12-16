@@ -1188,6 +1188,7 @@ version = "0.0.2"
 dependencies = [
  "getrandom",
  "mise-pkg-core",
+ "mise-pkg-index",
  "mise-pkg-relocate",
  "mise-pkg-store",
  "rustix",
