@@ -1,0 +1,13 @@
+steps:
+  - label: Linux tests, Bats and lint
+    key: linux
+    agents:
+      queue: linux
+    timeout_in_minutes: 20
+    command: bash .buildkite/ci.sh
+  - label: macOS tests
+    key: macos
+    agents:
+      queue: macos
+    timeout_in_minutes: 20
+    command: bash .buildkite/ci.sh
