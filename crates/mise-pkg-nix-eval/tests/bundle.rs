@@ -317,3 +317,42 @@ fn import_cache_uses_canonical_file_names_and_a_shared_work_budget() {
     files.insert("b".into(), costly);
     assert_eq!(plan(&files), Err(Error::Limit));
 }
+
+#[test]
+fn equality_respects_first_identifier_use_across_demanded_files() {
+    for (expr, expected) in [
+        (
+            r#"let zulu = 0; in if import ./compare then "yes" else "no""#,
+            Ok("no".into()),
+        ),
+        (
+            r#"if import ./seed && import ./compare then "yes" else "no""#,
+            Ok("no".into()),
+        ),
+        (
+            r#"if import ./compare then "yes" else "no""#,
+            Err(Error::Throw("early".into())),
+        ),
+        (
+            r#"if (import ./one) == (import ./two) then "yes" else "no""#,
+            Ok("no".into()),
+        ),
+        (
+            r#"if (import ./two) == (import ./one) then "yes" else "no""#,
+            Err(Error::Throw("early".into())),
+        ),
+    ] {
+        let mut files = named(expr);
+        files.insert("seed".into(), "let zulu = 1; in true".into());
+        files.insert(
+            "compare".into(),
+            r#"{ alpha = throw "early"; zulu = 1; } == { alpha = 0; zulu = 2; }"#.into(),
+        );
+        files.insert(
+            "one".into(),
+            r#"{ zulu = 1; alpha = throw "early"; }"#.into(),
+        );
+        files.insert("two".into(), "{ alpha = 0; zulu = 2; }".into());
+        assert_eq!(plan(&files).map(|plan| plan.name), expected, "{expr}");
+    }
+}

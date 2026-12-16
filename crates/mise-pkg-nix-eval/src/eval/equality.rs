@@ -1,6 +1,6 @@
 use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH};
+use crate::parse::IdentifierOrder;
 use crate::{Error, Result};
-use std::collections::HashMap;
 
 impl<'a> Eval<'a> {
     fn equal_item(
@@ -8,7 +8,7 @@ impl<'a> Eval<'a> {
         left: Id,
         right: Id,
         depth: usize,
-        order: &HashMap<String, usize>,
+        order: &IdentifierOrder,
     ) -> Result<bool> {
         self.charge(32)?;
         let lhs = self.force(left, depth)?;
@@ -26,7 +26,7 @@ impl<'a> Eval<'a> {
         left: Head<'a>,
         right: Head<'a>,
         depth: usize,
-        order: &HashMap<String, usize>,
+        order: &IdentifierOrder,
     ) -> Result<bool> {
         if depth >= MAX_EVAL_DEPTH {
             return Err(Error::Limit);
@@ -87,14 +87,14 @@ impl<'a> Eval<'a> {
     fn comparison_order<'s>(
         &mut self,
         fields: &'s Fields<'a>,
-        order: &HashMap<String, usize>,
+        order: &IdentifierOrder,
     ) -> Result<Vec<(&'s str, Id)>> {
         let mut sorted = Vec::new();
         for (name, id) in fields {
             self.charge(64 + name.len())?;
             sorted.push((name.as_ref(), *id));
         }
-        sorted.sort_by_cached_key(|(name, _)| order.get(*name).copied().unwrap_or(usize::MAX));
+        sorted.sort_by_cached_key(|(name, _)| order.rank(name));
         Ok(sorted)
     }
 

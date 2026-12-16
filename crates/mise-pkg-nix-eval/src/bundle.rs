@@ -1,6 +1,6 @@
 use crate::parse::{self, Expr};
 use crate::{Error, Result};
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -17,7 +17,7 @@ struct Source<'a> {
 
 pub(crate) struct Bundle<'a> {
     files: BTreeMap<&'a str, Source<'a>>,
-    remaining_tokens: Cell<usize>,
+    state: parse::ParseState,
 }
 
 impl<'a> Bundle<'a> {
@@ -52,7 +52,7 @@ impl<'a> Bundle<'a> {
         }
         Ok(Self {
             files,
-            remaining_tokens: Cell::new(parse::MAX_TOKENS),
+            state: parse::ParseState::new(),
         })
     }
 
@@ -67,7 +67,7 @@ impl<'a> Bundle<'a> {
             .ok_or_else(|| Error::MissingSource(path.to_owned()))?;
         let expr = source
             .expr
-            .get_or_init(|| parse::parse_file(source.text, Some(name), &self.remaining_tokens))
+            .get_or_init(|| parse::parse_file(source.text, Some(name), &self.state))
             .as_ref()
             .map_err(Clone::clone)?;
         Ok((name, expr))

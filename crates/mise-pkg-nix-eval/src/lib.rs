@@ -19,7 +19,8 @@
 //! `builtins` as a scope only exposes supported names. For any other name
 //! the evaluator reports an unsupported built-in before probing outer sets.
 //!
-//! Set equality visits ordinary identifiers in order of first use. For names
+//! Set equality visits ordinary identifiers in order of first use across
+//! parsed files, including imports as they are demanded. For names
 //! known to Nix before parsing, quoted keys, or computed keys, evaluation order
 //! can differ when one field fails and another would decide the comparison.
 //! Nested comparisons treat lexical variable aliases as shared values. Nix
