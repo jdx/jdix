@@ -1,10 +1,55 @@
+# Caches for run.sh, stored in the branch-scoped mise-pkg registry. Saves skip
+# keys that already exist, so each key ends in the file whose change should
+# refresh it. A miss on that file falls back to the newest entry for the agent.
+#
+# Trust: these caches restore code that later jobs run (mise tools, the Rust
+# toolchain, mbx build outputs). Only rustup itself can be checked against a
+# pinned checksum. The registry policy restores only entries saved by the same
+# branch or by main, and fork builds are off, so writing an entry already takes
+# push access, which can run code in CI anyway. Caching them is a deliberate
+# speed trade-off; drop a cache here rather than weaken that policy.
 caches:
+  # Only downloaded crates and git sources. Cargo's config, credentials and
+  # installed binaries in CARGO_HOME are never restored.
+  - name: cargo
+    cache_key:
+      - cargo-v2
+      - agent: os
+      - agent: arch
+        fallback_limit: true
+      - checksum: Cargo.lock
+    target_paths:
+      - /tmp/mise-pkg-ci/cargo/registry/index
+      - /tmp/mise-pkg-ci/cargo/registry/cache
+      - /tmp/mise-pkg-ci/cargo/git/db
+  - name: mise
+    cache_key:
+      - mise-v1
+      - agent: os
+      - agent: arch
+        fallback_limit: true
+      - checksum: mise.lock
+    target_paths:
+      - /tmp/mise-pkg-ci/mise
+  # Lint and test compile different artifacts, so each step keeps its own.
+  # Results only apply to the compiler that built them, so a new rustc starts
+  # a new entry. run.sh sets CI_RUSTC_COMMIT before restoring this cache.
   - name: mbx
     cache_key:
-      - "mbx-v1"
-      - agent: "os"
-      - agent: "arch"
+      - mbx-v4
+      - agent: step
+      - env: CI_RUSTC_COMMIT
+      - agent: os
+      - agent: arch
         fallback_limit: true
-      - checksum: "Cargo.lock"
+      - checksum: Cargo.lock
     target_paths:
-      - ".cache-mbx"
+      - /tmp/mise-pkg-ci/mbx
+  # Main builds replace it, so other branches restore the newest stable.
+  - name: rustup
+    cache_key:
+      - rustup-v1
+      - agent: os
+      - agent: arch
+    target_paths:
+      - /tmp/mise-pkg-ci/rustup

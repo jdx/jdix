@@ -30,16 +30,18 @@ Development is pre-1.0. Keep changes focused and testable. No external PRs.
 ## Development
 
 Use cargo fmt --all, cargo clippy --workspace --all-targets --all-features --locked
--- -D warnings, cargo test --workspace --locked and cargo-deny --workspace --locked check bans licenses sources.
+-- -D warnings, cargo test --workspace --locked and cargo-deny --workspace --locked check -D warnings
+bans licenses sources. Clippy and cargo-deny warnings fail CI.
 Run mise run advisories when changing dependencies or deny.toml.
 Use mise run ci for the combined checks. Use usage-rs for the internal CLI in
 crates/mise-pkg-cli and update mise-pkg.usage.kdl with mise run render. Keep CLI
 dependencies out of the library. Use Communiqué for GitHub release notes.
 Keep action SHAs pinned and regenerate .github/workflows/actions.lock with
 gh-actions-lock --no-narrow after changes to action references.
-Buildkite runs .buildkite/pipeline.yml and reports one final GitHub check.
-The hosted pipeline loads it with buildkite-agent pipeline upload. Keep both
-platform jobs in that file. GitHub Actions handles releases and daily audits.
+CI runs on Buildkite from .buildkite/pipeline.yml. Each step runs one mise task
+through .buildkite/run.sh, so add checks to the mise tasks rather than the
+pipeline. The pipeline's UI steps upload that file and report the build as the
+final GitHub check. GitHub Actions handles releases and daily advisory audits.
 No Clippy exclusions. Use conventional commits.
 Use separate codex/ branches and ready-for-review PRs against main. Monitor each PR
 through successful checks and address actionable review feedback. Follow jdx's
