@@ -1300,6 +1300,7 @@ version = "0.0.2"
 dependencies = [
  "hex",
  "memchr",
+ "mise-pkg-nix-eval",
  "mise-pkg-nix-runtime",
  "mise-pkg-relocate",
  "mise-pkg-store",

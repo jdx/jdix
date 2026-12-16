@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 mod graph;
+mod native;
 pub use graph::{BuildCache, BuildGraph};
+pub use native::{LockedFlake, StagedBuilder};
 
 const STORE: &str = "/nix/store/";
 
@@ -390,6 +392,7 @@ impl BuildPlan {
             isolated,
             directory,
             builder,
+            builder_sha256: None,
             args,
             env,
             inputs,

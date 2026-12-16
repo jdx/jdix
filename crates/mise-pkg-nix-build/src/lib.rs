@@ -1,9 +1,11 @@
-//! Execute a trusted, already evaluated Nix derivation in a private prefix.
+//! Build a trusted Nix package in a private prefix.
 //!
 //! The caller owns evaluation, verification, relocation (including scripts and
-//! symlinks) and publication. [BuildPlan::from_runtime] requires Linux
-//! Bubblewrap. [BuildPlan::from_json] relies on caller-provided isolation.
-//! Only execute trusted code. Neither mode provides resource limits.
+//! symlinks) and publication for pre-evaluated plans. [BuildPlan::from_locked_flake]
+//! evaluates a pinned, self-contained package in memory. Both that constructor
+//! and [BuildPlan::from_runtime] require Linux Bubblewrap.
+//! [BuildPlan::from_json] relies on caller-provided isolation.
+//! Only execute trusted code. The caller owns resource limits.
 //!
 //! [BuildGraph] schedules a v4 graph directly on Linux. Supply staged inputs from
 //! the same verified graph. Keep their entire closures immutable and live for
@@ -23,7 +25,7 @@ mod paths;
 mod runtime;
 mod sandbox;
 
-pub use derivation::{BuildCache, BuildGraph};
+pub use derivation::{BuildCache, BuildGraph, LockedFlake, StagedBuilder};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +86,7 @@ pub struct BuildPlan {
     isolated: bool,
     directory: PathBuf,
     builder: PathBuf,
+    builder_sha256: Option<[u8; 32]>,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     inputs: Vec<PathBuf>,
@@ -98,8 +101,8 @@ pub struct BuiltOutput {
 }
 
 impl BuildPlan {
-    /// SHA-256 over the executor and isolation policy, v4 document bytes,
-    /// physical store prefix and ordered private input bindings.
+    /// SHA-256 over the executor policy, private prefix, staged bindings and
+    /// the recipe for this input format (v4 derivation or pinned flake).
     pub fn recipe_id(&self) -> &str {
         &self.id
     }
@@ -117,6 +120,9 @@ impl BuildPlan {
     /// An existing directory (including an interrupted build) is never reused
     /// or deleted. Only publish the returned artifact after success.
     pub fn execute_trusted(self) -> Result<BuiltOutput, BuildError> {
+        if let Some(expected) = self.builder_sha256 {
+            self.verify_builder(expected)?;
+        }
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));
