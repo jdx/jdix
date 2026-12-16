@@ -1,5 +1,5 @@
 use mise_pkg_core::PackageEnvironment;
-use mise_pkg_env::activation;
+use mise_pkg_env::{activation, from_output_roots};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -34,10 +34,7 @@ fn probe(command: &mut Command, package: PackageEnvironment) -> Option<Output> {
 
 #[test]
 fn pkg_config_finds_scoped_fixture() {
-    let package = PackageEnvironment {
-        pkg_config_dirs: vec![fixture("pkgconfig")],
-        ..Default::default()
-    };
+    let package = from_output_roots([fixture("prefix")]).unwrap();
     if let Some(output) = probe(
         Command::new("pkg-config").args(["--modversion", "fixture-native"]),
         package,
@@ -48,10 +45,7 @@ fn pkg_config_finds_scoped_fixture() {
 
 #[test]
 fn cmake_finds_scoped_config() {
-    let package = PackageEnvironment {
-        cmake_prefixes: vec![fixture("prefix")],
-        ..Default::default()
-    };
+    let package = from_output_roots([fixture("prefix")]).unwrap();
     probe(
         Command::new("cmake")
             .arg("-P")

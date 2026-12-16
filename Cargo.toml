@@ -23,3 +23,14 @@ include = ["src/**", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
 
 [dependencies]
 mise-pkg-core.workspace = true
+
+[dev-dependencies]
+serde_json = "1"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+getrandom = "0.4"
+mise-pkg-store = { version = "=0.0.1", path = "crates/mise-pkg-store" }
+mise-pkg-relocate = { version = "=0.0.1", path = "crates/mise-pkg-relocate" }
+rustix = { version = "1", features = ["fs", "process"] }
+tempfile = "3"
+thiserror = "2"

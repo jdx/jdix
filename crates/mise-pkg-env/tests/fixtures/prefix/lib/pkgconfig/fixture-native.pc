@@ -1,4 +1,4 @@
-prefix=${pcfiledir}/../prefix
+prefix=${pcfiledir}/../..
 exec_prefix=${prefix}
 libdir=${prefix}/lib
 includedir=${prefix}/include

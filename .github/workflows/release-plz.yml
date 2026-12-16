@@ -80,6 +80,7 @@ jobs:
       pull-requests: read
     outputs:
       tag: ${{ steps.root.outputs.tag }}
+      prerelease: ${{ steps.root.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,6 +113,10 @@ jobs:
           fi
           [[ "$tag" == "$expected" ]]
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # A dash in build metadata alone does not indicate a prerelease.
+          if [[ "${tag%%+*}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
 
   enhance-release:
     name: Enhance release notes
@@ -196,3 +201,28 @@ jobs:
           fi
           # A concurrent creation can only cause this command to fail.
           gh release create "$TAG" --verify-tag "${args[@]}"
+
+  comment-release-fixes:
+    name: Comment on shipped fixes
+    needs: [release, publish-notes]
+    # The release above is created with GITHUB_TOKEN, which emits no release
+    # event, so call the shared workflow here. It rejects prereleases.
+    if: >-
+      !cancelled() && needs.publish-notes.result == 'success' &&
+      needs.release.outputs.prerelease != 'true'
+    # The group comment-release-fixes.yml uses, so a manual run for the same tag
+    # cannot post the same comments at the same time.
+    concurrency:
+      group: comment release fixes-${{ needs.release.outputs.tag }}
+      cancel-in-progress: false
+      # A later manual run must not replace this one while it is pending.
+      queue: max
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      discussions: write
+    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      marker_prefix: mise-pkg-fixed-in

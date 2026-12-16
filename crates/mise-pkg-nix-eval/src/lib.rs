@@ -2,9 +2,17 @@
 //!
 //! Supports recursive let bindings, plain and recursive attribute sets, static
 //! attribute paths, lexical functions (single names and required set fields,
-//! optionally with `...`), conditionals, `throw`, and integer/string addition.
+//! optionally with `...`), conditionals, `throw`, integer/string addition,
+//! double-quoted string interpolation, lists, `++`, `builtins.length` and
+//! `builtins.elemAt`. Interpolated expressions must produce plain strings.
 //! The language is intentionally incomplete. In particular there are no imports,
-//! paths, derivations, lists, string interpolation, or access to host state.
+//! paths, store operations or access to host state. See [plan_locked_package]
+//! for the restricted form of derivation inspection.
+//!
+//! Sources are limited to 1 MiB and 131,072 tokens. Parsing, evaluation and
+//! conversion enforce nesting limits. Evaluation charges work per invocation,
+//! including list expansion and string copies. Exceeding a limit returns
+//! [Error::Limit]. These checks do not enforce a deadline or process isolation.
 //!
 //! Semantics follow the published Nix language reference on
 //! [syntax](https://nix.dev/manual/nix/2.35/language/syntax.html),
@@ -14,6 +22,9 @@
 
 mod eval;
 mod parse;
+mod plan;
+
+pub use plan::{PackagePlan, plan_locked_package};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,6 +36,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     String(String),
+    List(Vec<Value>),
     Attrs(BTreeMap<String, Value>),
 }
 
@@ -41,6 +53,9 @@ pub enum Error {
     Missing(String),
     Unexpected(String),
     Type(&'static str),
+    Index(i64),
+    InvalidLock,
+    InvalidPackage(&'static str),
     Overflow,
     Throw(String),
     Recursion,
@@ -57,6 +72,11 @@ impl fmt::Display for Error {
             Self::Missing(name) => write!(f, "missing attribute {name:?}"),
             Self::Unexpected(name) => write!(f, "unexpected argument {name:?}"),
             Self::Type(expected) => write!(f, "expected {expected}"),
+            Self::Index(n) => write!(f, "list index {n} out of bounds"),
+            Self::InvalidLock => {
+                f.write_str("expected a version 7 flake lock with only the root node")
+            }
+            Self::InvalidPackage(reason) => write!(f, "invalid package: {reason}"),
             Self::Overflow => f.write_str("integer overflow"),
             Self::Throw(message) => f.write_str(message),
             Self::Recursion => f.write_str("infinite recursion"),

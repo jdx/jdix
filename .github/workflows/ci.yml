@@ -24,6 +24,17 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --workspace --locked
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        if: runner.os == 'Linux'
+        with:
+          min_version: 2026.12.0
+          install_args: bats
+          cache: false
+        env:
+          MISE_LOCKED: "1"
+      # cargo test already built the CLI and its example fixture generator.
+      - run: bats test
+        if: runner.os == 'Linux'
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -31,17 +42,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Compare the PR merge commit to its base for the advisory check.
+          fetch-depth: 2
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
-          command-arguments: licenses
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           min_version: 2026.12.0
-          install_args: jactionlint
+          install_args: jactionlint cargo-deny
           cache: false
         env:
           MISE_LOCKED: "1"
       - run: jactionlint
+      - run: mise x cargo-deny -- cargo-deny --workspace --locked check bans licenses sources
+      # RustSec updates independently. Audit main daily and dependency changes in CI.
+      - name: Check advisories for dependency changes
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+            git diff --quiet HEAD^1 HEAD -- Cargo.lock ':(glob)**/Cargo.toml' deny.toml; then
+            exit 0
+          fi
+          mise x cargo-deny -- cargo-deny --workspace --locked check advisories
+
+  final:
+    name: final
+    if: ${{ !cancelled() }}
+    permissions: {}
+    needs: [test, lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Check job results
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+        run: |
+          echo "test=$TEST_RESULT lint=$LINT_RESULT"
+          [[ "$TEST_RESULT" == success && "$LINT_RESULT" == success ]]

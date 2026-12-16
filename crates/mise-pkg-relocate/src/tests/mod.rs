@@ -1,3 +1,4 @@
+mod compact;
 mod support;
 
 use crate::{Report, StoreObject, TRANSFORM_VERSION, binary, paths::Paths, relocate};
@@ -8,10 +9,16 @@ use std::path::{Path, PathBuf};
 use tempfile::{Builder, TempDir};
 
 fn private() -> TempDir {
+    private_prefix(25) // Fits the original 26-byte hash for every jq object.
+}
+
+fn private_prefix(len: usize) -> TempDir {
+    let parent = Path::new("/tmp").canonicalize().unwrap();
     let dir = Builder::new()
         .prefix("r")
+        .rand_bytes(len - parent.as_os_str().len() - 2)
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
+        .tempdir_in(parent)
         .unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
@@ -45,10 +52,15 @@ fn input(root: &Path, object: &StoreObject) -> PathBuf {
 
 #[test]
 fn jq_closure_relocates_loader_text_and_links_without_mutating_sources() {
+    for len in [25, 50] {
+        check_jq_relocation(private_prefix(len));
+    }
+}
+
+fn check_jq_relocation(prefix: TempDir) {
     let objects = jq();
     let source = private();
     let output = private();
-    let prefix = private();
     for object in &objects {
         fs::create_dir(input(source.path(), object)).unwrap();
     }
@@ -75,6 +87,9 @@ fn jq_closure_relocates_loader_text_and_links_without_mutating_sources() {
     symlink("../jq", root.join("bin/relative")).unwrap();
     let first = relocate(source.path(), output.path(), prefix.path(), &objects).unwrap();
     assert_eq!(first.transform_version, TRANSFORM_VERSION);
+    if prefix.path().as_os_str().len() == 50 {
+        assert_eq!(first.objects[0].path, prefix.path().join("A"));
+    }
     assert_eq!(
         (
             first.elf_files_changed,
@@ -172,14 +187,14 @@ fn unsafe_roots_and_existing_destinations_are_rejected() {
     let source = private();
     let output = private();
     let root = output.path();
-    let attempt = |p| {
+    let attempt = |p: &Path| {
         relocate(source.path(), root, p, &objects)
             .unwrap_err()
             .kind()
     };
     assert_eq!(attempt(Path::new("/nix/store")), ErrorKind::InvalidData);
     assert_eq!(
-        attempt(Path::new("/a/very/long/user/owned/prefix/that/cannot/fit")),
+        attempt(Path::new(&format!("/{}", "x".repeat(50)))),
         ErrorKind::Unsupported
     );
     assert_eq!(
@@ -341,7 +356,7 @@ fn signs_a_real_macho_with_an_embedded_rpath() {
     use std::process::Command;
     let objects = jq();
     let source = private();
-    let output = private();
+    let output = private_prefix(50);
     let file = source.path().join("main.c");
     fs::write(&file, "int main(void) { return 0; }").unwrap();
     let binary = input(source.path(), &objects[0]);

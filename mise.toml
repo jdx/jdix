@@ -1,6 +1,8 @@
 min_version = "2026.12.0"
 
 [tools]
+bats = "1.14.0"
+cargo-deny = { version = "latest", lazy = true }
 communique = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 jactionlint = "latest"
@@ -18,18 +20,36 @@ description = "Regenerate the CLI spec"
 run = "cargo run --locked --quiet -p mise-pkg-cli -- usage > mise-pkg.usage.kdl"
 
 [tasks.test]
+description = "Run the Rust and Bats suites"
+# Cargo tests build both executables. Finish that build before Bats reads them.
+depends = ["test:cargo"]
+run = "bats test"
+
+[tasks."test:bats"]
+description = "Exercise the local CLI from Bash"
+run = [
+  "cargo build --locked -p mise-pkg-cli --bin mise-pkg --example bats_index",
+  "bats test",
+]
+
+[tasks."test:cargo"]
+description = "Run the Rust workspace tests"
 run = "cargo test --workspace --all-features --locked"
 
 [tasks.lint]
 run = [
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
-  "cargo deny check licenses",
+  "mise x cargo-deny -- cargo-deny --workspace --locked check bans licenses sources",
   "jactionlint",
 ]
 
 [tasks.lint-fix]
 run = "cargo fmt --all"
+
+[tasks.advisories]
+description = "Check the locked workspace against RustSec"
+run = "mise x cargo-deny -- cargo-deny --workspace --locked check advisories"
 
 [tasks.ci]
 depends = ["lint", "test"]

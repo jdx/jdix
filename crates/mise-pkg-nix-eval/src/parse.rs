@@ -11,6 +11,9 @@ pub(crate) enum Param {
 pub(crate) enum Expr {
     Int(i64),
     String(String),
+    Interpolate(Vec<Expr>),
+    List(Vec<Expr>),
+    Concat(Vec<Expr>),
     Var(String),
     Let(Bindings, Box<Expr>),
     Set { recursive: bool, fields: Bindings },
@@ -40,7 +43,13 @@ struct Token<'a> {
 fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
     let mut tokens = Vec::new();
     let mut rest = source;
+    // Each open interpolation tracks its own unmatched expression braces.
+    // String segments include their delimiters, so offsets stay source-relative.
+    let mut interpolations = Vec::<usize>::new();
     while !rest.is_empty() {
+        if tokens.len() >= 131_072 {
+            return Err(Error::Limit);
+        }
         let offset = source.len() - rest.len();
         let bytes = rest.as_bytes();
         let len = match bytes[0] {
@@ -85,7 +94,22 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
                 }
                 n
             }
-            b'"' => {
+            b'{' => {
+                if let Some(level) = interpolations.last_mut() {
+                    *level += 1;
+                }
+                1
+            }
+            b'}' if interpolations.last() != Some(&0) => {
+                if let Some(level) = interpolations.last_mut() {
+                    *level -= 1;
+                }
+                1
+            }
+            b'"' | b'}' => {
+                if bytes[0] == b'}' {
+                    interpolations.pop();
+                }
                 let mut chars = rest[1..].char_indices().peekable();
                 loop {
                     match chars.next() {
@@ -96,8 +120,12 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
                         Some((_, '$')) if chars.peek().is_some_and(|(_, c)| *c == '$') => {
                             chars.next();
                         }
-                        Some((_, '$')) if chars.peek().is_some_and(|(_, c)| *c == '{') => {
-                            return Err(Error::Unsupported("string interpolation"));
+                        Some((i, '$')) if chars.peek().is_some_and(|(_, c)| *c == '{') => {
+                            if interpolations.len() >= 64 {
+                                return Err(Error::Limit);
+                            }
+                            interpolations.push(0);
+                            break i + 3;
                         }
                         None => {
                             return Err(Error::Syntax {
@@ -114,9 +142,8 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
                 return Err(Error::Unsupported("paths"));
             }
             b'=' if rest.starts_with("==") => return Err(Error::Unsupported("equality")),
-            b'+' if rest.starts_with("++") => return Err(Error::Unsupported("list concatenation")),
-            b'{' | b'}' | b'(' | b')' | b'.' | b',' | b':' | b'=' | b';' | b'+' => 1,
-            b'[' | b']' => return Err(Error::Unsupported("lists")),
+            b'+' if rest.starts_with("++") => 2,
+            b'[' | b']' | b'(' | b')' | b'.' | b',' | b':' | b'=' | b';' | b'+' | b'-' => 1,
             b'\'' => return Err(Error::Unsupported("indented strings")),
             b'@' | b'?' => {
                 return Err(Error::Unsupported(
@@ -147,9 +174,9 @@ fn identifier(text: &str) -> bool {
     )
 }
 
-fn unquote(text: &str) -> Result<String> {
+fn unescape(text: &str) -> Result<String> {
     let mut result = String::new();
-    let mut chars = text[1..text.len() - 1].chars().peekable();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         result.push(if c == '\r' {
             chars.next_if_eq(&'\n');
@@ -243,13 +270,13 @@ impl<'a> Parser<'a> {
             let pattern = self.pattern()?;
             return Ok(Expr::Lambda(pattern, Box::new(self.expression(depth + 1)?)));
         }
-        let first = self.application(depth)?;
+        let first = self.concat(depth)?;
         if !self.eat("+") {
             return Ok(first);
         }
-        let mut terms = vec![first, self.application(depth)?];
+        let mut terms = vec![first, self.concat(depth)?];
         while self.eat("+") {
-            terms.push(self.application(depth)?);
+            terms.push(self.concat(depth)?);
         }
         Ok(Expr::Add(terms))
     }
@@ -277,13 +304,63 @@ impl<'a> Parser<'a> {
         Ok(Param::Fields { names, open })
     }
 
+    fn concat(&mut self, depth: usize) -> Result<Expr> {
+        let first = self.operand(depth)?;
+        if !self.eat("++") {
+            return Ok(first);
+        }
+        let mut terms = vec![first, self.operand(depth)?];
+        while self.eat("++") {
+            terms.push(self.operand(depth)?);
+        }
+        Ok(Expr::Concat(terms))
+    }
+
+    fn operand(&mut self, depth: usize) -> Result<Expr> {
+        if self.eat("-") {
+            if !self.peek(0).starts_with(|c: char| c.is_ascii_digit()) {
+                return Err(Error::Unsupported("non-literal negation"));
+            }
+            let n: i64 = self.take().parse().map_err(|_| Error::Overflow)?;
+            return Ok(Expr::Int(-n));
+        }
+        self.application(depth)
+    }
+
+    fn string(&mut self, depth: usize) -> Result<Expr> {
+        let mut parts = Vec::new();
+        loop {
+            let token = self.take();
+            let segment = &token[1..];
+            if let Some(text) = segment.strip_suffix('"') {
+                let tail = Expr::String(unescape(text)?);
+                if parts.is_empty() {
+                    return Ok(tail);
+                }
+                if !text.is_empty() {
+                    parts.push(tail);
+                }
+                return Ok(Expr::Interpolate(parts));
+            }
+            // The only other segment terminator is an interpolation opener.
+            let text = &segment[..segment.len() - 2];
+            if !text.is_empty() {
+                parts.push(Expr::String(unescape(text)?));
+            }
+            parts.push(self.expression(depth + 1)?);
+            if !self.peek(0).starts_with('}') || self.peek(0) == "}" {
+                return Err(self.syntax("closing interpolation brace"));
+            }
+        }
+    }
+
     fn application(&mut self, depth: usize) -> Result<Expr> {
         let first = self.selection(depth)?;
         let mut args = Vec::new();
         loop {
             let next = self.peek(0);
             if !identifier(next)
-                && !matches!(next, "rec" | "{" | "(")
+                && !matches!(next, "rec" | "{" | "(" | "[")
                 && !next.starts_with('"')
                 && !next.starts_with(|c: char| c.is_ascii_digit())
             {
@@ -299,7 +376,19 @@ impl<'a> Parser<'a> {
     }
 
     fn selection(&mut self, depth: usize) -> Result<Expr> {
+        if depth >= 64 {
+            return Err(Error::Limit);
+        }
         let value = match self.peek(0) {
+            "[" => {
+                self.take();
+                let mut items = Vec::new();
+                while !self.eat("]") {
+                    // An application or operator in a list needs parentheses.
+                    items.push(self.selection(depth + 1)?);
+                }
+                Expr::List(items)
+            }
             "(" => {
                 self.take();
                 let inner = self.expression(depth + 1)?;
@@ -316,7 +405,7 @@ impl<'a> Parser<'a> {
             }
             "with" | "assert" => return Err(Error::Unsupported("with or assert")),
             name if identifier(name) => Expr::Var(self.take().to_owned()),
-            text if text.starts_with('"') => Expr::String(unquote(self.take())?),
+            text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with(|c: char| c.is_ascii_digit()) => {
                 Expr::Int(self.take().parse().map_err(|_| Error::Overflow)?)
             }
@@ -340,7 +429,11 @@ impl<'a> Parser<'a> {
         if identifier(self.peek(0)) || self.peek(0) == "or" {
             Ok(self.take().to_owned())
         } else if self.peek(0).starts_with('"') {
-            unquote(self.take())
+            let text = self.take();
+            let literal = text[1..]
+                .strip_suffix('"')
+                .ok_or(Error::Unsupported("dynamic attributes"))?;
+            unescape(literal)
         } else {
             Err(self.syntax("attribute name"))
         }

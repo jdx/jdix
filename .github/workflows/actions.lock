@@ -3,10 +3,16 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/auto-merge-release.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/ci.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'embarkstudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa'
         - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
+    '.github/workflows/deny-advisories.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
+    '.github/workflows/comment-release-fixes.yml': []
+    '.github/workflows/link-discussions.yml': []
     '.github/workflows/release-plz.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
@@ -23,11 +29,6 @@ dependencies:
         commit: 'sha1-4d49f1d1ac88532b821c23d8f99c7ead3753d536'
         owner_id: 110581826
         repo_id: 321270638
-    'embarkstudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa':
-        ref: 'v2.1.5'
-        commit: 'sha1-bb119f768ea239e765aeaef5769558d4f21213aa'
-        owner_id: 44887257
-        repo_id: 228054692
     'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92':
         ref: 'v5.5.0'
         commit: 'sha1-7e2b3c3d1450331892809a84e22e30e3f52c1e92'

@@ -2,8 +2,44 @@
 
 A native package manager for [mise](https://mise.jdx.dev), in early development.
 
-Version 0.0.1 provides one Rust library function for looking up Nix binary
-cache metadata. Package installation and the CLI are still under development.
+On Linux and macOS, `mise_pkg::nix::install` installs an independently pinned
+Nix output from a binary cache without a system Nix installation. It verifies
+the closure, keeps the original objects in a private store and publishes a
+relocated copy in a single rename. The installer does not run package code.
+
+For example, use a trusted local cache and the pinned jq output for x86-64 Linux.
+Reserve an empty, short, stable directory with mode `0700` for the prefix.
+The store and prefix must have separate canonical paths under trusted parents.
+Keep exclusive access to both paths during installation. Use a user-owned
+prefix parent without group or world write access. The prefix filesystem
+must support directory locks, user extended attributes and exclusive rename
+(no replacement of an existing destination). Reserve names starting with
+`@` or `.mise-pkg-install-` for staging. A one-byte prefix uses the single
+`@` slot, so install one such prefix at a time per parent. After interruption,
+retry with the same empty prefix.
+
+```rust,no_run
+# #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+# fn example(cache: &std::path::Path, store: &std::path::Path, prefix: &std::path::Path)
+#     -> Result<(), mise_pkg::nix::InstallError> {
+use mise_pkg::nix::{Client, install};
+use std::fs::File;
+
+let root = "/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin";
+let report = install(&Client::default(), root, store, prefix, |key| {
+    File::open(cache.join(key))
+})?;
+let jq = report.objects[0].path.join("bin/jq");
+# Ok(())
+# }
+# fn main() {}
+```
+
+The caller authenticates the mapping from a package to its store path. Cache
+signatures authenticate the objects. Keep the installation report local
+because its paths and digests describe the transformed files.
+
+To derive just the cache metadata key for an output, use `narinfo_path`.
 
 ```rust
 let path = "/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin";

@@ -1,0 +1,87 @@
+name: deny-advisories
+on:
+  schedule:
+    - cron: "37 13 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: deny-advisories
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    if: github.repository == 'jdx/mise-pkg'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          min_version: 2026.12.0
+          install_args: cargo-deny
+          cache: false
+        env:
+          MISE_LOCKED: "1"
+      - timeout-minutes: 10
+        run: mise x cargo-deny -- cargo-deny --workspace --locked check advisories
+
+  notify:
+    needs: advisories
+    # A job timeout can report cancellation. Treat any interrupted audit as incomplete.
+    if: ${{ always() && contains(fromJSON('["failure", "cancelled"]'), needs.advisories.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+    steps:
+      - name: Open or update the tracking issue
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          title="cargo-deny: advisory check failed on main"
+          body="The [daily RustSec check]($RUN_URL) failed or was interrupted on main. Check the logs for affected dependencies or a failure to run the audit."
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --author 'app/github-actions' \
+            --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+            # A maintainer may have closed the issue between lookup and comment.
+            state=$(gh issue view "$number" --repo "$GITHUB_REPOSITORY" --json state --jq .state)
+            if [[ "$state" == OPEN ]]; then
+              exit 0
+            fi
+          fi
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+      - name: Email the failed run via Resend
+        if: ${{ always() }}
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RESEND_API_KEY" || -z "$NOTIFY_EMAIL" ]]; then
+            echo "::warning::Set RESEND_API_KEY and NOTIFY_EMAIL to enable email alerts"
+            exit 0
+          fi
+          payload=$(jq -n --arg to "$NOTIFY_EMAIL" --arg url "$RUN_URL" '{
+            from: "mise-pkg CI <mise@en.dev>",
+            to: [$to],
+            subject: "mise-pkg cargo-deny advisory check failed",
+            text: ("The RustSec check failed or was interrupted on main. Review the workflow run at " + $url)
+          }')
+          curl --fail --silent --show-error --output /dev/null \
+            --max-time 20 --retry 3 --retry-all-errors --retry-max-time 60 \
+            -H "Authorization: Bearer $RESEND_API_KEY" \
+            -H 'Content-Type: application/json' \
+            -H "Idempotency-Key: mise-pkg-deny-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            -d "$payload" https://api.resend.com/emails

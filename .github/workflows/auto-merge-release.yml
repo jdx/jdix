@@ -1,0 +1,105 @@
+name: auto-merge-release
+
+# Every day, merges release-plz's open release PR if the last release is about a
+# week old, something user-visible has landed since, and the PR's checks have
+# passed. Merging that PR is what starts the release job in
+# release-plz.yml, so this does nothing until that job is enabled: merging
+# earlier would bump the version without publishing it.
+
+on:
+  schedule:
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: auto-merge-release
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: >-
+      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      vars.RELEASE_PLZ_RELEASE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # `gh pr checks` reads each check run's workflow.
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Merge the release PR
+        env:
+          READ_TOKEN: ${{ github.token }}
+          # A merge made with GITHUB_TOKEN would not start release-plz.yml.
+          MERGE_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+            # 6.5 days rather than 7: a release tagged just after this run's
+            # time of day would otherwise wait until day eight.
+            latest_tag=$(git describe --tags --match 'v[0-9]*' --abbrev=0 || true)
+            if [ -n "$latest_tag" ]; then
+              tag_time=$(git for-each-ref --format='%(creatordate:unix)' "refs/tags/$latest_tag")
+              if [ $(($(date +%s) - tag_time)) -lt $((156 * 60 * 60)) ]; then
+                echo "Latest release ${latest_tag} is less than 6.5 days old"
+                exit 0
+              fi
+              # Docs, CI and chore commits do not change what anyone installs.
+              subjects=$(git log --format=%s "${latest_tag}..HEAD")
+              if ! grep -Eq '^(fix|feat)(\([^)]+\))?!?: ' <<<"$subjects"; then
+                echo "No fix or feat commits since ${latest_tag}"
+                exit 0
+              fi
+            else
+              echo "No release tag yet; allowing the first release"
+            fi
+          else
+            echo "Manual dispatch; skipping release cadence guards"
+          fi
+
+          # Require a branch in this repository, so a fork branch with the same
+          # name can never be what gets merged.
+          pr=$(GH_TOKEN="$READ_TOKEN" gh pr list -R "$GITHUB_REPOSITORY" --base main --state open --limit 100 \
+            --json number,headRefName,headRefOid,headRepositoryOwner,title,body,updatedAt \
+            --jq '[.[]
+              | select(.headRefName | startswith("release-plz-"))
+              | select(.headRepositoryOwner.login == "jdx")
+              | select(.title | test("^chore(\\([^)]+\\))?: release( |$)"))]
+              | sort_by(.updatedAt) | last // empty')
+          if [ -z "$pr" ]; then
+            echo "No open release PR"
+            exit 0
+          fi
+          number=$(jq -r .number <<<"$pr")
+          head=$(jq -r .headRefOid <<<"$pr")
+          # An empty body means release-plz is still writing the PR.
+          if ! jq -e '.body | test("\\S")' <<<"$pr" >/dev/null; then
+            echo "PR #${number} has an empty body; leaving it for the next run"
+            exit 0
+          fi
+          # main has no required checks, so `gh pr merge` alone would not wait.
+          # Read the buckets rather than the exit status, which does not
+          # treat a cancelled check as a failure. No checks at all is an error.
+          if ! checks=$(GH_TOKEN="$READ_TOKEN" gh pr checks "$number" -R "$GITHUB_REPOSITORY" \
+            --json name,bucket); then
+            echo "::warning::could not read checks for PR #${number}; not merging"
+            exit 0
+          fi
+          if ! jq -e 'length > 0 and all(.bucket == "pass" or .bucket == "skipping")' <<<"$checks" >/dev/null; then
+            jq -r '.[] | "\(.bucket)\t\(.name)"' <<<"$checks"
+            echo "::warning::PR #${number} has checks that have not passed; not merging"
+            exit 0
+          fi
+          GH_TOKEN="$MERGE_TOKEN" gh pr merge "$number" -R "$GITHUB_REPOSITORY" --squash --match-head-commit "$head"
