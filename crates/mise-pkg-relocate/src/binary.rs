@@ -1,6 +1,6 @@
 use crate::{Report, invalid, paths::Paths, unsupported};
 use object::read::elf::{Dyn, FileHeader, ProgramHeader};
-use object::read::macho::{LoadCommandVariant, MachHeader};
+use object::read::macho::{FatArch, LoadCommandVariant, MachHeader, MachOFatFile};
 use object::{LittleEndian, elf, macho};
 use std::io;
 use std::path::Path;
@@ -13,8 +13,11 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
     if bytes.starts_with(b"\x7fELF") {
         check_elf(bytes)?;
         report.elf_files_changed += 1;
-    } else if bytes.starts_with(b"\xcf\xfa\xed\xfe") {
-        check_macho(bytes).map_err(|e| invalid(e.to_string()))?;
+    } else if matches!(
+        magic(bytes),
+        Some(macho::MH_CIGAM_64 | macho::FAT_MAGIC | macho::FAT_MAGIC_64)
+    ) {
+        check_macho(bytes)?;
         return Ok(true);
     } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
         report.text_files_changed += 1;
@@ -88,7 +91,79 @@ struct Entitlements<'a> {
     der: Option<&'a [u8]>,
 }
 
-fn check_macho(bytes: &[u8]) -> object::read::Result<Entitlements<'_>> {
+#[derive(Eq, PartialEq)]
+struct Slice<'a> {
+    cpu: macho::CpuType,
+    subtype: macho::CpuSubtype,
+    filetype: macho::FileType,
+    entitlements: Entitlements<'a>,
+}
+
+fn magic(bytes: &[u8]) -> Option<u32> {
+    bytes.first_chunk().copied().map(u32::from_be_bytes)
+}
+
+fn check_macho(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
+    match magic(bytes) {
+        Some(macho::FAT_MAGIC) => check_universal::<macho::FatArch32>(bytes),
+        Some(macho::FAT_MAGIC_64) => check_universal::<macho::FatArch64>(bytes),
+        _ => Ok(vec![
+            check_slice(bytes).map_err(|e| invalid(e.to_string()))?,
+        ]),
+    }
+}
+
+// A universal file has a big-endian directory of independent Mach-O images.
+// Load commands and signature offsets are relative to their own slice. Bound
+// each parser to that slice and compare signing metadata in CPU order because
+// codesign can move or resize the images.
+fn check_universal<A: FatArch>(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
+    // Java classes share FAT_MAGIC. Avoid treating unrelated files or
+    // unsupported slice counts as malformed two-architecture binaries.
+    if bytes.get(4..8) != Some(&2_u32.to_be_bytes()) {
+        return Err(unsupported("expected a two-slice universal Mach-O"));
+    }
+    let fat = MachOFatFile::<A>::parse(bytes).map_err(|e| invalid(e.to_string()))?;
+    let mut arches = [&fat.arches()[0], &fat.arches()[1]];
+    arches.sort_by_key(|arch| arch.file_range().0);
+    let mut end = (size_of::<macho::FatHeader>() + size_of_val(fat.arches())) as u64;
+    let mut slices = Vec::with_capacity(2);
+    for arch in arches {
+        let (offset, size) = arch.file_range();
+        if offset < end || offset.trailing_zeros() < arch.align() {
+            return Err(invalid("overlapping or misaligned Mach-O slice"));
+        }
+        end = offset
+            .checked_add(size)
+            .ok_or_else(|| invalid("Mach-O slice range overflow"))?;
+        let data = arch.data(bytes).map_err(|e| invalid(e.to_string()))?;
+        let slice = check_slice(data).map_err(|e| invalid(e.to_string()))?;
+        if (slice.cpu, slice.subtype) != (arch.cputype(), arch.cpusubtype()) {
+            return Err(invalid(
+                "Mach-O slice CPU does not match its directory entry",
+            ));
+        }
+        slices.push(slice);
+    }
+    if slices[0].cpu == macho::CPU_TYPE_ARM64 {
+        slices.reverse();
+    }
+    if slices[0].cpu != macho::CPU_TYPE_X86_64 || slices[1].cpu != macho::CPU_TYPE_ARM64 {
+        return Err(unsupported("expected arm64 and x86_64 Mach-O slices"));
+    }
+    if slices[0].filetype != slices[1].filetype {
+        return Err(invalid("inconsistent universal Mach-O file types"));
+    }
+    if !matches!(
+        slices[0].filetype,
+        macho::MH_EXECUTE | macho::MH_DYLIB | macho::MH_BUNDLE
+    ) {
+        return Err(unsupported("expected a loadable universal Mach-O image"));
+    }
+    Ok(slices)
+}
+
+fn check_slice(bytes: &[u8]) -> object::read::Result<Slice<'_>> {
     let mut entitlements = Entitlements::default();
     let header = macho::MachHeader64::<LittleEndian>::parse(bytes, 0)?;
     for command in header.load_commands(LittleEndian, bytes, 0)? {
@@ -112,7 +187,12 @@ fn check_macho(bytes: &[u8]) -> object::read::Result<Entitlements<'_>> {
         };
         command.string(LittleEndian, field)?;
     }
-    Ok(entitlements)
+    Ok(Slice {
+        cpu: header.cputype(LittleEndian),
+        subtype: header.cpusubtype(LittleEndian),
+        filetype: header.filetype(LittleEndian),
+        entitlements,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -122,12 +202,18 @@ pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
     // Compare against the original file: the rewrite invalidates its signature
     // and could itself have changed a path embedded in the entitlements.
     let original = fs::read(input)?;
-    let before = check_macho(&original).map_err(|e| invalid(e.to_string()))?;
+    let before = check_macho(&original)?;
     let mut sign = vec!["--force", "--sign", "-", "--timestamp=none"];
-    if before != Entitlements::default() {
+    if before
+        .iter()
+        .any(|s| s.entitlements != Entitlements::default())
+    {
         sign.push("--preserve-metadata=entitlements");
     }
-    for args in [sign.as_slice(), &["--verify", "--strict"]] {
+    for args in [
+        sign.as_slice(),
+        &["--verify", "--strict", "--all-architectures"],
+    ] {
         let result = Command::new("/usr/bin/codesign")
             .env_clear()
             .args(args)
@@ -142,10 +228,10 @@ pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
         }
     }
     let signed = fs::read(path)?;
-    let after = check_macho(&signed).map_err(|e| invalid(e.to_string()))?;
+    let after = check_macho(&signed)?;
     if before != after {
         return Err(invalid(format!(
-            "codesign changed entitlements for {}",
+            "codesign changed Mach-O slices or entitlements for {}",
             path.display()
         )));
     }
