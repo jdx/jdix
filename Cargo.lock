@@ -141,6 +141,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mise-pkg-brew"
+version = "0.0.1"
+dependencies = [
+ "mise-pkg-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mise-pkg-core"
 version = "0.0.1"
 dependencies = [
