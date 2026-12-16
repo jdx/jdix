@@ -74,7 +74,7 @@ impl BuildPlan {
         let bindings = validate_staged(store, [input])?;
         let executable = input.path.join(relative);
         let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
-            "mise-pkg-native-flake-bwrap-v1",
+            "mise-pkg-native-flake-bwrap-v2",
             flake.source_sha256,
             flake.lock_sha256,
             flake.package,
@@ -91,6 +91,7 @@ impl BuildPlan {
             ("builder".into(), executable.to_str().unwrap().into()),
             ("name".into(), package.name),
             ("system".into(), package.system),
+            ("outputs".into(), "out".into()),
             ("out".into(), directory.join("out").to_str().unwrap().into()),
         ]);
         let plan = Self {

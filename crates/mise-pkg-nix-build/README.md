@@ -23,7 +23,7 @@ let plan = BuildPlan::from_locked_flake(&flake, &store, &builder)?;
 let output = plan.execute_trusted()?;
 ```
 
-Planning checks the file pins, selects the package, and checks the builder's path and digest. Only the explicit execution call starts the builder. It rechecks the executable and requires Bubblewrap. The private recipe ID includes both file pins, the package selection and evaluated attributes, the builder digest, staging receipt and store location.
+Planning checks the file pins, selects the package, and checks the builder's path and digest. Only the explicit execution call starts the builder. It rechecks the executable and requires Bubblewrap. The builder receives `outputs=out` and `out` points to the final private output path. The private recipe ID includes both file pins, the package selection and evaluated attributes, the builder digest, staging receipt and store location.
 
 The offline test uses a trusted static shell supplied via `MISE_PKG_TEST_STATIC_SH`. It checks the sandbox environment and writes `42` to the private output.
 

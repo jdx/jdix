@@ -10,6 +10,7 @@
         test ! -e /bin/sh
         test ! -e /nix/store
         test \"$HOME\" = /homeless-shelter
+        test \"$outputs\" = out
         answer=$((40 + 2))
         printf '%s\\n' \"$answer\" > \"$out\"
       " ];
