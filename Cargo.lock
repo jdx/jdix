@@ -1101,7 +1101,14 @@ dependencies = [
 name = "mise-pkg"
 version = "0.0.1"
 dependencies = [
+ "getrandom",
  "mise-pkg-core",
+ "mise-pkg-relocate",
+ "mise-pkg-store",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

@@ -1,6 +1,9 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod nix;
+
 pub use mise_pkg_core::{
     Availability, PackageEnvironment, PackageRequest, Provider, Selection, select_group,
 };
