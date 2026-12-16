@@ -36,7 +36,7 @@ caches:
   # a new entry. run.sh sets CI_RUSTC_COMMIT before restoring this cache.
   - name: mbx
     cache_key:
-      - mbx-v3
+      - mbx-v4
       - agent: step
       - env: CI_RUSTC_COMMIT
       - agent: os

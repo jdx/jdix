@@ -6,6 +6,10 @@ ci_dir=/tmp/mise-pkg-ci
 export CARGO_HOME="$ci_dir/cargo"
 export MISE_DATA_DIR="$ci_dir/mise"
 export MBX_CACHE_DIR="$ci_dir/mbx"
+# Hosted agents check out under /buildkite/builds/<agent name>/ (Linux) or a
+# per-agent folder (macOS), and the agent changes every job. rustc discards
+# incremental state from another path, so storing it only grows the cache.
+export MBX_SHARED_INCREMENTAL=0
 export MISE_LOCKED=1 MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
 # Read only this repository's mise config, not any the image or user provides.
 export MISE_CONFIG_DIR="$ci_dir/config" MISE_GLOBAL_CONFIG_FILE="$ci_dir/config/config.toml"
