@@ -1,0 +1,13 @@
+[workspace]
+release_always = false
+semver_check = false
+git_tag_enable = false
+git_release_enable = false
+# The crates inherit one version from [workspace.package] in Cargo.toml.
+# Publish each crate, and create one tag and GitHub release per workspace version.
+
+[[package]]
+name = "mise-pkg"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
