@@ -45,3 +45,19 @@ jobs:
         env:
           MISE_LOCKED: "1"
       - run: jactionlint
+
+  final:
+    name: final
+    if: ${{ !cancelled() }}
+    permissions: {}
+    needs: [test, lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Check job results
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+        run: |
+          echo "test=$TEST_RESULT lint=$LINT_RESULT"
+          [[ "$TEST_RESULT" == success && "$LINT_RESULT" == success ]]
