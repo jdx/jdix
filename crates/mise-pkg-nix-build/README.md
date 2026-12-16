@@ -10,7 +10,7 @@ Only run code you trust. The caller remains responsible for time and resource li
 
 ## Build a self-contained locked flake on Linux
 
-`BuildPlan::from_locked_flake` evaluates one package with the native evaluator. It reads the supplied strings in memory and never invokes Nix. The v7 lock must contain just the empty root. Pin both files independently because the lock does not authenticate the root source. The supported package has `name`, the host `system`, an approved `builder` and optional string `args`. Additional derivation attributes, external flake inputs and literal `/nix/store/` references in arguments are unsupported.
+`BuildPlan::from_locked_flake` evaluates one package with the native evaluator. It reads the supplied strings in memory and never invokes Nix. The v7 lock must contain just the empty root. Pin both files independently because the lock does not authenticate the root source. The supported package has `name`, the host `system`, an approved `builder` and an optional `args` list. Each outer item becomes one argument. Strings, integers, booleans, null and nested lists are supported. For example, `[ 42 true false null [ "a" "b" ] ]` becomes `["42", "1", "", "", "a b"]`. Additional derivation attributes, external flake inputs and literal `/nix/store/` references in arguments are unsupported.
 
 Supply the original executable path and a trusted SHA-256 digest of the relocated executable. Use `StagedInput::from_relocation(Input::Source(store_name), original_store_path, &report)` with the bare object name, its full original store path and its verified closure. Only this source object and its closure are mounted as inputs. The caller authenticates that mapping and keeps the private store exclusively held and immutable throughout the build.
 
@@ -25,7 +25,29 @@ let output = plan.execute_trusted()?;
 
 Planning checks the file pins, selects the package, and checks the builder's path and digest. Only the explicit execution call starts the builder. It rechecks the executable and requires Bubblewrap. The builder receives `outputs=out` and `out` points to the final private output path. The private recipe ID includes both file pins, the package selection and evaluated attributes, the builder digest, staging receipt and store location.
 
-The offline test uses a trusted static shell supplied via `MISE_PKG_TEST_STATIC_SH`. It checks the sandbox environment and writes `42` to the private output.
+### Include local imports
+
+For a flake that uses `import ./package.nix`, supply a `BTreeMap<String, String>` containing both `flake.nix` and `package.nix`. Imports resolve inside that virtual tree. The evaluator never searches the host filesystem. The builder receives the same approved staged inputs as above. The source map is never mounted.
+
+```rust
+use mise_pkg_nix_build::{BuildPlan, LockedFlakeBundle};
+
+let bundle = LockedFlakeBundle {
+    sources: &files,
+    sources_sha256: trusted_bundle_pin,
+    lock,
+    lock_sha256,
+    package: "default",
+};
+let plan = BuildPlan::from_locked_flake_bundle(&bundle, &store, &builder)?;
+let output = plan.execute_trusted()?;
+```
+
+Produce `trusted_bundle_pin` with `LockedFlakeBundle::digest(&files)` when the complete source tree is trusted. Authenticate that pin and the SHA-256 of the separate lock before accepting files from another source. Every file contributes to the recipe identity, even if evaluation skips it. Supply at most 128 files with canonical relative names up to 512 bytes each, 1 MiB of source text in total and a separate lock of at most 16 KiB.
+
+To reproduce the digest, hash the bytes `mise-pkg-nix-source-bundle-v1` followed by a zero byte and the file count. In ascending path order, append each path and then its exact contents, prefixing each field with its UTF-8 byte length. Encode the count and all lengths as unsigned 64-bit big-endian integers. Use SHA-256 throughout.
+
+The offline tests use a trusted static shell supplied via `MISE_PKG_TEST_STATIC_SH`. The two-file test builds `42`, rejects an edited import under the original pin, then builds `43` after explicitly pinning the changed fixture.
 
 ```sh
 cargo test --offline --locked -p mise-pkg-nix-build --test native -- --include-ignored

@@ -6,6 +6,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+mod bundle;
+pub use bundle::LockedFlakeBundle;
+
+struct NativeIdentity<'a> {
+    policy: &'static str,
+    source_sha256: [u8; 32],
+    lock_sha256: [u8; 32],
+    package: &'a str,
+}
+
 /// Self-contained root files and a single package selection. Supply SHA-256
 /// pins from a trusted source. A v7 lock alone does not pin the root flake.
 pub struct LockedFlake<'a> {
@@ -46,13 +56,28 @@ impl BuildPlan {
         {
             return Err(Invalid("flake source or lock digest mismatch".into()));
         }
+        let identity = NativeIdentity {
+            policy: "mise-pkg-native-flake-bwrap-v2",
+            source_sha256: flake.source_sha256,
+            lock_sha256: flake.lock_sha256,
+            package: flake.package,
+        };
         let package = mise_pkg_nix_eval::plan_locked_package(
             flake.source,
             flake.lock,
             &host_system(),
             flake.package,
-        )
-        .map_err(|err| match err {
+        );
+        Self::prepare_native(identity, package, store, builder)
+    }
+
+    fn prepare_native(
+        identity: NativeIdentity<'_>,
+        evaluated: Result<mise_pkg_nix_eval::PackagePlan, mise_pkg_nix_eval::Error>,
+        store: &Path,
+        builder: &StagedBuilder<'_>,
+    ) -> Result<Self, BuildError> {
+        let package = evaluated.map_err(|err| match err {
             mise_pkg_nix_eval::Error::Unsupported(feature) => Unsupported(feature.into()),
             other => Invalid(format!("native package evaluation: {other}")),
         })?;
@@ -78,10 +103,10 @@ impl BuildPlan {
         let bindings = validate_staged(store, [input])?;
         let executable = input.path.join(relative);
         let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
-            "mise-pkg-native-flake-bwrap-v2",
-            flake.source_sha256,
-            flake.lock_sha256,
-            flake.package,
+            identity.policy,
+            identity.source_sha256,
+            identity.lock_sha256,
+            identity.package,
             &package.system,
             &package.name,
             &package.builder,

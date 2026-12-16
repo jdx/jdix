@@ -2,8 +2,8 @@
 //!
 //! The caller owns evaluation, verification, relocation (including scripts and
 //! symlinks) and publication for pre-evaluated plans. [BuildPlan::from_locked_flake]
-//! evaluates a pinned, self-contained package in memory. Both that constructor
-//! and [BuildPlan::from_runtime] require Linux Bubblewrap.
+//! and [BuildPlan::from_locked_flake_bundle] evaluate pinned inputs in memory.
+//! These constructors and [BuildPlan::from_runtime] require Linux Bubblewrap.
 //! [BuildPlan::from_json] relies on caller-provided isolation.
 //! Only execute trusted code. The caller owns resource limits.
 //!
@@ -25,7 +25,7 @@ mod paths;
 mod runtime;
 mod sandbox;
 
-pub use derivation::{BuildCache, BuildGraph, LockedFlake, StagedBuilder};
+pub use derivation::{BuildCache, BuildGraph, LockedFlake, LockedFlakeBundle, StagedBuilder};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
