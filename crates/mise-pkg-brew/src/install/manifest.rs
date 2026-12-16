@@ -24,6 +24,7 @@ fn component(s: &str) -> bool {
 
 pub(super) fn verify(
     bottle: &Bottle,
+    manifest_sha256: &str,
     manifest: &[u8],
     archive: &[u8],
     glibc: (u32, u32),
@@ -41,7 +42,7 @@ pub(super) fn verify(
         return Err(invalid("oversized bottle input"));
     }
     let digest = hex::encode(Sha256::digest(archive));
-    if bottle.manifest_sha256.as_ref() != Some(&hex::encode(Sha256::digest(manifest)))
+    if manifest_sha256 != hex::encode(Sha256::digest(manifest))
         || bottle.sha256 != digest
         || bottle.url
             != format!(

@@ -25,10 +25,6 @@ fn pinned_zlib() {
         bottle.sha256,
         "b3eb31f74b7bdd08a084eef995399d27553b97f9639aa59eb525c402db67becc"
     );
-    assert_eq!(
-        bottle.manifest_sha256.as_deref(),
-        Some("09d7fd0d1f76273a83caad182c3021f5f30fb8818f0a3c5134e829939555c232")
-    );
     let parent = tempfile::Builder::new()
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir()
@@ -36,6 +32,7 @@ fn pinned_zlib() {
     let prefix = parent.path().join("private");
     let installed = bottle
         .install_linux_x86_64(
+            "09d7fd0d1f76273a83caad182c3021f5f30fb8818f0a3c5134e829939555c232",
             &fs::read(fixtures.join("manifest.json")).unwrap(),
             &fs::read(fixtures.join("zlib.bottle.tar.gz")).unwrap(),
             (2, 39),

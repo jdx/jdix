@@ -2,8 +2,7 @@ use super::{elf, manifest::Tab};
 use crate::invalid;
 use flate2::bufread::GzDecoder;
 use std::collections::HashSet;
-use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::symlink;
 use std::path::{Component, Path};
 use tar::EntryType;
@@ -72,7 +71,7 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
         for part in directory {
             current.push(part);
             if directories.insert(current.clone()) {
-                fs::create_dir(&current)?;
+                super::private_dir(&current)?;
             }
         }
         match kind {
@@ -89,7 +88,7 @@ pub(super) fn extract(cellar: &Path, keg: &Path, archive: &[u8], mut tab: Tab) -
                 has_pc |= relative.parent() == Some(Path::new("lib/pkgconfig"))
                     && name.ends_with(".pc")
                     && !data.is_empty();
-                fs::File::create_new(&output)?.write_all(&content)?;
+                super::write_private(&output, &content)?;
                 files.insert(output);
             }
             EntryType::Symlink if size == 0 && !relative.as_os_str().is_empty() => {

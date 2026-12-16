@@ -88,7 +88,7 @@ fn manifest(archive: &[u8], runtime_dependencies: &[&str], glibc: &str) -> Vec<u
     .unwrap()
 }
 
-fn bottle(archive: &[u8], manifest: &[u8]) -> Bottle {
+fn bottle(archive: &[u8]) -> Bottle {
     Bottle {
         name: "zlib".into(),
         version: "1.4".into(),
@@ -100,7 +100,6 @@ fn bottle(archive: &[u8], manifest: &[u8]) -> Bottle {
             sha256(archive)
         ),
         sha256: sha256(archive),
-        manifest_sha256: Some(sha256(manifest)),
         cellar: Cellar::Any,
         dependencies: vec![],
     }
@@ -118,13 +117,35 @@ fn installs_verified_bottle_into_private_prefix_and_reports_environment() {
     let prefix = secure_prefix(dir.path());
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
-    let bottle = bottle(&archive, &manifest);
+    let bottle = bottle(&archive);
 
     let installed = bottle
-        .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
         .unwrap();
     assert_eq!(installed.prefix, prefix);
     let opt = prefix.join("opt/zlib");
+    use std::os::unix::fs::PermissionsExt;
+    for (path, mode) in [
+        (dir.path().join(".mise-pkg-brew.lock"), 0o600),
+        (prefix.clone(), 0o700),
+        (opt.join("include"), 0o700),
+        (opt.join("include/zlib.h"), 0o600),
+    ] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
+    // A second call must be able to reopen the lock.
+    bottle
+        .install_linux_x86_64(
+            &sha256(&manifest),
+            &manifest,
+            &archive,
+            (2, 39),
+            &dir.path().join("other"),
+        )
+        .unwrap();
     assert_eq!(
         fs::read_link(opt.join("lib/libalias.a")).unwrap(),
         Path::new("libz.a")
@@ -151,6 +172,20 @@ fn installs_verified_bottle_into_private_prefix_and_reports_environment() {
 }
 
 #[test]
+fn refuses_an_existing_empty_prefix() {
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(dir.path());
+    fs::create_dir(&prefix).unwrap();
+    let archive = archive("libz.a");
+    let manifest = manifest(&archive, &[], "2.39");
+    let err = bottle(&archive)
+        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_dir(&prefix).unwrap().count(), 0);
+}
+
+#[test]
 fn refuses_existing_prefix_without_touching_it() {
     let dir = tempdir().unwrap();
     let prefix = secure_prefix(dir.path());
@@ -158,10 +193,10 @@ fn refuses_existing_prefix_without_touching_it() {
     fs::write(prefix.join("keep"), b"existing").unwrap();
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
-    let bottle = bottle(&archive, &manifest);
+    let bottle = bottle(&archive);
     assert!(
         bottle
-            .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
             .is_err()
     );
     assert_eq!(fs::read(prefix.join("keep")).unwrap(), b"existing");
@@ -174,12 +209,18 @@ fn rejects_tampered_manifest_and_archive() {
     let prefix = secure_prefix(dir.path());
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
-    let bottle = bottle(&archive, &manifest);
+    let bottle = bottle(&archive);
     let mut tampered_manifest = manifest.clone();
     tampered_manifest.push(b' ');
     assert!(
         bottle
-            .install_linux_x86_64(&tampered_manifest, &archive, (2, 39), &prefix)
+            .install_linux_x86_64(
+                &sha256(&manifest),
+                &tampered_manifest,
+                &archive,
+                (2, 39),
+                &prefix
+            )
             .is_err()
     );
     assert!(!prefix.exists());
@@ -188,7 +229,13 @@ fn rejects_tampered_manifest_and_archive() {
     tampered_archive[4] ^= 1;
     assert!(
         bottle
-            .install_linux_x86_64(&manifest, &tampered_archive, (2, 39), &prefix)
+            .install_linux_x86_64(
+                &sha256(&manifest),
+                &manifest,
+                &tampered_archive,
+                (2, 39),
+                &prefix
+            )
             .is_err()
     );
     assert!(!prefix.exists());
@@ -200,10 +247,10 @@ fn rejects_untrusted_symlink_target() {
     let prefix = secure_prefix(dir.path());
     let archive = archive("../../../../outside");
     let manifest = manifest(&archive, &[], "2.39");
-    let bottle = bottle(&archive, &manifest);
+    let bottle = bottle(&archive);
     assert!(
         bottle
-            .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
             .is_err()
     );
     assert!(!prefix.exists());
@@ -215,10 +262,10 @@ fn rejects_bottle_for_newer_glibc() {
     let prefix = secure_prefix(dir.path());
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
-    let bottle = bottle(&archive, &manifest);
+    let bottle = bottle(&archive);
     assert!(
         bottle
-            .install_linux_x86_64(&manifest, &archive, (2, 38), &prefix)
+            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 38), &prefix)
             .is_err()
     );
     assert!(!prefix.exists());
@@ -230,10 +277,10 @@ fn rejects_unplanned_runtime_dependencies() {
     let prefix = secure_prefix(dir.path());
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &["openssl@3"], "2.39");
-    let bottle = bottle(&archive, &manifest);
+    let bottle = bottle(&archive);
     assert!(
         bottle
-            .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
             .is_err()
     );
     assert!(!prefix.exists());
@@ -248,9 +295,9 @@ fn verifies_oci_binding_even_when_both_inputs_match_their_pins() {
         serde_json::from_slice(&manifest(&archive, &[], "2.39")).unwrap();
     index["manifests"][0]["annotations"]["sh.brew.bottle.digest"] = "a".repeat(64).into();
     let manifest = serde_json::to_vec(&index).unwrap();
-    let bottle = bottle(&archive, &manifest);
+    let bottle = bottle(&archive);
     let err = bottle
-        .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
         .unwrap_err();
     assert!(err.to_string().contains("OCI bottle"));
     assert!(!prefix.exists());
@@ -267,10 +314,10 @@ fn rejects_wrong_keg_and_trailing_gzip_data_without_leaving_a_stage() {
     trailing.extend_from_slice(&wrong);
     for archive in [wrong, trailing] {
         let manifest = manifest(&archive, &[], "2.39");
-        let bottle = bottle(&archive, &manifest);
+        let bottle = bottle(&archive);
         assert!(
             bottle
-                .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+                .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
                 .is_err()
         );
         let remaining: Vec<_> = fs::read_dir(dir.path())
@@ -287,12 +334,12 @@ fn rejects_ambiguous_discovery_paths_before_publication() {
     let prefix = secure_prefix(dir.path());
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
-    let bottle = bottle(&archive, &manifest);
+    let bottle = bottle(&archive);
     for name in ["one:two", "one;two"] {
         let path = prefix.with_file_name(name);
         assert!(
             bottle
-                .install_linux_x86_64(&manifest, &archive, (2, 39), &path)
+                .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &path)
                 .is_err()
         );
         assert!(!path.exists());
@@ -307,8 +354,13 @@ fn case_distinct_directories_are_preserved_or_rejected() {
     let insensitive = dir.path().join("PROBE").exists();
     let archive = archive_with_extra("libz.a", Some("zlib/1.4/Include/other.h"));
     let manifest = manifest(&archive, &[], "2.39");
-    let result =
-        bottle(&archive, &manifest).install_linux_x86_64(&manifest, &archive, (2, 39), &prefix);
+    let result = bottle(&archive).install_linux_x86_64(
+        &sha256(&manifest),
+        &manifest,
+        &archive,
+        (2, 39),
+        &prefix,
+    );
     if insensitive {
         assert!(result.is_err());
         assert!(!prefix.exists());
@@ -320,9 +372,11 @@ fn case_distinct_directories_are_preserved_or_rejected() {
 }
 
 #[test]
-fn retry_reclaims_only_marked_stages() {
+fn retry_reclaims_empty_and_marked_stages() {
     let dir = tempdir().unwrap();
     let prefix = secure_prefix(dir.path());
+    let empty = dir.path().join(".mise-pkg-brew-stage-1111111111111111");
+    fs::create_dir(&empty).unwrap();
     let interrupted = dir.path().join(".mise-pkg-brew-stage-0123456789abcdef");
     fs::create_dir_all(interrupted.join("payload/Cellar")).unwrap();
     fs::write(interrupted.join(".mise-pkg-brew-owner"), "0123456789abcdef").unwrap();
@@ -331,9 +385,10 @@ fn retry_reclaims_only_marked_stages() {
     fs::write(unrelated.join("keep"), "data").unwrap();
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
-    bottle(&archive, &manifest)
-        .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+    bottle(&archive)
+        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
         .unwrap();
+    assert!(!empty.exists());
     assert!(!interrupted.exists());
     assert!(unrelated.join("keep").is_file());
 }
@@ -348,8 +403,8 @@ fn refuses_a_symlink_in_place_of_the_lock() {
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
     assert!(
-        bottle(&archive, &manifest)
-            .install_linux_x86_64(&manifest, &archive, (2, 39), &prefix)
+        bottle(&archive)
+            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
             .is_err()
     );
     assert!(!prefix.exists());

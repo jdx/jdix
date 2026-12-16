@@ -2,8 +2,8 @@ use crate::{Bottle, invalid};
 use mise_pkg_core::PackageEnvironment;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::fs;
-use std::io;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 mod archive;
@@ -39,6 +39,7 @@ fn lock_parent(parent: &Path) -> io::Result<fs::File> {
     if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw() {
         return Err(invalid("expected a private lock file"));
     }
+    lock.set_permissions(fs::Permissions::from_mode(0o600))?;
     lock.lock()?;
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
@@ -59,6 +60,14 @@ fn lock_parent(parent: &Path) -> io::Result<fs::File> {
             && fs::read(marker)? == suffix
         {
             cleanup(&entry.path())?;
+        } else {
+            // A crash can leave an empty directory before marker creation
+            // or after marker removal. Never recurse without a valid marker.
+            match fs::remove_dir(entry.path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(lock)
@@ -74,6 +83,23 @@ fn cleanup(stage: &Path) -> io::Result<()> {
     }
     fs::remove_file(stage.join(MARKER))?;
     fs::remove_dir(stage)
+}
+
+// Creation modes are filtered by umask, even for the owner's bits.
+// Set exact private modes before reopening or publishing anything.
+fn private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(data)
 }
 
 struct Stage(PathBuf);
@@ -98,8 +124,8 @@ pub struct Installed {
 
 impl Bottle {
     /// Install a dependency-free x86-64 Linux development library from a trusted
-    /// plan or lock. Supply the raw OCI image index and gzipped tarball. Both
-    /// must match their pinned SHA-256 before extraction.
+    /// plan. Supply the raw OCI image index, its independently trusted SHA-256
+    /// from the lock, and the gzipped tarball. Both digests must match before extraction.
     ///
     /// The caller specifies the target's glibc (major, minor) and guarantees a
     /// Core 2 or newer CPU. Cross-staging does not inspect the build host.
@@ -119,12 +145,13 @@ impl Bottle {
     /// contain absolute paths outside this prefix.
     pub fn install_linux_x86_64(
         &self,
+        manifest_sha256: &str,
         manifest: &[u8],
         archive: &[u8],
         glibc: (u32, u32),
         prefix: &Path,
     ) -> io::Result<Installed> {
-        let tab = manifest::verify(self, manifest, archive, glibc)?;
+        let tab = manifest::verify(self, manifest_sha256, manifest, archive, glibc)?;
         let parent = prefix
             .parent()
             .filter(|_| prefix.is_absolute() && prefix.file_name().is_some())
@@ -152,17 +179,18 @@ impl Bottle {
             .prefix(STAGE)
             .rand_bytes(16)
             .tempdir_in(parent)?;
+        fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
         let suffix = &stage.path().file_name().unwrap().as_encoded_bytes()[STAGE.len()..];
-        fs::write(stage.path().join(MARKER), suffix)?;
+        write_private(&stage.path().join(MARKER), suffix)?;
         let stage = Stage(stage.keep());
         let payload = stage.0.join("payload");
-        fs::create_dir(&payload)?;
+        private_dir(&payload)?;
         let cellar = payload.join("Cellar");
-        fs::create_dir(&cellar)?;
+        private_dir(&cellar)?;
         let keg = Path::new(&self.name).join(&self.version);
         archive::extract(&cellar, &keg, archive, tab)?;
         let opt = payload.join("opt");
-        fs::create_dir(&opt)?;
+        private_dir(&opt)?;
         symlink(Path::new("../Cellar").join(&keg), opt.join(&self.name))?;
 
         let path = prefix.join("opt").join(&self.name);

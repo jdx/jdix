@@ -32,8 +32,6 @@ pub struct Bottle {
     pub tag: String,
     pub url: String,
     pub sha256: String,
-    /// SHA-256 of the OCI image index. Required for installation.
-    pub manifest_sha256: Option<String>,
     pub cellar: Cellar,
     /// Canonical direct runtime dependencies, in declaration order.
     pub dependencies: Vec<String>,
@@ -219,7 +217,6 @@ impl Formula {
             tag: tag.into(),
             url: file.url.clone(),
             sha256: digest.clone(),
-            manifest_sha256: stable.manifest_sha256.clone(),
             cellar,
             dependencies: vec![],
         })

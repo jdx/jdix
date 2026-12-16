@@ -45,6 +45,9 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
             | elf::DT_CONFIG => {
                 return Err(invalid("unsupported ELF loader directive"));
             }
+            elf::DT_FLAGS_1 if entry.val(LE) & elf::DF_1_PIE.0 != 0 => {
+                return Err(invalid("ELF executables are unsupported"));
+            }
             elf::DT_FLAGS_1 if entry.val(LE) & elf::DF_1_NODEFLIB.0 != 0 => {
                 return Err(invalid("ELF disables system library lookup"));
             }
@@ -65,22 +68,27 @@ pub(super) fn relocate(bytes: &mut [u8]) -> io::Result<()> {
         .filter(|p| p.p_type(LE) == elf::PT_LOAD)
         .find_map(|p| p.data_range(LE, &*bytes, addr, size).ok().flatten())
         .ok_or_else(|| invalid("invalid dynamic string table"))?;
+    // A string may share a suffix with any number of other entries. Validate
+    // termination in O(1) per offset and only scan the single search path.
+    let last_nul = strings.iter().rposition(|&b| b == 0);
     let mut search = None;
     for (index, entry) in entries.iter().enumerate().filter(|(_, d)| d.is_string(LE)) {
-        let tail = strings
-            .get(entry.val(LE) as usize..)
-            .ok_or_else(|| invalid("invalid dynamic string"))?;
-        let value = std::ffi::CStr::from_bytes_until_nul(tail)
-            .map_err(|_| invalid("unterminated dynamic string"))?
-            .to_bytes();
+        let offset = entry.val(LE) as usize;
+        if last_nul.is_none_or(|last| offset > last) {
+            return Err(invalid("invalid dynamic string"));
+        }
+        let tail = &strings[offset..];
         match entry.tag(LE) {
-            elf::DT_NEEDED if value != b"libc.so.6" => {
+            elf::DT_NEEDED if !tail.starts_with(b"libc.so.6\0") => {
                 return Err(invalid("unexpected ELF dependency"));
             }
             elf::DT_RPATH | elf::DT_RUNPATH => {
-                if search.is_some() || !value.starts_with(b"@@HOMEBREW_PREFIX@@/") {
+                if search.is_some() || !tail.starts_with(b"@@HOMEBREW_PREFIX@@/") {
                     return Err(invalid("unsupported ELF search path"));
                 }
+                let value = std::ffi::CStr::from_bytes_until_nul(tail)
+                    .map_err(|_| invalid("unterminated dynamic string"))?
+                    .to_bytes();
                 let offset = tail.as_ptr() as usize - bytes.as_ptr() as usize;
                 search = Some((index, offset..offset + value.len()));
             }
@@ -184,6 +192,23 @@ mod tests {
             assert!(relocate(&mut data).is_err());
             assert_eq!(data, original);
         }
+    }
+
+    #[test]
+    fn rejects_static_pie_without_an_interpreter() {
+        let mut data = shared_object();
+        data[208..216].copy_from_slice(&(elf::DT_FLAGS_1.0 as u64).to_le_bytes());
+        data[216..224].copy_from_slice(&elf::DF_1_PIE.0.to_le_bytes());
+        let original = data.clone();
+        assert!(relocate(&mut data).is_err());
+        assert_eq!(data, original);
+    }
+
+    #[test]
+    fn rejects_unterminated_shared_strings() {
+        let mut data = shared_object();
+        *data.last_mut().unwrap() = b'x';
+        assert!(relocate(&mut data).is_err());
     }
 
     #[test]
