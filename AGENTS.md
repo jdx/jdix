@@ -42,3 +42,8 @@ Use separate codex/ branches and ready-for-review PRs against main. Monitor each
 through successful checks and address actionable review feedback. Follow jdx's
 AI disclosure rules for GitHub content. Coordinate Cargo.lock conflicts through the
 integration lead. No releases from subsystem branches.
+
+<!-- entire-agent:begin -->
+Read .entire/agent-guide.md for this repository's workflow, source inspection, and verification guidance.
+@.entire/agent-guide.md
+<!-- entire-agent:end -->
