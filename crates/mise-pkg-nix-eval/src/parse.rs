@@ -1,6 +1,7 @@
+mod lexer;
 mod strings;
 
-use self::strings::Quote;
+use self::lexer::{Token, identifier, tokenize};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -88,133 +89,6 @@ pub(crate) fn parse(source: &str) -> Result<Expr> {
     let expr = parser.expression(0)?;
     parser.expect("", "end of expression")?;
     Ok(expr)
-}
-
-struct Token<'a> {
-    text: &'a str,
-    offset: usize,
-}
-
-fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
-    let mut tokens = Vec::new();
-    let mut rest = source;
-    // Each open interpolation tracks its own unmatched expression braces.
-    // String segments include their delimiters, so offsets stay source-relative.
-    let mut interpolations = Vec::<(Quote, usize)>::new();
-    while !rest.is_empty() {
-        if tokens.len() >= 131_072 {
-            return Err(Error::Limit);
-        }
-        let offset = source.len() - rest.len();
-        let bytes = rest.as_bytes();
-        let len = match bytes[0] {
-            b' ' | b'\t' | b'\r' | b'\n' => {
-                rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
-                continue;
-            }
-            b'#' => {
-                rest = rest.split_once(['\r', '\n']).map_or("", |(_, after)| after);
-                continue;
-            }
-            b'/' if rest.starts_with("/*") => {
-                rest = rest[2..]
-                    .split_once("*/")
-                    .ok_or(Error::Syntax {
-                        offset,
-                        expected: "closing */",
-                    })?
-                    .1;
-                continue;
-            }
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                let len = bytes
-                    .iter()
-                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'\''))
-                    .count();
-                // An unquoted URI such as x:x takes precedence over a lambda.
-                if bytes.get(len) == Some(&b':')
-                    && !rest[..len].contains(['_', '\''])
-                    && bytes.get(len + 1).is_some_and(|b| {
-                        b.is_ascii_alphanumeric() || b"!$%&'*+,-./:=?@_~".contains(b)
-                    })
-                {
-                    return Err(Error::Unsupported("unquoted URI"));
-                }
-                len
-            }
-            b'0'..=b'9' => {
-                let n = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-                if matches!(bytes.get(n), Some(b'.' | b'e' | b'E')) {
-                    return Err(Error::Unsupported("floating-point numbers"));
-                }
-                n
-            }
-            b'$' if !rest.starts_with("${") => return Err(Error::Unsupported("bare dollar")),
-            b'{' | b'$' => {
-                if let Some((_, level)) = interpolations.last_mut() {
-                    *level += 1;
-                }
-                if bytes[0] == b'$' { 2 } else { 1 }
-            }
-            b'}' if !matches!(interpolations.last(), Some((_, 0))) => {
-                if let Some((_, level)) = interpolations.last_mut() {
-                    *level -= 1;
-                }
-                1
-            }
-            b'"' | b'\'' | b'}' => {
-                let (quote, start) = match bytes[0] {
-                    b'"' => (Quote::Double, 1),
-                    b'\'' if rest.starts_with("''") => (Quote::Indented, 2),
-                    b'\'' => {
-                        return Err(Error::Syntax {
-                            offset,
-                            expected: "opening ''",
-                        });
-                    }
-                    // A zero brace count resumes the enclosing string.
-                    _ => (interpolations.pop().unwrap().0, 1),
-                };
-                let (len, interpolated) = quote.segment(&rest[start..], offset)?;
-                if interpolated {
-                    if interpolations.len() >= 64 {
-                        return Err(Error::Limit);
-                    }
-                    interpolations.push((quote, 0));
-                }
-                start + len
-            }
-            b'.' if rest.starts_with("...") => 3,
-            b'.' if rest.starts_with("./") || rest.starts_with("../") => {
-                return Err(Error::Unsupported("paths"));
-            }
-            b'=' if rest.starts_with("==") => 2,
-            b'!' if rest.starts_with("!=") => 2,
-            b'+' if rest.starts_with("++") => 2,
-            b'/' if rest.starts_with("//") => 2,
-            b'?' | b'@' => 1,
-            b'[' | b']' | b'(' | b')' | b'.' | b',' | b':' | b'=' | b';' | b'+' | b'-' => 1,
-            _ => return Err(Error::Unsupported("token outside the supported grammar")),
-        };
-        let (text, after) = rest.split_at(len);
-        tokens.push(Token { text, offset });
-        rest = after;
-    }
-    tokens.push(Token {
-        text: "",
-        offset: source.len(),
-    });
-    Ok(tokens)
-}
-
-fn identifier(text: &str) -> bool {
-    matches!(
-        text.as_bytes().first(),
-        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
-    ) && !matches!(
-        text,
-        "let" | "in" | "rec" | "if" | "then" | "else" | "with" | "assert" | "inherit" | "or"
-    )
 }
 
 struct Parser<'a> {
