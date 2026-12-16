@@ -54,20 +54,33 @@ fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<(
         Expr::Lambda(param, body) => {
             scopes.push(match param {
                 Param::Name(name) => [name.as_str()].into(),
-                Param::Fields { names, .. } => names.iter().map(String::as_str).collect(),
+                Param::Fields { names, .. } => names.keys().map(String::as_str).collect(),
             });
+            if let Param::Fields { names, .. } = param {
+                for default in names.values().flatten() {
+                    validate(default, scopes)?;
+                }
+            }
             validate(body, scopes)?;
             scopes.pop();
         }
-        Expr::Select(set, path) => {
+        Expr::Select {
+            set,
+            path,
+            fallback,
+        } => {
             validate(set, scopes)?;
             for name in path {
                 if let Name::Dynamic(key) = name {
                     validate(key, scopes)?;
                 }
             }
+            if let Some(default) = fallback {
+                validate(default, scopes)?;
+            }
         }
         Expr::Call(_, terms)
+        | Expr::Update(terms)
         | Expr::Add(terms)
         | Expr::List(terms)
         | Expr::Concat(terms)
@@ -197,6 +210,11 @@ impl<'a> Eval<'a> {
         Ok(())
     }
 
+    // Account for copying a field and comparing keys along the insertion path.
+    fn charge_insert(&mut self, name: &str, count: usize) -> Result<()> {
+        self.charge(128 + name.len() * (2 + (count + 1).ilog2() as usize))
+    }
+
     // Charge before each comparison, including repeated long common prefixes.
     fn lookup(&mut self, mut fields: &[(Cow<'_, str>, Id)], name: &str) -> Result<Option<Id>> {
         while !fields.is_empty() {
@@ -281,8 +299,7 @@ impl<'a> Eval<'a> {
                 Head::String(name) => name,
                 _ => return Err(Error::Type("string or null attribute name")),
             };
-            // Include the copy and comparisons along the insertion path.
-            self.charge(128 + name.len() * (2 + (all.len() + 1).ilog2() as usize))?;
+            self.charge_insert(&name, all.len())?;
             let id = self.push(Thunk::Pending(value, scope.clone()));
             if all.insert(Cow::Owned(name.to_string()), id).is_some() {
                 return Err(Error::Duplicate(name.to_string()));
@@ -292,25 +309,51 @@ impl<'a> Eval<'a> {
     }
 
     fn select(&mut self, set: Head<'a>, name: &str, depth: usize) -> Result<Head<'a>> {
+        self.try_select(&set, name, depth)?
+            .ok_or_else(|| match set {
+                Head::Set(_) => Error::Missing(name.to_owned()),
+                _ => Error::Type("attribute set"),
+            })
+    }
+
+    // Only failure to traverse the path permits a fallback. Forcing an existing
+    // field can itself fail with Missing or Type, which must propagate.
+    fn try_select(&mut self, set: &Head<'a>, name: &str, depth: usize) -> Result<Option<Head<'a>>> {
         self.charge(1 + name.len())?;
-        if matches!(set, Head::Builtins) {
-            return match name {
-                "length" => Ok(Head::Length),
-                "elemAt" => Ok(Head::ElemAt(None)),
-                "derivation" if self.planning => Ok(Head::Derivation),
+        match set {
+            Head::Builtins => match name {
+                "length" => Ok(Some(Head::Length)),
+                "elemAt" => Ok(Some(Head::ElemAt(None))),
+                "derivation" if self.planning => Ok(Some(Head::Derivation)),
                 _ => Err(Error::Unsupported("built-in")),
+            },
+            Head::Recipe(_) => Err(Error::Unsupported("derivation attribute selection")),
+            Head::Set(fields) => self
+                .lookup(fields, name)?
+                .map(|id| self.force(id, depth))
+                .transpose(),
+            _ => Ok(None),
+        }
+    }
+
+    fn update(&mut self, terms: &'a [Expr], env: &Env<'a>, depth: usize) -> Result<Head<'a>> {
+        // Nix evaluates the right operand first. Retain its field IDs on
+        // collisions without forcing values or rebuilding intermediate sets.
+        let mut merged = BTreeMap::new();
+        for term in terms.iter().rev() {
+            let fields = match self.evaluate(term, env, depth + 1)? {
+                Head::Set(fields) => fields,
+                Head::Builtins | Head::Recipe(_) => {
+                    return Err(Error::Unsupported("updating builtins or derivations"));
+                }
+                _ => return Err(Error::Type("attribute set operands for //")),
             };
+            for (name, id) in fields.iter() {
+                self.charge_insert(name, merged.len())?;
+                merged.entry(name.clone()).or_insert(*id);
+            }
         }
-        if matches!(set, Head::Recipe(_)) {
-            return Err(Error::Unsupported("derivation attribute selection"));
-        }
-        let Head::Set(fields) = set else {
-            return Err(Error::Type("attribute set"));
-        };
-        let id = self
-            .lookup(&fields, name)?
-            .ok_or_else(|| Error::Missing(name.to_owned()))?;
-        self.force(id, depth)
+        Ok(Head::Set(Rc::new(merged.into_iter().collect())))
     }
 
     fn apply(&mut self, func: Head<'a>, arg: Id, depth: usize) -> Result<Head<'a>> {
@@ -348,6 +391,18 @@ impl<'a> Eval<'a> {
             }
             _ => return Err(Error::Type("function")),
         };
+        let scope = self.bind_argument(param, arg, &env, depth)?;
+        self.evaluate(body, &scope, depth + 1)
+    }
+
+    fn bind_argument(
+        &mut self,
+        param: &'a Param,
+        arg: Id,
+        env: &Env<'a>,
+        depth: usize,
+    ) -> Result<Env<'a>> {
+        let mut defaults = Vec::new();
         let bindings = match param {
             Param::Name(name) => [(name.as_str().into(), arg)].into(),
             Param::Fields { names, open } => {
@@ -355,14 +410,23 @@ impl<'a> Eval<'a> {
                     return Err(Error::Type("attribute set argument"));
                 };
                 let mut bindings = Fields::new();
-                for name in names {
+                for (name, default) in names {
                     self.charge(64 + name.len())?;
-                    let id = self
-                        .lookup(&fields, name)?
-                        .ok_or_else(|| Error::Missing(name.clone()))?;
+                    let id = match self.lookup(&fields, name)? {
+                        Some(id) => id,
+                        None => {
+                            let expr = default
+                                .as_ref()
+                                .ok_or_else(|| Error::Missing(name.clone()))?;
+                            self.charge(128)?;
+                            let id = self.heap.len() + defaults.len();
+                            defaults.push(expr);
+                            id
+                        }
+                    };
                     bindings.push((name.as_str().into(), id));
                 }
-                if !open && fields.len() != names.len() {
+                if !open && fields.len() != names.len() - defaults.len() {
                     for (name, _) in fields.iter() {
                         if self.lookup(&bindings, name)?.is_none() {
                             return Err(Error::Unexpected(name.to_string()));
@@ -372,7 +436,15 @@ impl<'a> Eval<'a> {
                 bindings
             }
         };
-        self.evaluate(body, &env.extend(Rc::new(bindings)), depth + 1)
+        // Install all parameters before capturing the scope for defaults.
+        // A missing field can refer to any sibling, including a later default.
+        let scope = env.extend(Rc::new(bindings));
+        self.heap.extend(
+            defaults
+                .into_iter()
+                .map(|expr| Thunk::Pending(expr, scope.clone())),
+        );
+        Ok(scope)
     }
 
     fn evaluate(&mut self, expr: &'a Expr, env: &Env<'a>, depth: usize) -> Result<Head<'a>> {
@@ -413,17 +485,32 @@ impl<'a> Eval<'a> {
             Expr::Set { recursive, fields } => {
                 Ok(Head::Set(self.bind(fields, env, *recursive, depth)?))
             }
-            Expr::Select(set, path) => {
+            Expr::Update(terms) => self.update(terms, env, depth),
+            Expr::Select {
+                set,
+                path,
+                fallback,
+            } => {
                 let mut head = self.evaluate(set, env, depth + 1)?;
                 for name in path {
-                    head = match name {
-                        Name::Static(key) => self.select(head, key, depth)?,
+                    let computed;
+                    let key = match name {
+                        Name::Static(key) => key.as_str(),
                         Name::Dynamic(expr) => {
                             let Head::String(key) = self.evaluate(expr, env, depth + 1)? else {
                                 return Err(Error::Type("string attribute name"));
                             };
-                            self.select(head, &key, depth)?
+                            computed = key;
+                            &computed
                         }
+                    };
+                    head = if let Some(default) = fallback {
+                        let Some(value) = self.try_select(&head, key, depth)? else {
+                            return self.evaluate(default, env, depth + 1);
+                        };
+                        value
+                    } else {
+                        self.select(head, key, depth)?
                     };
                 }
                 Ok(head)

@@ -62,3 +62,23 @@ fn report_missing_outputs_inputs_and_paths_without_fallback() {
         );
     }
 }
+
+#[test]
+fn explicit_inputs_override_lazy_output_defaults() {
+    let source = r#"{
+        outputs = { config ? {}, name ? config.name or "local" }:
+          { package = { inherit name; } // (config.overrides or {}); };
+    }"#;
+    let path = ["package", "name"];
+    assert_eq!(
+        evaluate_output(source, &Default::default(), &path),
+        Ok(Value::String("local".into()))
+    );
+    let overrides = Value::Attrs([("name".into(), Value::String("custom".into()))].into());
+    let config = Value::Attrs([("overrides".into(), overrides)].into());
+    let inputs = [("config".into(), config)].into();
+    assert_eq!(
+        evaluate_output(source, &inputs, &path),
+        Ok(Value::String("custom".into()))
+    );
+}

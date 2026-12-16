@@ -112,7 +112,7 @@ fn check_flake(expr: &Expr) -> Result<()> {
                     && fields.sources.is_empty() => {}
             ("inputs", _) => return Err(Error::Unsupported("external flake inputs")),
             ("outputs", Expr::Lambda(Param::Fields { names, .. }, _))
-                if names.iter().any(|n| n != "self") =>
+                if names.keys().any(|n| n != "self") =>
             {
                 return Err(Error::Unsupported("implicit flake inputs"));
             }
