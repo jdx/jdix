@@ -1,4 +1,6 @@
 //! One-time Linux compatibility probe. See README.md for the measurement boundary.
+mod composition;
+
 use mise_pkg_nix_eval::{Value, evaluate, evaluate_output, plan_locked_package};
 use mise_pkg_nix_runtime::NixRuntime;
 use serde_json::{Value as Json, json};
@@ -47,6 +49,7 @@ enum Probe<'a> {
     Expression(&'a str),
     Output(&'a str),
     Package(&'a str),
+    Flake(&'a str),
 }
 
 impl Probe<'_> {
@@ -57,6 +60,7 @@ impl Probe<'_> {
                 r#"args = [ (builtins.toJSON ((({src}).outputs {{ release = "r1"; }}).chosen)) ];"#
             )),
             Self::Package(body) => flake(body),
+            Self::Flake(src) => (*src).to_owned(),
         }
     }
 
@@ -69,8 +73,10 @@ impl Probe<'_> {
                 &["chosen"],
             )
             .map(plain),
-            Self::Package(_) => plan_locked_package(source, LOCK, SYSTEM, "default")
-                .map(|plan| json!([plan.name, plan.system, plan.builder, plan.args])),
+            Self::Package(_) | Self::Flake(_) => {
+                plan_locked_package(source, LOCK, SYSTEM, "default")
+                    .map(|plan| json!([plan.name, plan.system, plan.builder, plan.args]))
+            }
         }
         .map_err(|e| e.to_string())
     }
@@ -96,7 +102,7 @@ impl Probe<'_> {
                     .ok_or_else(|| Error::other("missing reference argument"))?;
                 serde_json::from_str(encoded)?
             }
-            Self::Package(_) => {
+            Self::Package(_) | Self::Flake(_) => {
                 json!([plan["name"], plan["system"], plan["builder"], plan["args"]])
             }
         }))
@@ -138,10 +144,14 @@ fn compare(runtime: &NixRuntime, dir: &Path, name: &str, probe: Probe) -> io::Re
     let (reference, reference_ns) = median(REFERENCE_RUNS, || probe.reference(runtime, dir))
         .map_err(|e| Error::other(format!("{name}: {e}")))?;
     let (native, native_ns) = median(NATIVE_RUNS, || Ok(probe.native(&source)))?;
+    let outcome = status(&native, &reference);
+    if outcome == "value-mismatch" {
+        eprintln!("value-mismatch in {name}: native {native:?}, reference {reference:?}");
+    }
     println!(
         "{}",
         json!({
-            "case": name, "status": status(&native, &reference),
+            "case": name, "status": outcome,
             "native": native, "reference": reference,
             "native_ns": native_ns, "reference_ns": reference_ns
         })
@@ -149,22 +159,11 @@ fn compare(runtime: &NixRuntime, dir: &Path, name: &str, probe: Probe) -> io::Re
     Ok(())
 }
 
-fn main() -> io::Result<()> {
-    let archive = std::env::var_os("MISE_PKG_TEST_NIX_ARCHIVE").ok_or_else(|| {
-        Error::other("set MISE_PKG_TEST_NIX_ARCHIVE to a local official Linux Nix 2.36.0 tar.xz")
-    })?;
-    let root = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
-    let runtime = NixRuntime::provision_linux(&root.path().join("cache"), |_| File::open(archive))?;
-    let dir = root.path().join("source");
-    fs::create_dir(&dir)?;
-    fs::write(dir.join("flake.lock"), LOCK)?;
-
+fn baseline(runtime: &NixRuntime, dir: &Path) -> io::Result<()> {
     let expressions: BTreeMap<String, String> =
         serde_json::from_str(include_str!("expressions.json"))?;
     for (name, expr) in &expressions {
-        compare(&runtime, &dir, name, Probe::Expression(expr))?;
+        compare(runtime, dir, name, Probe::Expression(expr))?;
     }
     for (name, src) in [
         (
@@ -176,7 +175,7 @@ fn main() -> io::Result<()> {
             r#"{ outputs = inputs: rec { chosen = [ tag inputs.release ]; tag = "tool"; }; }"#,
         ),
     ] {
-        compare(&runtime, &dir, name, Probe::Output(src))?;
+        compare(runtime, dir, name, Probe::Output(src))?;
     }
     for (name, body) in [
         ("plan-default-args", ""),
@@ -189,8 +188,30 @@ fn main() -> io::Result<()> {
         ("plan-multiple-outputs", r#"outputs = [ "out" "doc" ];"#),
         ("plan-unused-name", UNBOUND),
     ] {
-        compare(&runtime, &dir, name, Probe::Package(body))?;
+        compare(runtime, dir, name, Probe::Package(body))?;
     }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let run = match (args.next().as_deref(), args.next()) {
+        (None | Some("baseline"), None) => baseline,
+        (Some("composition"), None) => composition::run,
+        _ => return Err(Error::other("usage: run.sh [baseline|composition]")),
+    };
+    let archive = std::env::var_os("MISE_PKG_TEST_NIX_ARCHIVE").ok_or_else(|| {
+        Error::other("set MISE_PKG_TEST_NIX_ARCHIVE to a local official Linux Nix 2.36.0 tar.xz")
+    })?;
+    let root = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let runtime = NixRuntime::provision_linux(&root.path().join("cache"), |_| File::open(archive))?;
+    let dir = root.path().join("source");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("flake.lock"), LOCK)?;
+
+    run(&runtime, &dir)?;
     root.close()
 }
 
