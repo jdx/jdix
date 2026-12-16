@@ -20,7 +20,7 @@ pub(crate) fn path_hash(path: &str) -> Option<&str> {
     .then_some(hash)
 }
 
-fn digest(hash: &str) -> bool {
+pub(super) fn digest(hash: &str) -> bool {
     hash.len() == 52
         && matches!(hash.as_bytes()[0], b'0' | b'1')
         && hash.bytes().all(|b| ALPHABET.contains(&b))
