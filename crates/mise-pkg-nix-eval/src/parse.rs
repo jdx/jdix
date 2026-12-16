@@ -1,5 +1,5 @@
 use crate::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(crate) enum Name {
     Static(String),
@@ -23,7 +23,10 @@ pub(crate) enum Binding {
 
 pub(crate) enum Param {
     Name(String),
-    Fields { names: BTreeSet<String>, open: bool },
+    Fields {
+        names: BTreeMap<String, Option<Expr>>,
+        open: bool,
+    },
 }
 
 pub(crate) enum Expr {
@@ -38,7 +41,12 @@ pub(crate) enum Expr {
         recursive: bool,
         fields: Box<Bindings>,
     },
-    Select(Box<Expr>, Vec<Name>),
+    Select {
+        set: Box<Expr>,
+        path: Vec<Name>,
+        fallback: Option<Box<Expr>>,
+    },
+    Update(Vec<Expr>),
     Lambda(Param, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     Add(Vec<Expr>),
@@ -165,13 +173,11 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
             }
             b'=' if rest.starts_with("==") => return Err(Error::Unsupported("equality")),
             b'+' if rest.starts_with("++") => 2,
+            b'/' if rest.starts_with("//") => 2,
+            b'?' => 1,
             b'[' | b']' | b'(' | b')' | b'.' | b',' | b':' | b'=' | b';' | b'+' | b'-' => 1,
             b'\'' => return Err(Error::Unsupported("indented strings")),
-            b'@' | b'?' => {
-                return Err(Error::Unsupported(
-                    "@ patterns, defaults or attribute tests",
-                ));
-            }
+            b'@' => return Err(Error::Unsupported("@ patterns")),
             _ => return Err(Error::Unsupported("token outside the supported grammar")),
         };
         let (text, after) = rest.split_at(len);
@@ -286,11 +292,23 @@ impl<'a> Parser<'a> {
         if self.peek(0) == "{"
             && (self.peek(1) == "..."
                 || (self.peek(1) == "}" && self.peek(2) == ":")
-                || (identifier(self.peek(1)) && matches!(self.peek(2), "," | "}")))
+                || (identifier(self.peek(1)) && matches!(self.peek(2), "," | "}" | "?")))
         {
-            let pattern = self.pattern()?;
+            let pattern = self.pattern(depth)?;
             return Ok(Expr::Lambda(pattern, Box::new(self.expression(depth + 1)?)));
         }
+        let first = self.add(depth)?;
+        if !self.eat("//") {
+            return Ok(first);
+        }
+        let mut terms = vec![first, self.add(depth)?];
+        while self.eat("//") {
+            terms.push(self.add(depth)?);
+        }
+        Ok(Expr::Update(terms))
+    }
+
+    fn add(&mut self, depth: usize) -> Result<Expr> {
         let first = self.concat(depth)?;
         if !self.eat("+") {
             return Ok(first);
@@ -302,9 +320,9 @@ impl<'a> Parser<'a> {
         Ok(Expr::Add(terms))
     }
 
-    fn pattern(&mut self) -> Result<Param> {
+    fn pattern(&mut self, depth: usize) -> Result<Param> {
         self.take();
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         let open = loop {
             if self.eat("...") {
                 break true;
@@ -313,7 +331,12 @@ impl<'a> Parser<'a> {
                 break false;
             }
             let name = self.take();
-            if !names.insert(name.to_owned()) {
+            let default = if self.eat("?") {
+                Some(self.expression(depth + 1)?)
+            } else {
+                None
+            };
+            if names.insert(name.to_owned(), default).is_some() {
                 return Err(Error::Duplicate(name.to_owned()));
             }
             if !self.eat(",") {
@@ -389,6 +412,9 @@ impl<'a> Parser<'a> {
             }
             args.push(self.selection(depth)?);
         }
+        if self.peek(0) == "?" {
+            return Err(Error::Unsupported("attribute tests"));
+        }
         if args.is_empty() {
             Ok(first)
         } else {
@@ -436,14 +462,21 @@ impl<'a> Parser<'a> {
         while self.eat(".") {
             path.push(self.name(depth)?);
         }
-        if self.peek(0) == "or" {
-            return Err(Error::Unsupported("selection defaults"));
-        }
         if path.is_empty() {
-            Ok(value)
-        } else {
-            Ok(Expr::Select(Box::new(value), path))
+            return Ok(value);
         }
+        // The fallback is itself a selection. Application and infix operators
+        // outside parentheses apply to the result of the entire selection.
+        let fallback = if self.eat("or") {
+            Some(Box::new(self.selection(depth + 1)?))
+        } else {
+            None
+        };
+        Ok(Expr::Select {
+            set: Box::new(value),
+            path,
+            fallback,
+        })
     }
 
     fn name(&mut self, depth: usize) -> Result<Name> {

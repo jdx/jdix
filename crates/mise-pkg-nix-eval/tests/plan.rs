@@ -69,6 +69,9 @@ fn fail_closed_on_unsupported_inputs_or_derivation_fields() {
         SOURCE.replace("outputs =", "inherit ({}); outputs ="),
         SOURCE.replace("outputs =", "inherit inputs; outputs ="),
         SOURCE.replace("{ self }", "{ self, dep }"),
+        SOURCE.replace("{ self }", "{ self, dep ? {} }"),
+        SOURCE.replace("name = tool", "name = self.rev or tool"),
+        SOURCE.replace("name = tool", "name = builtins.getEnv or tool"),
         SOURCE.replace("name = tool", "name = self.rev"),
         SOURCE.replace("name = tool", "name = builtins.readFile \"data\""),
         SOURCE.replace("name = tool", "name = tool; outputs = [ \"out\" \"dev\" ]"),
@@ -154,4 +157,24 @@ fn plan_multi_system_flake_with_computed_packages_and_shared_metadata() {
         plan_locked_package(source, lock, "aarch64-linux", "default"),
         Err(Error::Missing("aarch64-linux".into()))
     );
+}
+
+#[test]
+fn plan_variants_from_a_shared_recipe_without_importing_inputs() {
+    let source = include_str!("fixtures/composition/flake.nix");
+    let lock = include_str!("fixtures/composition/flake.lock");
+    for (package, name, greeting) in [
+        ("default", "hello", "hello"),
+        ("french", "bonjour", "salut"),
+    ] {
+        assert_eq!(
+            plan_locked_package(source, lock, SYSTEM, package),
+            Ok(PackagePlan {
+                name: name.into(),
+                system: SYSTEM.into(),
+                builder: "/bin/sh".into(),
+                args: vec!["-c".into(), format!("printf '%s' '{greeting}' > $out")],
+            })
+        );
+    }
 }

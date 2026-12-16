@@ -1,8 +1,9 @@
 //! Evaluate a small, pure subset of Nix in memory.
 //!
 //! Supports recursive let bindings, plain and recursive attribute sets,
-//! static and computed attribute paths, both forms of `inherit`, lexical functions
-//! (single names and required set fields, optionally with `...`), conditionals,
+//! static and computed attribute paths, both forms of `inherit`, shallow set
+//! updates (`//`), selection fallbacks (`or`), lexical functions (single names or
+//! set patterns with optional defaults and `...`), conditionals,
 //! `throw`, integer/string addition, double-quoted string interpolation, lists,
 //! `++`, `builtins.length` and `builtins.elemAt`. Interpolated expressions must
 //! produce plain strings. A computed null name omits the field in a definition.
