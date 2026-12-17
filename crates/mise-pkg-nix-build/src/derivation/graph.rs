@@ -56,6 +56,8 @@ struct Node {
     name: String,
     recipe: Recipe,
     edges: BTreeSet<Input>,
+    /// Other fixed-output .drv keys realized by this node: same output path.
+    aliases: Vec<String>,
 }
 
 /// A node's .drv key and output, with a fixed output's source.
@@ -104,6 +106,47 @@ impl BuildGraph {
         if !drvs.contains_key(root) {
             return Err(Invalid(format!("unknown graph root {root}")));
         }
+        // Fixed outputs with the same name and hash have the same store path,
+        // whatever their URLs. Realize each path once, preferring a supported
+        // fetcher, and let the other derivations alias that node.
+        let mut by_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, recipe) in &drvs {
+            if let Recipe::Fixed(fixed) = recipe {
+                by_out
+                    .entry(fixed.out.clone())
+                    .or_default()
+                    .push(name.clone());
+            }
+        }
+        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+        let mut aliased = Vec::new();
+        for names in by_out.into_values().filter(|names| names.len() > 1) {
+            let fetchable =
+                |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.fetchable());
+            let canonical = names
+                .iter()
+                .find(|n| fetchable(n))
+                .unwrap_or(&names[0])
+                .clone();
+            for name in names.into_iter().filter(|n| *n != canonical) {
+                let Some(Recipe::Fixed(fixed)) = drvs.remove(&name) else {
+                    unreachable!("grouped as a fixed output")
+                };
+                aliased.push(fixed);
+                aliases.insert(name, canonical.clone());
+            }
+        }
+        let resolve = |name: &str| {
+            aliases
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.to_owned())
+        };
+        let mut reached_aliases: BTreeSet<&str> = BTreeSet::new();
+        if let Some((alias, _)) = aliases.get_key_value(root) {
+            reached_aliases.insert(alias);
+        }
+        let root = resolve(root);
         private_dir(builds)?;
         let pool = Pool::new(&inputs.objects)?;
         check_sandbox_paths(&inputs.sandbox_paths, &pool)?;
@@ -111,7 +154,8 @@ impl BuildGraph {
         let mut leaf_names = BTreeMap::new();
         for (input, path) in leaves {
             let name = path.strip_prefix(STORE).unwrap_or_default();
-            if matches!(input, Input::Output { drv, .. } if drvs.contains_key(drv))
+            if matches!(input, Input::Output { drv, .. }
+                if drvs.contains_key(drv) || aliases.contains_key(drv))
                 || matches!(input, Input::Source(src) if src != name)
                 || !pool.contains(name)
             {
@@ -134,7 +178,7 @@ impl BuildGraph {
 
         // Iterative postorder avoids recursion on deep input chains. A shared
         // dependency is completed once, irrespective of how many parents use it.
-        let mut pending = vec![(root.to_owned(), false)];
+        let mut pending = vec![(root.clone(), false)];
         let mut visiting = BTreeSet::new();
         let mut complete = BTreeSet::new();
         let mut used = BTreeSet::new();
@@ -185,10 +229,13 @@ impl BuildGraph {
                     external.push(leaf);
                     direct.insert(leaf);
                 } else if let Input::Output { drv, output } = input
-                    && let Some(child) = drvs.get(drv)
+                    && let Some(child) = drvs.get(&resolve(drv))
                     && output == "out"
                 {
-                    pending.push((drv.clone(), false));
+                    if let Some((alias, _)) = aliases.get_key_value(drv) {
+                        reached_aliases.insert(alias);
+                    }
+                    pending.push((resolve(drv), false));
                     direct.insert(child.out());
                     local = true;
                 } else {
@@ -210,7 +257,20 @@ impl BuildGraph {
                     || (local && (pool.contains(name) || names.contains(name)))
             })?;
         }
-        if order.len() != drvs.len() || used.len() != leaves.len() {
+        // An alias never runs either. Its bound inputs count as used.
+        for fixed in &aliased {
+            used.extend(
+                fixed
+                    .inputs
+                    .iter()
+                    .filter(|input| leaf_names.contains_key(input))
+                    .cloned(),
+            );
+        }
+        if order.len() != drvs.len()
+            || reached_aliases.len() != aliases.len()
+            || used.len() != leaves.len()
+        {
             return Err(Invalid(
                 "unreachable derivations or unused staged inputs".into(),
             ));
@@ -222,10 +282,16 @@ impl BuildGraph {
                 Recipe::Build(drv) => drv.inputs.required()?,
                 Recipe::Fixed(fixed) => fixed.mirrors().into_iter().collect(),
             };
+            let aliases = aliases
+                .iter()
+                .filter(|(_, canonical)| **canonical == name)
+                .map(|(alias, _)| alias.clone())
+                .collect();
             nodes.push(Node {
                 name,
                 recipe,
                 edges,
+                aliases,
             });
         }
         Ok(Self {
@@ -238,6 +304,8 @@ impl BuildGraph {
     }
 
     /// Each local .drv key appears once, with the requested root last.
+    /// Fixed-output derivations with the same output path, such as one file
+    /// from different URLs, are realized once under a single key.
     pub fn order(&self) -> impl Iterator<Item = &str> {
         self.nodes.iter().map(|node| node.name.as_str())
     }
@@ -327,7 +395,9 @@ impl BuildGraph {
                     )?;
                     if index + 1 < self.nodes.len() {
                         pool.insert(output.object.clone())?;
-                        built.insert(edge(&node.name), output.object.store_path.clone());
+                        for name in node.aliases.iter().chain([&node.name]) {
+                            built.insert(edge(name), output.object.store_path.clone());
+                        }
                     }
                     outputs.push((output, Some(source)));
                     continue;

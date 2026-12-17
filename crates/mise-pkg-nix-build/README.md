@@ -81,7 +81,7 @@ let output = BuildGraph::from_json(&json, root, &builds, &inputs)?
     .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut fetcher)?;
 ```
 
-Each fixed output is realized in its own directory under `builds`:
+Fixed-output derivations with the same output path, such as one file fetched from different URLs, are realized once, preferring one with a supported fetcher. Every derivation edge to them gets that output. Ordinary builds that share an output path are still rejected as ambiguous. Each fixed output is realized in its own directory under `builds`:
 
 1. With a binary cache, look up the output path first. A signed object is installed with `Client::install` and must match the pinned hash. It must have no references: a root whose narinfo lists any fails before another narinfo or any archive is requested. The cache transport must return `io::ErrorKind::NotFound` for a missing `.narinfo`. That is a miss. Any other cache failure stops the build.
 2. On a miss, realize a supported fetcher natively. The derivation's URLs go to the `Fetcher`'s transport in order. A transport error tries the next URL, as `fetchurl` does. Only `https://` URLs without credentials are requested. Plain HTTP, FTP and URLs with credentials are skipped. Once a response is accepted, any failure is final.

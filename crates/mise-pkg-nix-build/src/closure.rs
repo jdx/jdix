@@ -364,7 +364,7 @@ impl ClosurePlan {
     }
 
     /// The full `.drv` paths of uncached fixed outputs to download, in
-    /// execution order.
+    /// execution order. Derivations sharing one output path are listed once.
     pub fn fetches(&self) -> &[String] {
         &self.fetches
     }

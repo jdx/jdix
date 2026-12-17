@@ -34,6 +34,10 @@ const TOOL_DRV: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool.drv";
 const ROOT_DRV: &str = "/nix/store/cccccccccccccccccccccccccccccccc-hello.drv";
 const SRC_TEXT: &[u8] = b"fetched source\n";
 const SRC_URL: &str = "https://example.invalid/src.txt";
+/// Another `fetchurl` of the same name and hash from a different URL, so the
+/// same output path.
+const SRC2_DRV: &str = "/nix/store/ffffffffffffffffffffffffffffffff-src.txt.drv";
+const SRC2_URL: &str = "https://other.invalid/src.txt";
 const MIRRORS: &str = "/nix/store/dddddddddddddddddddddddddddddddd-mirrors-list";
 
 /// The fixed output's path follows from its pinned hash, as in Nix.
@@ -566,6 +570,23 @@ fn mixed_cache_builds_only_what_it_cannot_substitute() {
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
 }
 
+/// The fixture with the package also using [SRC2_DRV].
+fn with_second_source() -> FlakeClosure {
+    let mut closure = closure();
+    let mut second = fetchurl();
+    second["structuredAttrs"]["urls"] = json!([SRC2_URL]);
+    closure.derivations.insert(
+        SRC2_DRV.into(),
+        ClosureDerivation {
+            outputs: BTreeMap::from([("out".to_owned(), src().to_owned())]),
+            json: second,
+        },
+    );
+    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+    root["inputs"]["drvs"][base(SRC2_DRV)] = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+    closure
+}
+
 /// The fixture with the source derivation's JSON changed by `edit`.
 fn with_source(edit: impl FnOnce(&mut Value)) -> FlakeClosure {
     let mut closure = closure();
@@ -750,6 +771,83 @@ fn fixed_outputs_report_where_their_bytes_came_from() {
     assert_eq!(
         report.origins,
         BTreeMap::from([(src().to_owned(), Origin::Cache)])
+    );
+}
+
+#[test]
+fn fixed_outputs_with_one_path_are_fetched_once() {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&with_second_source(), &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert_eq!(plan.builds(), [ROOT_DRV]);
+    // One download serves both derivations, and it is still hash-checked.
+    let upstream = Upstream::new(SRC_URL, b"tampered source\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(upstream.requested(), [SRC_URL]);
+
+    // Prefer a supported fetcher, even for the root.
+    let dirs = Dirs::new();
+    let closure = with_second_source();
+    let mut unsupported = closure.derivations[SRC_DRV].json.clone();
+    unsupported
+        .as_object_mut()
+        .unwrap()
+        .remove("structuredAttrs");
+    let document = json!({
+        "version": 4,
+        "derivations": {
+            base(SRC_DRV): unsupported,
+            base(SRC2_DRV): closure.derivations[SRC2_DRV].json,
+        },
+    });
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
+    let upstream = Upstream::new(SRC2_URL, SRC_TEXT);
+    let output = graph
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| upstream.get(url)),
+        )
+        .unwrap();
+    assert_eq!(output.object.store_path, src());
+    assert_eq!(upstream.requested(), [SRC2_URL]);
+
+    // Ordinary builds sharing an output are still ambiguous.
+    let tool = &closure.derivations[TOOL_DRV].json;
+    let mut twin = tool.clone();
+    twin["env"]["role"] = json!("twin");
+    let document = json!({
+        "version": 4,
+        "derivations": { base(TOOL_DRV): tool, "gggggggggggggggggggggggggggggggg-tool.drv": twin },
+    });
+    let error = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(TOOL_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.contains("ambiguous")),
+        "{error}"
     );
 }
 
@@ -957,7 +1055,8 @@ fn fetched_source_is_checked_then_built() {
     populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV]);
     // The package keeps a reference to its source, so the fetched object
     // is part of its runtime closure.
-    let mut closure = closure();
+    // It also uses a second fetchurl of the same file, fetched only once.
+    let mut closure = with_second_source();
     closure.derivations.get_mut(ROOT_DRV).unwrap().json["env"]["keep_src"] = json!("1");
     let dirs = Dirs::new();
     let plan = dirs.plan_closure(&closure, &cache).unwrap();

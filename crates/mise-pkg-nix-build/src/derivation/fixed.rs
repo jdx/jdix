@@ -285,6 +285,11 @@ impl Fixed {
         })
     }
 
+    /// Whether a supported fetcher can realize it without a binary cache.
+    pub(super) fn fetchable(&self) -> bool {
+        self.recipe.is_ok()
+    }
+
     /// The input this realization reads, if any.
     pub(super) fn mirrors(&self) -> Option<Input> {
         let recipe = self.recipe.as_ref().ok()?;
