@@ -2,8 +2,9 @@ use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::{Error, Result, parse};
 use mise_pkg_store::source::{Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map};
 use std::io::ErrorKind;
+use std::rc::Rc;
 
 // Imported closures borrow their syntax until evaluation ends. Only populate
 // slots on demand, never copy or UTF-8 decode the rest of an archive. All
@@ -11,13 +12,17 @@ use std::io::ErrorKind;
 pub(super) struct Archives<'a> {
     sources: Vec<&'a LargeSource<'a>>,
     trees: Vec<OnceCell<Archive>>,
-    slots: Vec<OnceCell<(TreeId, String, Source<String>)>>,
+    slots: Vec<OnceCell<(Rc<str>, Source<String>)>>,
+    // Symlinks to one canonical path share a slot. A copied root has
+    // a distinct tree ID, even when its source bytes are identical.
+    canonical: RefCell<BTreeMap<(TreeId, Rc<str>), usize>>,
     bytes: Cell<usize>,
     // Only a verified closure can spend this allowance. The ordinary file
     // and path counters apply even to this one oversized import.
     large: Option<LargeImport>,
     // Lookup paths cached across all trees, including directories.
     cached: Cell<usize>,
+    path_limit: usize,
 }
 
 struct LargeImport {
@@ -128,7 +133,10 @@ impl<'a> Bundle<'a> {
         }
         // One bounded arena for additional lexical roots. Each alias
         // shares its source bytes and spends the same import budgets.
-        trees.resize_with(sources.len() + limits.files, OnceCell::new);
+        // Additional file slots do not increase the number of copied
+        // roots or distinct lookups that an evaluation can request.
+        let roots = limits.files.min(1024);
+        trees.resize_with(sources.len() + roots, OnceCell::new);
         Ok((
             Self {
                 trees: Vec::new(),
@@ -138,6 +146,7 @@ impl<'a> Bundle<'a> {
                 archive: Some(Archives {
                     sources: sources.to_vec(),
                     trees,
+                    canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),
                     large: limits.large_set.then(|| LargeImport {
@@ -146,6 +155,7 @@ impl<'a> Bundle<'a> {
                         charged_as_text: Cell::new(false),
                     }),
                     cached: Cell::new(0),
+                    path_limit: 2 * roots,
                 }),
             },
             expr,
@@ -202,7 +212,7 @@ impl Archives<'_> {
         let index = match paths.get(path) {
             Some(index) => *index,
             None => {
-                if self.cached.get() >= 2 * (self.slots.len() + 1) {
+                if self.cached.get() >= self.path_limit {
                     return Err(Error::Limit);
                 }
                 let (name, entry) =
@@ -227,7 +237,7 @@ impl Archives<'_> {
         let Some(i) = index else {
             return Ok(None);
         };
-        let (_, name, file) = self.slots[i].get().expect("admitted file");
+        let (name, file) = self.slots[i].get().expect("admitted file");
         if let Some(large) = &self.large
             && file.text.len() > large.module_bytes
         {
@@ -251,7 +261,7 @@ impl Archives<'_> {
                 large.charged_as_text.set(true);
             }
         }
-        Ok(Some((name.as_str(), file)))
+        Ok(Some((name.as_ref(), file)))
     }
 
     fn admit(&self, tree: TreeId, name: String, contents: &[u8], import: bool) -> Result<usize> {
@@ -260,45 +270,44 @@ impl Archives<'_> {
         if name.len() > MAX_PATH {
             return Err(Error::InvalidSourcePath);
         }
-        for (i, slot) in self.slots.iter().enumerate() {
-            if let Some((owner, existing, _)) = slot.get() {
-                if *owner == tree && *existing == name {
-                    return Ok(i);
-                }
-                continue;
+        let mut canonical = self.canonical.borrow_mut();
+        let i = canonical.len();
+        let name: Rc<str> = name.into();
+        let entry = match canonical.entry((tree, Rc::clone(&name))) {
+            btree_map::Entry::Occupied(entry) => return Ok(*entry.get()),
+            btree_map::Entry::Vacant(entry) => entry,
+        };
+        let slot = self.slots.get(i).ok_or(Error::Limit)?;
+        let overflow = self
+            .large
+            .as_ref()
+            .filter(|large| import && contents.len() > large.module_bytes);
+        let debit = if let Some(large) = overflow {
+            if contents.len() > parse::large::MAX_BYTES || large.slot.get().is_some() {
+                return Err(Error::Limit);
             }
-            let overflow = self
-                .large
-                .as_ref()
-                .filter(|large| import && contents.len() > large.module_bytes);
-            let debit = if let Some(large) = overflow {
-                if contents.len() > parse::large::MAX_BYTES || large.slot.get().is_some() {
-                    return Err(Error::Limit);
-                }
-                0
-            } else {
-                contents.len()
-            };
-            let left = self.bytes.get().checked_sub(debit).ok_or(Error::Limit)?;
-            let text = std::str::from_utf8(contents)
-                .map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
-            self.bytes.set(left);
-            if let Some(large) = overflow {
-                large.slot.set(i).map_err(|_| Error::Limit)?;
-            }
-            slot.get_or_init(|| {
-                (
-                    tree,
-                    name,
-                    Source {
-                        text: text.to_owned(),
-                        expr: OnceCell::new(),
-                    },
-                )
-            });
-            return Ok(i);
+            0
+        } else {
+            contents.len()
+        };
+        let left = self.bytes.get().checked_sub(debit).ok_or(Error::Limit)?;
+        let text =
+            std::str::from_utf8(contents).map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
+        self.bytes.set(left);
+        if let Some(large) = overflow {
+            large.slot.set(i).map_err(|_| Error::Limit)?;
         }
-        Err(Error::Limit)
+        slot.get_or_init(|| {
+            (
+                name,
+                Source {
+                    text: text.to_owned(),
+                    expr: OnceCell::new(),
+                },
+            )
+        });
+        entry.insert(i);
+        Ok(i)
     }
 }
 
@@ -306,11 +315,12 @@ impl Archives<'_> {
 fn only_verified_closures_get_the_larger_file_and_source_budgets() {
     use crate::archive::{ArchiveProfile, Limits};
 
-    const MIB: usize = 1 << 20;
-    let chunk = vec![b' '; MIB];
-    for (limits, files, mib) in [
-        (ArchiveProfile::Nixpkgs.limits(), 512, 6),
-        (Limits::verified_closure(), 1024, 7),
+    const CHUNK: usize = 256 * 1024;
+    let chunk = vec![b' '; CHUNK];
+    for (limits, files, chunks, paths) in [
+        (ArchiveProfile::Standard.limits(), 128, 4, 256),
+        (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
+        (Limits::verified_closure(), 1408, 33, 2048),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.
@@ -322,18 +332,23 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
                 .unwrap()
         };
         let slots = archives();
+        assert_eq!(slots.path_limit, paths);
+        assert_eq!(slots.trees.len(), paths / 2);
         for i in 1..files {
             slots
                 .admit(TreeId(i % 2), i.to_string(), b"1", true)
                 .unwrap();
         }
+        // A canonical hit remains valid when the last slot is full.
+        // The same path in another tree needs a fresh slot.
+        assert_eq!(slots.admit(TreeId(1), "1".into(), b"1", true), Ok(0));
         assert_eq!(
-            slots.admit(TreeId(0), "extra".into(), b"1", true),
+            slots.admit(TreeId(0), "1".into(), b"1", true),
             Err(Error::Limit)
         );
 
         let bytes = archives();
-        for i in 0..mib {
+        for i in 0..chunks {
             bytes
                 .admit(
                     TreeId(i % 2),
@@ -348,4 +363,41 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
             Err(Error::Limit)
         );
     }
+}
+
+#[test]
+fn file_capacity_does_not_allow_unbounded_directory_lookups() {
+    use crate::archive::Limits;
+    use mise_pkg_store::source::{nar_from_files, nar_hash};
+
+    // A directory import costs two lookup keys but only one file. Force
+    // every slot with near-identical names, then try a new spelling of
+    // an already admitted file. Its bytes do not grant a new lookup.
+    const FILES: usize = 1407;
+    const DIRS: usize = 2048 - FILES;
+    let names = (0..FILES)
+        .map(|i| format!("modules/module-{i:04}/default.nix"))
+        .collect::<Vec<_>>();
+    let nar = nar_from_files(
+        names
+            .iter()
+            .map(|name| (name.as_str(), b"1".as_slice(), false)),
+    )
+    .unwrap();
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let (bundle, _) = Bundle::from_archives("1", &[&source], &Limits::verified_closure()).unwrap();
+    let files = bundle.archive.unwrap();
+    for (i, name) in names.iter().enumerate() {
+        let path = if i < DIRS {
+            name.strip_suffix("/default.nix").unwrap()
+        } else {
+            name
+        };
+        assert_eq!(files.get(TreeId(0), path, true).unwrap().0, name);
+    }
+    assert!(matches!(
+        files.get(TreeId(0), &format!("modules/module-{DIRS:04}"), true),
+        Err(Error::Limit)
+    ));
+    assert!(files.get(TreeId(0), &names[DIRS], true).is_ok());
 }

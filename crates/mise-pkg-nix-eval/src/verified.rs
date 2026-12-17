@@ -203,8 +203,8 @@ impl FlakeClosure {
 /// `readDir` accept an input, its `outPath` or a string below it.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
-/// with larger shared budgets of 1,024 files, 2,048 lookup paths, 7 MiB
-/// of source, 688,128 tokens and 288 times the usual work budget across
+/// with larger shared budgets of 1,408 files, 2,048 lookup paths, 8.25 MiB
+/// of source, 786,432 tokens and 384 times the usual work budget across
 /// all trees on one scoped worker. One imported
 /// module above 2 MiB may contain a flat set of static bindings, optionally
 /// behind function parameters. It has a separate allowance of 16 MiB and

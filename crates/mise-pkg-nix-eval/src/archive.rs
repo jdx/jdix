@@ -27,16 +27,17 @@ pub(crate) struct Limits {
 
 impl Limits {
     pub(crate) fn verified_closure() -> Self {
-        // The locked mise flake at bead772f needs 2.25 billion work units
-        // to plan 3,835 derivations. Share one allowance across all inputs.
+        // Planning the locked mise development shell at bead772f costs
+        // 2.83 billion work units. Share one allowance across all inputs.
         Self {
             large_set: true,
-            work: 288 * eval::WORK_BUDGET,
-            // The locked nix-update shell at c0642193 imports 872 files
-            // (~6.7 MiB, 651k tokens) across its two verified archives.
-            files: 8 * bundle::MAX_FILES,
-            bytes: 7 * parse::MAX_SOURCE,
-            tokens: 672 * 1024,
+            work: 384 * eval::WORK_BUDGET,
+            // With nixpkgs 08264346, LibreOffice needs 1,375 files and
+            // KiCad needs 8,462,662 bytes and 780,042 ordinary tokens.
+            // Neither needs extra copied roots or lookup paths.
+            files: 1408,
+            bytes: 8448 * 1024,
+            tokens: 768 * 1024,
             ..ArchiveProfile::Nixpkgs.limits()
         }
     }
@@ -127,7 +128,7 @@ mod tests {
         for (limits, tokens) in [
             (ArchiveProfile::Standard.limits(), 131_072),
             (ArchiveProfile::Nixpkgs.limits(), 589_824),
-            (Limits::verified_closure(), 688_128),
+            (Limits::verified_closure(), 786_432),
         ] {
             let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);
             for _ in 0..tokens / CHUNK {
