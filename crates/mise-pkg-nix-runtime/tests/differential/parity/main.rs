@@ -263,11 +263,17 @@ impl Walk<'_> {
         let mut children = Vec::new();
         if let Some(drvs) = nix["inputs"]["drvs"].as_object() {
             for child in drvs.keys().map(|d| full(d)) {
-                if info.input_drvs.contains(&child) || !self.visited.insert(child.clone()) {
+                // Inputs already walked matched, or the walk would have
+                // stopped. Mark an input only once it can be followed, so a
+                // later parent that holds it in an attribute can still pair it.
+                if info.input_drvs.contains(&child) || self.visited.contains(&child) {
                     continue;
                 }
                 match self.pair(&info, nix, node, &child) {
-                    Some(next) => children.push(next),
+                    Some(next) => {
+                        self.visited.insert(child);
+                        children.push(next);
+                    }
                     None => {
                         // Reached only through text, such as a builder path.
                         // Show native inputs with the same name for reference.
@@ -531,7 +537,10 @@ mod tests {
         mk = name: attrs: derivation ({ inherit name; system = "x86_64-linux"; builder = "/bin/sh"; } // attrs);
         a = mk "a" { };
         b = mk "b" { dep = a; };
-      in { inherit a b; root = mk "root" { stdenv = b; nativeBuildInputs = [ a b ]; }; }"#;
+      in {
+        inherit a b;
+        root = mk "root" { stdenv = b; nativeBuildInputs = [ a b ]; flags = [ [ ] "x" [ ] "y" ]; };
+      }"#;
     const NIXPKGS_FLAKE: &str =
         r#"{ outputs = { self }: { legacyPackages.x86_64-linux = import ./. { }; }; }"#;
     const ROOT_FLAKE: &str = r#"{
@@ -576,6 +585,8 @@ mod tests {
             )
             .unwrap();
         let a_out = a.outputs["out"].clone().unwrap();
+        // Nix omits the separator after an empty nested list.
+        assert_eq!(root.env["flags"], "x y");
 
         // Pretend Nix computed different paths for b and therefore root,
         // while agreeing on a. The walk must stop at b, not root or a.
@@ -603,7 +614,10 @@ mod tests {
                 drv(
                     "root",
                     &[&a.drv_path, &b_drv],
-                    json!({ "name": "root", "stdenv": b_out, "nativeBuildInputs": format!("{a_out} {b_out}") }),
+                    json!({
+                        "name": "root", "stdenv": b_out, "flags": "x y",
+                        "nativeBuildInputs": format!("{a_out} {b_out}"),
+                    }),
                     &root_out,
                 ),
             ),

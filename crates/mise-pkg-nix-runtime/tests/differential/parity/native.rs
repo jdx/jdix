@@ -85,8 +85,14 @@ const INFO: &str = r#"
     d = SELECTOR;
     a = d.drvAttrs;
     isDrv = v: builtins.isAttrs v && (v.type or null) == "derivation";
+    # Like Nix, no separator follows an empty nested list.
+    coerceList = l:
+      let n = builtins.length l; in
+      builtins.concatStringsSep "" (builtins.genList (i:
+        let x = builtins.elemAt l i; in
+        coerce x + (if i + 1 < n && !(builtins.isList x && builtins.length x == 0) then " " else "")) n);
     coerce = v:
-      if builtins.isList v then builtins.concatStringsSep " " (map coerce v)
+      if builtins.isList v then coerceList v
       else if builtins.isBool v then (if v then "1" else "")
       else if builtins.isNull v then ""
       else if builtins.isPath v then "${v}"
