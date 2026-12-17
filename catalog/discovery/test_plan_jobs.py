@@ -68,10 +68,15 @@ class PlanJobs(unittest.TestCase):
             row("existing"), row("existing", MAC), row("alias", MAC),
             row("miller", program="mlr"), row("wrong", program="other"),
             row("retry", reason="http_404"), row("known-bad", reason="other"),
+            row("needs-root", stage="cache"), row("needs-dependency", stage="closure"),
+            row("too-large", stage="closure", reason="closure_limit"),
             row("complete", stage="signed_closure"),
         ])
         result = self.plan(manifest_sha)
-        self.assertEqual(set(result["jobs"]), {f"existing.{MAC}", f"miller.{LINUX}", f"retry.{LINUX}"})
+        self.assertEqual(
+            set(result["jobs"]),
+            {f"existing.{MAC}", f"miller.{LINUX}", f"retry.{LINUX}", f"needs-root.{LINUX}", f"needs-dependency.{LINUX}"},
+        )
         self.assertFalse(result["approved"])
         self.assertIsNone(result["next_cursor"])
 

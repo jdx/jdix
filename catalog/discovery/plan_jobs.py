@@ -64,7 +64,7 @@ def pending(tree, files, approved, occupied, after, shard):
                 key = bucket, attr, system
                 if (
                     (after is None or key > after)
-                    and row["stage"] == "job" and row["reason"] in PENDING
+                    and row["stage"] in {"job", "cache", "closure"} and row["reason"] in PENDING
                     and (attr, system) not in approved and (attr not in occupied or attr in known)
                     and row["program"] == CHECKER_PROGRAMS.get(attr, attr)
                 ):
