@@ -22,6 +22,12 @@ fn local_package_uses_only_the_selected_snapshot() {
     assert_eq!(snapshot.nar(), expected);
     assert_eq!(snapshot.nar_hash(), nar_hash(&expected));
     dir.close().unwrap();
+    let fresh = LargeSource::verify(&expected, snapshot.nar_hash()).unwrap();
+    let source = snapshot.source().unwrap();
+    assert_eq!(source.nar_hash(), fresh.nar_hash());
+    assert_eq!(source.source_path().unwrap(), fresh.source_path().unwrap());
+    assert_eq!(source.file("flake.nix").unwrap(), flake);
+    assert!(source.file(".env").is_err());
     let inputs = snapshot.fetch(no_network).unwrap();
     let closure = snapshot
         .closure(&inputs, "x86_64-linux", "default")
