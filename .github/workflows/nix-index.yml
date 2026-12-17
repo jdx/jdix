@@ -31,16 +31,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo build --locked -p mise-pkg-cli
+      - run: |
+          cli=$(python3 -B -m catalog.build)
+          echo "CATALOG_CLI=$cli" >>"$GITHUB_ENV"
       - name: Check for newer upstream releases of the approved packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
           /usr/bin/python3 -B -m unittest discover -s catalog/discovery
-          python3 -B -m catalog.rows fetch >"$RUNNER_TEMP/approved.json"
-          target/debug/mise-pkg catalog discover --approved "$RUNNER_TEMP/approved.json" --output "$RUNNER_TEMP/proposed.json"
-          target/debug/mise-pkg catalog bundle-rows "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/proposed.json"
+          python3 -B -m catalog.rows fetch "$CATALOG_CLI" >"$RUNNER_TEMP/approved.json"
+          "$CATALOG_CLI" catalog discover --approved "$RUNNER_TEMP/approved.json" --output "$RUNNER_TEMP/proposed.json"
+          "$CATALOG_CLI" catalog bundle-rows "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/proposed.json"
           jq -S . "$RUNNER_TEMP/approved.json" >"$RUNNER_TEMP/before"
           jq -S . "$RUNNER_TEMP/proposed.json" >"$RUNNER_TEMP/after"
           diff -u "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" || test "$?" = 1
@@ -57,7 +59,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           if ! cmp -s catalog/review.json "$RUNNER_TEMP/candidate/review.json"; then
-            python3 -B -m catalog.rows stage "$RUNNER_TEMP/candidate"
+            python3 -B -m catalog.rows stage "$CATALOG_CLI" "$RUNNER_TEMP/candidate"
           fi
       - name: Propose updated pins for native testing
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
@@ -77,9 +79,11 @@ jobs:
         with:
           persist-credentials: false
       - run: /usr/bin/python3 -B -m unittest catalog.test_refresh catalog.test_r2
-      - run: cargo build --locked -p mise-pkg-cli
+      - run: |
+          cli=$(python3 -B -m catalog.build)
+          echo "CATALOG_CLI=$cli" >>"$GITHUB_ENV"
       - name: Verify both cache captures with a disposable signing key
-        run: target/debug/mise-pkg catalog rehearse
+        run: '"$CATALOG_CLI" catalog rehearse'
 
   publish:
     needs: rehearse
@@ -96,7 +100,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo build --locked -p mise-pkg-cli
+      - run: |
+          cli=$(python3 -B -m catalog.build)
+          echo "CATALOG_CLI=$cli" >>"$GITHUB_ENV"
       - name: Renew reviewed pins and verify R2 before switching the channel
         env:
           GH_TOKEN: ${{ github.token }}
@@ -104,4 +110,4 @@ jobs:
           R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: target/debug/mise-pkg catalog publish
+        run: '"$CATALOG_CLI" catalog publish'

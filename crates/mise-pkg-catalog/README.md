@@ -35,9 +35,10 @@ the object deterministic even when the input array is reordered.
 
 ```sh
 work=$(mktemp -d)
-python3 -B -m catalog.rows fetch >"$work/approved.json"
-target/debug/mise-pkg catalog bundle-rows "$work/bundle" "$work/approved.json"
-target/debug/mise-pkg catalog verify-rows "$work/bundle/review.json" \
+cli=$(python3 -B -m catalog.build)
+python3 -B -m catalog.rows fetch "$cli" >"$work/approved.json"
+"$cli" catalog bundle-rows "$work/bundle" "$work/approved.json"
+"$cli" catalog verify-rows "$work/bundle/review.json" \
   "$work/bundle/rows/"*.json > "$work/verified-rows.json"
 ```
 

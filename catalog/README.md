@@ -9,13 +9,13 @@ Use a trusted checkout and rebuild after moving it. Discovery also needs
 `python3-cryptography`. The offline catalog commands are Rust.
 
 ```sh
-mise run build
-target/debug/mise-pkg catalog --help
+cli=$(python3 -B -m catalog.build)
+"$cli" catalog --help
 work=$(mktemp -d)
-python3 -B -m catalog.rows fetch >"$work/approved.json"
-target/debug/mise-pkg catalog discover --approved "$work/approved.json" --output "$work/proposed.json"
+python3 -B -m catalog.rows fetch "$cli" >"$work/approved.json"
+"$cli" catalog discover --approved "$work/approved.json" --output "$work/proposed.json"
 diff -u <(jq -S . "$work/approved.json") <(jq -S . "$work/proposed.json")
-target/debug/mise-pkg catalog rehearse
+"$cli" catalog rehearse
 ```
 
 Discovery compares the approved pins with successful builds from one upstream

@@ -2,14 +2,13 @@ import contextlib
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from catalog import r2, rows
+from catalog import build, r2, rows
 
 
 KEY_ID = "a" * 64
@@ -255,16 +254,25 @@ class PublisherTest(unittest.TestCase):
 
 
 class RowsTest(unittest.TestCase):
-    @patch.dict(os.environ, {}, clear=True)
-    def test_cli_tracks_cargo_target_directory_and_triple(self):
-        self.assertEqual(rows.default_cli(), Path("target/debug/mise-pkg").resolve())
-        os.environ["CARGO_TARGET_DIR"] = "alternate"
-        self.assertEqual(rows.default_cli(), Path("alternate/debug/mise-pkg").resolve())
-        os.environ["CARGO_BUILD_TARGET"] = "x86_64-unknown-linux-gnu"
-        self.assertEqual(
-            rows.default_cli(),
-            Path("alternate/x86_64-unknown-linux-gnu/debug/mise-pkg").resolve(),
-        )
+    def test_cargo_paths_follow_the_actual_build(self):
+        def artifact(kind, name, path):
+            return {"reason": "compiler-artifact", "target": {"kind": [kind], "name": name},
+                    "executable": path}
+
+        cli = "/alternate path/triple/debug/mise-pkg"
+        checker = "/alternate path/triple/debug/examples/check_platform"
+        messages = [
+            {"reason": "build-finished"},
+            artifact("lib", "mise-pkg", None),
+            artifact("bin", "mise-pkg", cli),
+            artifact("example", "check_platform", checker),
+        ]
+        self.assertEqual(build.executable(messages, "bin", "mise-pkg"), Path(cli))
+        self.assertEqual(build.executable(messages, "example", "check_platform"), Path(checker))
+        for invalid in ([], messages + [artifact("bin", "mise-pkg", "/other")],
+                        [artifact("bin", "mise-pkg", "/malformed\nVAR=value")]):
+            with self.assertRaises(ValueError):
+                build.executable(invalid, "bin", "mise-pkg")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

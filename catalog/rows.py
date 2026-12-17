@@ -1,7 +1,6 @@
 """Fetch reviewed rows or stage an unsigned candidate for review."""
 
 from hashlib import sha256
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -40,15 +39,10 @@ def stage(executable: Path, bundle: Path) -> None:
     r2.upload_rows(data)
 
 
-def default_cli():
-    target = Path(os.environ.get("CARGO_TARGET_DIR") or "target")
-    return (target / os.environ.get("CARGO_BUILD_TARGET", "") / "debug/mise-pkg").resolve()
-
-
 if __name__ == "__main__":
-    if sys.argv[1:] == ["fetch"]:
-        sys.stdout.buffer.write(approved(default_cli()))
-    elif len(sys.argv) == 3 and sys.argv[1] == "stage":
-        stage(default_cli(), Path(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] == "fetch":
+        sys.stdout.buffer.write(approved(Path(sys.argv[2]).resolve()))
+    elif len(sys.argv) == 4 and sys.argv[1] == "stage":
+        stage(Path(sys.argv[2]).resolve(), Path(sys.argv[3]))
     else:
-        sys.exit("usage: python3 -m catalog.rows fetch | stage BUNDLE")
+        sys.exit("usage: python3 -m catalog.rows fetch CLI | stage CLI BUNDLE")
