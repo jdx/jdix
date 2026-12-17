@@ -22,6 +22,7 @@ pub(in crate::eval) struct Identities {
     /// When enabled, every lowered derivation in Nix's version 4 JSON,
     /// keyed by its `.drv` store path.
     pub(in crate::eval) records: Option<BTreeMap<String, Recorded>>,
+    pub(in crate::eval) generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
 /// A lowered derivation as `nix derivation show` reports it.

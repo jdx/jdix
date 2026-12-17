@@ -37,6 +37,7 @@ pub(crate) struct Evaluated {
     pub drv_path: String,
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
+    pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
 pub(crate) fn evaluate(
@@ -223,11 +224,14 @@ impl<'a> Eval<'a> {
             sources.extend(record.sources);
             derivations.insert(path, (record.outputs, record.json));
         }
+        let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
+        generated_sources.retain(|path, _| sources.contains(path));
         Ok(Evaluated {
             attribute,
             drv_path,
             derivations,
             sources,
+            generated_sources,
         })
     }
 }
