@@ -415,7 +415,7 @@ let replayed = saved.replay(
 
 Keep the receipt in a private directory outside the project, store and build trees. Publication creates a new file atomically, refuses replacement and caps the complete receipt at 16 MiB. A local digest beside the receipt provides no independent authentication. Ignore unpinned files left by an interrupted publication. Hold the original store and build directories exclusively and keep the inputs and outputs immutable and protected from collection. Publication does not make these trees durable.
 
-Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success.
+Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success. Receipts are versioned. Version 2 records each build's output name. A receipt of another version fails `open` as unsupported before its fields are decoded, so replay it with the release that wrote it, or build again.
 
 ### Replay a development shell on Linux or macOS
 
