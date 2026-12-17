@@ -134,3 +134,22 @@ catalog::select_locked(&cached, "jq", "x86_64-linux", "jq", "1.8.2", "bin", &loc
   responses, and enforce timeouts. The client limits each read before parsing.
   A failed download or corrupt cached object fails the request. It never
   silently retries with older state. Immutable files accumulate across renewals.
+
+### Recover an interrupted update
+
+The checkpoint covers the entire feed. A successful refresh prepares only
+the requested shard. Before going offline, call `current` for each other
+required tool and system, check each saved record with `select_locked` and
+confirm the checkpoint did not change during that pass. Serialize this
+preparation with other refreshes if offline availability is essential.
+
+The writer syncs the selected objects before replacing an advancing checkpoint,
+then syncs the directory again. A final sync error is an **uncertain commit**.
+The new checkpoint may already be visible even though the call failed. Once
+storage recovers, call `checkpoint()` to confirm the effective floor and use
+`current` to fetch any missing objects at that floor. Repeat the exact lock
+checks above. If expired, refresh explicitly to a valid snapshot retaining
+the required records. If an immutable file is corrupt, repair it under
+exclusive host control with the correct authenticated bytes before retrying.
+Never restore a previous pointer, reset the floor or assume an earlier
+snapshot is still usable because its files remain on disk.

@@ -72,7 +72,10 @@ impl Client {
     /// Fetch the channel pointer and any missing immutable objects. The host
     /// supplies trusted Unix seconds and a streaming reader for each relative
     /// path. Require successful responses, a fixed origin and bounded timeouts.
-    /// A failed refresh never substitutes the previous selection.
+    /// A failed refresh never substitutes the previous selection. A final
+    /// sync error can leave the new checkpoint visible. Once storage recovers,
+    /// read [Self::checkpoint] and use [Self::current] for each required shard.
+    /// Never restore the old floor after an uncertain commit.
     pub fn refresh<R: Read>(
         &self,
         tool: &str,

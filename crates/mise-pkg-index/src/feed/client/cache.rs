@@ -98,6 +98,9 @@ impl Cache {
             }
         }
         if target != &saved {
+            // A crash must never persist a new checkpoint ahead of the
+            // objects we just verified, even if the final sync fails.
+            self.sync()?;
             self.save(target)?;
         }
         // Also cover object-only fills and retries after a rename succeeded
