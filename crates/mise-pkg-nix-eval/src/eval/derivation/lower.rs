@@ -179,8 +179,19 @@ impl<'a> Eval<'a> {
             if key == "__ignoreNulls" || (structured && key == "__structuredAttrs") {
                 continue;
             }
-            // Never silently treat special modes as environment variables.
-            if key.starts_with("__") && key != "__structuredAttrs" {
+            // Darwin sandbox metadata contributes to the derivation identity.
+            // The build validator separately checks which settings it can honor.
+            if key.starts_with("__")
+                && !matches!(
+                    key,
+                    "__structuredAttrs"
+                        | "__darwinAllowLocalNetworking"
+                        | "__impureHostDeps"
+                        | "__propagatedImpureHostDeps"
+                        | "__propagatedSandboxProfile"
+                        | "__sandboxProfile"
+                )
+            {
                 return Err(Error::Unsupported("special derivation attributes"));
             }
             let value = self.force(*id, depth)?;

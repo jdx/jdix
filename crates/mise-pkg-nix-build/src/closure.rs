@@ -94,9 +94,9 @@ impl ClosurePlan {
     /// failure, a missing reference of a cached object, or a failed
     /// verification stops planning.
     ///
-    /// Uncached fixed-output derivations, sources, structured attributes,
-    /// multiple outputs and the other limits of [BuildGraph] fail with
-    /// [BuildError::Unsupported] before any builder runs.
+    /// Uncached fixed-output derivations, sources, multiple outputs and the
+    /// other limits of [BuildGraph] fail with [BuildError::Unsupported] before
+    /// any builder runs.
     pub fn new<R: Read>(
         closure: &FlakeClosure,
         output: &str,
@@ -482,11 +482,6 @@ impl<'a> Derivations<'a> {
         if outputs.is_some_and(|o| o.values().any(|o| o.get("path").is_none())) {
             return Err(Unsupported(format!("content-addressed derivation {drv}")));
         }
-        if json.get("structuredAttrs").is_some() {
-            return Err(Unsupported(format!(
-                "{drv} uses structured attributes and is not in the binary cache"
-            )));
-        }
         Ok(())
     }
 
@@ -498,11 +493,15 @@ impl<'a> Derivations<'a> {
                 "no /bin/sh for the sandbox: {root} names no stdenv with a shell in its closure"
             ))
         };
-        let env = |drv: &str| self.closure.derivations[drv].json.get("env");
-        let stdenv = env(root)
-            .and_then(|env| env.get("stdenv"))
-            .and_then(Value::as_str)
-            .ok_or_else(missing)?;
+        // Structured attributes keep these out of the environment.
+        let attr = |drv: &str, key: &str| {
+            let json = &self.closure.derivations[drv].json;
+            json.get("structuredAttrs")
+                .or_else(|| json.get("env"))?
+                .get(key)?
+                .as_str()
+        };
+        let stdenv = attr(root, "stdenv").ok_or_else(missing)?;
         let shell = self
             .order
             .iter()
@@ -512,7 +511,7 @@ impl<'a> Derivations<'a> {
                     .values()
                     .any(|path| path == stdenv)
             })
-            .and_then(|drv| env(drv)?.get("shell")?.as_str())
+            .and_then(|drv| attr(drv, "shell"))
             .ok_or_else(missing)?;
         let object = format!("{STORE}{}", object_name(shell)?);
         let provided = self.closure.sources.contains(&object)

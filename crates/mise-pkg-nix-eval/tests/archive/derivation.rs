@@ -446,3 +446,43 @@ fn bare_base64_keeps_the_original_derivation_environment() {
         Ok(Value::Bool(true))
     );
 }
+
+#[test]
+fn unpadded_sri_matches_nix_2_36_derivation_identities() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    // Official Nix keeps each outputHash spelling in the derivation while
+    // computing both fixed-output paths from the same decoded digest.
+    for (sri, padded_drv, unpadded_drv, out) in [
+        (
+            "sha256-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "lyamznwzql1asnzadqv3hmf0lmg6mxhz",
+            "digiyb40abpqbjj8jj9h55im47aa0acl",
+            "lyjr1s2x9ycq3d6j99pjmn7w2ky5dzwf",
+        ),
+        (
+            "sha512-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw==",
+            "4qsf2sd4h9vy8l6z9r66mnmii48d87f1",
+            "z11prsqmcyp0vbc0mf8mnjcc5hla5xi7",
+            "2njcm6i8p5g75vqc7k0bm1cc9kvnsywj",
+        ),
+    ] {
+        for (hash, drv) in [(sri, padded_drv), (sri.trim_end_matches('='), unpadded_drv)] {
+            let expr = format!(
+                r#"
+                let d = derivation {{
+                    name = "hash-probe"; system = "aarch64-darwin"; builder = "/ignore";
+                    outputHash = "{hash}"; outputHashMode = "recursive";
+                }}; in [ d.drvPath d.outPath ]
+            "#
+            );
+            assert_eq!(
+                Nix2_36.evaluate_archive(&expr, &source),
+                Ok(Value::List(vec![
+                    Value::String(format!("/nix/store/{drv}-hash-probe.drv")),
+                    Value::String(format!("/nix/store/{out}-hash-probe")),
+                ])),
+            );
+        }
+    }
+}

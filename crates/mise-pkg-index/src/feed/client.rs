@@ -173,8 +173,8 @@ impl Client {
         let base = format!("manifests/{}/manifest", snapshot.manifest_sha256());
         let doc = get(format!("{base}.json"), MAX_BYTES)?;
         let doc_sig = get(format!("{base}.sig"), 64)?;
-        let manifest = snapshot.open_manifest(&doc.bytes, doc_sig.signature()?)?;
-        if manifest.0.format != crate::INSTALL_FORMAT {
+        let manifest = snapshot.verify_manifest(&doc.bytes, doc_sig.signature()?)?;
+        if manifest.format != crate::INSTALL_FORMAT {
             return Err(crate::Error::MissingInstallMetadata.into());
         }
         let hash = manifest.digest(tool, system).ok_or(crate::Error::Missing)?;

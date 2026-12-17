@@ -213,9 +213,17 @@ impl Snapshot {
 
     /// Authenticate the exact manifest with the same pinned snapshot key.
     pub fn open_manifest(&self, bytes: &[u8], signature: &[u8; 64]) -> Result<Manifest, Error> {
+        Ok(self.verify_manifest(bytes, signature)?.into_owned())
+    }
+
+    fn verify_manifest<'a>(
+        &self,
+        bytes: &'a [u8],
+        signature: &[u8; 64],
+    ) -> Result<super::Document<'a>, Error> {
         if bytes.len() > 16 << 20 || digest(bytes) != self.doc.manifest_sha256 {
             return Err(Error::Manifest);
         }
-        Ok(Manifest::verify(bytes, signature, &self.key)?)
+        Ok(super::Document::verify(bytes, signature, &self.key)?)
     }
 }
