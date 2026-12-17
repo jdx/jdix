@@ -56,6 +56,8 @@ pub(super) enum Primitive {
     PathExists,
     #[cfg(feature = "verified-sources")]
     ReadDir,
+    #[cfg(feature = "verified-sources")]
+    UnsafeGetAttrPos(Option<Id>),
     ReadFile,
     Throw,
     Fold,
@@ -184,6 +186,11 @@ impl<'a> Eval<'a> {
                     mise_pkg_store::identity::placeholder(&name).into(),
                 ))
             }
+            #[cfg(feature = "verified-sources")]
+            Primitive::UnsafeGetAttrPos(name) => match name {
+                None => Ok(Head::Primitive(Primitive::UnsafeGetAttrPos(Some(arg)))),
+                Some(name) => self.attr_position(name, arg, depth),
+            },
             #[cfg(feature = "verified-sources")]
             Primitive::PathExists | Primitive::ReadDir => self.archive_query(op, arg, depth),
             Primitive::ReadFile => self.read_file(arg, depth),

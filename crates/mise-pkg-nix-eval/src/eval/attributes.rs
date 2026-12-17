@@ -168,6 +168,10 @@ impl<'a> Eval<'a> {
                 #[cfg(feature = "verified-sources")]
                 "pathExists" if self.archive_source().is_some() => Primitive::PathExists,
                 #[cfg(feature = "verified-sources")]
+                "unsafeGetAttrPos" if self.archive_source().is_some() => {
+                    Primitive::UnsafeGetAttrPos(None)
+                }
+                #[cfg(feature = "verified-sources")]
                 "readDir" if self.archive_source().is_some() => Primitive::ReadDir,
                 "readFile" if self.imports.is_some() => Primitive::ReadFile,
                 "import" if self.imports.is_some() => Primitive::Import,

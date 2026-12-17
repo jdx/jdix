@@ -35,7 +35,7 @@ impl<'a> Eval<'a> {
                 return Err(Error::Type("string derivation output name"));
             };
             self.charge_insert(&name, fields.len())?;
-            let output = self.push(Thunk::Busy);
+            let output = self.internal_field(Thunk::Busy)?;
             fields.insert(Cow::Owned(name.to_string()), output);
             outputs.push(output);
         }
@@ -43,13 +43,14 @@ impl<'a> Eval<'a> {
             .first()
             .ok_or(Error::Type("non-empty derivation outputs"))?;
         let outputs = Rc::new(outputs);
-        let all = self.push(Thunk::Done(Head::List(outputs.clone())));
-        let kind = self.push(Thunk::Done(Head::String("derivation".into())));
-        let path = self.push(Thunk::Unsupported("computed derivation path"));
+        let all = self.internal_field(Thunk::Done(Head::List(outputs.clone())))?;
+        let kind = self.internal_field(Thunk::Done(Head::String("derivation".into())))?;
+        let path = self.internal_field(Thunk::Unsupported("computed derivation path"))?;
+        let args = self.internal_field(Thunk::Alias(self.identity(arg)))?;
         for (name, id) in [
             ("all", all),
             ("type", kind),
-            ("drvAttrs", arg),
+            ("drvAttrs", args),
             ("outputName", names[0]),
             ("drvPath", path),
             ("outPath", path),
@@ -59,6 +60,8 @@ impl<'a> Eval<'a> {
         }
         let fields = Rc::new(fields.into_iter().collect::<Fields>());
         for (&id, &name) in outputs.iter().zip(names.iter()) {
+            self.charge(128)?;
+            let name = self.internal_field(Thunk::Alias(self.identity(name)))?;
             self.heap[id] = Thunk::Output {
                 fields: fields.clone(),
                 name,

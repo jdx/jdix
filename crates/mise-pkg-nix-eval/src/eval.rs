@@ -10,6 +10,7 @@ mod inspect;
 mod json;
 mod lists;
 mod matching;
+mod position;
 mod replace;
 mod sets;
 mod split;
@@ -107,6 +108,7 @@ enum Head<'a> {
 
 struct Eval<'a> {
     heap: Vec<Thunk<'a>>,
+    positions: Vec<(Id, Option<&'a crate::parse::Position>)>,
     order: &'a IdentifierOrder,
     budget: usize,
     depth_limit: usize,
@@ -237,6 +239,7 @@ impl<'a> Eval<'a> {
         // Globals are lexical bindings too. They take precedence over with.
         let mut eval = Self {
             heap: Vec::new(),
+            positions: Vec::new(),
             order,
             budget: WORK_BUDGET,
             depth_limit: 96,
@@ -326,6 +329,10 @@ impl<'a> Eval<'a> {
                 globals.insert(
                     "__pathExists",
                     Thunk::Done(Head::Primitive(Primitive::PathExists)),
+                );
+                globals.insert(
+                    "__unsafeGetAttrPos",
+                    Thunk::Done(Head::Primitive(Primitive::UnsafeGetAttrPos(None))),
                 );
                 globals.insert(
                     "__readDir",

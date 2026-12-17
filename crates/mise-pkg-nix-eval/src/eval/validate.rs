@@ -19,7 +19,7 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
             validate(right, scopes)?;
         }
         Expr::Let(fields, _) | Expr::Set { fields, .. } => {
-            for field in fields.named.values() {
+            for (field, _) in fields.named.values() {
                 if let Binding::Outer(var) = field {
                     validate(var, scopes)?;
                 }
@@ -37,12 +37,12 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
             for source in &fields.sources {
                 validate(source, scopes)?;
             }
-            for field in fields.named.values() {
+            for (field, _) in fields.named.values() {
                 if let Binding::Value(value) = field {
                     validate(value, scopes)?;
                 }
             }
-            for (key, value) in &fields.dynamic {
+            for (key, value, _) in &fields.dynamic {
                 validate(key, scopes)?;
                 validate(value, scopes)?;
             }
@@ -63,7 +63,7 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
                     .collect(),
             });
             if let Param::Fields { names, .. } = param {
-                for default in names.values().flatten() {
+                for default in names.values().filter_map(|(expr, _)| expr.as_ref()) {
                     validate(default, scopes)?;
                 }
             }

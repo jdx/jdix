@@ -263,6 +263,9 @@ impl CompatibilityTarget {
     /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when
     /// imported via a link. The calling expression is separate from the tree.
+    /// `builtins.unsafeGetAttrPos` reports the resolved logical source filename
+    /// and one-based line and byte column. Expression-only bindings and fields
+    /// without positions yield null. Internal derivation positions are unsupported.
     /// The expression and demanded files share 1 MiB, 128 files and the
     /// usual token and work budgets. Up to 256 lookup paths are cached.
     ///
