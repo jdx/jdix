@@ -330,6 +330,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
                 &nar::Links {
                     store: store.path(),
                     dependencies: HashSet::new(),
+                    verbatim: false,
                 },
                 len,
                 &mut vec![],
@@ -415,6 +416,48 @@ fn dependency_links_are_relative_and_rehashed_as_signed() {
     assert!(install(&target, DEP).is_err());
     for entry in installed {
         fs::set_permissions(entry.path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn verbatim_installs_keep_every_signed_link_target() {
+    let dep_name = &DEP[PREFIX.len()..];
+    let bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    // Targets the relocating layout refuses: links between objects, chains,
+    // and links that only resolve at the original store path.
+    for target in [
+        format!("{DEP}/file"),
+        format!("{DEP}/link/file"),
+        format!("../{dep_name}/file"),
+        "../../elsewhere".to_owned(),
+        "/etc/passwd".to_owned(),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let link_bytes = tree("bin", &target);
+        let root = Cache::signed(ROOT, DEP, &link_bytes, &link_bytes);
+        let fetch = |key: &str| -> io::Result<&[u8]> {
+            if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                Ok(dep.fetch(key))
+            } else {
+                Ok(root.fetch(key))
+            }
+        };
+        let installed = root.client.install_verbatim(ROOT, &store, fetch).unwrap();
+        let link = installed[0].path.join("link");
+        assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from(&target));
+        // Rehashed without downloading again, and never in the other layout.
+        assert_eq!(
+            root.client.install_verbatim(ROOT, &store, fetch).unwrap(),
+            installed
+        );
+        if target.starts_with(PREFIX) {
+            assert!(root.client.install(ROOT, &store, fetch).is_err());
+        }
+        for entry in installed {
+            fs::set_permissions(entry.path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 }
 
