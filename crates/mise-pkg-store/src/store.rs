@@ -1,5 +1,5 @@
 use crate::metadata::PREFIX;
-use crate::{Client, Compression, Error, Object};
+use crate::{CacheSource, Client, Compression, Error, Object, require_root, resolve_caches};
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -91,7 +91,7 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_with(&[root], store, fetch, false)
+        self.install_roots(&[root], store, fetch, false)
     }
 
     /// Like [Self::install], but keep every symlink target exactly as
@@ -121,16 +121,46 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_with(roots, store, fetch, true)
+        self.install_roots(roots, store, fetch, true)
     }
 
-    fn install_with<R: Read>(
+    fn install_roots<R: Read>(
         &self,
         roots: &[&str],
         store: &Path,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
         verbatim: bool,
     ) -> Result<Vec<Installed>, Error> {
+        let mut caches = [CacheSource::new(self, &mut fetch)];
+        require_root(
+            roots.first().copied().unwrap_or_default(),
+            Self::install_with(roots, store, &mut caches, verbatim)?,
+        )
+    }
+
+    /// Install verbatim using the ordered lookups of [Self::resolve_from_caches].
+    /// Each archive is fetched from the cache that authenticated its narinfo.
+    /// A root narinfo miss on every cache returns `Ok(None)`. A missing
+    /// dependency or any other metadata or archive error is fatal.
+    ///
+    /// Each cache can sign any path it is asked for. Cache order only sets
+    /// lookup precedence. If a later lookup selects a different signed NAR
+    /// for an installed path, verification fails and preserves the existing
+    /// object. Use a separate private verbatim store for the conflicting NAR.
+    pub fn install_verbatim_from_caches<R: Read>(
+        root: &str,
+        store: &Path,
+        caches: &mut [CacheSource<'_, R>],
+    ) -> Result<Option<Vec<Installed>>, Error> {
+        Self::install_with(&[root], store, caches, true)
+    }
+
+    fn install_with<R: Read>(
+        roots: &[&str],
+        store: &Path,
+        caches: &mut [CacheSource<'_, R>],
+        verbatim: bool,
+    ) -> Result<Option<Vec<Installed>>, Error> {
         // Anchor before any callback can change the working directory. Trim
         // trailing slashes and /. without resolving the final symlink.
         let store =
@@ -138,7 +168,9 @@ impl Client {
                 path: store.display().to_string(),
                 source,
             })?;
-        let objects = self.resolve_roots(roots, &mut fetch)?;
+        let Some(objects) = resolve_caches(roots, caches)? else {
+            return Ok(None);
+        };
         // Cover stage cleanup, publication and warm verification. Concurrent
         // installers share this lock. Only a GC snapshot needs exclusivity.
         let _activity = private_dir(&store).map_err(|source| Error::Store {
@@ -149,7 +181,7 @@ impl Client {
             &store,
             objects
                 .iter()
-                .map(|object| &object.store_path[PREFIX.len()..]),
+                .map(|record| &record.object.store_path[PREFIX.len()..]),
         )
         .map_err(|source| Error::Store {
             path: store.display().to_string(),
@@ -158,14 +190,18 @@ impl Client {
         // Reverse breadth-first order can visit a shared dependency too late.
         // Walk references in postorder, skipping back edges. Absolute links
         // across a back edge fail closed even with a populated local cache.
-        let by_path: HashMap<_, _> = objects.iter().map(|o| (o.store_path.as_str(), o)).collect();
+        let by_path: HashMap<_, _> = objects
+            .iter()
+            .map(|record| (record.object.store_path.as_str(), record))
+            .collect();
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
-        let mut pending: Vec<_> = objects.iter().rev().map(|o| (o, false)).collect();
-        while let Some((object, expanded)) = pending.pop() {
+        let mut pending: Vec<_> = objects.iter().rev().map(|record| (record, false)).collect();
+        while let Some((record, expanded)) = pending.pop() {
+            let object = &record.object;
             if !expanded {
                 if seen.insert(&object.store_path) {
-                    pending.push((object, true));
+                    pending.push((record, true));
                     for reference in &object.references {
                         pending.push((by_path[reference.as_str()], false));
                     }
@@ -189,7 +225,8 @@ impl Client {
                 source,
             };
             if let Publication::Reused =
-                install_one(object, &path, &links, &mut fetch).map_err(local)?
+                install_one(object, &path, &links, &mut caches[record.cache_index].fetch)
+                    .map_err(local)?
                 && missing.contains(name)
             {
                 // A concurrent writer won since preflight. Matching bytes
@@ -200,12 +237,12 @@ impl Client {
         }
         let installed = objects
             .into_iter()
-            .map(|object| Installed {
-                path: store.join(&object.store_path[PREFIX.len()..]),
-                object,
+            .map(|record| Installed {
+                path: store.join(&record.object.store_path[PREFIX.len()..]),
+                object: record.object,
             })
             .collect();
-        Ok(installed)
+        Ok(Some(installed))
     }
 }
 
