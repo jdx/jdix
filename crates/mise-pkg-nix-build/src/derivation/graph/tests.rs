@@ -62,7 +62,10 @@ fn pass_as_file_matches_nix_and_keeps_references_checked() {
     drv["env"]["fooPath"] = json!("explicit");
     let mut drv: Derivation = serde_json::from_value(drv.take()).unwrap();
     drv.validate(SEED).unwrap();
-    assert!(matches!(drv.validate_relocated(SEED), Err(Unsupported(_))));
+    assert!(matches!(
+        drv.validate_without_build_files(SEED),
+        Err(Unsupported(_))
+    ));
     let context = Context {
         builds: &builds,
         pool: &Pool::new(&inputs.objects).unwrap(),

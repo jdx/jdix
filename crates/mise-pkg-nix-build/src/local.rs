@@ -1,6 +1,6 @@
 //! Bind the local root and its lock to one immutable, in-memory snapshot.
 use crate::{BuildError, FetchedSources, Installable, ResolvedInstallable};
-use mise_pkg_nix_eval::verified::FlakeClosure;
+use mise_pkg_nix_eval::verified::{FlakeClosure, LocalGitRevision};
 use mise_pkg_store::source::{LargeSource, nar_from_directory, nar_hash};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -15,6 +15,7 @@ pub struct LocalFlake {
     hash: String,
     lock: String,
     flake_dir: String,
+    git: Option<LocalGitRevision>,
 }
 
 impl LocalFlake {
@@ -74,7 +75,39 @@ impl LocalFlake {
             hash,
             lock,
             flake_dir: flake_dir.to_owned(),
+            git: None,
         })
+    }
+
+    /// Attach metadata for a clean Git snapshot without submodules. Supply
+    /// the authenticated HEAD revision, commit timestamp and optional count
+    /// of reachable commits. The caller must compare the snapshot to HEAD.
+    pub fn with_git_revision(
+        mut self,
+        revision: &str,
+        last_modified: u64,
+        rev_count: Option<u64>,
+    ) -> Result<Self, BuildError> {
+        self.git = Some(
+            LocalGitRevision::clean(revision, last_modified, rev_count)
+                .map_err(|err| BuildError::Invalid(err.to_string()))?,
+        );
+        Ok(self)
+    }
+
+    /// Attach metadata for a dirty tracked working tree without submodules.
+    /// The caller supplies the authenticated HEAD revision and timestamp and
+    /// checks that the snapshot contains the tracked working tree contents.
+    pub fn with_dirty_git_revision(
+        mut self,
+        revision: &str,
+        last_modified: u64,
+    ) -> Result<Self, BuildError> {
+        self.git = Some(
+            LocalGitRevision::dirty(revision, last_modified)
+                .map_err(|err| BuildError::Invalid(err.to_string()))?,
+        );
+        Ok(self)
     }
 
     /// SHA-256 SRI of the root. Compare with any saved pin before fetching.
@@ -143,6 +176,13 @@ impl LocalFlake {
                 "local flake lock does not match fetched inputs".into(),
             ));
         }
-        inputs.resolve_installable_at(&self.nar, &self.hash, &self.flake_dir, system, installable)
+        inputs.resolve_installable_at(
+            &self.nar,
+            &self.hash,
+            &self.flake_dir,
+            system,
+            installable,
+            self.git.as_ref(),
+        )
     }
 }

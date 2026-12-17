@@ -11,6 +11,7 @@ mod derivation;
 mod equality;
 #[cfg(feature = "verified-sources")]
 mod fetch_url;
+mod field_name;
 mod flakes;
 mod imports;
 mod inspect;
@@ -34,10 +35,10 @@ use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
 use context::{Context, StringBuffer};
+use field_name::FieldName;
 pub(crate) use flakes::graph_package;
 use imports::Imports;
 use inspect::Kind;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use validate::validate;
@@ -49,7 +50,7 @@ const MAX_DATA_DEPTH: usize = 64;
 pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 // Sorted for metered binary search. Only computed names need owned storage.
-type Fields<'a> = Vec<(Cow<'a, str>, Id)>;
+type Fields<'a> = Vec<(FieldName<'a>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;
 
 #[derive(Default)]
@@ -99,7 +100,7 @@ enum Thunk<'a> {
     },
     MappedField {
         function: Id,
-        key: Rc<str>,
+        key: FieldName<'a>,
         argument: Id,
     },
     Mapped {
@@ -123,6 +124,9 @@ enum Head<'a> {
     String(Rc<str>),
     ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
+    // Lexical parents above a verified source. No tree ID or file access.
+    #[cfg(feature = "verified-sources")]
+    ArchiveAncestor(&'static str),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
@@ -507,8 +511,10 @@ impl<'a> Eval<'a> {
                     return Err(Error::Limit);
                 }
                 self.busy(id);
-                self.charge(128)?;
-                let key = self.push(Thunk::Done(Head::String(key)));
+                // A failed callback may be retried. Charge each conversion
+                // from the shared field name to a Nix string.
+                self.charge(128 + key.len())?;
+                let key = self.push(Thunk::Done(Head::String(key.as_ref().into())));
                 let func = self.force(function, depth + 2)?;
                 let partial = self.apply(func, key, depth + 2)?;
                 self.apply(partial, argument, depth + 1)?

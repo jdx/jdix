@@ -8,7 +8,8 @@
 //!
 //! For tools use [select_tool] and [select_tool_locked] to bind the output
 //! and main program to the same evaluation. For a specific output name use
-//! [select] and [select_locked].
+//! [select] and [select_locked]. For development libraries use
+//! [select_library] and [select_library_locked].
 //!
 //! ```no_run
 //! use mise_pkg::nix::{Client, nixpkgs};
@@ -81,14 +82,57 @@ pub fn select(
     evaluate(source, system, attr, Some(output)).map(|(output, _)| output)
 }
 
-// A named library output need not have usable program metadata. Request it
-// only for tools, in the same evaluation as the output identity check.
+/// Select a library in discovery order from one evaluation. Require `out`
+/// and prepend `dev` when the reconstructed derivation declares it. An
+/// invalid declared output fails the selection. Program metadata is unused.
+/// Check the version against the request before calling [install_group].
+pub fn select_library(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+) -> Result<Vec<Output>, SelectError> {
+    evaluate_outputs(source, system, attr, Request::Library).map(|(outputs, _)| outputs)
+}
+
+/// Re-evaluate the library independently of the lock. Require the exact
+/// output count, discovery order and identity of every selected output.
+pub fn select_library_locked(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    locked: &[Record],
+) -> Result<Vec<Output>, SelectError> {
+    let outputs = select_library(source, system, attr)?;
+    if !outputs.iter().map(Output::record).eq(locked) {
+        return Err(SelectError::LockMismatch);
+    }
+    Ok(outputs)
+}
+
+enum Request<'a> {
+    Named(&'a str),
+    Tool,
+    Library,
+}
+
 fn evaluate(
     source: &LargeSource<'_>,
     system: &str,
     attr: &str,
     requested: Option<&str>,
 ) -> Result<(Output, Option<String>), SelectError> {
+    let request = requested.map_or(Request::Tool, Request::Named);
+    let (outputs, program) = evaluate_outputs(source, system, attr, request)?;
+    let [output] = outputs.try_into().map_err(|_| SelectError::InvalidOutput)?;
+    Ok((output, program))
+}
+
+fn evaluate_outputs(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    request: Request<'_>,
+) -> Result<(Vec<Output>, Option<String>), SelectError> {
     // Interpolate only bounded literal components, always double quoted.
     // In particular, no escapes, quotes or Nix interpolation markers.
     let component = |s: &str| {
@@ -101,7 +145,7 @@ fn evaluate(
         "x86_64-linux" | "aarch64-linux" | "x86_64-darwin" | "aarch64-darwin"
     ) || attr.len() > 256
         || !attr.split('.').all(component)
-        || requested.is_some_and(|output| output.len() > 64 || !component(output))
+        || matches!(request, Request::Named(output) if output.len() > 64 || !component(output))
     {
         return Err(SelectError::InvalidRequest);
     }
@@ -110,10 +154,14 @@ fn evaluate(
     // Search the intrinsic output list to avoid selecting unrelated fields
     // (such as a passthrough argument named "bin") as if they were outputs.
     let attr_path = attr.replace('.', "\".\"");
-    let (output, program) = match requested {
-        Some(output) => (format!(r#""{output}""#), "null"),
-        None => (
-            r#"if builtins.any (o: o.outputName == "bin") d.all then "bin" else "out""#.into(),
+    let (names, program) = match request {
+        Request::Named(output) => (format!(r#"[ "{output}" ]"#), "null"),
+        Request::Library => (
+            r#"if has "dev" then [ "dev" "out" ] else [ "out" ]"#.into(),
+            "null",
+        ),
+        Request::Tool => (
+            r#"if has "bin" then [ "bin" ] else [ "out" ]"#.into(),
             r#"if builtins.isString pkg.name then
                  pkg.meta.mainProgram or (pkg.pname or (builtins.parseDrvName pkg.name).name)
                else null"#,
@@ -124,16 +172,19 @@ fn evaluate(
           pkgs = import ./. {{ system = "{system}"; config = {{}}; overlays = []; }};
           pkg = pkgs."{attr_path}";
           d = builtins.derivation pkg.drvAttrs;
-          output = {output};
-          declared = builtins.getAttr output pkg;
-          outputs = builtins.filter (o: o.outputName == output) d.all;
-          computed = builtins.head outputs;
+          has = name: builtins.any (o: o.outputName == name) d.all;
+          checked = output: let
+            declared = builtins.getAttr output pkg;
+            outputs = builtins.filter (o: o.outputName == output) d.all;
+            computed = builtins.head outputs;
+          in if builtins.length outputs == 1 && declared.drvPath == d.drvPath
+             && declared.outputName == output && declared.outPath == computed.outPath
+             && (pkg.outputName != output || pkg.outPath == computed.outPath)
+             then [ output computed.outPath ] else null;
+          paths = builtins.map checked ({names});
         in if pkg.type == "derivation" && d.system == "{system}" && pkg.system == d.system
-           && builtins.length outputs == 1
-           && pkg.drvPath == d.drvPath && declared.drvPath == d.drvPath
-           && declared.outputName == output && declared.outPath == computed.outPath
-           && (pkg.outputName != output || pkg.outPath == computed.outPath)
-           then [ pkg.version d.drvPath computed.outPath output ({program}) ] else null"#
+           && pkg.drvPath == d.drvPath && builtins.all builtins.isList paths
+           then [ pkg.version d.drvPath paths ({program}) ] else null"#
     );
     let value = CompatibilityTarget::Nix2_36.evaluate_archive_with_profile(
         &expr,
@@ -146,8 +197,7 @@ fn evaluate(
     let [
         Value::String(version),
         Value::String(drv_path),
-        Value::String(store_path),
-        Value::String(output),
+        Value::List(paths),
         program,
     ] = fields.as_slice()
     else {
@@ -156,21 +206,30 @@ fn evaluate(
     if version.is_empty() || version.chars().any(char::is_control) {
         return Err(SelectError::InvalidOutput);
     }
-    let output = Output(Record {
-        source_nar_hash: source.nar_hash().into(),
-        system: system.into(),
-        attr: attr.into(),
-        output: output.clone(),
-        version: version.clone(),
-        drv_path: drv_path.clone(),
-        store_path: store_path.clone(),
-    });
-    let program = match program {
-        Value::String(name) if requested.is_none() => Some(name.clone()),
-        Value::Null if requested.is_some() => None,
+    let program = match (request, program) {
+        (Request::Tool, Value::String(name)) => Some(name.clone()),
+        (Request::Library | Request::Named(_), Value::Null) => None,
         _ => return Err(SelectError::InvalidOutput),
     };
-    Ok((output, program))
+    let mut outputs = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Value::List(pair) = path else {
+            return Err(SelectError::InvalidOutput);
+        };
+        let [Value::String(output), Value::String(store_path)] = pair.as_slice() else {
+            return Err(SelectError::InvalidOutput);
+        };
+        outputs.push(Output(Record {
+            source_nar_hash: source.nar_hash().into(),
+            system: system.into(),
+            attr: attr.into(),
+            output: output.clone(),
+            version: version.clone(),
+            drv_path: drv_path.clone(),
+            store_path: store_path.clone(),
+        }));
+    }
+    Ok((outputs, program))
 }
 
 /// Re-evaluate the independently requested output. Even a change to the

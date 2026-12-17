@@ -115,6 +115,14 @@ pub(super) enum Coercion {
     PathName,
 }
 
+fn dir_of(text: &str) -> &str {
+    match text.rsplit_once('/') {
+        None => ".",
+        Some(("", _)) => "/",
+        Some((parent, _)) => parent,
+    }
+}
+
 impl<'a> Eval<'a> {
     pub(super) fn apply_primitive(
         &mut self,
@@ -355,12 +363,20 @@ impl<'a> Eval<'a> {
             Primitive::StringLength | Primitive::BaseNameOf | Primitive::DirOf => {
                 let value = self.force(arg, depth)?;
                 #[cfg(feature = "verified-sources")]
-                if matches!(op, Primitive::DirOf)
-                    && self.archive_mode()
-                    && let Head::Path(path) = &value
-                {
-                    self.charge(128 + path.target_len())?;
-                    return Ok(Head::Path(path.archive_parent()?.into()));
+                if matches!(op, Primitive::DirOf) && self.archive_mode() {
+                    match &value {
+                        Head::Path(path) => {
+                            self.charge(128 + path.target_len())?;
+                            return Ok(match path.archive_parent() {
+                                Some(parent) => Head::Path(parent.into()),
+                                None => Head::ArchiveAncestor("/nix/store"),
+                            });
+                        }
+                        Head::ArchiveAncestor(path) => {
+                            return Ok(Head::ArchiveAncestor(dir_of(path)));
+                        }
+                        _ => {}
+                    }
                 }
                 let mut text = StringBuffer::default();
                 self.stringify(
@@ -385,11 +401,7 @@ impl<'a> Eval<'a> {
                     let trimmed = text.strip_suffix('/').unwrap_or(&text);
                     trimmed.rsplit_once('/').map_or(trimmed, |(_, name)| name)
                 } else {
-                    match text.rsplit_once('/') {
-                        None => ".",
-                        Some(("", _)) => "/",
-                        Some((parent, _)) => parent,
-                    }
+                    dir_of(&text)
                 };
                 Ok(contextual(part.into(), context))
             }

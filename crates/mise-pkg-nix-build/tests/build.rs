@@ -11,6 +11,8 @@ const DRV: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo.drv";
 const TOOL_DRV: &str = "ffffffffffffffffffffffffffffffff-tool.drv";
 const TOOL: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
 const SCRIPT: &str = "cccccccccccccccccccccccccccccccc-script";
+/// `builtins.placeholder "out"` in official Nix 2.36.
+const PLACEHOLDER: &str = "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9";
 
 // A concurrent fork can briefly inherit the writable descriptor while
 // another test copies its shell. Linux then rejects exec with ETXTBSY.
@@ -136,6 +138,24 @@ fn builds_at_final_path_and_rewrites_child_invocations() {
         Err(BuildError::Occupied(_))
     ));
     assert!(path.exists());
+}
+
+#[test]
+fn resolves_the_output_placeholder_to_the_private_output() {
+    let mut f = Fixture::new(
+        r#"
+        test "$1" = "$out"
+        test "$prefix" = "$out/bin"
+        printf "%s" "$1" > "$1"
+    "#,
+    );
+    let drv = &mut f.json["derivations"][DRV];
+    drv["args"].as_array_mut().unwrap().push(json!(PLACEHOLDER));
+    drv["env"]["prefix"] = json!(format!("{PLACEHOLDER}/bin"));
+    let plan = f.plan().unwrap();
+    let path = plan.output_path();
+    plan.execute_trusted().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), path.to_str().unwrap());
 }
 
 #[test]

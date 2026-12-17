@@ -46,8 +46,10 @@ sha256() {
 
 # Fetch a release artifact over HTTPS and check it against a pinned SHA-256.
 download() {
+  echo "Downloading ${1##*/}"
+  # Bound each attempt so a stalled transfer can retry before the job times out.
   curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
-    --location --retry 2 "$1" -o "$2"
+    --location --connect-timeout 15 --max-time 90 --retry 2 "$1" -o "$2" || return 1
   if [[ $(sha256 "$2") != "$3" ]]; then
     echo "Checksum mismatch for $1" >&2
     return 1

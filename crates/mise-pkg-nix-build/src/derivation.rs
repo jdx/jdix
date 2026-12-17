@@ -5,6 +5,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+mod develop;
+#[cfg(target_os = "linux")]
+pub use develop::DevShellPlan;
+
 mod fixed;
 mod graph;
 mod native;
@@ -191,9 +196,8 @@ impl Derivation {
         Ok(&out.path)
     }
 
-    /// Relocated builds rewrite store paths in arguments and environment
-    /// variables only.
-    fn validate_relocated(&self, name: &str) -> Result<&str, BuildError> {
+    /// Relocated builds and development commands do not stage attribute files.
+    fn validate_without_build_files(&self, name: &str) -> Result<&str, BuildError> {
         let out = self.validate(name)?;
         if self.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
             return Err(Unsupported("passAsFile".into()));
@@ -277,6 +281,16 @@ fn rewrite(mut value: &str, paths: &BTreeMap<&str, &str>) -> Result<String, Buil
     }
     result.push_str(value);
     Ok(result)
+}
+
+/// Nix replaces `builtins.placeholder "out"` with the output's store path when
+/// the build starts. The relocation then maps that path like any other
+/// reference, so the builder sees the private output it writes to.
+fn relocate(value: &str, out: &str, paths: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
+    rewrite(
+        &value.replace(&store::placeholder("out"), &format!("{STORE}{out}")),
+        paths,
+    )
 }
 
 struct Bindings<'a> {
@@ -368,7 +382,7 @@ impl BuildPlan {
             return Err(Unsupported("expected one v4 derivation".into()));
         }
         let (name, drv) = doc.derivations.into_iter().next().unwrap();
-        drv.validate_relocated(&name)?;
+        drv.validate_without_build_files(&name)?;
         Self::prepare_one(&drv, json, store, staged.iter().collect(), isolated)
     }
 
@@ -398,11 +412,11 @@ impl BuildPlan {
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(&(
             if !isolated {
-                "mise-pkg-nix-build-v2"
+                "mise-pkg-nix-build-v3"
             } else if cfg!(target_os = "macos") {
-                "mise-pkg-nix-build-seatbelt-v1"
+                "mise-pkg-nix-build-seatbelt-v2"
             } else {
-                "mise-pkg-nix-build-bwrap-v2"
+                "mise-pkg-nix-build-bwrap-v3"
             },
             prefix,
             staged,
@@ -419,12 +433,12 @@ impl BuildPlan {
         let args = drv
             .args
             .iter()
-            .map(|arg| rewrite(arg, &paths))
+            .map(|arg| relocate(arg, out, &paths))
             .collect::<Result<_, _>>()?;
         let env = drv
             .env
             .iter()
-            .map(|(k, v)| Ok((k.clone(), rewrite(v, &paths)?)))
+            .map(|(k, v)| Ok((k.clone(), relocate(v, out, &paths)?)))
             .collect::<Result<_, BuildError>>()?;
         Ok(Self {
             id,

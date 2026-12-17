@@ -1,8 +1,7 @@
 mod lower;
-use super::{Eval, Fields, Head, Id, Thunk};
+use super::{Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
 pub(super) use lower::Identities;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -38,7 +37,7 @@ impl<'a> Eval<'a> {
             };
             self.charge_insert(&name, fields.len())?;
             let output = self.internal_field(Thunk::Busy)?;
-            fields.insert(Cow::Owned(name.to_string()), output);
+            fields.insert(FieldName::from(name.to_string()), output);
             outputs.push(output);
         }
         let first = *outputs
@@ -61,7 +60,7 @@ impl<'a> Eval<'a> {
             ("outPath", path), // Replaced for each named output below.
         ] {
             self.charge_insert(name, fields.len())?;
-            fields.insert(Cow::Borrowed(name), id);
+            fields.insert(FieldName::from(name), id);
         }
         let fields = Rc::new(fields.into_iter().collect::<Fields>());
         for (&id, &name) in outputs.iter().zip(names.iter()) {
@@ -86,9 +85,10 @@ impl<'a> Eval<'a> {
         name: Id,
         path: Id,
     ) -> Result<Head<'a>> {
-        let mut result = Fields::new();
+        self.charge(64 * fields.len())?;
+        let mut result = Fields::with_capacity(fields.len());
         for (key, id) in fields {
-            self.charge(64 + key.len())?;
+            self.charge(key.len())?;
             result.push((
                 key.clone(),
                 match key.as_ref() {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::derivation::store::placeholder;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
@@ -130,6 +131,87 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
         graph.execute_trusted(&mut cache),
         Err(BuildError::Output(_))
     ));
+}
+
+/// The seed alone, writing to `builtins.placeholder "out"` from its arguments
+/// and environment.
+fn placeholder_document() -> Value {
+    let placeholder = placeholder("out");
+    let mut doc = document();
+    let derivations = doc["derivations"].as_object_mut().unwrap();
+    derivations.retain(|name, _| name == SEED);
+    let seed = &mut derivations[SEED];
+    seed["args"] = json!([
+        "-eu",
+        "-c",
+        "test \"$0\" = \"$out\"\ntest \"$prefix\" = \"$out/bin\"\nprintf '%s\\n' \"$0\" > \"$0\"",
+        placeholder,
+    ]);
+    seed["env"]["prefix"] = json!(format!("{placeholder}/bin"));
+    doc
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"
+)]
+fn isolated_builder_sees_the_private_output_for_its_placeholder() {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store = tmp.path().canonicalize().unwrap();
+    let staged = [tool(&store, &trusted_shell())];
+    let doc = serde_json::to_vec(&placeholder_document()).unwrap();
+    let graph = RelocatedBuildGraph::from_json(&doc, SEED, &store, &staged).unwrap();
+    let output = graph
+        .execute_trusted(&mut RelocatedBuildCache::default())
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&output.path).unwrap(),
+        format!("{}\n", output.path.display())
+    );
+}
+
+#[test]
+fn placeholders_resolve_before_relocation_but_keep_the_recipe_as_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().canonicalize().unwrap();
+    let staged = [tool(&store, b"not executed")];
+    let plan = |doc: &Value| {
+        let json = serde_json::to_vec(doc).unwrap();
+        RelocatedBuildGraph::from_json(&json, SEED, &store, &staged)
+    };
+    let doc = placeholder_document();
+    let mut seen = None;
+    plan(&doc)
+        .unwrap()
+        .run(&mut RelocatedBuildCache::default(), |plan: BuildPlan| {
+            let out = plan.output_path();
+            let out = out.to_str().unwrap();
+            assert_eq!(plan.args[3], out);
+            assert_eq!(plan.env["prefix"], format!("{out}/bin"));
+            seen = Some(plan.id.clone());
+            Err(BuildError::Invalid("not executed".into()))
+        })
+        .unwrap_err();
+    // Writing the output path directly gives the same builder view but a
+    // different recipe.
+    let mut literal = doc.clone();
+    literal["derivations"][SEED]["args"][3] =
+        json!("/nix/store/55555555555555555555555555555555-seed");
+    plan(&literal)
+        .unwrap()
+        .run(&mut RelocatedBuildCache::default(), |plan: BuildPlan| {
+            assert_ne!(Some(&plan.id), seen.as_ref());
+            Err(BuildError::Invalid("not executed".into()))
+        })
+        .unwrap_err();
+    // A placeholder joined to a longer name is not the output.
+    let mut joined = doc;
+    joined["derivations"][SEED]["args"][3] = json!(format!("{}x", placeholder("out")));
+    assert!(plan(&joined).is_err());
 }
 
 // CI can exercise scheduling, receipts and tree audits without user namespaces.
