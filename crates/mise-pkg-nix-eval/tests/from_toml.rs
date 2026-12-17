@@ -174,3 +174,21 @@ fn bounds_nested_dotted_keys_without_accumulating_sibling_entries() {
     let nested = format!("{outer}x = [\n{{ {inner}y = 1 }}\n]");
     assert_eq!(decode(&nested), Err(Error::Limit));
 }
+
+#[test]
+fn global_toml_decoder_is_lexical_and_can_be_shadowed() {
+    assert_eq!(
+        evaluate(r#"with { fromTOML = throw "unused"; }; (fromTOML "v=0x2a").v"#),
+        Ok(Value::Int(42))
+    );
+    assert_eq!(
+        evaluate(r#"let fromTOML = _: 7; in fromTOML "bad""#),
+        Ok(Value::Int(7))
+    );
+    for name in ["fromJSON", "readFile"] {
+        assert_eq!(
+            evaluate(&format!("let unused = {name}; in 1")),
+            Err(Error::Undefined(name.into()))
+        );
+    }
+}

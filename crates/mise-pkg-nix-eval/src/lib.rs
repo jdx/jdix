@@ -61,7 +61,7 @@
 //! default, without evaluating the defaults. `builtins.typeOf` and the `isAttrs`, `isBool`,
 //! `isFloat`, `isFunction`, `isInt`, `isList`, `isNull`, `isPath` and `isString`
 //! predicates inspect only the outer type. Float literals remain unsupported.
-//! `map`, `isNull`, `removeAttrs` and `toString` are available without
+//! `map`, `isNull`, `fromTOML`, `removeAttrs` and `toString` are available without
 //! the `builtins.` prefix. These globals take precedence over helpers from
 //! `with helpers;`. Select `helpers.removeAttrs` or `helpers.isNull` explicitly
 //! to use a helper of the same name.
@@ -87,8 +87,9 @@
 //! from `flake = false` inputs. Enable `verified-sources` for the `verified`
 //! module, which additionally checks full NAR bindings and exposes the
 //! verified `narHash` on non-root inputs. File maps alone cannot supply it.
-//! Single-source
-//! evaluation and [plan_locked_package] reject paths. No API consults host
+//! The same feature enables `CompatibilityTarget::evaluate_archive` for
+//! plain expressions with a single verified tree. [evaluate] and
+//! [plan_locked_package] reject paths. No API consults host
 //! state or performs store operations.
 //!
 //! Sources are limited to 1 MiB and 131,072 tokens. Parsing, evaluation and
@@ -216,6 +217,22 @@ pub enum CompatibilityTarget {
 }
 
 impl CompatibilityTarget {
+    /// Evaluate an expression at the root of a caller-verified archive.
+    /// Only relative path literals grant access to `import` and `builtins.readFile`.
+    /// A module uses its resolved archive path as its origin, even when
+    /// imported via a link. The calling expression is separate from the tree.
+    /// The expression and demanded files share 1 MiB, 128 files and the
+    /// usual token and work budgets. Up to 256 lookup paths are cached.
+    #[cfg(feature = "verified-sources")]
+    pub fn evaluate_archive(
+        self,
+        expression: &str,
+        source: &mise_pkg_store::source::LargeSource<'_>,
+    ) -> Result<Value> {
+        let (bundle, expr) = bundle::Bundle::from_archive(expression, source)?;
+        eval::archive(&expr, &bundle, self)
+    }
+
     /// Evaluate plain data with an explicit language target. [evaluate] and
     /// package planning leave `builtins.nixVersion` unsupported by default.
     pub fn evaluate(self, source: &str) -> Result<Value> {

@@ -1,0 +1,156 @@
+#![cfg(feature = "verified-sources")]
+
+use mise_pkg_nix_eval::{CompatibilityTarget::Nix2_36, Error, Value};
+use mise_pkg_store::source::LargeSource;
+
+// Independent SHA-256 SRI for the synthetic tree below.
+const PIN: &str = "sha256-XEk3l2ApwdtTQ5NVBUvnBTwOjgtKS5efhDm6SJ/JVRs=";
+
+fn tokens(nar: &mut Vec<u8>, parts: &[&[u8]]) {
+    for part in parts {
+        nar.extend((part.len() as u64).to_le_bytes());
+        nar.extend(*part);
+        nar.resize(nar.len().next_multiple_of(8), 0);
+    }
+}
+
+fn entry(nar: &mut Vec<u8>, name: &str, kind: &[u8]) {
+    tokens(
+        nar,
+        &[
+            b"entry",
+            b"(",
+            b"name",
+            name.as_bytes(),
+            b"node",
+            b"(",
+            b"type",
+            kind,
+        ],
+    );
+}
+
+fn file(nar: &mut Vec<u8>, name: &str, data: &[u8]) {
+    entry(nar, name, b"regular");
+    tokens(nar, &[b"contents", data, b")", b")"]);
+}
+
+fn link(nar: &mut Vec<u8>, name: &str, target: &[u8]) {
+    entry(nar, name, b"symlink");
+    tokens(nar, &[b"target", target, b")", b")"]);
+}
+
+fn fixture() -> Vec<u8> {
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    let big = format!("#{}\n1", " ".repeat(530_000));
+    link(&mut nar, ".version", b"lib/version");
+    link(&mut nar, "alias", b"big");
+    file(&mut nar, "bad", b"\xff");
+    file(&mut nar, "big", big.as_bytes());
+    file(&mut nar, "cycle", b"import ./cycle");
+    link(&mut nar, "escape", b"../secret");
+    for i in 0..128 {
+        file(&mut nar, &format!("f{i:03}"), b"1");
+    }
+    entry(&mut nar, "lib", b"directory");
+    file(
+        &mut nar,
+        "default.nix",
+        b"{ n = import ./n; version = builtins.readFile ./version; }",
+    );
+    file(&mut nar, "n", b"42");
+    file(&mut nar, "version", b"test");
+    tokens(&mut nar, &[b")", b")"]);
+    file(&mut nar, "more", big.as_bytes());
+    file(&mut nar, "unbound", b"ambient");
+    tokens(&mut nar, &[b")"]);
+    nar
+}
+
+#[test]
+fn archive_imports_use_the_defining_directory_and_explicit_version() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = "let lib = import ./lib; in [ lib.n lib.version (builtins.readFile ./.version) builtins.nixVersion ]";
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(vec![
+            Value::Int(42),
+            Value::String("test".into()),
+            Value::String("test".into()),
+            Value::String("2.36.0".into()),
+        ]))
+    );
+    assert!(Nix2_36.evaluate(expr).is_err());
+    assert_eq!(
+        Nix2_36.evaluate_archive("let ambient = 3; in import ./unbound", &source),
+        Err(Error::Undefined("ambient".into()))
+    );
+    assert_eq!(
+        Nix2_36.evaluate_archive("import ./cycle", &source),
+        Err(Error::Recursion)
+    );
+}
+
+#[test]
+fn reads_require_archive_path_authority() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    for expr in [
+        "builtins.readFile ./bad",
+        "builtins.readFile ./lib",
+        "builtins.readFile ./escape",
+        "builtins.readFile /etc/passwd",
+        "builtins.readFile ../secret",
+        "import ./absent",
+        "import \"./big\"",
+        "builtins.readFile \"./big\"",
+        "derivation {}",
+    ] {
+        assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn only_demanded_files_share_the_expression_budget() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    assert_eq!(eval("import ./alias + import ./big"), Ok(Value::Int(2)));
+    assert_eq!(eval("import ./big + import ./more"), Err(Error::Limit));
+    assert_eq!(
+        eval("import ./big + builtins.readFile ./more"),
+        Err(Error::Limit)
+    );
+    let mut imports = (0..127)
+        .map(|i| format!("(import ./f{i:03}) "))
+        .collect::<String>();
+    assert_eq!(
+        eval(&format!("[ {imports} ]")),
+        Ok(Value::List(vec![Value::Int(1); 127]))
+    );
+    imports.push_str("(import ./f127)");
+    assert_eq!(eval(&format!("[ {imports} ]")), Err(Error::Limit));
+}
+
+#[test]
+fn symlink_target_is_an_archive_name_not_a_path_literal() {
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    link(&mut nar, "alias", b"folder @1/main.nix");
+    entry(&mut nar, "folder @1", b"directory");
+    file(&mut nar, "main.nix", b"import ./next.nix");
+    file(&mut nar, "next.nix", b"42");
+    tokens(&mut nar, &[b")", b")", b")"]);
+    let pin = "sha256-RjlsUqHHIn5fwO+gyjacfF62hx3GrHj0CB2/AAhEX6c=";
+    let source = LargeSource::verify(&nar, pin).unwrap();
+    assert_eq!(
+        Nix2_36.evaluate_archive("builtins.readFile ./alias", &source),
+        Ok(Value::String("import ./next.nix".into()))
+    );
+    assert_eq!(
+        Nix2_36.evaluate_archive("import ./alias", &source),
+        Ok(Value::Int(42))
+    );
+}

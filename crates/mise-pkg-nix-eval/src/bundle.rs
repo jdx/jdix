@@ -1,3 +1,6 @@
+#[cfg(feature = "verified-sources")]
+mod archive;
+
 use crate::parse::{self, Expr};
 use crate::{Error, Result};
 use std::cell::OnceCell;
@@ -10,8 +13,8 @@ pub(crate) const MAX_PATH: usize = 512;
 
 // The arena owns parsed expressions for one plan. Closures can borrow a file
 // even after its import returns. No source or result is shared between callers.
-struct Source<'a> {
-    text: &'a str,
+struct Source<T> {
+    text: T,
     expr: OnceCell<Result<Expr>>,
 }
 
@@ -37,11 +40,13 @@ impl Origin {
 }
 
 struct Tree<'a> {
-    files: BTreeMap<&'a str, Source<'a>>,
+    files: BTreeMap<&'a str, Source<&'a str>>,
     directories: BTreeSet<&'a str>,
 }
 
 pub(crate) struct Bundle<'a> {
+    #[cfg(feature = "verified-sources")]
+    archive: Option<archive::Archive<'a>>,
     trees: Vec<Tree<'a>>,
     remaining_files: usize,
     remaining_bytes: usize,
@@ -51,6 +56,8 @@ pub(crate) struct Bundle<'a> {
 impl<'a> Bundle<'a> {
     pub(crate) fn new(sources: &'a BTreeMap<String, String>) -> Result<Self> {
         let mut bundle = Self {
+            #[cfg(feature = "verified-sources")]
+            archive: None,
             trees: Vec::new(),
             remaining_files: MAX_FILES,
             remaining_bytes: parse::MAX_SOURCE,
@@ -92,7 +99,7 @@ impl<'a> Bundle<'a> {
             files.insert(
                 path.as_str(),
                 Source {
-                    text,
+                    text: text.as_str(),
                     expr: OnceCell::new(),
                 },
             );
@@ -108,7 +115,13 @@ impl<'a> Bundle<'a> {
     }
 
     // Exact file access, without the directory fallback used by import.
-    pub(crate) fn read(&self, tree: TreeId, path: &str) -> Result<&'a str> {
+    pub(crate) fn read(&self, tree: TreeId, path: &str) -> Result<&str> {
+        #[cfg(feature = "verified-sources")]
+        if tree == ROOT_TREE
+            && let Some(archive) = &self.archive
+        {
+            return Ok(&archive.get(path, false)?.1.text);
+        }
         self.trees
             .get(tree.0)
             .and_then(|tree| tree.files.get(path))
@@ -121,6 +134,13 @@ impl<'a> Bundle<'a> {
     }
 
     pub(crate) fn load(&self, tree: TreeId, path: &str) -> Result<(&str, &Expr)> {
+        #[cfg(feature = "verified-sources")]
+        if tree == ROOT_TREE
+            && let Some(archive) = &self.archive
+        {
+            let (name, source) = archive.get(path, true)?;
+            return Ok((name, source.parse(tree, name, &self.state)?));
+        }
         let index = self.trees.get(tree.0).ok_or(Error::InvalidSourcePath)?;
         let default;
         let path = if path.is_empty() {
@@ -135,18 +155,22 @@ impl<'a> Bundle<'a> {
             .files
             .get_key_value(path)
             .ok_or_else(|| Error::MissingSource(path.to_owned()))?;
-        let expr = source
-            .expr
+        Ok((name, source.parse(tree, name, &self.state)?))
+    }
+}
+
+impl<T: AsRef<str>> Source<T> {
+    fn parse(&self, tree: TreeId, name: &str, state: &parse::ParseState) -> Result<&Expr> {
+        self.expr
             .get_or_init(|| {
                 let origin = Origin {
                     tree,
-                    path: (*name).into(),
+                    path: name.into(),
                 };
-                parse::parse_file(source.text, Some(origin), &self.state)
+                parse::parse_file(self.text.as_ref(), Some(origin), state)
             })
             .as_ref()
-            .map_err(Clone::clone)?;
-        Ok((name, expr))
+            .map_err(Clone::clone)
     }
 }
 
