@@ -1,8 +1,8 @@
-use super::{BoundSource, FlakeSources};
+use super::FlakeSources;
 use crate::{BuildError, LockedFlakeBundle};
 use BuildError::Invalid;
-use mise_pkg_nix_eval::{FlakeInput, locked_inputs};
-use mise_pkg_store::source::Entry;
+use mise_pkg_nix_eval::verified;
+use mise_pkg_store::source::VerifiedSource;
 use std::collections::BTreeMap;
 
 type Files = BTreeMap<String, String>;
@@ -21,9 +21,8 @@ impl FlakeSources<'_> {
         root: &BTreeMap<String, String>,
         root_sha256: [u8; 32],
     ) -> Result<(), BuildError> {
-        let inputs = self.inputs(root, root_sha256)?;
-        locked_inputs::reconcile_all(root, self.lock(), &inputs)
-            .map(|_| ())
+        let archives = self.archives(root, root_sha256)?;
+        verified::check_declarations(root, self.lock(), &archives)
             .map_err(|err| Invalid(format!("flake declarations: {err}")))
     }
 
@@ -31,6 +30,8 @@ impl FlakeSources<'_> {
     /// Supply the same independently trusted bundle digest as for
     /// [Self::check_declarations]. All declaration checks run before evaluation.
     ///
+    /// Non-root inputs expose the verified full archive's `narHash`, even
+    /// when a subdirectory was selected. Root metadata remains unavailable.
     /// Returns untrusted attributes only. This never runs a builder, fetches
     /// a source or grants permission to execute the returned plan.
     pub fn plan_package(
@@ -40,85 +41,23 @@ impl FlakeSources<'_> {
         system: &str,
         package: &str,
     ) -> Result<mise_pkg_nix_eval::PackagePlan, BuildError> {
-        let inputs = self.inputs(root, root_sha256)?;
-        mise_pkg_nix_eval::plan_locked_package_graph(root, self.lock(), &inputs, system, package)
+        let archives = self.archives(root, root_sha256)?;
+        verified::plan_package(root, self.lock(), &archives, system, package)
             .map_err(|err| Invalid(format!("flake package: {err}")))
     }
 
-    fn inputs(
+    fn archives(
         &self,
         root: &Files,
         root_sha256: [u8; 32],
-    ) -> Result<BTreeMap<String, FlakeInput<'_>>, BuildError> {
-        // Authenticate even unused files before admitting any root expressions.
+    ) -> Result<BTreeMap<String, &VerifiedSource<'_>>, BuildError> {
         if LockedFlakeBundle::digest(root)? != root_sha256 {
             return Err(Invalid("root source bundle digest mismatch".into()));
         }
-        let mut budget = Budget {
-            files: 128 - root.len(),
-            bytes: (1 << 20) - root.values().map(String::len).sum::<usize>(),
-        };
-        let mut inputs = BTreeMap::new();
-        for (label, source) in &self.sources {
-            let files = budget
-                .collect(source)
-                .map_err(|err| Invalid(format!("source node {label:?}: {err}")))?;
-            let pin = self.graph.nodes[label]
-                .source
-                .as_ref()
-                .ok_or_else(|| Invalid(format!("missing source pin for {label:?}")))?;
-            inputs.insert(label.clone(), FlakeInput { source: pin, files });
-        }
-        Ok(inputs)
-    }
-}
-
-// Share the evaluator's limits across the root and all selected trees.
-// Charge each file before copying its path or contents.
-struct Budget {
-    files: usize,
-    bytes: usize,
-}
-
-impl Budget {
-    fn collect(&mut self, source: &BoundSource<'_>) -> Result<Files, &'static str> {
-        let mut files = BTreeMap::new();
-        // Include the separator so selecting sub/ cannot admit submarine/.
-        let mut prefix = source.dir.clone();
-        if !prefix.is_empty() {
-            prefix.push('/');
-        }
-        for (path, entry) in source.tree.entries() {
-            let Some(relative) = path.strip_prefix(prefix.as_bytes()) else {
-                continue;
-            };
-            if relative.is_empty() {
-                continue;
-            }
-            let path = std::str::from_utf8(relative).map_err(|_| "invalid source path")?;
-            // The canonical NAR decoder already rejects empty, dot and parent components.
-            if path.len() > 512
-                || !path
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"+-._/".contains(&byte))
-            {
-                return Err("invalid evaluator source path");
-            }
-            match entry {
-                Entry::Directory => {}
-                Entry::Symlink { .. } => return Err("symlink in flake source"),
-                Entry::Regular { contents, .. } => {
-                    if self.files == 0 || contents.len() > self.bytes {
-                        return Err("combined source trees exceed evaluator limits");
-                    }
-                    self.files -= 1;
-                    self.bytes -= contents.len();
-                    let text =
-                        std::str::from_utf8(contents).map_err(|_| "non-UTF-8 flake source")?;
-                    files.insert(path.to_owned(), text.to_owned());
-                }
-            }
-        }
-        Ok(files)
+        Ok(self
+            .sources
+            .iter()
+            .map(|(label, source)| (label.clone(), &source.tree))
+            .collect())
     }
 }

@@ -17,7 +17,7 @@ impl<'a> Eval<'a> {
         // elements have been forced. A shared throw still raises its error.
         if !matches!(
             lhs,
-            Head::Path(_) | Head::FlakeSelf(_) | Head::Raw(_) | Head::RawPath(..)
+            Head::Path(_) | Head::FlakeSelf(_) | Head::Raw(..) | Head::RawPath(..)
         ) && self.identity(left) == self.identity(right)
         {
             return Ok(true);
@@ -101,8 +101,8 @@ impl<'a> Eval<'a> {
                 Ok(left == right)
             }
             (Head::Path(_), Head::String(_)) | (Head::String(_), Head::Path(_)) => Ok(false),
-            (Head::Path(_) | Head::Raw(_) | Head::RawPath(..), _)
-            | (_, Head::Path(_) | Head::Raw(_) | Head::RawPath(..)) => {
+            (Head::Path(_) | Head::Raw(..) | Head::RawPath(..), _)
+            | (_, Head::Path(_) | Head::Raw(..) | Head::RawPath(..)) => {
                 Err(Error::Unsupported("path comparison"))
             }
             (Head::Recipe(_), _) | (_, Head::Recipe(_)) => {

@@ -125,7 +125,7 @@ fn plan(
     recipe(eval::package(expr, bundle, system, package)?, system)
 }
 
-fn recipe(value: Value, system: &str) -> Result<PackagePlan> {
+pub(crate) fn recipe(value: Value, system: &str) -> Result<PackagePlan> {
     let Value::Attrs(mut attrs) = value else {
         return Err(Error::Type("derivation attribute set"));
     };

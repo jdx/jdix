@@ -37,6 +37,8 @@ pub enum Entry<'a> {
 /// Read-only index over a verified directory archive. Regular file contents
 /// borrow the input and retain their original bytes, including NULs.
 pub struct VerifiedSource<'a> {
+    nar_hash: String,
+    nar_size: usize,
     entries: BTreeMap<Box<[u8]>, Entry<'a>>,
 }
 
@@ -64,8 +66,20 @@ impl<'a> VerifiedSource<'a> {
             Root::File => Err(invalid("expected a source directory")),
         })?;
         Ok(Self {
+            nar_hash: format!("sha256-{actual}"),
+            nar_size: nar.len(),
             entries: index.entries,
         })
+    }
+
+    /// Canonical SHA-256 SRI of the entire verified, uncompressed archive.
+    pub fn nar_hash(&self) -> &str {
+        &self.nar_hash
+    }
+
+    /// Uncompressed bytes charged to a caller's aggregate archive budget.
+    pub fn nar_size(&self) -> usize {
+        self.nar_size
     }
 
     /// Look up a regular file by its exact slash-separated relative path.

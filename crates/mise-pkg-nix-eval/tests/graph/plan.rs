@@ -203,6 +203,8 @@ fn strict_self_cycles_and_unavailable_source_metadata_fail_closed() {
     }
     for expr in [
         r#"(inputs.helpers.rev or "unsound")"#,
+        r#"(inputs.direct.narHash or "unverified")"#,
+        r#"(if inputs.direct ? narHash then "yes" else "no")"#,
         r#"(if inputs.direct ? sourceInfo then "yes" else "no")"#,
         r#"(inputs.self.outPath or "none")"#,
         r#"(toString inputs.direct)"#,
@@ -415,6 +417,7 @@ fn raw_paths_cannot_be_forged_exported_or_used_to_leave_the_tree() {
         r#"inputs.data + "/lib""#,
         r#"toString inputs.data.outPath"#,
         r#"inputs.data.rev or "invented""#,
+        r#"inputs.data.narHash or "unverified""#,
         r#"inputs.data.outputs"#,
     ] {
         assert!(raw(&format!("({expr})"), files.clone()).is_err(), "{expr}");

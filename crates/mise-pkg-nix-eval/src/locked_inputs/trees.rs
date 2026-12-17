@@ -1,5 +1,5 @@
 use super::declarations::{check_inputs, direct_urls};
-use super::{Error, Graph, Source, resolve_lock, wire};
+use super::{Error, Graph, Source, at_node, resolve_lock, wire};
 use crate::bundle::{Bundle, ROOT, ROOT_TREE, TreeId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,6 +43,8 @@ pub(crate) struct Prepared<'a> {
     pub graph: Graph,
     pub bundle: Bundle<'a>,
     pub trees: BTreeMap<String, TreeId>,
+    // Empty for plain file maps, even when descriptors agree with the lock.
+    pub nar_hashes: BTreeMap<TreeId, String>,
 }
 
 impl<'a> Prepared<'a> {
@@ -74,6 +76,7 @@ impl<'a> Prepared<'a> {
             graph,
             bundle,
             trees,
+            nar_hashes: BTreeMap::new(),
         };
         prepared.check(&raw, &urls)?;
         Ok(prepared)
@@ -110,12 +113,5 @@ impl<'a> Prepared<'a> {
             return Err(Error::Unreachable);
         }
         Ok(())
-    }
-}
-
-fn at_node(id: &str, error: Error) -> Error {
-    Error::AtNode {
-        node: id.into(),
-        error: Box::new(error),
     }
 }

@@ -1349,6 +1349,7 @@ dependencies = [
 name = "mise-pkg-nix-eval"
 version = "0.0.2"
 dependencies = [
+ "mise-pkg-store",
  "proptest",
  "serde",
  "serde_json",

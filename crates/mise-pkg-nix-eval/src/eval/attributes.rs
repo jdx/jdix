@@ -63,7 +63,9 @@ impl<'a> Eval<'a> {
     pub(super) fn select(&mut self, set: Head<'a>, name: &str, depth: usize) -> Result<Head<'a>> {
         self.try_select(&set, name, depth)?
             .ok_or_else(|| match set {
-                Head::Set(_) | Head::FlakeSelf(_) | Head::Raw(_) => Error::Missing(name.to_owned()),
+                Head::Set(_) | Head::FlakeSelf(_) | Head::Raw(..) => {
+                    Error::Missing(name.to_owned())
+                }
                 _ => Error::Type("attribute set"),
             })
     }
@@ -73,7 +75,11 @@ impl<'a> Eval<'a> {
     fn try_select(&mut self, set: &Head<'a>, name: &str, depth: usize) -> Result<Option<Head<'a>>> {
         self.charge(1 + name.len())?;
         match set {
-            Head::Raw(tree) => match name {
+            Head::Raw(tree, nar_hash) => match name {
+                "narHash" => {
+                    let id = nar_hash.ok_or(Error::Unsupported("raw source metadata"))?;
+                    self.force(id, depth).map(Some)
+                }
                 "outPath" => Ok(Some(Head::RawPath(*tree, "".into()))),
                 "inputs" | "outputs" => Ok(None),
                 _ => Err(Error::Unsupported("raw source metadata")),

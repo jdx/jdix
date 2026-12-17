@@ -78,9 +78,11 @@ impl<'a> Eval<'a> {
             Head::Path(_) => Kind::Path,
             Head::List(_) => Kind::List,
             Head::Closure(..) | Head::Primitive(_) => Kind::Lambda,
-            Head::Set(_) | Head::FlakeSelf(_) | Head::Raw(_) | Head::Builtins | Head::Recipe(_) => {
-                Kind::Set
-            }
+            Head::Set(_)
+            | Head::FlakeSelf(_)
+            | Head::Raw(..)
+            | Head::Builtins
+            | Head::Recipe(_) => Kind::Set,
         })
     }
 

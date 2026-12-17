@@ -104,7 +104,8 @@ fn rejects_unrepresentable_members_even_if_an_input_never_imports_them() {
             lock["nodes"]["child"]["flake"] = json!(flake);
             let raw = lock.to_string();
             let result = bind(&raw, &nar).check_declarations(&root, pin);
-            assert!(matches!(result, Err(BuildError::Invalid(s)) if s.contains(reason)));
+            assert!(matches!(result, Err(BuildError::Invalid(s))
+                if s.contains(reason) && s.contains(r#"node "child""#)));
         }
     }
 }
@@ -299,3 +300,6 @@ fn raw_imports_and_reads_share_the_verified_selected_directory() {
     );
     assert!(check(&root).is_err());
 }
+
+#[path = "declarations/hashes.rs"]
+mod hashes;

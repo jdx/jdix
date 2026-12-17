@@ -132,7 +132,7 @@ impl<'a> Eval<'a> {
                 Ok(Value::Attrs(result))
             }
             Head::FlakeSelf(_) => Err(Error::Unsupported("flake self in plain data")),
-            Head::Path(_) | Head::Raw(_) | Head::RawPath(..) => {
+            Head::Path(_) | Head::Raw(..) | Head::RawPath(..) => {
                 Err(Error::Unsupported("path in plain data"))
             }
             Head::Builtins => Err(Error::Unsupported("builtins attribute set")),

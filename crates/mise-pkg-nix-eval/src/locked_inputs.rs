@@ -5,7 +5,8 @@
 //! [resolve] inspects only the graph. [reconcile] additionally checks root input
 //! declarations. [reconcile_all] checks all supplied flake trees. Callers must
 //! independently authenticate the lock and root and verify each source tree.
-//! Only [crate::plan_locked_package_graph] accepts non-root nodes.
+//! [crate::plan_locked_package_graph] accepts file maps for non-root nodes.
+//! With `verified-sources`, the `verified` module accepts full archive indexes.
 
 mod declarations;
 mod source;
@@ -55,6 +56,13 @@ pub enum Error {
     Cycle,
     Unreachable,
     Limit,
+}
+
+pub(crate) fn at_node(id: &str, error: Error) -> Error {
+    Error::AtNode {
+        node: id.into(),
+        error: Box::new(error),
+    }
 }
 
 impl fmt::Display for Error {

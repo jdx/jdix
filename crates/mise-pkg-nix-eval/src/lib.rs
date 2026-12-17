@@ -71,7 +71,10 @@
 //! [plan_locked_package_bundle] and [plan_locked_package_graph] support
 //! imports and `builtins.readFile` using relative literals and caller-supplied sources. The graph
 //! planner also supports imports and `builtins.readFile` using opaque paths
-//! from `flake = false` inputs. Single-source
+//! from `flake = false` inputs. Enable `verified-sources` for the `verified`
+//! module, which additionally checks full NAR bindings and exposes the
+//! verified `narHash` on non-root inputs. File maps alone cannot supply it.
+//! Single-source
 //! evaluation and [plan_locked_package] reject paths. No API consults host
 //! state or performs store operations.
 //!
@@ -91,6 +94,8 @@ mod eval;
 pub mod locked_inputs;
 mod parse;
 mod plan;
+#[cfg(feature = "verified-sources")]
+pub mod verified;
 
 pub use locked_inputs::FlakeInput;
 pub use plan::{
