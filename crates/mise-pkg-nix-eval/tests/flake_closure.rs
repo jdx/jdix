@@ -541,6 +541,41 @@ fn unsupported_features_name_the_builtin_and_position() {
 }
 
 #[test]
+fn extra_sha256_sri_padding_is_preserved_in_the_recipe_only() {
+    // Nix 2.36.0 derivation show on this synthetic fixed output.
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = "hash-probe"; system = "aarch64-darwin"; builder = "/ignore";
+            outputHash = "HASH"; outputHashMode = "recursive";
+        };
+    }; }"#;
+    let lock = lock(json!({}), json!({}));
+    let plan = |hash: &str| closure(&flake.replace("HASH", hash), &lock, &[], "default");
+    let canonical = "sha256-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    let padded = format!("{canonical}=");
+    let result = plan(&padded).unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/qf98x57x6w8dxpsy32qq49jhz4wzxpjq-hash-probe.drv"
+    );
+    let drv = &result.derivations[&result.drv_path];
+    assert_eq!(drv.json["env"]["outputHash"], padded);
+    assert_eq!(drv.json["outputs"]["out"]["hash"], canonical);
+    assert_eq!(
+        drv.outputs["out"],
+        "/nix/store/lyjr1s2x9ycq3d6j99pjmn7w2ky5dzwf-hash-probe"
+    );
+    for invalid in [
+        padded.replace("8==", "9=="), // nonzero trailing bits
+        padded.replace("8==", "=="),  // short digest
+        padded.replace("8==", "8=A"),
+        format!("{padded}="),
+    ] {
+        assert!(plan(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn filter_source_captures_the_named_nar_with_executable_metadata() {
     let flake = r#"{
       outputs = { self }: { packages.x86_64-linux.default = derivation {
