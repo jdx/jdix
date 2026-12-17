@@ -1,6 +1,7 @@
 //! Call a locked flake graph and report the selected derivation's
 //! complete build closure. Every node is a
 //! verified archive. No input is fetched and no builder runs.
+mod app;
 mod selector;
 
 use super::context::{Context, Dependencies, contextual};
@@ -34,9 +35,11 @@ pub(crate) struct LockedNode<'s> {
 /// The selected package and every derivation needed to build it.
 pub(crate) struct Evaluated {
     pub attribute: String,
+    pub program: Option<String>,
     pub drv_path: String,
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
+    pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
 pub(crate) fn evaluate(
@@ -78,17 +81,25 @@ impl<'a> Eval<'a> {
         }
         let flake = self.force(ids[root], 0)?;
         let (attribute, value) = self.installable(flake, system, installable)?;
+        if matches!(installable, Installable::App(_)) {
+            let (drv_path, program) = self.app(&attribute, value)?;
+            return self.closure(attribute, drv_path, Some(program));
+        }
+        let drv_path = self.package_drv(&value)?;
+        self.closure(attribute, drv_path, None)
+    }
+
+    fn package_drv(&mut self, value: &Head<'a>) -> Result<String> {
         if !matches!(
-            self.try_select(&value, "type", 0)?.map(Head::without_context),
+            self.try_select(value, "type", 0)?.map(Head::without_context),
             Some(Head::String(kind)) if kind.as_ref() == "derivation"
         ) {
             return Err(Error::Type("derivation package"));
         }
-        let drv_path = match self.select(value, "drvPath", 0)?.without_context() {
-            Head::String(path) => path.to_string(),
-            _ => return Err(Error::Type("derivation path string")),
-        };
-        self.closure(attribute, drv_path)
+        match self.select(value.clone(), "drvPath", 0)?.without_context() {
+            Head::String(path) => Ok(path.to_string()),
+            _ => Err(Error::Type("derivation path string")),
+        }
     }
 
     // Nix's call-flake gives each flake `outputs // sourceInfo // { outPath;
@@ -205,7 +216,12 @@ impl<'a> Eval<'a> {
 
     // Every input of a lowered derivation was itself lowered first, since
     // its hash enters the dependent's identity.
-    fn closure(&mut self, attribute: String, drv_path: String) -> Result<Evaluated> {
+    fn closure(
+        &mut self,
+        attribute: String,
+        drv_path: String,
+        program: Option<String>,
+    ) -> Result<Evaluated> {
         let mut records = self.identities.records.take().unwrap_or_default();
         let mut derivations = BTreeMap::new();
         let mut sources = BTreeSet::new();
@@ -221,11 +237,39 @@ impl<'a> Eval<'a> {
             sources.extend(record.sources);
             derivations.insert(path, (record.outputs, record.json));
         }
+        let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
+        generated_sources.retain(|path, _| sources.contains(path));
         Ok(Evaluated {
             attribute,
+            program,
             drv_path,
             derivations,
             sources,
+            generated_sources,
         })
+    }
+}
+
+#[test]
+fn only_closure_planning_gets_the_larger_work_budget() {
+    use crate::archive::{ArchiveProfile, Limits};
+
+    // Spend the full allowance without constructing an enormous fixture.
+    let files = BTreeMap::from([(crate::bundle::ROOT.into(), "{}".into())]);
+    let bundle = Bundle::new(&files).unwrap();
+    for (limits, multiplier) in [
+        (ArchiveProfile::Standard.limits(), 1),
+        (ArchiveProfile::Nixpkgs.limits(), 144),
+        (Limits::verified_closure(), 288),
+    ] {
+        let (mut eval, _) = Eval::new_archive(
+            bundle.root().unwrap(),
+            &bundle,
+            crate::CompatibilityTarget::Nix2_36,
+            &limits,
+        )
+        .unwrap();
+        eval.charge(multiplier * super::WORK_BUDGET).unwrap();
+        assert!(matches!(eval.charge(1), Err(Error::Limit)));
     }
 }

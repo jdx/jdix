@@ -65,9 +65,9 @@ pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
 };
-pub use mise_pkg_nix_eval::verified::Installable;
+pub use mise_pkg_nix_eval::verified::{Installable, ResolvedInstallable};
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
-pub use sources::{BoundSource, FetchedSources, FlakeSources};
+pub use sources::{BoundSource, FetchedSources, FlakeSources, SourceCache};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};

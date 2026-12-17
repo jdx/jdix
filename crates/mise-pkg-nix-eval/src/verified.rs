@@ -9,7 +9,7 @@
 //! across at most 64 MiB of NAR data, 100,000 entries and 8 MiB of indexed
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
-use crate::archive::{ArchiveProfile, on_worker};
+use crate::archive::{Limits, on_worker};
 use crate::bundle::{Bundle, TreeId};
 use crate::eval::closure::{self, LockedNode, Meta};
 use crate::locked_inputs::{self, FlakeInput, Prepared};
@@ -44,6 +44,20 @@ pub enum Installable<'a> {
     /// A leading dot bypasses the system prefixes. Output specifiers and
     /// paths longer than 4096 bytes are unsupported.
     DevShell(Option<&'a str>),
+    /// A `nix run` output. Search as for [Self::DevShell], replacing
+    /// `devShells` and `devShell` with `apps` and `defaultApp`.
+    /// [resolve_installable] also returns the declared program path.
+    App(Option<&'a str>),
+}
+
+/// An evaluated installable. This describes a build and never executes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedInstallable {
+    /// The selected derivation and its complete build graph.
+    pub closure: FlakeClosure,
+    /// Only present for [Installable::App]. An untrusted logical store path,
+    /// with no guarantee that the file exists or is safe to run.
+    pub program: Option<String>,
 }
 
 /// One derivation in a [FlakeClosure].
@@ -70,6 +84,9 @@ pub struct FlakeClosure {
     /// Every source store path an input derivation references, such as
     /// copied files, `builtins.toFile` text and whole flake inputs.
     pub sources: BTreeSet<String>,
+    /// Canonical NAR bytes for filtered `builtins.path` outputs referenced
+    /// by this closure, keyed by their full logical source store path.
+    pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
 impl FlakeClosure {
@@ -120,8 +137,11 @@ impl FlakeClosure {
 /// modification time. `import`, `builtins.readFile`, `pathExists` and
 /// `readDir` accept an input, its `outPath` or a string below it.
 ///
-/// Evaluation uses the [ArchiveProfile::Nixpkgs] limits across all trees
-/// and runs on one scoped worker. Unsupported built-ins and features fail
+/// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
+/// except for work. Planning the entire closure allows 288 times the usual
+/// work budget, shared across all trees on one scoped worker. Large closures
+/// can require over 1 GiB of memory. Bound concurrent calls independently.
+/// Unsupported built-ins and features fail
 /// with an error naming them, wrapped in [Error::At] with the position of
 /// the innermost failing binding when one is known.
 pub fn flake_closure(
@@ -134,7 +154,7 @@ pub fn flake_closure(
     installable_closure(lock, root, inputs, system, Installable::Package(package))
 }
 
-/// Evaluate a package or development shell with the same archive, lock,
+/// Evaluate a package, development shell or app with the same archive, lock,
 /// authentication and resource requirements as [flake_closure]. Only
 /// derivations with known closures are supported. No builder or shell hook
 /// runs. The returned environment and commands are untrusted data.
@@ -145,6 +165,21 @@ pub fn installable_closure(
     system: &str,
     installable: Installable<'_>,
 ) -> Result<FlakeClosure> {
+    Ok(resolve_installable(lock, root, inputs, system, installable)?.closure)
+}
+
+/// Like [installable_closure], also report the program selected for an app.
+/// The program string must refer to a single known derivation output.
+/// For a package fallback, select `bin/<name>` under the primary output
+/// using `meta.mainProgram`, `pname` or the unversioned derivation name.
+/// The same authentication requirements as [flake_closure] apply.
+pub fn resolve_installable(
+    lock: &str,
+    root: &LargeSource<'_>,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+) -> Result<ResolvedInstallable> {
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
     if inputs.len() != graph.nodes.len() - 1 {
@@ -174,7 +209,7 @@ pub fn installable_closure(
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
     }
-    let limits = ArchiveProfile::Nixpkgs.limits();
+    let limits = Limits::verified_closure();
     let found = on_worker(&limits, || {
         let (bundle, expr) = Bundle::from_archives("null", &sources, &limits)?;
         locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
@@ -210,7 +245,7 @@ pub fn installable_closure(
             &limits,
         )
     })?;
-    Ok(FlakeClosure {
+    let closure = FlakeClosure {
         attribute: found.attribute,
         drv_path: found.drv_path,
         derivations: found
@@ -219,6 +254,11 @@ pub fn installable_closure(
             .map(|(path, (outputs, json))| (path, ClosureDerivation { outputs, json }))
             .collect(),
         sources: found.sources,
+        generated_sources: found.generated_sources,
+    };
+    Ok(ResolvedInstallable {
+        closure,
+        program: found.program,
     })
 }
 

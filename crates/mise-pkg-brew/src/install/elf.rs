@@ -14,6 +14,25 @@ const SYSTEM_LIBRARIES: &[&[u8]] = &[
     b"librt.so.1\0",
 ];
 
+// A leaf group adds each keg's lib directory to the candidate search
+// paths. An alias there must not intercept another library's system imports.
+pub(super) fn check_system_names(lib: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    for name in SYSTEM_LIBRARIES
+        .iter()
+        .copied()
+        .chain([b"ld-linux-x86-64.so.2\0".as_slice()])
+    {
+        if lib
+            .join(std::ffi::OsStr::from_bytes(&name[..name.len() - 1]))
+            .try_exists()?
+        {
+            return Err(invalid("Homebrew library shadows a host runtime"));
+        }
+    }
+    Ok(())
+}
+
 fn library_name(tail: &[u8]) -> io::Result<&str> {
     let name = std::ffi::CStr::from_bytes_until_nul(&tail[..tail.len().min(256)])
         .ok()

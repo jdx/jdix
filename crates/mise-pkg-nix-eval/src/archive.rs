@@ -24,6 +24,17 @@ pub(crate) struct Limits {
     pub(crate) work: usize,
 }
 
+impl Limits {
+    pub(crate) fn verified_closure() -> Self {
+        // The locked mise flake at bead772f needs 2.25 billion work units
+        // to plan 3,835 derivations. Share one allowance across all inputs.
+        Self {
+            work: 288 * eval::WORK_BUDGET,
+            ..ArchiveProfile::Nixpkgs.limits()
+        }
+    }
+}
+
 impl CompatibilityTarget {
     /// Evaluate as in [Self::evaluate_archive] with an explicit resource profile.
     /// [ArchiveProfile::Nixpkgs] reserves a 64 MiB worker stack per call and

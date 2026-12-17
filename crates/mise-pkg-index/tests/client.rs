@@ -386,3 +386,76 @@ fn cached_use_rejects_rotation_during_the_clock_callback() {
         )
         .unwrap();
 }
+
+// Measure the client in a fresh process to exclude the generator's allocations.
+// Run with cargo test --release -p mise-pkg-index --test client -- --ignored --nocapture
+#[test]
+#[ignore = "manual client scale measurement"]
+fn client_scale() {
+    use std::{process::Command, time::Instant};
+    const TOOL: &str = "tool-000000";
+    let key = SigningKey::from_bytes(&KEY);
+    let public = key.verifying_key().to_bytes();
+    let dir = TempDir::new();
+
+    if let Some(source) = std::env::var_os("MISE_PKG_TEST_FEED") {
+        let source = PathBuf::from(source);
+        let pointer = fs::read(source.join("stable.json")).unwrap();
+        let client = Client::new(&dir.0, public, Checkpoint::from_pointer(&pointer).unwrap());
+        client.initialize().unwrap();
+        let start = Instant::now();
+        client
+            .refresh(TOOL, SYSTEM, NOW, |name| {
+                fs::File::open(source.join(name.rsplit('/').next().unwrap()))
+            })
+            .unwrap();
+        let cold = start.elapsed();
+        let mut times = [std::time::Duration::ZERO; 11];
+        for elapsed in &mut times {
+            let start = Instant::now();
+            client.cached(TOOL, SYSTEM, NOW).unwrap();
+            *elapsed = start.elapsed();
+        }
+        times.sort();
+        println!("cold {cold:?}, warm median {:?}", times[5]);
+        if let Ok(status) = fs::read_to_string("/proc/self/status")
+            && let Some(peak) = status.lines().find(|s| s.starts_with("VmHWM:"))
+        {
+            println!("{peak}");
+        }
+        return;
+    }
+
+    for count in [12, 449, 100_000] {
+        let rows = (0..count).map(|i| record(&format!("tool-{i:06}"), "edge"));
+        let bundle = generate_install(rows.collect()).unwrap();
+        let snapshot = encode_snapshot(1, 100, 200, &bundle.manifest).unwrap();
+        let checkpoint: Checkpoint = format!("1:{}", sha(&snapshot)).parse().unwrap();
+        let sig = key.sign(&bundle.manifest).to_bytes();
+        let manifest = Manifest::verify(&bundle.manifest, &sig, &public).unwrap();
+        let hash = manifest.digest(TOOL, SYSTEM).unwrap();
+        println!("{count} shards, {} manifest bytes", bundle.manifest.len());
+        fs::write(
+            dir.0.join("stable.json"),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.0.join(hash), &bundle.shards[hash]).unwrap();
+        for (name, bytes) in [("snapshot", snapshot), ("manifest", bundle.manifest)] {
+            fs::write(
+                dir.0.join(format!("{name}.sig")),
+                key.sign(&bytes).to_bytes(),
+            )
+            .unwrap();
+            fs::write(dir.0.join(format!("{name}.json")), bytes).unwrap();
+        }
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "client_scale", "--nocapture"])
+                .env("MISE_PKG_TEST_FEED", &dir.0)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}

@@ -1,7 +1,8 @@
-use super::{Entry, MAX_PATH, VerifiedSource, invalid, io, validate_path};
+use super::{Entry, Indexed, Limited, MAX_PATH, VerifiedSource, invalid, io, validate_path};
 use crate::nar;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::io::Write;
 
 const MAX_LINK_BYTES: usize = 8 << 20;
 
@@ -71,6 +72,67 @@ impl<'a> LargeSource<'a> {
     ) -> io::Result<String> {
         charge(name.len())?;
         self.copy_node(path, name, true, charge)
+    }
+
+    /// Make a canonical NAR from a path inside this archive. The
+    /// callback sees canonical archive-relative child paths in traversal
+    /// order, with the leaf encoding size for metering. Rejecting a
+    /// directory skips its whole subtree. The root is always included.
+    pub fn filtered_path(
+        &self,
+        path: &str,
+        name: &str,
+        mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+    ) -> io::Result<(String, Vec<u8>)> {
+        let (resolved, entry) = self.resolve(path)?;
+        let mut out = Limited {
+            bytes: Vec::new(),
+            max: self.nar_size(),
+        };
+        nar::write_string(&mut out, nar::MAGIC)?;
+        if matches!(entry, Entry::Directory) {
+            self.write_filtered_dir(resolved.as_bytes(), &mut out, &mut include)?;
+        } else {
+            out.write_all(self.0.entries[resolved.as_bytes()].node)?;
+        }
+        let path = crate::identity::nar(name, Sha256::digest(&out.bytes).into(), &[])
+            .map_err(|_| invalid("invalid copied source name"))?;
+        Ok((path, out.bytes))
+    }
+
+    fn write_filtered_dir(
+        &self,
+        dir: &[u8],
+        out: &mut Limited,
+        include: &mut impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        for token in [b"(".as_slice(), b"type", b"directory"] {
+            nar::write_string(out, token)?;
+        }
+        let mut child_path = dir.to_vec();
+        if !dir.is_empty() {
+            child_path.push(b'/');
+        }
+        let prefix = child_path.len();
+        for (name, child) in self.children(dir) {
+            child_path.truncate(prefix);
+            child_path.extend_from_slice(name);
+            let is_dir = matches!(child.entry, Entry::Directory);
+            let leaf_bytes = if is_dir { 0 } else { child.node.len() };
+            if !include(&child_path, &child.entry, leaf_bytes)? {
+                continue;
+            }
+            for token in [b"entry".as_slice(), b"(", b"name", name, b"node"] {
+                nar::write_string(out, token)?;
+            }
+            if is_dir {
+                self.write_filtered_dir(&child_path, out, include)?;
+            } else {
+                out.write_all(child.node)?;
+            }
+            nar::write_string(out, b")")?;
+        }
+        nar::write_string(out, b")")
     }
 
     fn copy_node(
@@ -215,17 +277,24 @@ impl<'a> LargeSource<'a> {
     /// List immediate children in byte order. Resolve the directory itself
     /// but leave child links as data. Names are raw bytes, never host paths.
     pub fn read_dir(&self, path: &str) -> io::Result<impl Iterator<Item = (&[u8], &Entry<'a>)>> {
-        let (mut dir, entry) = self.resolve(path)?;
+        let (dir, entry) = self.resolve(path)?;
         if !matches!(entry, Entry::Directory) {
             return Err(invalid("expected a source directory"));
         }
+        Ok(self
+            .children(dir.as_bytes())
+            .map(|(name, node)| (name, &node.entry)))
+    }
+
+    fn children(&self, dir: &[u8]) -> impl Iterator<Item = (&[u8], &Indexed<'a>)> + use<'_, 'a> {
+        let mut prefix = dir.to_vec();
         if !dir.is_empty() {
-            dir.push('/');
+            prefix.push(b'/');
         }
-        let prefix = dir.into_bytes().into_boxed_slice();
+        let prefix = prefix.into_boxed_slice();
         let entries = &self.0.entries;
         let mut range = entries.range(prefix.clone()..);
-        Ok(std::iter::from_fn(move || {
+        std::iter::from_fn(move || {
             loop {
                 let (key, entry) = range.next()?;
                 let name = key.strip_prefix(prefix.as_ref())?;
@@ -233,7 +302,7 @@ impl<'a> LargeSource<'a> {
                     continue; // archive root
                 }
                 let Some(slash) = name.iter().position(|&byte| byte == b'/') else {
-                    return Some((name, &entry.entry));
+                    return Some((name, entry));
                 };
                 // Seek only after encountering a descendant. Siblings such
                 // as foo-file and foo.z sort between foo and foo/sub. The
@@ -242,6 +311,6 @@ impl<'a> LargeSource<'a> {
                 next.push(b'/' + 1);
                 range = entries.range(next.into_boxed_slice()..);
             }
-        }))
+        })
     }
 }

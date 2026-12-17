@@ -163,3 +163,23 @@ the required records. If an immutable file is corrupt, repair it under
 exclusive host control with the correct authenticated bytes before retrying.
 Never restore a previous pointer, reset the floor or assume an earlier
 snapshot is still usable because its files remain on disk.
+
+### Size a feed
+
+Count distinct tool/system pairs. Versions and outputs for the same pair
+share a shard. For a nonempty compact v2 manifest, start with 41 bytes and
+add 100 bytes per pair plus the JSON-escaped UTF-8 lengths of both names
+(excluding quotes). For example, 100,000 pairs shaped like `tool-000000`
+and `x86_64-linux` occupy 12,300,041 bytes. Check the actual encoded bytes
+against the 16 MiB limit for the manifest and separately for each shard.
+
+The Unix client reads and verifies the entire manifest on each lookup,
+including cache hits. It borrows unescaped strings from the signed bytes
+and reads only the requested shard. The byte limits bound individual reads.
+Budget additional memory for decoded entries and set timeouts in the transport.
+
+To measure local file refresh and cached lookup times on synthetic feeds,
+run `cargo test --release -p mise-pkg-index --test client -- --ignored --nocapture`
+on Unix. The test runs each client in a fresh process and reports peak resident
+memory on Linux. Timings include filesystem synchronization and exclude feed
+generation and network latency.

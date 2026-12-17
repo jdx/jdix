@@ -93,6 +93,121 @@ fn names(closure: &FlakeClosure) -> Vec<&str> {
     names
 }
 
+#[test]
+fn darwin_sandbox_metadata_matches_nix_2_36() {
+    let metadata = r#"
+        __darwinAllowLocalNetworking = true;
+        __impureHostDeps = [ "/bin/sh" "/usr/lib/libSystem.B.dylib" ];
+        __propagatedImpureHostDeps = [ "/dev/null" ];
+        __propagatedSandboxProfile = "propagated metadata";
+        __sandboxProfile = "metadata";
+    "#;
+    let lock = lock(json!({}), json!({}));
+    for (flag, drv_hash, out_hash, field, expected) in [
+        (
+            "",
+            "gqzgx43l6mrqs1sqmp2qkmm6jlnwr86p",
+            "59xb2rhqcsd05rmklpf89prc0jqy4bfy",
+            "env",
+            json!({
+                "__darwinAllowLocalNetworking": "1",
+                "__impureHostDeps": "/bin/sh /usr/lib/libSystem.B.dylib",
+                "__propagatedImpureHostDeps": "/dev/null",
+                "__propagatedSandboxProfile": "propagated metadata",
+                "__sandboxProfile": "metadata",
+            }),
+        ),
+        (
+            "__structuredAttrs = true;",
+            "dpi4896xp121mns4pnii99s3yb32qhrm",
+            "r36w0p5qkpjb3dwp0v6alx5m5hzkjjz0",
+            "structuredAttrs",
+            json!({
+                "__darwinAllowLocalNetworking": true,
+                "__impureHostDeps": ["/bin/sh", "/usr/lib/libSystem.B.dylib"],
+                "__propagatedImpureHostDeps": ["/dev/null"],
+                "__propagatedSandboxProfile": "propagated metadata",
+                "__sandboxProfile": "metadata",
+            }),
+        ),
+    ] {
+        let flake = format!(
+            r#"{{ outputs = {{ self }}: {{ packages.aarch64-darwin.default = derivation {{
+            name = "darwin-metadata"; builder = "/ignore"; system = "aarch64-darwin";
+            {metadata} {flag}
+        }}; }}; }}"#
+        );
+        let root = archive(&[("flake.nix", &flake)]);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let result = flake_closure(
+            &lock,
+            &verified,
+            &BTreeMap::new(),
+            "aarch64-darwin",
+            "default",
+        )
+        .unwrap();
+        assert_eq!(
+            result.drv_path,
+            format!("/nix/store/{drv_hash}-darwin-metadata.drv")
+        );
+        assert_eq!(
+            result.outputs()["out"],
+            format!("/nix/store/{out_hash}-darwin-metadata")
+        );
+        let actual = &result.derivations[&result.drv_path].json[field];
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(&actual[key], value, "{field}.{key}");
+        }
+    }
+    let flake = r#"{ outputs = { self }: { packages.aarch64-darwin.default = derivation {
+        name = "darwin-metadata"; builder = "/ignore"; system = "aarch64-darwin"; __noChroot = true;
+    }; }; }"#;
+    let root = archive(&[("flake.nix", flake)]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let error = flake_closure(
+        &lock,
+        &verified,
+        &BTreeMap::new(),
+        "aarch64-darwin",
+        "default",
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.root(),
+        &Error::Unsupported("special derivation attributes")
+    );
+}
+
+#[test]
+fn closure_exports_only_referenced_filtered_nars() {
+    let flake = r#"{
+      outputs = { self }: let
+        copy = name: builtins.path {
+          path = self.outPath;
+          inherit name;
+          filter = p: t: t == "regular" && builtins.baseNameOf p == "keep";
+        };
+      in { packages.x86_64-linux.default = builtins.seq (copy "unused") (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = copy "source";
+      }); };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[("flake.nix", flake), ("keep", "one"), ("drop", "two")]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let expected = archive(&[("keep", "one")]);
+    let path = LargeSource::verify(&expected.nar, &expected.hash)
+        .unwrap()
+        .source_path()
+        .unwrap();
+    assert_eq!(result.sources, [path.clone()].into());
+    assert_eq!(result.generated_sources, [(path, expected.nar)].into());
+}
+
 const ROOT: &str = include_str!("fixtures/flake-closure/app/flake.nix");
 
 fn root_lock(pkgs: &Archive) -> String {

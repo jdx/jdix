@@ -7,28 +7,28 @@ impl<'a> Eval<'a> {
         system: &str,
         installable: Installable<'_>,
     ) -> Result<(String, Head<'a>)> {
-        match installable {
-            Installable::Package(package) => self.package(flake, system, package),
-            Installable::DevShell(name) => {
-                // Search the actual outputs, excluding the call-flake metadata
-                // overlay (including its synthetic `inputs` and `outputs`).
-                let outputs = self.select(flake, "outputs", 0)?;
-                let candidates = shell_candidates(system, name)?;
-                'candidate: for path in &candidates {
-                    let mut value = outputs.clone();
-                    for component in path.split('.') {
-                        // A scalar intermediate cannot contain the requested
-                        // field. Errors forcing an existing field propagate.
-                        let Some(next) = self.try_select(&value, component, 0)? else {
-                            continue 'candidate;
-                        };
-                        value = next;
-                    }
-                    return Ok((path.clone(), value));
-                }
-                Err(Error::Missing(candidates.join(" or ")))
+        let (name, group, legacy) = match installable {
+            Installable::Package(package) => return self.package(flake, system, package),
+            Installable::DevShell(name) => (name, "devShells", "devShell"),
+            Installable::App(name) => (name, "apps", "defaultApp"),
+        };
+        // Search the actual outputs, excluding the call-flake metadata
+        // overlay (including its synthetic `inputs` and `outputs`).
+        let outputs = self.select(flake, "outputs", 0)?;
+        let candidates = candidates(system, name, group, legacy)?;
+        'candidate: for path in &candidates {
+            let mut value = outputs.clone();
+            for component in path.split('.') {
+                // A scalar intermediate cannot contain the requested
+                // field. Errors forcing an existing field propagate.
+                let Some(next) = self.try_select(&value, component, 0)? else {
+                    continue 'candidate;
+                };
+                value = next;
             }
+            return Ok((path.clone(), value));
         }
+        Err(Error::Missing(candidates.join(" or ")))
     }
 
     // `nix build .#NAME` tries packages, then legacyPackages, for the
@@ -62,14 +62,14 @@ impl<'a> Eval<'a> {
     }
 }
 
-fn shell_candidates(system: &str, name: Option<&str>) -> Result<Vec<String>> {
+fn candidates(system: &str, name: Option<&str>, group: &str, legacy: &str) -> Result<Vec<String>> {
     if system.is_empty() || system.len() > 4096 || system.contains(['.', '"', '^', '\0']) {
         return Err(Error::Unsupported("flake system name"));
     }
     let Some(name) = name.filter(|s| !s.is_empty()) else {
         return Ok(vec![
-            format!("devShells.{system}.default"),
-            format!("devShell.{system}"),
+            format!("{group}.{system}.default"),
+            format!("{legacy}.{system}"),
             format!("packages.{system}.default"),
             format!("defaultPackage.{system}"),
         ]);
@@ -88,7 +88,7 @@ fn shell_candidates(system: &str, name: Option<&str>) -> Result<Vec<String>> {
         return Ok(vec![raw.to_owned()]);
     }
     Ok(vec![
-        format!("devShells.{system}.{name}"),
+        format!("{group}.{system}.{name}"),
         format!("packages.{system}.{name}"),
         format!("legacyPackages.{system}.{name}"),
         name.to_owned(),

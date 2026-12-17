@@ -1,7 +1,8 @@
-use super::{Eval, Head, Id};
+use super::{Eval, Head, Id, Thunk};
 use crate::eval::StringBuffer;
 use crate::{Error, Result};
-use std::io::ErrorKind;
+use mise_pkg_store::source::Entry;
+use std::io::{self, ErrorKind};
 
 impl<'a> Eval<'a> {
     pub(in crate::eval) fn archive_path(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
@@ -10,6 +11,7 @@ impl<'a> Eval<'a> {
         };
         let mut name = None;
         let mut literal = None;
+        let mut filter = None;
         for (key, id) in args.iter() {
             self.charge(64 + key.len())?;
             match key.as_ref() {
@@ -22,17 +24,29 @@ impl<'a> Eval<'a> {
                     }
                 }
                 "path" => {
-                    let Head::Path(path) = self.force(*id, depth)? else {
-                        return Err(Error::Type("archive path for builtins.path"));
+                    let path = match self.force(*id, depth)? {
+                        Head::Path(path) => path,
+                        value => self
+                            .archive_string_path(value, depth)?
+                            .ok_or(Error::Type("archive path for builtins.path"))?,
                     };
                     literal = Some(path);
+                }
+                "filter" => {
+                    let value = self.force(*id, depth)?;
+                    match &value {
+                        Head::Closure(..) | Head::Primitive(_) => {}
+                        Head::Set(fields) if self.lookup(fields, "__functor")?.is_some() => {}
+                        _ => return Err(Error::Type("function for builtins.path filter")),
+                    }
+                    filter = Some(value);
                 }
                 "recursive" => match self.force(*id, depth)? {
                     Head::Bool(true) => {}
                     Head::Bool(false) => return Err(Error::Unsupported("flat path copy")),
                     _ => return Err(Error::Type("boolean recursive flag")),
                 },
-                "sha256" | "filter" => return Err(Error::Unsupported("filtered or hashed path")),
+                "sha256" => return Err(Error::Unsupported("hashed path")),
                 _ => return Err(Error::Unexpected(key.to_string())),
             }
         }
@@ -52,13 +66,45 @@ impl<'a> Eval<'a> {
         };
         // A final symlink keeps its own basename but contributes the
         // referred node's contents, unlike string interpolation.
-        let copied = source
-            .named_path_metered(&path, name, charge)
-            .map_err(|err| match err.kind() {
+        let source_error = |err: io::Error| {
+            if let Some(error) = err
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<Error>())
+            {
+                return error.clone();
+            }
+            match err.kind() {
                 ErrorKind::QuotaExceeded => Error::Limit,
-                ErrorKind::NotFound => Error::MissingSource(path),
+                ErrorKind::NotFound => Error::MissingSource(path.to_string()),
                 _ => Error::InvalidSourcePath,
-            })?;
+            }
+        };
+        let copied = if let Some(filter) = filter {
+            let (resolved, entry) = source
+                .resolve_metered(&path, true, charge)
+                .map_err(source_error)?;
+            self.charge(256 + name.len())?;
+            if let Entry::Regular { contents, .. } = entry {
+                // A regular root is always included without a filter call.
+                self.charge(2 * contents.len())?;
+            }
+            let (copied, nar) = source
+                .filtered_path(&resolved, name, |child, entry, leaf_bytes| {
+                    self.keep_path(&filter, root, child, entry, leaf_bytes, depth)
+                        .map_err(io::Error::other)
+                })
+                .map_err(source_error)?;
+            if self.identities.records.is_some() {
+                self.identities
+                    .generated_sources
+                    .insert(copied.clone(), nar);
+            }
+            copied
+        } else {
+            source
+                .named_path_metered(&path, name, charge)
+                .map_err(source_error)?
+        };
         let mut output = StringBuffer::default();
         output
             .context
@@ -67,5 +113,34 @@ impl<'a> Eval<'a> {
             .path = true;
         output.text = copied;
         Ok(output.finish())
+    }
+
+    fn keep_path(
+        &mut self,
+        filter: &Head<'a>,
+        root: &str,
+        child: &[u8],
+        entry: &Entry<'_>,
+        leaf_bytes: usize,
+        depth: usize,
+    ) -> Result<bool> {
+        self.charge(384 + root.len() + 2 * child.len())?;
+        let child = std::str::from_utf8(child)
+            .map_err(|_| Error::Unsupported("non-UTF-8 path filter entry"))?;
+        let kind = match entry {
+            Entry::Directory => "directory",
+            Entry::Regular { .. } => "regular",
+            Entry::Symlink { .. } => "symlink",
+        };
+        let path = self.push(Thunk::Done(Head::String(format!("{root}/{child}").into())));
+        let kind = self.push(Thunk::Done(Head::String(kind.into())));
+        let step = self.apply(filter.clone(), path, depth + 1)?;
+        let Head::Bool(keep) = self.apply(step, kind, depth + 1)? else {
+            return Err(Error::Type("boolean path filter result"));
+        };
+        if keep {
+            self.charge(2 * leaf_bytes)?;
+        }
+        Ok(keep)
     }
 }

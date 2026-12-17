@@ -12,7 +12,8 @@ pub struct PinnedManifest<'a> {
 }
 
 impl Index {
-    /// Lock a leaf, or one direct dependency and its consumer, without archives. Supply a trusted formula snapshot and pinned manifests
+    /// Lock up to four independent libraries or a direct dependency pair
+    /// without archives. Supply a trusted formula snapshot and pinned manifests
     /// for the target. The caller owns caching and authentication.
     /// Metadata verification cannot guarantee that the archives contain
     /// supported libraries. Installation still checks hashes, paths and binaries.
@@ -30,7 +31,7 @@ impl Index {
         };
         if !supported(&plan) {
             return Ok(Availability::Unsupported(
-                "expected one unrevisioned, unrebuilt bottle or a direct dependency pair".into(),
+                "expected 1-4 independent bottles or a direct dependency pair without revisions or rebuilds".into(),
             ));
         }
         Ok(match pin(&plan, target, manifest)? {
@@ -92,12 +93,13 @@ impl GroupLock {
 }
 
 fn supported(plan: &[Bottle]) -> bool {
-    let linked = match plan {
-        [_] => true,
-        [dep, root] => root.dependencies.as_slice() == std::slice::from_ref(&dep.name),
-        _ => false,
-    };
-    linked && plan.iter().all(|b| b.revision == 0 && b.rebuild == 0)
+    // Four 128 MiB expanded inputs fit the existing 512 MiB receipt budget.
+    if !(1..=4).contains(&plan.len()) || plan.iter().any(|b| b.revision != 0 || b.rebuild != 0) {
+        return false;
+    }
+    plan.iter().all(|b| b.dependencies.is_empty())
+        || matches!(plan, [dep, root] if dep.dependencies.is_empty()
+            && root.dependencies.as_slice() == std::slice::from_ref(&dep.name))
 }
 
 /// Pin every bottle's manifest. The inner error is the target verdict: every
@@ -116,12 +118,15 @@ fn pin<'a>(
     // mismatch is the only reason a fresh lock can be unsupported.
     let mut newer_glibc = None;
     for (i, bottle) in plan.iter().enumerate() {
-        let role = if plan.len() == 1 {
-            Role::Single
-        } else if i == 0 {
-            Role::Dependency
-        } else {
-            Role::Consumer(&plan[0])
+        let role = match plan {
+            [dep, root] if !root.dependencies.is_empty() => {
+                if i == 0 {
+                    Role::Dependency
+                } else {
+                    Role::Consumer(dep)
+                }
+            }
+            _ => Role::Single,
         };
         let input = manifest(bottle)?;
         match verify_metadata(bottle, input.sha256, input.bytes, target, role) {

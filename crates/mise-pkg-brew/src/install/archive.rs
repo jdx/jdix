@@ -23,14 +23,27 @@ fn is_discovery_metadata(path: &Path) -> bool {
     })
 }
 
+pub(super) enum Mode<'a, 'b> {
+    Single,
+    Independent,
+    Pair(&'a mut super::pair::Library<'b>),
+}
+
 pub(super) fn extract(
     cellar: &Path,
     keg: &Path,
     archive: &[u8],
     mut tab: Tab,
-    mut pair: Option<&mut super::pair::Library<'_>>,
+    mode: Mode<'_, '_>,
 ) -> io::Result<()> {
     super::supported_host(tab.target)?;
+    let paired = matches!(mode, Mode::Pair(_));
+    let mut leaf = super::pair::Library::default();
+    let mut library = match mode {
+        Mode::Single => None,
+        Mode::Independent => Some(&mut leaf),
+        Mode::Pair(library) => Some(library),
+    };
     // Consume the gzip trailer (including CRC) and reject extra gzip members.
     let mut decoder = GzDecoder::new(archive);
     let mut bytes = Vec::new();
@@ -87,7 +100,7 @@ pub(super) fn extract(
         let kind = entry.header().entry_type();
         // Pair installs expose headers and directly linked DSOs only. Skip
         // discovery metadata and its aliases together before collecting links.
-        if pair.is_some()
+        if paired
             && is_discovery_metadata(relative)
             && (kind == EntryType::Regular
                 || (size == 0 && matches!(kind, EntryType::Directory | EntryType::Symlink)))
@@ -122,7 +135,7 @@ pub(super) fn extract(
                     Target::LinuxX86_64 { .. } => data.starts_with(b"\x7fELF"),
                     Target::MacOsArm64 { .. } => macho::is_macho(data),
                 };
-                if let Some(library) = pair.as_deref_mut()
+                if let Some(library) = library.as_deref_mut()
                     && shared
                 {
                     if !library.object.as_os_str().is_empty()
@@ -138,7 +151,7 @@ pub(super) fn extract(
                     &mut tab,
                     &expected_prefixes,
                     keg,
-                    pair.as_deref_mut(),
+                    library.as_deref_mut(),
                 )?;
                 has_header |= name.starts_with("include/") && !data.is_empty();
                 has_library |= relative.parent() == Some(Path::new("lib"))
@@ -175,7 +188,7 @@ pub(super) fn extract(
     if !tab.changed_files.is_empty() || !tab.linkage_files.is_empty() {
         return Err(invalid("missing relocation inputs"));
     }
-    if !has_header || !has_library || (pair.is_none() && !has_pc) {
+    if !has_header || !has_library || (!paired && !has_pc) {
         return Err(invalid(
             "expected a development library with pkg-config metadata",
         ));
@@ -199,7 +212,14 @@ pub(super) fn extract(
     for (link, target) in links {
         symlink(target, link)?;
     }
-    if pair.is_some() {
+    // Runtime lookup through this keg must find exactly the object that
+    // declared the SONAME. Check only after validating all sibling links.
+    if !leaf.object.as_os_str().is_empty()
+        && leaf.object.with_file_name(&leaf.soname).canonicalize()? != leaf.object.canonicalize()?
+    {
+        return Err(invalid("Homebrew library does not match its runtime name"));
+    }
+    if paired {
         // Also catch filesystem aliases beyond ASCII case folding.
         for dir in DISCOVERY_DIRS {
             if cellar.join(keg).join(dir).try_exists()? {
