@@ -397,7 +397,7 @@ pub fn resolve_installable_at_with_git(
     })
 }
 
-// The metadata Nix's fetchers report for a locked GitHub or GitLab input.
+// Revision metadata for a locked input.
 fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
     let mut info = vec![
         ("narHash", Meta::Text(pin.nar_hash.clone())),
