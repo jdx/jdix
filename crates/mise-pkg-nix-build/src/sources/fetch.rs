@@ -29,7 +29,8 @@ impl FetchedSources {
     /// with [BuildError::Unsupported] before any request is made. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
-    /// Each transfer is bounded by the remaining budget. Across all labels the
+    /// Each transfer is bounded by the remaining NAR budget plus a quarter and
+    /// 1 MiB for archive overhead. Across all labels the
     /// limits are those of [super::FlakeSources::verify]: 64 MiB of NAR bytes
     /// and 100,000 entries. `FlakeSources::verify` separately limits indexed
     /// paths. Gzip, xz and uncompressed tar archives are accepted.
@@ -73,19 +74,20 @@ impl FetchedSources {
                 nar_bytes: nar_bytes / copies,
                 entries: entries / copies,
             };
+            // One transfer serves every label sharing the pin. A compressed
+            // archive can exceed its NAR through headers, padding and
+            // incompressible content, so allow a quarter more plus 1 MiB.
+            let max_transfer = nar_bytes + nar_bytes / 4 + (1 << 20);
             let mut archive = Vec::new();
             fetch(&url)
-                .and_then(|r| {
-                    r.take(limits.nar_bytes as u64 + 1)
-                        .read_to_end(&mut archive)
-                })
+                .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
                 .map_err(|source| BuildError::Fetch {
                     url: url.clone(),
                     source,
                 })?;
-            if archive.len() > limits.nar_bytes {
+            if archive.len() > max_transfer {
                 return Err(BuildError::Invalid(format!(
-                    "source node {:?}: download exceeds the remaining 64 MiB budget",
+                    "source node {:?}: download exceeds the remaining budget",
                     shared[0]
                 )));
             }

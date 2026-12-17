@@ -44,8 +44,9 @@ pub struct TarballNar {
 /// the way Nix's tarball fetchers do. Return it only if its SHA-256 matches
 /// the caller-pinned SRI `nar_hash`.
 ///
-/// The archive must hold exactly one top-level directory, which becomes the
-/// root. Directories are sorted by raw name bytes. The owner-executable bit
+/// As in current Nix, a lone top-level directory becomes the root. Otherwise,
+/// including for a lone file, the archive root itself is kept. Directories
+/// are sorted by raw name bytes. The owner-executable bit
 /// is the only mode kept. Symlinks stay symlinks with their exact target and
 /// are never followed. A hard link becomes a copy of an earlier regular file
 /// in the same archive. PAX global headers are ignored.
@@ -73,7 +74,7 @@ pub fn nar_from_tarball(
             .saturating_add(64 << 10),
     };
     let mut tree = Tree {
-        // The outer archive root is not part of the result.
+        // Counted separately if it becomes the result's root.
         root: BTreeMap::new(),
         entries: 0,
         content: 0,
@@ -84,10 +85,21 @@ pub fn nar_from_tarball(
         tree.add(entry?)?;
     }
     drop(tar);
-    let mut top = std::mem::take(&mut tree.root).into_iter();
-    let root = match (top.next(), top.next()) {
-        (Some((_, Node::Directory(root))), None) => root,
-        _ => return Err(invalid("expected one top-level source directory")),
+    let mut entries = tree.entries;
+    let mut top = std::mem::take(&mut tree.root);
+    let root = match top.pop_first() {
+        Some((_, Node::Directory(root))) if top.is_empty() => root,
+        first => {
+            if let Some((name, node)) = first {
+                top.insert(name, node);
+            }
+            // The archive root is an additional node.
+            entries += 1;
+            if entries > limits.entries {
+                return Err(invalid("source archive exceeds entry limit"));
+            }
+            top
+        }
     };
     let mut out = Limited {
         bytes: Vec::new(),
@@ -98,16 +110,19 @@ pub fn nar_from_tarball(
     let nar = out.bytes;
     // Authenticate the exact bytes and re-check them with the shared decoder.
     VerifiedSource::verify_bounded(&nar, nar_hash, limits.nar_bytes, nar.len())?;
-    Ok(TarballNar {
-        nar,
-        entries: tree.entries,
-    })
+    Ok(TarballNar { nar, entries })
 }
+
+const XZ_MEMORY_KIB: u32 = 96 << 10;
 
 fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
     Ok(match archive {
         [0x1f, 0x8b, ..] => Box::new(MultiGzDecoder::new(archive)),
-        [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => Box::new(XzReader::new(archive, true)),
+        // Check each block's dictionary before allocating it. 96 MiB covers
+        // the 64 MiB dictionary of `xz -9`.
+        [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => {
+            Box::new(XzReader::new_mem_limit(archive, true, XZ_MEMORY_KIB))
+        }
         _ if archive.get(257..262) == Some(b"ustar") => Box::new(archive),
         _ => {
             return Err(io::Error::new(
@@ -263,7 +278,6 @@ impl Tree {
         let max = self.limits.entries;
         let entries = &mut self.entries;
         let mut count = || {
-            // The outer top-level directory becomes the NAR root.
             *entries += 1;
             if *entries > max {
                 return Err(invalid("source archive exceeds entry limit"));

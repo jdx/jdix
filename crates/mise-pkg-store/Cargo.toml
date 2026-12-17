@@ -21,6 +21,7 @@ tempfile = "3"
 zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }
 proptest.workspace = true
 
 [lints]

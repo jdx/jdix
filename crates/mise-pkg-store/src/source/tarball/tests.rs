@@ -391,19 +391,157 @@ fn rejects_unsupported_entries() {
 }
 
 #[test]
-fn rejects_unexpected_roots() {
-    rejects(
-        |t| {
-            raw(t, "a/x", EntryType::Regular, 0o644, b"x");
-            raw(t, "b/x", EntryType::Regular, 0o644, b"x");
-        },
-        "one top-level",
-    );
-    rejects(
-        |t| raw(t, "file", EntryType::Regular, 0o644, b"x"),
-        "one top-level",
-    );
-    rejects(|_| {}, "one top-level");
+fn keeps_the_root_without_a_single_top_level_directory() {
+    // Current Nix only dereferences a lone top-level directory.
+    let two = nar(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"a",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"x",
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"b",
+        b"node",
+        b"(",
+        b"type",
+        b"directory",
+        b")",
+        b")",
+        b")",
+    ]);
+    let archive = gzip(|t| {
+        raw(t, "b/", EntryType::Directory, 0o755, b"");
+        raw(t, "a", EntryType::Regular, 0o644, b"x");
+    });
+    let result = nar_from_tarball(&archive, &sri(&two), TarballLimits::default()).unwrap();
+    assert_eq!(result.nar, two);
+    assert_eq!(result.entries, 3);
+    // The extra root node counts against the entry limit.
+    let limits = TarballLimits {
+        nar_bytes: 1 << 20,
+        entries: 2,
+    };
+    let err = nar_from_tarball(&archive, &sri(&two), limits).unwrap_err();
+    assert!(err.to_string().contains("entry limit"), "{err}");
+
+    let lone_file = nar(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"file",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"x",
+        b")",
+        b")",
+        b")",
+    ]);
+    let archive = gzip(|t| raw(t, "file", EntryType::Regular, 0o644, b"x"));
+    let result = nar_from_tarball(&archive, &sri(&lone_file), TarballLimits::default());
+    assert_eq!(result.unwrap().nar, lone_file);
+
+    let empty = nar(&[b"nix-archive-1", b"(", b"type", b"directory", b")"]);
+    let result = nar_from_tarball(&gzip(|_| {}), &sri(&empty), TarballLimits::default());
+    assert_eq!(result.unwrap().entries, 1);
+}
+
+fn xz(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    use lzma_rust2::{XzOptions, XzWriter};
+    let mut tar = tar::Builder::new(Vec::new());
+    build(&mut tar);
+    let mut writer = XzWriter::new(Vec::new(), XzOptions::with_preset(0)).unwrap();
+    writer.write_all(&tar.into_inner().unwrap()).unwrap();
+    writer.finish().unwrap()
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[test]
+fn xz_archives_match_and_bound_the_dictionary() {
+    let expected = expected_nar();
+    let build = |tar: &mut tar::Builder<Vec<u8>>| {
+        raw(
+            tar,
+            "repo-0123/README",
+            EntryType::Regular,
+            0o664,
+            b"hello\n",
+        );
+        raw(
+            tar,
+            "repo-0123/bin/run",
+            EntryType::Regular,
+            0o775,
+            b"#!/bin/sh\n",
+        );
+        raw_link(
+            tar,
+            "repo-0123/link",
+            EntryType::Symlink,
+            0o777,
+            b"",
+            "README",
+        );
+        raw_link(
+            tar,
+            "repo-0123/copy",
+            EntryType::Link,
+            0o664,
+            b"",
+            "repo-0123/README",
+        );
+        raw(tar, "repo-0123/empty/", EntryType::Directory, 0o775, b"");
+    };
+    let mut archive = xz(build);
+    let result = nar_from_tarball(&archive, &sri(&expected), TarballLimits::default());
+    assert_eq!(result.unwrap().nar, expected);
+
+    // Claim a 4 GiB LZMA2 dictionary in the first block header (the filter
+    // ID 0x21 with one property byte) and fix the header's CRC32.
+    let header = 12;
+    let size = (usize::from(archive[header]) + 1) * 4;
+    let filter = archive[header + 2..header + size - 4]
+        .windows(2)
+        .position(|w| w == [0x21, 0x01])
+        .unwrap();
+    archive[header + 2 + filter + 2] = 40;
+    let crc = crc32(&archive[header..header + size - 4]);
+    archive[header + size - 4..header + size].copy_from_slice(&crc.to_le_bytes());
+    let err = nar_from_tarball(&archive, &sri(&expected), TarballLimits::default()).unwrap_err();
+    assert!(err.to_string().contains("memory"), "{err}");
 }
 
 #[test]
