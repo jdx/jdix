@@ -73,6 +73,11 @@ enum Thunk<'a> {
         fields: Rc<Fields<'a>>,
         name: Id,
     },
+    MappedField {
+        function: Id,
+        key: Rc<str>,
+        argument: Id,
+    },
     Mapped {
         function: Id,
         argument: Id,
@@ -471,8 +476,24 @@ impl<'a> Eval<'a> {
             }
             #[cfg(feature = "verified-sources")]
             Thunk::Output { fields, name } => self.output_metadata(&fields, name)?,
+            Thunk::MappedField {
+                function,
+                key,
+                argument,
+            } => {
+                // Preserve the depth of (function key) argument. Only the outer
+                // application can be shared, so the partial needs no heap slot.
+                if depth + 1 >= self.depth_limit {
+                    return Err(Error::Limit);
+                }
+                self.heap[id] = Thunk::Busy;
+                self.charge(128)?;
+                let key = self.push(Thunk::Done(Head::String(key)));
+                let func = self.force(function, depth + 2)?;
+                let partial = self.apply(func, key, depth + 2)?;
+                self.apply(partial, argument, depth + 1)?
+            }
             Thunk::Mapped { function, argument } => {
-                // A curried mapAttrs application can itself be a mapped thunk.
                 if depth >= self.depth_limit {
                     return Err(Error::Limit);
                 }
