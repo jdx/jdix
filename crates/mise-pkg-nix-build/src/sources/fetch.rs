@@ -30,11 +30,12 @@ pub struct FetchedSources {
 /// The locked metadata Nix's git fetcher puts in a `git` input's
 /// `sourceInfo`. A download checks `last_modified` and `rev_count` against
 /// the fetched commit. A hit takes them from the lock, as Nix does for a
-/// store path it already has, but only for an entry the cache returned when
-/// it was looked up before the fetch's first request. A NAR stored after
-/// that, by another label or another writer, never stands in for the check.
-/// The cache is trusted like the store: a writer that can publish a
-/// matching NAR can always do so before the fetch. Either is `None` when the lock omits it.
+/// store path it already has, but only if the cache held that NAR hash when
+/// it was looked up before the fetch's first request. A hash first stored
+/// after that, such as another label's download, never counts. Presence is
+/// tracked by hash, not by entry: the cache is trusted like the store, and
+/// a writer that can publish a matching NAR can always do so before the
+/// fetch. Either is `None` when the lock omits it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GitSourceInfo {
