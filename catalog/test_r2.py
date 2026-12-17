@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
@@ -30,21 +31,20 @@ def etag(bytes_):
 
 
 class PublisherTest(unittest.TestCase):
-    def setUp(self):
-        stack = contextlib.ExitStack()
-        self.addCleanup(stack.close)
-        self.mirror = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        self.feed = self.mirror / PREFIX
-        shard = b"[]"
-        self.shard = f"shards/{hashlib.sha256(shard).hexdigest()}"
-        manifest = compact({"shards": [{"sha256": self.shard.split("/")[1]}]})
+    def prepare(self, count=1):
+        shards = {}
+        for i in range(count):
+            data = compact([i])
+            shards[f"shards/{hashlib.sha256(data).hexdigest()}"] = data
+        self.shard = next(iter(shards))
+        manifest = compact({"shards": [{"sha256": name.split("/")[1]} for name in shards]})
         manifest_id = hashlib.sha256(manifest).hexdigest()
         snapshot = compact({"sequence": 2, "manifest_sha256": manifest_id, "expires": EXPIRES})
         snapshot_id = hashlib.sha256(snapshot).hexdigest()
         self.candidate = pointer(2, snapshot_id)
         self.previous = pointer(1, "b" * 64)
         self.immutable = {
-            self.shard: shard,
+            **shards,
             f"manifests/{manifest_id}/manifest.json": manifest,
             f"manifests/{manifest_id}/manifest.sig": b"m" * 64,
             f"snapshots/{snapshot_id}/snapshot.json": snapshot,
@@ -56,6 +56,12 @@ class PublisherTest(unittest.TestCase):
             path.write_bytes(data)
         (self.feed / "shards" / ("c" * 64)).write_bytes(b"prior artifact")
 
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.mirror = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.feed = self.mirror / PREFIX
+        self.prepare()
         self.bucket = {}
         self.puts = []
         self.public_reads = []
@@ -174,6 +180,39 @@ class PublisherTest(unittest.TestCase):
         self.publish(self.previous)
         self.assertEqual(self.bucket[STABLE], self.candidate)
         self.assertEqual(self.puts[-1], (STABLE, ("--if-match", etag(self.previous)), "no-cache"))
+
+    def test_parallel_shards_are_verified_before_signed_documents_and_pointer(self):
+        count = 2 * r2.SHARD_WORKERS + 1
+        self.prepare(count)
+        barrier = Barrier(r2.SHARD_WORKERS, timeout=5)
+        shards = sorted(f"{PREFIX}/{key}" for key in self.immutable if key.startswith("shards/"))
+
+        def read(key):
+            if key in shards[:-1]:
+                # Each full batch must reach public verification concurrently.
+                barrier.wait()
+            return 200, self.bucket[key]
+
+        self.public_response = read
+        self.publish()
+        self.assertCountEqual(self.public_reads[:count], shards)
+        documents = [f"{PREFIX}/{key}" for key in self.immutable if not key.startswith("shards/")]
+        self.assertEqual(self.public_reads[count:], [*documents, STABLE])
+        self.assertEqual([key for key, *_ in self.puts[count:]], [*documents, STABLE])
+
+    def test_failed_shard_stops_new_batches_and_preserves_previous_pointer(self):
+        self.prepare(r2.SHARD_WORKERS + 2)
+        self.bucket[STABLE] = self.previous
+        shards = sorted(f"{PREFIX}/{key}" for key in self.immutable if key.startswith("shards/"))
+        self.public_response = lambda key: (200, b"wrong" if key == shards[1] else self.bucket[key])
+        with self.assertRaisesRegex(RuntimeError, "public bytes differ"):
+            self.publish(self.previous)
+        self.assertTrue(set(self.bucket) <= {STABLE, *shards[:r2.SHARD_WORKERS]})
+        self.assertEqual(self.bucket[STABLE], self.previous)
+
+        self.public_response = lambda key: (200, self.bucket[key])
+        self.publish(self.previous)
+        self.assertEqual(self.bucket[STABLE], self.candidate)
 
     def test_conflicting_immutable_bytes_prevent_channel_write(self):
         shard = f"{PREFIX}/{self.shard}"
