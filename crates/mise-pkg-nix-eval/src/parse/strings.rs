@@ -13,8 +13,10 @@ fn unescape(text: &str) -> Result<String> {
                 Some('n') => '\n',
                 Some('t') => '\t',
                 Some('r') => '\r',
-                Some(c @ ('"' | '\\' | '$')) => c,
-                _ => return Err(Error::Unsupported("string escape")),
+                // Nix quotes any other character literally, including
+                // punctuation in regex strings and the dollar sign.
+                Some(c) => c,
+                None => return Err(Error::Unsupported("incomplete string escape")),
             }
         } else {
             c
