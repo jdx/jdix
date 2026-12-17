@@ -13,7 +13,7 @@ Only run code you trust. The caller remains responsible for time and resource li
 
 Describe the inputs with `StoreInputs`:
 
-- `objects`: every verified object a build may need, as `LocalObject { store_path, nar_hash, path, references }`. Use the objects installed by `mise_pkg_store::Client::install`, with the NAR hash and references from their signed metadata. `path` is the unrelocated object root. For a file object in mise-pkg-store, that is `<store>/<hash>-<name>/file`. Supply the complete reference closure of everything you bind. Extra objects are ignored, and their private trees are only checked when a build mounts them.
+- `objects`: every verified object a build may need, as `LocalObject { store_path, nar_hash, path, references }`. Use the objects installed by `mise_pkg_store::Client::install_verbatim`, with the NAR hash and references from their signed metadata. It keeps every symlink exactly as signed, so links between objects resolve at `/nix/store` in the sandbox. `path` is the unrelocated object root, `<store>/<hash>-<name>` for a directory or file object alike. Supply the complete reference closure of everything you bind. Extra objects are ignored, and their private trees are only checked when a build mounts them.
 - `bindings`: the original store path of each direct input edge. The derivation does not contain this mapping, so the caller must authenticate it.
 - `sandbox_paths`: extra read-only mounts outside the store, like Nix's `sandbox-paths`. A source is resolved as the builder would see it, following store links only inside the mounted closure. Stdenv builds need `/bin/sh`, for example `"/bin/sh" => "/nix/store/<hash>-busybox/bin/busybox"`. The object's closure is mounted as well. Paths under `/nix`, `/build`, `/proc`, `/dev` and `/etc` are reserved.
 
@@ -58,6 +58,48 @@ MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-p
 ```
 
 Keep `TMPDIR` short. Relocation uses fixed-width paths, so the prefix must be shorter than the store paths it replaces.
+
+## Substitute or build a flake package on Linux
+
+`ClosurePlan` connects an evaluated closure to the binary cache and the store-path builder. For each derivation output the package needs, it installs the output from the cache when the cache has it and builds the derivation otherwise, like Nix's substitution. It then relocates the package output and its runtime closure into a private prefix.
+
+```rust
+use mise_pkg_nix_build::{BuildCache, ClosurePlan};
+use mise_pkg_store::Client;
+
+let closure = fetched.closure(&root_nar, root_nar_hash, "x86_64-linux", "default")?;
+let plan = ClosurePlan::new(&closure, "out", &Client::default(), &store, &builds, |key| {
+    cache_get(key) // NotFound only for a definite miss, such as HTTP 404
+})?;
+plan.cached(); // derivation outputs installed from the cache
+plan.builds(); // .drv paths to build, dependencies first, the package last
+let report = plan.execute_trusted(&mut BuildCache::default(), &prefix, &prefix)?;
+report.origins[plan.store_path()]; // Origin::Built { recipe_id } or Origin::Cache
+```
+
+Planning walks the closure from the package, parents first, so every consumer adds the outputs it needs before a derivation is decided. A derivation whose needed outputs all have narinfos is installed with `Client::install_verbatim`, which checks the signature, NAR hash and size of every object in each output's runtime closure. Its own inputs are never looked up. Every other derivation is built locally. That always includes the package itself, and their inputs are looked up next. The sources of local builds must be in the cache too. Builds see `/bin/sh` as the `shell` of the derivation that provides the package's `stdenv`, as Nix's `sandbox-paths` would supply it. That shell must also come from the closure and the cache. Planning installs objects and validates the `BuildGraph`, but runs no builder.
+
+The transport receives cache keys, as for `Client::install`. Return `io::ErrorKind::NotFound` only when the cache definitely lacks a key. A missing narinfo for a needed output means "build it". Any other transport error, a missing reference of a cached object, a bad signature or a NAR mismatch stops planning. Each narinfo is requested at most once. `store` holds the verbatim objects, so dedicate it to them and never share it with `Client::install`. Both `store` and `builds` must be existing canonical private directories.
+
+`execute_trusted` builds the graph with `BuildGraph::execute_trusted` and relocates the result with `StoreOutput::relocate`. If the package itself is cached, nothing is built, and the cached output and its runtime closure are relocated. The `ClosureReport` holds the relocation report, the origin of every relocated object (`Origin::Cache`, or `Origin::Built` with its recipe ID), every cached derivation output, and every local build with its `.drv` path, output, recipe ID and local NAR hash.
+
+Uncached fixed-output derivations fail with `BuildError::Unsupported`, because the executor cannot build fetchers yet. So do uncached sources, structured attributes, multiple outputs and the other limits listed above. A package like the parity fixture's `default`, a `stdenv.mkDerivation` with a `fetchurl` source, works because its source and its whole stdenv are on cache.nixos.org.
+
+### Test against a cache
+
+The synthetic tests in `tests/closure.rs` use an in-memory signed cache. They cover a cached package (relocated without a sandbox, and none of its inputs looked up), complete and partial misses that fail clearly before anything runs, a mixed plan that builds only what the cache lacks, and transport, reference and signature failures. With BusyBox, one more test builds the mixed plan, checks every origin and recipe ID, and runs the relocated binary:
+
+```sh
+MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --test closure -- --ignored
+```
+
+The local test in `tests/flake.rs` builds the parity fixture's `default` package from `crates/mise-pkg-nix-runtime/tests/differential/parity/fixture/flake.nix` on Linux x86-64. It evaluates the flake with the native evaluator, checks that only the package itself would be built, then builds it in Bubblewrap with everything else from a cache.nixos.org mirror (62 objects, about 100 MB). It checks the relocated `share/hello-parity` files, including the README from the cached `fetchurl` source. The package installs no executable, so there is no binary to run. Set `MISE_PKG_TEST_NIXPKGS_TARBALL` to the GitHub archive of nixpkgs at `dd3cfcafd3168dacca0c76edcb40f60247041ade`, and `MISE_PKG_TEST_CACHE` to the mirror directory with keys as relative paths (`<hash>.narinfo`, `nar/<hash>.nar.zst`). A missing key is a cache miss. To fill the mirror, set `MISE_PKG_TEST_CACHE_FILL=https://cache.nixos.org` for one run, and the test downloads missing keys with `curl`. Later runs need no network.
+
+```sh
+MISE_PKG_TEST_NIXPKGS_TARBALL=$HOME/parity/nixpkgs.tar.gz MISE_PKG_TEST_CACHE=$HOME/parity/cache \
+  MISE_PKG_TEST_CACHE_FILL=https://cache.nixos.org \
+  cargo test --locked --release -p mise-pkg-nix-build --test flake -- --ignored --nocapture
+```
 
 ## Build with pre-relocated inputs on Linux or macOS
 

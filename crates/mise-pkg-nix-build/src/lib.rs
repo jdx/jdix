@@ -25,6 +25,8 @@
 //! transport, and [FetchedSources::closure] evaluates a package from them
 //! offline into the complete derivation closure that [BuildGraph] schedules.
 //! [FlakeSources] checks the declarations of smaller input sets.
+//! [ClosurePlan] installs what a binary cache has from such a closure,
+//! builds the rest as a [BuildGraph] and relocates the package.
 //! Only execute trusted code. The caller owns resource limits. Keep input
 //! objects immutable and live for the lifetime of the output.
 //!
@@ -37,6 +39,8 @@
 //! reference constraints such as `allowedReferences`. Outputs must be a regular
 //! file or directory. The byte scans cannot discover computed runtime references.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod closure;
 mod derivation;
 mod output;
 mod paths;
@@ -44,6 +48,8 @@ mod runtime;
 mod sandbox;
 mod sources;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
 pub use derivation::{
     BuildCache, BuildGraph, LocalObject, LockedFlake, LockedFlakeBundle, RelocatedBuildCache,
     RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
@@ -77,6 +83,8 @@ pub enum BuildError {
     Sandbox(#[from] SandboxError),
     #[error("private build I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("binary cache: {0}")]
+    Cache(#[from] mise_pkg_store::Error),
     #[error("fetching {url}: {source}")]
     Fetch {
         url: String,
