@@ -55,7 +55,9 @@
 //! `(tar|gz)` are supported.
 //! A final capture without alternatives that requires at least one byte
 //! may repeat with `*` or `+`. It returns its last match or null for zero
-//! iterations. Nested captures are unsupported. Patterns are limited to 1024 bytes.
+//! iterations. A capture followed by `?` returns null when skipped and the
+//! empty string when it participates without consuming a byte. Nested
+//! captures are unsupported. Patterns are limited to 1024 bytes.
 //! The matching table and candidate comparisons share the work budget.
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
