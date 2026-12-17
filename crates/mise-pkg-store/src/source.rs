@@ -10,6 +10,9 @@
 //! }
 //! ```
 
+mod large;
+pub use large::LargeSource;
+
 use crate::nar::{self, Root, Sink, invalid};
 use base64::prelude::*;
 use sha2::{Digest, Sha256};
@@ -51,7 +54,17 @@ impl<'a> VerifiedSource<'a> {
     /// 255 bytes per name, 4096 bytes per relative path or link target, and
     /// 8 MiB total indexed path bytes. Bound incoming transfers independently.
     pub fn verify(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
-        if nar.len() > MAX_NAR {
+        // Preserve the original bound. Targets are already part of the NAR.
+        Self::verify_bounded(nar, nar_hash, MAX_NAR, nar.len())
+    }
+
+    fn verify_bounded(
+        nar: &'a [u8],
+        nar_hash: &str,
+        max_nar: usize,
+        link_bytes: usize,
+    ) -> io::Result<Self> {
+        if nar.len() > max_nar {
             return Err(invalid("source NAR exceeds size limit"));
         }
         let actual = BASE64_STANDARD.encode(Sha256::digest(nar));
@@ -62,6 +75,7 @@ impl<'a> VerifiedSource<'a> {
             Root::Directory => Ok(Index {
                 entries: BTreeMap::new(),
                 remaining: MAX_PATH_BYTES,
+                link_bytes,
             }),
             Root::File => Err(invalid("expected a source directory")),
         })?;
@@ -85,17 +99,7 @@ impl<'a> VerifiedSource<'a> {
     /// Look up a regular file by its exact slash-separated relative path.
     /// Reject aliases, traversal, directories and links (including ancestors).
     pub fn file(&self, path: &str) -> io::Result<&'a [u8]> {
-        if path.len() > MAX_PATH
-            || path.contains(['\0', '\\', ':'])
-            || path
-                .split('/')
-                .any(|part| matches!(part, "" | "." | "..") || part.len() > 255)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid source path",
-            ));
-        }
+        validate_path(path)?;
         for (i, _) in path.match_indices('/') {
             match self.entries.get(&path.as_bytes()[..i]) {
                 Some(Entry::Directory) => {}
@@ -119,9 +123,25 @@ impl<'a> VerifiedSource<'a> {
     }
 }
 
+fn validate_path(path: &str) -> io::Result<()> {
+    if path.len() > MAX_PATH
+        || path.contains(['\0', '\\', ':'])
+        || path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | "..") || part.len() > 255)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid source path",
+        ));
+    }
+    Ok(())
+}
+
 struct Index<'a> {
     entries: BTreeMap<Box<[u8]>, Entry<'a>>,
     remaining: usize,
+    link_bytes: usize,
 }
 
 impl<'a> Index<'a> {
@@ -162,6 +182,10 @@ impl<'a> Sink<&'a [u8]> for Index<'a> {
     }
 
     fn symlink(&mut self, path: &[u8], target: Vec<u8>, _depth: usize) -> io::Result<()> {
+        self.link_bytes = self
+            .link_bytes
+            .checked_sub(target.len())
+            .ok_or_else(|| invalid("source NAR link targets exceed limit"))?;
         self.insert(
             path,
             Entry::Symlink {
