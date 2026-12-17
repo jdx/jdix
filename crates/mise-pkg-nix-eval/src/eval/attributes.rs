@@ -101,6 +101,7 @@ impl<'a> Eval<'a> {
                 "mapAttrs" => Primitive::MapAttrs(None),
                 "removeAttrs" => Primitive::RemoveAttrs(None),
                 "toString" => Primitive::ToString,
+                "foldl'" => Primitive::Fold,
                 "filter" => Primitive::Filter(None),
                 "concatLists" => Primitive::ConcatLists,
                 "concatStringsSep" => Primitive::ConcatStringsSep(None),
