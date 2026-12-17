@@ -66,8 +66,6 @@ pub(crate) struct LexicalSlot {
 }
 
 pub(crate) enum Expr {
-    #[cfg(feature = "verified-sources")]
-    Compact(Box<large::Part>),
     Int(i64),
     String(String),
     Interpolate(Vec<Expr>),
@@ -84,6 +82,8 @@ pub(crate) enum Expr {
         recursive: bool,
         fields: Box<Bindings>,
     },
+    #[cfg(feature = "verified-sources")]
+    Compact(Box<large::Part>),
     Select {
         set: Box<Expr>,
         path: Vec<Name>,
