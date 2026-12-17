@@ -6,6 +6,8 @@
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
 //! boolean operators (`!`, `&&`, `||`, `->`), numeric/string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
+//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings and lists.
+//! Paths remain opaque to ordering. List comparison stops at the first unequal pair.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false

@@ -37,6 +37,13 @@ pub(crate) enum Param {
     },
 }
 
+pub(crate) enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    NotLess,
+}
+
 pub(crate) enum Expr {
     Int(i64),
     String(String),
@@ -59,10 +66,10 @@ pub(crate) enum Expr {
     Update(Vec<Expr>),
     HasAttr(Box<Expr>, Vec<Vec<Name>>),
     With(Box<Expr>, Box<Expr>),
-    Equal {
+    Compare {
         left: Box<Expr>,
         right: Box<Expr>,
-        negate: bool,
+        comparison: Comparison,
         order: Rc<IdentifierOrder>,
     },
     Lambda(Param, Box<Expr>),
@@ -128,7 +135,11 @@ pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseStat
     // A set comparison may stop before forcing later fields. Even a file
     // without comparisons can establish identifier order for another file.
     // Record names in parse order, never in the order of the source map.
-    if origin.is_some() || tokens.iter().any(|t| matches!(t.text, "==" | "!=")) {
+    if origin.is_some()
+        || tokens
+            .iter()
+            .any(|t| matches!(t.text, "==" | "!=" | "<" | "<=" | ">" | ">="))
+    {
         state.order.record(&tokens);
     }
     let mut parser = Parser {
@@ -267,19 +278,43 @@ impl<'a> Parser<'a> {
     }
 
     fn equality(&mut self, depth: usize) -> Result<Expr> {
-        // Equality is non-associative and has lower precedence than //.
+        // Both levels are non-associative. Ordering binds more tightly.
+        let left = self.ordering(depth)?;
+        let comparison = match self.peek(0) {
+            "==" => Comparison::Equal,
+            "!=" => Comparison::NotEqual,
+            _ => return Ok(left),
+        };
+        self.take();
+        let right = self.ordering(depth)?;
+        Ok(self.compare(left, right, comparison))
+    }
+
+    fn ordering(&mut self, depth: usize) -> Result<Expr> {
         let left = self.update(depth)?;
-        if !matches!(self.peek(0), "==" | "!=") {
-            return Ok(left);
-        }
-        let negate = self.take() == "!=";
+        let op = self.peek(0);
+        let comparison = match op {
+            "<" | ">" => Comparison::Less,
+            "<=" | ">=" => Comparison::NotLess,
+            _ => return Ok(left),
+        };
+        self.take();
         let right = self.update(depth)?;
-        Ok(Expr::Equal {
+        // The reversal also determines which operand Nix forces first.
+        Ok(if matches!(op, ">" | "<=") {
+            self.compare(right, left, comparison)
+        } else {
+            self.compare(left, right, comparison)
+        })
+    }
+
+    fn compare(&self, left: Expr, right: Expr, comparison: Comparison) -> Expr {
+        Expr::Compare {
             left: Box::new(left),
             right: Box::new(right),
-            negate,
+            comparison,
             order: self.order.clone(),
-        })
+        }
     }
 
     fn update(&mut self, depth: usize) -> Result<Expr> {

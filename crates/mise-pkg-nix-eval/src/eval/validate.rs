@@ -14,7 +14,7 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
         // itself is checked in the enclosing environment.
         Expr::With(source, _) => validate(source, scopes)?,
         Expr::Not(value) => validate(value, scopes)?,
-        Expr::Assert(left, right) | Expr::Equal { left, right, .. } => {
+        Expr::Assert(left, right) | Expr::Compare { left, right, .. } => {
             validate(left, scopes)?;
             validate(right, scopes)?;
         }

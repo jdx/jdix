@@ -14,7 +14,7 @@ mod values;
 mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
-use crate::parse::{Expr, Param};
+use crate::parse::{Comparison, Expr, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
@@ -406,15 +406,23 @@ impl<'a> Eval<'a> {
                 });
                 self.evaluate(body, &scope, depth + 1)
             }
-            Expr::Equal {
+            Expr::Compare {
                 left,
                 right,
-                negate,
+                comparison,
                 order,
             } => {
                 let lhs = self.evaluate(left, env, depth + 1)?;
                 let rhs = self.evaluate(right, env, depth + 1)?;
-                Ok(Head::Bool(self.equal(lhs, rhs, depth, order)? != *negate))
+                let result = match comparison {
+                    Comparison::Equal | Comparison::NotEqual => {
+                        self.equal(lhs, rhs, depth, order)?
+                    }
+                    Comparison::Less | Comparison::NotLess => self.less(lhs, rhs, depth, order)?,
+                };
+                Ok(Head::Bool(
+                    result != matches!(comparison, Comparison::NotEqual | Comparison::NotLess),
+                ))
             }
             Expr::Let(fields, body) => {
                 let bindings = self.bind(fields, env, true, depth)?;

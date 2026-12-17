@@ -136,7 +136,15 @@ pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<T
             b'&' if rest.starts_with("&&") => 2,
             b'|' if rest.starts_with("||") => 2,
             b'-' if rest.starts_with("->") => 2,
-            b'!' => 1,
+            b'<' if bytes[1..]
+                .iter()
+                .find(|&&b| !component_byte(b) && b != b'/')
+                == Some(&b'>') =>
+            {
+                return Err(Error::Unsupported("search paths"));
+            }
+            b'<' | b'>' if bytes.get(1) == Some(&b'=') => 2,
+            b'!' | b'<' | b'>' => 1,
             b'+' if rest.starts_with("++") => 2,
             b'/' if rest.starts_with("//") => 2,
             b'?' | b'@' => 1,

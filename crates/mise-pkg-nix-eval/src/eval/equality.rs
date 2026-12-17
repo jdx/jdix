@@ -25,6 +25,41 @@ impl<'a> Eval<'a> {
         self.equal(lhs, rhs, depth, order)
     }
 
+    pub(super) fn less(
+        &mut self,
+        left: Head<'a>,
+        right: Head<'a>,
+        depth: usize,
+        order: &IdentifierOrder,
+    ) -> Result<bool> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::Limit);
+        }
+        match (left, right) {
+            (Head::Int(a), Head::Int(b)) => Ok(a < b),
+            (Head::Float(a), Head::Float(b)) => Ok(a < b),
+            (Head::Int(a), Head::Float(b)) => Ok((a as f64) < b),
+            (Head::Float(a), Head::Int(b)) => Ok(a < b as f64),
+            (Head::String(a), Head::String(b)) => {
+                self.charge(a.len().min(b.len()))?;
+                Ok(a < b)
+            }
+            (Head::List(a), Head::List(b)) => {
+                // Equal prefixes need not themselves be orderable. Only
+                // force elements through the first difference.
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    if !self.equal_item(x, y, depth + 1, order)? {
+                        let left = self.force(x, depth + 1)?;
+                        let right = self.force(y, depth + 1)?;
+                        return self.less(left, right, depth + 1, order);
+                    }
+                }
+                Ok(a.len() < b.len())
+            }
+            _ => Err(Error::Type("orderable operands of compatible types")),
+        }
+    }
+
     pub(super) fn equal(
         &mut self,
         left: Head<'a>,
