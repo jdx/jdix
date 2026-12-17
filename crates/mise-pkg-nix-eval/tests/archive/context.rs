@@ -127,6 +127,7 @@ fn match_patterns_and_version_inputs_require_context_free_strings() {
         r#"builtins.compareVersions c "x""#,
         r#"builtins.compareVersions "x" c"#,
         "builtins.splitVersion c",
+        "builtins.parseDrvName c",
     ] {
         assert!(
             matches!(

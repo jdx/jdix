@@ -12,7 +12,8 @@
 //!
 //! Arithmetic uses checked signed 64-bit integers. Multiplication and division
 //! bind more tightly than addition and subtraction. Integer division truncates
-//! toward zero. Use spaces around `/` to distinguish it from a path literal.
+//! toward zero. `builtins.div` is the curried form of `/`. Use spaces around
+//! `/` to distinguish it from a path literal.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
@@ -50,6 +51,9 @@
 //! metacharacters, or a single ASCII bracket set repeated with `+`. Either
 //! delimiter can be enclosed in a capture.
 //!
+//! `builtins.parseDrvName` splits a context-free string into `name` and `version`
+//! at the first hyphen followed by a byte other than an ASCII letter.
+//! Without such a hyphen the version is empty.
 //! `builtins.splitVersion` splits a string at dots, hyphens and transitions
 //! between ASCII digits and other characters. It preserves leading zeros
 //! and omits empty components. [`builtins.compareVersions`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-compareVersions)

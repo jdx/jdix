@@ -248,6 +248,11 @@ impl<'a> Eval<'a> {
                 "__addErrorContext",
                 Thunk::Done(Head::Primitive(Primitive::AddErrorContext)),
             ),
+            ("__div", Thunk::Done(Head::Primitive(Primitive::Div(None)))),
+            (
+                "__parseDrvName",
+                Thunk::Done(Head::Primitive(Primitive::ParseDrvName)),
+            ),
             ("__seq", Thunk::Done(Head::Primitive(Primitive::Seq(None)))),
             (
                 "__deepSeq",

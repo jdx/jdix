@@ -8,7 +8,9 @@ pub(super) enum Primitive {
     FromJson,
     FromToml,
     GetEnv,
+    ParseDrvName,
     SplitVersion,
+    Div(Option<Id>),
     Match(Option<Id>),
     Split(Option<Id>),
     Substring(Option<Id>),
@@ -143,7 +145,14 @@ impl<'a> Eval<'a> {
                 Ok(Head::String("".into()))
             }
             Primitive::FromToml => self.decode_toml(arg, depth),
+            Primitive::ParseDrvName => self.parse_drv_name(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
+            Primitive::Div(None) => Ok(Head::Primitive(Primitive::Div(Some(arg)))),
+            Primitive::Div(Some(left)) => {
+                let lhs = self.force(left, depth)?;
+                let rhs = self.force(arg, depth)?;
+                self.arithmetic(lhs, &crate::parse::Arithmetic::Divide, rhs, depth)
+            }
             Primitive::Substring(None) => Ok(Head::Primitive(Primitive::Substring(Some(arg)))),
             Primitive::Substring(Some(start)) => {
                 Ok(Head::Primitive(Primitive::Slice { start, length: arg }))
