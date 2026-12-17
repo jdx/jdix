@@ -144,3 +144,108 @@ fn downloads_a_go_archive_and_verifies_its_recursive_pin() {
         SRC_TEXT
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replays_approved_go_module_from_authenticated_receipt_offline() {
+    use mise_pkg_nix_build::{LocalBuildReceipt, LocalFlake};
+
+    let (closure, path) = fixture();
+    let dirs = Dirs::new();
+    fs::write(
+        dirs._tmp.path().join("flake.nix"),
+        "{ outputs = { self }: {}; }",
+    )
+    .unwrap();
+    let root = LocalFlake::snapshot(dirs._tmp.path(), |p| p == Path::new("flake.nix")).unwrap();
+    let cache = FakeCache::new();
+    let client = cache.client();
+    let proxy = PublicGoProxy::new([(MODULE, VERSION)]).unwrap();
+    let directories = (&*dirs.store, &*dirs.builds);
+    let plan = |policy| {
+        root.plan_recorded_with_public_go_proxy(&closure, &client, directories, policy, |key| {
+            cache.fetch(key)
+        })
+    };
+    let denied = PublicGoProxy::default();
+    let changed = PublicGoProxy::new([(MODULE, "v1.2.4")]).unwrap();
+    for policy in [&denied, &changed] {
+        assert!(
+            matches!(plan(policy), Err(BuildError::Unsupported(reason)) if reason.contains("requires host approval"))
+        );
+    }
+    let recorded = plan(&proxy).unwrap();
+    assert_eq!(recorded.plan().fetches(), [SRC_DRV]);
+    assert!(recorded.plan().builds().is_empty());
+
+    assert!(matches!(
+        recorded.execute_trusted(&dirs.prefix, &dirs.prefix),
+        Err(BuildError::Unsupported(_))
+    ));
+    let recorded = plan(&proxy).unwrap();
+    let upstream = Upstream::new(URL, &archive("go.mod", SRC_TEXT));
+    let (first, receipt) = recorded
+        .execute_trusted_with_downloads(|url| upstream.get(url), &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    assert_eq!(upstream.requested(), [URL]);
+    assert_eq!(first.origins[&path], Origin::Fetched);
+    let receipt_path = dirs._tmp.path().join("receipt.json");
+    let pin = receipt.publish(&receipt_path).unwrap();
+    let receipt = LocalBuildReceipt::open(&receipt_path, pin).unwrap();
+
+    let prefix = dirs._tmp.path().join("r");
+    fs::create_dir(&prefix).unwrap();
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(
+        receipt.replay(
+            &root, &closure, &client, &dirs.store, &dirs.builds, (&prefix, &prefix)
+        ),
+        Err(BuildError::Unsupported(reason)) if reason.contains("requires host approval")
+    ));
+    let replay = |policy: &PublicGoProxy, destination: &Path| {
+        receipt.replay_with_public_go_proxy(
+            &root,
+            &closure,
+            &client,
+            directories,
+            policy,
+            (destination, destination),
+        )
+    };
+    for policy in [&denied, &changed] {
+        assert!(
+            matches!(replay(policy, &prefix), Err(BuildError::Unsupported(reason)) if reason.contains("requires host approval"))
+        );
+        assert_eq!(prefix.read_dir().unwrap().count(), 0);
+    }
+    let second = replay(&proxy, &prefix).unwrap();
+    assert_eq!(second.fetched, first.fetched);
+    assert_eq!(second.origins, first.origins);
+    assert_eq!(
+        fs::read(second.relocation.objects[0].path.join("go.mod")).unwrap(),
+        SRC_TEXT
+    );
+
+    let recipe = dirs
+        .builds
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let module = recipe.join(base(&path));
+    let hidden = dirs._tmp.path().join("removed");
+    fs::rename(&recipe, &hidden).unwrap();
+    let next = Dirs::new();
+    assert!(replay(&proxy, &next.prefix).is_err());
+    fs::rename(&hidden, &recipe).unwrap();
+    let file = module.join("go.mod");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, b"changed").unwrap();
+    assert!(matches!(
+        replay(&proxy, &next.prefix),
+        Err(BuildError::Fixed { .. })
+    ));
+    assert_eq!(upstream.requested(), [URL]);
+}

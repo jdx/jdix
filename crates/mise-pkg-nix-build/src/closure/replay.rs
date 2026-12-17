@@ -2,6 +2,7 @@
 use super::{Body, Transport, private_dir};
 use crate::{
     BuildCache, BuildError, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, LocalFlake,
+    PublicGoProxy,
 };
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -71,9 +72,35 @@ impl LocalFlake {
         builds: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<RecordedPlan, BuildError> {
+        self.plan_recorded_with_policy(closure, client, (store, builds), None, fetch)
+    }
+
+    /// Like [Self::plan_recorded], with the host's explicit public Go module
+    /// approvals. The callback only accesses the signed cache. Inspect
+    /// [ClosurePlan::fetches] before supplying a separately constrained
+    /// upstream to [RecordedPlan::execute_trusted_with_downloads].
+    pub fn plan_recorded_with_public_go_proxy<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: &PublicGoProxy,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<RecordedPlan, BuildError> {
+        self.plan_recorded_with_policy(closure, client, directories, Some(proxy), fetch)
+    }
+
+    fn plan_recorded_with_policy<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: Option<&PublicGoProxy>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<RecordedPlan, BuildError> {
         let mut transport = Transport::new(fetch);
         let mut remaining = LIMIT;
-        let plan = self.plan(closure, Some("out"), client, store, builds, |key| {
+        let fetch = |key: &str| {
             let body = transport.get(key);
             let size = match &body {
                 Ok(Body::Live(_)) => return body,
@@ -84,7 +111,25 @@ impl LocalFlake {
                 .checked_sub(key.len() + size)
                 .ok_or_else(|| io::Error::other("local receipt too large"))?;
             body
-        })?;
+        };
+        let plan = match proxy {
+            Some(proxy) => self.plan_with_public_go_proxy(
+                closure,
+                Some("out"),
+                client,
+                directories,
+                proxy,
+                fetch,
+            )?,
+            None => self.plan(
+                closure,
+                Some("out"),
+                client,
+                directories.0,
+                directories.1,
+                fetch,
+            )?,
+        };
         if plan.builds().is_empty() && plan.fetches().is_empty() {
             return Err(Unsupported(
                 "fully cached packages use substitution receipts".into(),
@@ -255,6 +300,34 @@ impl LocalBuildReceipt {
         builds: &Path,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
+        self.replay_with_policy(root, closure, client, (store, builds), None, destination)
+    }
+
+    /// Like [Self::replay], with current host approvals for the Go recipes
+    /// selected by [LocalFlake::plan_recorded_with_public_go_proxy]. The
+    /// receipt grants no approvals. Missing or revoked permissions fail
+    /// offline without calling a builder or an upstream transport.
+    pub fn replay_with_public_go_proxy(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: &PublicGoProxy,
+        destination: (&Path, &Path),
+    ) -> Result<ClosureReport, BuildError> {
+        self.replay_with_policy(root, closure, client, directories, Some(proxy), destination)
+    }
+
+    fn replay_with_policy(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: Option<&PublicGoProxy>,
+        destination: (&Path, &Path),
+    ) -> Result<ClosureReport, BuildError> {
         let inputs = &self.0.inputs;
         if root.nar_hash() != inputs.snapshot
             || closure.attribute != inputs.attribute
@@ -267,13 +340,17 @@ impl LocalBuildReceipt {
         {
             return Err(Invalid("local receipt selection mismatch".into()));
         }
-        let recorded = root.plan_recorded(closure, client, store, builds, |key| {
-            match inputs.narinfos.get(key) {
+        let recorded = root.plan_recorded_with_policy(
+            closure,
+            client,
+            directories,
+            proxy,
+            |key| match inputs.narinfos.get(key) {
                 Some(Some(body)) if key.ends_with(".narinfo") => Ok(body.as_bytes()),
                 Some(None) if key.ends_with(".narinfo") => Err(io::ErrorKind::NotFound.into()),
                 _ => Err(io::Error::other(format!("missing offline input {key}"))),
-            }
-        })?;
+            },
+        )?;
         if &recorded.inputs != inputs {
             return Err(Invalid("changed local receipt inputs".into()));
         }
