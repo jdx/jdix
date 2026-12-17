@@ -241,42 +241,43 @@ impl BuildGraph {
         }
         // A kept output is a leaf, so a consumer may mount it, directly or
         // in another object's closure, before its own derivation is built and
-        // audited. Hold the valid object to the output's checks now. Its
-        // closure may include a local output built later, which is counted
-        // as a requisite but not followed: the audit checks the whole closure
-        // once the derivation is built.
+        // audited. Hold the valid object to the output's checks now. As in
+        // Nix, a valid object's references are valid too, so its whole closure
+        // must already be in the pool, never an output built later.
         for (drv, kept_names) in &kept {
-            let Some(Recipe::Build(build)) = drvs.get(drv) else {
-                continue;
-            };
-            let Some(attrs) = &build.structured_attrs else {
-                continue;
-            };
             let outputs = drvs[drv].outputs();
-            let checks = OutputChecks::parse(attrs, &outputs)?;
+            let checks = match &drvs[drv] {
+                Recipe::Build(build) => match &build.structured_attrs {
+                    Some(attrs) => OutputChecks::parse(attrs, &outputs)?,
+                    None => BTreeMap::new(),
+                },
+                Recipe::Fixed(_) => BTreeMap::new(),
+            };
             for name in kept_names {
-                let Some(checks) = checks.get(name) else {
-                    continue;
-                };
                 let path = outputs[name.as_str()];
-                let object = pool.get(path).expect("kept outputs are bound");
                 let mut requisites = BTreeSet::new();
                 let mut pending = vec![path.to_owned()];
                 while let Some(item) = pending.pop() {
                     if !requisites.insert(format!("{STORE}{item}")) {
                         continue;
                     }
-                    match pool.get(&item) {
-                        Some(found) => pending
-                            .extend(found.references.iter().map(|r| r[STORE.len()..].to_owned())),
-                        None if names.contains(item.as_str()) => {}
-                        None => {
-                            return Err(Invalid(format!("missing closure object {STORE}{item}")));
-                        }
-                    }
+                    let Some(found) = pool.get(&item) else {
+                        return Err(Invalid(format!(
+                            "valid output {STORE}{path} of {drv} refers to {STORE}{item}, which is not valid"
+                        )));
+                    };
+                    pending.extend(found.references.iter().map(|r| r[STORE.len()..].to_owned()));
                 }
-                let size = nar_size(&object.path)?;
-                checks.check_paths(&object.store_path, size, &object.references, &requisites)?;
+                if let Some(checks) = checks.get(name) {
+                    let object = pool.get(path).expect("kept outputs are bound");
+                    let size = nar_size(&object.path)?;
+                    checks.check_paths(
+                        &object.store_path,
+                        size,
+                        &object.references,
+                        &requisites,
+                    )?;
+                }
             }
         }
 

@@ -523,11 +523,11 @@ fn kept_outputs_pass_their_output_checks() {
     }
 }
 
-/// A kept object may refer to the output of another local derivation, which
-/// a build adds to the pool later. Planning checks the rest of its closure
-/// and counts that output as a requisite without following it.
+/// As in Nix, a valid object's references are valid too. A kept object
+/// that refers to an output not built yet, or to any other missing object,
+/// fails planning instead of reaching a build that needs its closure.
 #[test]
-fn kept_output_checks_allow_local_outputs_built_later() {
+fn kept_outputs_need_their_whole_closure_before_planning() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let (builds, inputs) = fixture(&root, b"not executed");
@@ -560,18 +560,23 @@ fn kept_output_checks_allow_local_outputs_built_later() {
         let json = serde_json::to_vec(&doc).unwrap();
         BuildGraph::from_json(&json, USER, &builds, &inputs)
     };
-    // `user`'s output is not in the pool yet.
-    assert!(plan(&[USER_OUT]).is_ok());
-    match plan(&[USER_OUT, TOOL]) {
+    let invalid = |references: &[&str], missing: &str| {
+        let message = format!("refers to {missing}, which is not valid");
+        assert!(
+            matches!(plan(references), Err(BuildError::Invalid(m)) if m.contains(&message)),
+            "{missing}"
+        );
+    };
+    // `user`'s output is built only later.
+    invalid(&[USER_OUT], USER_OUT);
+    let stray = "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-stray";
+    invalid(&[stray], stray);
+    // With its closure in place, the kept object is checked while planning.
+    match plan(&[TOOL]) {
         Err(BuildError::Disallowed { output, paths }) => {
             assert_eq!((output.as_str(), paths), (LIB, vec![TOOL.to_owned()]))
         }
         other => panic!("{:?}", other.err()),
     }
-    // A missing object that no local derivation builds still fails.
-    let stray = "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-stray";
-    assert!(matches!(
-        plan(&[stray]),
-        Err(BuildError::Invalid(m)) if m.contains("missing closure object")
-    ));
+    assert!(plan(&[]).is_ok());
 }
