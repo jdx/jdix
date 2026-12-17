@@ -21,7 +21,7 @@ fn literal_split_interleaves_fields_and_capture_lists() {
 #[test]
 fn split_checks_pattern_before_text_and_charges_per_match() {
     for re in [
-        "", ".*", "(a|ab)", "^x", "x$", "[a-z]", "()", "(x)(y)", "a{1,2}", r"\\-", r"\\d",
+        "", ".*", "(a|ab)", "^xy", "xy$", "[a-z]", "()", "(x)(y)", "a{1,2}", r"\\-", r"\\d",
     ] {
         assert!(
             matches!(
@@ -195,4 +195,44 @@ fn space_padded_literals_consume_and_capture_only_adjacent_spaces() {
             "{pattern}"
         );
     }
+}
+
+#[test]
+fn anchored_split_matches_empty_edges_once_and_keeps_nonempty_captures() {
+    // Nix 2.36.0, including the extra empty match after a trailing run.
+    for expr in [
+        r#"builtins.split "^ *" "abc" == ["" [] "abc"]"#,
+        r#"builtins.split "^ *" "   " == ["" [] ""]"#,
+        r#"builtins.split " *$" "  λ " == ["  λ" [] "" [] ""]"#,
+        r#"builtins.split "( *$)" " " == ["" [" "] "" [""] ""]"#,
+        r#"builtins.split "^( *)" "  λ " == ["" ["  "] "λ "]"#,
+        r#"builtins.split "( *)$" "" == ["" [""] ""]"#,
+        r#"builtins.split " +$" "abc" == ["abc"]"#,
+        r#"builtins.split "(^ +)" "  λ " == ["" ["  "] "λ "]"#,
+        r#"builtins.split "^x" "xxx" == ["" [] "xx"]"#,
+        r#"builtins.split "x$" "xxx" == ["xx" [] ""]"#,
+        r#"builtins.split "$" "z\n" == ["z\n" [] ""]"#,
+        r#"builtins.split "^" "" == ["" [] ""]"#,
+        r#"builtins.split "(\\+|-)" "λ++-3" == ["λ" ["+"] "" ["+"] "" ["-"] "3"]"#,
+        r#"builtins.split "a|b" "abc" == ["" [] "" [] "c"]"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+}
+
+#[test]
+fn anchored_split_rejects_unsupported_forms_and_limits_alternatives() {
+    for pattern in [
+        "^.*", "^(x|y)", "(^(x))", "a?$", "a+$$", "^λ+", "x|λ", "^a+$", "x|y|z",
+    ] {
+        let expr = format!(r#"builtins.split "{pattern}" (throw "unused")"#);
+        assert_eq!(
+            evaluate(&expr),
+            Err(Error::Unsupported("split regular expression")),
+            "{expr}"
+        );
+    }
+    let input = "ab".repeat(15000);
+    let expr = format!(r#"builtins.length (builtins.split "(a|b)" "{input}")"#);
+    assert_eq!(evaluate(&expr), Err(Error::Limit));
 }
