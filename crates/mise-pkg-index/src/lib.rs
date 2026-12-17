@@ -2,6 +2,8 @@
 //! Only verified manifests can open shards. Providers decide version preference.
 #![forbid(unsafe_code)]
 
+pub mod feed;
+
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

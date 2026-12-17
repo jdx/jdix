@@ -109,7 +109,7 @@ impl Run for Verify {
 
     fn run(self) -> Self::Output {
         let verified = self.verification.verify(&raw(&self.verification.key)?)?;
-        println!("{}", verified.checkpoint);
+        println!("{}", verified.snapshot.checkpoint());
         Ok(())
     }
 }
@@ -133,7 +133,7 @@ impl Run for VerifyInstall {
     fn run(self) -> Self::Output {
         let verified = self.verification.verify(&raw(&self.verification.key)?)?;
         verify_install(&verified, &self.cache, None, &self.rows)?;
-        println!("{}", verified.checkpoint);
+        println!("{}", verified.snapshot.checkpoint());
         Ok(())
     }
 }
@@ -177,7 +177,7 @@ impl Run for PromoteInstall {
             &verified,
             bundle,
         )?;
-        println!("{}", verified.checkpoint);
+        println!("{}", verified.snapshot.checkpoint());
         Ok(())
     }
 }

@@ -22,7 +22,7 @@
 //! # }
 //! ```
 
-pub use mise_pkg_index::{InstallRecord, Manifest, Shard};
+pub use mise_pkg_index::{InstallRecord, Manifest, Shard, feed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     super::{Client, InstallError, Object, Report, invalid},
