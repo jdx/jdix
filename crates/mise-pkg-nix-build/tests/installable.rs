@@ -19,10 +19,15 @@ fn fetched_sources_reverify_the_root_for_shells_and_packages() {
             devShells.x86_64-linux.dev = self.packages.x86_64-linux.default;
             packages.x86_64-linux.default = derivation {
                 name = "demo"; system = "x86_64-linux"; builder = "/never-built";
+                src = builtins.path {
+                    name = "app-data"; path = self.outPath;
+                    filter = path: kind: builtins.baseNameOf path == "payload";
+                };
             };
         };
     }"#;
-    let root = nar_from_files([("flake.nix", flake.as_slice(), false)]).unwrap();
+    let data = ("payload", b"app input".as_slice(), false);
+    let root = nar_from_files([("flake.nix", flake.as_slice(), false), data]).unwrap();
     let hash = nar_hash(&root);
     let shell = Installable::DevShell(Some("dev"));
     let selected = fetched
@@ -36,6 +41,15 @@ fn fetched_sources_reverify_the_root_for_shells_and_packages() {
         .resolve_installable(&root, &hash, system, Installable::App(None))
         .unwrap();
     assert_eq!(app.closure.to_json(), package.to_json());
+    let src = app.closure.derivations[&app.closure.drv_path].json["env"]["src"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        app.closure.generated_sources[src],
+        nar_from_files([data]).unwrap()
+    );
+    assert_eq!(app.closure.generated_sources, selected.generated_sources);
+    assert_eq!(app.closure.generated_sources, package.generated_sources);
     assert_eq!(
         app.program.unwrap(),
         format!("{}/bin/app", package.outputs()["out"])
@@ -54,6 +68,7 @@ fn fetched_sources_reverify_the_root_for_shells_and_packages() {
     let stale = nar_from_files([
         ("flake.nix", flake.as_slice(), false),
         ("flake.lock", b"{}", false),
+        data,
     ])
     .unwrap();
     assert!(
