@@ -364,6 +364,7 @@ impl<'a> Eval<'a> {
             );
             for (name, op) in [
                 ("__path", Primitive::Path),
+                ("__filterSource", Primitive::FilterSource(None)),
                 ("__getContext", Primitive::GetContext),
                 ("__hasContext", Primitive::HasContext),
                 ("__appendContext", Primitive::AppendContext(None)),

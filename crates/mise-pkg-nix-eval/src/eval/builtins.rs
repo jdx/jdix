@@ -63,6 +63,8 @@ pub(super) enum Primitive {
     #[cfg(feature = "verified-sources")]
     Path,
     #[cfg(feature = "verified-sources")]
+    FilterSource(Option<Id>),
+    #[cfg(feature = "verified-sources")]
     PathExists,
     #[cfg(feature = "verified-sources")]
     ReadDir,
@@ -266,6 +268,12 @@ impl<'a> Eval<'a> {
             },
             #[cfg(feature = "verified-sources")]
             Primitive::Path => self.archive_path(arg, depth),
+            #[cfg(feature = "verified-sources")]
+            Primitive::FilterSource(None) => {
+                Ok(Head::Primitive(Primitive::FilterSource(Some(arg))))
+            }
+            #[cfg(feature = "verified-sources")]
+            Primitive::FilterSource(Some(filter)) => self.filter_source(filter, arg, depth),
             #[cfg(feature = "verified-sources")]
             Primitive::PathExists | Primitive::ReadDir => self.archive_query(op, arg, depth),
             Primitive::ReadFile => self.read_file(arg, depth),
