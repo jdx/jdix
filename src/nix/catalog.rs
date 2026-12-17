@@ -25,7 +25,7 @@
 pub use mise_pkg_index::{InstallRecord, Manifest, Shard};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
-    super::{Client, InstallError, Report, invalid},
+    super::{Client, InstallError, Object, Report, invalid},
     std::io::{self, Read},
     std::path::Path,
 };
@@ -72,46 +72,73 @@ impl Output<'_> {
     pub fn record(&self) -> &InstallRecord {
         self.0
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Output<'_> {
+    /// Verify the upstream closure from local raw narinfos, selected root first.
+    /// The reader receives relative `.narinfo` keys only. The exact root bytes
+    /// must match the catalog pin. [Client::resolve] bounds reads and verifies
+    /// the signed store path, NAR hash, NAR size and references of every object.
+    ///
+    /// This does not request archives or inspect a store. Reconcile the results
+    /// with a complete inventory before using [super::gc::plan].
+    pub fn resolve<R: Read>(
+        &self,
+        client: &Client,
+        read_narinfo: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Vec<Object>, InstallError> {
+        Ok(client.resolve(
+            &self.0.resolution.store_path,
+            self.pinned_fetch(read_narinfo)?,
+        )?)
+    }
 
     /// Install this exact output under the same path and cache requirements
     /// as [super::install]. The first reported object is the selected output.
     /// Even offline installs must provide the original raw narinfo files.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn install<R: Read>(
         &self,
         client: &Client,
         store: &Path,
         prefix: &Path,
-        mut fetch: impl FnMut(&str) -> io::Result<R>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Report, InstallError> {
         if prefix.as_os_str().len() > self.0.max_prefix_bytes {
             return Err(invalid("prefix exceeds the signed catalog limit").into());
         }
-        let root = &self.0.resolution.store_path;
-        let root_key = crate::narinfo_path(root).ok_or_else(|| invalid("invalid catalog root"))?;
         super::install(
             client,
-            root,
+            &self.0.resolution.store_path,
             store,
             prefix,
-            |key| -> io::Result<Box<dyn Read + '_>> {
-                let reader = fetch(key)?;
-                if key != root_key {
-                    return Ok(Box::new(reader));
-                }
-                // Match the store client's 64 KiB metadata limit. Replay only
-                // these exact bytes, never a second fetch or a second reader.
-                const LIMIT: u64 = 64 * 1024;
-                let mut bytes = Vec::new();
-                reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > LIMIT || !self.0.matches_narinfo(&bytes) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "root narinfo does not match the signed catalog",
-                    ));
-                }
-                Ok(Box::new(io::Cursor::new(bytes)))
-            },
+            self.pinned_fetch(fetch)?,
         )
+    }
+
+    fn pinned_fetch<'r, R: Read + 'r>(
+        &self,
+        mut fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> io::Result<impl FnMut(&str) -> io::Result<Box<dyn Read + 'r>>> {
+        let root_key = crate::narinfo_path(&self.0.resolution.store_path)
+            .ok_or_else(|| invalid("invalid catalog root"))?;
+        Ok(move |key: &str| -> io::Result<Box<dyn Read + 'r>> {
+            let reader = fetch(key)?;
+            if key != root_key {
+                return Ok(Box::new(reader));
+            }
+            // Match the store client's 64 KiB metadata limit. Replay only
+            // these exact bytes, never a second fetch or a second reader.
+            const LIMIT: u64 = 64 * 1024;
+            let mut bytes = Vec::new();
+            reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > LIMIT || !self.0.matches_narinfo(&bytes) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "root narinfo does not match the signed catalog",
+                ));
+            }
+            Ok(Box::new(io::Cursor::new(bytes)))
+        })
     }
 }

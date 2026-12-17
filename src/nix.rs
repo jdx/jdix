@@ -11,7 +11,10 @@ mod stage;
 mod tests;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use {mise_pkg_relocate::Report, mise_pkg_store::Client};
+pub use {
+    mise_pkg_relocate::Report,
+    mise_pkg_store::{Client, Object, gc},
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     mise_pkg_relocate::{StoreObject, relocate},
