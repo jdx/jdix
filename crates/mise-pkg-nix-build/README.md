@@ -8,6 +8,31 @@ On Linux, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pk
 
 Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. The executor rejects structured attributes, dynamic inputs, fixed-output or content-addressed builds, multiple outputs and custom sandbox policies.
 
+## Check the sandbox
+
+Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the same namespaces and mounts, and remembers a success for the rest of the process. This happens before the build directory is reserved. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: Docker, another container runtime, AppArmor's restriction on unprivileged user namespaces, or user namespaces disabled by a sysctl. A builder that fails is still reported as `BuildError::Failed`.
+
+Call `check_sandbox()` ahead of time to choose between building and installing from a binary cache:
+
+```rust
+if let Err(error) = mise_pkg_nix_build::check_sandbox() {
+    eprintln!("{error}");
+    // Install a cached output instead of building it.
+}
+```
+
+Docker's default seccomp and AppArmor profiles, along with its masked `/proc` paths, block the sandbox. A container needs all three of these options:
+
+```sh
+docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
+```
+
+`--privileged` also works. Each option weakens the container's isolation from its host. The check passes with no diagnosis on a host without `/usr/bin/true` or `/bin/true`, and the build still fails closed. To check a host by hand:
+
+```sh
+cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture
+```
+
 ## Inspect external flake sources offline
 
 `FlakeSources::verify` takes the exact v7 lock text, its independently trusted SHA-256 digest and a `BTreeMap<String, &[u8]>` of uncompressed NARs keyed by non-root **node label**. A `follows` alias uses the same node. Different labels require separate entries even if both borrow the same bytes.
