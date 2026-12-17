@@ -23,6 +23,8 @@ PROJECTS = {
     "yq-go": ("mikefarah/yq", "v", "out"),
 }
 NIXPKGS = {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}
+SYSTEMS = {"x86_64-linux", "aarch64-darwin"}
+ROW_FIELDS = {"tool", "attr", "system", "version", "output", "store_path"}
 BASE32 = "[0123456789abcdfghijklmnpqrsvwxyz]"
 STORE = re.compile(r"/nix/store/(" + BASE32 + r"{32})-[a-zA-Z0-9+._?=-]{1,211}")
 CACHE_KEY = Ed25519PublicKey.from_public_bytes(
@@ -69,14 +71,21 @@ def fetch(host, path, limit=512 * 1024):
         conn.close()
 
 
-def validate(row):
+def validate_shape(row):
     require(
-        set(row) == {"tool", "attr", "system", "version", "output", "flake", "store_path"},
+        isinstance(row, dict)
+        and set(row) == ROW_FIELDS | {"flake"}
+        and all(isinstance(row[field], str) for field in ROW_FIELDS)
+        and isinstance(row["flake"], dict),
         "unexpected resolution fields",
     )
+
+
+def validate(row):
+    validate_shape(row)
     tool, version = row["tool"], row["version"]
     require(tool in PROJECTS and row["attr"] == tool, "unsupported package attribute")
-    require(row["system"] in ("x86_64-linux", "aarch64-darwin"), "unsupported system")
+    require(row["system"] in SYSTEMS, "unsupported system")
     output = PROJECTS[tool][2]
     require(row["output"] == output, "unexpected package output")
     rev = row["flake"]["rev"]
@@ -204,16 +213,40 @@ def verify_cache(paths):
         pending.extend(references(fetch("cache.nixos.org", f"/{key}.narinfo", 65536), path))
 
 
+def managed_batch(rows):
+    require(isinstance(rows, list) and rows, "invalid approved list")
+    groups, seen = {}, set()
+    for index, row in enumerate(rows):
+        validate_shape(row)
+        pair = (row["tool"], row["system"])
+        key = (*pair, row["attr"], row["version"], row["output"])
+        require(key not in seen, "duplicate approved resolution")
+        seen.add(key)
+        groups.setdefault(pair, []).append(index)
+
+    # Leave groups with several versions or outputs for review as a group.
+    for (tool, system), indexes in groups.items():
+        if len(indexes) != 1 or tool not in PROJECTS or system not in SYSTEMS:
+            continue
+        index = indexes[0]
+        row = rows[index]
+        if row["attr"] == tool and row["output"] == PROJECTS[tool][2]:
+            validate(row)
+            yield index, row
+
+
 def discover(rows):
-    require(isinstance(rows, list) and 0 < len(rows) <= 2 * len(PROJECTS), "invalid approved list")
-    for row in rows:
-        validate(row)
-    pairs = {(r["tool"], r["system"]) for r in rows}
-    require(len(pairs) == len(rows), "duplicate approved pair")
-    builds = [latest(row) for row in rows]
+    batch = list(managed_batch(rows))
+    print(
+        f"Discovering {len(batch)} mapped rows out of {len(rows)} approvals",
+        file=sys.stderr,
+    )
+    if not batch:
+        return rows.copy()
+    builds = [latest(row) for _, row in batch]
     revision = snapshot(builds)
-    proposed, checked = [], set()
-    for row, build in zip(rows, builds):
+    proposed, checked = rows.copy(), set()
+    for (index, row), build in zip(batch, builds):
         prefix = row["attr"] + "-"
         require(build["nixname"].startswith(prefix), "unexpected derivation name")
         version = build["nixname"][len(prefix) :]
@@ -222,7 +255,6 @@ def discover(rows):
         validate(candidate)
         # Same-version rebuilds need separate review, even if the path changed.
         if version == row["version"] or not newer_release(row, version):
-            proposed.append(row)
             continue
         old = row["flake"]["rev"]
         if old not in checked:
@@ -239,8 +271,8 @@ def discover(rows):
             f"{row['tool']} {row['system']} {row['version']} -> {version}, build {build['id']}",
             file=sys.stderr,
         )
-        proposed.append(candidate)
-    verify_cache(r["store_path"] for r in proposed)
+        proposed[index] = candidate
+    verify_cache(proposed[index]["store_path"] for index, _ in batch)
     return proposed
 
 
