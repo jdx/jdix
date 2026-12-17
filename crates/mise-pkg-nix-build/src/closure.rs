@@ -16,6 +16,8 @@ mod develop;
 mod receipt;
 #[cfg(target_os = "linux")]
 pub use develop::dev_shell_inputs;
+#[cfg(target_os = "linux")]
+pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
 
 const STORE: &str = "/nix/store/";

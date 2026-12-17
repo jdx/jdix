@@ -24,6 +24,14 @@ impl LocalFlake {
         builds: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<ClosurePlan, BuildError> {
+        let sources = self.plan_sources(closure)?;
+        ClosurePlan::with_sources(closure, output, client, store, builds, &sources, fetch)
+    }
+
+    pub(crate) fn plan_sources<'a>(
+        &'a self,
+        closure: &'a FlakeClosure,
+    ) -> Result<BTreeMap<String, &'a [u8]>, BuildError> {
         let mut sources: BTreeMap<_, _> = closure
             .generated_sources
             .iter()
@@ -39,6 +47,6 @@ impl LocalFlake {
                 sources.entry(root).or_insert(self.nar());
             }
         }
-        ClosurePlan::with_sources(closure, output, client, store, builds, &sources, fetch)
+        Ok(sources)
     }
 }
