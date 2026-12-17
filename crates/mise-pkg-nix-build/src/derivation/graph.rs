@@ -287,8 +287,38 @@ impl BuildGraph {
         let mut visiting = BTreeSet::new();
         let mut complete = BTreeSet::new();
         let mut order = Vec::new();
+        // The kept outputs each node can hand its consumers: those in its
+        // input closure, its own, and any a local dependency can hand it.
+        // Only kept paths matter, which keeps these sets small.
+        let mut reach: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut visited: BTreeMap<String, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
         while let Some((name, finish)) = pending.pop() {
             if finish {
+                let mut reached = BTreeSet::new();
+                if let Some((deps, own)) = visited.remove(&name) {
+                    let outputs = drvs[&name].outputs();
+                    for dep in &deps {
+                        // A built dependency's runtime closure is only known
+                        // later, so fail on any kept output it might contain.
+                        if let Some(path) = reach[dep]
+                            .iter()
+                            .find(|p| outputs.values().any(|o| *o == p.as_str()))
+                        {
+                            return Err(Unsupported(format!(
+                                "{name} must be rebuilt, but its valid output {STORE}{path} can reach its build through {dep}"
+                            )));
+                        }
+                        reached.extend(reach[dep].iter().cloned());
+                    }
+                    reached.extend(own);
+                    reached.extend(
+                        outputs
+                            .values()
+                            .filter(|o| kept_paths.contains(**o))
+                            .map(|o| (*o).to_owned()),
+                    );
+                }
+                reach.insert(name.clone(), reached);
                 visiting.remove(&name);
                 complete.insert(name.clone());
                 order.push(name);
@@ -327,6 +357,7 @@ impl BuildGraph {
             let mut direct = BTreeSet::new();
             let mut external = Vec::new();
             let mut local = false;
+            let mut deps = Vec::new();
             for input in edges.iter().rev() {
                 if let Some(&leaf) = leaf_names.get(input) {
                     used.insert(input.clone());
@@ -341,6 +372,7 @@ impl BuildGraph {
                         reached_aliases.insert(alias);
                     }
                     pending.push((resolve(drv), false));
+                    deps.push(resolve(drv));
                     direct.insert(path);
                     local = true;
                 } else {
@@ -365,6 +397,12 @@ impl BuildGraph {
                     out.path
                 )));
             }
+            let own = closure
+                .keys()
+                .filter(|path| kept_paths.contains(path.as_str()))
+                .cloned()
+                .collect();
+            visited.insert(name.clone(), (deps, own));
             check_references(drv, |name| {
                 drv.outputs.values().any(|o| o.path == name)
                     || direct.contains(name)

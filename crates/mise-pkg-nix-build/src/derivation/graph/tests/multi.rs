@@ -445,6 +445,69 @@ fn partially_cached_outputs_keep_the_valid_objects() {
     assert!(plan(&shadow).is_err());
 }
 
+/// A local dependency can hand its consumer any object in its own input
+/// closure. If that can be one of the consumer's kept outputs, the
+/// consumer would mount it where it must create it, so planning fails
+/// before any dependency is built.
+#[test]
+fn a_kept_output_a_dependency_can_reach_fails_planning() {
+    const HELPER: &str = "cccccccccccccccccccccccccccccccc-helper.drv";
+    const HELPER_OUT: &str = "/nix/store/dddddddddddddddddddddddddddddddd-helper";
+    const CARRIER_DRV: &str = "gggggggggggggggggggggggggggggggg-carrier.drv";
+    const CARRIER: &str = "/nix/store/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh-carrier";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (builds, inputs) = fixture(&root, b"not executed");
+    let mut doc = three();
+    let out = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+    doc["derivations"][MULTI]["inputs"]["drvs"][HELPER] = out.clone();
+    doc["derivations"][HELPER] = json!({
+        "version": 4,
+        "name": "helper",
+        "system": system(),
+        "builder": format!("{TOOL}/bin/sh"),
+        "args": [],
+        "env": {
+            "builder": format!("{TOOL}/bin/sh"),
+            "name": "helper",
+            "system": system(),
+            "out": HELPER_OUT,
+        },
+        "inputs": { "srcs": [], "drvs": { TOOL_DRV: out.clone(), CARRIER_DRV: out } },
+        "outputs": { "out": { "path": &HELPER_OUT[11..] } },
+    });
+    let dir = root.join("objects/cached");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("file"), "cached").unwrap();
+    let plan = |references: &[&str]| {
+        let mut inputs = inputs.clone();
+        for (drv, output, path, references) in [
+            (MULTI, "lib", LIB, &[][..]),
+            (CARRIER_DRV, "out", CARRIER, references),
+        ] {
+            inputs.objects.push(LocalObject {
+                store_path: path.into(),
+                nar_hash: nix32(&[3; 32]),
+                path: dir.clone(),
+                references: references.iter().map(|r| (*r).to_owned()).collect(),
+            });
+            let edge = Input::Output {
+                drv: drv.into(),
+                output: output.into(),
+            };
+            inputs.bindings.insert(edge, path.into());
+        }
+        let json = serde_json::to_vec(&doc).unwrap();
+        BuildGraph::from_json(&json, USER, &builds, &inputs)
+    };
+    assert!(plan(&[]).is_ok());
+    let error = plan(&[LIB]).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(LIB) && m.contains(HELPER)),
+        "{error:?}"
+    );
+}
+
 /// A kept output keeps its checks: the rebuilt copy and the valid object
 /// that replaces it must both pass them.
 #[test]
