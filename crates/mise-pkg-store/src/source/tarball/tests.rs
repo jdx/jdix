@@ -240,14 +240,23 @@ fn uncompressed_and_implicit_roots_match() {
     raw(&mut tar, "./top//a", EntryType::Regular, 0o644, b"x");
     let tar = tar.into_inner().unwrap();
     let gz = gzip(|t| raw(t, "top/a", EntryType::Regular, 0o644, b"x"));
-    let zst = zstd::encode_all(&tar[..], 1).unwrap();
-    for archive in [tar, gz, zst] {
+    for archive in [tar, gz] {
         let result = nar_from_tarball(&archive, &hash, TarballLimits::default()).unwrap();
         assert_eq!(result.archive.nar(), expected);
         assert_eq!(result.archive.entries(), 2);
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn zstd_is_unsupported_without_the_decoder() {
+    assert!(matches!(
+        decompress(&[0x28, 0xb5, 0x2f, 0xfd]),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported
+    ));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn zstd_limits_the_window_before_decoding_entries() {
     let mut tar = tar::Builder::new(Vec::new());
@@ -260,7 +269,8 @@ fn zstd_limits_the_window_before_decoding_entries() {
     encoder.write_all(&tar).unwrap();
     let mut zst = encoder.finish().unwrap();
     let limits = TarballLimits::default();
-    assert!(nar_from_tarball(&zst, &hash, limits).is_ok());
+    let result = nar_from_tarball(&zst, &hash, limits).unwrap();
+    assert_eq!(result.archive.nar(), expected);
     assert!(nar_from_tarball(&zst, ANY_HASH, limits).is_err());
     assert!(
         nar_from_tarball(

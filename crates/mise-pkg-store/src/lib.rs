@@ -41,6 +41,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read};
 
 // Restrict both binary substitutions and source downloads to 64 MiB windows.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ZSTD_WINDOW_LOG: u32 = 26;
 
 // Per-block decoder memory, including the 64 MiB dictionary of `xz -9`.
