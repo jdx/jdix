@@ -78,6 +78,7 @@ pub(super) enum Primitive {
     UnsafeGetAttrPos(Option<Id>),
     ReadFile,
     Throw,
+    TryEval,
     Fold,
     FoldWith(Id),
     FoldFrom {
@@ -425,6 +426,35 @@ impl<'a> Eval<'a> {
                     .and_then(|i| items.get(i))
                     .ok_or(Error::Index(index))?;
                 self.force(*id, depth)
+            }
+            Primitive::TryEval => {
+                // Evaluate only to the outer value. Nix documents that tryEval
+                // catches throw and failed assertions. A lookup path fails the
+                // same way under pure evaluation. Everything else, including
+                // abort, limits and unsupported features, still propagates.
+                let start = self.unwind.len();
+                self.catching += 1;
+                let result = self.force(arg, depth);
+                self.catching -= 1;
+                // After success no thunk forced here is still Busy. After an
+                // error, put each one back, latest first.
+                for (id, previous) in self.unwind.drain(start..).rev() {
+                    if matches!(self.heap[id], super::Thunk::Busy) {
+                        self.heap[id] = previous;
+                    }
+                }
+                let (success, value) = match result {
+                    Ok(_) => (true, arg),
+                    Err(Error::Throw(_) | Error::AssertionFailed | Error::LookupPath(_)) => {
+                        (false, self.push(super::Thunk::Done(Head::Bool(false))))
+                    }
+                    Err(other) => return Err(other),
+                };
+                let success = self.push(super::Thunk::Done(Head::Bool(success)));
+                Ok(Head::Set(std::rc::Rc::new(vec![
+                    ("success".into(), success),
+                    ("value".into(), value),
+                ])))
             }
             Primitive::Throw => match self.force(arg, depth)?.without_context() {
                 Head::String(message) => Err(Error::Throw(message.to_string())),

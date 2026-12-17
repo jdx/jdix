@@ -136,6 +136,10 @@ struct Eval<'a> {
     derivations: bool,
     target: Option<crate::CompatibilityTarget>,
     imports: Option<Imports<'a>>,
+    // Open builtins.tryEval calls. While any is open, the undo log holds
+    // the previous contents of each thunk marked Busy.
+    catching: usize,
+    unwind: Vec<(Id, Thunk<'a>)>,
 }
 
 pub(crate) fn run(
@@ -224,6 +228,8 @@ impl<'a> Eval<'a> {
             derivations,
             target: None,
             imports: None,
+            catching: 0,
+            unwind: Vec::new(),
         };
         let globals = BTreeMap::from([
             (
@@ -434,6 +440,16 @@ impl<'a> Eval<'a> {
         }
     }
 
+    // Inside tryEval, remember what a thunk held before it became Busy.
+    // A caught error puts it back, so forcing it again repeats the
+    // evaluation instead of reporting a cycle.
+    fn busy(&mut self, id: Id) {
+        let previous = std::mem::replace(&mut self.heap[id], Thunk::Busy);
+        if self.catching > 0 {
+            self.unwind.push((id, previous));
+        }
+    }
+
     fn force(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
         let result = match self.heap[id].clone() {
             Thunk::Unsupported(feature) => return Err(Error::Unsupported(feature)),
@@ -445,7 +461,7 @@ impl<'a> Eval<'a> {
                     return Err(Error::Limit);
                 }
                 self.charge(128)?;
-                self.heap[id] = Thunk::Busy;
+                self.busy(id);
                 if let Some(target) = self.lexical(name, &env)? {
                     let value = self.force(target, depth + 1)?;
                     self.heap[id] = Thunk::Alias(self.identity(target));
@@ -456,14 +472,14 @@ impl<'a> Eval<'a> {
                 self.resolve_with(name, &env, depth + 1)?
             }
             Thunk::Pending(expr, env) => {
-                self.heap[id] = Thunk::Busy;
+                self.busy(id);
                 self.evaluate(expr, &env, depth + 1)?
             }
             #[cfg(feature = "verified-sources")]
             Thunk::Output { fields, name, path } => self.output_metadata(&fields, name, path)?,
             #[cfg(feature = "verified-sources")]
             Thunk::StorePath { args, output } => {
-                self.heap[id] = Thunk::Busy;
+                self.busy(id);
                 self.logical_path(args, output, depth + 1)?
             }
             Thunk::MappedField {
@@ -476,7 +492,7 @@ impl<'a> Eval<'a> {
                 if depth + 1 >= self.depth_limit {
                     return Err(Error::Limit);
                 }
-                self.heap[id] = Thunk::Busy;
+                self.busy(id);
                 self.charge(128)?;
                 let key = self.push(Thunk::Done(Head::String(key)));
                 let func = self.force(function, depth + 2)?;
@@ -487,7 +503,7 @@ impl<'a> Eval<'a> {
                 if depth >= self.depth_limit {
                     return Err(Error::Limit);
                 }
-                self.heap[id] = Thunk::Busy;
+                self.busy(id);
                 let func = self.force(function, depth + 1)?;
                 self.apply(func, argument, depth + 1)?
             }
@@ -496,14 +512,14 @@ impl<'a> Eval<'a> {
                 inputs,
                 nar_hash,
             } => {
-                self.heap[id] = Thunk::Busy;
+                self.busy(id);
                 self.apply_flake(id, entry, inputs, nar_hash, depth)?
             }
             Thunk::Inherited(source, name) => {
                 if depth >= self.depth_limit {
                     return Err(Error::Limit);
                 }
-                self.heap[id] = Thunk::Busy;
+                self.busy(id);
                 let set = self.force(source, depth + 1)?;
                 self.select(set, name, depth + 1)?
             }
@@ -527,6 +543,13 @@ impl<'a> Eval<'a> {
         match expr {
             Expr::Path(path) => Ok(Head::Path(path.clone())),
             Expr::BlockedPath | Expr::FetchUrlPath => Err(Error::InvalidSourcePath),
+            // Nix serves <nix/...> from files built into the evaluator, so
+            // those names would resolve. Every other name fails catchably,
+            // because pure evaluation has no search path.
+            Expr::LookupPath(name) if name == "nix" || name.starts_with("nix/") => {
+                Err(Error::Unsupported("search paths"))
+            }
+            Expr::LookupPath(name) => Err(Error::LookupPath(name.clone())),
             Expr::Int(n) => Ok(Head::Int(*n)),
             Expr::String(s) => {
                 self.charge(s.len())?;
