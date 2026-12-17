@@ -9,6 +9,7 @@ use lzma_rust2::XzReader;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
 use std::io::{self, Read};
+use std::ops::Range;
 
 /// Per-archive budgets. Both are capped at the store's own limits: 256 MiB
 /// of NAR bytes and 100,000 entries.
@@ -98,6 +99,7 @@ pub fn nar_from_tarball(
         root: BTreeMap::new(),
         entries: 0,
         content: 0,
+        data: Vec::new(),
         top: None,
         limits,
     };
@@ -135,7 +137,8 @@ pub fn nar_from_tarball(
         max: limits.nar_bytes,
     };
     write_string(&mut out, MAGIC)?;
-    encode(&mut out, &Node::Directory(root))?;
+    encode(&mut out, &Node::Directory(root), &tree.data)?;
+    drop(tree.data);
     let nar = out.bytes;
     // Authenticate the exact bytes and re-check them with the shared decoder.
     let entries = limits.verify_nar(&nar, nar_hash)?;
@@ -159,6 +162,7 @@ pub fn nar_from_files<'a>(
     // and contents once, so their sum is a lower bound on its size.
     // Encoding checks the full size, including shared directory names.
     let mut size = 0usize;
+    let mut data = Vec::new();
     for (path, contents, executable) in files {
         let parts = components(path.as_bytes())?;
         let (name, parents) = parts
@@ -179,9 +183,11 @@ pub fn nar_from_files<'a>(
             };
             dir = children;
         }
+        let range = reserve_file(&mut data, contents.len(), super::LargeSource::MAX_NAR)?;
+        data.extend_from_slice(contents);
         let file = Node::Regular {
             executable,
-            contents: contents.to_vec(),
+            contents: range,
         };
         if dir.insert(name.to_vec(), file).is_some() {
             return Err(invalid("duplicate or conflicting source file path"));
@@ -192,7 +198,7 @@ pub fn nar_from_files<'a>(
         max: super::LargeSource::MAX_NAR,
     };
     write_string(&mut out, MAGIC)?;
-    encode(&mut out, &Node::Directory(root))?;
+    encode(&mut out, &Node::Directory(root), &data)?;
     Ok(out.bytes)
 }
 
@@ -352,9 +358,28 @@ impl<R: Read> Read for Bounded<R> {
     }
 }
 
+// One backing allocation for regular-file bytes. Ranges survive growth
+// and let hard links reuse their target's bytes until NAR serialization.
+fn reserve_file(data: &mut Vec<u8>, size: usize, limit: usize) -> io::Result<Range<usize>> {
+    let start = data.len();
+    let end = start
+        .checked_add(size)
+        .filter(|&n| n <= limit)
+        .ok_or_else(content_limit)?;
+    if end > data.capacity() {
+        let capacity = data.capacity().saturating_mul(2).max(end).min(limit);
+        data.try_reserve_exact(capacity - start)
+            .map_err(io::Error::other)?;
+    }
+    Ok(start..end)
+}
+
 enum Node {
     Directory(BTreeMap<Vec<u8>, Node>),
-    Regular { executable: bool, contents: Vec<u8> },
+    Regular {
+        executable: bool,
+        contents: Range<usize>,
+    },
     Symlink(Vec<u8>),
 }
 
@@ -362,6 +387,9 @@ struct Tree {
     root: BTreeMap<Vec<u8>, Node>,
     entries: usize,
     content: usize,
+    // Keep regular-file bytes in one buffer so dropping a large tree
+    // releases its contents without leaving thousands of small allocations.
+    data: Vec<u8>,
     // The first top-level name's length until a second one charges it.
     top: Option<usize>,
     limits: TarballLimits,
@@ -399,9 +427,8 @@ impl Tree {
                 let executable = entry.header().mode()? & 0o100 != 0;
                 let size = usize::try_from(entry.size()).map_err(|_| content_limit())?;
                 self.charge(size)?;
-                let mut contents = Vec::with_capacity(size);
-                entry.read_to_end(&mut contents)?;
-                if contents.len() != size {
+                let contents = reserve_file(&mut self.data, size, self.limits.nar_bytes)?;
+                if entry.read_to_end(&mut self.data)? != size {
                     return Err(invalid("truncated source archive file"));
                 }
                 Node::Regular {
@@ -420,21 +447,19 @@ impl Tree {
             tar::EntryType::Link => {
                 let target = link.ok_or_else(|| invalid("missing source archive link target"))?;
                 let target = components(&target)?;
-                let len = match self.lookup(&target) {
-                    Some(Node::Regular { contents, .. }) => contents.len(),
-                    _ => return Err(invalid("hard link outside the source archive")),
+                let Some(Node::Regular {
+                    executable,
+                    contents,
+                }) = self.lookup(&target)
+                else {
+                    return Err(invalid("hard link outside the source archive"));
                 };
-                // Charge the copy before allocating it.
-                self.charge(len)?;
-                match self.lookup(&target) {
-                    Some(Node::Regular {
-                        executable,
-                        contents,
-                    }) => Node::Regular {
-                        executable: *executable,
-                        contents: contents.clone(),
-                    },
-                    _ => return Err(invalid("hard link outside the source archive")),
+                let (executable, contents) = (*executable, contents.clone());
+                // Nix serializes every hard link as a full copy.
+                self.charge(contents.len())?;
+                Node::Regular {
+                    executable,
+                    contents,
                 }
             }
             _ => return Err(invalid("unsupported source archive entry type")),
@@ -552,7 +577,7 @@ fn components(path: &[u8]) -> io::Result<Vec<&[u8]>> {
     Ok(parts)
 }
 
-fn encode(out: &mut Limited, node: &Node) -> io::Result<()> {
+fn encode(out: &mut Limited, node: &Node, data: &[u8]) -> io::Result<()> {
     write_string(out, b"(")?;
     write_string(out, b"type")?;
     match node {
@@ -564,7 +589,7 @@ fn encode(out: &mut Limited, node: &Node) -> io::Result<()> {
                 write_string(out, b"name")?;
                 write_string(out, name)?;
                 write_string(out, b"node")?;
-                encode(out, child)?;
+                encode(out, child, data)?;
                 write_string(out, b")")?;
             }
         }
@@ -578,7 +603,7 @@ fn encode(out: &mut Limited, node: &Node) -> io::Result<()> {
                 write_string(out, b"")?;
             }
             write_string(out, b"contents")?;
-            write_string(out, contents)?;
+            write_string(out, &data[contents.clone()])?;
         }
         Node::Symlink(target) => {
             write_string(out, b"symlink")?;
