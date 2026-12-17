@@ -102,8 +102,8 @@ impl Registry {
             RootKind::Pin => Some(RootKind::Receipt),
             RootKind::Lease => None,
         };
-        if let Some(other) = other {
-            dir.lock()?;
+        let dir = if let Some(other) = other {
+            let guard = StoreLock::exclusive(dir)?;
             let (name, expected) = encode(other, object)?;
             match read_record(&directory.join(name)) {
                 Ok((_, text)) if text == expected => {}
@@ -111,7 +111,10 @@ impl Registry {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-        }
+            guard
+        } else {
+            StoreLock::shared(dir)?
+        };
         let mut pending = tempfile::Builder::new()
             .prefix(PENDING)
             .rand_bytes(RANDOM_LEN)
@@ -136,7 +139,7 @@ impl Registry {
             Err(e) => return Err(e.into()),
         };
         let guard = StoreLock::shared(file)?;
-        fsync(&dir)?;
+        fsync(&dir.0)?;
         Ok(guard)
     }
 
@@ -157,7 +160,7 @@ impl Registry {
         }
         // New leases cannot start under this lock. Concurrent drops can
         // only over-retain objects until the next snapshot.
-        let _activity = StoreLock::snapshot(store::open_private(&self.store)?)?;
+        let _activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
         let graph = validate(inventory.entries, now).map_err(invalid)?;
         let mut missing: BTreeSet<_> = graph.keys().copied().collect();
         for entry in fs::read_dir(&self.store)? {
@@ -214,10 +217,10 @@ impl Registry {
                 if name != lease_name(&record).as_str() {
                     return Err(invalid("invalid lease record"));
                 }
-                match file.try_lock() {
-                    Ok(()) => continue,
-                    Err(fs::TryLockError::WouldBlock) => {}
-                    Err(fs::TryLockError::Error(e)) => return Err(e),
+                match StoreLock::try_exclusive(file) {
+                    Ok(_idle) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
                 }
             }
             let object = graph

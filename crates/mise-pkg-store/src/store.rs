@@ -224,7 +224,12 @@ impl StoreLock {
         Ok(Self(file))
     }
 
-    pub(crate) fn snapshot(file: File) -> io::Result<Self> {
+    pub(crate) fn exclusive(file: File) -> io::Result<Self> {
+        file.lock()?;
+        Ok(Self(file))
+    }
+
+    pub(crate) fn try_exclusive(file: File) -> io::Result<Self> {
         file.try_lock()?;
         Ok(Self(file))
     }

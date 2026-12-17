@@ -340,4 +340,19 @@ fn a_duplicated_descriptor_does_not_extend_store_activity() {
     drop(activity);
     registry.plan(&empty, 1, 0).unwrap();
     drop(inherited);
+
+    // The registry write lock and the nonblocking idle-lease probe must
+    // also let the next user in, even while a duplicate is open.
+    for lock in [StoreLock::exclusive, StoreLock::try_exclusive] {
+        let guard = lock(open_private(&store).unwrap()).unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        let next = open_private(&store).unwrap();
+        assert!(matches!(
+            next.try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        next.try_lock_shared().unwrap();
+        drop(inherited);
+    }
 }
