@@ -1,5 +1,9 @@
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_index::{Error, Flake, Manifest, Resolution, generate};
+use mise_pkg_index::{
+    Error, Flake, InstallRecord, Manifest, Resolution, generate, generate_install,
+    generate_install_with_preference,
+};
+use sha2::{Digest, Sha256};
 
 fn row(version: &str, output: &str) -> Resolution {
     Resolution {
@@ -24,6 +28,14 @@ fn signed(bytes: &[u8]) -> Result<Manifest, Error> {
         &key.sign(bytes).to_bytes(),
         &key.verifying_key().to_bytes(),
     )
+}
+
+fn root(version: &str) -> InstallRecord {
+    InstallRecord {
+        resolution: row(version, "bin"),
+        narinfo_sha256: "ab".repeat(32),
+        max_prefix_bytes: 48,
+    }
 }
 
 #[test]
@@ -135,12 +147,6 @@ fn reject_signed_but_inconsistent_indexes() {
 
 #[test]
 fn installer_requires_pins_and_uses_provider_order() {
-    use mise_pkg_index::{InstallRecord, generate_install};
-    let root = |version| InstallRecord {
-        resolution: row(version, "bin"),
-        narinfo_sha256: "ab".repeat(32),
-        max_prefix_bytes: 48,
-    };
     let bundle = generate_install(vec![root("edge"), root("2024.01")]).unwrap();
     assert_eq!(
         generate_install(vec![root("2024.01"), root("edge")]).unwrap(),
@@ -157,6 +163,9 @@ fn installer_requires_pins_and_uses_provider_order() {
             .unwrap()
     };
     let shard = open(&bundle);
+    assert_eq!(shard.preferred_install().unwrap(), None);
+    let singleton = open(&generate_install(vec![root("edge")]).unwrap());
+    assert_eq!(singleton.preferred_install().unwrap(), Some(&root("edge")));
     for order in [["edge", "2024.01"], ["2024.01", "edge"]] {
         assert_eq!(
             shard.select_install("pkgs.demo", order, "bin").unwrap(),
@@ -178,6 +187,10 @@ fn installer_requires_pins_and_uses_provider_order() {
         legacy.select_install("pkgs.demo", ["edge"], "bin"),
         Err(Error::MissingInstallMetadata)
     ));
+    assert!(matches!(
+        legacy.preferred_install(),
+        Err(Error::MissingInstallMetadata)
+    ));
 
     let mut invalid = root("edge");
     invalid.max_prefix_bytes = invalid.resolution.store_path.len() - 1;
@@ -185,4 +198,82 @@ fn installer_requires_pins_and_uses_provider_order() {
     let mut invalid = root("edge");
     invalid.narinfo_sha256 = "ab".repeat(31);
     assert!(generate_install(vec![invalid]).is_err());
+}
+
+#[test]
+fn a_signed_preference_selects_one_opaque_record() {
+    let preferred = root("lts/edge");
+    let historical = root("2024.01");
+    let mut other_system = root("lts/edge");
+    other_system.resolution.system = "x86_64-linux".into();
+    let records = vec![preferred.clone(), other_system, historical.clone()];
+    let mark_preferred = |record: &InstallRecord| record == &preferred;
+    let plain = generate_install(records.clone()).unwrap();
+    let signed_preference =
+        generate_install_with_preference(records.clone(), mark_preferred).unwrap();
+    assert_eq!(
+        signed_preference,
+        generate_install_with_preference(records.into_iter().rev().collect(), mark_preferred)
+            .unwrap()
+    );
+
+    let plain_manifest = signed(&plain.manifest).unwrap();
+    let manifest = signed(&signed_preference.manifest).unwrap();
+    assert_eq!(
+        plain_manifest.digest("demo", "x86_64-linux"),
+        manifest.digest("demo", "x86_64-linux")
+    );
+    let old_digest = plain_manifest.digest("demo", "aarch64-linux").unwrap();
+    let new_digest = manifest.digest("demo", "aarch64-linux").unwrap();
+    assert_ne!(old_digest, new_digest);
+    assert!(matches!(
+        manifest.open("demo", "aarch64-linux", &plain.shards[old_digest]),
+        Err(Error::Digest)
+    ));
+    let shard = manifest
+        .open(
+            "demo",
+            "aarch64-linux",
+            &signed_preference.shards[new_digest],
+        )
+        .unwrap();
+    assert_eq!(shard.preferred_install().unwrap(), Some(&preferred));
+    assert_eq!(
+        shard
+            .select_install("pkgs.demo", ["2024.01", "lts/edge"], "bin")
+            .unwrap(),
+        Some(&historical)
+    );
+}
+
+#[test]
+fn reject_invalid_signed_preferences() {
+    let records = vec![root("2024.01"), root("lts/edge")];
+    assert!(matches!(
+        generate_install_with_preference(records.clone(), |_| true),
+        Err(Error::InvalidShard { .. })
+    ));
+
+    let bundle = generate_install(records.clone()).unwrap();
+    let open = |rows: serde_json::Value| {
+        let bytes = serde_json::to_vec(&rows).unwrap();
+        let mut doc: serde_json::Value = serde_json::from_slice(&bundle.manifest).unwrap();
+        doc["shards"][0]["sha256"] = hex::encode(Sha256::digest(&bytes)).into();
+        signed(&serde_json::to_vec(&doc).unwrap())
+            .unwrap()
+            .open("demo", "aarch64-linux", &bytes)
+    };
+    assert!(matches!(
+        open(serde_json::json!([
+            {"preferred": records[0]},
+            {"preferred": records[1]}
+        ])),
+        Err(Error::InvalidShard { .. })
+    ));
+    assert!(matches!(
+        open(serde_json::json!([
+            {"preferred": records[0], "unexpected": true}
+        ])),
+        Err(Error::Json(_))
+    ));
 }
