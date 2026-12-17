@@ -6,6 +6,10 @@
 //! defines which package the name denotes. The binary cache authenticates
 //! the resulting path, content and references, not the choice of package.
 //!
+//! For tools use [select_tool] and [select_tool_locked] to bind the output
+//! and main program to the same evaluation. For a specific output name use
+//! [select] and [select_locked].
+//!
 //! ```no_run
 //! use mise_pkg::nix::{Client, nixpkgs};
 //! # use std::{fs::File, path::Path};
@@ -20,6 +24,10 @@
 //! # Ok(())
 //! # }
 //! ```
+
+mod tool;
+
+pub use tool::{Tool, ToolRecord, select_tool, select_tool_locked};
 
 use super::{Client, InstallError, Object, Report};
 use crate::group;
@@ -70,6 +78,17 @@ pub fn select(
     attr: &str,
     output: &str,
 ) -> Result<Output, SelectError> {
+    evaluate(source, system, attr, Some(output)).map(|(output, _)| output)
+}
+
+// A named library output need not have usable program metadata. Request it
+// only for tools, in the same evaluation as the output identity check.
+fn evaluate(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    requested: Option<&str>,
+) -> Result<(Output, Option<String>), SelectError> {
     // Interpolate only bounded literal components, always double quoted.
     // In particular, no escapes, quotes or Nix interpolation markers.
     let component = |s: &str| {
@@ -82,8 +101,7 @@ pub fn select(
         "x86_64-linux" | "aarch64-linux" | "x86_64-darwin" | "aarch64-darwin"
     ) || attr.len() > 256
         || !attr.split('.').all(component)
-        || output.len() > 64
-        || !component(output)
+        || requested.is_some_and(|output| output.len() > 64 || !component(output))
     {
         return Err(SelectError::InvalidRequest);
     }
@@ -92,20 +110,30 @@ pub fn select(
     // Search the intrinsic output list to avoid selecting unrelated fields
     // (such as a passthrough argument named "bin") as if they were outputs.
     let attr_path = attr.replace('.', "\".\"");
+    let (output, program) = match requested {
+        Some(output) => (format!(r#""{output}""#), "null"),
+        None => (
+            r#"if builtins.any (o: o.outputName == "bin") d.all then "bin" else "out""#.into(),
+            r#"if builtins.isString pkg.name then
+                 pkg.meta.mainProgram or (pkg.pname or (builtins.parseDrvName pkg.name).name)
+               else null"#,
+        ),
+    };
     let expr = format!(
         r#"let
           pkgs = import ./. {{ system = "{system}"; config = {{}}; overlays = []; }};
           pkg = pkgs."{attr_path}";
           d = builtins.derivation pkg.drvAttrs;
-          declared = pkg."{output}";
-          outputs = builtins.filter (o: o.outputName == "{output}") d.all;
+          output = {output};
+          declared = builtins.getAttr output pkg;
+          outputs = builtins.filter (o: o.outputName == output) d.all;
           computed = builtins.head outputs;
         in if pkg.type == "derivation" && d.system == "{system}" && pkg.system == d.system
            && builtins.length outputs == 1
            && pkg.drvPath == d.drvPath && declared.drvPath == d.drvPath
-           && declared.outputName == "{output}" && declared.outPath == computed.outPath
-           && (pkg.outputName != "{output}" || pkg.outPath == computed.outPath)
-           then [ pkg.version d.drvPath computed.outPath ] else null"#
+           && declared.outputName == output && declared.outPath == computed.outPath
+           && (pkg.outputName != output || pkg.outPath == computed.outPath)
+           then [ pkg.version d.drvPath computed.outPath output ({program}) ] else null"#
     );
     let value = CompatibilityTarget::Nix2_36.evaluate_archive_with_profile(
         &expr,
@@ -119,6 +147,8 @@ pub fn select(
         Value::String(version),
         Value::String(drv_path),
         Value::String(store_path),
+        Value::String(output),
+        program,
     ] = fields.as_slice()
     else {
         return Err(SelectError::InvalidOutput);
@@ -126,15 +156,21 @@ pub fn select(
     if version.is_empty() || version.chars().any(char::is_control) {
         return Err(SelectError::InvalidOutput);
     }
-    Ok(Output(Record {
+    let output = Output(Record {
         source_nar_hash: source.nar_hash().into(),
         system: system.into(),
         attr: attr.into(),
-        output: output.into(),
+        output: output.clone(),
         version: version.clone(),
         drv_path: drv_path.clone(),
         store_path: store_path.clone(),
-    }))
+    });
+    let program = match program {
+        Value::String(name) if requested.is_none() => Some(name.clone()),
+        Value::Null if requested.is_some() => None,
+        _ => return Err(SelectError::InvalidOutput),
+    };
+    Ok((output, program))
 }
 
 /// Re-evaluate the independently requested output. Even a change to the
