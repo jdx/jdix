@@ -326,4 +326,240 @@ mod host {
         );
         assert!(!prefix.exists());
     }
+
+    /// One formula of a pair: its bottle, pinned OCI index and archive.
+    struct Part {
+        bottle: Bottle,
+        manifest: Vec<u8>,
+        manifest_sha256: String,
+        archive: Vec<u8>,
+    }
+
+    impl Part {
+        fn new(name: &str, dylib: &[u8], runtime_dependencies: Value) -> Self {
+            let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+            let mut add = |path: String, content: &[u8]| {
+                let mut header = Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o444);
+                header.set_cksum();
+                builder.append_data(&mut header, path, content).unwrap();
+            };
+            add(
+                format!("{name}/1.4/include/{name}.h"),
+                b"int answer(void);\n",
+            );
+            add(format!("{name}/1.4/lib/lib{name}.1.dylib"), dylib);
+            let archive = builder.into_inner().unwrap().finish().unwrap();
+            let tab = json!({
+                "arch": "arm64",
+                "runtime_dependencies": runtime_dependencies,
+                "binary_relocation_files": [],
+                "linkage_files": [format!("lib/lib{name}.1.dylib")],
+                "changed_files": []
+            });
+            let manifest = serde_json::to_vec(&json!({
+                "annotations": {
+                    "org.opencontainers.image.title": name,
+                    "org.opencontainers.image.version": "1.4",
+                    "org.opencontainers.image.ref.name": "1.4"
+                },
+                "manifests": [{
+                    "platform": sequoia(),
+                    "annotations": {
+                        "org.opencontainers.image.ref.name": format!("1.4.{TAG}"),
+                        "sh.brew.bottle.digest": sha256(&archive),
+                        "sh.brew.bottle.size": archive.len().to_string(),
+                        "sh.brew.tab": tab.to_string()
+                    }
+                }]
+            }))
+            .unwrap();
+            let digest = sha256(&archive);
+            let bottle = Bottle {
+                name: name.into(),
+                version: "1.4".into(),
+                revision: 0,
+                rebuild: 0,
+                tag: TAG.into(),
+                url: format!("https://ghcr.io/v2/homebrew/core/{name}/blobs/sha256:{digest}"),
+                sha256: digest,
+                cellar: mise_pkg_brew::Cellar::Any,
+                dependencies: vec![],
+            };
+            Self {
+                bottle,
+                manifest_sha256: sha256(&manifest),
+                manifest,
+                archive,
+            }
+        }
+
+        fn input(&self) -> mise_pkg_brew::BottleInput<'_> {
+            mise_pkg_brew::BottleInput {
+                bottle: &self.bottle,
+                manifest_sha256: &self.manifest_sha256,
+                manifest: &self.manifest,
+                archive: &self.archive,
+            }
+        }
+
+        fn formula(&self) -> Value {
+            json!({
+                "name": self.bottle.name,
+                "versions": {"stable": "1.4"},
+                "revision": 0,
+                "disabled": false,
+                "post_install_defined": false,
+                "dependencies": self.bottle.dependencies,
+                "uses_from_macos": [],
+                "aliases": [],
+                "bottle": {"stable": {"rebuild": 0, "files": {(TAG): {
+                    "cellar": ":any",
+                    "url": self.bottle.url,
+                    "sha256": self.bottle.sha256
+                }}}}
+            })
+        }
+    }
+
+    /// A dependency and a consumer that loads it through its Homebrew path,
+    /// as `brew` builds them. `links` controls whether the consumer links it.
+    fn pair(dir: &Path, links: bool) -> (Part, Part) {
+        let dep = cc(
+            dir,
+            &[
+                "-dynamiclib",
+                "-install_name",
+                "@@HOMEBREW_PREFIX@@/opt/dep/lib/libdep.1.dylib",
+            ],
+            "int dep_value(void) { return 41; }\n",
+            "libdep.1.dylib",
+        );
+        let dep_path = dep.to_str().unwrap();
+        let (source, args) = if links {
+            (
+                "int dep_value(void);\nint answer(void) { return dep_value() + 1; }\n",
+                vec![dep_path],
+            )
+        } else {
+            ("int answer(void) { return 42; }\n", vec![])
+        };
+        let mut flags = vec![
+            "-dynamiclib",
+            "-install_name",
+            "@@HOMEBREW_PREFIX@@/opt/app/lib/libapp.1.dylib",
+        ];
+        flags.extend(args);
+        let app = cc(dir, &flags, source, "libapp.1.dylib");
+        let dep = Part::new("dep", &fs::read(dep).unwrap(), json!([]));
+        let record = json!([{
+            "full_name": "dep",
+            "version": "1.4",
+            "pkg_version": "1.4",
+            "revision": 0,
+            "bottle_rebuild": 0,
+            "declared_directly": true
+        }]);
+        let mut app = Part::new("app", &fs::read(app).unwrap(), record);
+        app.bottle.dependencies = vec!["dep".into()];
+        (dep, app)
+    }
+
+    #[test]
+    fn installs_a_linked_pair_that_a_program_can_load() {
+        let build = tempfile::tempdir().unwrap();
+        let (dep, app) = pair(build.path(), true);
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = private_prefix(dir.path());
+        let installed =
+            mise_pkg_brew::install_pair(dep.input(), app.input(), SEQUOIA, &prefix).unwrap();
+        let lib = prefix.join("lib");
+        for leaf in ["libapp.1.dylib", "libdep.1.dylib"] {
+            let bytes = fs::read(lib.join(leaf)).unwrap();
+            assert!(!bytes.windows(10).any(|w| w == b"@@HOMEBREW"));
+            let verify = Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict"])
+                .arg(lib.join(leaf))
+                .status()
+                .unwrap();
+            assert!(verify.success());
+        }
+        let app_bytes = fs::read(lib.join("libapp.1.dylib")).unwrap();
+        assert!(
+            app_bytes
+                .windows(22)
+                .any(|w| w == b"@rpath/libdep.1.dylib\0")
+        );
+
+        // The consumer finds its dependency through the program's search path.
+        let source = build.path().join("pair.c");
+        fs::write(
+            &source,
+            "#include <app.h>\nint main(void) { return answer() == 42 ? 0 : 1; }\n",
+        )
+        .unwrap();
+        let program = build.path().join("pair");
+        let status = Command::new("/usr/bin/cc")
+            .args(["-arch", "arm64", "-mmacosx-version-min=15.0", "-o"])
+            .arg(&program)
+            .arg(&source)
+            .args(&installed.cc_args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Command::new(&program).env_clear().status().unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    #[test]
+    fn locks_installs_and_validates_a_pair_as_a_group() {
+        let build = tempfile::tempdir().unwrap();
+        let (dep, app) = pair(build.path(), true);
+        let index =
+            Index::from_reader(json!([dep.formula(), app.formula()]).to_string().as_bytes())
+                .unwrap();
+        let requests = [PackageRequest {
+            name: "app".into(),
+            version: "*".into(),
+            outputs: vec![],
+        }];
+        let part = |bottle: &Bottle| if bottle.name == "dep" { &dep } else { &app };
+        let pin = |bottle: &Bottle| {
+            let part = part(bottle);
+            Ok(PinnedManifest {
+                sha256: &part.manifest_sha256,
+                bytes: &part.manifest,
+            })
+        };
+        let Availability::Available(lock) = index.lock(&requests, SEQUOIA, pin).unwrap() else {
+            panic!("expected a pair lock")
+        };
+        assert_eq!(lock.bottles.len(), 2);
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = private_prefix(dir.path());
+        let digest = lock
+            .install(
+                &index,
+                &requests,
+                SEQUOIA,
+                pin,
+                |bottle| Ok(&part(bottle).archive),
+                &prefix,
+            )
+            .unwrap();
+        lock.validate(SEQUOIA, &prefix, &digest).unwrap();
+        assert!(prefix.join("lib/libapp.1.dylib").is_file());
+        assert!(prefix.join("lib/libdep.1.dylib").is_file());
+    }
+
+    #[test]
+    fn rejects_a_consumer_that_does_not_load_its_dependency() {
+        let build = tempfile::tempdir().unwrap();
+        let (dep, app) = pair(build.path(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = private_prefix(dir.path());
+        assert!(mise_pkg_brew::install_pair(dep.input(), app.input(), SEQUOIA, &prefix).is_err());
+        assert!(!prefix.exists());
+    }
 }

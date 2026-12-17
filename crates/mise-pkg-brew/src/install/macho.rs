@@ -1,7 +1,7 @@
 use crate::invalid;
 use object::LittleEndian as LE;
 use object::macho::{self, MachHeader64};
-use object::read::macho::{LoadCommandVariant, MachHeader};
+use object::read::macho::{LoadCommandData, LoadCommandVariant, MachHeader};
 use std::io;
 use std::ops::Range;
 use std::path::Path;
@@ -44,17 +44,36 @@ fn library_name(leaf: &str) -> bool {
         })
 }
 
-/// Rewrite a dependency-free Apple silicon dylib from a bottle so that it no
-/// longer names the Homebrew prefix. `name` is its keg-relative path, such as
+/// The one pinned library a consumer in a pair must load.
+pub(super) struct Needed<'a> {
+    pub formula: &'a str,
+    pub version: &'a str,
+    /// The dependency's file name in `lib/`, which is also its install name.
+    pub leaf: &'a str,
+}
+
+fn homebrew_paths(formula: &str, version: &str, name: &str) -> [String; 2] {
+    [
+        format!("@@HOMEBREW_PREFIX@@/opt/{formula}/{name}"),
+        format!("@@HOMEBREW_CELLAR@@/{formula}/{version}/{name}"),
+    ]
+}
+
+/// Rewrite an Apple silicon dylib from a bottle so that it no longer names
+/// the Homebrew prefix. `name` is its keg-relative path, such as
 /// `lib/libz.1.dylib`, and its install name becomes `@rpath/libz.1.dylib`.
-/// The new name is always shorter, so no load command moves or grows. The
-/// caller must re-sign the file, since the change invalidates its signature.
+/// A consumer in a pair also loads exactly the `needed` dependency, whose
+/// Homebrew path becomes `@rpath/<file>` too. Every other library must come
+/// with macOS. The new names are always shorter, so no load command moves or
+/// grows. Returns the library's file name. The caller must re-sign the file,
+/// since the change invalidates its signature.
 pub(super) fn relocate(
     bytes: &mut [u8],
     name: &str,
     keg: &Path,
     macos_major: u32,
-) -> io::Result<()> {
+    needed: Option<&Needed<'_>>,
+) -> io::Result<String> {
     let malformed = |err: object::Error| invalid(err.to_string());
     let leaf = name
         .strip_prefix("lib/")
@@ -72,11 +91,11 @@ pub(super) fn relocate(
     if header.cputype(LE) != macho::CPU_TYPE_ARM64 || header.filetype(LE) != macho::MH_DYLIB {
         return Err(invalid("expected an arm64 Mach-O dylib"));
     }
-    let install_names = [
-        format!("@@HOMEBREW_PREFIX@@/opt/{formula}/{name}"),
-        format!("@@HOMEBREW_CELLAR@@/{formula}/{version}/{name}"),
-    ];
+    let install_names = homebrew_paths(formula, version, name);
+    let dependency_paths =
+        needed.map(|n| homebrew_paths(n.formula, n.version, &format!("lib/{}", n.leaf)));
     let mut id: Option<Range<usize>> = None;
+    let mut dependency: Option<Range<usize>> = None;
     let mut minos = None;
     for command in header.load_commands(LE, &*bytes, 0).map_err(malformed)? {
         let command = command.map_err(malformed)?;
@@ -86,18 +105,27 @@ pub(super) fn relocate(
                 if id.is_some() || !install_names.iter().any(|n| n.as_bytes() == path) {
                     return Err(invalid("unsupported Mach-O install name"));
                 }
-                // The string runs from its offset to the end of the command,
-                // NUL-padded. Load command offsets are header-relative.
-                let start = command.offset() as usize + dylib.dylib.name.offset.get(LE) as usize;
-                id = Some(start..command.offset() as usize + command.cmdsize() as usize);
+                id = Some(field(&command, dylib.dylib.name));
             }
             // Weak, re-exported, lazy and upward links all count as
-            // dependencies. A dependency-free library loads only the system.
+            // dependencies. Besides the system, load only the pinned library.
             LoadCommandVariant::Dylib(dylib) => {
                 let path = command.string(LE, dylib.dylib.name).map_err(malformed)?;
-                if command.cmd() != macho::LC_LOAD_DYLIB || !system_library(path) {
+                if command.cmd() != macho::LC_LOAD_DYLIB {
                     return Err(invalid("unexpected Mach-O dependency"));
                 }
+                if system_library(path) {
+                    continue;
+                }
+                let expected = dependency_paths
+                    .as_ref()
+                    .is_some_and(|paths| paths.iter().any(|p| p.as_bytes() == path));
+                if dependency.is_some() || !expected {
+                    return Err(invalid(
+                        "Mach-O dependency does not match the pinned library",
+                    ));
+                }
+                dependency = Some(field(&command, dylib.dylib.name));
             }
             LoadCommandVariant::Rpath(_) => {
                 return Err(invalid("unsupported Mach-O search path"));
@@ -125,23 +153,51 @@ pub(super) fn relocate(
         }
     }
     let id = id.ok_or_else(|| invalid("missing Mach-O install name"))?;
+    if needed.is_some() && dependency.is_none() {
+        return Err(invalid("consumer does not need the declared library"));
+    }
     match minos {
         Some(minos) if u32::from(minos) <= macos_major => {}
         Some(_) => return Err(invalid("Mach-O library requires a newer macOS")),
         None => return Err(invalid("missing Mach-O deployment target")),
     }
+    let mut rewrites = vec![(id, leaf)];
+    if let (Some(range), Some(needed)) = (dependency, needed) {
+        rewrites.push((range, needed.leaf));
+    }
+    rewrites.sort_by_key(|(range, _)| range.start);
+    // Check every byte outside the rewritten strings before changing any.
     let has_placeholder = |slice: &[u8]| slice.windows(PLACEHOLDER.len()).any(|w| w == PLACEHOLDER);
-    if has_placeholder(&bytes[..id.start]) || has_placeholder(&bytes[id.end..]) {
+    let mut end = 0;
+    for (range, _) in &rewrites {
+        if has_placeholder(&bytes[end..range.start]) {
+            return Err(invalid("unexpected Mach-O placeholder"));
+        }
+        end = range.end;
+    }
+    if has_placeholder(&bytes[end..]) {
         return Err(invalid("unexpected Mach-O placeholder"));
     }
-    let new = format!("@rpath/{leaf}");
-    let field = &mut bytes[id];
-    if new.len() >= field.len() {
-        return Err(invalid("Mach-O install name does not fit"));
+    let rewrites: Vec<_> = rewrites
+        .into_iter()
+        .map(|(range, leaf)| (range, format!("@rpath/{leaf}")))
+        .collect();
+    if rewrites.iter().any(|(range, new)| new.len() >= range.len()) {
+        return Err(invalid("Mach-O library path does not fit"));
     }
-    field.fill(0);
-    field[..new.len()].copy_from_slice(new.as_bytes());
-    Ok(())
+    for (range, new) in rewrites {
+        let field = &mut bytes[range];
+        field.fill(0);
+        field[..new.len()].copy_from_slice(new.as_bytes());
+    }
+    Ok(leaf.to_owned())
+}
+
+// A load command string runs from its offset to the end of the command,
+// NUL-padded. Load command offsets are header-relative.
+fn field(command: &LoadCommandData<'_, LE>, string: macho::LcStr<LE>) -> Range<usize> {
+    let start = command.offset() as usize;
+    start + string.offset.get(LE) as usize..start + command.cmdsize() as usize
 }
 
 /// Replace the signature that relocation invalidated. Apple silicon refuses
@@ -243,8 +299,8 @@ mod tests {
         image(macho::MH_DYLIB, &commands)
     }
 
-    fn relocate(bytes: &mut [u8]) -> io::Result<()> {
-        super::relocate(bytes, NAME, Path::new(KEG), 15)
+    fn relocate(bytes: &mut [u8]) -> io::Result<String> {
+        super::relocate(bytes, NAME, Path::new(KEG), 15, None)
     }
 
     #[test]
@@ -344,6 +400,82 @@ mod tests {
         fat.extend(2_u32.to_be_bytes());
         assert!(is_macho(&fat));
         assert!(relocate(&mut fat).is_err());
+    }
+
+    const DEP: Needed<'static> = Needed {
+        formula: "xz",
+        version: "5.8",
+        leaf: "liblzma.5.dylib",
+    };
+
+    fn consumer(bytes: &mut [u8]) -> io::Result<String> {
+        super::relocate(bytes, NAME, Path::new(KEG), 15, Some(&DEP))
+    }
+
+    #[test]
+    fn rewrites_the_pinned_dependency_of_a_consumer() {
+        for path in [
+            &b"@@HOMEBREW_PREFIX@@/opt/xz/lib/liblzma.5.dylib"[..],
+            b"@@HOMEBREW_CELLAR@@/xz/5.8/lib/liblzma.5.dylib",
+        ] {
+            let mut data = library(&[dylib(macho::LC_LOAD_DYLIB, path)]);
+            let original = data.clone();
+            assert_eq!(consumer(&mut data).unwrap(), "libz.1.dylib");
+            assert_eq!(data.len(), original.len());
+            let contains = |needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
+            assert!(contains(b"@rpath/libz.1.dylib\0"));
+            assert!(contains(b"@rpath/liblzma.5.dylib\0"));
+            assert!(contains(b"/usr/lib/libSystem.B.dylib\0"));
+            assert!(!contains(b"@@HOMEBREW"));
+        }
+    }
+
+    #[test]
+    fn a_consumer_loads_exactly_its_pinned_dependency() {
+        let pinned = || {
+            dylib(
+                macho::LC_LOAD_DYLIB,
+                b"@@HOMEBREW_PREFIX@@/opt/xz/lib/liblzma.5.dylib",
+            )
+        };
+        let cases = [
+            // The consumer does not need the dependency at all.
+            library(&[]),
+            // Another file, formula or version, or a second copy.
+            library(&[dylib(
+                macho::LC_LOAD_DYLIB,
+                b"@@HOMEBREW_PREFIX@@/opt/xz/lib/liblzma.dylib",
+            )]),
+            library(&[dylib(
+                macho::LC_LOAD_DYLIB,
+                b"@@HOMEBREW_PREFIX@@/opt/zstd/lib/liblzma.5.dylib",
+            )]),
+            library(&[dylib(
+                macho::LC_LOAD_DYLIB,
+                b"@@HOMEBREW_CELLAR@@/xz/5.7/lib/liblzma.5.dylib",
+            )]),
+            library(&[pinned(), pinned()]),
+            // Weakly linked, or alongside another Homebrew library.
+            library(&[dylib(
+                macho::LC_LOAD_WEAK_DYLIB,
+                b"@@HOMEBREW_PREFIX@@/opt/xz/lib/liblzma.5.dylib",
+            )]),
+            library(&[
+                pinned(),
+                dylib(
+                    macho::LC_LOAD_DYLIB,
+                    b"@@HOMEBREW_PREFIX@@/opt/zstd/lib/libzstd.1.dylib",
+                ),
+            ]),
+        ];
+        for mut data in cases {
+            let original = data.clone();
+            assert!(consumer(&mut data).is_err());
+            assert_eq!(data, original);
+        }
+        // Without a pinned dependency, the same link is unexpected.
+        let mut data = library(&[pinned()]);
+        assert!(relocate(&mut data).is_err());
     }
 
     #[test]

@@ -12,8 +12,7 @@ pub struct PinnedManifest<'a> {
 }
 
 impl Index {
-    /// Lock a leaf, or on x86-64 Linux one direct dependency and its consumer,
-    /// without archives. Supply a trusted formula snapshot and pinned manifests
+    /// Lock a leaf, or one direct dependency and its consumer, without archives. Supply a trusted formula snapshot and pinned manifests
     /// for the target. The caller owns caching and authentication.
     /// Metadata verification cannot guarantee that the archives contain
     /// supported libraries. Installation still checks hashes, paths and binaries.
@@ -29,15 +28,9 @@ impl Index {
             Availability::Available(plan) => plan,
             Availability::Unsupported(reason) => return Ok(Availability::Unsupported(reason)),
         };
-        if !supported(&plan, target) {
+        if !supported(&plan) {
             return Ok(Availability::Unsupported(
-                match target {
-                    Target::LinuxX86_64 { .. } => {
-                        "expected one unrevisioned, unrebuilt bottle or a direct dependency pair"
-                    }
-                    Target::MacOsArm64 { .. } => "expected one unrevisioned, unrebuilt bottle",
-                }
-                .into(),
+                "expected one unrevisioned, unrebuilt bottle or a direct dependency pair".into(),
             ));
         }
         Ok(match pin(&plan, target, manifest)? {
@@ -63,7 +56,7 @@ impl GroupLock {
             return Err(invalid("locked Homebrew group unavailable"));
         };
         if target.tag().as_ref() != Some(&self.tag)
-            || !supported(&plan, target)
+            || !supported(&plan)
             || pin(&plan, target, manifest)?? != *self
         {
             return Err(invalid("locked Homebrew group mismatch"));
@@ -72,12 +65,10 @@ impl GroupLock {
     }
 }
 
-fn supported(plan: &[Bottle], target: Target) -> bool {
-    let linked = match (plan, target) {
-        ([_], _) => true,
-        ([dep, root], Target::LinuxX86_64 { .. }) => {
-            root.dependencies.as_slice() == std::slice::from_ref(&dep.name)
-        }
+fn supported(plan: &[Bottle]) -> bool {
+    let linked = match plan {
+        [_] => true,
+        [dep, root] => root.dependencies.as_slice() == std::slice::from_ref(&dep.name),
         _ => false,
     };
     linked && plan.iter().all(|b| b.revision == 0 && b.rebuild == 0)

@@ -120,8 +120,12 @@ pub(super) fn extract(
                 let name = relative
                     .to_str()
                     .ok_or_else(|| invalid("non-UTF8 bottle path"))?;
+                let shared = match tab.target {
+                    Target::LinuxX86_64 { .. } => data.starts_with(b"\x7fELF"),
+                    Target::MacOsArm64 { .. } => macho::is_macho(data),
+                };
                 if let Some(library) = pair.as_deref_mut()
-                    && data.starts_with(b"\x7fELF")
+                    && shared
                 {
                     if !library.object.as_os_str().is_empty()
                         || relative.parent() != Some(Path::new("lib"))
@@ -138,10 +142,6 @@ pub(super) fn extract(
                     keg,
                     pair.as_deref_mut(),
                 )?;
-                let shared = match tab.target {
-                    Target::LinuxX86_64 { .. } => data.starts_with(b"\x7fELF"),
-                    Target::MacOsArm64 { .. } => macho::is_macho(data),
-                };
                 has_header |= name.starts_with("include/") && !data.is_empty();
                 has_library |= relative.parent() == Some(Path::new("lib"))
                     && (name.ends_with(".a") || shared)
@@ -238,7 +238,13 @@ fn relocate(
     if let Target::MacOsArm64 { major } = tab.target {
         let linked = tab.linkage_files.remove(name);
         if linked || (tab.scan_linkage && macho::is_macho(&data)) {
-            macho::relocate(&mut data, name, keg, major)?;
+            let needed = pair
+                .as_ref()
+                .and_then(|library| library.dependency.as_ref());
+            let leaf = macho::relocate(&mut data, name, keg, major, needed)?;
+            if let Some(library) = pair {
+                library.soname = leaf;
+            }
             return Ok((data, true));
         }
         if data

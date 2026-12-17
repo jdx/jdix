@@ -1,4 +1,4 @@
-use super::{archive, manifest, prepare_keg, private_dir, publish};
+use super::{archive, macho, manifest, prepare_keg, private_dir, publish};
 use crate::{Bottle, Target, invalid};
 use std::ffi::OsString;
 use std::io;
@@ -36,34 +36,29 @@ impl BottleInput<'_> {
 pub struct InstalledPair {
     pub prefix: PathBuf,
     /// Pass via Command::args after the C sources or objects. Requires a
-    /// GNU-compatible driver and linker. The executable records this absolute
-    /// prefix, so keep the installation in place for its lifetime.
+    /// GNU-compatible driver and linker on Linux, and Apple's clang and ld on
+    /// macOS. The executable records this absolute prefix as its search path,
+    /// so keep the installation in place for its lifetime.
     pub cc_args: Vec<OsString>,
 }
 
 /// Install exactly two single-DSO development libraries under one new private
-/// prefix, dependency first. Only x86-64 Linux targets are supported. The
-/// same parent, CPU, glibc, revision and trust requirements apply as for
-/// [Bottle::install].
+/// prefix, dependency first. The same parent, CPU, glibc, host, revision and
+/// trust requirements apply as for [Bottle::install].
 ///
 /// The consumer must declare the precise pinned dependency in its tab and
-/// actually require its ELF SONAME. Use the returned arguments for a fresh
-/// executable in a clean loader environment. Linking both objects directly
-/// makes the executable's search path sufficient without editing shared ELF
-/// strings or setting process-wide library paths. This API does not support
-/// dlopen, moving the prefix or discovery via pkg-config or CMake.
+/// actually require its ELF SONAME, or on macOS load exactly the dependency's
+/// Homebrew path, which becomes `@rpath/<file>`. Use the returned arguments
+/// for a fresh executable in a clean loader environment. Linking both objects
+/// directly makes the executable's search path sufficient without editing
+/// shared ELF strings or setting process-wide library paths. This API does not
+/// support dlopen, moving the prefix or discovery via pkg-config or CMake.
 pub fn install_pair(
     dependency: BottleInput<'_>,
     consumer: BottleInput<'_>,
     target: Target,
     prefix: &Path,
 ) -> io::Result<InstalledPair> {
-    if !matches!(target, Target::LinuxX86_64 { .. }) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "bottle pairs require an x86-64 Linux target",
-        ));
-    }
     if dependency.bottle.name == consumer.bottle.name
         || prefix.as_os_str().as_encoded_bytes().contains(&b'$')
     {
@@ -84,17 +79,23 @@ pub(super) fn stage_pair(
     consumer: BottleInput<'_>,
     root_tab: manifest::Tab,
 ) -> io::Result<InstalledPair> {
+    let target = dep_tab.target;
     let lib = payload.join("lib");
     private_dir(&lib)?;
     let dep = stage(payload, dependency, dep_tab, None)?;
-    let root = stage(payload, consumer, root_tab, Some(&dep.soname))?;
+    let needed = macho::Needed {
+        formula: &dependency.bottle.name,
+        version: &dependency.bottle.version,
+        leaf: &dep.soname,
+    };
+    let root = stage(payload, consumer, root_tab, Some(needed))?;
     let opt = payload.join("opt");
     check_headers(
         &opt.join(&consumer.bottle.name).join("include"),
         &opt.join(&dependency.bottle.name).join("include"),
     )?;
     let dir = prefix.join("lib");
-    let cc_args = vec![
+    let mut cc_args: Vec<OsString> = vec![
         "-I".into(),
         prefix
             .join("opt")
@@ -111,11 +112,18 @@ pub(super) fn stage_pair(
         "-rpath".into(),
         "-Xlinker".into(),
         dir.clone().into(),
-        "-Wl,--push-state,--no-as-needed".into(),
-        dir.join(root.soname).into(),
-        dir.join(dep.soname).into(),
-        "-Wl,--pop-state".into(),
     ];
+    let libraries = [dir.join(root.soname).into(), dir.join(dep.soname).into()];
+    match target {
+        Target::LinuxX86_64 { .. } => {
+            cc_args.push("-Wl,--push-state,--no-as-needed".into());
+            cc_args.extend(libraries);
+            cc_args.push("-Wl,--pop-state".into());
+        }
+        // ld64 keeps every dylib named on the command line unless asked to
+        // strip unused ones, and records each by its @rpath install name.
+        Target::MacOsArm64 { .. } => cc_args.extend(libraries),
+    }
     Ok(InstalledPair {
         prefix: prefix.to_owned(),
         cc_args,
@@ -144,7 +152,11 @@ fn check_headers(consumer: &Path, dependency: &Path) -> io::Result<()> {
 }
 
 pub(super) struct Library<'a> {
+    /// The ELF SONAME a consumer needs.
     pub needed: Option<&'a str>,
+    /// The library a Mach-O consumer must load.
+    pub dependency: Option<macho::Needed<'a>>,
+    /// The ELF SONAME or Mach-O file name, for the runtime directory.
     pub soname: String,
     pub object: PathBuf,
 }
@@ -153,11 +165,12 @@ fn stage<'a>(
     payload: &Path,
     input: BottleInput<'_>,
     tab: manifest::Tab,
-    needed: Option<&'a str>,
+    dependency: Option<macho::Needed<'a>>,
 ) -> io::Result<Library<'a>> {
     let keg = prepare_keg(payload, input.bottle)?;
     let mut library = Library {
-        needed,
+        needed: dependency.as_ref().map(|d| d.leaf),
+        dependency,
         soname: String::new(),
         object: PathBuf::new(),
     };
@@ -171,7 +184,7 @@ fn stage<'a>(
     if library.soname.is_empty() {
         return Err(invalid("missing shared library in bottle pair"));
     }
-    // Only the two validated SONAMEs are visible in the runtime directory.
+    // Only the two validated names are visible in the runtime directory.
     // hard_link never replaces a previous entry, including case aliases.
     std::fs::hard_link(&library.object, payload.join("lib").join(&library.soname))?;
     Ok(library)
