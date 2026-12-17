@@ -5,6 +5,8 @@
 //! and [BuildPlan::from_locked_flake_bundle] evaluate pinned inputs in memory.
 //! These constructors and [BuildPlan::from_runtime] require Linux Bubblewrap.
 //! [BuildPlan::from_json] relies on caller-provided isolation.
+//! [FlakeSources] verifies external input archives separately. They cannot be
+//! passed to a build plan.
 //! Only execute trusted code. The caller owns resource limits.
 //!
 //! [BuildGraph] schedules a v4 graph directly on Linux. Supply staged inputs from
@@ -24,8 +26,10 @@ mod output;
 mod paths;
 mod runtime;
 mod sandbox;
+mod sources;
 
 pub use derivation::{BuildCache, BuildGraph, LockedFlake, LockedFlakeBundle, StagedBuilder};
+pub use sources::{BoundSource, FlakeSources};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
