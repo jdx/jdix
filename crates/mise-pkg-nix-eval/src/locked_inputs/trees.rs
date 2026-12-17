@@ -92,21 +92,20 @@ impl<'a> Prepared<'a> {
 
 /// Check each flake's declarations against a lock whose nodes are bound to
 /// archive trees. `trees` maps every lock label to its tree and the path
-/// of its `flake.nix` inside that tree.
+/// of its `flake.nix` inside that tree. Report each ignored setting once.
 #[cfg(feature = "verified-sources")]
 pub(crate) fn check_archives(
     lock: &str,
     bundle: &Bundle<'_>,
     trees: &BTreeMap<String, (TreeId, String)>,
-) -> Result<Graph, Error> {
+) -> Result<Vec<&'static str>, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
     let urls = direct_urls(&raw, &graph)?;
     check_declarations(&raw, &urls, graph.nodes.len(), |id| {
         let (tree, path) = &trees[id];
         bundle.load(*tree, path).map(|(_, expr)| expr)
-    })?;
-    Ok(graph)
+    })
 }
 
 fn check_declarations<'e>(
@@ -114,12 +113,13 @@ fn check_declarations<'e>(
     urls: &BTreeMap<&str, String>,
     nodes: usize,
     mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
-) -> Result<(), Error> {
+) -> Result<Vec<&'static str>, Error> {
     // direct_urls rejected repeated direct targets. Visit each label
     // along its unique declaration path, never along an alias. Carry
     // input names, not labels, to compare root-relative lock paths.
     let mut pending = vec![(&raw.root, Vec::new(), BTreeSet::new())];
     let mut visited = 0;
+    let mut ignored = BTreeSet::new();
     while let Some((id, prefix, overridden)) = pending.pop() {
         visited += 1;
         // The wire parser requires source-only nodes to be leaves.
@@ -128,8 +128,9 @@ fn check_declarations<'e>(
         }
         let expr = load(id).map_err(|e| at_node(id, Error::Flake(e)))?;
         let edges = &raw.nodes[id].inputs;
-        let mut overrides = check_inputs(expr, raw, urls, edges, &prefix, &overridden)
-            .map_err(|e| at_node(id, e))?;
+        let mut overrides =
+            check_inputs(expr, raw, urls, edges, &prefix, &overridden, &mut ignored)
+                .map_err(|e| at_node(id, e))?;
         for (name, edge) in edges {
             if let wire::Input::Direct(child) = edge {
                 let mut path = prefix.clone();
@@ -141,5 +142,5 @@ fn check_declarations<'e>(
     if visited != nodes {
         return Err(Error::Unreachable);
     }
-    Ok(())
+    Ok(ignored.into_iter().collect())
 }

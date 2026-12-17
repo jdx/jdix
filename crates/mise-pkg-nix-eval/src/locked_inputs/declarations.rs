@@ -32,6 +32,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// At the root, an empty follows string names the root itself and can
 /// replace a source-only dependency with a literal `flake = false` flag.
 ///
+/// Literal string lists under `nixConfig.extra-substituters` and
+/// `nixConfig.extra-trusted-public-keys` are ignored. A flake cannot change
+/// the caller's cache configuration or grant trust to a signing key.
+///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. Relative literals in the outputs body are parsed in a virtual root.
 /// No expression is evaluated, source opened or bytes authenticated. Only
@@ -52,6 +56,7 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         &raw.nodes[&raw.root].inputs,
         &[],
         &BTreeSet::new(),
+        &mut BTreeSet::new(),
     )?;
     Ok(graph)
 }
@@ -63,10 +68,11 @@ pub(super) fn check_inputs(
     edges: &BTreeMap<String, Input>,
     prefix: &[&str],
     overridden: &BTreeSet<String>,
+    ignored: &mut BTreeSet<&'static str>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
     let mut children = BTreeMap::new();
     let empty = BTreeMap::new();
-    let inputs = declared_inputs(expr, edges)?.unwrap_or(&empty);
+    let inputs = declared_inputs(expr, edges, ignored)?.unwrap_or(&empty);
     for name in inputs.keys() {
         if !edges.contains_key(name) {
             return Err(Error::DeclarationMismatch(name.clone()));
@@ -179,15 +185,35 @@ fn archive_locator(locator: &str) -> bool {
         .any(|extension| path.ends_with(extension))
 }
 
+// Do not evaluate, store or relay any of these values. Only the static
+// names are safe to expose in diagnostics, even for a verified source.
+fn ignore_cache_hints(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
+    for (name, binding) in fields(config)? {
+        let setting = match name.as_str() {
+            "extra-substituters" => "extra-substituters",
+            "extra-trusted-public-keys" => "extra-trusted-public-keys",
+            _ => return Err(unsupported("nixConfig setting")),
+        };
+        if !matches!(value(binding)?, Expr::List(items) if items.iter().all(|item| matches!(item, Expr::String(_))))
+        {
+            return Err(unsupported("non-literal nixConfig string list"));
+        }
+        ignored.insert(setting);
+    }
+    Ok(())
+}
+
 fn declared_inputs<'a>(
     expr: &'a Expr,
     edges: &BTreeMap<String, Input>,
+    ignored: &mut BTreeSet<&'static str>,
 ) -> Result<Option<&'a Fields>, Error> {
     let root = fields(expr)?;
     let mut inputs = None;
     for (key, binding) in root {
         match (key.as_str(), value(binding)?) {
             ("description", Expr::String(_)) => {}
+            ("nixConfig", config) => ignore_cache_hints(config, ignored)?,
             ("inputs", expr) => inputs = Some(fields(expr)?),
             ("outputs", Expr::Lambda(param, _)) => check_params(param, edges)?,
             _ => return Err(unsupported("flake metadata or outputs")),
