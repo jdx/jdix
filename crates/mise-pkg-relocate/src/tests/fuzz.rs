@@ -7,20 +7,26 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Pieces that put store references, near misses and binary magic next to
-/// each other. Index 0 is replaced by real closure paths.
+/// each other. `/nix/store` before a closure path overlaps two mentions.
 const PIECES: &[&[u8]] = &[
     b"",
     b"/nix/store/",
+    b"/nix/store",
+    b"/nix",
     b"/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-scrubbed",
     b"/nix/store/00000000000000000000000000000000-unmapped",
     b"/nix/store/short-name",
     b"-",
     b"/lib",
     b"\0",
+    b"\xff",
+];
+
+/// Leading bytes that select the ELF, Mach-O and universal Mach-O checks.
+const MAGIC: &[&[u8]] = &[
     b"\x7fELF\x02\x01\x01\0",
     b"\xcf\xfa\xed\xfe",
     b"\xca\xfe\xba\xbe",
-    b"\xff",
 ];
 
 #[derive(Clone, Debug)]
@@ -58,6 +64,21 @@ fn fixture() -> (tempfile::TempDir, Paths, Vec<String>) {
     (prefix, paths, names)
 }
 
+// Found by the relocate_rewrite cargo-fuzz target: the first mention's final
+// slash also begins the reference, which a scan past the mention skipped.
+#[test]
+fn overlapping_store_mentions_still_rewrite_the_reference() {
+    let (_prefix, paths, closure) = fixture();
+    let mut bytes = format!("#!/nix/store{}/bin/jq\n", closure[0]).into_bytes();
+    assert!(paths.rewrite(&mut bytes).unwrap());
+    assert!(memchr::memmem::find(&bytes, closure[0].as_bytes()).is_none());
+    assert!(bytes.starts_with(b"#!/nix/store/"));
+
+    let mut unmapped = format!("/nix/store{}-x", closure[0]).into_bytes();
+    let err = paths.rewrite(&mut unmapped).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
 proptest! {
     #[test]
     fn fuzz_reference_rewrites_keep_length_and_remove_every_reference(
@@ -81,7 +102,7 @@ proptest! {
 
     #[test]
     fn fuzz_binary_rewrites_never_panic_or_resize(
-        header in prop::sample::select(&PIECES[8..]),
+        header in prop::sample::select(MAGIC),
         pieces in vec(piece(), 0..24),
     ) {
         let (_prefix, paths, closure) = fixture();

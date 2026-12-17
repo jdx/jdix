@@ -139,12 +139,16 @@ impl Paths {
             let start = offset + pos;
             let tail = &bytes[start + STORE.len()..];
             let n = tail.iter().take_while(|&&b| name_byte(b)).count();
-            offset = start + STORE.len() + n;
             // Ignore mentions of the store directory and scrubbed build
             // references (nixpkgs replaces their hash with 32 'e' bytes).
             if n <= 33 || tail[32] != b'-' || !tail[..32].iter().all(|b| NIX32.contains(b)) {
+                // Resume at the directory's final slash, which can also begin
+                // the next reference, as in `/nix/store/nix/store/<hash>-x`.
+                // Name bytes never include a slash, so nothing earlier can.
+                offset = start + STORE.len() - 1;
                 continue;
             }
+            offset = start + STORE.len() + n;
             let key = std::str::from_utf8(&bytes[start..offset]).unwrap();
             let target = self
                 .by_source
