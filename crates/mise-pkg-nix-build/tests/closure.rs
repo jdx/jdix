@@ -973,6 +973,21 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
     .unwrap();
     assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
 
+    // So does a cached list that is not UTF-8 text, or is a directory.
+    let lists = [
+        Node::File(b"declare -a _mirror_demo=(\xff)\n".to_vec(), false),
+        Node::Dir(vec![("file", Node::File(list.to_vec(), false))]),
+    ];
+    for node in lists {
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        cache.add(MIRRORS, node, &[]);
+        let plan = Dirs::new()
+            .plan_closure(&with_first(uncached_mirrors), &cache)
+            .unwrap();
+        assert_eq!(plan.fetches(), [SRC2_DRV]);
+    }
+
     // With no usable sibling, the first reason is reported.
     let mut closure = with_first(unsupported);
     unsupported(&mut closure.derivations.get_mut(SRC2_DRV).unwrap().json);

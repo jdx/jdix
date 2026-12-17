@@ -771,11 +771,13 @@ fn mirror_list(pool: &Pool, name: &str) -> Result<BTreeMap<String, Vec<String>>,
 
 /// Parse the mirrors list `name` at `path`, as nixpkgs writes it.
 fn read_mirrors(path: &Path, name: &str) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
-    let mut text = String::new();
-    fs::File::open(path)?
-        .take(MAX_MIRRORS + 1)
-        .read_to_string(&mut text)?;
     let bad = || Invalid(format!("unsupported mirrors list {STORE}{name}"));
+    // A list that is not a readable UTF-8 file is as unusable as a malformed
+    // one, so a sibling with the same output can still be fetched instead.
+    let mut text = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_MIRRORS + 1).read_to_string(&mut text))
+        .map_err(|_| bad())?;
     if text.len() as u64 > MAX_MIRRORS {
         return Err(bad());
     }
