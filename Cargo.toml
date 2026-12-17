@@ -11,6 +11,8 @@ repository = "https://github.com/jdx/mise-pkg"
 [workspace.dependencies]
 mise-pkg-core = { version = "=0.0.2", path = "crates/mise-pkg-core" }
 serde = { version = "1", features = ["derive"] }
+# Property tests only. std keeps the default fork and timeout support out.
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [package]
 name = "mise-pkg"

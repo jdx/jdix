@@ -1,4 +1,5 @@
 mod compact;
+mod fuzz;
 mod support;
 mod terminfo;
 mod universal;

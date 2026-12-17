@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 53e20713f9feef26bd6f987e1c0e5300535a3d04196cd3d8ab502d6f05c14b93 # shrinks to tree = {[97]: Dir({[48]: Dir({[45]: File { contents: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], executable: false }, [95]: Link([46])}), [97, 45, 48, 45, 48, 97]: File { contents: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], executable: false }, [107]: Dir({[48]: Link([46, 97, 97, 46, 97, 46, 46, 97, 97])})})}, edits = [(Index(10904981303242663111), 58)], cut = Index(0), truncate = false

@@ -36,6 +36,11 @@ run = [
 description = "Run the Rust workspace tests"
 run = "cargo test --workspace --all-features --locked"
 
+[tasks.fuzz]
+description = "Run the parser property tests with many more cases"
+env = { PROPTEST_CASES = "100000" }
+run = "cargo test --workspace --all-features --locked --release fuzz_"
+
 [tasks.lint]
 run = [
   "cargo fmt --all --check",
