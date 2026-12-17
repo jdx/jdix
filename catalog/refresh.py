@@ -13,9 +13,9 @@ import time
 
 from catalog.journal import Journal, checkpoint, github
 from catalog import r2
+from catalog.rows import approved
 
 ROOT = Path(__file__).resolve().parents[1]
-APPROVED = ROOT / "catalog/approved.json"
 TTL = 7 * 86400
 OBJECT = re.compile(
     r"([0123456789abcdfghijklmnpqrsvwxyz]{32})-[a-zA-Z0-9+._?=-]{1,211}"
@@ -92,7 +92,7 @@ def check_build():
 
 
 def refresh(work, live, executable):
-    rows = json.loads(APPROVED.read_bytes())
+    rows = json.loads(approved(executable))
     files = []
     for i, row in enumerate(rows):
         path = work / f"row-{i}.json"

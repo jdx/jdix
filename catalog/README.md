@@ -11,23 +11,31 @@ Use a trusted checkout and rebuild after moving it. Discovery also needs
 ```sh
 mise run build
 target/debug/mise-pkg catalog --help
-target/debug/mise-pkg catalog discover --approved catalog/approved.json --output /tmp/proposed.json
+work=$(mktemp -d)
+python3 -B -m catalog.rows fetch >"$work/approved.json"
+target/debug/mise-pkg catalog discover --approved "$work/approved.json" --output "$work/proposed.json"
+diff -u <(jq -S . "$work/approved.json") <(jq -S . "$work/proposed.json")
 target/debug/mise-pkg catalog rehearse
 ```
 
 Discovery compares the approved pins with successful builds from one upstream
 Hydra evaluation. It checks the upstream stable release, publication date,
 nixpkgs ancestry and cache signatures. A new build of the same version needs
-manual review. See [the approval list](approved.json) for the initial scope.
+manual review. [The review descriptor](review.json) pins the exact canonical
+array of approved rows by SHA-256 and count. A fetch reads that immutable
+object from `https://nix.jdx.dev/rows/<sha256>.json` and checks its digest,
+schema, count and contents before returning any rows.
 Adding a tool also requires a source mapping and a native executable check.
 
 The [Nix index workflow](../.github/workflows/nix-index.yml) runs daily at
-06:23 UTC. It can open one review PR for new pins. Buildkite tests pin changes
+06:23 UTC. It stages new candidate rows in R2 and opens one PR for the new
+digest. Uploading rows does not authorize installation. Each PR links the
+old and proposed objects and the workflow diff. Buildkite tests pin changes
 and every main commit. It installs the approved packages in temporary
 prefixes on Linux x64 and Apple Silicon,
 checks the relocated binaries and removes the prefixes. It never runs them.
 Review the source revision, version, output and store path before merging.
-The signing job reads only the checked-in approvals on green `main`. Failed
+The signing job verifies the rows against the digest on green `main`. Failed
 discovery leaves those approvals in place and does not prevent renewal.
 
 ## Publish or pause

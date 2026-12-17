@@ -23,6 +23,7 @@ jobs:
     if: github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: nix-index
     permissions:
       contents: read
     steps:
@@ -36,8 +37,22 @@ jobs:
         run: |
           /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
           /usr/bin/python3 -B -m unittest discover -s catalog/discovery
-          target/debug/mise-pkg catalog discover --approved catalog/approved.json --output "$RUNNER_TEMP/proposed.json"
-          diff -u catalog/approved.json "$RUNNER_TEMP/proposed.json" || test "$?" = 1
+          python3 -B -m catalog.rows fetch >"$RUNNER_TEMP/approved.json"
+          target/debug/mise-pkg catalog discover --approved "$RUNNER_TEMP/approved.json" --output "$RUNNER_TEMP/proposed.json"
+          target/debug/mise-pkg catalog bundle-rows "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/proposed.json"
+          jq -S . "$RUNNER_TEMP/approved.json" >"$RUNNER_TEMP/before"
+          jq -S . "$RUNNER_TEMP/proposed.json" >"$RUNNER_TEMP/after"
+          diff -u "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" || test "$?" = 1
+      - name: Stage immutable candidate rows for review
+        if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
+        env:
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          if ! cmp -s catalog/review.json "$RUNNER_TEMP/candidate/review.json"; then
+            python3 -B -m catalog.rows stage "$RUNNER_TEMP/candidate"
+          fi
       - name: Propose updated pins for native testing
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
         env:

@@ -3,7 +3,8 @@
 setup() {
   bats_require_minimum_version 1.12.0
   propose=(bash "$BATS_TEST_DIRNAME/../catalog/propose.sh")
-  export RUNNER_TEMP="$BATS_TEST_TMPDIR"
+  export RUNNER_TEMP="$BATS_TEST_TMPDIR" GITHUB_RUN_ID=12345
+  mkdir -p "$RUNNER_TEMP/candidate"
   export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.com
   export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
   export PATH="$RUNNER_TEMP/bin:$PATH"
@@ -11,9 +12,9 @@ setup() {
   cd "$RUNNER_TEMP/repo" || return 1
   git -c init.templateDir= init --quiet --object-format=sha1 --initial-branch=main
   git config core.hooksPath /dev/null
-  printf '{"version":1}\n' > catalog/approved.json
-  printf '{"version":2}\n' > "$RUNNER_TEMP/proposed.json"
-  git add catalog/approved.json
+  printf '{"sha256":"1111111111111111111111111111111111111111111111111111111111111111"}\n' > catalog/review.json
+  printf '{"sha256":"2222222222222222222222222222222222222222222222222222222222222222"}\n' > "$RUNNER_TEMP/candidate/review.json"
+  git add catalog/review.json
   git commit --quiet --no-gpg-sign -m 'Initial pins'
   GITHUB_SHA=$(git rev-parse HEAD)
   export GITHUB_SHA
@@ -39,6 +40,7 @@ if [[ $1 == pr && $2 == create ]]; then
   shift 2
   while [[ $1 != --head ]]; do shift; done
   git show-ref --verify --quiet "refs/heads/$2"
+  cat > "$RUNNER_TEMP/body"
   printf '%s\n' "$2" > "$RUNNER_TEMP/open-pr"
   exit 0
 fi
@@ -94,11 +96,14 @@ proposal_ref() {
   ref=$(proposal_ref)
   head=$(git rev-parse "$ref")
   [ "$(git rev-parse "$head^")" = "$GITHUB_SHA" ]
-  [ "$(git diff-tree --no-commit-id --name-only -r "$head")" = catalog/approved.json ]
-  git show "$head:catalog/approved.json" | cmp "$RUNNER_TEMP/proposed.json" -
+  [ "$(git diff-tree --no-commit-id --name-only -r "$head")" = catalog/review.json ]
+  git show "$head:catalog/review.json" | cmp "$RUNNER_TEMP/candidate/review.json" -
 
   run -0 "${propose[@]}"
   [ "$(cat "$RUNNER_TEMP/open-pr")" = "${ref#refs/heads/}" ]
+  grep -Fq "https://nix.jdx.dev/rows/$(jq -r .sha256 catalog/review.json).json" "$RUNNER_TEMP/body"
+  grep -Fq "https://nix.jdx.dev/rows/$(jq -r .sha256 "$RUNNER_TEMP/candidate/review.json").json" "$RUNNER_TEMP/body"
+  grep -Fq "actions/runs/$GITHUB_RUN_ID" "$RUNNER_TEMP/body"
   [ "$(git rev-parse "$ref")" = "$head" ]
   [ "$(cat "$RUNNER_TEMP/commits")" = commit ]
 
@@ -110,13 +115,13 @@ proposal_ref() {
   run -1 env FAIL_STEP=pr "${propose[@]}"
   stale_ref=$(proposal_ref)
   stale_head=$(git rev-parse "$stale_ref")
-  printf '{"version":3}\n' > "$RUNNER_TEMP/proposed.json"
+  printf '{"sha256":"3333333333333333333333333333333333333333333333333333333333333333"}\n' > "$RUNNER_TEMP/candidate/review.json"
 
   run -0 "${propose[@]}"
   branch=$(cat "$RUNNER_TEMP/open-pr")
   [ "$branch" != "${stale_ref#refs/heads/}" ]
   [ "$(git rev-parse "$stale_ref")" = "$stale_head" ]
-  git show "$branch:catalog/approved.json" | cmp "$RUNNER_TEMP/proposed.json" -
+  git show "$branch:catalog/review.json" | cmp "$RUNNER_TEMP/candidate/review.json" -
 }
 
 @test "a maintainer change on a proposal ref prevents automatic reuse" {
@@ -130,4 +135,17 @@ proposal_ref() {
   [[ "$output" == *'contains unexpected changes.' ]]
   [ "$(git rev-parse "$ref")" = "$maintainer_head" ]
   [ ! -f "$RUNNER_TEMP/open-pr" ]
+}
+
+@test "unchanged review needs no proposal" {
+  cp catalog/review.json "$RUNNER_TEMP/candidate/review.json"
+  run -0 "${propose[@]}"
+  [ "$output" = "No new releases." ]
+  [ -z "$(proposal_ref)" ]
+}
+
+@test "refuse a malformed candidate before creating its branch" {
+  printf '{"sha256":"../stable"}\n' > "$RUNNER_TEMP/candidate/review.json"
+  run ! "${propose[@]}"
+  [ -z "$(proposal_ref)" ]
 }

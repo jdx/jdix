@@ -68,7 +68,7 @@ catalog_check_needed() {
   local branch=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}
   git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 0
   local base="origin/$branch...HEAD"
-  ! git diff --quiet "$base" -- catalog/approved.json catalog/check-platform.sh examples/check_platform.rs
+  ! git diff --quiet "$base" -- catalog/review.json catalog/rows.py catalog/r2.py catalog/check-platform.sh examples/check_platform.rs
 }
 
 status=0

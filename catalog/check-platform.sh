@@ -16,7 +16,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Use the same verified bytes as the publisher, without any R2 credentials.
+cargo build --locked -p mise-pkg-cli
+python3 -B -m catalog.rows fetch >"$work/approved.json"
+
 # Let Cargo locate its binary but keep the job environment out of the installer.
 cargo run --locked -p mise-pkg --example check_platform \
     --config "target.'cfg(unix)'.runner = ['/usr/bin/env', '-i', 'HOME=$work', 'TMPDIR=$work', 'PATH=/usr/bin:/bin']" \
-    -- "$work" <catalog/approved.json
+    -- "$work" <"$work/approved.json"
