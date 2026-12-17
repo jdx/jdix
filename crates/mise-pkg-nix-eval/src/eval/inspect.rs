@@ -75,11 +75,12 @@ impl<'a> Eval<'a> {
             Head::Int(_) => Kind::Int,
             Head::Float(_) => Kind::Float,
             Head::String(_) | Head::RawPath(..) => Kind::String,
-            Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self inspection")),
             Head::Path(_) => Kind::Path,
             Head::List(_) => Kind::List,
             Head::Closure(..) | Head::Primitive(_) => Kind::Lambda,
-            Head::Set(_) | Head::Raw(_) | Head::Builtins | Head::Recipe(_) => Kind::Set,
+            Head::Set(_) | Head::FlakeSelf(_) | Head::Raw(_) | Head::Builtins | Head::Recipe(_) => {
+                Kind::Set
+            }
         })
     }
 

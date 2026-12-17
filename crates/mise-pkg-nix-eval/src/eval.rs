@@ -142,7 +142,9 @@ pub(crate) fn package(
         .ok_or_else(|| Error::Missing("packages".into()))?;
     // Publish the outputs before forcing packages. Both self.packages and
     // self.outputs.packages share the original thunks and cycle detection.
-    eval.heap[this] = Thunk::Done(eval.flake(fields, None));
+    // The root-only planner has checked both the declarations and lock
+    // for external inputs. The self argument is not a declared input.
+    eval.heap[this] = Thunk::Done(eval.flake(fields, Rc::new(Fields::new()))?);
     let packages = eval.force(packages, 0)?;
     eval.recipe(packages, system, name)
 }

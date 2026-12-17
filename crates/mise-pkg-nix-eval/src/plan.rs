@@ -24,8 +24,14 @@ pub struct PackagePlan {
 /// The caller owns the source identity. `self.outputs` refers to the lazy set
 /// returned by the outputs function. `self.outputs.packages` and `self.packages`
 /// select the same field, so either can alias a named package as the default.
-/// The root exposes no other fields. Even testing for source metadata or
-/// using a fallback for it is unsupported.
+/// Ordinary output fields are also available directly on `self`. The root's
+/// `self.inputs` is empty, and `self._type` is `"flake"`. These fields and
+/// `outputs` take precedence over identically named user outputs. Source
+/// metadata remains unsupported, including presence checks and fallbacks.
+/// Open argument patterns may select known fields without enumerating
+/// `self`. Comparison with an ordinary set can prove inequality when it
+/// has fewer fields than the known flake keys and derivation identity
+/// does not apply. Enumeration and string coercion remain unsupported.
 /// External inputs and derivation attributes beyond name, system, builder
 /// and args are unsupported. Argument list items may be strings, integers,
 /// booleans, null or nested lists of those values. Required attributes remain strings.
@@ -51,8 +57,10 @@ pub fn plan_locked_package(
 /// component is normalized before lookup, staying inside the virtual root
 /// at every step. Relative literals such as `lib/pkg.nix` can pass through
 /// variables, functions and lists to `import`. Their origin stays fixed.
-/// Literals are checked when parsing, even in unused branches. Paths cannot
-/// be constructed from strings, compared, coerced or returned in a plan.
+/// Literals are checked when parsing, even in unused branches. Equality
+/// compares normalized relative paths in the same source tree without
+/// opening files. A path and a string are unequal. Cross-tree comparisons,
+/// constructing paths from strings, coercion and path results are unsupported.
 /// Absolute and search paths are unsupported. There is no filesystem fallback.
 ///
 /// Use at most 128 files with canonical slash-separated names up to 512

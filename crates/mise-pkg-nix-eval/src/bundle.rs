@@ -224,6 +224,10 @@ impl SourcePath {
         }))
     }
 
+    pub(crate) fn target_len(&self) -> usize {
+        self.prefix_len + self.tail.len()
+    }
+
     pub(crate) fn target(&self) -> (TreeId, String) {
         (
             self.importer.tree,

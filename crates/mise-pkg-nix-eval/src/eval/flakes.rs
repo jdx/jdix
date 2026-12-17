@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 #[derive(Clone)]
 pub(super) struct Flake<'a> {
-    fields: Rc<Fields<'a>>,
+    pub(super) fields: Rc<Fields<'a>>,
     outputs: Id,
-    // Only the graph planner has checked all input declarations.
-    inputs: Option<Id>,
+    inputs: Id,
+    kind: Id,
 }
 
 pub(crate) fn graph_package(sources: &Prepared<'_>, system: &str, name: &str) -> Result<Value> {
@@ -68,17 +68,24 @@ impl<'a> Eval<'a> {
         let Head::Set(fields) = self.apply(outputs, arg, depth + 1)? else {
             return Err(Error::Type("flake outputs attribute set"));
         };
-        let inputs = self.push(Thunk::Done(Head::Set(inputs)));
-        Ok(self.flake(fields, Some(inputs)))
+        self.flake(fields, inputs)
     }
 
-    pub(super) fn flake(&mut self, fields: Rc<Fields<'a>>, inputs: Option<Id>) -> Head<'a> {
+    pub(super) fn flake(
+        &mut self,
+        fields: Rc<Fields<'a>>,
+        inputs: Rc<Fields<'a>>,
+    ) -> Result<Head<'a>> {
+        self.charge(384)?;
+        let inputs = self.push(Thunk::Done(Head::Set(inputs)));
+        let kind = self.push(Thunk::Done(Head::String("flake".into())));
         let outputs = self.push(Thunk::Done(Head::Set(fields.clone())));
-        Head::FlakeSelf(Flake {
+        Ok(Head::FlakeSelf(Flake {
             fields,
             outputs,
             inputs,
-        })
+            kind,
+        }))
     }
 
     // Presence tests must not force output values. Expose the real sets
@@ -86,13 +93,10 @@ impl<'a> Eval<'a> {
     pub(super) fn flake_field(&mut self, flake: &Flake<'a>, key: &str) -> Result<Option<Id>> {
         match key {
             "outputs" => Ok(Some(flake.outputs)),
-            "packages" => self.lookup(&flake.fields, key),
-            _ if flake.inputs.is_none() => Err(Error::Unsupported(
-                "flake self field other than packages or outputs",
-            )),
-            "inputs" => Ok(flake.inputs),
+            "inputs" => Ok(Some(flake.inputs)),
+            "_type" => Ok(Some(flake.kind)),
             // Missing metadata must not silently activate an 'or' fallback.
-            "_type" | "sourceInfo" | "outPath" | "narHash" | "rev" | "shortRev" | "revCount"
+            "sourceInfo" | "outPath" | "narHash" | "rev" | "shortRev" | "revCount"
             | "lastModified" | "lastModifiedDate" | "dirtyRev" | "dirtyShortRev" | "submodules" => {
                 Err(Error::Unsupported("flake source metadata"))
             }
