@@ -72,6 +72,17 @@ impl FixedOutput {
         Ok(Self::new(path, "r:sha256", &hex(&nar_sha256)))
     }
 
+    /// Any supported fixed `out` digest, flat or recursive.
+    pub fn from_hash(name: &str, hash: crate::derivation::FixedHash) -> Result<Self, Error> {
+        use crate::derivation::FixedHash;
+        match hash {
+            FixedHash::Flat(h) => Self::flat(name, h),
+            FixedHash::Nar(h) => Self::nar(name, h),
+            FixedHash::FlatSha512(h) => Self::from_output_fingerprint(name, "sha512", &hex(&h)),
+            FixedHash::NarSha512(h) => Self::from_output_fingerprint(name, "r:sha512", &hex(&h)),
+        }
+    }
+
     /// Used for flat outputs and recursive outputs with a non-SHA-256 digest.
     pub(crate) fn from_output_fingerprint(
         name: &str,
@@ -180,6 +191,15 @@ mod tests {
         assert_eq!(
             nar("demo", hash, &[]).unwrap(),
             "/nix/store/q1bjr16r5p69iq3kbgfwynfnb6mcyxgw-demo"
+        );
+        use crate::derivation::FixedHash;
+        assert_eq!(
+            FixedOutput::from_hash("demo", FixedHash::Flat(hash)).unwrap(),
+            FixedOutput::flat("demo", hash).unwrap()
+        );
+        assert_eq!(
+            FixedOutput::from_hash("demo", FixedHash::Nar(hash)).unwrap(),
+            FixedOutput::nar("demo", hash).unwrap()
         );
     }
 

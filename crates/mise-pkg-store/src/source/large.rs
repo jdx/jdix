@@ -105,6 +105,13 @@ impl<'a> LargeSource<'a> {
         self.0.nar_size()
     }
 
+    /// Every node in byte order of its raw path, the root first at `b""`.
+    /// A directory precedes its children. Names can be non-UTF-8 and must
+    /// not be joined to a host path without care.
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], &Entry<'a>)> {
+        self.0.entries()
+    }
+
     /// Resolve a slash-separated relative path, or `""` for the archive root.
     /// Return its canonical archive path and node. Only link targets may use
     /// `.` or `..`. They must be relative UTF-8 paths. Follow at most 40 links

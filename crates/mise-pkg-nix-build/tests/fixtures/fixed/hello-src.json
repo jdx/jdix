@@ -1,0 +1,163 @@
+{
+  "derivations": {
+    "qslzqxg2ylsz9qpv3r65qzw85v1sz7jr-hello-2.12.3.tar.gz.drv": {
+      "args": [
+        "-e",
+        "/nix/store/l622p70vy8k5sh7y5wizi5f2mic6ynpg-source-stdenv.sh",
+        "/nix/store/1fsaxrzl5qrycwbcgvs38sz86f07ymwd-builder.sh"
+      ],
+      "builder": "/nix/store/1cyiaq51190ixf0i9zs3rk4wqrfcxsvl-bash-5.3p20/bin/bash",
+      "env": {
+        "out": "/nix/store/wj7phsmi7ncidl8k00p489krqss7n9sd-hello-2.12.3.tar.gz"
+      },
+      "inputs": {
+        "drvs": {
+          "5jfdiyz4anh5rv20hiyslhzb5pj7ir4q-curl-8.23.0.drv": {
+            "dynamicOutputs": {},
+            "outputs": [
+              "dev"
+            ]
+          },
+          "8zy5xvcncihy3jdkaq376r8bh32h37lx-stdenv-linux-no-cc.drv": {
+            "dynamicOutputs": {},
+            "outputs": [
+              "out"
+            ]
+          },
+          "y4y6sfl3xlq6rwy04zmn47ljgjlgjm2b-bash-5.3p20.drv": {
+            "dynamicOutputs": {},
+            "outputs": [
+              "out"
+            ]
+          }
+        },
+        "srcs": [
+          "1fsaxrzl5qrycwbcgvs38sz86f07ymwd-builder.sh",
+          "808pz59rm1qby6rnhg8jkgiwqjc1bl7a-mirrors-list",
+          "l622p70vy8k5sh7y5wizi5f2mic6ynpg-source-stdenv.sh"
+        ]
+      },
+      "name": "hello-2.12.3.tar.gz",
+      "outputs": {
+        "out": {
+          "hash": "sha256-DV9gFUOC/uELEUocNOeF2LH0kgc64tOm97FHaHs2aqA=",
+          "method": "flat"
+        }
+      },
+      "structuredAttrs": {
+        "SSL_CERT_FILE": "/no-cert-file.crt",
+        "buildInputs": [],
+        "builder": "/nix/store/1cyiaq51190ixf0i9zs3rk4wqrfcxsvl-bash-5.3p20/bin/bash",
+        "cmakeFlags": [],
+        "configureFlags": [],
+        "curlOpts": "",
+        "curlOptsList": [],
+        "depsBuildBuild": [],
+        "depsBuildBuildPropagated": [],
+        "depsBuildTarget": [],
+        "depsBuildTargetPropagated": [],
+        "depsHostHost": [],
+        "depsHostHostPropagated": [],
+        "depsTargetTarget": [],
+        "depsTargetTargetPropagated": [],
+        "doCheck": false,
+        "doInstallCheck": false,
+        "downloadToTemp": false,
+        "env": {
+          "SSL_CERT_FILE": "/no-cert-file.crt"
+        },
+        "executable": false,
+        "hash": "sha256-DV9gFUOC/uELEUocNOeF2LH0kgc64tOm97FHaHs2aqA=",
+        "impureEnvVars": [
+          "http_proxy",
+          "https_proxy",
+          "ftp_proxy",
+          "all_proxy",
+          "no_proxy",
+          "HTTP_PROXY",
+          "HTTPS_PROXY",
+          "FTP_PROXY",
+          "ALL_PROXY",
+          "NO_PROXY",
+          "NIX_SSL_CERT_FILE",
+          "NIX_CURL_FLAGS",
+          "NIX_HASHED_MIRRORS",
+          "NIX_CONNECT_TIMEOUT",
+          "NIX_MIRRORS_alsa",
+          "NIX_MIRRORS_apache",
+          "NIX_MIRRORS_bioc",
+          "NIX_MIRRORS_bitlbee",
+          "NIX_MIRRORS_centos",
+          "NIX_MIRRORS_cpan",
+          "NIX_MIRRORS_cran",
+          "NIX_MIRRORS_debian",
+          "NIX_MIRRORS_dub",
+          "NIX_MIRRORS_fedora",
+          "NIX_MIRRORS_gcc",
+          "NIX_MIRRORS_gentoo",
+          "NIX_MIRRORS_gnome",
+          "NIX_MIRRORS_gnu",
+          "NIX_MIRRORS_gnupg",
+          "NIX_MIRRORS_hackage",
+          "NIX_MIRRORS_hashedMirrors",
+          "NIX_MIRRORS_ibiblioPubLinux",
+          "NIX_MIRRORS_imagemagick",
+          "NIX_MIRRORS_kde",
+          "NIX_MIRRORS_kernel",
+          "NIX_MIRRORS_luarocks",
+          "NIX_MIRRORS_maven",
+          "NIX_MIRRORS_mozilla",
+          "NIX_MIRRORS_mysql",
+          "NIX_MIRRORS_openbsd",
+          "NIX_MIRRORS_opensuse",
+          "NIX_MIRRORS_osdn",
+          "NIX_MIRRORS_postgresql",
+          "NIX_MIRRORS_pypi",
+          "NIX_MIRRORS_qt",
+          "NIX_MIRRORS_sageupstream",
+          "NIX_MIRRORS_samba",
+          "NIX_MIRRORS_savannah",
+          "NIX_MIRRORS_sourceforge",
+          "NIX_MIRRORS_steamrt",
+          "NIX_MIRRORS_tcsh",
+          "NIX_MIRRORS_testpypi",
+          "NIX_MIRRORS_texhistoric",
+          "NIX_MIRRORS_ubuntu",
+          "NIX_MIRRORS_xfce",
+          "NIX_MIRRORS_xorg"
+        ],
+        "mesonFlags": [],
+        "mirrorsListFile": "/nix/store/808pz59rm1qby6rnhg8jkgiwqjc1bl7a-mirrors-list",
+        "name": "hello-2.12.3.tar.gz",
+        "nativeBuildInputs": [
+          "/nix/store/fsw2v2xmync21g7i309pvpibgqa2rk6i-curl-8.23.0-dev"
+        ],
+        "nixpkgsVersion": "26.11",
+        "outputChecks": {
+          "out": {}
+        },
+        "outputHash": "sha256-DV9gFUOC/uELEUocNOeF2LH0kgc64tOm97FHaHs2aqA=",
+        "outputHashMode": "flat",
+        "outputs": [
+          "out"
+        ],
+        "patches": [],
+        "postFetch": "",
+        "preferHashedMirrors": false,
+        "preferLocalBuild": true,
+        "propagatedBuildInputs": [],
+        "propagatedNativeBuildInputs": [],
+        "showURLs": false,
+        "stdenv": "/nix/store/lkk06pg5rs7amvq95ff02wxb1hy35ilq-stdenv-linux-no-cc",
+        "strictDeps": true,
+        "system": "x86_64-linux",
+        "urls": [
+          "mirror://gnu/hello/hello-2.12.3.tar.gz"
+        ]
+      },
+      "system": "x86_64-linux",
+      "version": 4
+    }
+  },
+  "version": 4
+}

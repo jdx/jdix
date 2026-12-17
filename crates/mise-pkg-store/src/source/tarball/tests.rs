@@ -190,6 +190,7 @@ fn strips_top_level_and_keeps_modes_and_links() {
     assert_eq!(result.nar, expected);
     // root, README, bin, bin/run, copy, empty, link
     assert_eq!(result.entries, 7);
+    assert_eq!(result.top_level, 1);
     let source = VerifiedSource::verify(&result.nar, &sri(&expected)).unwrap();
     assert_eq!(source.file("README").unwrap(), b"hello\n");
     assert_eq!(source.file("copy").unwrap(), b"hello\n");
@@ -428,6 +429,7 @@ fn keeps_the_root_without_a_single_top_level_directory() {
     });
     let result = nar_from_tarball(&archive, &sri(&two), TarballLimits::default()).unwrap();
     assert_eq!(result.nar, two);
+    assert_eq!(result.top_level, 2);
     assert_eq!(result.entries, 3);
     // The extra root node counts against the entry limit.
     let limits = TarballLimits {
