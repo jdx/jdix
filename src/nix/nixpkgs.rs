@@ -181,9 +181,10 @@ fn evaluate_outputs(
              && declared.outputName == output && declared.outPath == computed.outPath
              && (pkg.outputName != output || pkg.outPath == computed.outPath)
              then [ output computed.outPath ] else null;
+          paths = builtins.map checked ({names});
         in if pkg.type == "derivation" && d.system == "{system}" && pkg.system == d.system
-           && pkg.drvPath == d.drvPath
-           then [ pkg.version d.drvPath (builtins.map checked ({names})) ({program}) ] else null"#
+           && pkg.drvPath == d.drvPath && builtins.all builtins.isList paths
+           then [ pkg.version d.drvPath paths ({program}) ] else null"#
     );
     let value = CompatibilityTarget::Nix2_36.evaluate_archive_with_profile(
         &expr,

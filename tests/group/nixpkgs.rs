@@ -112,6 +112,8 @@ fn only_an_absent_development_output_permits_out_alone() {
         forged = split // { dev = single.out; };
         invalid = split // { version = null; };
         missing = mk [ "dev" ];
+        rejected = split // { out = single.out; version = throw "unused version"; };
+        rejectedTool = single // { out = split.out; meta.mainProgram = throw "unused name"; };
         broken = split // { dev = throw "bad dev"; };
         badVersion = single // { version = throw "bad version"; };
       }"#;
@@ -123,7 +125,15 @@ fn only_an_absent_development_output_permits_out_alone() {
     let selected = select_library_locked(&source, SYSTEM, "demo", lock).unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].record(), out.record());
-    for attr in ["forged", "invalid", "missing"] {
+    assert!(matches!(
+        select(&source, SYSTEM, "rejected", "out"),
+        Err(SelectError::InvalidOutput)
+    ));
+    assert!(matches!(
+        mise_pkg::nix::nixpkgs::select_tool(&source, SYSTEM, "rejectedTool"),
+        Err(SelectError::InvalidOutput)
+    ));
+    for attr in ["forged", "invalid", "missing", "rejected"] {
         assert!(
             matches!(
                 select_library(&source, SYSTEM, attr),
