@@ -1,4 +1,6 @@
-use mise_pkg_catalog::{PromoteInstall, Stage, StageInstall, Verify, VerifyInstall};
+use mise_pkg_catalog::{
+    BundleRows, PromoteInstall, Stage, StageInstall, Verify, VerifyInstall, VerifyRows,
+};
 use std::process::ExitCode;
 use usage_rs::embedded::Outcome;
 use usage_rs::{Cli, Run, Subcommands};
@@ -14,6 +16,8 @@ struct Cli {
 #[derive(Subcommands)]
 #[usage(run)]
 enum Command {
+    BundleRows(BundleRows),
+    VerifyRows(VerifyRows),
     Stage(Stage),
     StageInstall(StageInstall),
     Verify(Verify),
