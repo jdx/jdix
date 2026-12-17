@@ -169,6 +169,8 @@ pub enum Error {
     MissingSource(Provider),
     #[error("the lock does not match its {0:?} source")]
     LockMismatch(Provider),
+    #[error("expected at least one package in the group")]
+    EmptyGroup,
     #[error(transparent)]
     NixCatalog(#[from] catalog::SelectError),
     #[error(transparent)]
@@ -197,6 +199,9 @@ pub fn lock(
     locked: Option<GroupLock>,
     sources: &Sources<'_>,
 ) -> Result<(SelectionReason, Selection<GroupLock>), Error> {
+    if requests.is_empty() {
+        return Err(Error::EmptyGroup);
+    }
     policy.select(
         requests,
         locked.map(|lock| (lock.pins.provider(), lock)),
@@ -343,7 +348,15 @@ fn compatible(
                 .nix
                 .as_ref()
                 .ok_or(Error::MissingSource(Provider::Nix))?;
-            records.iter().all(|r| r.resolution.system == source.system)
+            // A whole lock for another system is a different target. Records
+            // that disagree with each other are a broken lock, never a reason
+            // to solve again.
+            let mut systems = records.iter().map(|r| r.resolution.system.as_str());
+            let first = systems.next();
+            if systems.any(|system| Some(system) != first) {
+                return Err(Error::LockMismatch(Provider::Nix));
+            }
+            first.is_none_or(|system| system == source.system)
         }
         Pins::Brew(_) => {
             sources
@@ -454,13 +467,20 @@ fn solve(
                 .conda
                 .as_ref()
                 .ok_or(Error::MissingSource(Provider::Conda))?;
-            conda::solve_group(
+            // A name or version that is not a Conda spec, such as Homebrew's
+            // `latest`, is outside Conda's semantics, so another provider may
+            // still solve the group. Snapshot and solver errors stay fatal.
+            match conda::solve_group(
                 requests,
                 source.platform,
                 source.virtual_packages,
                 source.records,
-            )?
-            .map(Pins::Conda)
+            ) {
+                Err(conda::Error::InvalidRequest) => {
+                    Availability::Unsupported(conda::Error::InvalidRequest.to_string())
+                }
+                result => result?.map(Pins::Conda),
+            }
         }
     };
     Ok(pins.map(|pins| GroupLock {

@@ -438,3 +438,76 @@ fn nix_installs_the_default_output_from_a_signed_catalog() {
     let err = group::install(&lock, &sources, &mut Fixtures::default(), &root).unwrap_err();
     assert!(matches!(err, Error::Local(e) if e.kind() == io::ErrorKind::InvalidInput));
 }
+
+fn nix_sources<'a>(fixture: &'a NixFixture, store: &'a Path) -> NixSource<'a> {
+    NixSource {
+        system: SYSTEM,
+        shards: &fixture.shards,
+        client: &fixture.client,
+        store,
+    }
+}
+
+#[test]
+fn requests_outside_conda_semantics_fall_back_to_the_next_provider() {
+    let fixture = nix_fixture();
+    let store = private_dir().path().join("store");
+    let sources = Sources {
+        nix: Some(nix_sources(&fixture, &store)),
+        conda: Some(CondaSource {
+            platform: Subdir::Linux64,
+            virtual_packages: &[],
+            records: &[],
+        }),
+        ..Sources::default()
+    };
+    let policy = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Conda, Provider::Nix],
+    };
+    // Nix catalogs spell exact versions as `1.0`, which is not a strict Conda spec.
+    let (_, selection) = group::lock(&[request("demo", "1.0")], &policy, None, &sources).unwrap();
+    assert_eq!(selection.skipped.len(), 1);
+    assert_eq!(selection.skipped[0].0, Provider::Conda);
+    assert_eq!(selection.selected.unwrap().0, Provider::Nix);
+
+    let err = group::lock(&[], &policy, None, &sources).unwrap_err();
+    assert!(matches!(err, Error::EmptyGroup));
+}
+
+#[test]
+fn nix_locks_for_another_system_solve_again_but_mixed_systems_fail() {
+    let fixture = nix_fixture();
+    let store = private_dir().path().join("store");
+    let sources = Sources {
+        nix: Some(nix_sources(&fixture, &store)),
+        ..Sources::default()
+    };
+    let policy = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Nix],
+    };
+    let requests = [request("demo", "1.0")];
+    let (_, selection) = group::lock(&requests, &policy, None, &sources).unwrap();
+    let (_, lock) = selection.selected.unwrap();
+    let Pins::Nix(records) = &lock.pins else {
+        panic!("expected Nix pins")
+    };
+
+    let mut moved = records[0].clone();
+    moved.resolution.system = "aarch64-linux".into();
+    let other = GroupLock {
+        requests: requests.to_vec(),
+        pins: Pins::Nix(vec![moved.clone()]),
+    };
+    let (reason, fresh) = group::lock(&requests, &policy, Some(other), &sources).unwrap();
+    assert_eq!(reason, SelectionReason::Preference);
+    assert_eq!(fresh.selected, Some((Provider::Nix, lock.clone())));
+
+    let mixed = GroupLock {
+        requests: requests.to_vec(),
+        pins: Pins::Nix(vec![records[0].clone(), moved]),
+    };
+    let err = group::lock(&requests, &policy, Some(mixed), &sources).unwrap_err();
+    assert!(matches!(err, Error::LockMismatch(Provider::Nix)));
+}
