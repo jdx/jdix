@@ -325,3 +325,46 @@ fn github_names_never_replace_lock_pins() {
         .is_err()
     );
 }
+
+#[test]
+fn nixpkgs_shorthand_requires_the_exact_indirect_ref_and_official_forge_pin() {
+    let input = |url: &str| flake(&format!(r#"lib.url = "{url}";"#));
+    let root = input("nixpkgs/nixos-unstable");
+    let mut lock = lock();
+    let node = &mut lock["nodes"]["helpers_2"];
+    node["original"] = json!({"type":"indirect", "id":"nixpkgs", "ref":"nixos-unstable"});
+    node["locked"]["owner"] = json!("NixOS");
+    node["locked"]["repo"] = json!("nixpkgs");
+    let text = lock.to_string();
+    assert_eq!(reconcile(&root, &text).unwrap(), resolve(&text).unwrap());
+    for url in [
+        "nixpkgs",
+        "nixpkgs/stable",
+        "flake:nixpkgs/nixos-unstable",
+        "github:NixOS/nixpkgs/nixos-unstable",
+    ] {
+        assert!(reconcile(&input(url), &text).is_err(), "{url}");
+    }
+    for (kind, key, value) in [
+        ("original", "id", json!("custom")),
+        ("original", "ref", json!(false)),
+        ("original", "rev", json!(REV)),
+        ("original", "dir", json!("subdir")),
+        ("locked", "type", json!("gitlab")),
+        ("locked", "owner", json!("other")),
+        ("locked", "repo", json!("other")),
+        ("locked", "dir", json!("subdir")),
+        ("locked", "rev", json!("0".repeat(40))),
+    ] {
+        let mut changed = lock.clone();
+        changed["nodes"]["helpers_2"][kind][key] = value;
+        assert!(
+            reconcile(&root, &changed.to_string()).is_err(),
+            "{kind}.{key}"
+        );
+    }
+    for name in ["", "HEAD", "../other", "abc123", "main?dir=foo"] {
+        lock["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        assert!(reconcile(&input(&format!("nixpkgs/{name}")), &lock.to_string()).is_err());
+    }
+}
