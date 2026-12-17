@@ -63,7 +63,9 @@ pub use closure::SubstitutionReceipt;
 pub use local::LocalFlake;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use closure::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, Origin};
+pub use closure::{
+    CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, FixedOutputNars, LocalBuild, Origin,
+};
 #[cfg(target_os = "linux")]
 pub use closure::{CachedProgram, CachedProgramReceipt};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

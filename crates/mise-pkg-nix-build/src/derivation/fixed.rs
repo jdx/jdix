@@ -182,21 +182,7 @@ pub(crate) fn fetch_input(
     json: &str,
     declared: &str,
 ) -> Result<Result<Download, String>, BuildError> {
-    let fixed = Fixed::parse(drv, json).map_err(|e| match e {
-        BuildError::Json(source) => BuildError::DerivationJson {
-            drv: drv.to_owned(),
-            source,
-        },
-        e => e,
-    })?;
-    // The caller probed the cache for `declared`, so it must be the path the
-    // pinned hash produces, or a download would realize a different one.
-    let pinned = fixed.store_path();
-    if pinned != declared {
-        return Err(Invalid(format!(
-            "{drv}: declared output {declared} is not the pinned {pinned}"
-        )));
-    }
+    let fixed = planned_fixed(drv, json, declared)?;
     Ok(match fixed.recipe {
         Ok(recipe) => Ok(Download {
             drv: drv.to_owned(),
@@ -204,6 +190,42 @@ pub(crate) fn fetch_input(
         }),
         Err(reason) => Err(format!("fixed-output derivation {drv}: {reason}")),
     })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn supplied_nar_hash(
+    drv: &str,
+    json: &str,
+    declared: &str,
+) -> Result<FixedHash, BuildError> {
+    let fixed = planned_fixed(drv, json, declared)?;
+    match (fixed.method, fixed.hash) {
+        (Method::Nar, Hash::Sha256(digest)) => Ok(FixedHash::Nar(digest)),
+        (Method::Nar, Hash::Sha512(digest)) => Ok(FixedHash::NarSha512(digest)),
+        (Method::Flat, _) => Err(Invalid(format!(
+            "{drv}: a supplied NAR requires a recursive output"
+        ))),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn planned_fixed(drv: &str, json: &str, declared: &str) -> Result<Fixed, BuildError> {
+    let fixed = Fixed::parse(drv, json).map_err(|e| match e {
+        BuildError::Json(source) => BuildError::DerivationJson {
+            drv: drv.to_owned(),
+            source,
+        },
+        e => e,
+    })?;
+    // The authenticated derivation's pin must produce the path the planner
+    // requested from the cache and binds to dependent builds.
+    let pinned = fixed.store_path();
+    if pinned != declared {
+        return Err(Invalid(format!(
+            "{drv}: declared output {declared} is not the pinned {pinned}"
+        )));
+    }
+    Ok(fixed)
 }
 
 /// A supported fetcher's download, before its mirrors list is known.

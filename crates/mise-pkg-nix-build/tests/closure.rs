@@ -4,6 +4,8 @@
 
 #[path = "closure/develop.rs"]
 mod develop;
+#[path = "closure/fixed_nars.rs"]
+mod fixed_nars;
 #[path = "closure/program.rs"]
 mod program;
 
