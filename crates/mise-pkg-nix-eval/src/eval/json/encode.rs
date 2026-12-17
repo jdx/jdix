@@ -20,15 +20,10 @@ impl<'a> Eval<'a> {
         value: Head<'a>,
         context: &mut Context,
         depth: usize,
+        mode: Coercion,
     ) -> Result<Value> {
         let mut buffer = StringBuffer::default();
-        self.stringify(
-            value,
-            &mut buffer,
-            &mut Vec::new(),
-            depth + 1,
-            Coercion::StringOnly,
-        )?;
+        self.stringify(value, &mut buffer, &mut Vec::new(), depth + 1, mode)?;
         self.charge(buffer.text.len().saturating_mul(8))?;
         self.merge_context(context, &buffer.context)?;
         Ok(Value::String(buffer.text))
@@ -56,7 +51,7 @@ impl<'a> Eval<'a> {
                 }
                 Ok(Value::String(s.to_string()))
             }
-            Head::Path(_) => self.json_string(value, context, depth),
+            Head::Path(_) => self.json_string(value, context, depth, Coercion::StringOnly),
             Head::List(items) => {
                 let mut array = Vec::new();
                 for &id in items.iter() {
@@ -67,7 +62,10 @@ impl<'a> Eval<'a> {
             }
             Head::Set(fields) => {
                 if self.lookup(&fields, "__toString")?.is_some() {
-                    return self.json_string(Head::Set(fields), context, depth);
+                    // A hook coerces its result to text without copying a
+                    // returned path. Plain path values and outPath below
+                    // instead use the copied store identity.
+                    return self.json_string(Head::Set(fields), context, depth, Coercion::PathName);
                 }
                 if let Some(id) = self.lookup(&fields, "outPath")? {
                     let output = self.force(id, depth)?;

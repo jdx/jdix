@@ -32,7 +32,8 @@
 //! `builtins.toJSON` and `__toJSON` encode nulls, booleans, integers, strings,
 //! lists and sets as compact JSON in attribute name order. A set's
 //! `__toString` hook takes precedence over its `outPath` value. Verified archive
-//! paths use their copied store identities. The resulting string retains
+//! paths use their copied store identities unless returned from a hook,
+//! where they keep their lexical path. The resulting string retains
 //! dependencies from nested values. Floats are unsupported because their
 //! JSON spelling can affect derivation identities.
 //!

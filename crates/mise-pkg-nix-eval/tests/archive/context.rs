@@ -201,3 +201,30 @@ fn json_carries_nested_path_and_derivation_dependencies() {
         ]))
     );
 }
+
+#[test]
+fn json_hooks_preserve_lexical_paths_but_keep_explicit_copy_contexts() {
+    // Nix 2.36 copies paths for JSON values, but a __toString hook
+    // coerces paths returned directly or through another set as text.
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+        let json = builtins.toJSON;
+            hook = op: json { __toString = op; };
+            path = ./lib;
+            text = json (toString path);
+            copied = json path;
+        in hook (_: path) == text
+           && hook (_: { outPath = path; }) == text
+           && !(builtins.hasContext (hook (_: path)))
+           && json { outPath = path; } == copied
+           && copied != text
+           && hook (_: "${path}") == copied
+           && builtins.getContext (hook (_: "${path}")) == builtins.getContext copied
+           && builtins.hasContext copied
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::Bool(true))
+    );
+}
