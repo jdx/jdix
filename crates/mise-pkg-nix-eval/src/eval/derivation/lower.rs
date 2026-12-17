@@ -211,7 +211,7 @@ impl<'a> Eval<'a> {
         let algo = env.get("outputHashAlgo").map(String::as_str);
         let mode = env.get("outputHashMode").map(String::as_str);
         if let Some(hash) = env.get("outputHash") {
-            let hash = FixedHash::parse_sha256(hash, algo, mode)
+            let hash = FixedHash::parse(hash, algo, mode)
                 .map_err(|_| Error::Unsupported("invalid or unsupported output hash"))?;
             let fixed = recipe
                 .compute_fixed(hash)
