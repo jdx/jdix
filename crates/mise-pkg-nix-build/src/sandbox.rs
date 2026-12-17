@@ -116,23 +116,32 @@ impl SandboxHint {
 /// plus read-only system directories. Executable builds run this check before
 /// reserving their directory. Call it in advance to choose between building and
 /// installing from a binary cache. A success is remembered for the process.
-/// Without a host `true` the check passes and the build itself still fails
-/// closed, only without a specific diagnosis.
+/// Without a host `true` only Bubblewrap's presence is checked. That result
+/// is not remembered, and the build itself still fails closed, only without
+/// a specific diagnosis.
 pub fn check_sandbox() -> Result<(), SandboxError> {
     static WORKS: OnceLock<()> = OnceLock::new();
-    if WORKS.get().is_none() {
-        probe()?;
+    if WORKS.get().is_none() && probe()? {
         let _ = WORKS.set(());
     }
     Ok(())
 }
 
-fn probe() -> Result<(), SandboxError> {
+/// Returns whether the namespaces and mounts were actually exercised.
+fn probe() -> Result<bool, SandboxError> {
     let Some(program) = ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .find(|path| Path::new(path).is_file())
     else {
-        return Ok(());
+        Command::new(BWRAP)
+            .env_clear()
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(SandboxError::Launch)?;
+        return Ok(false);
     };
     let mut command = Command::new(BWRAP);
     command.env_clear().args(ISOLATION);
@@ -147,7 +156,7 @@ fn probe() -> Result<(), SandboxError> {
         .output()
         .map_err(SandboxError::Launch)?;
     if output.status.success() {
-        return Ok(());
+        return Ok(true);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let mut message: String = stderr

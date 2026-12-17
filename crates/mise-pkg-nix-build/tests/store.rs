@@ -203,6 +203,11 @@ fn builds_at_store_paths_detects_references_and_relocates() {
         format!("#!{}/bin/sh\necho hello\n", busybox.display())
     );
     assert_eq!(fs::read_link(answer.join("share/data")).unwrap(), data);
+    // Canonical modes before relocation, the relocator's modes after.
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&tree.join("bin/hello")), 0o555);
+    assert_eq!(mode(&tree.join("share/ref")), 0o444);
+    assert_eq!(mode(&answer.join("bin/hello")), 0o755);
     assert_eq!(fs::read_to_string(data.join("value")).unwrap(), "42\n");
     for file in ["share/ref", "share/self", "share/env", "bin/hello"] {
         assert!(!read(file).contains("/nix/store/1"), "{file}");

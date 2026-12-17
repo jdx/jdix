@@ -96,11 +96,17 @@ fn hash_mode(hash: &mut Sha256, meta: &fs::Metadata) {
 
 const STORE: &[u8] = b"/nix/store/";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
-/// Bytes needed to recognize `/nix/store/<hash>-`.
-const REFERENCE: usize = STORE.len() + 33;
+/// Longest store base name: a 32-byte hash, a dash and 211 name bytes.
+const MAX_NAME: usize = 244;
+/// Bytes kept between reads, enough for a store directory and a whole name.
+const KEEP: usize = STORE.len() + MAX_NAME;
 
 fn nix32_byte(b: u8) -> bool {
     NIX32.contains(&b)
+}
+
+fn name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
 }
 
 /// Finds the hash parts of candidate paths in a byte stream, as Nix does,
@@ -140,26 +146,48 @@ impl<'a> Scanner<'a> {
             }
             i += 1;
         }
-        if self.foreign.is_none() {
-            for start in memchr::memmem::find_iter(data, STORE) {
-                let Some(tail) = data.get(start + STORE.len()..start + REFERENCE) else {
-                    break;
-                };
-                if tail[32] == b'-'
-                    && tail[..32].iter().copied().all(nix32_byte)
-                    && !self.candidates.contains_key(&tail[..32])
-                {
-                    let name = String::from_utf8_lossy(&tail[..32]);
-                    self.foreign = Some(format!("/nix/store/{name}-…"));
-                    break;
-                }
-            }
-        }
-        let keep = self.window.len().min(REFERENCE - 1);
+        self.check_paths(false);
+        let keep = self.window.len().min(KEEP);
         self.window.drain(..self.window.len() - keep);
     }
 
-    pub(super) fn finish(self) -> Result<BTreeSet<String>, String> {
+    /// Check complete `/nix/store/<hash>-<name>` references against the
+    /// exact candidate paths, as relocation will. A name that may continue
+    /// in the next read is checked then.
+    fn check_paths(&mut self, end: bool) {
+        let data = &self.window;
+        let mut offset = 0;
+        while self.foreign.is_none()
+            && let Some(position) = memchr::memmem::find(&data[offset..], STORE)
+        {
+            let start = offset + position;
+            let tail = &data[start + STORE.len()..];
+            let n = tail.iter().take_while(|&&b| name_byte(b)).count();
+            if n == tail.len() && !end && n <= MAX_NAME {
+                return;
+            }
+            // Ignore mentions of the store directory and scrubbed hashes.
+            // Resume at the final slash, which can begin the next reference,
+            // as in `/nix/store/nix/store/<hash>-x`.
+            if n <= 33 || tail[32] != b'-' || !tail[..32].iter().copied().all(nix32_byte) {
+                offset = start + STORE.len() - 1;
+                continue;
+            }
+            let name = &tail[..n];
+            if !self
+                .candidates
+                .get(&name[..32])
+                .is_some_and(|path| path.as_bytes()[STORE.len()..] == *name)
+            {
+                let name = String::from_utf8_lossy(name);
+                self.foreign = Some(format!("/nix/store/{name}"));
+            }
+            offset = start + STORE.len() + n;
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Result<BTreeSet<String>, String> {
+        self.check_paths(true);
         match self.foreign {
             Some(reference) => Err(reference),
             None => Ok(self.found),
@@ -210,7 +238,7 @@ impl Nar<'_> {
             }
         } else if meta.is_file() {
             self.string(b"regular");
-            if executable(&meta) {
+            if executable(&meta).ok_or_else(invalid)? {
                 self.string(b"executable");
                 self.string(b"");
             }
@@ -246,8 +274,18 @@ impl Nar<'_> {
         Ok(())
     }
 
+    fn candidate(&self, name: &[u8]) -> bool {
+        name.len() > 33
+            && self
+                .candidates
+                .get(&name[..32])
+                .is_some_and(|path| path.as_bytes()[STORE.len()..] == *name)
+    }
+
     /// The same links relocation accepts: absolute links into a candidate
-    /// object, or relative links that stay inside this object.
+    /// object, relative links with exactly enough parents to reach the store
+    /// and continue into a candidate, or relative links that stay inside this
+    /// object.
     fn link_allowed(&self, target: &Path, depth: usize) -> bool {
         if target.is_absolute() {
             let Ok(relative) = target.strip_prefix("/nix/store") else {
@@ -255,16 +293,21 @@ impl Nar<'_> {
             };
             return match relative.components().next() {
                 Some(Component::Normal(name)) => {
-                    let name = name.as_encoded_bytes();
-                    name.len() > 33
-                        && self
-                            .candidates
-                            .get(&name[..32])
-                            .is_some_and(|path| path.as_bytes()[STORE.len()..] == *name)
+                    self.candidate(name.as_encoded_bytes())
                         && !target.components().any(|c| c == Component::ParentDir)
                 }
                 _ => false,
             };
+        }
+        if let Some(path) = target
+            .to_str()
+            .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
+        {
+            return path.split_once('/').is_some_and(|(name, _)| {
+                self.candidate(name.as_bytes())
+                    && !path.ends_with("/.")
+                    && !path.split('/').any(|c| matches!(c, "" | ".."))
+            });
         }
         let mut parents = depth - 1;
         for part in target.components() {
@@ -279,23 +322,56 @@ impl Nar<'_> {
     }
 }
 
-fn executable(meta: &fs::Metadata) -> bool {
+/// Only Nix's canonical file modes, so that the NAR's executable flag and
+/// relocation's published mode cannot disagree for the same identity.
+fn executable(meta: &fs::Metadata) -> Option<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o100 != 0
+        match meta.permissions().mode() & 0o7777 {
+            0o444 => Some(false),
+            0o555 => Some(true),
+            _ => None,
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = meta;
-        false
+        Some(false)
     }
+}
+
+/// Make regular files read-only, executable for everyone exactly when the
+/// owner could execute them, as Nix does after a build. Directories keep
+/// their modes, which neither the NAR nor relocation records.
+pub(super) fn canonicalize(path: &Path, depth: usize) -> Result<(), BuildError> {
+    if depth > 256 {
+        return Err(BuildError::Output(path.to_owned()));
+    }
+    let meta = path.symlink_metadata()?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            canonicalize(&entry?.path(), depth + 1)?;
+        }
+    }
+    #[cfg(unix)]
+    if meta.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if meta.permissions().mode() & 0o100 != 0 {
+            0o555
+        } else {
+            0o444
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
 }
 
 /// Serialize an unrelocated output as a NAR. Returns its SHA-256 and the
 /// candidate store paths whose hash parts occur in it. The root must be a
-/// regular file or directory. Special files, links leaving the output or the
-/// candidates and complete references to any other store path are rejected.
+/// regular file or directory and every file mode canonical. Special files,
+/// links leaving the output or the candidates and complete store references
+/// that do not name a candidate exactly are rejected.
 pub(super) fn audit_store(
     root: &Path,
     candidates: &BTreeMap<[u8; 32], String>,
@@ -360,12 +436,26 @@ mod tests {
         };
         let other = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
         assert!(scan(&format!("ok {A} then {other}/lib")).is_err());
+        // A store directory followed directly by a reference shares a slash.
+        let nested = format!("/nix/store{other}/lib");
+        assert!(scan(&nested).is_err());
+        let mut scanner = Scanner::new(&candidates);
+        scanner.feed(nested.as_bytes());
+        assert!(scanner.finish().is_err());
+        // A known hash with another name is a different path.
+        assert!(scan(&format!("{}-other/bin", &A[..43])).is_err());
+        assert!(scan(&format!("{}-other", &A[..43])).is_err());
+        assert_eq!(
+            scan(&format!("{A}/bin {SELF}")),
+            Ok(BTreeSet::from([A.into(), SELF.into()]))
+        );
         // Mentions of the store, scrubbed hashes and partial names are inert.
         for text in [
             "/nix/store/",
             "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-scrubbed",
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-short",
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-",
         ] {
             assert_eq!(scan(text), Ok(BTreeSet::new()), "{text}");
         }
@@ -383,7 +473,16 @@ mod tests {
         let root = tmp.path().join("out");
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::write(root.join("bin/run"), format!("#!{A}/bin/sh\n")).unwrap();
-        fs::set_permissions(root.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(root.join("bin/run"), fs::Permissions::from_mode(0o744)).unwrap();
+        let candidates = candidates();
+        // Only canonical modes are accepted. Group and other bits do not count.
+        assert!(audit_store(&root, &candidates).is_err());
+        canonicalize(&root, 0).unwrap();
+        let mode = fs::metadata(root.join("bin/run"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o555);
         symlink("run", root.join("bin/alias")).unwrap();
         let mut nar = Vec::new();
         let contents = format!("#!{A}/bin/sh\n");
@@ -432,7 +531,6 @@ mod tests {
         ] {
             token(&mut nar, t.as_bytes());
         }
-        let candidates = candidates();
         let (hash, references) = audit_store(&root, &candidates).unwrap();
         assert_eq!(hash, <[u8; 32]>::from(Sha256::digest(&nar)));
         assert_eq!(references, BTreeSet::from([A.to_owned()]));
@@ -447,6 +545,13 @@ mod tests {
                 false,
             ),
             (format!("{A}/../x"), false),
+            // Relocation's relative form for a dependency: exactly enough
+            // parents to reach the store, then a mounted object.
+            (format!("../{}/bin/sh", &A[11..]), true),
+            (format!("../../{}/bin/sh", &A[11..]), false),
+            (format!("../{}", &A[11..]), false),
+            ("../bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b/bin".into(), false),
+            (format!("../{}/../x", &A[11..]), false),
         ] {
             let link = root.join("link");
             symlink(&target, &link).unwrap();

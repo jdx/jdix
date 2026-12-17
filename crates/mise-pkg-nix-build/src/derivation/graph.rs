@@ -1,6 +1,6 @@
 use super::store::{Context, Pool, StoreInputs, StoreOutput, StorePlan, check_references};
 use super::store::{check_sandbox_paths, nix32, private_dir};
-use super::{Derivation, Document, STORE};
+use super::{Derivation, Document, STORE, check_name};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,6 +113,7 @@ impl BuildGraph {
             let edges = drv.inputs.required()?;
             let mut direct = BTreeSet::new();
             let mut external = Vec::new();
+            let mut local = false;
             for input in edges.iter().rev() {
                 if let Some(&leaf) = leaf_names.get(input) {
                     used.insert(input.clone());
@@ -124,12 +125,15 @@ impl BuildGraph {
                 {
                     pending.push((drv.clone(), false));
                     direct.insert(child.outputs["out"].path.as_str());
+                    local = true;
                 } else {
                     return Err(Invalid(format!("missing graph input {input:?}")));
                 }
             }
             // Check even the last consumer's literal references before
-            // starting work. Local outputs' own references are not known yet.
+            // starting work. A local dependency's output can make more objects
+            // available, known only once it is built. Planning that node
+            // checks its references against its actual closure again.
             let closure = pool.closure(external)?;
             let out = drv.outputs["out"].path.as_str();
             check_references(drv, |name| {
@@ -137,6 +141,7 @@ impl BuildGraph {
                     || direct.contains(name)
                     || closure.contains_key(name)
                     || shared.contains_key(name)
+                    || (local && check_name(name).is_ok())
             })?;
         }
         if order.len() != drvs.len() || used.len() != leaves.len() {

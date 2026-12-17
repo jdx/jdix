@@ -78,11 +78,31 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
     let mut bad = doc.clone();
     bad["derivations"][ROOT]["inputs"]["drvs"][LEFT]["outputs"] = json!(["dev"]);
     assert!(plan(&bad, ROOT, &inputs).is_err());
-    // The seed is neither a direct input of the root nor in a staged closure.
+    // The seed has no local inputs, so a reference to another node's output
+    // can never be mounted.
     let mut undeclared = doc.clone();
-    undeclared["derivations"][ROOT]["args"][2] =
-        json!("/nix/store/55555555555555555555555555555555-seed");
+    undeclared["derivations"][SEED]["args"][2] =
+        json!("/nix/store/66666666666666666666666666666666-left");
     assert!(plan(&undeclared, ROOT, &inputs).is_err());
+    // The root's local inputs might reference the seed, so the check waits
+    // for their outputs. Neither does here, so planning the root fails.
+    let mut deferred = doc.clone();
+    deferred["derivations"][ROOT]["args"][2] =
+        json!("/nix/store/55555555555555555555555555555555-seed");
+    let graph = plan(&deferred, ROOT, &inputs).unwrap();
+    let error = graph
+        .run(&mut BuildCache::default(), |plan: StorePlan| {
+            fs::create_dir(&plan.directory)?;
+            fs::write(plan.output_path(), "")?;
+            crate::output::canonicalize(&plan.output_path(), 0)?;
+            let (nar_sha256, references) = plan.audit()?;
+            Ok(plan.finish(nar_sha256, references))
+        })
+        .unwrap_err();
+    assert!(matches!(error, BuildError::Invalid(s) if s.contains("55555555")));
+    for entry in builds.read_dir().unwrap() {
+        crate::derivation::store::remove_tree(&entry.unwrap().path()).unwrap();
+    }
     let mut shadow = inputs.clone();
     shadow.bindings.insert(
         Input::Output {
@@ -145,7 +165,9 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
     assert_eq!(fs::read_to_string(&next.object.path).unwrap(), "43\n");
     assert_ne!(output.recipe_id, next.recipe_id);
     assert_eq!(builds.read_dir().unwrap().count(), 6);
+    fs::set_permissions(&output.object.path, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&output.object.path, "tampered").unwrap();
+    fs::set_permissions(&output.object.path, fs::Permissions::from_mode(0o444)).unwrap();
     assert!(matches!(
         graph.execute_trusted(&mut cache),
         Err(BuildError::Output(_))
@@ -181,6 +203,7 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
         fs::create_dir(&plan.directory)?;
         // Each output refers to the tool, so it stays in the closure.
         fs::write(&path, format!("{name} {TOOL}/bin/sh"))?;
+        crate::output::canonicalize(&path, 0)?;
         let (nar_sha256, references) = plan.audit()?;
         assert_eq!(references, BTreeSet::from([TOOL.to_owned()]));
         Ok(plan.finish(nar_sha256, references))
@@ -202,7 +225,9 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
     assert_ne!(changed.recipe_id, first.recipe_id);
     assert_eq!(calls.len(), 8);
     assert_eq!(calls[0].0, "seed");
+    fs::set_permissions(&calls[0].1, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&calls[0].1, "tampered").unwrap();
+    fs::set_permissions(&calls[0].1, fs::Permissions::from_mode(0o444)).unwrap();
     assert!(matches!(
         graph.run(&mut cache, |_| panic!("cache miss")),
         Err(BuildError::Output(path)) if path == calls[0].1

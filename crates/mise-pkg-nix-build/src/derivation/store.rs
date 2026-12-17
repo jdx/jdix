@@ -1,7 +1,7 @@
 //! Builds that see verified, unrelocated inputs at their original store paths.
 
 use super::{Derivation, Document, STORE, check_name, name_byte};
-use crate::{BuildError, Input, check_sandbox, output, paths};
+use crate::{BuildError, Input, check_sandbox, output};
 use BuildError::{Invalid, Unsupported};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -200,14 +200,6 @@ impl Pool {
         for reference in &object.references {
             store_name(reference)?;
         }
-        canonical(&object.path)?;
-        let meta = object.path.symlink_metadata()?;
-        if !(meta.is_dir() || meta.is_file()) {
-            return Err(Invalid(format!(
-                "expected a file or directory for {}",
-                object.store_path
-            )));
-        }
         match self.0.get(&name) {
             Some(old) if old != &object => Err(Invalid(format!(
                 "conflicting objects for {}",
@@ -239,6 +231,16 @@ impl Pool {
                 .0
                 .get(&name)
                 .ok_or_else(|| Invalid(format!("missing closure object {STORE}{name}")))?;
+            // Check private trees only for objects a build will mount.
+            // Unused objects in the pool are ignored.
+            canonical(&object.path)?;
+            let meta = object.path.symlink_metadata()?;
+            if !(meta.is_dir() || meta.is_file()) {
+                return Err(Invalid(format!(
+                    "expected a file or directory for {}",
+                    object.store_path
+                )));
+            }
             pending.extend(
                 object
                     .references
@@ -288,6 +290,67 @@ fn split_source(source: &str) -> Result<(&str, &str), BuildError> {
         return Err(Invalid(format!("unsupported sandbox path source {source}")));
     }
     Ok((name, suffix))
+}
+
+/// Follow a store path to its private file or directory as the builder would
+/// see it: absolute links through `/nix/store` and relative links between
+/// objects stay inside the mounted closure. Anything else is rejected.
+fn resolve(source: &str, closure: &BTreeMap<String, LocalObject>) -> Result<PathBuf, BuildError> {
+    let fail = || Invalid(format!("unresolvable sandbox path source {source}"));
+    let host = |logical: &[String]| {
+        let mut path = closure[&logical[0]].path.clone();
+        path.extend(&logical[1..]);
+        path
+    };
+    let mut pending: Vec<String> = source[STORE.len()..]
+        .rsplit('/')
+        .map(str::to_owned)
+        .collect();
+    let mut logical: Vec<String> = Vec::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        match part.as_str() {
+            "" | "." => {}
+            ".." => {
+                logical.pop().ok_or_else(fail)?;
+            }
+            _ if logical.is_empty() => {
+                if !closure.contains_key(&part) {
+                    return Err(fail());
+                }
+                logical.push(part);
+            }
+            _ => {
+                logical.push(part);
+                let path = host(&logical);
+                if !path.symlink_metadata().map_err(|_| fail())?.is_symlink() {
+                    continue;
+                }
+                links += 1;
+                let target = fs::read_link(&path)?;
+                let target = target.to_str().filter(|_| links <= 40).ok_or_else(fail)?;
+                logical.pop();
+                let relative = if let Some(rest) = target.strip_prefix(STORE) {
+                    logical.clear();
+                    rest
+                } else if target.starts_with('/') {
+                    return Err(fail());
+                } else {
+                    target
+                };
+                pending.extend(relative.rsplit('/').map(str::to_owned));
+            }
+        }
+    }
+    if logical.is_empty() {
+        return Err(fail());
+    }
+    let path = host(&logical);
+    let meta = path.symlink_metadata()?;
+    if !(meta.is_file() || meta.is_dir()) {
+        return Err(fail());
+    }
+    Ok(path)
 }
 
 /// Shared inputs of a store-path build. Validated by the caller.
@@ -360,17 +423,9 @@ impl StorePlan {
             return Err(Invalid(format!("output {STORE}{out} is also an input")));
         }
         check_references(drv, |name| name == out || closure.contains_key(name))?;
-        let roots: Vec<_> = closure.values().map(|o| o.path.clone()).collect();
         let mut sandbox_paths = Vec::new();
         for (target, source) in context.sandbox_paths {
-            let (name, suffix) = split_source(source)?;
-            let mut host = closure[name].path.clone();
-            if !suffix.is_empty() {
-                host.push(suffix);
-            }
-            let host = paths::resolve(&host, &roots)
-                .map_err(|_| Invalid(format!("unresolvable sandbox path source {source}")))?;
-            sandbox_paths.push((target.clone(), host));
+            sandbox_paths.push((target.clone(), resolve(source, &closure)?));
         }
 
         let identities: Vec<_> = closure
@@ -511,6 +566,7 @@ impl StorePlan {
         fs::rename(store.join(&self.output), &path)
             .map_err(|_| BuildError::Output(self.directory.join(&self.output)))?;
         fs::remove_dir(&store)?;
+        output::canonicalize(&path, 0)?;
         let (nar_sha256, references) = self.audit()?;
         Ok(self.finish(nar_sha256, references))
     }
@@ -623,6 +679,70 @@ mod tests {
             "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73"
         );
         assert!(check_nar_hash(&nix32(&[0xff; 32])));
+    }
+
+    fn object(store_path: &str, path: PathBuf, references: &[&str]) -> LocalObject {
+        LocalObject {
+            store_path: store_path.into(),
+            nar_hash: nix32(&[0; 32]),
+            path,
+            references: references.iter().map(|r| (*r).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn sandbox_sources_follow_store_links_inside_the_closure() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-wrapper";
+        let b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-busybox";
+        fs::create_dir_all(root.join("a/bin")).unwrap();
+        fs::create_dir_all(root.join("b/bin")).unwrap();
+        fs::write(root.join("b/bin/busybox"), "").unwrap();
+        symlink(format!("{b}/bin/busybox"), root.join("a/bin/sh")).unwrap();
+        // The extracted store's relative form for a dependency link.
+        symlink(
+            "../bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-busybox/bin",
+            root.join("a/tools"),
+        )
+        .unwrap();
+        symlink("/etc/passwd", root.join("a/bin/host")).unwrap();
+        symlink(
+            "/nix/store/cccccccccccccccccccccccccccccccc-x/y",
+            root.join("a/bin/other"),
+        )
+        .unwrap();
+        let pool = Pool::new(&[
+            object(a, root.join("a"), &[b]),
+            object(b, root.join("b"), &[]),
+            // Unused objects are never inspected.
+            object(
+                "/nix/store/dddddddddddddddddddddddddddddddd-gone",
+                root.join("gone"),
+                &[],
+            ),
+        ])
+        .unwrap();
+        let closure = pool.closure([&a[11..]]).unwrap();
+        let busybox = root.join("b/bin/busybox");
+        assert_eq!(resolve(&format!("{a}/bin/sh"), &closure).unwrap(), busybox);
+        assert_eq!(
+            resolve(&format!("{a}/tools/busybox"), &closure).unwrap(),
+            busybox
+        );
+        assert_eq!(resolve(a, &closure).unwrap(), root.join("a"));
+        for source in ["bin/host", "bin/other", "bin/missing", "../.."] {
+            assert!(
+                resolve(&format!("{a}/{source}"), &closure).is_err(),
+                "{source}"
+            );
+        }
+        assert!(
+            pool.closure(["dddddddddddddddddddddddddddddddd-gone"])
+                .is_err()
+        );
+        assert!(pool.closure(["eeeeeeee"]).is_err());
     }
 
     #[test]

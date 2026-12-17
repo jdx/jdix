@@ -13,9 +13,9 @@ Only run code you trust. The caller remains responsible for time and resource li
 
 Describe the inputs with `StoreInputs`:
 
-- `objects`: every verified object a build may need, as `LocalObject { store_path, nar_hash, path, references }`. Use the objects installed by `mise_pkg_store::Client::install`, with the NAR hash and references from their signed metadata. `path` is the unrelocated object root. For a file object in mise-pkg-store, that is `<store>/<hash>-<name>/file`. Supply the complete reference closure of everything you bind. Extra objects are ignored.
+- `objects`: every verified object a build may need, as `LocalObject { store_path, nar_hash, path, references }`. Use the objects installed by `mise_pkg_store::Client::install`, with the NAR hash and references from their signed metadata. `path` is the unrelocated object root. For a file object in mise-pkg-store, that is `<store>/<hash>-<name>/file`. Supply the complete reference closure of everything you bind. Extra objects are ignored, and their private trees are only checked when a build mounts them.
 - `bindings`: the original store path of each direct input edge. The derivation does not contain this mapping, so the caller must authenticate it.
-- `sandbox_paths`: extra read-only mounts outside the store, like Nix's `sandbox-paths`. Stdenv builds need `/bin/sh`, for example `"/bin/sh" => "/nix/store/<hash>-busybox/bin/busybox"`. The object's closure is mounted as well. Paths under `/nix`, `/build`, `/proc`, `/dev` and `/etc` are reserved.
+- `sandbox_paths`: extra read-only mounts outside the store, like Nix's `sandbox-paths`. A source is resolved as the builder would see it, following store links only inside the mounted closure. Stdenv builds need `/bin/sh`, for example `"/bin/sh" => "/nix/store/<hash>-busybox/bin/busybox"`. The object's closure is mounted as well. Paths under `/nix`, `/build`, `/proc`, `/dev` and `/etc` are reserved.
 
 ```rust
 use mise_pkg_nix_build::{BuildCache, BuildGraph, StoreInputs, StorePlan};
@@ -38,13 +38,13 @@ The builder runs in new namespaces with no network. It sees:
 - private `/proc` and `/dev`, `/etc/passwd`, `/etc/group` and `/etc/hosts` with a `nixbld` user (uid 1000, gid 100), and the host name `localhost`;
 - `HOME=/homeless-shelter`, `PATH=/path-not-set`, `NIX_STORE=/nix/store`, `NIX_BUILD_CORES=1`, `NIX_LOG_FD=2`, `TERM=xterm-256color`, the derivation's variables (including `out` at its `/nix/store` path), and `NIX_BUILD_TOP`, `TMPDIR`, `TEMPDIR`, `TMP`, `TEMP` and `PWD` set to `/build`.
 
-No host directories, host shell or system Nix are mounted. After a successful build the executor removes `/build`, checks that the builder wrote nothing else into `/nix/store`, and moves the output to `<builds>/<recipe ID>/<hash>-<name>`. It then serializes the output as a NAR and scans it for the hash parts of the mounted closure and the output itself, as Nix does. These are the output's references. A complete reference to any other store path, a special file or a link outside the output and its closure fails the build. The returned `StoreOutput` holds the output as a `LocalObject` with its NAR hash and references, and its runtime closure: the output first, then every object reachable from its references.
+No host directories, host shell or system Nix are mounted. After a successful build the executor removes `/build`, checks that the builder wrote nothing else into `/nix/store`, and moves the output to `<builds>/<recipe ID>/<hash>-<name>`. Like Nix, it makes regular files read-only, executable exactly when the owner could execute them (modes 0444 and 0555). It then serializes the output as a NAR and scans it for the hash parts of the mounted closure and the output itself, as Nix does. These are the output's references. A complete `/nix/store/<hash>-<name>` reference must name a mounted object or the output exactly. Any other reference, a special file, a non-canonical file mode or a link outside the output and its closure fails the build. Links may point into the closure absolutely, or relatively with exactly enough `..` components to reach the store, as relocation accepts. The returned `StoreOutput` holds the output as a `LocalObject` with its NAR hash and references, and its runtime closure: the output first, then every object reachable from its references.
 
 `StoreOutput::relocate(output, prefix)` passes that runtime closure to `mise_pkg_relocate::relocate_trees`, with the same rules as cached installs. The first object in the report is the build output. Inputs that the output does not reference, such as the builder script, are not copied.
 
 ### Local graphs
 
-`BuildGraph::from_json` takes a trusted v4 JSON document containing the root and exactly the derivations to build locally. Use the bare `.drv` key for the root. Bind each external output and source once. `graph.order()` lists each local derivation once, dependencies first. A node mounts the closure of its direct inputs. For a local dependency, that closure follows the references found in its output. A change on one branch leaves independent siblings reusable.
+`BuildGraph::from_json` takes a trusted v4 JSON document containing the root and exactly the derivations to build locally. Use the bare `.drv` key for the root. Bind each external output and source once. Planning checks each derivation's literal store references. For a node with local inputs, references that those outputs could supply are checked once they are built. `graph.order()` lists each local derivation once, dependencies first. A node mounts the closure of its direct inputs. For a local dependency, that closure follows the references found in its output. A change on one branch leaves independent siblings reusable.
 
 Keep the build directory exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `BuildCache` between builds in that directory. The executor audits each cached output again, including its NAR hash, before reuse. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
 
@@ -84,7 +84,7 @@ Docker's default seccomp and AppArmor profiles, along with its masked `/proc` pa
 docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
 ```
 
-`--privileged` also works. Each option weakens the container's isolation from its host. The check passes with no diagnosis on a host without `/usr/bin/true` or `/bin/true`, and the build still fails closed. To check a host by hand:
+`--privileged` also works. Each option weakens the container's isolation from its host. On a host without `/usr/bin/true` or `/bin/true` the check only confirms that Bubblewrap can be launched. It does not remember that result, and the build still fails closed. To check a host by hand:
 
 ```sh
 cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture
