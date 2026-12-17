@@ -305,3 +305,24 @@ fn builds_missing_outputs_and_relocates_the_requested_one() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn captures_the_requested_build_output_without_relocating_sibling_references() {
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate_multi(&mut cache, &shell, &[BUSYBOX, STDENV, SCRIPT2, LIB]);
+    let closure = multi_closure(&["dev", "out"]);
+    let dirs = Dirs::new();
+    let plan = plan_multi(&closure, Some("doc"), &cache, &dirs).unwrap();
+    let snapshot = plan
+        .execute_directory_trusted(&mut BuildCache::default(), no_upstream)
+        .unwrap();
+    assert_eq!(plan.store_path(), APP_DOC);
+    let source = snapshot.index().unwrap();
+    assert_eq!(
+        source.file("README").unwrap(),
+        format!("docs for {APP}\n").as_bytes()
+    );
+    assert!(source.file("share/x.h").is_err());
+}

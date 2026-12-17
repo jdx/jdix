@@ -1,10 +1,8 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_name};
-use crate::derivation::{Download, FixedSource, fetch_input, supplied_nar_hash};
-use crate::{
-    BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, PublicGoProxy, StoreInputs,
-};
+use crate::derivation::{Download, fetch_input, supplied_nar_hash};
+use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::{Client, InstalledSource, derivation::FixedHash, source::LargeSource};
@@ -15,6 +13,7 @@ use std::io::{self, Cursor, Read};
 use std::path::Path;
 
 mod develop;
+mod execute;
 #[cfg(target_os = "linux")]
 mod program;
 mod receipt;
@@ -93,7 +92,7 @@ pub struct CachedOutput {
 }
 
 /// A fixed output downloaded and checked against its pinned hash, by this
-/// execution or an earlier one that shared the [BuildCache].
+/// execution or an earlier one that shared the [crate::BuildCache].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(
     target_os = "linux",
@@ -151,7 +150,7 @@ pub struct ClosureReport {
     /// The origin of every relocated object, by original store path.
     pub origins: BTreeMap<String, Origin>,
     /// Every derivation output installed from the cache: those planned, then
-    /// any planned fetch that reused a [BuildCache] receipt from a binary cache.
+    /// any planned fetch that reused a [crate::BuildCache] receipt from a binary cache.
     pub cached: Vec<CachedOutput>,
     /// Every planned fetch whose bytes were downloaded, before its consumers.
     pub fetched: Vec<FetchedOutput>,
@@ -644,81 +643,6 @@ impl ClosurePlan {
     /// closures, sources of local builds and the sandbox shell.
     pub fn objects(&self) -> impl Iterator<Item = &LocalObject> {
         self.objects.values()
-    }
-
-    /// Fetch and build the uncached derivations with
-    /// [BuildGraph::execute_trusted_with_fetcher], then relocate the requested
-    /// package output and its runtime closure into `prefix` with
-    /// [crate::StoreOutput::relocate]. `output` and `prefix` follow
-    /// [mise_pkg_relocate::relocate]. The same trust requirements apply.
-    /// Publish only after success.
-    ///
-    /// `upstream` downloads the sources of [Self::fetches], as for
-    /// [Fetcher::new]. Planning already found them missing from the binary
-    /// cache, so it is not asked again. A download that does not match the
-    /// pinned hash fails before any consumer is built.
-    pub fn execute_trusted<R: Read>(
-        &self,
-        cache: &mut BuildCache,
-        upstream: impl FnMut(&str) -> io::Result<R>,
-        output: &Path,
-        prefix: &Path,
-    ) -> Result<ClosureReport, BuildError> {
-        let mut cached = self.cached.clone();
-        let mut fetched = Vec::new();
-        let mut built = Vec::new();
-        let closure = match &self.graph {
-            Some(graph) => {
-                let mut fetcher = Fetcher::new(upstream);
-                if let Some(proxy) = &self.public_go_proxy {
-                    fetcher = fetcher.with_public_go_proxy(proxy);
-                }
-                let mut nodes = graph.execute_each_trusted(cache, Some(&mut fetcher))?;
-                for (name, outputs, source) in &nodes {
-                    for (output, node) in outputs {
-                        let drv = format!("{STORE}{name}");
-                        let store_path = node.object.store_path.clone();
-                        // Report where the bytes came from, not what was
-                        // planned: a shared BuildCache can hold a receipt
-                        // from a binary cache.
-                        match source {
-                            Some(FixedSource::Download) => {
-                                fetched.push(FetchedOutput {
-                                    drv,
-                                    store_path,
-                                    nar_hash: node.object.nar_hash.clone(),
-                                });
-                                continue;
-                            }
-                            Some(FixedSource::Cache) => {
-                                cached.push(CachedOutput {
-                                    drv,
-                                    output: output.clone(),
-                                    store_path,
-                                });
-                                continue;
-                            }
-                            None => {}
-                        }
-                        built.push(LocalBuild {
-                            drv,
-                            output: output.clone(),
-                            store_path,
-                            recipe_id: node.recipe_id.clone(),
-                            nar_hash: node.object.nar_hash.clone(),
-                        });
-                    }
-                }
-                let (_, mut root, _) = nodes.pop().expect("a graph contains its root");
-                match root.remove(&self.output) {
-                    Some(output) => output.runtime_closure,
-                    // Only an output the cache had is missing.
-                    None => self.runtime_closure()?,
-                }
-            }
-            None => self.runtime_closure()?,
-        };
-        self.relocate(&closure, cached, fetched, built, output, prefix)
     }
 
     fn relocate(
