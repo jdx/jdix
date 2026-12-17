@@ -138,6 +138,7 @@ impl<'a> Eval<'a> {
                 "fromJSON" => Primitive::FromJson,
                 "fromTOML" => Primitive::FromToml,
                 "splitVersion" => Primitive::SplitVersion,
+                "lessThan" => Primitive::LessThan(None),
                 "compareVersions" => Primitive::CompareVersions(None),
                 "floor" => Primitive::Floor,
                 "ceil" => Primitive::Ceil,

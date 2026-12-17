@@ -14,7 +14,7 @@ mod values;
 mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
-use crate::parse::{Comparison, Expr, Param};
+use crate::parse::{Comparison, Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
@@ -97,6 +97,7 @@ enum Head<'a> {
 
 struct Eval<'a> {
     heap: Vec<Thunk<'a>>,
+    order: &'a IdentifierOrder,
     budget: usize,
     planning: bool,
     target: Option<crate::CompatibilityTarget>,
@@ -113,14 +114,15 @@ fn float_sum<'a>(x: f64, y: f64) -> Result<Head<'a>> {
 }
 
 pub(crate) fn run(
-    expr: &Expr,
+    source: &str,
     inputs: Option<&BTreeMap<String, Value>>,
     path: &[&str],
     target: Option<crate::CompatibilityTarget>,
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, false, None)?;
+    let (expr, order) = crate::parse::parse(source)?;
+    let (mut eval, globals) = Eval::new(&expr, &order, false, None)?;
     eval.target = target;
-    let mut head = eval.evaluate(expr, &globals, 0)?;
+    let mut head = eval.evaluate(&expr, &globals, 0)?;
     if let Some(inputs) = inputs {
         let outputs = eval.select(head, "outputs", 0)?;
         let args = eval.input_set(inputs, 0)?;
@@ -139,7 +141,7 @@ pub(crate) fn archive(
     bundle: &Bundle<'_>,
     target: crate::CompatibilityTarget,
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, false, Some(bundle))?;
+    let (mut eval, globals) = Eval::new(expr, bundle.order(), false, Some(bundle))?;
     eval.target = Some(target);
     let head = eval.evaluate(expr, &globals, 0)?;
     eval.materialize(head, &mut Vec::new())
@@ -147,11 +149,12 @@ pub(crate) fn archive(
 
 pub(crate) fn package(
     expr: &Expr,
+    order: &IdentifierOrder,
     bundle: Option<&Bundle<'_>>,
     system: &str,
     name: &str,
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, true, bundle)?;
+    let (mut eval, globals) = Eval::new(expr, order, true, bundle)?;
     let root = eval.evaluate(expr, &globals, 0)?;
     let outputs = eval.select(root, "outputs", 0)?;
     // The outputs function receives its own result lazily. Demanding self
@@ -174,10 +177,16 @@ pub(crate) fn package(
 }
 
 impl<'a> Eval<'a> {
-    fn new(expr: &Expr, planning: bool, bundle: Option<&'a Bundle<'a>>) -> Result<(Self, Env<'a>)> {
+    fn new(
+        expr: &Expr,
+        order: &'a IdentifierOrder,
+        planning: bool,
+        bundle: Option<&'a Bundle<'a>>,
+    ) -> Result<(Self, Env<'a>)> {
         // Globals are lexical bindings too. They take precedence over with.
         let mut eval = Self {
             heap: Vec::new(),
+            order,
             budget: 8 * 1024 * 1024,
             planning,
             target: None,
@@ -414,15 +423,12 @@ impl<'a> Eval<'a> {
                 left,
                 right,
                 comparison,
-                order,
             } => {
                 let lhs = self.evaluate(left, env, depth + 1)?;
                 let rhs = self.evaluate(right, env, depth + 1)?;
                 let result = match comparison {
-                    Comparison::Equal | Comparison::NotEqual => {
-                        self.equal(lhs, rhs, depth, order)?
-                    }
-                    Comparison::Less | Comparison::NotLess => self.less(lhs, rhs, depth, order)?,
+                    Comparison::Equal | Comparison::NotEqual => self.equal(lhs, rhs, depth)?,
+                    Comparison::Less | Comparison::NotLess => self.less(lhs, rhs, depth)?,
                 };
                 Ok(Head::Bool(
                     result != matches!(comparison, Comparison::NotEqual | Comparison::NotLess),

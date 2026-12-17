@@ -10,6 +10,7 @@ pub(super) enum Primitive {
     GetEnv,
     SplitVersion,
     CompareVersions(Option<Id>),
+    LessThan(Option<Id>),
     Abort,
     Floor,
     Ceil,
@@ -74,6 +75,12 @@ impl<'a> Eval<'a> {
             }
             Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
+            Primitive::LessThan(None) => Ok(Head::Primitive(Primitive::LessThan(Some(arg)))),
+            Primitive::LessThan(Some(left)) => {
+                let lhs = self.force(left, depth)?;
+                let rhs = self.force(arg, depth)?;
+                Ok(Head::Bool(self.less(lhs, rhs, depth)?))
+            }
             Primitive::CompareVersions(None) => {
                 Ok(Head::Primitive(Primitive::CompareVersions(Some(arg))))
             }

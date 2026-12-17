@@ -58,3 +58,42 @@ fn list_ordering_skips_equal_prefixes_and_unused_suffixes() {
     );
     assert_eq!(evaluate(&expr), Err(Error::Limit));
 }
+
+#[test]
+fn less_than_is_curried_and_forces_only_the_demanded_prefix() {
+    for expr in [
+        r#"builtins.isFunction (builtins.lessThan (throw "unused"))"#,
+        r#"map (builtins.lessThan 2) [1 2 3] == [false false true]"#,
+        r#"with builtins; lessThan "ε" "π""#,
+        r#"builtins.lessThan [null {} 1 (throw "unused")] [null {} 2]"#,
+        r#"builtins.lessThan 1 (builtins.fromJSON "1.5")"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    assert_eq!(
+        evaluate(r#"builtins.lessThan (throw "first") (throw "second")"#),
+        Err(Error::Throw("first".into()))
+    );
+    for operands in ["true false", "[false] [true]", r#"1 "2""#, "{} {}"] {
+        assert!(matches!(
+            evaluate(&format!("builtins.lessThan {operands}")),
+            Err(Error::Type(_))
+        ));
+    }
+    let expr = format!(
+        r#"let a = "{}"; in builtins.all (_: builtins.lessThan a a == false) (builtins.genList (x: x) 100)"#,
+        "x".repeat(100_000)
+    );
+    assert_eq!(evaluate(&expr), Err(Error::Limit));
+}
+
+#[test]
+fn dynamic_less_than_uses_source_order_for_list_prefix_equality() {
+    let expr = r#"builtins.${"less" + "Than"} [{ zulu = 1; alpha = throw "early"; }] [{ alpha = 0; zulu = 2; }]"#;
+    // With zulu first, the unequal sets are incomparable before alpha is forced.
+    assert!(matches!(evaluate(expr), Err(Error::Type(_))));
+    assert_eq!(
+        evaluate(&format!("let alpha = 0; in {expr}")),
+        Err(Error::Throw("early".into()))
+    );
+}

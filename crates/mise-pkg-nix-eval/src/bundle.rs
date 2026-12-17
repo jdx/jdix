@@ -129,6 +129,10 @@ impl<'a> Bundle<'a> {
             .ok_or_else(|| Error::MissingSource(path.to_owned()))
     }
 
+    pub(crate) fn order(&self) -> &parse::IdentifierOrder {
+        &self.state.order
+    }
+
     pub(crate) fn root(&self) -> Result<&Expr> {
         self.load(ROOT_TREE, ROOT).map(|(_, expr)| expr)
     }

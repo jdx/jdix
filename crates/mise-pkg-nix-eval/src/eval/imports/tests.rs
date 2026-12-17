@@ -13,7 +13,7 @@ fn paired(app: &Files, dep: &Files) -> Result<Value> {
     let mut bundle = Bundle::new(app)?;
     let child = bundle.add_tree(dep, true)?;
     let root = bundle.root()?;
-    let (mut eval, globals) = Eval::new(root, false, Some(&bundle))?;
+    let (mut eval, globals) = Eval::new(root, bundle.order(), false, Some(&bundle))?;
 
     let child_id = eval.module(child, ROOT)?;
     let child = eval.force(child_id, 0)?;

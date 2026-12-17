@@ -7,6 +7,7 @@
 //! boolean operators (`!`, `&&`, `||`, `->`), numeric/string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
 //! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings and lists.
+//! `builtins.lessThan` is the curried form of `<`.
 //! Paths remain opaque to ordering. List comparison stops at the first unequal pair.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
@@ -205,8 +206,7 @@ type Result<T> = std::result::Result<T, Error>;
 /// assert_eq!(evaluate("let id = x: x; in id { n = 42; }.n"), Ok(Value::Int(42)));
 /// ```
 pub fn evaluate(source: &str) -> Result<Value> {
-    let expr = parse::parse(source)?;
-    eval::run(&expr, None, &[], None)
+    eval::run(source, None, &[], None)
 }
 
 /// An explicit target for pure expressions that probe the evaluator.
@@ -240,8 +240,7 @@ impl CompatibilityTarget {
     /// Evaluate plain data with an explicit language target. [evaluate] and
     /// package planning leave these target-specific queries unsupported.
     pub fn evaluate(self, source: &str) -> Result<Value> {
-        let expr = parse::parse(source)?;
-        eval::run(&expr, None, &[], Some(self))
+        eval::run(source, None, &[], Some(self))
     }
 }
 
@@ -267,6 +266,5 @@ pub fn evaluate_output(
     inputs: &BTreeMap<String, Value>,
     path: &[&str],
 ) -> Result<Value> {
-    let expr = parse::parse(source)?;
-    eval::run(&expr, Some(inputs), path, None)
+    eval::run(source, Some(inputs), path, None)
 }

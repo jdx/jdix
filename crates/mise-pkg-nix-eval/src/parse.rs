@@ -70,7 +70,6 @@ pub(crate) enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
         comparison: Comparison,
-        order: Rc<IdentifierOrder>,
     },
     Lambda(Param, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
@@ -107,20 +106,21 @@ impl IdentifierOrder {
 
 pub(crate) struct ParseState {
     remaining: Cell<usize>,
-    order: Rc<IdentifierOrder>,
+    pub(crate) order: IdentifierOrder,
 }
 
 impl ParseState {
     pub(crate) fn new() -> Self {
         Self {
             remaining: Cell::new(MAX_TOKENS),
-            order: Rc::default(),
+            order: IdentifierOrder::default(),
         }
     }
 }
 
-pub(crate) fn parse(source: &str) -> Result<Expr> {
-    parse_file(source, None, &ParseState::new())
+pub(crate) fn parse(source: &str) -> Result<(Expr, IdentifierOrder)> {
+    let state = ParseState::new();
+    Ok((parse_file(source, None, &state)?, state.order))
 }
 
 pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseState) -> Result<Expr> {
@@ -132,20 +132,13 @@ pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseStat
     state
         .remaining
         .set(state.remaining.get() - (tokens.len() - 1));
-    // A set comparison may stop before forcing later fields. Even a file
-    // without comparisons can establish identifier order for another file.
-    // Record names in parse order, never in the order of the source map.
-    if origin.is_some()
-        || tokens
-            .iter()
-            .any(|t| matches!(t.text, "==" | "!=" | "<" | "<=" | ">" | ">="))
-    {
-        state.order.record(&tokens);
-    }
+    // Set equality can be reached through a dynamically selected
+    // lessThan even without an operator in the source. Record identifier
+    // order across all demanded files, never in source map order.
+    state.order.record(&tokens);
     let mut parser = Parser {
         tokens: &tokens,
         origin: origin.map(Rc::new),
-        order: state.order.clone(),
     };
     let expr = parser.expression(0)?;
     parser.expect("", "end of expression")?;
@@ -154,7 +147,6 @@ pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseStat
 
 struct Parser<'a> {
     origin: Option<Rc<Origin>>,
-    order: Rc<IdentifierOrder>,
     tokens: &'a [Token<'a>],
 }
 
@@ -287,7 +279,7 @@ impl<'a> Parser<'a> {
         };
         self.take();
         let right = self.ordering(depth)?;
-        Ok(self.compare(left, right, comparison))
+        Ok(Self::compare(left, right, comparison))
     }
 
     fn ordering(&mut self, depth: usize) -> Result<Expr> {
@@ -302,18 +294,17 @@ impl<'a> Parser<'a> {
         let right = self.update(depth)?;
         // The reversal also determines which operand Nix forces first.
         Ok(if matches!(op, ">" | "<=") {
-            self.compare(right, left, comparison)
+            Self::compare(right, left, comparison)
         } else {
-            self.compare(left, right, comparison)
+            Self::compare(left, right, comparison)
         })
     }
 
-    fn compare(&self, left: Expr, right: Expr, comparison: Comparison) -> Expr {
+    fn compare(left: Expr, right: Expr, comparison: Comparison) -> Expr {
         Expr::Compare {
             left: Box::new(left),
             right: Box::new(right),
             comparison,
-            order: self.order.clone(),
         }
     }
 
