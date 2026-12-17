@@ -20,10 +20,11 @@ pub struct PackagePlan {
 ///
 /// Accepts a [version 7 lock](https://nix.dev/manual/nix/2.35/command-ref/new-cli/nix3-flake.html)
 /// with only an empty `root` node. The lock does not pin the root source itself.
-/// The caller owns the source identity. The outputs function can refer to
-/// `self.packages`, for example to alias `self.packages.x86_64-linux.tool`
-/// as the default package. No other `self` fields are exposed. Even testing
-/// for source metadata or using a fallback for it is unsupported.
+/// The caller owns the source identity. `self.outputs` refers to the lazy set
+/// returned by the outputs function. `self.outputs.packages` and `self.packages`
+/// select the same field, so either can alias a named package as the default.
+/// The root exposes no other fields. Even testing for source metadata or
+/// using a fallback for it is unsupported.
 /// External inputs and derivation attributes beyond name, system, builder
 /// and args are unsupported. Argument list items may be strings, integers,
 /// booleans, null or nested lists of those values. Required attributes remain strings.

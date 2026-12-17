@@ -20,6 +20,20 @@ fn aliases_follow_lexical_bindings_and_preserve_the_selected_recipe() {
     let expected = plan(SOURCE).unwrap();
     for (pattern, target) in [
         ("{ self }", "self.packages.x86_64-linux.tool"),
+        ("{ self }", "self.outputs.packages.x86_64-linux.tool"),
+        ("args", "args.self.outputs.packages.x86_64-linux.tool"),
+        (
+            "{ self }",
+            "let inherit (self) outputs; in outputs.packages.x86_64-linux.tool",
+        ),
+        (
+            "{ self }",
+            r#"(builtins.getAttr "outputs" self).packages.x86_64-linux.tool"#,
+        ),
+        (
+            "{ self }",
+            "({ packages, ... }: packages.x86_64-linux.tool) self.outputs",
+        ),
         (
             "{ self ? throw \"not supplied\" }",
             "self.packages.x86_64-linux.tool",
@@ -59,10 +73,37 @@ fn aliases_follow_lexical_bindings_and_preserve_the_selected_recipe() {
 }
 
 #[test]
+fn outputs_contain_only_declared_fields_and_cannot_shadow_the_root() {
+    let source = alias("{ self }", "self.outputs.packages.x86_64-linux.tool")
+        .replace("in {", r#"in { outputs = throw "unused";"#);
+    assert_eq!(plan(&source), plan(SOURCE));
+
+    let declared = SOURCE.replace("in {", r#"in { outputs = "custom"; rev = "declared";"#);
+    let name = |source: &str, expr| {
+        plan(&source.replace("name = tool", &format!("name = {expr}"))).map(|p| p.name)
+    };
+    assert_eq!(name(&declared, "self.outputs.outputs").unwrap(), "custom");
+    assert_eq!(name(&declared, "self.outputs.rev").unwrap(), "declared");
+    assert!(matches!(
+        name(&declared, "self.rev"),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(
+        name(SOURCE, "toString (builtins.attrNames self.outputs)").unwrap(),
+        "packages"
+    );
+    assert_eq!(
+        name(SOURCE, r#"self.outputs.outputs or "missing""#).unwrap(),
+        "missing"
+    );
+}
+
+#[test]
 fn field_presence_does_not_force_the_packages_field() {
     let source = r#"{
         outputs = { self }: {
-            packages = if self ? packages && builtins.hasAttr "packages" self then {
+            packages = if self ? packages && builtins.hasAttr "packages" self
+                && self ? outputs.packages && builtins.hasAttr "outputs" self then {
                 x86_64-linux = {
                     default = self.packages.x86_64-linux.tool;
                     tool = derivation {
@@ -79,7 +120,7 @@ fn field_presence_does_not_force_the_packages_field() {
 
 #[test]
 fn aliases_still_require_a_root_only_lock_and_valid_selected_recipe() {
-    let source = alias("{ self }", "self.packages.x86_64-linux.tool");
+    let source = alias("{ self }", "self.outputs.packages.x86_64-linux.tool");
     let external = LOCK.replace("{}", r#"{"inputs":{"dep":"other"}}"#);
     assert_eq!(
         plan_locked_package(&source, &external, SYSTEM, "default"),
@@ -107,7 +148,13 @@ fn strict_cycles_fail_and_long_alias_chains_are_bounded() {
     for source in [
         "{ outputs = { self }: if self ? packages then {} else {}; }".into(),
         "{ outputs = { self }: { packages = self.packages; }; }".into(),
+        "{ outputs = { self }: self.outputs; }".into(),
+        "{ outputs = { self }: { packages = self.outputs.packages; }; }".into(),
         alias("{ self }", "self.packages.x86_64-linux.default"),
+        alias("{ self }", "self.outputs.packages.x86_64-linux.other").replace(
+            r#"throw "unselected""#,
+            "self.packages.x86_64-linux.default",
+        ),
         alias("{ self }", "self.packages.x86_64-linux.other").replace(
             r#"throw "unselected""#,
             "self.packages.x86_64-linux.default",
@@ -118,7 +165,7 @@ fn strict_cycles_fail_and_long_alias_chains_are_bounded() {
     let mut chain = "self.packages.x86_64-linux.p0".to_owned();
     for n in 0..150 {
         chain.push_str(&format!(
-            "; packages.x86_64-linux.p{n} = self.packages.x86_64-linux.p{}",
+            "; packages.x86_64-linux.p{n} = self.outputs.packages.x86_64-linux.p{}",
             n + 1
         ));
     }
@@ -133,7 +180,7 @@ fn no_metadata_can_be_assumed_absent_or_converted_to_data() {
         r#"self.outPath or "fallback""#,
         r#"self.sourceInfo.narHash or "fallback""#,
         r#"self.inputs.dep or "fallback""#,
-        r#"self.outputs.packages or "fallback""#,
+        r#"self.outputs.packages.x86_64-linux.absent or self.rev"#,
         r#"if self ? lastModified then "present" else "absent""#,
         r#"if builtins.hasAttr "rev" self then "present" else "absent""#,
         r#"builtins.getAttr "outPath" self"#,
