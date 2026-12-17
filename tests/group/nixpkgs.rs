@@ -1,3 +1,6 @@
+#[path = "tool.rs"]
+mod tool;
+
 use super::{SYSTEM, base64, fresh_root, nar_tokens, private_dir, signed_cache};
 use mise_pkg::group::{Error, Local};
 use mise_pkg::nix::nixpkgs::{LargeSource, Output, install_group, select, select_locked};
@@ -20,6 +23,10 @@ const SOURCE: &str = r#"{ system, ... }: {
 // Each fixture has at most one file below each top-level directory.
 // Entries are supplied in NAR order.
 fn directory(entries: &[(&str, &str)]) -> Vec<u8> {
+    directory_with_mode(entries, false)
+}
+
+fn directory_with_mode(entries: &[(&str, &str)], executable: bool) -> Vec<u8> {
     let mut tokens = vec!["nix-archive-1", "(", "type", "directory"];
     for &(path, contents) in entries {
         let mut depth = 0;
@@ -30,7 +37,11 @@ fn directory(entries: &[(&str, &str)]) -> Vec<u8> {
             tokens.extend(["entry", "(", "name", component, "node", "("]);
             depth += 1;
         }
-        tokens.extend(["type", "regular", "contents", contents]);
+        tokens.extend(["type", "regular"]);
+        if executable {
+            tokens.extend(["executable", ""]);
+        }
+        tokens.extend(["contents", contents]);
         tokens.extend(std::iter::repeat_n(")", 2 * depth));
     }
     tokens.push(")");

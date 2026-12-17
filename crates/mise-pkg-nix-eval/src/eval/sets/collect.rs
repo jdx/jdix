@@ -58,7 +58,8 @@ impl<'a> Eval<'a> {
                     .push(*value);
             }
         }
-        let mut result = Fields::new();
+        self.charge(32 * groups.len())?;
+        let mut result = Fields::with_capacity(groups.len());
         for (name, values) in groups {
             self.charge(128)?;
             let list = self.push(Thunk::Done(Head::List(Rc::new(values))));

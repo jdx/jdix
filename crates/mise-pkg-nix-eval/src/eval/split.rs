@@ -4,7 +4,11 @@ use std::rc::Rc;
 
 enum Delimiter {
     Literal(String),
-    Run(Class),
+    Run {
+        first: Class,
+        rest: Option<Class>,
+        single: Option<u8>,
+    },
 }
 
 impl Delimiter {
@@ -13,15 +17,26 @@ impl Delimiter {
     fn next<'s>(&self, text: &'s str) -> Option<(&'s str, &'s str, &'s str)> {
         let (start, length) = match self {
             Self::Literal(literal) => (text.find(literal)?, literal.len()),
-            Self::Run(class) => {
-                let start = text.bytes().position(|byte| class.contains(byte))?;
-                // An ASCII class either matches all bytes of a non-ASCII
-                // character (negated set) or none, so runs cannot split UTF-8.
-                let length = text[start..]
+            Self::Run {
+                first,
+                rest,
+                single,
+            } => {
+                let start = text
                     .bytes()
-                    .take_while(|&byte| class.contains(byte))
-                    .count();
-                (start, length)
+                    .position(|b| first.contains(b) || *single == Some(b))?;
+                // The single literal can overlap the run. Prefer the longest
+                // match at the first position, independent of branch order.
+                let suffix = if first.contains(text.as_bytes()[start]) {
+                    let rest = rest.as_ref().unwrap_or(first);
+                    text.as_bytes()[start + 1..]
+                        .iter()
+                        .take_while(|&&b| rest.contains(b))
+                        .count()
+                } else {
+                    0
+                };
+                (start, 1 + suffix)
             }
         };
         let (field, rest) = text.split_at(start);
@@ -30,21 +45,57 @@ impl Delimiter {
     }
 }
 
+const META: &str = r"\[{()^$?*+|.";
+
+// A nonempty class run ([a]+ or [a][b]*) can have one single-byte
+// alternative on either side. This keeps each search linear in its input.
+fn run(body: &str) -> Option<Delimiter> {
+    if !body.is_ascii() || body.contains('\0') || body.len() > 1024 {
+        return None;
+    }
+    let literal = |b: &u8| !META.contains(*b as char);
+    let mut bytes = body.bytes().peekable();
+    let single = if bytes.peek() != Some(&b'[') {
+        let byte = bytes.next().filter(literal)?;
+        bytes.next_if_eq(&b'|')?;
+        Some(byte)
+    } else {
+        None
+    };
+    bytes.next_if_eq(&b'[')?;
+    let first = Class::parse(&mut bytes)?;
+    let rest = match bytes.next()? {
+        b'+' => None,
+        b'[' => {
+            let rest = Class::parse(&mut bytes)?;
+            // An ASCII class matches all high bytes or none. If the first
+            // class can start a UTF-8 character, also consume its tail.
+            if first.contains(128) && !rest.contains(128) {
+                return None;
+            }
+            bytes.next_if_eq(&b'*')?;
+            Some(rest)
+        }
+        _ => return None,
+    };
+    let single = if single.is_none() && bytes.next_if_eq(&b'|').is_some() {
+        Some(bytes.next().filter(literal)?)
+    } else {
+        single
+    };
+    bytes.next().is_none().then_some(Delimiter::Run {
+        first,
+        rest,
+        single,
+    })
+}
+
 fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
-    const META: &str = r"\[{()^$?*+|.";
     let unsupported = Error::Unsupported("split regular expression");
     let group = pattern.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
     let body = group.unwrap_or(pattern);
-    if let Some(bracket) = body.strip_prefix('[') {
-        if !body.is_ascii() || body.contains('\0') || body.len() > 1024 {
-            return Err(unsupported);
-        }
-        let mut bytes = bracket.bytes().peekable();
-        let class = Class::parse(&mut bytes).ok_or(unsupported.clone())?;
-        if bytes.next() != Some(b'+') || bytes.next().is_some() {
-            return Err(unsupported);
-        }
-        return Ok((Delimiter::Run(class), group.is_some()));
+    if let Some(run) = run(body) {
+        return Ok((run, group.is_some()));
     }
     let mut chars = body.chars();
     let mut literal = String::new();
