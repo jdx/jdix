@@ -309,6 +309,17 @@ fn resolve(source: &str, closure: &BTreeMap<String, LocalObject>) -> Result<Path
     let mut logical: Vec<String> = Vec::new();
     let mut links = 0;
     while let Some(part) = pending.pop() {
+        // As in the kernel, any further component, even `.`, `..` or an
+        // empty one, requires the path so far to be a directory. Symlinks
+        // never remain in `logical`.
+        if !logical.is_empty()
+            && !host(&logical)
+                .symlink_metadata()
+                .map_err(|_| fail())?
+                .is_dir()
+        {
+            return Err(fail());
+        }
         match part.as_str() {
             "" | "." => {}
             ".." => {
@@ -732,7 +743,19 @@ mod tests {
             busybox
         );
         assert_eq!(resolve(a, &closure).unwrap(), root.join("a"));
-        for source in ["bin/host", "bin/other", "bin/missing", "../.."] {
+        fs::write(root.join("a/regular"), "").unwrap();
+        symlink("regular/../bin", root.join("a/through-file")).unwrap();
+        symlink("regular/.", root.join("a/file-dot")).unwrap();
+        for source in [
+            "bin/host",
+            "bin/other",
+            "bin/missing",
+            "../..",
+            "through-file/sh",
+            "file-dot",
+            "regular/",
+            "regular/../bin/sh",
+        ] {
             assert!(
                 resolve(&format!("{a}/{source}"), &closure).is_err(),
                 "{source}"

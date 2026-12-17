@@ -36,10 +36,13 @@ pub fn check_private(path: &Path) -> io::Result<()> {
 
 // A node's digest commits to its type and payload. Directories contain a
 // sorted sequence of length-prefixed raw names and fixed-width child digests.
+// `source` is the object's declared store path, independent of where its
+// unrelocated tree happens to be.
 pub fn copy(
     input: &Path,
     output: &Path,
     paths: &Paths,
+    source: &str,
     report: &mut Report,
     depth: usize,
 ) -> io::Result<[u8; 32]> {
@@ -63,6 +66,7 @@ pub fn copy(
                 &input.join(&name),
                 &output.join(&name),
                 paths,
+                source,
                 report,
                 depth + 1,
             )?;
@@ -89,7 +93,7 @@ pub fn copy(
         }
         let mut data = fs::read(input)?;
         let sign = if !executable && depth == 4 && crate::terminfo::candidate(input, &data) {
-            crate::terminfo::rewrite(input, &mut data, paths).map(|()| {
+            crate::terminfo::rewrite(input, &mut data, paths, source).map(|()| {
                 report.terminfo_files_changed += 1;
                 false
             })
