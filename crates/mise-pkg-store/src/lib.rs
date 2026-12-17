@@ -26,6 +26,7 @@
 //! ```
 
 pub mod gc;
+pub mod identity;
 mod metadata;
 mod nar;
 pub mod source;
