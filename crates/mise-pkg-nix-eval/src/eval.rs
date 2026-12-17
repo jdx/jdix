@@ -141,9 +141,10 @@ enum Head<'a> {
     String(Plain),
     ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
-    // Lexical archive root or one of its parents. No tree ID or file access.
+    // Ancestors are inert. A verified closure may remember which typed
+    // archive root we ascended from, solely to return to that same root.
     #[cfg(feature = "verified-sources")]
-    ArchiveAncestor(&'a str),
+    ArchiveAncestor(&'a str, Option<Rc<SourcePath>>),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,

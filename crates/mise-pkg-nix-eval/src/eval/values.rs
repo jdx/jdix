@@ -133,7 +133,7 @@ impl<'a> Eval<'a> {
             }
             Head::FlakeSelf(_) => Err(Error::Unsupported("flake self in plain data")),
             #[cfg(feature = "verified-sources")]
-            Head::ArchiveAncestor(_) => Err(Error::Unsupported("path in plain data")),
+            Head::ArchiveAncestor(..) => Err(Error::Unsupported("path in plain data")),
             Head::Path(_) | Head::Raw(..) | Head::RawPath(..) => {
                 Err(Error::Unsupported("path in plain data"))
             }
