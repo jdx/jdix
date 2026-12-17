@@ -49,7 +49,7 @@ Each snapshot lasts seven days. The publisher reserves a sequence on the
 `codex/index-journal` branch before signing. It records the verified candidate
 before uploading, checks immutable objects through HTTPS, then conditionally
 replaces the channel pointer and confirms the write. The journal stores only
-public checkpoints. The previous preview remains independent.
+public checkpoints.
 
 If an upload stopped, rerun with `publish`. A pointer matching any outstanding
 candidate completes the interrupted transition. A different pointer or

@@ -151,7 +151,7 @@ distinct from confirmed commits. Without this independent evidence an
 unobserved advance can expire before another writer can verify it.
 
 - Preserve the mirror between runs. A local writer holds `DEST/.publish.lock`.
-  Upload only the named objects under `v1/`. Leave existing preview URLs alone.
+  Upload only the named objects under `v1/`.
   Create the immutable objects first, conditionally on absence. Reuse an
   existing object only after comparing its exact bytes. On any conflict stop.
   Long-lived immutable caching is appropriate for these objects.
