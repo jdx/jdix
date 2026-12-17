@@ -123,6 +123,10 @@ pub struct ResolvedInstallable {
     /// Only present for [Installable::App]. An untrusted logical store path,
     /// with no guarantee that the file exists or is safe to run.
     pub program: Option<String>,
+    /// Untrusted cache suggestions in `nixConfig` across the locked flakes.
+    /// Only recognized setting names are reported, once each in sorted order.
+    /// The values are never applied. Callers may warn about the ignored names.
+    pub ignored_nix_config: Vec<&'static str>,
 }
 
 /// One derivation in a [FlakeClosure].
@@ -243,7 +247,8 @@ pub fn installable_closure(
     Ok(resolve_installable(lock, root, inputs, system, installable)?.closure)
 }
 
-/// Like [installable_closure], also report the program selected for an app.
+/// Like [installable_closure], also report ignored `nixConfig` settings
+/// and the program selected for an app.
 /// The program string must refer to a single known derivation output.
 /// For a package fallback, select `bin/<name>` under the primary output
 /// using `meta.mainProgram`, `pname` or the unversioned derivation name.
@@ -336,9 +341,9 @@ pub fn resolve_installable_at_with_git(
         sources.push(archive);
     }
     let limits = Limits::verified_closure();
-    let found = on_worker(&limits, || {
+    let (found, ignored_nix_config) = on_worker(&limits, || {
         let (bundle, expr) = Bundle::from_archives("null", &sources, &limits)?;
-        locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
+        let ignored = locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, _) = trees[label];
@@ -363,7 +368,7 @@ pub fn resolve_installable_at_with_git(
                 },
             );
         }
-        closure::evaluate(
+        let result = closure::evaluate(
             &bundle,
             &expr,
             &nodes,
@@ -371,7 +376,8 @@ pub fn resolve_installable_at_with_git(
             system,
             installable,
             &limits,
-        )
+        )?;
+        Ok((result, ignored))
     })?;
     let closure = FlakeClosure {
         attribute: found.attribute,
@@ -387,6 +393,7 @@ pub fn resolve_installable_at_with_git(
     Ok(ResolvedInstallable {
         closure,
         program: found.program,
+        ignored_nix_config,
     })
 }
 
