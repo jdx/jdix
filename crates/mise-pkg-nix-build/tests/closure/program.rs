@@ -64,10 +64,30 @@ fn cached_program_rejects_out_of_root_paths_before_fetch() {
 }
 
 #[test]
+fn cached_program_rejects_a_program_link_outside_the_signed_closure() {
+    let dirs = Dirs::new();
+    let mut cache = FakeCache::new();
+    cache.add(
+        OUT,
+        Node::Dir(vec![("bin", Node::Link("/proc/self/fd"))]),
+        &[],
+    );
+    let result = CachedProgram::stage_recorded(
+        OUT,
+        Some(Path::new("bin/0")),
+        &dirs.store,
+        &[&cache.client()],
+        |_, key| cache.fetch(key),
+    );
+    assert!(matches!(result, Err(BuildError::Invalid(_))));
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
 fn cached_program_runs_original_paths_inside_the_sandbox() {
     const DATA: &str = "/nix/store/44444444444444444444444444444444-stdenv/file";
     const DATA_LINK: &str = "/nix/store/55555555555555555555555555555555-src.txt/alias";
+    const ABSOLUTE: &str = "/nix/store/77777777777777777777777777777777-hello/hello";
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let dirs = Dirs::new();
     let mut cache = FakeCache::new();
@@ -87,6 +107,7 @@ fn cached_program_runs_original_paths_inside_the_sandbox() {
         r#"#!{BUSYBOX}/bin/sh
 set -eu
 test "$1" = 'literal $(exit 99)'
+test "${{0##*/}}" = "$2"
 test "$PWD" = /tmp
 test "$HOME" = /tmp
 test -z "${{MISE_PKG_TEST_STATIC_SH+x}}"
@@ -108,19 +129,25 @@ exit 37
         OUT,
         Node::Dir(vec![
             ("hello", Node::File(script.into_bytes(), true)),
+            ("run", Node::Link("hello")),
+            ("absolute", Node::Link(ABSOLUTE)),
             ("resource", Node::Link(DATA_LINK)),
         ]),
-        &[BUSYBOX, SRC],
+        &[BUSYBOX, SRC, OUT],
     );
     let client = cache.client();
-    let exe = Some(Path::new("hello"));
+    let exe = Some(Path::new("run"));
     let (program, receipt) =
         CachedProgram::stage_recorded(OUT, exe, &dirs.store, &[&client], |_, key| cache.fetch(key))
             .unwrap()
             .unwrap();
-    let replayed = receipt.replay(OUT, exe, &dirs.store, &[&client]).unwrap();
-    for program in [program, replayed] {
-        let status = program.status_trusted(&["literal $(exit 99)"]).unwrap();
+    let replayed = receipt
+        .replay(OUT, Some(Path::new("absolute")), &dirs.store, &[&client])
+        .unwrap();
+    for (program, name) in [(program, "run"), (replayed, "absolute")] {
+        let status = program
+            .status_trusted(&["literal $(exit 99)", name])
+            .unwrap();
         assert_eq!(status.code(), Some(37));
     }
     assert_eq!(
