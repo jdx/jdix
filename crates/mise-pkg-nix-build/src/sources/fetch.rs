@@ -88,8 +88,8 @@ impl FetchedSources {
     /// which fits nixpkgs, and each transfer to its NAR limit plus a quarter
     /// and 1 MiB for archive overhead. Across all labels the limits are
     /// 1 GiB of NAR bytes and 400,000 entries. [super::FlakeSources::verify]
-    /// accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
-    /// are accepted.
+    /// accepts only 64 MiB in total. Gzip, xz, zstd and uncompressed tar
+    /// archives are accepted.
     pub fn fetch<R: Read>(
         lock: &str,
         lock_sha256: [u8; 32],

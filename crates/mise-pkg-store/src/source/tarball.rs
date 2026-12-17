@@ -42,7 +42,7 @@ pub struct TarballNar {
     pub top_level: usize,
 }
 
-/// Unpack a gzip, xz or uncompressed tar archive and serialize it as a NAR
+/// Unpack a gzip, xz, zstd or uncompressed tar archive and serialize it as a NAR
 /// the way Nix's tarball fetchers do. Return it only if its SHA-256 matches
 /// the caller-pinned SRI `nar_hash`.
 ///
@@ -186,6 +186,11 @@ pub fn nar_from_files<'a>(
 fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
     Ok(match archive {
         [0x1f, 0x8b, ..] => Box::new(MultiGzDecoder::new(archive)),
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => {
+            let mut decoder = zstd::Decoder::with_buffer(archive)?;
+            decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
+            Box::new(decoder)
+        }
         // Check each block's dictionary before allocating it. 96 MiB covers
         // the 64 MiB dictionary of `xz -9`.
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => {

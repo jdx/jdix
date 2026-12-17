@@ -40,6 +40,9 @@ use ed25519_dalek::VerifyingKey;
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read};
 
+// Restrict both binary substitutions and source downloads to 64 MiB windows.
+const ZSTD_WINDOW_LOG: u32 = 26;
+
 // Per-block decoder memory, including the 64 MiB dictionary of `xz -9`.
 const XZ_MEMORY_KIB: u32 = 96 << 10;
 
