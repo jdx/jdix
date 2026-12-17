@@ -15,7 +15,7 @@ pub(super) struct Dependencies {
     // It is separate from Nix's public path flag. Concatenation keeps it,
     // but getContext and appendContext never recreate it.
     #[cfg(feature = "verified-sources")]
-    pub archive_root: Option<crate::bundle::TreeId>,
+    pub archive_root_copy: bool,
     pub all_outputs: bool,
     pub outputs: BTreeSet<Rc<str>>,
 }
@@ -59,7 +59,7 @@ impl Eval<'_> {
             entry.path |= deps.path;
             #[cfg(feature = "verified-sources")]
             {
-                entry.archive_root = entry.archive_root.or(deps.archive_root);
+                entry.archive_root_copy |= deps.archive_root_copy;
             }
             entry.all_outputs |= deps.all_outputs;
             for name in &deps.outputs {

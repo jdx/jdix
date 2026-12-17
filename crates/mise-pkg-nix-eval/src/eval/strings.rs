@@ -215,12 +215,17 @@ impl<'a> Eval<'a> {
                     ErrorKind::NotFound => Error::MissingSource(path.clone()),
                     _ => Error::InvalidSourcePath,
                 })?;
+                if flake_root {
+                    self.imports
+                        .as_ref()
+                        .ok_or(Error::InvalidSourcePath)?
+                        .bundle
+                        .register_root_copy(tree, &copied)?;
+                }
                 output.text.push_str(&copied);
                 let deps = output.context.entry(copied.into()).or_default();
                 deps.path = true;
-                if path.is_empty() {
-                    deps.archive_root = Some(tree);
-                }
+                deps.archive_root_copy |= path.is_empty();
             }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),

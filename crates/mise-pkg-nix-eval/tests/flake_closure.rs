@@ -181,7 +181,7 @@ fn darwin_sandbox_metadata_matches_nix_2_36() {
 
 #[test]
 fn copying_a_flake_root_keeps_its_store_basename_and_its_verified_contents() {
-    // Nix 2.36.0, offline derivation show on this two-file flake.
+    // Nix 2.36.0, offline derivation show on this three-file flake.
     let flake = r#"{
   outputs = { self }: {
     packages.x86_64-linux.default = derivation {
@@ -193,20 +193,28 @@ fn copying_a_flake_root_keeps_its_store_basename_and_its_verified_contents() {
       src = ./.;
       interpolated = "${./.}";
       message = builtins.readFile "${./.}/data";
+      fromOriginal = import ./where.nix;
+      fromCopy = import "${./.}/where.nix";
+      repeated = builtins.path { path = "${./.}"; };
+      explicit = builtins.path { path = "${./.}"; name = "named"; };
     };
   };
 }
 "#;
-    let files = archive(&[("flake.nix", flake), ("data", "example")]);
+    let files = archive(&[
+        ("flake.nix", flake),
+        ("data", "example"),
+        ("where.nix", "toString ./.\n"),
+    ]);
     let root = LargeSource::verify(&files.nar, &files.hash).unwrap();
     let lock = lock(json!({}), json!({}));
     let plan = flake_closure(&lock, &root, &BTreeMap::new(), SYSTEM, "default").unwrap();
-    let original = "/nix/store/qiyw1pigcspzl7nlhgmjg9pchlnzrj4n-source";
+    let original = "/nix/store/r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source";
     let copied =
-        "/nix/store/grr5w22sj68p38k5jhp2856drbbq8wi1-qiyw1pigcspzl7nlhgmjg9pchlnzrj4n-source";
+        "/nix/store/inqnss4366g60248fskvzqkh9y11jl9b-r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source";
     assert_eq!(
         plan.drv_path,
-        "/nix/store/al4sgqzj0ikrxijc75hbhgczmckbi0vs-root-copy.drv"
+        "/nix/store/dyj526zk07izybfk57p58mgl4jsc0b8p-root-copy.drv"
     );
     let env = &plan.derivations[&plan.drv_path].json["env"];
     assert_eq!(env["original"], original);
@@ -214,6 +222,16 @@ fn copying_a_flake_root_keeps_its_store_basename_and_its_verified_contents() {
     assert_eq!(env["src"], copied);
     assert_eq!(env["interpolated"], copied);
     assert_eq!(env["message"], "example");
+    assert_eq!(env["fromOriginal"], original);
+    assert_eq!(env["fromCopy"], copied);
+    assert_eq!(
+        env["explicit"],
+        "/nix/store/s94s63fhvpnkn9rrrkg7y6q7i2m0rci6-named"
+    );
+    assert_eq!(
+        env["repeated"],
+        "/nix/store/bjnvyz914lfyfi76y0fc0ccsmhvp0imh-inqnss4366g60248fskvzqkh9y11jl9b-r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source"
+    );
     assert!(plan.sources.contains(copied) && plan.sources.contains(original));
 }
 
