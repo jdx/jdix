@@ -19,7 +19,11 @@ pub(super) struct Flake<'a> {
     nar_hash: Option<Id>,
 }
 
-pub(crate) fn graph_package(sources: &Prepared<'_>, system: &str, name: &str) -> Result<Value> {
+pub(crate) fn graph_package<'a>(
+    sources: &'a Prepared<'a>,
+    system: &str,
+    name: &str,
+) -> Result<Value> {
     let (mut eval, _) = Eval::new(
         sources.bundle.root()?,
         sources.bundle.order(),

@@ -7,15 +7,22 @@ use std::rc::Rc;
 // Only the evaluator may introduce derivation output references.
 pub(super) type Context = BTreeMap<Rc<str>, Dependencies>;
 
+#[cfg(feature = "verified-sources")]
+#[derive(Clone)]
+pub(super) enum ArchiveCopy {
+    Root(crate::bundle::TreeId),
+    Subpath(Rc<crate::bundle::SourcePath>),
+}
+
 #[derive(Default)]
 pub(super) struct Dependencies {
     pub path: bool,
-    // Provenance of an evaluator-issued reference to a complete verified
-    // archive: a copy of its typed root path or a locked input's outPath.
+    // Provenance of an evaluator-issued reference to a typed copy or
+    // locked input's outPath.
     // It is separate from Nix's public path flag. Concatenation keeps it,
     // but getContext and appendContext never recreate it.
     #[cfg(feature = "verified-sources")]
-    pub archive_root_copy: bool,
+    pub archive_copy: Option<ArchiveCopy>,
     pub all_outputs: bool,
     pub outputs: BTreeSet<Rc<str>>,
 }
@@ -58,8 +65,8 @@ impl Eval<'_> {
             let entry = dest.entry(path.clone()).or_default();
             entry.path |= deps.path;
             #[cfg(feature = "verified-sources")]
-            {
-                entry.archive_root_copy |= deps.archive_root_copy;
+            if entry.archive_copy.is_none() {
+                entry.archive_copy = deps.archive_copy.clone();
             }
             entry.all_outputs |= deps.all_outputs;
             for name in &deps.outputs {
