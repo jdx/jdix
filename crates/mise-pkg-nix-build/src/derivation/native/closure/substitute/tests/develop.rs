@@ -1,5 +1,7 @@
 use super::*;
-use crate::{DevShellPlan, Installable, derivation::host_system, dev_shell_inputs};
+use crate::{
+    DevShellPlan, DevShellReceipt, Installable, derivation::host_system, dev_shell_inputs,
+};
 
 // Long store names leave room for the macOS temporary directory.
 const SHELL: &str = r#"{
@@ -21,7 +23,7 @@ const SHELL: &str = r#"{
   };
 }"#;
 
-fn stage(setup: &str) -> (Fixture, DevShellPlan) {
+fn stage(setup: &str) -> (Fixture, LocalFlake) {
     let mut fixture = Fixture::new();
     let root = fixture._tmp.path().canonicalize().unwrap();
     let system = host_system();
@@ -69,23 +71,13 @@ fn stage(setup: &str) -> (Fixture, DevShellPlan) {
         boot,
         nar_from_files([("setup", setup.as_bytes(), false)]).unwrap(),
     );
-    let objects = dev_shell_inputs(
-        &shell,
-        &fixture.client,
-        &fixture.store,
-        &BTreeMap::new(),
-        |key| fixture.fetch(key),
-    )
-    .unwrap();
-    assert_eq!(objects.len(), 3);
-    let plan = DevShellPlan::new(&shell, &objects).unwrap();
-    assert_eq!(plan.shell_hook(), Some("exit 77"));
-    (fixture, plan)
+    fixture.closure = shell;
+    (fixture, local)
 }
 
 #[test]
 fn signed_shell_relocates_setup_environment_and_child_in_seatbelt() {
-    let (fixture, plan) = stage(
+    let (fixture, local) = stage(
         r#"
 set -eu
 [[ -z ${shellHook+x} && -z ${USER+x} && $IN_NIX_SHELL == pure ]]
@@ -105,19 +97,55 @@ cd "$stdenv"
 export answer=40 PATH="$nativeBuildInputs"
 "#,
     );
-    for _ in 0..2 {
+    let (plan, receipt) = local
+        .dev_shell_recorded(&fixture.closure, &fixture.client, &fixture.store, |key| {
+            fixture.fetch(key)
+        })
+        .unwrap();
+    let bytes = serde_json::to_vec(&receipt).unwrap();
+    let saved: DevShellReceipt = serde_json::from_slice(&bytes).unwrap();
+    let replay = |client: &Client| saved.replay(&local, &fixture.closure, client, &fixture.store);
+    let run = |plan: DevShellPlan| {
+        assert_eq!(plan.shell_hook(), Some("exit 77"));
         let output = plan
             .run_relocated_trusted(&fixture.prefix, &["tool", "$(exit 98)"])
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"42\n");
         assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
-    }
+    };
+    run(plan);
+    run(replay(&fixture.client).unwrap());
+    assert!(replay(&Client::default()).is_err());
+
+    // Change the setup contents without changing length or final mode.
+    let root = &fixture.closure.derivations[&fixture.closure.drv_path];
+    let stdenv = root.json["env"]["stdenv"].as_str().unwrap();
+    let setup = fixture
+        .store
+        .join(stdenv.strip_prefix(STORE).unwrap())
+        .join("setup");
+    let mut data = fs::read(&setup).unwrap();
+    data[0] ^= 1;
+    let mode = setup.metadata().unwrap().permissions();
+    fs::set_permissions(&setup, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&setup, data).unwrap();
+    fs::set_permissions(&setup, mode).unwrap();
+    assert!(replay(&fixture.client).is_err());
 }
 
 #[test]
 fn rejects_bad_command_and_setup_cannot_exit_early_with_success() {
-    let (fixture, plan) = stage("exit 0");
+    let (fixture, _) = stage("exit 0");
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
     assert!(matches!(
         plan.run_relocated_trusted(&fixture.prefix, &["-c"]),
         Err(BuildError::Invalid(_))

@@ -62,9 +62,9 @@ pub use closure::SubstitutionReceipt;
 pub use local::LocalFlake;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use closure::dev_shell_inputs;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::{DevShellReceipt, dev_shell_inputs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::AppProgram;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

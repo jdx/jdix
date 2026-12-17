@@ -122,6 +122,13 @@ impl<'a> Eval<'a> {
             }
             #[cfg(feature = "verified-sources")]
             (Head::ArchiveAncestor(a), Head::ArchiveAncestor(b)) => Ok(a == b),
+            #[cfg(feature = "verified-sources")]
+            (Head::ArchiveAncestor(name), Head::Path(path))
+            | (Head::Path(path), Head::ArchiveAncestor(name)) => {
+                self.charge(128 + path.target_len())?;
+                let (tree, relative) = path.target();
+                Ok(relative.is_empty() && name == self.archive(tree)?.1)
+            }
             (Head::Path(a), Head::Path(b)) => {
                 self.charge(128 + a.target_len() + b.target_len())?;
                 let (left_tree, left) = a.target();

@@ -118,9 +118,9 @@ enum Head<'a> {
     String(Rc<str>),
     ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
-    // Lexical parents above a verified source. No tree ID or file access.
+    // Lexical archive root or one of its parents. No tree ID or file access.
     #[cfg(feature = "verified-sources")]
-    ArchiveAncestor(&'static str),
+    ArchiveAncestor(&'a str),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
@@ -361,6 +361,7 @@ impl<'a> Eval<'a> {
             );
             for (name, op) in [
                 ("__path", Primitive::Path),
+                ("__readFileType", Primitive::ReadFileType),
                 ("__filterSource", Primitive::FilterSource(None)),
                 ("__getContext", Primitive::GetContext),
                 ("__hasContext", Primitive::HasContext),

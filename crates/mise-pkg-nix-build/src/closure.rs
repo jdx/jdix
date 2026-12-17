@@ -14,6 +14,7 @@ use std::path::Path;
 mod develop;
 mod receipt;
 pub use develop::dev_shell_inputs;
+pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
 
 const STORE: &str = "/nix/store/";
