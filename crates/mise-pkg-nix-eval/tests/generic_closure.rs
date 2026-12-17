@@ -30,6 +30,11 @@ fn empty_start_is_lazy_and_nonempty_start_checks_the_operator_first() {
             Ok(Value::List(vec![]))
         );
     }
+    // Nix 2.36 checks callability before demanding the first item or key.
+    for item in [r#"(throw "item")"#, r#"{ key = throw "key"; }"#] {
+        let expr = format!("builtins.genericClosure {{ startSet = [ {item} ]; operator = 1; }}");
+        assert!(matches!(evaluate(&expr), Err(Error::Type(_))), "{expr}");
+    }
     for (items, op, expected) in [
         (r#"(throw "item")"#, r#"throw "op""#, "op"),
         (r#"{ key = throw "key"; }"#, r#"_: throw "op""#, "key"),
