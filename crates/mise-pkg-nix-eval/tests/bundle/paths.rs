@@ -134,3 +134,16 @@ fn nested_derivations_are_sets_only_after_checking_the_inner_argument() {
     let infinite = "let f = x: derivation (f x); in builtins.typeOf (f 1)";
     assert_eq!(plan(&named(infinite)), Err(Error::Limit));
 }
+
+#[test]
+fn inspection_distinguishes_the_derivation_function_from_its_result() {
+    let expr = r#"if builtins.functionArgs derivation == { outputs = true; }
+        && builtins.functionArgs import == {} then "ok" else "bad""#;
+    assert_eq!(plan(&named(expr)).unwrap().name, "ok");
+    let expr = r#"builtins.functionArgs (derivation (throw "argument"))"#;
+    assert_eq!(plan(&named(expr)), Err(Error::Throw("argument".into())));
+    assert!(matches!(
+        plan(&named("builtins.functionArgs (derivation {})")),
+        Err(Error::Type(_))
+    ));
+}
