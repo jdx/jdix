@@ -205,3 +205,16 @@ fn bundle_plans_still_reject_unused_absolute_literals() {
     let files = named(r#"if true then "ok" else import /package.nix"#);
     assert!(matches!(plan(&files), Err(Error::Unsupported(_))));
 }
+
+#[test]
+fn file_map_plans_do_not_expose_archive_queries() {
+    for op in [
+        "builtins.pathExists",
+        "builtins.readDir",
+        "__readDir",
+        "__pathExists",
+    ] {
+        let expr = format!(r#"builtins.seq ({op} ./.) "ok""#);
+        assert!(plan(&named(&expr)).is_err(), "{expr}");
+    }
+}

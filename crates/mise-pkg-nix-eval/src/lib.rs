@@ -248,7 +248,11 @@ impl CompatibilityTarget {
     /// named outputs. This never runs a builder or computes `drvPath` or
     /// `outPath`. Reading metadata does not validate a build plan.
     /// Relative path literals can be extended by canonical suffixes such as
-    /// `./pkgs + "/by-name"`. Strings alone cannot grant filesystem access.
+    /// `./pkgs + "/by-name"`.
+    /// Only archive path values grant access to `import`, `builtins.readFile`,
+    /// `builtins.readDir` and `builtins.pathExists`. Strings and sets are rejected.
+    /// `pathExists` checks the final entry without following its link. `readDir`
+    /// follows confined links to the directory and reports child links as symlinks.
     /// Static absolute path literals can occur in unused expressions. Forcing
     /// one returns [Error::InvalidSourcePath], even for a path inside the archive.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete

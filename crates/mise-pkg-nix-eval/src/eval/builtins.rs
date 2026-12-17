@@ -12,7 +12,10 @@ pub(super) enum Primitive {
     Match(Option<Id>),
     Split(Option<Id>),
     Substring(Option<Id>),
-    Slice { start: Id, length: Id },
+    Slice {
+        start: Id,
+        length: Id,
+    },
     CompareVersions(Option<Id>),
     LessThan(Option<Id>),
     AddErrorContext,
@@ -39,16 +42,26 @@ pub(super) enum Primitive {
     BaseNameOf,
     DirOf,
     ReplaceStrings(Option<Id>),
-    ReplaceWith { from: Id, to: Id },
+    ReplaceWith {
+        from: Id,
+        to: Id,
+    },
     StringLength,
     ToString,
     Derivation,
     Import,
+    #[cfg(feature = "verified-sources")]
+    PathExists,
+    #[cfg(feature = "verified-sources")]
+    ReadDir,
     ReadFile,
     Throw,
     Fold,
     FoldWith(Id),
-    FoldFrom { function: Id, initial: Id },
+    FoldFrom {
+        function: Id,
+        initial: Id,
+    },
     Any(Option<Id>),
     All(Option<Id>),
     Partition(Option<Id>),
@@ -159,6 +172,8 @@ impl<'a> Eval<'a> {
             Primitive::IntersectAttrs(Some(keys)) => self.intersect_attrs(keys, arg, depth),
             Primitive::TypeOf => Ok(Head::String(self.kind(arg, depth)?.name().into())),
             Primitive::Is(expected) => Ok(Head::Bool(self.kind(arg, depth)? == expected)),
+            #[cfg(feature = "verified-sources")]
+            Primitive::PathExists | Primitive::ReadDir => self.archive_query(op, arg, depth),
             Primitive::ReadFile => self.read_file(arg, depth),
             Primitive::Import => self.import(arg, depth),
             #[cfg(feature = "verified-sources")]

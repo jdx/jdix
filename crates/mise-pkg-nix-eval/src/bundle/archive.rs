@@ -17,6 +17,10 @@ pub(super) struct Archive<'a> {
 }
 
 impl<'a> Bundle<'a> {
+    pub(crate) fn archive_source(&self) -> Option<&'a LargeSource<'a>> {
+        self.archive.as_ref().map(|archive| archive.source)
+    }
+
     pub(crate) fn archive_root(&self) -> Option<&str> {
         self.archive.as_ref().map(|archive| archive.root.as_str())
     }

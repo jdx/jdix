@@ -163,6 +163,10 @@ impl<'a> Eval<'a> {
                 "hasAttr" => Primitive::HasAttr(None),
                 "getAttr" => Primitive::GetAttr(None),
                 "listToAttrs" => Primitive::ListToAttrs,
+                #[cfg(feature = "verified-sources")]
+                "pathExists" if self.archive_source().is_some() => Primitive::PathExists,
+                #[cfg(feature = "verified-sources")]
+                "readDir" if self.archive_source().is_some() => Primitive::ReadDir,
                 "readFile" if self.imports.is_some() => Primitive::ReadFile,
                 "import" if self.imports.is_some() => Primitive::Import,
                 "derivation" if self.derivations => Primitive::Derivation,

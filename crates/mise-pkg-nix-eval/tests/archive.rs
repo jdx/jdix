@@ -5,6 +5,8 @@ use mise_pkg_store::source::LargeSource;
 
 #[path = "archive/derivation.rs"]
 mod derivation;
+#[path = "archive/directory.rs"]
+mod directory;
 
 // Independent SHA-256 SRI for the synthetic tree below.
 const PIN: &str = "sha256-XEk3l2ApwdtTQ5NVBUvnBTwOjgtKS5efhDm6SJ/JVRs=";

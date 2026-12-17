@@ -315,6 +315,21 @@ impl<'a> Eval<'a> {
             ),
             ("true", Thunk::Done(Head::Bool(true))),
         ]);
+        #[cfg(feature = "verified-sources")]
+        let globals = {
+            let mut globals = globals;
+            if bundle.and_then(Bundle::archive_source).is_some() {
+                globals.insert(
+                    "__pathExists",
+                    Thunk::Done(Head::Primitive(Primitive::PathExists)),
+                );
+                globals.insert(
+                    "__readDir",
+                    Thunk::Done(Head::Primitive(Primitive::ReadDir)),
+                );
+            }
+            globals
+        };
         validate(expr, &mut vec![globals.keys().copied().collect()])?;
         let fields = globals
             .into_iter()
