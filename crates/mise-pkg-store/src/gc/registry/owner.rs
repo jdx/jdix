@@ -115,6 +115,7 @@ impl Registry {
         let activity = StoreLock::shared(store::open_private(&self.store)?)?;
         let directory = self.store.join(DIRECTORY);
         let dir = self.prepare_durable(object, &activity, store::open_private(&directory)?)?;
+        super::history::invalidate(&directory, object)?;
         let mut pending = pending_record(&directory)?;
         let nonce = pending
             .path()

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::io::BufRead;
 use std::process::{Command, Stdio};
 
+mod history;
 mod install;
 
 fn fixture() -> Cache {
@@ -45,6 +46,8 @@ fn active_publishers_prevent_snapshots_in_both_layouts() {
         let fetch = |key: &str| {
             if key.starts_with("nar/") {
                 // Before the stage even exists the store may look empty.
+                let err = registry.observe(&inventory(&[]), 1, 0).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
                 let err = registry.plan(&inventory(&[]), 1, 0).unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
             }
