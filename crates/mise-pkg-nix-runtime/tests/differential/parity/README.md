@@ -53,7 +53,7 @@ Two optional variables help with debugging:
 - `MISE_PKG_PARITY_NATIVE_OVERLAY='<nixpkgs overlay>'` adds an overlay to the
   native run only, so the walk has a known divergence to find. For example,
   `final: prev: { gnu-config = prev.gnu-config.overrideAttrs (o: { postPatch = "# probe"; }); }`
-  makes both packages report `gnu-config-2024-01-01` 12 levels down the
+  makes both packages report `gnu-config-2024-01-01` 15 levels down the
   bootstrap. There, the only difference beyond the output paths is
   `structuredAttrs.postPatch`.
 
@@ -122,7 +122,10 @@ attribute that refers to it. The attribute can hold exactly one output path
 `structuredAttrs`. An input the native side also has is skipped. If the
 native parent holds that input in an attribute, its output map must also
 equal Nix's; the parent's own evaluation already reports it. An input held
-in several attributes is followed through each of them. The report
+in several attributes, or at several list positions, is followed through
+each of them. Inputs walked elsewhere are not skipped: a diverging input
+ends the walk, so it descends one path and a matching input costs one
+evaluation. The report
 names the deepest diverging derivation on the first diverging branch, with
 the attribute chain that leads to it. It also lists that derivation's
 field-by-field differences: outputs, input derivations and sources, system,

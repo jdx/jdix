@@ -245,7 +245,6 @@ struct Walk<'a> {
     substitute: bool,
     closure: &'a DerivationClosure,
     outputs: BTreeMap<String, String>,
-    visited: BTreeSet<String>,
     evaluations: usize,
 }
 
@@ -289,19 +288,15 @@ impl Walk<'_> {
                         maps.iter().all(|outputs| *outputs == official)
                     })
                 };
-                // Inputs already walked matched, or the walk would have
-                // stopped. Mark an input only once it can be followed, so a
-                // later parent that holds it in an attribute can still pair it.
-                if (info.input_drvs.contains(&child) && consistent())
-                    || self.visited.contains(&child)
-                {
+                // No visited set: a diverging node ends the walk, so it only
+                // descends one path, and a matching child costs one
+                // evaluation. Skipping inputs seen elsewhere could hide one
+                // that differs here.
+                if info.input_drvs.contains(&child) && consistent() {
                     continue;
                 }
                 match self.pair(&info, nix, node, &child) {
-                    next if !next.is_empty() => {
-                        self.visited.insert(child);
-                        children.extend(next);
-                    }
+                    next if !next.is_empty() => children.extend(next),
                     _ => {
                         // Reached only through text, such as a builder path.
                         // Show native inputs with the same name for reference.
@@ -338,8 +333,9 @@ impl Walk<'_> {
     /// Nix value is exactly one of the input's output paths, or the same
     /// position in a list of derivations. References embedded in longer
     /// strings (for example a builder path) cannot be followed natively.
-    /// Every native selector that holds `child`. Each is walked, so one that
-    /// matches cannot hide another whose outputs differ.
+    /// Every native selector that holds `child`, including each matching
+    /// list position. Each is walked, so one that matches cannot hide
+    /// another whose outputs differ.
     fn pair(&self, info: &Info, nix: &Json, parent: &Node, child: &str) -> Vec<Node> {
         let mut nodes = Vec::new();
         let Some(env) = nix["env"].as_object() else {
@@ -359,19 +355,20 @@ impl Walk<'_> {
                 };
                 Some((k, tokens))
             }));
-        for (key, tokens) in candidates {
-            let Some(index) = tokens
-                .iter()
-                .position(|t| self.outputs.get(*t).is_some_and(|d| d == child))
-            else {
-                continue;
-            };
+        let positions = candidates.flat_map(|(key, tokens)| {
+            let matching: Vec<usize> = (0..tokens.len())
+                .filter(|&i| self.outputs.get(tokens[i]).is_some_and(|d| d == child))
+                .collect();
+            let len = tokens.len();
+            matching.into_iter().map(move |index| (key, len, index))
+        });
+        for (key, len, index) in positions {
             let selector = match info.kinds.get(key) {
-                Some(native::Kind::Derivation) if tokens.len() == 1 => {
+                Some(native::Kind::Derivation) if len == 1 => {
                     format!("({}).drvAttrs.{}", parent.selector, native::attr(key))
                 }
                 Some(native::Kind::List(items))
-                    if items.len() == tokens.len()
+                    if items.len() == len
                         && matches!(items.get(index), Some(native::Kind::Derivation)) =>
                 {
                     format!(
@@ -431,7 +428,6 @@ fn verdict(
         substitute,
         closure,
         outputs: output_index(closure),
-        visited: BTreeSet::new(),
         evaluations: 0,
     };
     let node = Node {
@@ -573,10 +569,11 @@ mod tests {
         # The same .drv as a with another output path, as an inconsistent
         # evaluator could produce. It sorts after nativeBuildInputs.
         alias = a // { all = [ (a // { outPath = "/nix/store/00000000000000000000000000000000-a-alias"; }) ]; };
+        # Nix sees a twice here; the native second item is the alias.
       in {
         inherit a b;
         root = mk "root" {
-          zzz = alias; stdenv = b; nativeBuildInputs = [ a b ]; flags = [ [ ] "x" [ ] "y" ];
+          zzz = alias; twice = [ a alias ]; stdenv = b; nativeBuildInputs = [ a b ]; flags = [ [ ] "x" [ ] "y" ];
         };
       }"#;
     const NIXPKGS_FLAKE: &str =
@@ -783,5 +780,82 @@ mod tests {
         assert_eq!(divergence["nix_drv"], a.drv_path.as_str(), "{report:#}");
         let step = format!("packages.x86_64-linux.default.zzz ({})", a.drv_path);
         assert_eq!(divergence["chain"][1], step.as_str());
+
+        // One list holds a twice; only the second native item differs.
+        let root = native.package("default", false).unwrap();
+        let derivations = BTreeMap::from([
+            (
+                a.drv_path.clone(),
+                drv("a", &[], json!({ "name": "a" }), &a_out),
+            ),
+            (
+                root_drv.clone(),
+                drv(
+                    "root",
+                    &[&a.drv_path],
+                    json!({ "name": "root", "twice": format!("{a_out} {a_out}") }),
+                    &fake("root"),
+                ),
+            ),
+        ]);
+        let closure = DerivationClosure {
+            root: DerivationPlan {
+                drv_path: root_drv.clone(),
+                outputs: BTreeMap::from([("out".into(), fake("root"))]),
+                derivation: derivations[&root_drv].clone(),
+            },
+            derivations,
+        };
+        let report = verdict(&native, &closure, "default", false, Ok(root)).unwrap();
+        let step = format!("packages.x86_64-linux.default.twice[1] ({})", a.drv_path);
+        assert_eq!(
+            report["divergence"]["chain"][1],
+            step.as_str(),
+            "{report:#}"
+        );
+
+        // Both root inputs diverge, and the first one walked (native b) also
+        // holds the second (native a). Queuing the second at root must not
+        // stop the walk from reaching it through the first.
+        let root = native.package("default", false).unwrap();
+        let first = format!("/nix/store/{}-b.drv", "1".repeat(32));
+        let second = format!("/nix/store/{}-a.drv", "2".repeat(32));
+        let (first_out, second_out) = (fake("b-moved"), fake("a-moved"));
+        let derivations = BTreeMap::from([
+            (
+                second.clone(),
+                drv("a", &[], json!({ "name": "a" }), &second_out),
+            ),
+            (
+                first.clone(),
+                drv(
+                    "b",
+                    &[&second],
+                    json!({ "name": "b", "dep": second_out }),
+                    &first_out,
+                ),
+            ),
+            (
+                root_drv.clone(),
+                drv(
+                    "root",
+                    &[&first, &second],
+                    json!({ "name": "root", "stdenv": first_out, "nativeBuildInputs": format!("{second_out} {first_out}") }),
+                    &fake("root"),
+                ),
+            ),
+        ]);
+        let closure = DerivationClosure {
+            root: DerivationPlan {
+                drv_path: root_drv.clone(),
+                outputs: BTreeMap::from([("out".into(), fake("root"))]),
+                derivation: derivations[&root_drv].clone(),
+            },
+            derivations,
+        };
+        let report = verdict(&native, &closure, "default", false, Ok(root)).unwrap();
+        let divergence = &report["divergence"];
+        assert_eq!(divergence["nix_drv"], second.as_str(), "{report:#}");
+        assert_eq!(divergence["chain"].as_array().unwrap().len(), 3);
     }
 }
