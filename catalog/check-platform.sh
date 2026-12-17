@@ -3,7 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo test --locked -p mise-pkg --example check_platform
+# Resolve the CLI and checker together. Switching feature sets in separate
+# dev builds can cause rustc to overwrite read-only mbx cache artifacts.
+packages=(-p mise-pkg -p mise-pkg-cli)
+cargo test --locked "${packages[@]}" --example check_platform
+cargo build --locked "${packages[@]}" --bin mise-pkg --example check_platform
 
 # macOS TMPDIR can exceed the relocation budget. Both supported hosts have
 # a sticky /tmp, and the installer checks the canonical parents and ownership.
@@ -17,10 +21,8 @@ cleanup() {
 trap cleanup EXIT
 
 # Use the same verified bytes as the publisher, without any R2 credentials.
-cargo build --locked -p mise-pkg-cli
 python3 -B -m catalog.rows fetch >"$work/approved.json"
 
-# Let Cargo locate its binary but keep the job environment out of the installer.
-cargo run --locked -p mise-pkg --example check_platform \
-    --config "target.'cfg(unix)'.runner = ['/usr/bin/env', '-i', 'HOME=$work', 'TMPDIR=$work', 'PATH=/usr/bin:/bin']" \
-    -- "$work" <"$work/approved.json"
+# Keep the job environment out of the installer.
+env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin \
+    "${CARGO_TARGET_DIR:-target}/debug/examples/check_platform" "$work" <"$work/approved.json"

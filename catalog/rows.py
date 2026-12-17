@@ -1,6 +1,7 @@
 """Fetch reviewed rows or stage an unsigned candidate for review."""
 
 from hashlib import sha256
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -40,7 +41,7 @@ def stage(executable: Path, bundle: Path) -> None:
 
 
 if __name__ == "__main__":
-    cli = Path("target/debug/mise-pkg").resolve()
+    cli = (Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/mise-pkg").resolve()
     if sys.argv[1:] == ["fetch"]:
         sys.stdout.buffer.write(approved(cli))
     elif len(sys.argv) == 3 and sys.argv[1] == "stage":

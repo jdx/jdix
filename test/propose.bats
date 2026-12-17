@@ -88,7 +88,7 @@ GH
 }
 
 proposal_ref() {
-  git for-each-ref --format='%(refname)' 'refs/heads/codex/nix-index-update-*'
+  git for-each-ref --format='%(refname)' 'refs/heads/codex/nix-index-rows-*'
 }
 
 @test "retry resumes after GitHub creates the ref but the response is lost" {

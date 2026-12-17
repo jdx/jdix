@@ -12,10 +12,10 @@ before=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$file")
 after=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$candidate")
 repository=jdx/mise-pkg
 repo="repos/$repository"
-prefix=codex/nix-index-update
+prefix=codex/nix-index-rows
 title="chore: refresh Nix catalog candidates"
 open=$(gh api --method GET "$repo/pulls" --paginate -f state=open -f base=main -f per_page=100 \
-  --jq ".[] | select(.head.repo.full_name == \"$repository\" and (.head.ref | test(\"^$prefix(-[0-9a-f]{40}-[0-9a-f]{40})?$\"))) | .number")
+  --jq ".[] | select(.head.repo.full_name == \"$repository\" and (.head.ref | test(\"^$prefix-[0-9a-f]{40}-[0-9a-f]{40}$\"))) | .number")
 if [[ -n "$open" ]]; then
   echo "An index refresh is already open."
   exit 0
