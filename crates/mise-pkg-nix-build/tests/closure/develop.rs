@@ -168,3 +168,58 @@ fn staging_needs_known_inputs_but_never_builds_the_shell_itself() {
     );
     assert!(cache.requests.borrow().is_empty());
 }
+
+#[test]
+fn verifies_all_shell_metadata_before_publication_and_rechecks_shared_files() {
+    let mut cache = FakeCache::new();
+    populate(
+        &mut cache,
+        b"original",
+        &[BUSYBOX, STDENV, BUILDER, SRC, TOOL],
+    );
+    let dirs = Dirs::new();
+    let stage = |cache: &FakeCache| {
+        dev_shell_inputs(
+            &closure(),
+            &cache.client(),
+            &dirs.store,
+            &BTreeMap::new(),
+            |key| cache.fetch(key),
+        )
+    };
+
+    // The tool is a later root. Earlier roots must not start downloading.
+    let key = narinfo_key(TOOL);
+    let good = cache
+        .files
+        .insert(key.clone(), b"invalid".to_vec())
+        .unwrap();
+    assert!(matches!(stage(&cache), Err(BuildError::Cache(_))));
+    assert!(
+        cache
+            .requests
+            .borrow()
+            .iter()
+            .all(|k| k.ends_with(".narinfo"))
+    );
+    assert!(!dirs.store.join(base(BUSYBOX)).exists());
+    cache.files.insert(key, good);
+    let first = stage(&cache).unwrap();
+    cache.requests.borrow_mut().clear();
+    assert_eq!(stage(&cache).unwrap(), first);
+    assert!(
+        cache
+            .requests
+            .borrow()
+            .iter()
+            .all(|k| k.ends_with(".narinfo"))
+    );
+
+    // Both the tool and stdenv use this object. Preserve size and mode.
+    let file = dirs.store.join(base(BUSYBOX)).join("bin/sh");
+    let mode = file.metadata().unwrap().permissions();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&file, b"tampered").unwrap();
+    fs::set_permissions(file, mode).unwrap();
+    assert!(matches!(stage(&cache), Err(BuildError::Cache(_))));
+}

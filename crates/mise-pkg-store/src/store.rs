@@ -87,7 +87,7 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_with(root, store, fetch, false)
+        self.install_with(&[root], store, fetch, false)
     }
 
     /// Like [Self::install], but keep every symlink target exactly as
@@ -103,12 +103,26 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_with(root, store, fetch, true)
+        self.install_verbatim_many(&[root], store, fetch)
+    }
+
+    /// Install the union of signed closures with [Self::install_verbatim]'s
+    /// store layout. The limits of [Self::resolve] apply to the whole union.
+    /// Returns each distinct root in first-seen order followed by dependencies
+    /// in breadth-first order. Shared objects are verified once per call,
+    /// including on reuse. Keep the store immutable while using the results.
+    pub fn install_verbatim_many<R: Read>(
+        &self,
+        roots: &[&str],
+        store: &Path,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Vec<Installed>, Error> {
+        self.install_with(roots, store, fetch, true)
     }
 
     fn install_with<R: Read>(
         &self,
-        root: &str,
+        roots: &[&str],
         store: &Path,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
         verbatim: bool,
@@ -120,7 +134,7 @@ impl Client {
                 path: store.display().to_string(),
                 source,
             })?;
-        let objects = self.resolve(root, &mut fetch)?;
+        let objects = self.resolve_roots(roots, &mut fetch)?;
         private_dir(&store).map_err(|source| Error::Store {
             path: store.display().to_string(),
             source,
@@ -131,7 +145,7 @@ impl Client {
         let by_path: HashMap<_, _> = objects.iter().map(|o| (o.store_path.as_str(), o)).collect();
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
-        let mut pending = vec![(&objects[0], false)];
+        let mut pending: Vec<_> = objects.iter().rev().map(|o| (o, false)).collect();
         while let Some((object, expanded)) = pending.pop() {
             if !expanded {
                 if seen.insert(&object.store_path) {

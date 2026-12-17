@@ -13,7 +13,9 @@ use std::path::Path;
 /// verbatim store objects. The requested dependency outputs, sandbox shell and
 /// their runtime closures must be available in the signed cache. Neither the
 /// shell derivation's own output nor the build inputs of cached dependencies
-/// are requested. A missing input fails planning without trying a local build.
+/// are requested. All signed inputs share one verification pass and the
+/// aggregate limits of [Client::resolve]. A missing input fails planning
+/// without trying a local build.
 ///
 /// As in [super::ClosurePlan::with_sources], `sources` maps original source
 /// store paths to complete, uncompressed NARs. Only direct source edges may
@@ -53,6 +55,7 @@ pub fn dev_shell_inputs<R: Read>(
         transport: Transport::new(fetch),
         objects: BTreeMap::new(),
     };
+    let mut roots = Vec::new();
     for (drv, outputs) in &edges.drvs {
         for output in outputs {
             let path = graph.output(drv, output)?;
@@ -61,7 +64,7 @@ pub fn dev_shell_inputs<R: Read>(
                     "development shell input {drv}:{output} ({path}) is not in the binary cache"
                 )));
             }
-            cache.install(path)?;
+            roots.push(path.to_owned());
         }
     }
     let mut local = BTreeSet::new();
@@ -70,8 +73,12 @@ pub fn dev_shell_inputs<R: Read>(
         if !closure.sources.contains(&path) {
             return Err(Invalid(format!("undeclared shell source {path}")));
         }
-        cache.source(&path, root, sources, &mut local)?;
+        if cache.source_from_cache(&path, root, sources)? {
+            roots.push(path);
+        } else {
+            local.insert(path);
+        }
     }
-    cache.finish_inputs(&shell, local, sources)?;
+    cache.finish_inputs(&shell, local, sources, roots)?;
     Ok(cache.objects.into_values().collect())
 }
