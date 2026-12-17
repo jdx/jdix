@@ -77,14 +77,16 @@ impl<'a> Eval<'a> {
                 y @ (Head::String(_) | Head::ContextString(..) | Head::Set(_) | Head::Path(_)),
             ) if self.archive_source().is_some() => {
                 let mut output = StringBuffer::default();
+                // In Nix 2.36 only a string on the left requests a store
+                // copy. A set starts concatenation with lexical paths,
+                // including those obtained via outPath or __toString.
+                let mode = if matches!(x, Head::Set(_)) {
+                    builtins::Coercion::PathName
+                } else {
+                    builtins::Coercion::StringOnly
+                };
                 for value in [x, y] {
-                    self.stringify(
-                        value,
-                        &mut output,
-                        &mut Vec::new(),
-                        _depth + 1,
-                        builtins::Coercion::StringOnly,
-                    )?;
+                    self.stringify(value, &mut output, &mut Vec::new(), _depth + 1, mode)?;
                 }
                 output.finish()
             }

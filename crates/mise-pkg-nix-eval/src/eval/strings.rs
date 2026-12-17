@@ -118,7 +118,7 @@ impl<'a> Eval<'a> {
         self.charge(128)?;
         match value {
             Head::Null | Head::Bool(_) | Head::Int(_) | Head::Float(_) | Head::List(_)
-                if mode == Coercion::StringOnly =>
+                if matches!(mode, Coercion::StringOnly | Coercion::PathName) =>
             {
                 return Err(Error::Type("string or string-coercible set"));
             }
@@ -169,7 +169,7 @@ impl<'a> Eval<'a> {
             }
             Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
             #[cfg(feature = "verified-sources")]
-            Head::Path(literal) if mode == Coercion::Explicit => {
+            Head::Path(literal) if matches!(mode, Coercion::Explicit | Coercion::PathName) => {
                 // toString preserves the lexical suffix, even for a symlink
                 // or missing file. The string grants no import authority.
                 self.charge(literal.target_len() + 128)?;

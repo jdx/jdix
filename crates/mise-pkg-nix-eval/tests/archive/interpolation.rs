@@ -63,3 +63,31 @@ fn interpolation_keeps_strict_types_path_boundaries_and_depth_limits() {
         Err(Error::Limit)
     );
 }
+
+#[test]
+fn archive_string_coercion_uses_the_left_operand_to_choose_path_copying() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+      let path = ./lib; lexical = toString path;
+          copied = "/nix/store/zpf4ci4ycd95qlkzacgc5dhq5yv8p24x-lib";
+          wrapped = { outPath = path; };
+      in ({ outPath="a"; } + path) == "a" + lexical
+        && (wrapped + wrapped) == lexical + lexical
+        && !(builtins.hasContext (wrapped + path))
+        && ("" + wrapped) == copied
+        && builtins.substring 0 99 path == copied
+        && builtins.concatStringsSep " " [path] == copied
+        && builtins.hasContext (builtins.concatStringsSep " " [path])
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        Nix2_36.evaluate_archive("abort ./lib", &source),
+        Err(Error::Abort(
+            "/nix/store/zpf4ci4ycd95qlkzacgc5dhq5yv8p24x-lib".into()
+        ))
+    );
+}

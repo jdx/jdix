@@ -87,6 +87,8 @@ impl<'a> Eval<'a> {
         for (key, id) in fields.iter() {
             self.charge(256 + key.len().saturating_mul(8))?;
             let key = key.as_ref();
+            // Nix 2.36 consumes the enabled flag and stores builder args
+            // separately. Neither appears in the structured JSON.
             if key == "__ignoreNulls" || (structured && key == "__structuredAttrs") {
                 continue;
             }
