@@ -1,0 +1,180 @@
+use super::{Paths, Report, StoreObject, binary, fs, private, relocate_trees};
+use std::io::ErrorKind;
+
+const ROOT: &str = "/nix/store/00000000000000000000000000000000-test-lib";
+const SECTION: usize = 32 + 72;
+const SYMTAB: usize = SECTION + 80;
+const STRINGS: usize = SYMTAB + 24;
+
+fn source() -> StoreObject {
+    StoreObject {
+        store_path: ROOT.into(),
+        nar_hash: format!("sha256:{}", "0".repeat(52)),
+    }
+}
+
+fn put(data: &mut [u8], at: usize, n: u32) {
+    data[at..at + 4].copy_from_slice(&n.to_le_bytes());
+}
+
+// An arm64 MH_OBJECT with one literal section followed by a string table.
+fn object(path: &str) -> Vec<u8> {
+    let literals = format!("before\0{path}/lib\0{path}\0");
+    let size = literals.len() as u32;
+    let mut data = vec![0; STRINGS];
+    put(&mut data, 0, 0xfeedfacf);
+    put(&mut data, 4, 0x0100000c);
+    put(&mut data, 12, 1);
+    put(&mut data, 16, 2);
+    put(&mut data, 20, (STRINGS - 32) as u32);
+    put(&mut data, 32, 0x19);
+    put(&mut data, 36, 72 + 80);
+    put(&mut data, 64, size);
+    put(&mut data, 72, STRINGS as u32);
+    put(&mut data, 80, size);
+    put(&mut data, 96, 1);
+    data[SECTION..SECTION + 9].copy_from_slice(b"__cstring");
+    data[SECTION + 16..SECTION + 22].copy_from_slice(b"__TEXT");
+    put(&mut data, SECTION + 40, size);
+    put(&mut data, SECTION + 48, STRINGS as u32);
+    put(&mut data, SECTION + 64, 2);
+    put(&mut data, SYMTAB, 2);
+    put(&mut data, SYMTAB + 4, 24);
+    put(&mut data, SYMTAB + 16, STRINGS as u32 + size);
+    put(&mut data, SYMTAB + 20, 8);
+    data.extend_from_slice(literals.as_bytes());
+    data.extend_from_slice(b"\0symbol\0");
+    data
+}
+
+fn member(bytes: &mut Vec<u8>, name: &[u8], payload: &[u8]) {
+    let n = (60 + name.len()).next_multiple_of(8) - 60;
+    let size = n + payload.len().next_multiple_of(8);
+    let extended = format!("#1/{n}");
+    let header = format!(
+        "{extended:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n",
+        0, 0, 0, 100644
+    );
+    bytes.extend_from_slice(header.as_bytes());
+    bytes.extend_from_slice(name);
+    bytes.resize(bytes.len() + n - name.len(), 0);
+    bytes.extend_from_slice(payload);
+    bytes.resize(bytes.len().next_multiple_of(8), b'\n');
+}
+
+fn archive(path: &str) -> Vec<u8> {
+    let mut bytes = b"!<arch>\n".to_vec();
+    member(&mut bytes, b"__.SYMDEF", &[0; 8]);
+    member(&mut bytes, b"first.o", &object(path));
+    member(&mut bytes, b"longer-second-object.o", &object(path));
+    bytes
+}
+
+#[test]
+fn macho_archive_only_changes_literal_references() {
+    let input = private();
+    let file = input.path().join("libtest.a");
+    fs::write(&file, archive(ROOT)).unwrap();
+    let output = private();
+    let report = relocate_trees(&[(source(), file.clone())], output.path(), output.path()).unwrap();
+    let path = &report.objects[0].path;
+    assert_eq!(fs::read(path).unwrap(), archive(path.to_str().unwrap()));
+    assert_eq!(fs::read(file).unwrap(), archive(ROOT));
+    assert_eq!(report.archives_changed, 1);
+    assert_eq!(report.macho_files_signed, 0);
+    report.verify_at(output.path()).unwrap();
+}
+
+fn rejected(mut bytes: Vec<u8>) {
+    let original = bytes.clone();
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let error = binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_eq!(bytes, original);
+}
+
+#[test]
+fn macho_archive_rejects_bad_framing_and_references_outside_members() {
+    for (offset, replacement) in [
+        (0, "!<thin>"),
+        (8, "xxx"),
+        (11, "99"),
+        (56, "9999999999"),
+        (66, "x"),
+    ] {
+        let mut bytes = archive(ROOT);
+        bytes[offset..offset + replacement.len()].copy_from_slice(replacement.as_bytes());
+        rejected(bytes);
+    }
+    let mut bytes = archive(ROOT);
+    bytes.pop();
+    rejected(bytes);
+    let mut bytes = b"!<arch>\n".to_vec();
+    member(&mut bytes, b"__.SYMDEF", ROOT.as_bytes());
+    rejected(bytes);
+    let mut bytes = b"!<arch>\n".to_vec();
+    member(&mut bytes, format!("{ROOT}/x.o").as_bytes(), &object(ROOT));
+    rejected(bytes);
+}
+
+#[test]
+fn macho_archive_rejects_ambiguous_sections_metadata_and_signed_objects() {
+    for (at, value) in [
+        (4, 0x01000007), // x86_64
+        (12, 2),         // MH_EXECUTE
+        (20, u32::MAX),
+        (72, 0),           // segment overlaps commands
+        (96, 2),           // missing section
+        (SECTION, 0),      // wrong section
+        (SECTION + 16, 0), // wrong segment
+        (SECTION + 44, u32::MAX),
+        (SECTION + 48, 32),
+        (SECTION + 60, 1),             // relocations
+        (SECTION + 64, 0),             // regular data
+        (SYMTAB, 0x1d),                // LC_CODE_SIGNATURE
+        (SYMTAB + 16, STRINGS as u32), // aliased symbol strings
+    ] {
+        let mut data = object(ROOT);
+        put(&mut data, at, value);
+        let mut bytes = archive(ROOT);
+        member(&mut bytes, b"last.o", &data);
+        rejected(bytes);
+    }
+    let mut data = object(ROOT);
+    data.extend_from_slice(ROOT.as_bytes());
+    let mut bytes = b"!<arch>\n".to_vec();
+    member(&mut bytes, b"last.o", &data);
+    rejected(bytes);
+}
+
+#[test]
+fn macho_archive_preserves_unreferenced_data_and_requires_mapped_inputs() {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let mut report = Report::default();
+    let original = archive("no references");
+    let mut bytes = original.clone();
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut report).unwrap());
+    assert_eq!(bytes, original);
+    let mut bytes = archive(&format!("{ROOT}-missing"));
+    let error = binary::rewrite(&mut bytes, &paths, &mut report).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(report.archives_changed, 0);
+}
+
+#[test]
+fn macho_archive_rejects_mixed_members_and_unterminated_literals() {
+    let mut data = object("no references");
+    put(&mut data, 12, 2);
+    let mut bytes = archive(ROOT);
+    member(&mut bytes, b"other.o", &data);
+    rejected(bytes);
+
+    let mut data = object(ROOT);
+    let last = data.len() - 8 - 1;
+    data[last] = b' ';
+    let mut bytes = archive(ROOT);
+    member(&mut bytes, b"unterminated.o", &data);
+    rejected(bytes);
+}
