@@ -68,7 +68,7 @@ impl RelocatedBuildGraph {
             }
         }
         for (name, drv) in &drvs {
-            let out = drv.validate(name)?;
+            let out = drv.validate_relocated(name)?;
             if !names.insert(out) {
                 return Err(Invalid(format!("ambiguous output {out}")));
             }

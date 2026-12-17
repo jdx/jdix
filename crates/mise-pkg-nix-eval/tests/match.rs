@@ -55,13 +55,18 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         r"[\\d]",
         "a{2}",
         "a**",
-        "^a$",
+        "a^b",
+        "^^a",
+        "(^a)",
         "((a))",
         "(ab)+c",
         "(a?)*",
         "(a*b?)+",
         "()*",
         "(ab)**",
+        "(ab)??",
+        "(ab)?+",
+        "((ab)?)",
         "(a)+(b)+",
         "a*?",
         "?",
@@ -179,6 +184,45 @@ fn choices_are_metered_even_in_a_single_capture() {
 }
 
 #[test]
+fn optional_captures_in_nixpkgs_parent_path_checks() {
+    // Compared with stock Nix 2.36.0, including greedy prefix selection.
+    let source = r#"
+        let check = builtins.match "(.*/)?\\.\\.(/.*)?";
+        in map check [ ".." "a/.." "../b" "a/../b" "a/../b/../c" "a/..." ".a/b" ]
+            == [ [null null] ["a/" null] [null "/b"] ["a/" "/b"] ["a/../b/" "/c"] null null ]
+    "#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+}
+
+#[test]
+fn skipped_and_empty_captures_are_distinct_and_greedy() {
+    for source in [
+        r#"builtins.match "(a)?(b)?" "" == [null null]"#,
+        r#"builtins.match "(a*)?(b)?" "" == ["" null]"#,
+        r#"builtins.match "(a)?a?" "a" == ["a"]"#,
+        r#"builtins.match "(a)?a" "a" == [null]"#,
+        r#"builtins.match "(a?)?a" "a" == [""]"#,
+        r#"builtins.match "(a|b)?c" "c" == [null]"#,
+        r#"builtins.match "(a|b)?c" "ac" == ["a"]"#,
+        r#"__match "(ab)?(cd)*" "cdcd" == [null "cd"]"#,
+        r#"__match "(ab)?(cd)*" "ab" == ["ab" null]"#,
+        r#"builtins.match "()?" "" == [""]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+#[test]
+fn optional_captures_charge_the_skip_rows_too() {
+    let pattern = "(a)?".repeat(200);
+    let input = "a".repeat(1600);
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "{pattern}" "{input}""#)),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
 fn repeated_final_capture_returns_the_last_iteration_or_null() {
     // Stock Nix 2.36.0, including nixpkgs' toLua name validation.
     for source in [
@@ -220,6 +264,32 @@ fn repeated_capture_reuses_the_bounded_match_table() {
     let pattern = format!("({}a)+", "a?".repeat(30));
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn leading_anchors_preserve_whole_matches_and_capture_offsets() {
+    // Nix 2.36.0, including the swap file check in nixpkgs cleanSource.
+    for source in [
+        r#"builtins.match "^\\.sw[a-z]$" ".swp" == []"#,
+        r#"builtins.match "^\\.sw[a-z]$" "x.swp" == null"#,
+        r#"builtins.match "^\\.sw[a-z]$" ".swp~" == null"#,
+        r#"builtins.match "^a" "ab" == null"#,
+        r#"builtins.match "^a$" "a" == []"#,
+        r#"__match "^$" "" == []"#,
+        r#"builtins.match "^" "x" == null"#,
+        r#"builtins.match "^\\^$" "^" == []"#,
+        r#"builtins.match "^([^^]+)$" "abc" == ["abc"]"#,
+        r#"builtins.match "^(tar|zip)\\.(.*)$" "zip.gz" == ["zip" "gz"]"#,
+        r#"builtins.match "^([ab])+$" "aba" == ["a"]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+
+    let pattern = format!("^{}", "a".repeat(1024));
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "{pattern}" """#)),
         Err(Error::Limit)
     );
 }

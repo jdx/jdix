@@ -10,6 +10,7 @@ mod graph;
 mod native;
 mod relocated;
 pub(crate) mod store;
+mod structured;
 pub use fixed::Fetcher;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{FixedSource, fetch_input};
@@ -38,6 +39,14 @@ struct Derivation {
     env: BTreeMap<String, String>,
     inputs: Inputs,
     outputs: BTreeMap<String, Output>,
+    /// Present for `__structuredAttrs = true`. Only builds that see original
+    /// store paths support it.
+    #[serde(
+        default,
+        rename = "structuredAttrs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    structured_attrs: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -109,6 +118,15 @@ impl Derivation {
             .filter(|_| self.outputs.len() == 1)
             .ok_or_else(|| Unsupported("expected one output named out".into()))?;
         check_name(&out.path)?;
+        if let Some(attrs) = &self.structured_attrs {
+            let fields = [
+                ("builder", self.builder.as_str()),
+                ("name", self.name.as_str()),
+                ("system", self.system.as_str()),
+            ];
+            structured::validate(attrs, &self.env, fields, &out.path)?;
+            return Ok(&out.path);
+        }
         for (key, value) in &self.env {
             if key.is_empty() || key.contains(['=', '\0']) {
                 return Err(Invalid(format!("bad environment key {key:?}")));
@@ -175,6 +193,18 @@ impl Derivation {
             return Err(Invalid("out does not match output path".into()));
         }
         Ok(&out.path)
+    }
+
+    /// Relocated builds rewrite store paths in arguments and environment
+    /// variables only.
+    fn validate_relocated(&self, name: &str) -> Result<&str, BuildError> {
+        let out = self.validate(name)?;
+        if self.structured_attrs.is_some() {
+            return Err(Unsupported(
+                "structured attributes need original store paths; use BuildGraph".into(),
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -339,7 +369,7 @@ impl BuildPlan {
             return Err(Unsupported("expected one v4 derivation".into()));
         }
         let (name, drv) = doc.derivations.into_iter().next().unwrap();
-        drv.validate(&name)?;
+        drv.validate_relocated(&name)?;
         Self::prepare_one(&drv, json, store, staged.iter().collect(), isolated)
     }
 

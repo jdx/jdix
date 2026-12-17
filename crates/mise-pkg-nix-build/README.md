@@ -7,7 +7,7 @@ There are two build modes:
 - **Store paths** (`StorePlan::from_runtime` and `BuildGraph`). Bubblewrap mounts verified, unrelocated objects read-only at their original `/nix/store/<hash>-<name>` paths, like Nix's sandbox. Builders keep the real store paths in shebangs, rpaths and wrappers. The output is relocated afterwards, like a cached object.
 - **Pre-relocated inputs** (`BuildPlan` and `RelocatedBuildGraph`). Inputs are relocated before the build and mounted at their private paths. The builder must be self-contained, and the output may not contain any `/nix/store/` reference. The native locked-flake builds and `BuildPlan::from_runtime` use this mode. It runs under Bubblewrap on Linux and Seatbelt on macOS.
 
-Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. `BuildGraph` realizes [fixed-output derivations](#fixed-output-derivations) natively, without running their builders. Otherwise both modes reject structured attributes (`__structuredAttrs`), dynamic inputs, fixed-output or content-addressed builds, multiple outputs, reference constraints such as `allowedReferences`, and custom sandbox policies. Store-path builds are Linux only: on macOS, `StorePlan::from_runtime` and `BuildGraph::from_json` return `BuildError::Unsupported`, so use `RelocatedBuildGraph` there. There is no seccomp filter yet.
+Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. `BuildGraph` realizes [fixed-output derivations](#fixed-output-derivations) natively, without running their builders. Otherwise both modes reject dynamic inputs, fixed-output or content-addressed builds, multiple outputs, the reference constraints of ordinary derivations such as `allowedReferences`, and custom sandbox policies. Store-path builds support structured attributes (`__structuredAttrs`), including their `outputChecks`. Pre-relocated builds reject them. Store-path builds are Linux only: on macOS, `StorePlan::from_runtime` and `BuildGraph::from_json` return `BuildError::Unsupported`, so use `RelocatedBuildGraph` there. There is no seccomp filter yet.
 
 ## Build with original store paths on Linux
 
@@ -36,11 +36,29 @@ The builder runs in new namespaces with no network. It sees:
 - a writable `/nix/store`, backed by the build directory, in which it creates its output at the original path;
 - `/build` as its writable working directory;
 - private `/proc` and `/dev`, `/etc/passwd`, `/etc/group` and `/etc/hosts` with a `nixbld` user (uid 1000, gid 100), and the host name `localhost`;
-- `HOME=/homeless-shelter`, `PATH=/path-not-set`, `NIX_STORE=/nix/store`, `NIX_BUILD_CORES=1`, `NIX_LOG_FD=2`, `TERM=xterm-256color`, the derivation's variables (including `out` at its `/nix/store` path), and `NIX_BUILD_TOP`, `TMPDIR`, `TEMPDIR`, `TMP`, `TEMP` and `PWD` set to `/build`.
+- `HOME=/homeless-shelter`, `PATH=/path-not-set`, `NIX_STORE=/nix/store`, `NIX_BUILD_CORES=1`, `NIX_LOG_FD=2`, `TERM=xterm-256color`, the derivation's variables (including `out` at its `/nix/store` path), and `NIX_BUILD_TOP`, `TMPDIR`, `TEMPDIR`, `TMP`, `TEMP` and `PWD` set to `/build`. A derivation with structured attributes gets no variables of its own, as described below. As in Nix, `builtins.placeholder "out"` (`/1rz4g4…`, which an input-addressed derivation keeps) is replaced with the output path in the arguments, the variables and the structured attributes. The recipe ID still covers the derivation as written.
 
 No host directories, host shell or system Nix are mounted. After a successful build the executor removes `/build`, checks that the builder wrote nothing else into `/nix/store`, and moves the output to `<build directory>/<hash>-<name>`. Like Nix, it makes regular files read-only, executable exactly when the owner could execute them (modes 0444 and 0555). It then serializes the output as a NAR and scans it for the hash parts of the mounted closure and the output itself, as Nix does. These are the output's references. A complete `/nix/store/<hash>-<name>` reference must name a mounted object or the output exactly. Any other reference, a special file, a non-canonical file mode or a link outside the output and its closure fails the build. Links may point into the closure absolutely, or relatively with exactly enough `..` components to reach the store, as relocation accepts. The returned `StoreOutput` holds the output as a `LocalObject` with its NAR hash and references, and its runtime closure: the output first, then every object reachable from its references.
 
 `StoreOutput::relocate(output, prefix)` passes that runtime closure to `mise_pkg_relocate::relocate_trees`, with the same rules as cached installs. The first object in the report is the build output. Inputs that the output does not reference, such as the builder script, are not copied.
+
+### Structured attributes
+
+A derivation with `__structuredAttrs = true` is built as Nix 2.36 builds it. Its attributes are not passed as environment variables, not even `out` or the `env` attribute; nixpkgs' stdenv exports those itself. Instead the builder finds two files in `/build`, both mode 0644:
+
+- `.attrs.json`, named by `NIX_ATTRS_JSON_FILE`: the attributes as compact JSON with sorted keys, and `outputs` replaced by a map from output name to store path, such as `{"out":"/nix/store/<hash>-<name>"}`.
+- `.attrs.sh`, named by `NIX_ATTRS_SH_FILE`: a Bash `declare` for every attribute Bash can hold. That is a string, number, Boolean or `null`, or a list (`declare -a`) or set (`declare -A`) of those, under a valid Bash name. Other attributes, such as nested sets, are skipped without a warning, as in Nix.
+
+The file contents follow the official binary byte for byte, including its quirks. Numbers in `.attrs.sh` are truncated to 32 bits. A float appears there only if it is integral in single precision. `true` becomes `1` and `false` an empty word. The one known difference is in `.attrs.json`: floats use the shortest digits that read back exactly, where Nix's JSON library occasionally prints a longer form, such as `9.999999999999999e+22` for `1e23`.
+
+The output checks in `outputChecks.out` run after the reference scan:
+
+- `allowedReferences` and `disallowedReferences` apply to the output's references.
+- `allowedRequisites` and `disallowedRequisites` apply to its runtime closure, which always includes the output itself.
+- Each list holds store paths, or `"out"` for the output itself. A self-reference fails `allowedReferences` unless the list contains `"out"`. Any other output name is invalid.
+- `maxSize` limits the output's NAR size in bytes.
+
+A failed check returns `BuildError::Disallowed` or `BuildError::TooLarge` and removes the build directory. As in Nix 2.36, `ignoreSelfRefs`, unknown keys and checks for other outputs have no effect, and the top-level `allowedReferences` and similar attributes are ignored. `maxClosureSize` returns `BuildError::Unsupported`, because cached objects carry no NAR sizes. So do non-empty `exportReferencesGraph`, `passAsFile`, `requiredSystemFeatures`, `impureEnvVars`, `unsafeDiscardReferences`, `outputHash*` and `__`-prefixed attributes, and an `outputs` list other than `["out"]`. Every string in the attributes, keys included, must be a literal store reference the build can see.
 
 ### Local graphs
 
@@ -82,11 +100,12 @@ Anything else fails with `BuildError::Unsupported` naming the derivation, unless
 
 ### Run the sandbox tests
 
-To run the synthetic tests, point `MISE_PKG_TEST_STATIC_SH` at a trusted, statically linked BusyBox, such as `/usr/bin/busybox` on Debian and Ubuntu. The tests copy it into a disposable private directory and run it only inside Bubblewrap. The four-node graph checks scheduling and reuse. The store-path test builds a derivation whose builder script starts with a `#!/nix/store/...-busybox/bin/sh` shebang and records another input's store path. It checks the sandbox environment, the detected references and the relocated result, and that a reference outside the closure fails.
+To run the synthetic tests, point `MISE_PKG_TEST_STATIC_SH` at a trusted, statically linked BusyBox, such as `/usr/bin/busybox` on Debian and Ubuntu. The tests copy it into a disposable private directory and run it only inside Bubblewrap. The four-node graph checks scheduling and reuse. The store-path test builds a derivation whose builder script starts with a `#!/nix/store/...-busybox/bin/sh` shebang and records another input's store path. It checks the sandbox environment, the detected references and the relocated result, and that a reference outside the closure fails. The structured-attributes test checks the builder's exact environment, the contents and modes of `.attrs.json` and `.attrs.sh`, and failing `allowedReferences`, `disallowedRequisites` and `maxSize` checks.
 
 ```sh
 MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --lib graph::tests::isolated_diamond -- --ignored
 MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --test store -- --ignored
+MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --test structured -- --ignored
 MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --test fixed a_build_reads -- --ignored
 ```
 
@@ -143,7 +162,7 @@ The transport receives cache keys, as for `Client::install`. Return `io::ErrorKi
 
 `execute_trusted` runs the graph with `BuildGraph::execute_trusted_with_fetcher` and relocates the result with `StoreOutput::relocate`. Its transport downloads the fixed outputs, as for `Fetcher::new`. Planning already found them missing from the binary cache, so it is not asked again. Each download is checked against its pinned hash before any consumer is built, and a mismatch fails with `BuildError::Fixed`. If the package itself is cached, nothing is fetched or built, and the cached output and its runtime closure are relocated. The `ClosureReport` holds the relocation report, the origin of every relocated object (`Origin::Cache`, `Origin::LocalSource`, `Origin::Fetched`, or `Origin::Built` with its recipe ID), every cached derivation output, every fetched fixed output with its `.drv` path and NAR hash, and every local build with its `.drv` path, output, recipe ID and local NAR hash. Fixed outputs are reported by where their bytes came from. If a shared `BuildCache` already holds one realized from a binary cache by `BuildGraph`, it is listed with the cached outputs and has `Origin::Cache`.
 
-An uncached fixed output whose fetcher is not one of the [supported fetchers](#fixed-output-derivations) fails with `BuildError::Unsupported` naming the derivation, before anything runs. So do uncached sources, structured attributes on builds, multiple outputs and the other limits listed above. A package like the parity fixture's `default`, a `stdenv.mkDerivation` with a `fetchurl` source, works with its stdenv from cache.nixos.org, whether or not the cache has its source.
+An uncached fixed output whose fetcher is not one of the [supported fetchers](#fixed-output-derivations) fails with `BuildError::Unsupported` naming the derivation, before anything runs. So do uncached sources, multiple outputs and the other limits listed above. A package like the parity fixture's `default`, a `stdenv.mkDerivation` with a `fetchurl` source, works with its stdenv from cache.nixos.org, whether or not the cache has its source. So does its `script`, a `writeShellScriptBin` with structured attributes. For a structured derivation, `stdenv` and `shell` are read from its attributes.
 
 ### Test against a cache
 
@@ -153,7 +172,7 @@ The synthetic tests in `tests/closure.rs` use an in-memory signed cache and a fa
 MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --test closure -- --ignored
 ```
 
-The local test in `tests/flake.rs` builds the parity fixture's `default` package from `crates/mise-pkg-nix-runtime/tests/differential/parity/fixture/flake.nix` on Linux x86-64. It evaluates the flake with the native evaluator, checks that only the package itself would be built, then builds it in Bubblewrap with everything else from a cache.nixos.org mirror (62 objects, about 100 MB). It checks the relocated `share/hello-parity` files, including the README from the cached `fetchurl` source. The package installs no executable, so there is no binary to run. A second test hides the source tarball's narinfo, so the source is downloaded from the GNU mirrors through the fixed-output fetcher instead, and checks that it matches the NAR hash on cache.nixos.org before the same build. Set `MISE_PKG_TEST_NIXPKGS_TARBALL` to the GitHub archive of nixpkgs at `dd3cfcafd3168dacca0c76edcb40f60247041ade`, and `MISE_PKG_TEST_CACHE` to the mirror directory with keys as relative paths (`<hash>.narinfo`, `nar/<hash>.nar.zst`). A missing key is a cache miss. To fill the mirror, set `MISE_PKG_TEST_CACHE_FILL=https://cache.nixos.org` for one run, and the test downloads missing keys with `curl`. The fetched source is kept under `upstream/` in the mirror. Later runs need no network.
+The local tests in `tests/flake.rs` build two packages of the parity fixture in `crates/mise-pkg-nix-runtime/tests/differential/parity/fixture/flake.nix` on Linux x86-64. Each evaluates the flake with the native evaluator, checks that only the package itself would be built, then builds it in Bubblewrap with everything else from a cache.nixos.org mirror (about 100 MB in all). For `default`, the test checks the relocated `share/hello-parity` files, including the README from the cached `fetchurl` source. A second `default` test hides the source tarball's narinfo, so the source is downloaded from the GNU mirrors through the fixed-output fetcher instead, and checks that it matches the NAR hash on cache.nixos.org before the same build. `script` uses structured attributes. Its test runs the relocated `bin/hello-parity-script` and checks its output and that its shebang names the relocated bash. Set `MISE_PKG_TEST_NIXPKGS_TARBALL` to the GitHub archive of nixpkgs at `dd3cfcafd3168dacca0c76edcb40f60247041ade`, and `MISE_PKG_TEST_CACHE` to the mirror directory with keys as relative paths (`<hash>.narinfo`, `nar/<hash>.nar.zst`). A missing key is a cache miss. To fill the mirror, set `MISE_PKG_TEST_CACHE_FILL=https://cache.nixos.org` for one run, and the test downloads missing keys with `curl`. The fetched source is kept under `upstream/` in the mirror. Later runs need no network.
 
 ```sh
 MISE_PKG_TEST_NIXPKGS_TARBALL=$HOME/parity/nixpkgs.tar.gz MISE_PKG_TEST_CACHE=$HOME/parity/cache \
@@ -263,9 +282,31 @@ let json = closure.to_json(); // the whole closure, in Nix's v4 format
 
 `closure` evaluates `packages.<system>.<name>` of the root flake, falling back to `legacyPackages.<system>.<name>` like `nix build`. `root_nar` is the root flake directory as an uncompressed NAR and `root_nar_hash` an independently trusted SHA-256 SRI of it. The root's `flake.lock` must equal the fetched lock; only a lock without inputs may be absent, so check this before fetching. As in Nix, an input's `dir` only selects its entrypoint: evaluated code can read any file of a verified archive through its `outPath`, though never the host or an archive outside the lock. The evaluator reads each input from its verified NAR (up to 256 MiB, enough for nixpkgs, and at most 8 MiB of symlink targets across the whole archive, which `fetch` doesn't check) and calls each flake the way Nix does, with `self`, `inputs`, `follows` edges and source metadata from the lock (`outPath`, `narHash`, `rev`, `shortRev`, `lastModified`, `lastModifiedDate`). Both `nixpkgs.legacyPackages.${system}` and `import nixpkgs { inherit system; }` work.
 
-The result lists every derivation in the closure with its `.drv` path, output paths and version 4 JSON, plus every source store path. It matches `nix derivation show --recursive` from Nix 2.36. It is not a build graph as is: `BuildGraph::from_json` takes only the derivations to build locally and rejects fixed-output and structured-attribute derivations. Substitute or fetch those first and bind their outputs as external inputs. Unsupported built-ins and features fail closed. Errors name the file, line and column of the binding being evaluated. The closure is an untrusted description: it grants no permission to run its builders. Evaluation makes no network requests and runs no builders.
+The result lists every derivation in the closure with its `.drv` path, output paths and version 4 JSON, plus every source store path. It matches `nix derivation show --recursive` from Nix 2.36. It is not a build graph as is: `BuildGraph::from_json` takes only the derivations to realize locally, with every other output bound as an external input. Fixed-output derivations of the [supported fetchers](#fixed-output-derivations) can stay in the graph, and `execute_trusted_with_fetcher` realizes them. Bind any other fixed output from a binary cache. `ClosurePlan` substitutes cached outputs this way. Unsupported built-ins and features fail closed. Errors name the file, line and column of the binding being evaluated. The closure is an untrusted description: it grants no permission to run its builders. Evaluation makes no network requests and runs no builders.
 
 An input declared with `flake = false` supplies files without evaluating its `flake.nix`. For example, `builtins.readFile "${inputs.data}/version"` reads the exact text and `import (inputs.data + "/module.nix")` evaluates a module inside that verified tree. Only strings derived from the evaluator's own `outPath` grant access; a matching plain string does not.
+
+## Install a cached flake output on macOS or Linux
+
+Use `ClosurePlan::substitute` with an unmodified closure evaluated from a trusted flake. It requests only the named package output and its signed runtime references. It never plans or runs a build.
+
+```rust
+use mise_pkg_nix_build::{ClosurePlan, LocalFlake};
+use mise_pkg_store::Client;
+
+let flake = LocalFlake::snapshot(&project, include_file)?;
+let inputs = flake.fetch(fetch_source)?;
+let closure = flake.closure(&inputs, "aarch64-darwin", "default")?;
+let result = ClosurePlan::substitute(
+    &closure, "bin", &Client::default(), &store, &prefix, &prefix,
+    |key| cache_get(key),
+)?;
+if let Some(report) = result {
+    assert_eq!(report.objects[0].source.store_path, closure.outputs()["bin"]);
+}
+```
+
+Use a dedicated private verbatim store and a separate empty, short private prefix. Pass an unpublished staging directory before the prefix to stage relocation elsewhere. Publish only on success. The report distinguishes original NAR hashes from local tree digests. Only a definite miss for the root narinfo returns `None`. Missing references, verification failures and unsupported roots (including fixed outputs) return errors.
 
 ## Build a self-contained locked flake on Linux or macOS
 

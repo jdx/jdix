@@ -1,10 +1,9 @@
-//! Opt-in tests: build the parity fixture's `default` package from its
-//! `flake.nix` with dependencies from a local mirror of cache.nixos.org,
-//! and once more with its source tarball fetched from the GNU mirrors.
+//! Opt-in tests: build the parity fixture's packages from its `flake.nix`
+//! with dependencies from a local mirror of cache.nixos.org, and once more
+//! with the `default` package's source tarball fetched from the GNU mirrors.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use mise_pkg_nix_build::{BuildCache, ClosurePlan, FetchedSources, Origin};
-use mise_pkg_nix_eval::verified::FlakeClosure;
+use mise_pkg_nix_build::{BuildCache, ClosurePlan, ClosureReport, FetchedSources, Origin};
 use mise_pkg_store::Client;
 use mise_pkg_store::source::{nar_from_files, nar_hash};
 use sha2::{Digest, Sha256};
@@ -23,6 +22,8 @@ const NIXPKGS: &str =
 // Official Nix 2.36 agrees with the native evaluator on these paths.
 const DRV: &str = "/nix/store/gfif54n164q3hawavr44skyyqgs7ib8f-hello-parity-1.drv";
 const OUT: &str = "/nix/store/61jcw0gsahpvgxbwnhii756siqy261bp-hello-parity-1";
+const SCRIPT_DRV: &str = "/nix/store/qsf1lf6rikc0d1nz29hq23zna1h46vi6-hello-parity-script.drv";
+const SCRIPT_OUT: &str = "/nix/store/fzcy6pqgx4527493ish2nw8xmbc17326-hello-parity-script";
 const STDENV: &str = "/nix/store/b3yx80389pp7i2f7qpl0yiqgxhj8saj3-stdenv-linux";
 const SOURCE: &str = "/nix/store/wj7phsmi7ncidl8k00p489krqss7n9sd-hello-2.12.3.tar.gz";
 const SOURCE_DRV: &str = "/nix/store/qslzqxg2ylsz9qpv3r65qzw85v1sz7jr-hello-2.12.3.tar.gz.drv";
@@ -58,10 +59,10 @@ fn download(path: &Path, fill: Option<String>) -> io::Result<fs::File> {
     {
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
-        // Each download gets its own temporary file, so tests filling the
-        // same mirror at once never publish each other's partial files.
+        // Each download gets its own file, so tests filling the same key at
+        // once never share one. It is removed unless published.
         let partial = tempfile::Builder::new()
-            .prefix(".partial-")
+            .suffix(".partial")
             .tempfile_in(dir)?;
         let status = Command::new("curl")
             .args(["-sS", "--proto", "=https", "-o"])
@@ -74,7 +75,6 @@ fn download(path: &Path, fill: Option<String>) -> io::Result<fs::File> {
             return Err(io::Error::other(format!("{key}: curl {}", status.status)));
         }
         match String::from_utf8_lossy(&status.stdout).as_ref() {
-            // The rename is atomic. A concurrent winner wrote the same bytes.
             "200" => {
                 partial.persist(path).map_err(|e| e.error)?;
             }
@@ -105,8 +105,16 @@ impl Drop for Scratch {
     }
 }
 
-/// Evaluate the parity fixture's `default` package from its `flake.nix`.
-fn parity_closure() -> FlakeClosure {
+/// Evaluate a fixture package, check its paths and plan it in a private
+/// scratch directory. The scratch directory holds the store, the builds and
+/// the prefix `p`. With `fetch_source`, the mirror hides the source
+/// tarball's narinfo, so the source goes through the fixed-output fetcher.
+fn plan(
+    package: &str,
+    drv: &str,
+    out: &str,
+    fetch_source: bool,
+) -> (Scratch, PathBuf, ClosurePlan) {
     let fixture = Path::new(FIXTURE);
     let flake = fs::read(fixture.join("flake.nix")).unwrap();
     let lock = fs::read_to_string(fixture.join("flake.lock")).unwrap();
@@ -122,18 +130,11 @@ fn parity_closure() -> FlakeClosure {
     ])
     .unwrap();
     let closure = sources
-        .closure(&root, &nar_hash(&root), "x86_64-linux", "default")
+        .closure(&root, &nar_hash(&root), "x86_64-linux", package)
         .unwrap();
-    assert_eq!(closure.drv_path, DRV);
-    assert_eq!(closure.outputs()["out"], OUT);
-    closure
-}
+    assert_eq!(closure.drv_path, drv);
+    assert_eq!(closure.outputs()["out"], out);
 
-/// Plan and build the package, then check the relocated output. With
-/// `fetch_source`, the mirror hides the source tarball's narinfo, so the
-/// source goes through the fixed-output fetcher instead of the cache.
-fn build_parity_package(fetch_source: bool) {
-    let closure = parity_closure();
     let scratch = Scratch(
         tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -141,10 +142,10 @@ fn build_parity_package(fetch_source: bool) {
             .unwrap(),
     );
     let dir = scratch.0.path().canonicalize().unwrap();
-    let (store, builds, prefix) = (dir.join("store"), dir.join("builds"), dir.join("p"));
-    for path in [&store, &builds, &prefix] {
-        fs::create_dir(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["store", "builds", "p"] {
+        let path = dir.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let cache = setting("MISE_PKG_TEST_CACHE");
     let hidden = format!("{}.narinfo", &SOURCE["/nix/store/".len()..][..32]);
@@ -152,8 +153,8 @@ fn build_parity_package(fetch_source: bool) {
         &closure,
         "out",
         &Client::default(),
-        &store,
-        &builds,
+        &dir.join("store"),
+        &dir.join("builds"),
         |key| match fetch_source && key == hidden {
             true => Err(io::ErrorKind::NotFound.into()),
             false => mirror(&cache, key),
@@ -161,29 +162,16 @@ fn build_parity_package(fetch_source: bool) {
     )
     .unwrap();
     // Decided before anything runs: only the package is built locally.
-    assert_eq!(plan.builds(), [DRV]);
-    let cached: Vec<_> = plan
-        .cached()
-        .iter()
-        .map(|c| c.store_path.as_str())
-        .collect();
-    assert!(
-        cached.contains(&STDENV),
-        "stdenv should come from the cache"
-    );
-    if fetch_source {
-        assert_eq!(plan.fetches(), [SOURCE_DRV]);
-        assert!(!cached.contains(&SOURCE));
-    } else {
-        assert!(plan.fetches().is_empty());
-        assert!(cached.contains(&SOURCE), "the source should be cached");
-    }
-    eprintln!(
-        "{} cached outputs, {} objects installed",
-        cached.len(),
-        plan.objects().count()
-    );
+    assert_eq!(plan.builds(), [drv]);
+    (scratch, dir, plan)
+}
 
+/// Build the planned package alone, downloading any planned fetches into
+/// the mirror's `upstream/`, and relocate it into `<dir>/p`. Also return
+/// every URL requested.
+fn build(dir: &Path, plan: &ClosurePlan, drv: &str, out: &str) -> (ClosureReport, Vec<String>) {
+    let prefix = dir.join("p");
+    let cache = setting("MISE_PKG_TEST_CACHE");
     let mut downloads = Vec::new();
     let report = plan
         .execute_trusted(
@@ -196,57 +184,108 @@ fn build_parity_package(fetch_source: bool) {
             &prefix,
         )
         .unwrap();
-    if fetch_source {
-        eprintln!("downloaded {SOURCE} from {downloads:?}");
-        assert!(!downloads.is_empty());
-        assert_eq!(report.fetched.len(), 1);
-        let fetched = &report.fetched[0];
-        assert_eq!(
-            (fetched.drv.as_str(), fetched.store_path.as_str()),
-            (SOURCE_DRV, SOURCE)
-        );
-        // The same object the cache would have installed.
-        assert_eq!(fetched.nar_hash, SOURCE_NAR_HASH);
-    } else {
-        assert!(downloads.is_empty(), "{downloads:?}");
-        assert!(report.fetched.is_empty());
-    }
     assert_eq!(report.built.len(), 1);
     let built = &report.built[0];
-    assert_eq!((built.drv.as_str(), built.store_path.as_str()), (DRV, OUT));
+    assert_eq!((built.drv.as_str(), built.store_path.as_str()), (drv, out));
     assert_eq!(
-        report.origins[OUT],
+        report.origins[out],
         Origin::Built {
             recipe_id: built.recipe_id.clone()
         }
     );
     let output = &report.relocation.objects[0];
-    assert_eq!(output.source.store_path, OUT);
+    assert_eq!(output.source.store_path, out);
     assert!(output.path.starts_with(&prefix));
-    let share = output.path.join("share/hello-parity");
-    assert_eq!(
-        fs::read_to_string(share.join("greeting")).unwrap(),
-        "hello from hello-parity\n"
-    );
-    // The README comes from the fixed-output source tarball.
-    let readme = fs::read_to_string(share.join("README")).unwrap();
-    assert!(readme.contains("GNU Hello"), "{readme}");
     eprintln!(
         "built {} as recipe {} into {}",
         built.store_path,
         built.recipe_id,
         output.path.display()
     );
+    (report, downloads)
 }
 
 #[test]
 #[ignore = "requires Bubblewrap, the pinned nixpkgs tarball and a cache.nixos.org mirror (see README)"]
 fn builds_the_parity_package_with_cached_dependencies() {
-    build_parity_package(false);
+    let (_scratch, dir, plan) = plan("default", DRV, OUT, false);
+    assert!(plan.fetches().is_empty());
+    let cached: Vec<_> = plan
+        .cached()
+        .iter()
+        .map(|c| c.store_path.as_str())
+        .collect();
+    for path in [STDENV, SOURCE] {
+        assert!(cached.contains(&path), "{path} should come from the cache");
+    }
+    eprintln!(
+        "{} cached outputs, {} objects installed",
+        cached.len(),
+        plan.objects().count()
+    );
+    let (report, downloads) = build(&dir, &plan, DRV, OUT);
+    assert!(downloads.is_empty(), "{downloads:?}");
+    assert!(report.fetched.is_empty());
+    check_parity_share(&report);
+}
+
+/// The relocated files, including the README from the source tarball.
+fn check_parity_share(report: &ClosureReport) {
+    let share = report.relocation.objects[0].path.join("share/hello-parity");
+    assert_eq!(
+        fs::read_to_string(share.join("greeting")).unwrap(),
+        "hello from hello-parity\n"
+    );
+    let readme = fs::read_to_string(share.join("README")).unwrap();
+    assert!(readme.contains("GNU Hello"), "{readme}");
 }
 
 #[test]
 #[ignore = "requires Bubblewrap, the pinned nixpkgs tarball, a cache.nixos.org mirror and hello's source (see README)"]
 fn builds_the_parity_package_with_a_fetched_source() {
-    build_parity_package(true);
+    let (_scratch, dir, plan) = plan("default", DRV, OUT, true);
+    assert_eq!(plan.fetches(), [SOURCE_DRV]);
+    let cached: Vec<_> = plan
+        .cached()
+        .iter()
+        .map(|c| c.store_path.as_str())
+        .collect();
+    assert!(
+        cached.contains(&STDENV),
+        "stdenv should come from the cache"
+    );
+    assert!(!cached.contains(&SOURCE));
+    let (report, downloads) = build(&dir, &plan, DRV, OUT);
+    eprintln!("downloaded {SOURCE} from {downloads:?}");
+    assert!(!downloads.is_empty());
+    let fetched: Vec<_> = report
+        .fetched
+        .iter()
+        .map(|f| (f.drv.as_str(), f.store_path.as_str(), f.nar_hash.as_str()))
+        .collect();
+    // The same object the cache would have installed.
+    assert_eq!(fetched, [(SOURCE_DRV, SOURCE, SOURCE_NAR_HASH)]);
+    check_parity_share(&report);
+}
+
+/// `writeShellScriptBin` uses structured attributes, so its builder reads
+/// `.attrs.sh` through stdenv's setup.
+#[test]
+#[ignore = "requires Bubblewrap, the pinned nixpkgs tarball and a cache.nixos.org mirror (see README)"]
+fn builds_and_runs_the_parity_script() {
+    let (_scratch, dir, plan) = plan("script", SCRIPT_DRV, SCRIPT_OUT, false);
+    let (report, _) = build(&dir, &plan, SCRIPT_DRV, SCRIPT_OUT);
+    let script = report.relocation.objects[0]
+        .path
+        .join("bin/hello-parity-script");
+    let run = Command::new(&script).env_clear().output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8(run.stdout).unwrap(),
+        "hello from hello-parity\n"
+    );
+    // Its shebang names the relocated bash from the cache.
+    let text = fs::read_to_string(&script).unwrap();
+    let bash = text.lines().next().unwrap().strip_prefix("#!").unwrap();
+    assert!(Path::new(bash).starts_with(dir.join("p")), "{text}");
 }

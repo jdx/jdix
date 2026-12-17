@@ -50,11 +50,14 @@
 //! `builtins.match` and `__match` match a whole string using ASCII literal
 //! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
 //! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
-//! on individual atoms. An optional final `$` and captures containing
-//! nonempty, unescaped literal alternatives such as `(tar|gz)` are supported.
+//! on individual atoms. Optional leading `^` and trailing `$` anchors and
+//! captures containing nonempty, unescaped literal alternatives such as
+//! `(tar|gz)` are supported.
 //! A final capture without alternatives that requires at least one byte
 //! may repeat with `*` or `+`. It returns its last match or null for zero
-//! iterations. Nested captures are unsupported. Patterns are limited to 1024 bytes.
+//! iterations. A capture followed by `?` returns null when skipped and the
+//! empty string when it participates without consuming a byte. Nested
+//! captures are unsupported. Patterns are limited to 1024 bytes.
 //! The matching table and candidate comparisons share the work budget.
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
@@ -339,8 +342,9 @@ impl CompatibilityTarget {
     /// `builtins.toFile` calculates a logical path for text with plain source
     /// references. It never writes a file or authorizes reads from the store.
     /// `builtins.path` computes a recursive source identity for an archive
-    /// path, optionally with a new name. Filters, hash assertions and flat
-    /// copies are unsupported. Its result cannot be used to open a file.
+    /// path, optionally with a new name or a predicate over child paths and
+    /// types. Hash assertions and flat copies are unsupported. Its result
+    /// cannot be used to open a file.
     /// Direct `import <nix/fetchurl.nix>` uses a native metadata helper for
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.

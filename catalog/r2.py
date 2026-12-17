@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
 from http.client import HTTPSConnection
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ BUCKET = "mise-nix-index"
 ORIGIN = "nix.jdx.dev"
 LIMIT = 16 * 1024 * 1024
 POINTER_LIMIT = 256
+SHARD_WORKERS = 4
 HEX = re.compile(r"[0-9a-f]{64}")
 
 
@@ -141,9 +143,9 @@ def _hashed(path: Path, digest: str) -> bytes:
     return data
 
 
-def _objects(
-    feed: Path, sequence: int, snapshot_id: str, expires: int
-) -> Iterator[tuple[str, bytes]]:
+def _publish_objects(
+    r2: _R2, prefix: str, feed: Path, sequence: int, snapshot_id: str, expires: int
+) -> None:
     snapshot = f"snapshots/{snapshot_id}/snapshot"
     snapshot_bytes = _hashed(feed / f"{snapshot}.json", snapshot_id)
     metadata = json.loads(snapshot_bytes)
@@ -153,15 +155,24 @@ def _objects(
     manifest = f"manifests/{manifest_id}/manifest"
     manifest_bytes = _hashed(feed / f"{manifest}.json", manifest_id)
     shards = {_hex(shard["sha256"]) for shard in json.loads(manifest_bytes)["shards"]}
-    for digest in sorted(shards):
+
+    def upload_shard(digest: str) -> None:
         name = f"shards/{digest}"
-        yield name, _hashed(feed / name, digest)
+        _immutable(r2, f"{prefix}/{name}", _hashed(feed / name, digest))
+
+    # Bound both queued work and resident shard bodies. Join even on failure
+    # before advancing to another batch or publishing either signed document.
+    pending = iter(sorted(shards))
+    with ThreadPoolExecutor(max_workers=SHARD_WORKERS) as pool:
+        while batch := list(islice(pending, SHARD_WORKERS)):
+            list(pool.map(upload_shard, batch))
+
     for name, data in ((manifest, manifest_bytes), (snapshot, snapshot_bytes)):
         signature = _read(feed / f"{name}.sig", 64)
         if len(signature) != 64:
             raise ValueError(f"invalid signature length: {name}.sig")
-        yield f"{name}.json", data
-        yield f"{name}.sig", signature
+        _immutable(r2, f"{prefix}/{name}.json", data)
+        _immutable(r2, f"{prefix}/{name}.sig", signature)
 
 
 def _public(key: str, limit: int) -> bytes:
@@ -238,8 +249,7 @@ def publish(mirror: Path, key_id: str, previous: bytes | None, expires: int) -> 
     if current_bytes not in (previous, candidate):
         raise RuntimeError("R2 stable pointer differs from the trusted previous pointer")
 
-    for name, data in _objects(feed, sequence, snapshot_id, expires):
-        _immutable(r2, f"{prefix}/{name}", data)
+    _publish_objects(r2, prefix, feed, sequence, snapshot_id, expires)
 
     if time.time() >= expires:
         raise RuntimeError("catalog candidate expired before the channel write")
