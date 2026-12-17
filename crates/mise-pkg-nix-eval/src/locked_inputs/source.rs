@@ -67,12 +67,9 @@ impl Source {
         };
         if !valid_owner
             || !component(repo)
-            || rev.len() != 40
-            || !rev
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !revision(rev)
             || !sha256_sri(nar_hash)
-            || dir.is_some_and(|path| !path.split('/').all(component))
+            || dir.is_some_and(|path| !subdirectory(path))
         {
             return Err(invalid());
         }
@@ -104,6 +101,17 @@ pub(super) fn component(part: &str) -> bool {
         && part
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
+pub(super) fn revision(rev: &str) -> bool {
+    rev.len() == 40
+        && rev
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub(super) fn subdirectory(path: &str) -> bool {
+    path.split('/').all(component)
 }
 
 pub(super) fn sha256_sri(hash: &str) -> bool {
