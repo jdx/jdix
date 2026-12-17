@@ -37,13 +37,19 @@ pub enum Entry<'a> {
     },
 }
 
+struct Indexed<'a> {
+    entry: Entry<'a>,
+    // For non-root nodes, all bytes needed after the standalone NAR header.
+    node: &'a [u8],
+}
+
 /// Read-only index over a verified directory archive. Regular file contents
 /// borrow the input and retain their original bytes, including NULs.
 pub struct VerifiedSource<'a> {
     nar_hash: String,
     digest: [u8; 32],
     nar_size: usize,
-    entries: BTreeMap<Box<[u8]>, Entry<'a>>,
+    entries: BTreeMap<Box<[u8]>, Indexed<'a>>,
 }
 
 impl<'a> VerifiedSource<'a> {
@@ -77,6 +83,7 @@ impl<'a> VerifiedSource<'a> {
             Root::Directory => Ok(Index {
                 entries: BTreeMap::new(),
                 remaining: MAX_PATH_BYTES,
+                starts: Vec::new(),
                 link_bytes,
             }),
             Root::File => Err(invalid("expected a source directory")),
@@ -104,13 +111,13 @@ impl<'a> VerifiedSource<'a> {
     pub fn file(&self, path: &str) -> io::Result<&'a [u8]> {
         validate_path(path)?;
         for (i, _) in path.match_indices('/') {
-            match self.entries.get(&path.as_bytes()[..i]) {
+            match self.entries.get(&path.as_bytes()[..i]).map(|v| &v.entry) {
                 Some(Entry::Directory) => {}
                 Some(_) => return Err(invalid("expected a source directory")),
                 None => return Err(io::ErrorKind::NotFound.into()),
             }
         }
-        match self.entries.get(path.as_bytes()) {
+        match self.entries.get(path.as_bytes()).map(|v| &v.entry) {
             Some(Entry::Regular { contents, .. }) => Ok(contents),
             Some(_) => Err(invalid("expected a regular source file")),
             None => Err(io::ErrorKind::NotFound.into()),
@@ -122,7 +129,7 @@ impl<'a> VerifiedSource<'a> {
     pub fn entries(&self) -> impl Iterator<Item = (&[u8], &Entry<'a>)> {
         self.entries
             .iter()
-            .map(|(path, entry)| (path.as_ref(), entry))
+            .map(|(path, entry)| (path.as_ref(), &entry.entry))
     }
 }
 
@@ -142,7 +149,9 @@ fn validate_path(path: &str) -> io::Result<()> {
 }
 
 struct Index<'a> {
-    entries: BTreeMap<Box<[u8]>, Entry<'a>>,
+    // One start slice per active ancestor, bounded by the decoder depth.
+    starts: Vec<&'a [u8]>,
+    entries: BTreeMap<Box<[u8]>, Indexed<'a>>,
     remaining: usize,
     link_bytes: usize,
 }
@@ -153,12 +162,23 @@ impl<'a> Index<'a> {
             return Err(invalid("source NAR paths exceed limits"));
         }
         self.remaining -= path.len();
-        self.entries.insert(path.into(), entry);
+        self.entries
+            .insert(path.into(), Indexed { entry, node: &[] });
         Ok(())
     }
 }
 
 impl<'a> Sink<&'a [u8]> for Index<'a> {
+    fn begin_child(&mut self, input: &&'a [u8]) {
+        self.starts.push(input);
+    }
+
+    fn end_child(&mut self, path: &[u8], input: &&'a [u8]) {
+        let start = self.starts.pop().expect("balanced NAR node callbacks");
+        let indexed = self.entries.get_mut(path).expect("decoded child");
+        indexed.node = &start[..start.len() - input.len()];
+    }
+
     fn directory(&mut self, path: &[u8]) -> io::Result<()> {
         self.insert(path, Entry::Directory)
     }

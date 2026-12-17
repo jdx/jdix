@@ -15,6 +15,10 @@ pub(crate) fn padding(len: u64) -> &'static [u8] {
 }
 
 pub(crate) trait Sink<R> {
+    // Delimit the canonical node bytes, excluding the enclosing entry.
+    // A slice-backed sink can borrow each subtree without re-encoding it.
+    fn begin_child(&mut self, _input: &R) {}
+    fn end_child(&mut self, _path: &[u8], _input: &R) {}
     fn directory(&mut self, path: &[u8]) -> io::Result<()>;
     fn end_directory(&mut self, _path: &[u8]) {}
     // Consume exactly len bytes. Padding belongs to the decoder.
@@ -128,6 +132,7 @@ impl<R: Read> Archive<R> {
                         return Err(invalid("unsafe or unordered NAR entry"));
                     }
                     self.expect(b"node")?;
+                    sink.begin_child(&self.input);
                     let kind = self.kind()?;
                     let parent = path.len();
                     if parent != 0 {
@@ -135,6 +140,7 @@ impl<R: Read> Archive<R> {
                     }
                     path.extend_from_slice(&name);
                     self.node(&kind, path, depth + 1, sink)?;
+                    sink.end_child(path, &self.input);
                     path.truncate(parent);
                     self.expect(b")")?;
                     previous = name;
