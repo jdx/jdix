@@ -1,7 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use mise_pkg_nix_build::{BuildError, DevShellPlan, LocalObject};
-use mise_pkg_nix_eval::verified::{ClosureDerivation, FlakeClosure};
+use mise_pkg_nix_eval::verified::{FlakeClosure, flake_closure};
+use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,69 +10,61 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-const ROOT: &str = "/nix/store/11111111111111111111111111111111-shell.drv";
-const OUT: &str = "/nix/store/22222222222222222222222222222222-shell";
-const STDENV: &str = "/nix/store/33333333333333333333333333333333-stdenv";
-const SH: &str = "/nix/store/44444444444444444444444444444444-shell";
-const TOOL: &str = "/nix/store/55555555555555555555555555555555-tool";
 const HOOK: &str = "echo should-not-run; exit 42";
 
 fn fixture(dir: &Path) -> (FlakeClosure, Vec<LocalObject>) {
-    let mut derivations = BTreeMap::new();
-    let mut inputs = BTreeMap::new();
-    let mut objects = Vec::new();
-    let shell = format!("{SH}/bin/sh");
-    for path in [STDENV, SH, TOOL] {
-        let name = path.strip_prefix("/nix/store/").unwrap();
-        let file = dir.join(name);
-        fs::create_dir_all(file.join("bin")).unwrap();
-        objects.push(LocalObject {
-            store_path: path.into(),
-            nar_hash: format!("sha256:{}", "0".repeat(52)),
-            path: file,
-            references: Default::default(),
-        });
-        let env = if path == STDENV {
-            json!({"shell": shell})
-        } else {
-            json!({})
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }:
+        let
+          system = "SYSTEM";
+          boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+          shell = "${boot}/bin/sh";
+          stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+          tool = derivation { name = "tool"; inherit system; builder = shell; };
+        in {
+          devShells.SYSTEM.default = derivation {
+            name = "dev"; inherit system stdenv;
+            builder = shell;
+            args = [ "-c" "exit 99" ];
+            nativeBuildInputs = [ tool ];
+            shellHook = "echo should-not-run; exit 42";
+            MESSAGE = "literal $(exit 77)";
+          };
+          packages.SYSTEM.default = self.devShells.SYSTEM.default;
         };
-        derivations.insert(
-            format!("{path}.drv"),
-            ClosureDerivation {
-                outputs: BTreeMap::from([("out".into(), path.into())]),
-                json: json!({"env": env}),
-            },
-        );
-        inputs.insert(
-            format!("{name}.drv"),
-            json!({"outputs":["out"],"dynamicOutputs":{}}),
-        );
-    }
-    derivations.insert(
-        ROOT.into(),
-        ClosureDerivation {
-            outputs: BTreeMap::from([("out".into(), OUT.into())]),
-            json: json!({
-                "version":4, "system":format!("{}-linux",std::env::consts::ARCH),
-                "builder":shell, "args":["-c","exit 99"], "name":"shell",
-                "env":{"out":OUT, "stdenv":STDENV, "nativeBuildInputs":TOOL,
-                       "shellHook":HOOK, "MESSAGE":"literal $(exit 77)"},
-                "inputs":{"srcs":[],"drvs":inputs},
-                "outputs":{"out":{"path":OUT.strip_prefix("/nix/store/").unwrap()}}
-            }),
-        },
-    );
-    fs::write(objects[1].path.join("bin/sh"), "").unwrap();
-    (
-        FlakeClosure {
-            attribute: "devShells.default".into(),
-            drv_path: ROOT.into(),
-            derivations,
-            sources: Default::default(),
-        },
-        objects,
+    }"#
+    .replace("SYSTEM", &system);
+    let nar = nar_from_files([("flake.nix", flake.as_bytes(), false)]).unwrap();
+    let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let closure = flake_closure(
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+        &root,
+        &BTreeMap::new(),
+        &system,
+        "default",
     )
+    .unwrap();
+    let objects: Vec<_> = ["stdenv", "boot", "tool"]
+        .into_iter()
+        .map(|name| {
+            let drv = closure
+                .derivations
+                .values()
+                .find(|drv| drv.json["name"] == name)
+                .unwrap();
+            let path = dir.join(name);
+            fs::create_dir_all(path.join("bin")).unwrap();
+            LocalObject {
+                store_path: drv.outputs["out"].clone(),
+                nar_hash: format!("sha256:{}", "0".repeat(52)),
+                path,
+                references: Default::default(),
+            }
+        })
+        .collect();
+    fs::write(objects[1].path.join("bin/sh"), "").unwrap();
+    (closure, objects)
 }
 
 #[test]
@@ -88,12 +81,13 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
         DevShellPlan::new(&closure, &objects[..2]),
         Err(BuildError::Invalid(_))
     ));
-    closure.derivations.get_mut(ROOT).unwrap().json["env"]["BASH_ENV"] = json!("startup");
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["BASH_ENV"] =
+        json!("startup");
     assert!(matches!(
         DevShellPlan::new(&closure, &objects),
         Err(BuildError::Unsupported(_))
     ));
-    closure.derivations.remove(ROOT);
+    closure.derivations.remove(&closure.drv_path);
     assert!(matches!(
         DevShellPlan::new(&closure, &objects),
         Err(BuildError::Invalid(_))
@@ -103,7 +97,9 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
 // Run the host Bash as a synthetic store object. A static shell starts
 // its loader inside the sandbox, with just Bash's libraries in the object.
 // No host library directory is mounted or searched by the sandbox.
-fn stage_bash(root: &Path) {
+fn stage_bash(object: &LocalObject) {
+    let root = &object.path;
+    let store = &object.store_path;
     fs::copy(
         std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap(),
         root.join("bin/ash"),
@@ -133,7 +129,9 @@ fn stage_bash(root: &Path) {
     let sh = root.join("bin/sh");
     fs::write(
         &sh,
-        format!("#!{SH}/bin/ash\nexec {SH}/{loader} --library-path {SH} {SH}/bash \"$@\"\n"),
+        format!(
+            "#!{store}/bin/ash\nexec {store}/{loader} --library-path {store} {store}/bash \"$@\"\n"
+        ),
     )
     .unwrap();
     fs::set_permissions(sh, fs::Permissions::from_mode(0o555)).unwrap();
@@ -144,7 +142,7 @@ fn stage_bash(root: &Path) {
 fn runs_only_setup_and_the_explicit_command_in_a_fresh_sandbox() {
     let temp = tempfile::tempdir().unwrap();
     let (closure, objects) = fixture(temp.path());
-    stage_bash(&objects[1].path);
+    stage_bash(&objects[1]);
     let setup = objects[0].path.join("setup");
     fs::write(
         &setup,
