@@ -41,15 +41,19 @@ fn read_record(path: &Path) -> io::Result<String> {
     Ok(read_private_record(path, HEADER + MAX_INFO)?.1)
 }
 
-pub(super) fn check_identity(registry: &Path, object: &Object) -> io::Result<()> {
+// Return the directory of a matching proof so a durable claimant can
+// sync its name under the same lock before making the root permanent.
+pub(super) fn check_identity(registry: &Path, object: &Object) -> io::Result<Option<fs::File>> {
     let directory = registry.join(DIRECTORY);
-    let check = || {
-        store::open_private(&directory)?;
-        read_record(&directory.join(key(&object.store_path)?))
+    let check = || -> io::Result<fs::File> {
+        let dir = store::open_private(&directory)?;
+        let text = read_record(&directory.join(key(&object.store_path)?))?;
+        check_header(&text, object)?;
+        Ok(dir)
     };
     match check() {
-        Ok(text) => check_header(&text, object),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -142,7 +146,9 @@ impl Registry {
                     {
                         return Err(err);
                     }
-                    store::open_private(&directory)?;
+                    // Persist any proofs left visible by a failed writer
+                    // before allowing transport callbacks to take pins.
+                    sync_directory(&store::open_private(&directory)?)?;
                     sync_directory(&guard.0)?;
                     // Reject known conflicts before requesting any archive.
                     let objects: HashMap<_, _> = selection

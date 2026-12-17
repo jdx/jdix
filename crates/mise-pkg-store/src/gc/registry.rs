@@ -275,7 +275,11 @@ impl Registry {
             }
         }
         owner::check_claims(&directory, object)?;
-        inventory::check_identity(&directory, object)?;
+        if let Some(proofs) = inventory::check_identity(&directory, object)? {
+            // A writer can fail after the proof rename but before syncing
+            // it. A durable root must not outlive that identity commitment.
+            sync_directory(&proofs)?;
+        }
         Ok(guard)
     }
 
