@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// or `gitlab:OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
 /// and an optional boolean `flake`. These pins must match their original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
-/// owners, implicit inputs and registry lookups are unsupported.
+/// owners and registry lookups are unsupported. A GitHub root can instead
+/// spell a full revision as `?rev=FULL_REV` with no other URL options.
 /// The shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
 /// GitHub also accepts a single named component in place of FULL_REV when it
@@ -25,6 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
 /// [super::reconcile_all] also checks the replaced literal forge URL in the
 /// child, including an optional revision, supported GitHub ref or subdirectory.
+/// Only such a checked parent override may supply a required child output
+/// parameter with no input declaration. Other implicit inputs are unsupported.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -80,7 +83,21 @@ pub(super) fn check_inputs(
     }
     for (name, edge) in edges {
         let mismatch = || Error::DeclarationMismatch(name.clone());
-        let binding = inputs.get(name).ok_or_else(mismatch)?;
+        let Some(binding) = inputs.get(name) else {
+            // The parent's literal follows already agrees with this lock
+            // edge. Only an explicit, required output argument can introduce
+            // an implicit dependency. Never infer one from an open pattern.
+            if overridden.contains(name)
+                && matches!(edge, Input::Follows(path) if !path.is_empty())
+                && name != "self"
+                && let Some(Expr::Lambda(Param::Fields { names, .. }, _)) =
+                    fields(expr)?.get("outputs").map(value).transpose()?
+                && matches!(names.get(name), Some((None, _)))
+            {
+                continue;
+            }
+            return Err(mismatch());
+        };
         let declaration = fields(value(binding)?)?;
         let matches = match edge {
             Input::Direct(id) => {
@@ -240,7 +257,21 @@ fn direct_matches(declaration: &Fields, url: &str, flake: bool) -> Result<bool, 
         Some(Expr::Var(v, _)) if v == "true" || v == "false" => v == "true",
         _ => return Err(unsupported("non-boolean input flake flag")),
     };
-    Ok(declared_flake == flake && literal(declaration, "url")? == url)
+    let declared = literal(declaration, "url")?;
+    Ok(declared_flake == flake && (declared == url || github_revision_query(declared, url)))
+}
+
+// Compare the two literal spellings of a full GitHub revision. The
+// canonical URL is derived from matching original and locked fields.
+// No query decoding, duplicate options or directory suffixes.
+fn github_revision_query(declared: &str, canonical: &str) -> bool {
+    let Some((base, rev)) = declared.split_once("?rev=") else {
+        return false;
+    };
+    base.starts_with("github:")
+        && !base.contains('?')
+        && revision(rev)
+        && canonical.rsplit_once('/') == Some((base, rev))
 }
 
 fn unsupported(feature: &'static str) -> Error {
@@ -329,7 +360,7 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
         .ok_or_else(|| Error::UnsupportedSource(id.into()))
 }
 
-// Construct the only accepted spelling from validated components. Never
+// Construct the canonical spelling from validated components. Never
 // decode, normalize, follow a redirect or interpret arbitrary URL options.
 fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<String, Error> {
     // Recognize a pinned shorthand without resolving a registry entry.
