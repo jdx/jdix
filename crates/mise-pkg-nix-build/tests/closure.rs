@@ -7,9 +7,13 @@ mod develop;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_nix_build::{BuildCache, BuildError, ClosurePlan, Origin};
+use mise_pkg_nix_build::{
+    BuildCache, BuildError, BuildGraph, ClosurePlan, Fetcher, Origin, StoreInputs,
+};
 use mise_pkg_nix_eval::verified::{ClosureDerivation, FlakeClosure};
 use mise_pkg_store::Client;
+use mise_pkg_store::derivation::FixedHash;
+use mise_pkg_store::identity::FixedOutput;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -18,12 +22,12 @@ use std::fs;
 use std::io::{self, Cursor};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
 const BOOT: &str = "/nix/store/33333333333333333333333333333333-boot.sh";
 const STDENV: &str = "/nix/store/44444444444444444444444444444444-stdenv";
-const SRC: &str = "/nix/store/55555555555555555555555555555555-src.txt";
 const TOOL: &str = "/nix/store/66666666666666666666666666666666-tool";
 const OUT: &str = "/nix/store/77777777777777777777777777777777-hello";
 const BUSYBOX_DRV: &str = "/nix/store/88888888888888888888888888888888-busybox.drv";
@@ -31,6 +35,24 @@ const STDENV_DRV: &str = "/nix/store/99999999999999999999999999999999-stdenv.drv
 const SRC_DRV: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv";
 const TOOL_DRV: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool.drv";
 const ROOT_DRV: &str = "/nix/store/cccccccccccccccccccccccccccccccc-hello.drv";
+const SRC_TEXT: &[u8] = b"fetched source\n";
+const SRC_URL: &str = "https://example.invalid/src.txt";
+/// Another `fetchurl` of the same name and hash from a different URL, so the
+/// same output path.
+const SRC2_DRV: &str = "/nix/store/ffffffffffffffffffffffffffffffff-src.txt.drv";
+const SRC2_URL: &str = "https://other.invalid/src.txt";
+const MIRRORS: &str = "/nix/store/dddddddddddddddddddddddddddddddd-mirrors-list";
+
+/// The fixed output's path follows from its pinned hash, as in Nix.
+static SRC: LazyLock<String> = LazyLock::new(|| {
+    FixedOutput::from_hash("src.txt", FixedHash::Flat(Sha256::digest(SRC_TEXT).into()))
+        .unwrap()
+        .path
+});
+
+fn src() -> &'static str {
+    &SRC
+}
 
 /// One builder for the tool and the package, run by the cached BusyBox.
 const SCRIPT: &str = r#"set -eu
@@ -47,6 +69,7 @@ package)
   printf '%s\n' "$line" > "$out/share/setup"
   IFS= read -r line < "$src"
   printf '%s\n' "$line" > "$out/share/src"
+  if [ -n "${keep_src:-}" ]; then printf '%s\n' "$src" > "$out/share/src-path"; fi
   /bin/sh -c 'echo sandbox-sh' > "$out/share/sh"
   printf '#!%s/sh\nexec %s/bin/tool "$@"\n' "$bin" "$tool" > "$out/bin/hello"
   $bin/chmod +x "$out/bin/hello"
@@ -214,8 +237,8 @@ fn populate(cache: &mut FakeCache, shell: &[u8], wanted: &[&str]) {
         let setup = Node::File(b"stdenv setup\n".to_vec(), false);
         cache.add(STDENV, Node::Dir(vec![("setup", setup)]), &[BUSYBOX]);
     }
-    if has(SRC) {
-        cache.add(SRC, Node::File(b"fetched source\n".to_vec(), false), &[]);
+    if has(src()) {
+        cache.add(src(), Node::File(SRC_TEXT.to_vec(), false), &[]);
     }
     if has(TOOL) {
         let tool = Node::File(format!("#!{BUSYBOX}/bin/sh\necho cached\n").into(), true);
@@ -243,7 +266,11 @@ fn derivation(name: &str, output: Option<&str>, env: Value, drvs: &[&str], srcs:
             json!({ "out": { "path": base(path) } })
         }
         None => {
-            json!({ "out": { "hash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "method": "flat" } })
+            let sri = format!(
+                "sha256-{}",
+                BASE64_STANDARD.encode(Sha256::digest(SRC_TEXT))
+            );
+            json!({ "out": { "hash": sri, "method": "flat" } })
         }
     };
     let drvs: serde_json::Map<_, _> = drvs
@@ -265,6 +292,20 @@ fn derivation(name: &str, output: Option<&str>, env: Value, drvs: &[&str], srcs:
         "inputs": { "srcs": srcs.iter().map(|s| base(s)).collect::<Vec<_>>(), "drvs": drvs },
         "outputs": outputs,
     })
+}
+
+/// The source: nixpkgs' `fetchurl` of [SRC_URL], pinned to [SRC_TEXT]. Its
+/// builder would need BusyBox, but it is never run.
+fn fetchurl() -> Value {
+    let mut drv = derivation(
+        "src.txt",
+        None,
+        json!({ "out": src() }),
+        &[BUSYBOX_DRV],
+        &[],
+    );
+    drv["structuredAttrs"] = json!({ "urls": [SRC_URL], "outputHashMode": "flat" });
+    drv
 }
 
 /// hello <- tool, stdenv, src (fixed output), busybox; stdenv and tool
@@ -292,13 +333,7 @@ fn closure() -> FlakeClosure {
                 ),
             ),
         ),
-        (
-            SRC_DRV.to_owned(),
-            entry(
-                SRC,
-                derivation("src.txt", None, json!({ "out": SRC }), &[BUSYBOX_DRV], &[]),
-            ),
-        ),
+        (SRC_DRV.to_owned(), entry(src(), fetchurl())),
         (
             TOOL_DRV.to_owned(),
             entry(
@@ -319,7 +354,7 @@ fn closure() -> FlakeClosure {
                 derivation(
                     "hello",
                     Some(OUT),
-                    json!({ "role": "package", "stdenv": STDENV, "tool": TOOL, "src": SRC }),
+                    json!({ "role": "package", "stdenv": STDENV, "tool": TOOL, "src": src() }),
                     &[BUSYBOX_DRV, STDENV_DRV, SRC_DRV, TOOL_DRV],
                     &[BUILDER],
                 ),
@@ -364,8 +399,16 @@ impl Dirs {
     }
 
     fn plan(&self, cache: &FakeCache) -> Result<ClosurePlan, BuildError> {
+        self.plan_closure(&closure(), cache)
+    }
+
+    fn plan_closure(
+        &self,
+        closure: &FlakeClosure,
+        cache: &FakeCache,
+    ) -> Result<ClosurePlan, BuildError> {
         ClosurePlan::new(
-            &closure(),
+            closure,
             "out",
             &cache.client(),
             &self.store,
@@ -397,7 +440,7 @@ fn store_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str
 #[test]
 fn cache_hit_installs_the_package_without_looking_at_its_inputs() {
     let mut cache = FakeCache::new();
-    let everything = [BUSYBOX, BUILDER, BOOT, STDENV, SRC, TOOL, OUT];
+    let everything = [BUSYBOX, BUILDER, BOOT, STDENV, src(), TOOL, OUT];
     populate(&mut cache, b"#!/not/executed\n", &everything);
     let dirs = Dirs::new();
     let plan = dirs.plan(&cache).unwrap();
@@ -416,15 +459,21 @@ fn cache_hit_installs_the_package_without_looking_at_its_inputs() {
         store_paths(plan.objects().map(|o| o.store_path.as_str())),
         store_paths([OUT, BUSYBOX])
     );
-    for input in [TOOL, STDENV, SRC, BUILDER] {
+    for input in [TOOL, STDENV, src(), BUILDER] {
         assert!(!cache.requested(input), "{input} was looked up");
     }
 
     // Nothing to build, so this needs no sandbox.
     let report = plan
-        .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+        .execute_trusted(
+            &mut BuildCache::default(),
+            no_upstream,
+            &dirs.prefix,
+            &dirs.prefix,
+        )
         .unwrap();
     assert!(report.built.is_empty());
+    assert!(report.fetched.is_empty());
     assert_eq!(report.relocation.objects[0].source.store_path, OUT);
     assert_eq!(
         report.origins,
@@ -438,29 +487,59 @@ fn cache_hit_installs_the_package_without_looking_at_its_inputs() {
     );
 }
 
+/// An upstream for plans that fetch nothing.
+fn no_upstream(url: &str) -> io::Result<Cursor<Vec<u8>>> {
+    panic!("unexpected download of {url}")
+}
+
+/// A fake upstream serving `body` at `url`, recording every request.
+struct Upstream {
+    url: &'static str,
+    body: Vec<u8>,
+    requests: RefCell<Vec<String>>,
+}
+
+impl Upstream {
+    fn new(url: &'static str, body: &[u8]) -> Self {
+        Self {
+            url,
+            body: body.to_vec(),
+            requests: RefCell::default(),
+        }
+    }
+
+    fn get(&self, url: &str) -> io::Result<Cursor<Vec<u8>>> {
+        self.requests.borrow_mut().push(url.to_owned());
+        if url == self.url {
+            Ok(Cursor::new(self.body.clone()))
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+
+    fn requested(&self) -> Vec<String> {
+        self.requests.borrow().clone()
+    }
+}
+
 #[test]
 fn cache_miss_fails_clearly_before_anything_runs() {
-    // Nothing cached: the fixed-output source would have to be fetched.
+    // Nothing cached: the source can be fetched, but local builds still
+    // need their own sources.
     let cache = FakeCache::new();
     let dirs = Dirs::new();
-    let error = dirs.plan(&cache).err().unwrap();
-    assert!(
-        matches!(&error, BuildError::Unsupported(m) if m.contains("fixed-output") && m.contains(SRC_DRV)),
-        "{error}"
-    );
-
-    // With the fixed output cached, the local builds still need sources.
-    let mut cache = FakeCache::new();
-    populate(&mut cache, b"", &[SRC]);
     let error = dirs.plan(&cache).err().unwrap();
     assert!(
         matches!(&error, BuildError::Unsupported(m) if m.starts_with("source ") && m.contains("binary cache")),
         "{error}"
     );
+    // The fixed output's builder never runs, so its inputs are not needed.
+    assert!(cache.requested(src()));
+    assert!(!cache.requested(BOOT));
 
     // Every derivation output missing, BusyBox included, leaves no /bin/sh.
     let mut cache = FakeCache::new();
-    populate(&mut cache, b"", &[SRC, BUILDER, BOOT]);
+    populate(&mut cache, b"", &[src(), BUILDER, BOOT]);
     let error = dirs.plan(&cache).err().unwrap();
     assert!(
         matches!(&error, BuildError::Unsupported(m) if m.contains("/bin/sh") && m.contains(BUSYBOX)),
@@ -472,7 +551,7 @@ fn cache_miss_fails_clearly_before_anything_runs() {
 #[test]
 fn mixed_cache_builds_only_what_it_cannot_substitute() {
     let mut cache = FakeCache::new();
-    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, SRC]);
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, src()]);
     let dirs = Dirs::new();
     let plan = dirs.plan(&cache).unwrap();
     assert_eq!(plan.builds(), [TOOL_DRV, ROOT_DRV]);
@@ -483,11 +562,602 @@ fn mixed_cache_builds_only_what_it_cannot_substitute() {
         .collect();
     assert_eq!(
         cached,
-        BTreeMap::from([(BUSYBOX_DRV, BUSYBOX), (STDENV_DRV, STDENV), (SRC_DRV, SRC)])
+        BTreeMap::from([
+            (BUSYBOX_DRV, BUSYBOX),
+            (STDENV_DRV, STDENV),
+            (SRC_DRV, src())
+        ])
     );
     // A cached output's own build inputs are never needed.
     assert!(!cache.requested(BOOT));
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
+/// The fixture with the package also using [SRC2_DRV].
+fn with_second_source() -> FlakeClosure {
+    let mut closure = closure();
+    let mut second = fetchurl();
+    second["structuredAttrs"]["urls"] = json!([SRC2_URL]);
+    closure.derivations.insert(
+        SRC2_DRV.into(),
+        ClosureDerivation {
+            outputs: BTreeMap::from([("out".to_owned(), src().to_owned())]),
+            json: second,
+        },
+    );
+    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+    root["inputs"]["drvs"][base(SRC2_DRV)] = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+    closure
+}
+
+/// The fixture with the source derivation's JSON changed by `edit`.
+fn with_source(edit: impl FnOnce(&mut Value)) -> FlakeClosure {
+    let mut closure = closure();
+    edit(&mut closure.derivations.get_mut(SRC_DRV).unwrap().json);
+    closure
+}
+
+#[test]
+fn uncached_fixed_outputs_are_fetched_instead_of_built() {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan(&cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert_eq!(plan.builds(), [ROOT_DRV]);
+    // The cache is asked first. The fixed output's builder never runs, so
+    // BusyBox's own inputs are never looked up for it.
+    assert!(cache.requested(src()));
+    assert!(!cache.requested(BOOT));
+    assert!(!plan.cached().iter().any(|c| c.drv == SRC_DRV));
+    assert!(!plan.objects().any(|o| o.store_path == src()));
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+
+    // A download that does not match the pinned hash fails closed before
+    // the package is built, and the binary cache is not asked again.
+    let lookups = cache.requests.borrow().len();
+    let upstream = Upstream::new(SRC_URL, b"tampered source\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Fixed { drv, reason } if drv == base(SRC_DRV) && reason.contains("hash mismatch")),
+        "{error}"
+    );
+    assert_eq!(upstream.requested(), [SRC_URL]);
+    assert_eq!(cache.requests.borrow().len(), lookups);
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+    assert_eq!(dirs.prefix.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn mirror_urls_need_the_mirrors_list_from_the_cache() {
+    let closure = with_source(|drv| {
+        drv["inputs"]["srcs"] = json!([base(MIRRORS)]);
+        drv["structuredAttrs"]["urls"] = json!(["mirror://demo/src.txt"]);
+        drv["structuredAttrs"]["mirrorsListFile"] = json!(MIRRORS);
+    });
+    let dirs = Dirs::new();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = dirs.plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+        "{error}"
+    );
+
+    // An unreadable list names the derivation that needs it.
+    let mut bad = FakeCache::new();
+    populate(&mut bad, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    bad.add(MIRRORS, Node::File(b"\xff\n".to_vec(), false), &[]);
+    let error = Dirs::new().plan_closure(&closure, &bad).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+        "{error}"
+    );
+
+    let list = b"declare -a _mirror_demo=(https://mirror.invalid/pub/)\n";
+    cache.add(MIRRORS, Node::File(list.to_vec(), false), &[]);
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert!(plan.objects().any(|o| o.store_path == MIRRORS));
+    // The list resolves the URL. The tampered body still fails the hash.
+    let upstream = Upstream::new("https://mirror.invalid/pub/src.txt", b"tampered\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(upstream.requested(), ["https://mirror.invalid/pub/src.txt"]);
+}
+
+#[test]
+fn malformed_fixed_output_inputs_name_the_derivation() {
+    let closure = with_source(|drv| drv["inputs"]["srcs"] = json!(["bad"]));
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.contains(base(SRC_DRV)) && m.contains("bad")),
+        "{error}"
+    );
+}
+
+#[test]
+fn unparsable_fixed_output_fields_name_the_derivation() {
+    let closure = with_source(|drv| drv["outputs"]["out"]["hash"] = json!(1));
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::DerivationJson { drv, .. } if drv == base(SRC_DRV)),
+        "{error}"
+    );
+    // The parser's error stays the cause.
+    let source = std::error::Error::source(&error).unwrap();
+    assert!(source.is::<serde_json::Error>(), "{source}");
+}
+
+#[test]
+fn fixed_outputs_must_declare_their_pinned_path() {
+    let mut closure = with_source(|_| {});
+    let declared = "/nix/store/gggggggggggggggggggggggggggggggg-src.txt";
+    closure
+        .derivations
+        .get_mut(SRC_DRV)
+        .unwrap()
+        .outputs
+        .insert("out".into(), declared.into());
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.contains(base(SRC_DRV)) && m.contains(declared)),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_empty_url_port_means_the_default() {
+    let url = "https://example.invalid:/src.txt";
+    let closure = with_source(|drv| drv["structuredAttrs"]["urls"] = json!([url]));
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    let upstream = Upstream::new(url, b"tampered\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(upstream.requested(), [url]);
+}
+
+#[test]
+fn unsupported_fixed_output_fetchers_name_the_derivation() {
+    let unsupported: [fn(&mut Value); 3] = [
+        // Not a fetchurl at all.
+        |drv| {
+            drv.as_object_mut().unwrap().remove("structuredAttrs");
+        },
+        // A postFetch script could change the output.
+        |drv| drv["structuredAttrs"]["postFetch"] = json!("rm -rf $out"),
+        // Extra curl options could change the response.
+        |drv| drv["structuredAttrs"]["curlOpts"] = json!("-k"),
+    ];
+    for edit in unsupported {
+        let closure = with_source(edit);
+        let dirs = Dirs::new();
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        let error = dirs.plan_closure(&closure, &cache).err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("fixed-output") && m.contains(SRC_DRV)),
+            "{error}"
+        );
+        assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+
+        // The cache still substitutes it.
+        populate(&mut cache, b"", &[src()]);
+        let plan = dirs.plan_closure(&closure, &cache).unwrap();
+        assert!(plan.fetches().is_empty());
+        assert_eq!(plan.builds(), [ROOT_DRV]);
+    }
+}
+
+#[test]
+fn fixed_outputs_report_where_their_bytes_came_from() {
+    // The package is the fixed output itself, so nothing needs a sandbox.
+    let mut closure = closure();
+    closure.drv_path = SRC_DRV.into();
+    let empty = FakeCache::new();
+
+    // Downloaded now: fetched, and relocated as such.
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &empty).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert!(plan.builds().is_empty());
+    let upstream = Upstream::new(SRC_URL, SRC_TEXT);
+    let report = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    let fetched: Vec<_> = report.fetched.iter().map(|f| f.drv.as_str()).collect();
+    assert_eq!(fetched, [SRC_DRV]);
+    assert!(report.cached.is_empty() && report.built.is_empty());
+    assert_eq!(
+        report.origins,
+        BTreeMap::from([(src().to_owned(), Origin::Fetched)])
+    );
+    assert_eq!(
+        fs::read(&report.relocation.objects[0].path).unwrap(),
+        SRC_TEXT
+    );
+
+    // Realized earlier from a signed binary cache into the same builds
+    // directory and BuildCache: the reused receipt keeps its cache origin.
+    let dirs = Dirs::new();
+    let mut signed = FakeCache::new();
+    populate(&mut signed, b"", &[src()]);
+    let client = signed.client();
+    let document = json!({
+        "version": 4,
+        "derivations": { base(SRC_DRV): closure.derivations[SRC_DRV].json },
+    });
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    let mut builds = BuildCache::default();
+    let mut fetcher = Fetcher::new(no_upstream).with_binary_cache(&client, |key| signed.fetch(key));
+    graph
+        .execute_trusted_with_fetcher(&mut builds, &mut fetcher)
+        .unwrap();
+    let plan = dirs.plan_closure(&closure, &empty).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    let report = plan
+        .execute_trusted(&mut builds, no_upstream, &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    assert!(report.fetched.is_empty());
+    let cached: Vec<_> = report
+        .cached
+        .iter()
+        .map(|c| (c.drv.as_str(), c.store_path.as_str()))
+        .collect();
+    assert_eq!(cached, [(SRC_DRV, src())]);
+    assert_eq!(
+        report.origins,
+        BTreeMap::from([(src().to_owned(), Origin::Cache)])
+    );
+}
+
+#[test]
+fn fixed_outputs_with_one_path_are_fetched_once() {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&with_second_source(), &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert_eq!(plan.builds(), [ROOT_DRV]);
+    // One download serves both derivations, and it is still hash-checked.
+    let upstream = Upstream::new(SRC_URL, b"tampered source\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(upstream.requested(), [SRC_URL]);
+
+    // Prefer a supported fetcher, even for the root.
+    let dirs = Dirs::new();
+    let closure = with_second_source();
+    let mut unsupported = closure.derivations[SRC_DRV].json.clone();
+    unsupported
+        .as_object_mut()
+        .unwrap()
+        .remove("structuredAttrs");
+    let document = json!({
+        "version": 4,
+        "derivations": {
+            base(SRC_DRV): unsupported,
+            base(SRC2_DRV): closure.derivations[SRC2_DRV].json,
+        },
+    });
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
+    let upstream = Upstream::new(SRC2_URL, SRC_TEXT);
+    let output = graph
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| upstream.get(url)),
+        )
+        .unwrap();
+    assert_eq!(output.object.store_path, src());
+    assert_eq!(upstream.requested(), [SRC2_URL]);
+
+    // Ordinary builds sharing an output are still ambiguous.
+    let tool = &closure.derivations[TOOL_DRV].json;
+    let mut twin = tool.clone();
+    twin["env"]["role"] = json!("twin");
+    let document = json!({
+        "version": 4,
+        "derivations": { base(TOOL_DRV): tool, "gggggggggggggggggggggggggggggggg-tool.drv": twin },
+    });
+    let error = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(TOOL_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.contains("ambiguous")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_usable_sibling_fetches_a_shared_fixed_output() {
+    let with_first = |edit: fn(&mut Value)| {
+        let mut closure = with_second_source();
+        edit(&mut closure.derivations.get_mut(SRC_DRV).unwrap().json);
+        closure
+    };
+    let unsupported: fn(&mut Value) = |drv| {
+        drv.as_object_mut().unwrap().remove("structuredAttrs");
+    };
+    let uncached_mirrors: fn(&mut Value) = |drv| {
+        drv["inputs"]["srcs"] = json!([base(MIRRORS)]);
+        drv["structuredAttrs"]["urls"] = json!(["mirror://demo/src.txt"]);
+        drv["structuredAttrs"]["mirrorsListFile"] = json!(MIRRORS);
+    };
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+
+    // An unsupported fetcher, or a mirrors list missing from the cache, does
+    // not stop a sibling with the same output from fetching it.
+    let http_only: fn(&mut Value) = |drv| {
+        drv["structuredAttrs"]["urls"] = json!(["http://example.invalid/src.txt"]);
+    };
+    // A port must be decimal, as a URL parser would reject the request.
+    let bad_port: fn(&mut Value) = |drv| {
+        drv["structuredAttrs"]["urls"] = json!(["https://example.invalid:abc/src.txt"]);
+    };
+    // A bracketed host must be an IPv6 address.
+    let bad_ip: fn(&mut Value) = |drv| {
+        drv["structuredAttrs"]["urls"] = json!(["https://[::::]/src.txt"]);
+    };
+    for edit in [unsupported, uncached_mirrors, http_only, bad_port, bad_ip] {
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&with_first(edit), &cache).unwrap();
+        assert_eq!(plan.fetches(), [SRC2_DRV]);
+        assert!(!plan.objects().any(|o| o.store_path == MIRRORS));
+        let upstream = Upstream::new(SRC2_URL, b"tampered source\n");
+        let error = plan
+            .execute_trusted(
+                &mut BuildCache::default(),
+                |url| upstream.get(url),
+                &dirs.prefix,
+                &dirs.prefix,
+            )
+            .err()
+            .unwrap();
+        assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+        assert_eq!(upstream.requested(), [SRC2_URL]);
+    }
+
+    // BuildGraph makes the same choice when the first sibling's list is unbound.
+    let dirs = Dirs::new();
+    let closure = with_first(uncached_mirrors);
+    let document = json!({
+        "version": 4,
+        "derivations": {
+            base(SRC_DRV): closure.derivations[SRC_DRV].json,
+            base(SRC2_DRV): closure.derivations[SRC2_DRV].json,
+        },
+    });
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
+
+    // A cached mirrors list that expands only to plain HTTP leaves the first
+    // sibling with nothing to download, so planning and BuildGraph both use
+    // the second.
+    let mut http_cache = FakeCache::new();
+    populate(&mut http_cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let list = b"declare -a _mirror_demo=(http://mirror.invalid/pub/)\n";
+    http_cache.add(MIRRORS, Node::File(list.to_vec(), false), &[]);
+    let dirs = Dirs::new();
+    let plan = dirs
+        .plan_closure(&with_first(uncached_mirrors), &http_cache)
+        .unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    let upstream = Upstream::new(SRC2_URL, b"tampered source\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(upstream.requested(), [SRC2_URL]);
+    let inputs = StoreInputs {
+        objects: plan
+            .objects()
+            .filter(|o| o.store_path == MIRRORS)
+            .cloned()
+            .collect(),
+        bindings: BTreeMap::from([(
+            mise_pkg_nix_build::Input::Source(base(MIRRORS).into()),
+            MIRRORS.into(),
+        )]),
+        sandbox_paths: Default::default(),
+    };
+    assert_eq!(inputs.objects.len(), 1);
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
+
+    // So does a cached list that is not UTF-8 text, or is a directory.
+    let lists = [
+        Node::File(b"declare -a _mirror_demo=(\xff)\n".to_vec(), false),
+        Node::Dir(vec![("file", Node::File(list.to_vec(), false))]),
+    ];
+    for node in lists {
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        cache.add(MIRRORS, node, &[]);
+        let plan = Dirs::new()
+            .plan_closure(&with_first(uncached_mirrors), &cache)
+            .unwrap();
+        assert_eq!(plan.fetches(), [SRC2_DRV]);
+    }
+
+    // With none fetchable, BuildGraph picks a sibling whose inputs are bound,
+    // here the unsupported one a binary cache can still supply, not one
+    // whose mirrors list is missing.
+    let mut closure = with_first(uncached_mirrors);
+    unsupported(&mut closure.derivations.get_mut(SRC2_DRV).unwrap().json);
+    let document = json!({
+        "version": 4,
+        "derivations": {
+            base(SRC_DRV): closure.derivations[SRC_DRV].json,
+            base(SRC2_DRV): closure.derivations[SRC2_DRV].json,
+        },
+    });
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &Dirs::new().builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
+
+    // With no usable sibling, the first reason is reported.
+    let mut closure = with_first(unsupported);
+    unsupported(&mut closure.derivations.get_mut(SRC2_DRV).unwrap().json);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("fixed-output") && m.contains(SRC_DRV)),
+        "{error}"
+    );
+
+    // A sibling BuildGraph cannot parse fails planning at once, even though
+    // another could fetch the output, rather than when the graph is built.
+    let unparsable: fn(&mut Value) = |drv| drv["outputs"]["out"]["method"] = json!("text");
+    let dirs = Dirs::new();
+    let error = dirs
+        .plan_closure(&with_first(unparsable), &cache)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(SRC_DRV) && m.contains("output method text")),
+        "{error}"
+    );
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn a_source_for_another_build_does_not_change_the_chosen_sibling() {
+    // The package also reads a local source, and the first sibling names that
+    // same source as its mirrors list. Planning skipped that sibling, as the
+    // list is not in the cache, so the graph must not fetch through it, even
+    // though the bound list would make it usable.
+    let text = b"declare -a _mirror_demo=(https://mirror.invalid/pub/)\n";
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    encode(&mut nar, &Node::File(text.to_vec(), false));
+    let list =
+        mise_pkg_store::identity::nar("mirrors-list", Sha256::digest(&nar).into(), &[]).unwrap();
+    let mut closure = with_second_source();
+    let first = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
+    first["inputs"]["srcs"] = json!([base(&list)]);
+    first["structuredAttrs"]["urls"] = json!(["mirror://demo/src.txt"]);
+    first["structuredAttrs"]["mirrorsListFile"] = json!(list);
+    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+    root["inputs"]["srcs"] = json!([base(BUILDER), base(&list)]);
+    closure.sources.insert(list.clone());
+
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let dirs = Dirs::new();
+    let plan = ClosurePlan::with_sources(
+        &closure,
+        "out",
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        &BTreeMap::from([(list.clone(), nar.as_slice())]),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    let upstream = Upstream::new(SRC2_URL, b"tampered source\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    // The chosen sibling's URL was fetched and hash-checked, not the list.
+    assert!(
+        matches!(&error, BuildError::Fixed { drv, .. } if drv == base(SRC2_DRV)),
+        "{error}"
+    );
+    assert_eq!(upstream.requested(), [SRC2_URL]);
 }
 
 #[test]
@@ -511,12 +1181,12 @@ fn dynamic_outputs_matter_only_for_local_builds() {
     };
     // The tool is cached, so its dynamic input never matters.
     let mut cache = FakeCache::new();
-    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, SRC, TOOL]);
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, src(), TOOL]);
     let dirs = Dirs::new();
     assert_eq!(plan(&cache, &dirs).unwrap().builds(), [ROOT_DRV]);
     // Building it locally is unsupported.
     let mut cache = FakeCache::new();
-    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, SRC]);
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, src()]);
     let dirs = Dirs::new();
     let error = plan(&cache, &dirs).err().unwrap();
     assert!(
@@ -527,7 +1197,7 @@ fn dynamic_outputs_matter_only_for_local_builds() {
 
 #[test]
 fn cache_failures_fail_closed() {
-    let everything = [BUSYBOX, BUILDER, BOOT, STDENV, SRC, TOOL, OUT];
+    let everything = [BUSYBOX, BUILDER, BOOT, STDENV, src(), TOOL, OUT];
     let dirs = Dirs::new();
 
     // A transport failure is not a miss.
@@ -570,6 +1240,27 @@ fn cache_failures_fail_closed() {
     .unwrap();
     assert!(matches!(error, BuildError::Fetch { .. }), "{error}");
 
+    // Only a definite miss lets a fixed output be fetched.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = ClosurePlan::new(
+        &closure(),
+        "out",
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        |key| match key == narinfo_key(src()) {
+            true => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            false => cache.fetch(key),
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, BuildError::Fetch { url, .. } if *url == narinfo_key(src())),
+        "{error}"
+    );
+
     // A cached package whose reference is missing cannot be built instead.
     let mut cache = FakeCache::new();
     populate(&mut cache, b"", &[OUT]);
@@ -601,12 +1292,18 @@ fn cache_failures_fail_closed() {
 fn mixed_cache_builds_relocates_and_reports_origins() {
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let mut cache = FakeCache::new();
-    populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, SRC]);
+    populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, src()]);
     let dirs = Dirs::new();
     let plan = dirs.plan(&cache).unwrap();
     let report = plan
-        .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+        .execute_trusted(
+            &mut BuildCache::default(),
+            no_upstream,
+            &dirs.prefix,
+            &dirs.prefix,
+        )
         .unwrap();
+    assert!(report.fetched.is_empty());
 
     let built: Vec<_> = report
         .built
@@ -657,6 +1354,73 @@ fn mixed_cache_builds_relocates_and_reports_origins() {
     assert!(run.status.success(), "{run:?}");
     assert_eq!(String::from_utf8(run.stdout).unwrap(), "tool says hi\n");
     assert!(read("bin/hello").contains(local(TOOL).to_str().unwrap()));
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn fetched_source_is_checked_then_built() {
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV]);
+    // The package keeps a reference to its source, so the fetched object
+    // is part of its runtime closure.
+    // It also uses a second fetchurl of the same file, fetched only once.
+    let mut closure = with_second_source();
+    closure.derivations.get_mut(ROOT_DRV).unwrap().json["env"]["keep_src"] = json!("1");
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert_eq!(plan.builds(), [TOOL_DRV, ROOT_DRV]);
+    let upstream = Upstream::new(SRC_URL, SRC_TEXT);
+    let report = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(upstream.requested(), [SRC_URL]);
+
+    let fetched: Vec<_> = report
+        .fetched
+        .iter()
+        .map(|f| (f.drv.as_str(), f.store_path.as_str()))
+        .collect();
+    assert_eq!(fetched, [(SRC_DRV, src())]);
+    let nar = {
+        let mut nar = Vec::new();
+        token(&mut nar, b"nix-archive-1");
+        encode(&mut nar, &Node::File(SRC_TEXT.to_vec(), false));
+        nar
+    };
+    assert_eq!(
+        report.fetched[0].nar_hash,
+        format!("sha256:{}", nix32(&Sha256::digest(&nar)))
+    );
+    let built: Vec<_> = report.built.iter().map(|b| b.drv.as_str()).collect();
+    assert_eq!(built, [TOOL_DRV, ROOT_DRV]);
+    assert_eq!(report.origins[src()], Origin::Fetched);
+    assert_eq!(report.origins[BUSYBOX], Origin::Cache);
+
+    let local = |store_path: &str| -> &Path {
+        &report
+            .relocation
+            .objects
+            .iter()
+            .find(|o| o.source.store_path == store_path)
+            .unwrap()
+            .path
+    };
+    let out = local(OUT);
+    let read = |relative: &str| fs::read_to_string(out.join(relative)).unwrap();
+    // The build read the fetched bytes at their store path.
+    assert_eq!(read("share/src"), "fetched source\n");
+    // Its reference now points at the relocated source.
+    let source = local(src());
+    assert!(source.starts_with(&dirs.prefix));
+    assert_eq!(read("share/src-path"), format!("{}\n", source.display()));
+    assert_eq!(fs::read(source).unwrap(), SRC_TEXT);
 }
 
 // Only the shell and stdenv are in the binary cache. The app needs the
@@ -785,7 +1549,12 @@ fn src_self_build_reads_snapshot_and_reports_its_origin() {
         )
         .unwrap();
         let report = plan
-            .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+            .execute_trusted(
+                &mut BuildCache::default(),
+                no_upstream,
+                &dirs.prefix,
+                &dirs.prefix,
+            )
             .unwrap();
         assert_eq!(report.built.len(), 1);
         assert_eq!(report.origins[&path], expected);

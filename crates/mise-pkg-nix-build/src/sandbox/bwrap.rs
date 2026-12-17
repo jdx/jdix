@@ -99,9 +99,17 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     }
 }
 
-fn run_probe(system: bool, program: &str) -> io::Result<std::process::Output> {
+fn sandbox_command() -> Command {
     let mut command = Command::new(LAUNCHER);
     command.env_clear().args(ISOLATION);
+    // Mark ambient descriptors before adding any explicit mount mappings.
+    #[cfg(target_os = "linux")]
+    agent_bridle_fdguard::deny_inherited_fds(&mut command);
+    command
+}
+
+fn run_probe(system: bool, program: &str) -> io::Result<std::process::Output> {
+    let mut command = sandbox_command();
     if system {
         for dir in ["/usr", "/bin", "/lib", "/lib64"] {
             command.args(["--ro-bind-try", dir, dir]);
@@ -116,8 +124,7 @@ fn run_probe(system: bool, program: &str) -> io::Result<std::process::Output> {
 }
 
 pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, BuildError> {
-    let mut sandbox = Command::new(LAUNCHER);
-    sandbox.env_clear().args(ISOLATION);
+    let mut sandbox = sandbox_command();
     for path in &plan.inputs {
         if path.is_symlink() {
             sandbox.arg("--symlink").arg(path.read_link()?).arg(path);
@@ -155,8 +162,7 @@ impl StorePlan {
         build: &Path,
         etc: &Path,
     ) -> Result<Command, BuildError> {
-        let mut sandbox = Command::new(LAUNCHER);
-        sandbox.env_clear().args(ISOLATION);
+        let mut sandbox = sandbox_command();
         sandbox.arg("--bind").arg(store).arg("/nix/store");
         self.mount_inputs(&mut sandbox);
         sandbox.arg("--bind").arg(build).arg("/build");
@@ -170,8 +176,7 @@ impl StorePlan {
         checkout: Option<std::os::fd::OwnedFd>,
     ) -> Result<Command, BuildError> {
         use command_fds::{CommandFdExt, FdMapping};
-        let mut sandbox = Command::new(LAUNCHER);
-        sandbox.env_clear().args(ISOLATION);
+        let mut sandbox = sandbox_command();
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
         self.mount_inputs(&mut sandbox);
         if let Some(root) = checkout {
@@ -277,7 +282,7 @@ mod tests {
             builder: format!("/nix/store/{name}/bin/sh"),
             args: vec!["-c".into(), "two words".into()],
             env: [("LD_PRELOAD".to_owned(), "inside".to_owned())].into(),
-            attrs: None,
+            build_files: Vec::new(),
             checks: None,
             closure: [(
                 name.to_owned(),

@@ -57,11 +57,18 @@ fn setup_failure(success: bool, stderr: &str) -> Option<String> {
     Some(diagnostic(stderr, "sandbox-exec failed"))
 }
 
+// Seatbelt file rules do not revoke access to already open handles.
+fn sandbox_command() -> Command {
+    let mut command = Command::new(LAUNCHER);
+    command.env_clear();
+    agent_bridle_fdguard::deny_inherited_fds(&mut command);
+    command
+}
+
 pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     let program = "/usr/bin/true";
     let profile = format!("{BASE}(allow process-exec file-read* (literal \"{program}\"))\n");
-    let output = match Command::new(LAUNCHER)
-        .env_clear()
+    let output = match sandbox_command()
         .arg("-p")
         .arg(profile)
         .arg(program)
@@ -148,8 +155,8 @@ pub(crate) fn isolate_command(
         ));
     }
     let Profile { text, params } = profile(inputs, directory);
-    let mut sandbox = Command::new(LAUNCHER);
-    sandbox.env_clear().current_dir(directory.join("work"));
+    let mut sandbox = sandbox_command();
+    sandbox.current_dir(directory.join("work"));
     for param in params {
         sandbox.arg("-D").arg(param);
     }

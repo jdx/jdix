@@ -1,3 +1,5 @@
+mod storage;
+
 use super::*;
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};

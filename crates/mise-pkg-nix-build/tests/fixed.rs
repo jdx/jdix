@@ -621,8 +621,10 @@ fn a_hash_mismatch_fails_closed_before_any_consumer() {
             &mut Fetcher::new(|_: &str| -> io::Result<&'static [u8]> { panic!("requested") }),
         )
         .unwrap_err();
+    // A recipe with no URL the transport may be asked for is unsupported, so
+    // a binary cache or a sibling with the same output is used instead.
     assert!(
-        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("no HTTPS URL")),
+        matches!(&error, BuildError::Unsupported(m) if m.contains("no HTTPS or mirror:// URL") && m.contains(HELLO_DRV)),
         "{error}"
     );
     assert_eq!(s.builds.read_dir().unwrap().count(), 0);

@@ -67,8 +67,8 @@ pub struct StorePlan {
     pub(crate) builder: String,
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
-    /// `.attrs.json` and `.attrs.sh` for structured attributes.
-    pub(crate) attrs: Option<(String, String)>,
+    /// Structured attributes or ordinary `passAsFile` values, relative to /build.
+    pub(crate) build_files: Vec<(String, String)>,
     pub(crate) checks: Option<OutputChecks>,
     /// Mounted objects by base name, closed under references.
     pub(crate) closure: BTreeMap<String, LocalObject>,
@@ -539,27 +539,42 @@ impl StorePlan {
         let (placeholder, path) = (placeholder("out"), format!("{STORE}{out}"));
         let resolve = |s: &str| s.replace(&placeholder, &path);
         // Structured attributes reach the builder only through the two files.
-        let (attrs, checks) = match &drv.structured_attrs {
+        let mut build_files = Vec::new();
+        let checks = match &drv.structured_attrs {
             Some(attrs) => {
-                for (name, file) in [
-                    ("NIX_ATTRS_JSON_FILE", structured::JSON_FILE),
-                    ("NIX_ATTRS_SH_FILE", structured::SH_FILE),
+                // Like Nix, render first and rewrite the text, so keys
+                // keep the order of the attributes as written.
+                let (json, sh) = structured::files(attrs, out);
+                for (name, file, text) in [
+                    ("NIX_ATTRS_JSON_FILE", structured::JSON_FILE, json),
+                    ("NIX_ATTRS_SH_FILE", structured::SH_FILE, sh),
                 ] {
                     env.insert(name.into(), format!("/build/{file}"));
+                    build_files.push((file.into(), resolve(&text)));
                 }
-                (
-                    // Like Nix, render first and rewrite the text, so keys
-                    // keep the order of the attributes as written.
-                    Some({
-                        let (json, sh) = structured::files(attrs, out);
-                        (resolve(&json), resolve(&sh))
-                    }),
-                    OutputChecks::parse(attrs, out)?,
-                )
+                OutputChecks::parse(attrs, out)?
             }
             None => {
-                env.extend(drv.env.iter().map(|(k, v)| (k.clone(), resolve(v))));
-                (None, None)
+                let names: BTreeSet<_> = drv
+                    .env
+                    .get("passAsFile")
+                    .into_iter()
+                    .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                for (key, value) in &drv.env {
+                    if names.contains(key.as_str()) {
+                        // Only the name digest reaches the filesystem. A later
+                        // explicit fooPath shadows the generated variable.
+                        let hash = nix32(&Sha256::digest(key.as_bytes()).into());
+                        let file = format!(".attr-{}", &hash["sha256:".len()..]);
+                        env.insert(format!("{key}Path"), format!("/build/{file}"));
+                        build_files.push((file, resolve(value)));
+                    } else {
+                        env.insert(key.clone(), resolve(value));
+                    }
+                }
+                None
             }
         };
         for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
@@ -575,7 +590,7 @@ impl StorePlan {
             builder: drv.builder.clone(),
             args: drv.args.iter().map(|a| resolve(a)).collect(),
             env,
-            attrs,
+            build_files,
             checks,
             closure,
             sandbox_paths,
@@ -648,15 +663,13 @@ impl StorePlan {
             fs::create_dir(dir)?;
         }
         Self::write_etc(&etc)?;
-        if let Some((json, sh)) = &self.attrs {
-            for (file, text) in [(structured::JSON_FILE, json), (structured::SH_FILE, sh)] {
-                let path = build.join(file);
-                fs::write(&path, text)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-                }
+        for (file, text) in &self.build_files {
+            let path = build.join(file);
+            fs::write(&path, text)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
             }
         }
         let status = self

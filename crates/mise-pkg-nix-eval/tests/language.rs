@@ -275,3 +275,32 @@ fn repeated_lookups_count_shared_prefix_comparisons() {
     let source = format!("let {bindings} read = x: {prefix}63; in {calls}0");
     assert_eq!(evaluate(&source), Err(Error::Limit));
 }
+
+#[test]
+fn double_quoted_escapes_match_nix_2_36() {
+    // Only n, t and r translate to control characters. Nix doesn't
+    // interpret digits as octal escapes or u as a Unicode escape.
+    for (source, expected) in [
+        (r#""\.\/\+\q\u1234\0\é""#, "./+qu12340é"),
+        (r#""\\.\n\t\r\"""#, "\\.\n\t\r\""),
+        (r#""a\${x}""#, "a${x}"),
+        (r#""a\.\+${"x"}\?""#, "a.+x?"),
+        ("\"\\\r\nA\\\rB\\\nC\"", "\r\nA\rB\nC"),
+    ] {
+        assert_eq!(
+            evaluate(source),
+            Ok(Value::String(expected.into())),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn double_quoted_incomplete_escapes_are_invalid_even_in_unused_values() {
+    for source in ["\"trailing\\", r#"let unused = "escaped\"; in 42"#] {
+        assert!(
+            matches!(evaluate(source), Err(Error::Syntax { .. })),
+            "{source}"
+        );
+    }
+}

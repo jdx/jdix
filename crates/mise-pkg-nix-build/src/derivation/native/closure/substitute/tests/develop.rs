@@ -78,6 +78,33 @@ fn stage(setup: &str) -> (Fixture, LocalFlake) {
 
 #[test]
 fn signed_shell_relocates_setup_environment_and_child_in_seatbelt() {
+    // Give this test its own process with inheritable descriptors. Never open
+    // them in the shared test runner, where other tests spawn concurrently.
+    if std::env::var_os("MISE_TEST_SEATBELT_CHILD").is_none() {
+        let output = std::process::Command::new("/bin/bash")
+            .env_clear()
+            .env("MISE_TEST_SEATBELT_CHILD", "1")
+            .env("TMPDIR", std::env::temp_dir())
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                r#"exec 9>/dev/null 117>/dev/null || exit 1; exec "$@""#,
+                "launcher",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
     let (fixture, local) = stage(
         r#"
 set -eu
@@ -88,6 +115,9 @@ set -eu
 [[ $TMPDIR == "$PWD" && $NIX_BUILD_TOP == "$PWD" ]]
 [[ $BIN_DIR == "$out/bin" && $out == "$PWD/out" ]]
 [[ ! -r /etc/hosts && ! -e /bin/bash ]]
+# Probe the deliberately open descriptors of the test launcher.
+if (: >&9) 2>/dev/null; then exit 93; fi
+if (: >&117) 2>/dev/null; then exit 94; fi
 if (echo changed > "$stdenv/setup") 2>/dev/null; then exit 91; fi
 if (echo escaped > "$NIX_STORE/escape") 2>/dev/null; then exit 92; fi
 [[ ! -e marker ]]

@@ -69,7 +69,11 @@ impl Cache {
     }
 
     fn signed(path: &str, reference: &str, signed: &[u8], payload: &[u8]) -> Self {
-        let signer = SigningKey::from_bytes(&[7; 32]);
+        Self::signed_by(path, reference, signed, payload, 7)
+    }
+
+    fn signed_by(path: &str, reference: &str, signed: &[u8], payload: &[u8], seed: u8) -> Self {
+        let signer = SigningKey::from_bytes(&[seed; 32]);
         let public = BASE64_STANDARD.encode(signer.verifying_key().as_bytes());
         let client = Client::new(&format!("test:{public}")).unwrap();
         let file = zstd::encode_all(payload, 1).unwrap();
@@ -100,6 +104,161 @@ impl Cache {
     fn install(&self, store: &Path) -> Result<Vec<Installed>, Error> {
         self.client.install(ROOT, store, |key| Ok(self.fetch(key)))
     }
+}
+
+#[test]
+fn mixed_cache_install_keeps_each_archive_on_its_signing_origin() {
+    const ROOT_INFO: &str = "00000000000000000000000000000000.narinfo";
+    const DEP_INFO: &str = "11111111111111111111111111111111.narinfo";
+    const DEP: &str = "/nix/store/11111111111111111111111111111111-dependency";
+    const ARCHIVE: &str = "nar/0000000000000000000000000000000000000000000000000000.nar.zst";
+    let root = tree("bin", "bin");
+    let dep = nar(&["(", "type", "regular", "contents", "dependency", ")"]);
+    let mut first = Cache::signed(ROOT, DEP, &root, &root);
+    let mut second = Cache::signed_by(DEP, "", &dep, &dep, 8);
+    for cache in [&mut first, &mut second] {
+        let previous = cache
+            .info
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: "))
+            .unwrap();
+        cache.info = cache.info.replace(previous, ARCHIVE);
+    }
+    let mut primary = |key: &str| match key {
+        ROOT_INFO | ARCHIVE => Ok(first.fetch(key)),
+        DEP_INFO => Err(io::ErrorKind::NotFound.into()),
+        _ => panic!("unexpected primary cache request {key}"),
+    };
+    let mut fallback = |key: &str| match key {
+        DEP_INFO | ARCHIVE => Ok(second.fetch(key)),
+        _ => panic!("unexpected fallback cache request {key}"),
+    };
+    let mut caches = [
+        CacheSource::new(&first.client, &mut primary),
+        CacheSource::new(&second.client, &mut fallback),
+    ];
+    let metadata = Client::resolve_from_caches(ROOT, &mut caches).unwrap();
+    assert_eq!(
+        metadata
+            .iter()
+            .map(|entry| entry.cache_index)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let installed = Client::install_verbatim_from_caches(ROOT, &store, &mut caches)
+        .unwrap()
+        .unwrap();
+    assert_eq!(installed.len(), 2);
+    assert_eq!(fs::read(installed[0].path.join("bin")).unwrap(), b"data");
+    assert_eq!(fs::read(&installed[1].path).unwrap(), b"dependency");
+}
+
+#[test]
+fn a_cache_cannot_use_another_cache_key_for_its_response() {
+    let bytes = tree("bin", "bin");
+    let first = Cache::new(&bytes, &bytes);
+    let second = Cache::signed_by(ROOT, "", &bytes, &bytes, 8);
+    let mut wrong_origin = |_: &str| Ok(second.info.as_bytes());
+    let mut unused =
+        |_: &str| -> io::Result<&[u8]> { panic!("an invalid signature must stop lookup") };
+    let result = Client::resolve_from_caches(
+        ROOT,
+        &mut [
+            CacheSource::new(&first.client, &mut wrong_origin),
+            CacheSource::new(&second.client, &mut unused),
+        ],
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Metadata {
+            reason: "no valid trusted signature",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_recovered_cache_cannot_replace_a_conflicting_fallback_object() {
+    use std::cell::Cell;
+
+    let primary_nar = nar(&["(", "type", "regular", "contents", "primary", ")"]);
+    let fallback_nar = nar(&["(", "type", "regular", "contents", "back-up", ")"]);
+    let primary = Cache::new(&primary_nar, &primary_nar);
+    let fallback = Cache::signed_by(ROOT, "", &fallback_nar, &fallback_nar, 8);
+    let recovered = Cell::new(false);
+    let primary_archive_requests = Cell::new(0);
+    let mut fetch_primary = |key: &str| {
+        if key.starts_with("nar/") {
+            primary_archive_requests.set(primary_archive_requests.get() + 1);
+        }
+        if recovered.get() {
+            Ok(primary.fetch(key))
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    };
+    let mut fetch_fallback = |key: &str| {
+        assert!(
+            !recovered.get(),
+            "conflicting content must stop substitution"
+        );
+        Ok(fallback.fetch(key))
+    };
+    let mut caches = [
+        CacheSource::new(&primary.client, &mut fetch_primary),
+        CacheSource::new(&fallback.client, &mut fetch_fallback),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    Client::install_verbatim_from_caches(ROOT, &store, &mut caches)
+        .unwrap()
+        .unwrap();
+
+    recovered.set(true);
+    let result = Client::install_verbatim_from_caches(ROOT, &store, &mut caches);
+    assert!(matches!(result, Err(Error::Store { path, source })
+        if path == ROOT && source.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(fs::read(store.join(NAME)).unwrap(), b"back-up");
+    assert_eq!(primary_archive_requests.get(), 0);
+
+    let separate = temp.path().join("separate");
+    Client::install_verbatim_from_caches(ROOT, &separate, &mut caches)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(separate.join(NAME)).unwrap(), b"primary");
+    assert_eq!(primary_archive_requests.get(), 1);
+}
+
+#[test]
+fn only_definite_narinfo_misses_advance_to_the_next_cache() {
+    struct Unreadable;
+    impl Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+    let client = Client::default();
+    let mut miss = |_: &str| -> io::Result<Unreadable> { Err(io::ErrorKind::NotFound.into()) };
+    let mut opened = |_: &str| Ok(Unreadable);
+    let mut unused = |_: &str| -> io::Result<Unreadable> { panic!("unexpected fallback") };
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let result = Client::install_verbatim_from_caches(
+        ROOT,
+        &store,
+        &mut [
+            CacheSource::new(&client, &mut miss),
+            CacheSource::new(&client, &mut opened),
+            CacheSource::new(&client, &mut unused),
+        ],
+    );
+    assert!(
+        matches!(result, Err(Error::Fetch { source, .. }) if source.kind() == io::ErrorKind::NotFound)
+    );
+    assert!(!store.exists());
 }
 
 #[test]

@@ -96,6 +96,18 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
 }
 
 #[test]
+fn development_commands_reject_pass_as_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["passAsFile"] =
+        json!("MESSAGE");
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(BuildError::Unsupported(key)) if key == "passAsFile"
+    ));
+}
+
+#[test]
 fn structured_shells_cannot_bypass_hook_and_startup_checks() {
     let temp = tempfile::tempdir().unwrap();
     let (mut closure, objects) = fixture(temp.path());
@@ -279,13 +291,28 @@ fn rejects_ambiguous_or_escaping_checkout_paths_before_launch() {
 #[test]
 #[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn streams_checkout_command() {
+    use command_fds::{CommandFdExt, FdMapping};
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
 
     // Run this test in a separate process so the parent controls all three
     // descriptors. Require a line of stdout before sending any input.
     if std::env::var_os("MISE_TEST_STREAM_CHILD").is_none() {
-        let mut child = Command::new("/usr/bin/timeout")
+        let descriptor = tempfile::tempfile().unwrap();
+        let mut command = Command::new("/usr/bin/timeout");
+        command
+            .fd_mappings(vec![
+                FdMapping {
+                    parent_fd: descriptor.try_clone().unwrap().into(),
+                    child_fd: 9,
+                },
+                FdMapping {
+                    parent_fd: descriptor.into(),
+                    child_fd: 117,
+                },
+            ])
+            .unwrap();
+        let mut child = command
             .arg("30")
             .arg(std::env::current_exe().unwrap())
             .args([
@@ -326,6 +353,8 @@ fn streams_checkout_command() {
         return;
     }
 
+    assert!(Path::new("/proc/self/fd/9").is_file());
+    assert!(Path::new("/proc/self/fd/117").is_file());
     let temp = tempfile::tempdir().unwrap();
     let (closure, objects) = fixture(temp.path());
     stage_bash(&objects[1]);
@@ -361,6 +390,7 @@ set -- ignored
                 r#"
 [[ $PWD = '/workspace/sub dir/$(exit 99)' ]]
 [[ $HOME = /build && ! -v shellHook && ! -v MISE_TEST_STREAM_CHILD ]]
+[[ ! -e /proc/self/fd/3 && ! -e /proc/self/fd/9 && ! -e /proc/self/fd/117 ]]
 [[ ! -w . && ! -w /workspace && ! -w message ]]
 [[ $# = 3 && -z $3 ]]
 echo ready
