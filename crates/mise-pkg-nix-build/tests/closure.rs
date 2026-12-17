@@ -834,3 +834,6 @@ fn local_sources_never_replace_signed_cache_references_or_the_shell() {
     assert!(!cache.requested(&path));
     assert!(!dirs.store.join(base(&path)).exists());
 }
+
+#[path = "closure/generated.rs"]
+mod generated;
