@@ -44,6 +44,20 @@ pub enum Installable<'a> {
     /// A leading dot bypasses the system prefixes. Output specifiers and
     /// paths longer than 4096 bytes are unsupported.
     DevShell(Option<&'a str>),
+    /// A `nix run` output. Search as for [Self::DevShell], replacing
+    /// `devShells` and `devShell` with `apps` and `defaultApp`.
+    /// [resolve_installable] also returns the declared program path.
+    App(Option<&'a str>),
+}
+
+/// An evaluated installable. This describes a build and never executes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedInstallable {
+    /// The selected derivation and its complete build graph.
+    pub closure: FlakeClosure,
+    /// Only present for [Installable::App]. An untrusted logical store path,
+    /// with no guarantee that the file exists or is safe to run.
+    pub program: Option<String>,
 }
 
 /// One derivation in a [FlakeClosure].
@@ -137,7 +151,7 @@ pub fn flake_closure(
     installable_closure(lock, root, inputs, system, Installable::Package(package))
 }
 
-/// Evaluate a package or development shell with the same archive, lock,
+/// Evaluate a package, development shell or app with the same archive, lock,
 /// authentication and resource requirements as [flake_closure]. Only
 /// derivations with known closures are supported. No builder or shell hook
 /// runs. The returned environment and commands are untrusted data.
@@ -148,6 +162,21 @@ pub fn installable_closure(
     system: &str,
     installable: Installable<'_>,
 ) -> Result<FlakeClosure> {
+    Ok(resolve_installable(lock, root, inputs, system, installable)?.closure)
+}
+
+/// Like [installable_closure], also report the program selected for an app.
+/// The program string must refer to a single known derivation output.
+/// For a package fallback, select `bin/<name>` under the primary output
+/// using `meta.mainProgram`, `pname` or the unversioned derivation name.
+/// The same authentication requirements as [flake_closure] apply.
+pub fn resolve_installable(
+    lock: &str,
+    root: &LargeSource<'_>,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+) -> Result<ResolvedInstallable> {
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
     if inputs.len() != graph.nodes.len() - 1 {
@@ -213,7 +242,7 @@ pub fn installable_closure(
             &limits,
         )
     })?;
-    Ok(FlakeClosure {
+    let closure = FlakeClosure {
         attribute: found.attribute,
         drv_path: found.drv_path,
         derivations: found
@@ -223,6 +252,10 @@ pub fn installable_closure(
             .collect(),
         sources: found.sources,
         generated_sources: found.generated_sources,
+    };
+    Ok(ResolvedInstallable {
+        closure,
+        program: found.program,
     })
 }
 
