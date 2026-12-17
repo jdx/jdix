@@ -83,6 +83,8 @@ impl<'a> Eval<'a> {
                 "length" => Primitive::Length,
                 "elemAt" => Primitive::ElemAt(None),
                 "map" => Primitive::Map(None),
+                "mapAttrs" => Primitive::MapAttrs(None),
+                "removeAttrs" => Primitive::RemoveAttrs(None),
                 "toString" => Primitive::ToString,
                 "filter" => Primitive::Filter(None),
                 "concatLists" => Primitive::ConcatLists,

@@ -5,6 +5,7 @@ mod equality;
 mod imports;
 mod inspect;
 mod lists;
+mod sets;
 mod validate;
 mod values;
 
@@ -157,6 +158,10 @@ impl<'a> Eval<'a> {
             ),
             ("map", Thunk::Done(Head::Primitive(Primitive::Map(None)))),
             ("null", Thunk::Done(Head::Null)),
+            (
+                "removeAttrs",
+                Thunk::Done(Head::Primitive(Primitive::RemoveAttrs(None))),
+            ),
             ("throw", Thunk::Done(Head::Primitive(Primitive::Throw))),
             (
                 "toString",
@@ -274,6 +279,10 @@ impl<'a> Eval<'a> {
                 self.evaluate(expr, &env, depth + 1)?
             }
             Thunk::Mapped { function, argument } => {
+                // A curried mapAttrs application can itself be a mapped thunk.
+                if depth >= MAX_EVAL_DEPTH {
+                    return Err(Error::Limit);
+                }
                 self.heap[id] = Thunk::Busy;
                 let func = self.force(function, depth + 1)?;
                 self.apply(func, argument, depth + 1)?
