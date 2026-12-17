@@ -349,5 +349,8 @@ fn prepare(record: &RepoDataRecord) -> Result<Cow<'_, RepoDataRecord>, Error> {
 
 #[cfg(unix)]
 mod materialize;
+#[cfg(all(unix, feature = "fuzzing"))]
+#[doc(hidden)]
+pub use materialize::fuzzing;
 #[cfg(unix)]
 pub use materialize::{InstalledGroup, MaterializeError};

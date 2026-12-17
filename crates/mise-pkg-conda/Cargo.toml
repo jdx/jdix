@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Offline Conda group resolution for mise-pkg"
 
+[features]
+# Exposes internal parsers to the cargo-fuzz targets in fuzz/. Not a stable API.
+fuzzing = []
+
 [dependencies]
 hex = "0.4"
 mise-pkg-core.workspace = true

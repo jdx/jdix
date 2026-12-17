@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Relocate verified Nix closures into private package prefixes"
 
+[features]
+# Exposes internal rewriting to the cargo-fuzz targets in fuzz/. Not a stable API.
+fuzzing = []
+
 [dependencies]
 data-encoding = "2"
 memchr = "2"

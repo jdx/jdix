@@ -120,6 +120,39 @@ url = "https://github.com/jdx/communique/releases/download/v1.11.0/communique-x8
 signer = "sigstore-oidc:https://github.com/jdx/communique/.github/workflows/release.yml"
 repository_ids = { repository = "1155542902" }
 
+[[tools."github:rust-fuzz/cargo-fuzz"]]
+version = "0.13.2"
+backend = "github:rust-fuzz/cargo-fuzz"
+specifiers = ["0.13.2"]
+unsupported_platforms = [
+    "linux-arm64",
+    "linux-arm64-musl",
+    "macos-arm64",
+]
+
+[tools."github:rust-fuzz/cargo-fuzz"."platforms.linux-x64"]
+checksum = "sha256:b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c"
+url = "https://github.com/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/rust-fuzz/cargo-fuzz/releases/assets/442959815"
+
+[tools."github:rust-fuzz/cargo-fuzz"."platforms.linux-x64-musl"]
+checksum = "sha256:b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/rust-fuzz/cargo-fuzz/releases/assets/442959815"
+
+[tools."github:rust-fuzz/cargo-fuzz"."platforms.macos-x64"]
+checksum = "sha256:27f1565e4d71b61ba57213e86feeb1a7adde0f6072b0bea6ffc6a1466f2e7853"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/rust-fuzz/cargo-fuzz/releases/assets/442959811"
+
+[tools."github:rust-fuzz/cargo-fuzz"."platforms.windows-x64"]
+checksum = "sha256:c4282b9f938368f711c0d959e7fcf1cd52fc40e233425c334f16012f5a7457a8"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/rust-fuzz/cargo-fuzz/releases/assets/442959813"
+
 [[tools.hk]]
 version = "2.17.0"
 backend = "packslip:github.com/jdx/hk"

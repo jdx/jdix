@@ -1,5 +1,16 @@
 mod archive;
 
+/// Internal entry points for the cargo-fuzz targets in fuzz/. Not a stable API.
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing {
+    /// Decode a `.conda` or `.tar.bz2` archive in memory and index its files.
+    pub fn parse_archive(filename: &str, bytes: &[u8]) -> Result<usize, super::MaterializeError> {
+        Ok(super::archive::Archive::parse(filename, bytes)?
+            .files()?
+            .len())
+    }
+}
+
 use crate::{GroupLock, LockedPackage};
 use mise_pkg_core::{PackageEnvironment, PackageRequest};
 use rattler_conda_types::{

@@ -1,0 +1,9 @@
+StorePath: /nix/store/00000000000000000000000000000000-demo
+URL: nar/04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw.nar
+Compression: none
+FileHash: sha256:04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw
+FileSize: 120
+NarHash: sha256:04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw
+NarSize: 120
+References: 
+Sig: test:DLXjzaxcgoytK7eV91dIFpON2SfC3n84f1y/+ByM8SHRVThEq2lDFuu0W5xfPt1OLE0FnlcISTj8/kZ2vW13Cw==
