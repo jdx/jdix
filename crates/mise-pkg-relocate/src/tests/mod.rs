@@ -1,5 +1,6 @@
 mod compact;
 mod support;
+mod terminfo;
 mod universal;
 
 use crate::{Report, StoreObject, TRANSFORM_VERSION, binary, paths::Paths, relocate};

@@ -7,6 +7,7 @@
 
 mod binary;
 mod paths;
+mod terminfo;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -15,7 +16,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 4;
+pub const TRANSFORM_VERSION: u32 = 5;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +44,7 @@ pub struct Report {
     pub objects: Vec<RelocatedObject>,
     pub text_files_changed: usize,
     pub elf_files_changed: usize,
+    pub terminfo_files_changed: usize,
     pub macho_files_signed: usize,
     pub links_changed: usize,
 }
@@ -64,7 +66,8 @@ pub struct Report {
 /// names can change with closure membership. Use the full source identities
 /// in the report for comparisons.
 ///
-/// This version handles UTF-8 text, little-endian ELF64 and little-endian
+/// This version handles UTF-8 text, classic terminfo tabset paths,
+/// little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O files require ad hoc signing on macOS.
