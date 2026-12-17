@@ -4,12 +4,11 @@
 mod selector;
 
 use super::context::{Context, Dependencies, contextual};
-use super::{Eval, Fields, Head, Id, Thunk};
+use super::{Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::bundle::{Bundle, TreeId};
 use crate::verified::Installable;
 use crate::{Error, Result};
 use serde_json::Value as Json;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -122,7 +121,7 @@ impl<'a> Eval<'a> {
             let path = format!("{store_path}/{}", node.dir);
             self.push(Thunk::Done(contextual(path.into(), context(store_path))))
         };
-        let mut info = BTreeMap::from([(Cow::Borrowed("outPath"), source_path)]);
+        let mut info = BTreeMap::from([(FieldName::from("outPath"), source_path)]);
         for (key, value) in &node.info {
             let value = match value {
                 Meta::Int(n) => Head::Int(*n),
@@ -131,13 +130,13 @@ impl<'a> Eval<'a> {
                     Head::String(text.as_str().into())
                 }
             };
-            info.insert(Cow::Borrowed(*key), self.push(Thunk::Done(value)));
+            info.insert(FieldName::from(*key), self.push(Thunk::Done(value)));
         }
         let source_info: Fields<'a> = info.clone().into_iter().collect();
         let source_info = self.push(Thunk::Done(Head::Set(Rc::new(source_info))));
         let mut overlay = info;
-        overlay.insert(Cow::Borrowed("outPath"), out_path);
-        overlay.insert(Cow::Borrowed("sourceInfo"), source_info);
+        overlay.insert(FieldName::from("outPath"), out_path);
+        overlay.insert(FieldName::from("sourceInfo"), source_info);
         if !node.flake {
             return Ok(Thunk::Done(Head::Set(Rc::new(
                 overlay.into_iter().collect(),
@@ -149,13 +148,13 @@ impl<'a> Eval<'a> {
             let id = *ids
                 .get(label.as_str())
                 .ok_or_else(|| Error::MissingSource(label.clone()))?;
-            inputs.push((Cow::Owned(name.clone()), id));
+            inputs.push((FieldName::from(name.clone()), id));
         }
         let inputs = Rc::new(inputs);
         let kind = self.push(Thunk::Done(Head::String("flake".into())));
         let input_set = self.push(Thunk::Done(Head::Set(inputs.clone())));
-        overlay.insert(Cow::Borrowed("inputs"), input_set);
-        overlay.insert(Cow::Borrowed("_type"), kind);
+        overlay.insert(FieldName::from("inputs"), input_set);
+        overlay.insert(FieldName::from("_type"), kind);
         let path = if node.dir.is_empty() {
             "flake.nix".to_owned()
         } else {
@@ -191,16 +190,16 @@ impl<'a> Eval<'a> {
         if args.get(at).is_some_and(|(key, _)| key == "self") {
             return Err(Error::Duplicate("self".into()));
         }
-        args.insert(at, (Cow::Borrowed("self"), this));
+        args.insert(at, (FieldName::from("self"), this));
         let arg = self.push(Thunk::Done(Head::Set(Rc::new(args))));
         let Head::Set(fields) = self.apply(outputs, arg, depth + 1)? else {
             return Err(Error::Type("flake outputs attribute set"));
         };
         self.charge(128 * fields.len())?;
         let outputs = self.push(Thunk::Done(Head::Set(fields.clone())));
-        let mut merged: BTreeMap<Cow<'a, str>, Id> = fields.iter().cloned().collect();
+        let mut merged: BTreeMap<FieldName<'a>, Id> = fields.iter().cloned().collect();
         merged.extend(overlay.iter().cloned());
-        merged.insert(Cow::Borrowed("outputs"), outputs);
+        merged.insert(FieldName::from("outputs"), outputs);
         Ok(Head::Set(Rc::new(merged.into_iter().collect())))
     }
 
