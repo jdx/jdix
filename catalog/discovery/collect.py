@@ -14,11 +14,11 @@ import stat
 import subprocess
 from tempfile import NamedTemporaryFile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from catalog.discovery.candidates import Closures, build_evidence, resolve
 from catalog.discovery.capture import Capture, LEDGER_LIMIT, Missing, decode, digest, read
-from catalog.discovery.discover import BASE32, GITHUB, HYDRA, SYSTEMS, require
+from catalog.discovery.discover import BASE32, GITHUB, HYDRA, SYSTEMS, release_tag_segment, require
 from catalog.discovery.release import (
     BASE, RELEASE, RELEASE_FILES, commit_tree, evaluation_members, package_hint, packages,
     release_inputs, release_page, release_revision, store_paths,
@@ -30,7 +30,7 @@ HYDRA_JOB = re.compile(r"/eval/[1-9][0-9]{0,10}/job/[A-Za-z0-9_+.-]+")
 HYDRA_BUILD = r"/build/[1-9][0-9]{0,10}"
 GITHUB_COMPARE = re.compile(r"/repos/NixOS/nixpkgs/compare/([a-f0-9]{40})\.\.\.([a-f0-9]{40})")
 GITHUB_RELEASE = re.compile(
-    r"/repos/([a-z0-9-]{1,39}/[a-z0-9_.-]{1,100})/releases/(latest|tags/[A-Za-z0-9_.%-]{1,512})",
+    r"/repos/([a-z0-9-]{1,39}/[a-z0-9_.-]{1,100})/releases/(latest|tags/[A-Za-z0-9_.~%-]{1,512})",
 )
 PATHS = {
     HYDRA: re.compile(rf"{HYDRA_JOB.pattern}|{HYDRA_BUILD}|/eval/[1-9][0-9]{{0,10}}"),
@@ -50,8 +50,14 @@ def update_observation(path, query):
     release = GITHUB_RELEASE.fullmatch(path)
     if release and not query and release[1].split("/")[1] not in {".", ".."}:
         endpoint = release[2]
-        if endpoint == "latest" or re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]|%2B)*", endpoint[5:]):
-            return f"releases/{release[1]}/{endpoint}.json"
+        if endpoint != "latest":
+            encoded = endpoint[5:]
+            try:
+                if release_tag_segment(unquote(encoded, errors="strict")) != encoded:
+                    return None
+            except ValueError:
+                return None
+        return f"releases/{release[1]}/{endpoint}.json"
     return None
 
 
@@ -291,6 +297,7 @@ def collect(root, jobs, narinfos, *, expected_source=None):
     transport = Transport({HYDRA: 2 * len(jobs), CACHE: narinfos})
     builds = Recorder(root / "hydra", transport)
     cache = Closures(Recorder(root / "evidence", transport))
+    results = {}
     for job, system, hint in batch:
         try:
             with builds.transaction():
@@ -300,7 +307,9 @@ def collect(root, jobs, narinfos, *, expected_source=None):
             observe = "signed_closure"
         except (KeyError, TypeError, ValueError, Missing) as error:
             observe = str(error)
+        results[job] = observe
         print(json.dumps(dict(job=job, result=observe), sort_keys=True))
+    return results
 
 
 def main():

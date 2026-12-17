@@ -57,10 +57,17 @@ class Collector(unittest.TestCase):
         for invalid in (
             path, path + "?page=1&per_page=1", path + "?page=2&per_page=1&extra=1",
             "/repos/sample/project/issues", "/repos/sample/project/releases/tags/latest%2Fnew",
+            "/repos/sample/project/releases/tags/latest%252Fnew",
+            "/repos/sample/project/releases/tags/v1%0A",
+            "/repos/sample/project/releases/tags/%2E%2E",
         ):
             with self.assertRaisesRegex(ValueError, "unsupported metadata URL"):
                 transport.get(origin + invalid, 128)
-        valid = [path + "?page=2&per_page=1", "/repos/sample/project/releases/tags/v1%2B2"]
+        valid = [
+            path + "?page=2&per_page=1",
+            "/repos/sample/project/releases/tags/v1~rc%2B2",
+            "/repos/sample/project/releases/tags/v1-%C3%A9",
+        ]
         for endpoint in valid:
             self.assertEqual(transport.get(origin + endpoint, 128), b"{}")
         calls = connect.return_value.request.call_args_list

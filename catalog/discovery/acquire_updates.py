@@ -78,7 +78,7 @@ def acquire(report_path, expected, capture, evidence, *, jobs_limit, job_offset=
     batch = jobs[job_offset:job_offset + jobs_limit]
     summary = dict(
         jobs_submitted=len(batch), next_job_offset=job_offset + len(batch),
-        jobs_total=len(jobs), evidence_requests=len(requests),
+        jobs_total=len(jobs), incomplete_jobs=[], evidence_requests=len(requests),
     )
     if not (batch or requests):
         print(json.dumps(summary, sort_keys=True))
@@ -87,7 +87,11 @@ def acquire(report_path, expected, capture, evidence, *, jobs_limit, job_offset=
     require(capture.is_dir(), "expected an initialized release capture")
     with private_capture(capture):
         if batch:
-            collect(capture, batch, narinfos, expected_source=source)
+            results = collect(capture, batch, narinfos, expected_source=source)
+            incomplete = [job for job in batch if results[job] != "signed_closure"]
+            summary["incomplete_jobs"] = incomplete
+            if incomplete:
+                summary["next_job_offset"] = job_offset + batch.index(incomplete[0])
         else:
             observed, _, _, _ = release_inputs(capture / "inputs")
             require(observed == source, "update report does not match release capture")

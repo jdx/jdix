@@ -109,6 +109,22 @@ class Updates(unittest.TestCase):
             "releases/example/demo/latest.json": "https://api.github.com/repos/example/demo/releases/latest",
         })
 
+    def test_missing_old_tag_retains_opaque_version_spelling(self):
+        self.before = dict(self.before, version="2029.100~old+2")
+        self.rows = [self.history, dict(preferred=self.before)]
+        self.old = self.root / "opaque"
+        self.old_sha = snapshot(self.old, self.before, 91)
+        proof, _ = self.proof(tags=False)
+        observe(proof, "releases/example/demo/latest.json",
+                "https://api.github.com/repos/example/demo/releases/latest", encode(self.latest))
+        expected = digest((proof / "sources.jsonl").read_bytes())
+        _, report = propose(self.rows, {OLD: [Snapshot(self.old, self.old_sha)]},
+                            Snapshot(self.new, self.new_sha), Evidence(proof, expected))
+        self.assertEqual(report["evidence_needed"], {
+            "releases/example/demo/tags/v2029.100~old%2B2.json":
+                "https://api.github.com/repos/example/demo/releases/tags/v2029.100~old%2B2",
+        })
+
     def test_missing_new_build_requests_exact_candidate_job(self):
         self.new = self.root / "pending"
         self.new_sha = snapshot(self.new, self.after, 92, signed=False)

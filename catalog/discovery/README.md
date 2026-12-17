@@ -178,7 +178,10 @@ python3 -B -m catalog.discovery.acquire_updates \
 The bridge limits each run to 20 jobs, 128 cache requests and 12 GitHub
 requests. `--jobs`, `--narinfos` and `--github-requests` set smaller
 budgets. The result includes a `next_job_offset` to pass as `--job-offset`
-when continuing through the same report. A missing or incomplete GitHub
+when continuing through the same report. It points to the first incomplete
+job in the batch, or the next batch when every job completed. Use a new
+comparison or choose a later offset explicitly to work around a job that
+continues to fail. A missing or incomplete GitHub
 response stays available for retry. A previously verified response is reused,
 and a report without pending evidence makes no requests.
 

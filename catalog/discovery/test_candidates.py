@@ -190,12 +190,12 @@ class Replay(unittest.TestCase):
         return dict(approved=False, candidate_release=source, jobs_needed=jobs,
                     previous_manifests={old: ["0" * 64]}, evidence_needed=requests)
 
-    def run_acquisition(self, report, *, job_offset=0, github_requests=12):
+    def run_acquisition(self, report, *, jobs_limit=1, job_offset=0, github_requests=12):
         path = self.root / "report.json"
         raw = encode(report)
         path.write_bytes(raw)
         acquire_updates.acquire(path, digest(raw), self.capture, self.root / "upstream",
-                                jobs_limit=1, job_offset=job_offset, narinfos=0,
+                                jobs_limit=jobs_limit, job_offset=job_offset, narinfos=0,
                                 github_requests=github_requests)
 
     def test_acquires_update_evidence_with_a_resumable_budget(self):
@@ -247,6 +247,21 @@ class Replay(unittest.TestCase):
             self.run_acquisition(report, job_offset=1)
         fetch.assert_not_called()
         self.assertFalse((self.root / "upstream").exists())
+
+    def test_job_offset_retries_a_job_that_exhausted_the_cache_budget(self):
+        demo, new = (f"{attr}.{self.system}" for attr in ("demo", "new"))
+        report = self.update_report([demo, new], {})
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.run_acquisition(report, jobs_limit=2)
+        summary = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(summary["incomplete_jobs"], [new])
+        self.assertEqual(summary["next_job_offset"], 1)
+        self.narinfo(self.new, [])
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.run_acquisition(report, job_offset=summary["next_job_offset"])
+        summary = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(summary["incomplete_jobs"], [])
+        self.assertEqual(summary["next_job_offset"], 2)
 
     def test_acquisition_rejects_unbound_and_unexpected_requests(self):
         old = "0" * 40
