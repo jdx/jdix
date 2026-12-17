@@ -94,6 +94,8 @@ pub(super) enum Primitive {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Coercion {
+    #[cfg(feature = "verified-sources")]
+    Derivation,
     Explicit,
     StringOnly,
 }

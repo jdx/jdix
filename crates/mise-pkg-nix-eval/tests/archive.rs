@@ -186,7 +186,7 @@ fn explicit_path_strings_use_the_complete_verified_source() {
     for expr in [
         "builtins.readFile (toString ./.version)",
         "import (toString ./lib)",
-        r#""${./lib}""#,
+        r#"import "${./lib}""#,
         "toString ../escape",
     ] {
         assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");

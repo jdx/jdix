@@ -185,6 +185,28 @@ impl<'a> Eval<'a> {
                     output.text.push_str(&path);
                 }
             }
+            #[cfg(feature = "verified-sources")]
+            Head::Path(literal) if self.archive_source().is_some() => {
+                use std::io::ErrorKind;
+                self.charge(512 + literal.target_len())?;
+                let (tree, path) = literal.target();
+                if tree != crate::bundle::ROOT_TREE {
+                    return Err(Error::InvalidSourcePath);
+                }
+                let source = self.archive_source().ok_or(Error::InvalidSourcePath)?;
+                let copied = source
+                    .copied_path_metered(&path, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })
+                    .map_err(|err| match err.kind() {
+                        ErrorKind::QuotaExceeded => Error::Limit,
+                        ErrorKind::NotFound => Error::MissingSource(path),
+                        _ => Error::InvalidSourcePath,
+                    })?;
+                output.text.push_str(&copied);
+                output.context.entry(copied.into()).or_default().path = true;
+            }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),
             Head::Builtins => return Err(Error::Unsupported("builtins attribute set")),

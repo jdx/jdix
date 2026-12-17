@@ -1,3 +1,4 @@
+mod arithmetic;
 mod attributes;
 mod bindings;
 mod builtins;
@@ -22,7 +23,7 @@ mod values;
 mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
-use crate::parse::{Arithmetic, Comparison, Expr, IdentifierOrder, Param};
+use crate::parse::{Comparison, Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
@@ -75,6 +76,12 @@ enum Thunk<'a> {
     Output {
         fields: Rc<Fields<'a>>,
         name: Id,
+        path: Id,
+    },
+    #[cfg(feature = "verified-sources")]
+    StorePath {
+        args: Id,
+        output: Option<Id>,
     },
     MappedField {
         function: Id,
@@ -121,54 +128,11 @@ struct Eval<'a> {
     order: &'a IdentifierOrder,
     budget: usize,
     depth_limit: usize,
+    #[cfg(feature = "verified-sources")]
+    identities: derivation::Identities,
     derivations: bool,
     target: Option<crate::CompatibilityTarget>,
     imports: Option<Imports<'a>>,
-}
-
-// Nix starts a floating sum with positive zero, even for two negative zeros.
-fn float_sum<'a>(x: f64, y: f64) -> Result<Head<'a>> {
-    let sum = 0.0 + x + y;
-    if !sum.is_finite() {
-        return Err(Error::Unsupported("non-finite sum"));
-    }
-    Ok(Head::Float(sum))
-}
-
-fn numeric<'a>(left: Head<'a>, op: &Arithmetic, right: Head<'a>) -> Result<Head<'a>> {
-    // Nix forces both operands, then checks the denominator before
-    // converting the numerator. This also rejects negative floating zero.
-    if matches!(op, Arithmetic::Divide) && matches!(right, Head::Int(0) | Head::Float(0.0)) {
-        return Err(Error::DivisionByZero);
-    }
-    let (x, y) = match (left, right) {
-        (Head::Int(x), Head::Int(y)) => {
-            let value = match op {
-                Arithmetic::Add => x.checked_add(y),
-                Arithmetic::Subtract => x.checked_sub(y),
-                Arithmetic::Multiply => x.checked_mul(y),
-                Arithmetic::Divide => x.checked_div(y),
-            };
-            return value.map(Head::Int).ok_or(Error::Overflow);
-        }
-        (Head::Float(x), Head::Float(y)) => (x, y),
-        (Head::Int(x), Head::Float(y)) => (x as f64, y),
-        (Head::Float(x), Head::Int(y)) => (x, y as f64),
-        _ if matches!(op, Arithmetic::Add) => {
-            return Err(Error::Type("two numbers or two strings"));
-        }
-        _ => return Err(Error::Type("two numbers")),
-    };
-    let value = match op {
-        Arithmetic::Add => return float_sum(x, y),
-        Arithmetic::Subtract => x - y,
-        Arithmetic::Multiply => x * y,
-        Arithmetic::Divide => x / y,
-    };
-    if !value.is_finite() {
-        return Err(Error::Unsupported("non-finite arithmetic result"));
-    }
-    Ok(Head::Float(value))
 }
 
 pub(crate) fn run(
@@ -252,6 +216,8 @@ impl<'a> Eval<'a> {
             order,
             budget: WORK_BUDGET,
             depth_limit: 96,
+            #[cfg(feature = "verified-sources")]
+            identities: Default::default(),
             derivations,
             target: None,
             imports: None,
@@ -490,7 +456,12 @@ impl<'a> Eval<'a> {
                 self.evaluate(expr, &env, depth + 1)?
             }
             #[cfg(feature = "verified-sources")]
-            Thunk::Output { fields, name } => self.output_metadata(&fields, name)?,
+            Thunk::Output { fields, name, path } => self.output_metadata(&fields, name, path)?,
+            #[cfg(feature = "verified-sources")]
+            Thunk::StorePath { args, output } => {
+                self.heap[id] = Thunk::Busy;
+                self.logical_path(args, output, depth + 1)?
+            }
             Thunk::MappedField {
                 function,
                 key,
@@ -638,17 +609,19 @@ impl<'a> Eval<'a> {
                         Head::FlakeSelf(_) => {
                             return Err(Error::Unsupported("flake self interpolation"));
                         }
-                        Head::Path(_) => return Err(Error::Unsupported("path interpolation")),
                         #[cfg(feature = "verified-sources")]
-                        set @ Head::Set(_) if self.archive_source().is_some() => {
+                        value @ (Head::Set(_) | Head::Path(_))
+                            if self.archive_source().is_some() =>
+                        {
                             self.stringify(
-                                set,
+                                value,
                                 &mut output,
                                 &mut Vec::new(),
                                 depth + 1,
                                 builtins::Coercion::StringOnly,
                             )?;
                         }
+                        Head::Path(_) => return Err(Error::Unsupported("path interpolation")),
                         Head::Set(_) | Head::Recipe(_) => {
                             return Err(Error::Unsupported("attribute set string coercion"));
                         }
@@ -661,59 +634,7 @@ impl<'a> Eval<'a> {
                 let mut value = self.evaluate(first, env, depth + 1)?;
                 for (op, term) in rest {
                     let right = self.evaluate(term, env, depth + 1)?;
-                    value = match (op, value, right) {
-                        (
-                            Arithmetic::Add,
-                            x @ (Head::String(_) | Head::ContextString(..)),
-                            y @ (Head::String(_) | Head::ContextString(..)),
-                        ) => {
-                            let mut output = StringBuffer::default();
-                            self.append_string(&mut output, x)?;
-                            self.append_string(&mut output, y)?;
-                            output.finish()
-                        }
-                        #[cfg(feature = "verified-sources")]
-                        (
-                            Arithmetic::Add,
-                            x @ (Head::String(_) | Head::ContextString(..)),
-                            y @ Head::Set(_),
-                        ) if self.archive_source().is_some() => {
-                            let mut output = StringBuffer::default();
-                            self.append_string(&mut output, x)?;
-                            self.stringify(
-                                y,
-                                &mut output,
-                                &mut Vec::new(),
-                                depth + 1,
-                                builtins::Coercion::StringOnly,
-                            )?;
-                            output.finish()
-                        }
-                        (Arithmetic::Add, Head::Raw(tree, _), Head::String(suffix)) => {
-                            self.raw_path(tree, &suffix)?
-                        }
-                        (Arithmetic::Add, Head::RawPath(tree, path), Head::String(suffix))
-                            if path.is_empty() =>
-                        {
-                            self.raw_path(tree, &suffix)?
-                        }
-                        #[cfg(feature = "verified-sources")]
-                        (Arithmetic::Add, Head::Path(base), Head::String(suffix))
-                            if self
-                                .imports
-                                .as_ref()
-                                .and_then(Imports::archive_root)
-                                .is_some() =>
-                        {
-                            self.charge(128 + base.target_len() + suffix.len())?;
-                            Head::Path(Rc::new(base.append_archive_path(&suffix)?))
-                        }
-                        (Arithmetic::Add, Head::Path(_), _)
-                        | (Arithmetic::Add, _, Head::Path(_)) => {
-                            return Err(Error::Unsupported("path addition"));
-                        }
-                        (_, left, right) => numeric(left, op, right)?,
-                    };
+                    value = self.arithmetic(value, op, right, depth)?;
                 }
                 Ok(value)
             }

@@ -46,12 +46,14 @@ fn interpolation_keeps_strict_types_path_boundaries_and_depth_limits() {
     }
     assert_eq!(
         run(r#""${derivation { outPath = "fake"; }}""#),
-        Err(Error::Unsupported("computed derivation path"))
+        Err(Error::Unsupported("incomplete derivation"))
     );
-    assert!(matches!(
+    assert_eq!(
         run(r#""${{ outPath = ./lib; }}""#),
-        Err(Error::Unsupported(_))
-    ));
+        Ok(Value::String(
+            "/nix/store/zpf4ci4ycd95qlkzacgc5dhq5yv8p24x-lib".into()
+        ))
+    );
     assert_eq!(
         run(r#""${{ __toString = self: self; }}""#),
         Err(Error::Recursion)

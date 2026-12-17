@@ -1,0 +1,116 @@
+use super::{Eval, Head, StringBuffer};
+#[cfg(feature = "verified-sources")]
+use super::{Imports, builtins};
+use crate::parse::Arithmetic;
+use crate::{Error, Result};
+#[cfg(feature = "verified-sources")]
+use std::rc::Rc;
+
+// Nix starts a floating sum with positive zero, even for two negative zeros.
+fn float_sum<'a>(x: f64, y: f64) -> Result<Head<'a>> {
+    let sum = 0.0 + x + y;
+    if !sum.is_finite() {
+        return Err(Error::Unsupported("non-finite sum"));
+    }
+    Ok(Head::Float(sum))
+}
+
+fn numeric<'a>(left: Head<'a>, op: &Arithmetic, right: Head<'a>) -> Result<Head<'a>> {
+    // Nix forces both operands, then checks the denominator before
+    // converting the numerator. This also rejects negative floating zero.
+    if matches!(op, Arithmetic::Divide) && matches!(right, Head::Int(0) | Head::Float(0.0)) {
+        return Err(Error::DivisionByZero);
+    }
+    let (x, y) = match (left, right) {
+        (Head::Int(x), Head::Int(y)) => {
+            let value = match op {
+                Arithmetic::Add => x.checked_add(y),
+                Arithmetic::Subtract => x.checked_sub(y),
+                Arithmetic::Multiply => x.checked_mul(y),
+                Arithmetic::Divide => x.checked_div(y),
+            };
+            return value.map(Head::Int).ok_or(Error::Overflow);
+        }
+        (Head::Float(x), Head::Float(y)) => (x, y),
+        (Head::Int(x), Head::Float(y)) => (x as f64, y),
+        (Head::Float(x), Head::Int(y)) => (x, y as f64),
+        _ if matches!(op, Arithmetic::Add) => {
+            return Err(Error::Type("two numbers or two strings"));
+        }
+        _ => return Err(Error::Type("two numbers")),
+    };
+    let value = match op {
+        Arithmetic::Add => return float_sum(x, y),
+        Arithmetic::Subtract => x - y,
+        Arithmetic::Multiply => x * y,
+        Arithmetic::Divide => x / y,
+    };
+    if !value.is_finite() {
+        return Err(Error::Unsupported("non-finite arithmetic result"));
+    }
+    Ok(Head::Float(value))
+}
+
+impl<'a> Eval<'a> {
+    pub(super) fn arithmetic(
+        &mut self,
+        left: Head<'a>,
+        op: &Arithmetic,
+        right: Head<'a>,
+        _depth: usize,
+    ) -> Result<Head<'a>> {
+        Ok(match (op, left, right) {
+            (
+                Arithmetic::Add,
+                x @ (Head::String(_) | Head::ContextString(..)),
+                y @ (Head::String(_) | Head::ContextString(..)),
+            ) => {
+                let mut output = StringBuffer::default();
+                self.append_string(&mut output, x)?;
+                self.append_string(&mut output, y)?;
+                output.finish()
+            }
+            #[cfg(feature = "verified-sources")]
+            (
+                Arithmetic::Add,
+                x @ (Head::String(_) | Head::ContextString(..) | Head::Set(_)),
+                y @ (Head::String(_) | Head::ContextString(..) | Head::Set(_) | Head::Path(_)),
+            ) if self.archive_source().is_some() => {
+                let mut output = StringBuffer::default();
+                for value in [x, y] {
+                    self.stringify(
+                        value,
+                        &mut output,
+                        &mut Vec::new(),
+                        _depth + 1,
+                        builtins::Coercion::StringOnly,
+                    )?;
+                }
+                output.finish()
+            }
+            (Arithmetic::Add, Head::Raw(tree, _), Head::String(suffix)) => {
+                self.raw_path(tree, &suffix)?
+            }
+            (Arithmetic::Add, Head::RawPath(tree, path), Head::String(suffix))
+                if path.is_empty() =>
+            {
+                self.raw_path(tree, &suffix)?
+            }
+            #[cfg(feature = "verified-sources")]
+            (Arithmetic::Add, Head::Path(base), Head::String(suffix))
+                if self
+                    .imports
+                    .as_ref()
+                    .and_then(Imports::archive_root)
+                    .is_some() =>
+            {
+                self.charge(128 + base.target_len() + suffix.len())?;
+                Head::Path(Rc::new(base.append_archive_path(&suffix)?))
+            }
+            (Arithmetic::Add, Head::Path(_), _) | (Arithmetic::Add, _, Head::Path(_)) => {
+                return Err(Error::Unsupported("path addition"));
+            }
+            (_, left, right) => return numeric(left, op, right),
+        })
+    }
+}
