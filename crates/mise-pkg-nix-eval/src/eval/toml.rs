@@ -34,21 +34,28 @@ impl<'a> Eval<'a> {
             self.charge(128)?;
             let kind = token.kind();
             match kind {
-                LeftSquareBracket => stack.push(RightSquareBracket),
-                LeftCurlyBracket => stack.push(RightCurlyBracket),
+                LeftSquareBracket => stack.push((RightSquareBracket, dots)),
+                LeftCurlyBracket => stack.push((RightCurlyBracket, dots)),
                 RightSquareBracket | RightCurlyBracket => {
-                    if stack.pop() != Some(kind) {
+                    let (expected, outer_dots) = stack.pop().ok_or(INVALID)?;
+                    if expected != kind {
                         return Err(INVALID);
                     }
+                    dots = outer_dots;
                     if kind == RightCurlyBracket && last == Some(Comma) {
                         return Err(INVALID);
                     }
                 }
                 Dot => dots += 1,
-                Newline if stack.is_empty() => dots = 0,
-                // Only arrays may span lines inside an inline table. Also
-                // reject TOML 1.1 string escapes unsupported by stock Nix.
-                Newline if stack.last() == Some(&RightCurlyBracket) => return Err(INVALID),
+                // Only arrays may span lines inside an inline table.
+                Comment | Newline if matches!(stack.last(), Some((RightCurlyBracket, _))) => {
+                    return Err(INVALID);
+                }
+                // A sibling starts with the enclosing key's depth. In
+                // particular, array entries cannot erase an outer dotted
+                // path or spend one another's nesting allowance.
+                Comma | Newline => dots = stack.last().map_or(0, |&(_, outer)| outer),
+                // Reject TOML 1.1 string escapes unsupported by stock Nix.
                 BasicString | MlBasicString => {
                     let raw = source.get(token.span()).ok_or(INVALID)?;
                     let mut bytes = raw.as_str().bytes();
@@ -58,7 +65,7 @@ impl<'a> Eval<'a> {
                         }
                     }
                 }
-                Whitespace => continue,
+                Whitespace | Comment => continue,
                 _ => {}
             }
             if stack.len() > 24 || dots > 32 {

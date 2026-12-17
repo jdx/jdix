@@ -107,6 +107,8 @@ fn rejects_invalid_or_unsupported_fields_even_if_unselected() {
         "x=1\nx=2",
         "[x]\n[x]",
         "x = { k = 1, }",
+        "x = { k = 1, # trailing comma\n}",
+        "x = { k = 1, # trailing comma\r\n}",
         "x = { a=1,\nb=2 }",
         r#"x="\e""#,
         r#"x="\x41""#,
@@ -158,4 +160,17 @@ fn bounds_the_parser_before_building_a_tree_and_charges_repeated_decodes() {
     assert_eq!(evaluate(&repeated), Err(Error::Limit));
     let deep = format!("[{}a]\n{}b = 1", "a.".repeat(32), "b.".repeat(32));
     assert_eq!(decode(&deep), Err(Error::Limit));
+}
+
+#[test]
+fn bounds_nested_dotted_keys_without_accumulating_sibling_entries() {
+    let entries = "{ a.b = 1 }, # another entry\n".repeat(40);
+    let source = format!("builtins.length (builtins.fromTOML ''x = [\n{entries}]'').x");
+    assert_eq!(evaluate(&source), Ok(Value::Int(40)));
+
+    // A newline within an array must preserve the implicit outer tables.
+    let outer = "a.".repeat(17);
+    let inner = "b.".repeat(16);
+    let nested = format!("{outer}x = [\n{{ {inner}y = 1 }}\n]");
+    assert_eq!(decode(&nested), Err(Error::Limit));
 }

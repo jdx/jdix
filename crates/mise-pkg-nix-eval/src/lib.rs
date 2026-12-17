@@ -26,8 +26,8 @@
 //! floats have the same restrictions as JSON numbers. Dates, times, embedded
 //! NULs, non-finite numbers, TOML 1.1 escapes, multiline inline tables and
 //! trailing commas in inline tables are unsupported. Limits include 64 KiB,
-//! 24 nested delimiters, 32 unquoted dots per logical line (including float
-//! points), 64 decoded levels including the root and the shared work budget.
+//! 24 nested delimiters, 32 unquoted dots along one nested path (including
+//! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
 //! `builtins.splitVersion` splits a string at dots, hyphens and transitions
 //! between ASCII digits and other characters. It preserves leading zeros
