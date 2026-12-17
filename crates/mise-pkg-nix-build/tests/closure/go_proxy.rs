@@ -249,3 +249,62 @@ fn replays_approved_go_module_from_authenticated_receipt_offline() {
     ));
     assert_eq!(upstream.requested(), [URL]);
 }
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to trusted static BusyBox"]
+fn broader_approval_does_not_switch_shared_output_on_replay() {
+    use mise_pkg_nix_build::LocalFlake;
+    let other = "example.org/Other/Lib";
+    let original = PublicGoProxy::new([(MODULE, VERSION)]).unwrap();
+    let broader = PublicGoProxy::new([(MODULE, VERSION), (other, VERSION)]).unwrap();
+    let (mut closure, path) = fixture();
+    closure.drv_path = ROOT_DRV.into();
+    let mut sibling = with_second_source();
+    let mut package = sibling.derivations.remove(ROOT_DRV).unwrap();
+    package.json["env"]["src"] = json!(format!("{path}/go.mod"));
+    closure.derivations.insert(ROOT_DRV.into(), package);
+    let mut first = closure.derivations.remove(SRC_DRV).unwrap();
+    closure.derivations.insert(
+        SRC2_DRV.into(),
+        ClosureDerivation {
+            outputs: first.outputs.clone(),
+            json: first.json.clone(),
+        },
+    );
+    first.json["env"]["goPackagePath"] = json!(other);
+    closure.derivations.insert(SRC_DRV.into(), first);
+
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let directories = (&*dirs.store, &*dirs.builds);
+    fs::write(dirs._tmp.path().join("flake.nix"), "{}").unwrap();
+    let root = LocalFlake::snapshot(dirs._tmp.path(), |p| p == Path::new("flake.nix")).unwrap();
+    let record = |policy| {
+        root.plan_recorded_with_public_go_proxy(&closure, &client, directories, policy, |key| {
+            cache.fetch(key)
+        })
+        .unwrap()
+    };
+    assert_eq!(record(&broader).plan().fetches(), [SRC_DRV]);
+    let recorded = record(&original);
+    assert_eq!(recorded.plan().fetches(), [SRC2_DRV]);
+    let upstream = Upstream::new(URL, &archive("go.mod", SRC_TEXT));
+    let (first, receipt) = recorded
+        .execute_trusted_with_downloads(|url| upstream.get(url), &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    let next = Dirs::new();
+    let second = receipt
+        .replay_with_public_go_proxy(
+            &root,
+            &closure,
+            &client,
+            directories,
+            &broader,
+            (&next.prefix, &next.prefix),
+        )
+        .unwrap();
+    assert_eq!(first.fetched, second.fetched);
+}

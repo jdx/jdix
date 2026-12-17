@@ -46,6 +46,20 @@ impl PublicGoProxy {
             .map(Self)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restricted_to<'a>(
+        &self,
+        versions: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        Self(
+            versions
+                .into_iter()
+                .filter_map(|(path, version)| GoModule::new(path, version))
+                .filter(|module| self.allows(module))
+                .collect(),
+        )
+    }
+
     pub(super) fn allows(&self, module: &GoModule) -> bool {
         self.0.contains(module)
     }
