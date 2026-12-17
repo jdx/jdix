@@ -105,12 +105,27 @@ Use the same observation ledger format as capture. The report lists missing
 Hydra jobs and exact GitHub URLs with their intended ledger filenames. An
 empty `sources.jsonl` starts a comparison with no GitHub observations. A later
 run can supply the captured response bytes and updated ledger digest. The
-comparator preserves pins with missing evidence, unsupported tag conventions,
-same-version rebuilds and rollbacks.
+comparator preserves pins with missing evidence, unsupported tag conventions
+or same-version rebuilds. It relies on publication timestamps and treats
+version strings as opaque.
 
 Each proposed update retains all old pins and places the preferred resolution
-in the batch for review. Before staging, review the proposed batch,
-check that the approved digest still matches its baseline and run native
-verification through the existing approval path.
+in the batch for review. All retained pins require usable cache closures for
+publication and renewal. When a retained closure becomes unavailable, restore
+its availability or review an approval that removes the affected pin.
+
+Review the proposed batch and run native verification through the approval
+path. Before staging and again before accepting the descriptor change, compare
+the report baseline with the current main branch's approved digest.
+
+```sh
+git fetch origin main &&
+  baseline=$(jq -er .baseline_sha256 "$proposal/report.json") &&
+  current=$(git show origin/main:catalog/review.json | jq -er .sha256) &&
+  test "$baseline" = "$current"
+```
+
+If the digest changed, rerun the comparison on the current approved rows and
+submit the resulting proposal for review and native verification.
 
 Run the offline fixtures with `python3 -B -m unittest discover -s catalog/discovery`.
