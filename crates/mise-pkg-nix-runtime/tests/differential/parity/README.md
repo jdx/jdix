@@ -83,6 +83,58 @@ Two optional variables help with debugging:
 three-derivation graph that checks the walk stops at the deepest diverging
 input.
 
+## Development shells without mise.toml
+
+Set `MISE_PKG_TEST_NIX_ARCHIVE` as above. This separate Linux x86-64 probe
+requires Bash, Bubblewrap, GNU coreutils, prlimit, tar and xz. Its default
+run needs no nixpkgs checkout.
+
+```sh
+probe=crates/mise-pkg-nix-runtime/tests/differential/parity/dev-shells.sh
+bash "$probe" > shells.json
+jq '.[] | {project, name, status, nix, native, error}' shells.json
+```
+
+The single-file [flake](shells/flake.nix) has two distinct shells, an inert
+hook and a package also called `tools`. It has no lock file. The native API
+takes an empty input graph in memory. The JSON distinguishes no name
+(`null`), explicit `default` and `tools`. Official Nix 2.36.0 reads the
+expected `devShells.x86_64-linux.<name>` attribute directly with
+`nix derivation show`. A match requires the native selector to pick that
+attribute and agree on its root `.drv` path and every output store path.
+The native derivation count is informational. The probe never enters the
+shell or runs builders or hooks.
+
+### Include a real project
+
+Use clean, unpacked GitHub source archives (without `.git`) for
+[Mic92/nix-update at c0642193](https://github.com/Mic92/nix-update/tree/c0642193f0f4bd8b0c6698d5be2dd86bfbad24fe)
+and [its locked nixpkgs](https://github.com/NixOS/nixpkgs/tree/9215894a320ddc5c43b6bae70a5aee66b7fe061a).
+Keep both directories unchanged during the run. This nixpkgs revision
+differs from the package probe's pin.
+
+```sh
+MISE_PKG_TEST_NIX_UPDATE="$HOME/parity/nix-update-c0642193f0f4bd8b0c6698d5be2dd86bfbad24fe" \
+MISE_PKG_TEST_NIXPKGS="$HOME/parity/nixpkgs-9215894a320ddc5c43b6bae70a5aee66b7fe061a" \
+  bash "$probe" > project-shells.json
+```
+
+The probe checks the NAR digests of both trees and seeds only the locked
+source in a disposable offline store. The upstream flake and lock remain
+unchanged. A [control](shell-control.nix) uses the same lock with a smaller
+`mkShell` containing hello and jq. All official queries run inside network-
+isolated Bubblewrap. The probe fails on setup or reference errors. Check
+each row for native rejections or mismatches even if the command succeeds.
+
+On 2026-12-17 at `2085068`, all three standalone selections matched, as did
+the control (653 native derivations). The real project uses `inputsFrom`
+and Python tooling. Official Nix returned
+`aw17gmgxckl7vacxy81dlwp1m2psh8f4-nix-shell.drv` and
+`lnm2h6m1k8sgn8a9xpllvksxqv3k8cgz-nix-shell`. The native evaluator reported
+`invalid virtual source path` at `lib/path/default.nix:354:7` in nixpkgs'
+`lib.path.removePrefix`. That location identifies the failing binding.
+The underlying path operation still needs investigation.
+
 ## The fixture
 
 `fixture/flake.nix` declares `inputs.nixpkgs.url = "github:NixOS/nixpkgs/<rev>"`
