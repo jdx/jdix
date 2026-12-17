@@ -132,9 +132,12 @@ impl FetchedSources {
     /// path, output paths and version 4 JSON, plus every source path.
     /// [FlakeClosure::to_json] uses the format [crate::BuildGraph::from_json]
     /// reads, but the whole closure is not a valid build graph: that graph
-    /// holds only derivations to build locally and rejects fixed-output and
-    /// structured-attribute derivations. Substitute or fetch those, and bind
-    /// their outputs as external inputs.
+    /// holds only derivations to realize locally, with every other output
+    /// bound as an external input. It builds structured-attribute derivations
+    /// at their store paths, which pre-relocated builds do not support, and
+    /// [crate::BuildGraph::execute_trusted_with_fetcher] realizes fixed-output
+    /// derivations of the supported fetchers. Bind any other fixed output from
+    /// a binary cache, as [crate::ClosurePlan] does.
     ///
     /// `root_nar` is the root flake directory as an uncompressed NAR, and
     /// `root_nar_hash` an independently trusted SHA-256 SRI of it. The
