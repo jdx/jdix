@@ -673,6 +673,18 @@ fn mirror_urls_need_the_mirrors_list_from_the_cache() {
 }
 
 #[test]
+fn malformed_fixed_output_inputs_name_the_derivation() {
+    let closure = with_source(|drv| drv["inputs"]["srcs"] = json!(["bad"]));
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.contains(base(SRC_DRV)) && m.contains("bad")),
+        "{error}"
+    );
+}
+
+#[test]
 fn unsupported_fixed_output_fetchers_name_the_derivation() {
     let unsupported: [fn(&mut Value); 3] = [
         // Not a fetchurl at all.
@@ -874,7 +886,10 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
 
     // An unsupported fetcher, or a mirrors list missing from the cache, does
     // not stop a sibling with the same output from fetching it.
-    for edit in [unsupported, uncached_mirrors] {
+    let http_only: fn(&mut Value) = |drv| {
+        drv["structuredAttrs"]["urls"] = json!(["http://example.invalid/src.txt"]);
+    };
+    for edit in [unsupported, uncached_mirrors, http_only] {
         let dirs = Dirs::new();
         let plan = dirs.plan_closure(&with_first(edit), &cache).unwrap();
         assert_eq!(plan.fetches(), [SRC2_DRV]);
@@ -934,6 +949,58 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
         "{error}"
     );
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn a_source_for_another_build_does_not_change_the_chosen_sibling() {
+    use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
+    // The package also reads a local source, and the first sibling names that
+    // same source as its mirrors list. Planning skipped that sibling, as the
+    // list is not in the cache, so the graph must not fetch through it.
+    let nar = nar_from_files([("message", &b"not a mirrors list\n"[..], false)]).unwrap();
+    let list = LargeSource::verify(&nar, &nar_hash(&nar))
+        .unwrap()
+        .source_path()
+        .unwrap();
+    let mut closure = with_second_source();
+    let first = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
+    first["inputs"]["srcs"] = json!([base(&list)]);
+    first["structuredAttrs"]["urls"] = json!(["mirror://demo/src.txt"]);
+    first["structuredAttrs"]["mirrorsListFile"] = json!(list);
+    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+    root["inputs"]["srcs"] = json!([base(BUILDER), base(&list)]);
+    closure.sources.insert(list.clone());
+
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let dirs = Dirs::new();
+    let plan = ClosurePlan::with_sources(
+        &closure,
+        "out",
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        &BTreeMap::from([(list.clone(), nar.as_slice())]),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    let upstream = Upstream::new(SRC2_URL, b"tampered source\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    // The chosen sibling's URL was fetched and hash-checked, not the list.
+    assert!(
+        matches!(&error, BuildError::Fixed { drv, .. } if drv == base(SRC2_DRV)),
+        "{error}"
+    );
+    assert_eq!(upstream.requested(), [SRC2_URL]);
 }
 
 #[test]

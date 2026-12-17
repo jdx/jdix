@@ -274,6 +274,9 @@ impl ClosurePlan {
                 .or_default()
                 .push(drv);
         }
+        // The chosen derivation per path, so a source bound for another build
+        // cannot change BuildGraph's choice.
+        let mut preferred = BTreeSet::new();
         for siblings in by_out.into_values() {
             let mut reason = None;
             let mut chosen = false;
@@ -296,6 +299,7 @@ impl ClosurePlan {
                     cache.install(&path)?;
                     bindings.insert(Input::Source(src.clone()), path);
                 }
+                preferred.insert(base(drv).to_owned());
                 chosen = true;
                 break;
             }
@@ -348,7 +352,8 @@ impl ClosurePlan {
             "version": 4,
             "derivations": document,
         }))?;
-        let graph = BuildGraph::from_json(&json, base(root), builds, &inputs)?;
+        let graph =
+            BuildGraph::from_json_preferring(&json, base(root), builds, &inputs, &preferred)?;
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))

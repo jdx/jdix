@@ -274,7 +274,10 @@ impl Fixed {
             return Err(Invalid(format!("{drv}: out does not match {path}")));
         }
         let out = path[STORE.len()..].to_owned();
-        let inputs = json.inputs.required()?;
+        let inputs = json.inputs.required().map_err(|e| match e {
+            Invalid(reason) => Invalid(format!("{drv}: {reason}")),
+            e => e,
+        })?;
         let recipe = match &json.structured_attrs {
             Some(Attrs(attrs)) => recipe(attrs, method, hash, &inputs),
             None => Err("unsupported fetcher without structured fetchurl attributes".into()),
@@ -388,17 +391,7 @@ impl Fixed {
         let urls = sources
             .into_iter()
             .flat_map(|(bases, file)| bases.iter().map(move |base| format!("{base}{file}")))
-            .filter(|url| {
-                let Some(rest) = url.strip_prefix("https://") else {
-                    return false;
-                };
-                let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-                !authority.is_empty()
-                    && !authority.contains('@')
-                    && !url
-                        .bytes()
-                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-            });
+            .filter(|url| downloadable(url));
         let mut failure = None;
         for url in urls {
             // A transport failure tries the next URL, as fetchurl does. Once
@@ -600,6 +593,20 @@ impl Fixed {
     }
 }
 
+/// Whether the transport may be asked for `url`: HTTPS with a host and no
+/// credentials, whitespace or control characters.
+fn downloadable(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
 fn reserve(directory: &Path) -> Result<(), BuildError> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -771,6 +778,15 @@ fn recipe(
         .collect::<Option<Vec<_>>>()
         .filter(|urls| !urls.is_empty())
         .ok_or("urls must be a nonempty list of strings")?;
+    // A recipe that could never reach the transport is not a native fetcher,
+    // so a sibling with the same output, or the binary cache, is used instead.
+    // A mirror:// URL counts: its list is read only when fetching.
+    if !urls
+        .iter()
+        .any(|url| downloadable(url) || url.starts_with("mirror://"))
+    {
+        return Err("no HTTPS or mirror:// URL to download".into());
+    }
     let no_list = match attrs.get("curlOptsList") {
         None | Some(Value::Null) => true,
         Some(Value::Array(list)) => list.is_empty(),

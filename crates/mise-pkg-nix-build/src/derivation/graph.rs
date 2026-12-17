@@ -82,6 +82,19 @@ impl BuildGraph {
         builds: &Path,
         inputs: &StoreInputs,
     ) -> Result<Self, BuildError> {
+        Self::from_json_preferring(json, root, builds, inputs, &BTreeSet::new())
+    }
+
+    /// Like [Self::from_json]. Among fixed-output derivations that share an
+    /// output path, realize the one named in `preferred` (bare .drv keys), as
+    /// a caller that already chose one per path requires.
+    pub(crate) fn from_json_preferring(
+        json: &[u8],
+        root: &str,
+        builds: &Path,
+        inputs: &StoreInputs,
+        preferred: &BTreeSet<String>,
+    ) -> Result<Self, BuildError> {
         if !cfg!(target_os = "linux") {
             return Err(Unsupported(
                 "store-path graph builds require Linux Bubblewrap; use RelocatedBuildGraph on macOS"
@@ -130,7 +143,8 @@ impl BuildGraph {
             };
             let canonical = names
                 .iter()
-                .find(|n| ready(n))
+                .find(|n| preferred.contains(*n))
+                .or_else(|| names.iter().find(|n| ready(n)))
                 .or_else(|| names.iter().find(|n| fetchable(n)))
                 .unwrap_or(&names[0])
                 .clone();
