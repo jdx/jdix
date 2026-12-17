@@ -1,0 +1,189 @@
+use super::{
+    APP, Error, FlakeInput, HELPERS, SYSTEM, json, lock, node, plan_locked_package_graph, recipe,
+    resolve, root, trees,
+};
+
+#[test]
+fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
+    let mut lock = lock();
+    lock["nodes"]["node_1"]["inputs"]["consumer"] = json!("node_3");
+    lock["nodes"]["node_3"] = node("consumer");
+    lock["nodes"]["node_3"]["inputs"]["dep"] = json!(["helpers", "copy"]);
+    let lock = lock.to_string();
+    let graph = resolve(&lock).unwrap();
+    let app = root(&APP.replace(
+        "value = inputs.direct.value;",
+        &recipe("inputs.helpers.value"),
+    ));
+    let helpers = HELPERS.replace(
+        "outputs = { self, shared, copy }: { inherit (copy) value; };",
+        r#"inputs.consumer.url = "github:sample/consumer";
+           inputs.consumer.inputs.dep.follows = "copy";
+           outputs = { self, shared, copy, consumer }: { inherit (consumer) value; };"#,
+    );
+    let consumer = r#"{
+        inputs.dep.url = "github:sample/original";
+        outputs = { self, dep }: { inherit (dep) value; };
+    }"#;
+    let check = |parent: &str, child: &str| {
+        let mut inputs = trees(&graph);
+        inputs.get_mut("node_1").unwrap().files = root(parent);
+        inputs.insert(
+            "node_3".into(),
+            FlakeInput {
+                source: graph.nodes["node_3"].source.as_ref().unwrap(),
+                files: root(child),
+            },
+        );
+        plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default")
+    };
+    for url in [
+        "github:sample/original",
+        "github:sample/original/release-26.05?dir=flakes/library",
+        "github:sample/original?dir=flakes/library",
+        "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
+    ] {
+        let child = consumer.replace("github:sample/original", url);
+        assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
+    }
+    let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
+    assert_eq!(check(&helpers, implicit).unwrap().args, ["ok"]);
+    for child in [
+        implicit.replace("self, dep", "self, ..."),
+        implicit.replace("self, dep", "self, dep ? null"),
+        implicit.replace("{ self, dep }", "args"),
+    ] {
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{child}"
+        );
+    }
+    for parent in [
+        helpers.replace("dep.follows = \"copy\"", "dep.follows = \"shared\""),
+        helpers.replace("dep.follows", "extra.follows"),
+        helpers.replace("dep.follows", "dep.url"),
+        helpers.replace("dep.follows", "shared.follows"),
+        helpers.replace("inputs.consumer.inputs.dep.follows = \"copy\";", ""),
+    ] {
+        assert!(matches!(check(&parent, consumer), Err(Error::Inputs(_))));
+        assert!(matches!(check(&parent, implicit), Err(Error::Inputs(_))));
+    }
+    // Nix 2.36.0 uses the replacement's flake status, even when the
+    // child requested a non-flake. The selected flake exports value.
+    for flag in ["false", "true"] {
+        let child = consumer.replace(
+            "outputs =",
+            &format!("inputs.dep.flake = {flag}; outputs ="),
+        );
+        assert_eq!(
+            check(&helpers, &child).unwrap(),
+            check(&helpers, consumer).unwrap()
+        );
+    }
+    for child in [
+        consumer.replace("github:sample/original", "path:/outside"),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?dir=../library",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?dir=lib&host=other",
+        ),
+        consumer.replace("github:sample/original", "github:sample/original/abcdef"),
+        consumer.replace("github:sample/original", "github:sample/original/ref/extra"),
+        consumer.replace(
+            "github:sample/original",
+            "gitlab:sample/original/nixos-26.05",
+        ),
+        consumer.replace("dep.url", "dep.follows"),
+        consumer.replace("outputs =", "inputs.dep.flake = 0; outputs ="),
+        consumer.replace("outputs =", "inputs.dep.flake = !true; outputs ="),
+        consumer.replace(
+            "outputs =",
+            "inputs.dep.flake = true; inputs.dep.extra = false; outputs =",
+        ),
+        consumer.replace("\"github:sample/original\"", "(throw \"computed\")"),
+    ] {
+        assert!(matches!(check(&helpers, &child), Err(Error::Inputs(_))));
+    }
+}
+
+#[test]
+fn follows_to_the_root_reuses_the_lazy_flake_value() {
+    let mut library = node("library");
+    library["inputs"] = json!({"back":[]});
+    let lock = json!({"version":7,"root":"app","nodes":{
+        "app":{"inputs":{"lib":"library"}}, "library":library
+    }})
+    .to_string();
+    let graph = resolve(&lock).unwrap();
+    let library = FlakeInput {
+        source: graph.nodes["library"].source.as_ref().unwrap(),
+        files: root(
+            r#"{
+          inputs.back.url = "github:sample/original";
+          outputs = { self, back }: { value = back.marker; };
+        }"#,
+        ),
+    };
+    let app = root(&format!(
+        r#"{{
+          inputs.lib.url = "github:sample/library";
+          inputs.lib.inputs.back.follows = "";
+          outputs = inputs: {{ marker = "root marker"; {} }};
+        }}"#,
+        recipe("inputs.lib.value")
+    ));
+    let result = plan_locked_package_graph(
+        &app,
+        &lock,
+        &[("library".into(), library)].into(),
+        SYSTEM,
+        "default",
+    )
+    .unwrap();
+    assert_eq!(result.args, ["root marker"]);
+}
+
+#[test]
+fn follows_to_a_source_only_target_never_evaluates_its_flake() {
+    let mut data = node("data");
+    data["flake"] = json!(false);
+    let mut child = node("child");
+    child["inputs"] = json!({"dep":["data"]});
+    let lock = json!({"version":7,"root":"app","nodes":{
+        "app":{"inputs":{"child":"child","data":"data"}}, "child":child,"data":data
+    }})
+    .to_string();
+    let graph = resolve(&lock).unwrap();
+    let app = root(&format!(
+        r#"{{
+        inputs.child.url = "github:sample/child";
+        inputs.child.inputs.dep.follows = "data";
+        inputs.data = {{ url = "github:sample/data"; flake = false; }};
+        outputs = inputs: {{ {} }};
+    }}"#,
+        recipe("inputs.child.value")
+    ));
+    for flag in ["false", "true"] {
+        let child = FlakeInput {
+            source: graph.nodes["child"].source.as_ref().unwrap(),
+            files: root(&format!(
+                r#"{{
+                inputs.dep = {{ url = "github:sample/original"; flake = {flag}; }};
+                outputs = {{ self, dep }}: {{ value = import dep; }};
+            }}"#
+            )),
+        };
+        let mut files = root("not a valid flake {{");
+        files.insert("default.nix".into(), r#""source""#.into());
+        let data = FlakeInput {
+            source: graph.nodes["data"].source.as_ref().unwrap(),
+            files,
+        };
+        let inputs = [("child".into(), child), ("data".into(), data)].into();
+        let result = plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default").unwrap();
+        assert_eq!(result.args, ["source"]);
+    }
+}
