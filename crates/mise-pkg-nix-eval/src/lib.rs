@@ -61,7 +61,7 @@
 //! default, without evaluating the defaults. `builtins.typeOf` and the `isAttrs`, `isBool`,
 //! `isFloat`, `isFunction`, `isInt`, `isList`, `isNull`, `isPath` and `isString`
 //! predicates inspect only the outer type. Float literals remain unsupported.
-//! `map`, `isNull`, `removeAttrs` and `toString` are available without
+//! `map`, `isNull`, `fromTOML`, `removeAttrs` and `toString` are available without
 //! the `builtins.` prefix. These globals take precedence over helpers from
 //! `with helpers;`. Select `helpers.removeAttrs` or `helpers.isNull` explicitly
 //! to use a helper of the same name.

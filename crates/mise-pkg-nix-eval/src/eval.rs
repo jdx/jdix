@@ -196,6 +196,10 @@ impl<'a> Eval<'a> {
             ),
             ("false", Thunk::Done(Head::Bool(false))),
             (
+                "fromTOML",
+                Thunk::Done(Head::Primitive(Primitive::FromToml)),
+            ),
+            (
                 "import",
                 if bundle.is_some() {
                     Thunk::Done(Head::Primitive(Primitive::Import))
