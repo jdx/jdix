@@ -37,7 +37,9 @@ impl Run for VerifyRows {
 
     fn run(self) -> Self::Output {
         let bytes = rows::verify(&self.review, &self.object)?;
-        io::stdout().lock().write_all(&bytes)?;
+        let mut output = io::stdout().lock();
+        output.write_all(&bytes)?;
+        output.flush()?;
         Ok(())
     }
 }

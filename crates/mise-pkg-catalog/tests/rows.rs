@@ -147,6 +147,30 @@ fn rejects_tampering_and_invalid_descriptors_without_output() {
     reject(run("verify-rows", &[&review, &object]), "duplicate field");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn verified_rows_fail_if_stdout_cannot_be_flushed() {
+    let dir = tempdir().unwrap();
+    let review = dir.path().join("review.json");
+    let object = dir.path().join("object.json");
+    let row: mise_pkg_index::Resolution = serde_json::from_value(fixture()).unwrap();
+    let bytes = serde_json::to_vec(&[row]).unwrap();
+    write_json(&review, &descriptor(&bytes, 1));
+    fs::write(&object, &bytes).unwrap();
+    let sink = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"))
+        .arg("verify-rows")
+        .arg(review)
+        .arg(object)
+        .stdout(sink)
+        .output()
+        .unwrap();
+    reject(result, "os error 28");
+}
+
 #[test]
 fn rejects_malformed_noncanonical_and_invalid_index_rows() {
     let dir = tempdir().unwrap();
