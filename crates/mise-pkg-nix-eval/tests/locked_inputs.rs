@@ -290,3 +290,27 @@ fn bounded_work_on_long_alias_chains_and_large_inputs() {
     }
     assert_eq!(resolve(&lock("top", nodes)), Err(Error::Limit));
 }
+
+#[test]
+fn nested_follows_can_reuse_an_enclosing_flake_but_must_resolve() {
+    let mut nodes = json!({
+        "root":{"inputs":{"devenv":"parent","alias":["devenv","cachix","back"]}},
+        "parent":pinned(json!({"cachix":"child","lib":"lib"})),
+        "child":pinned(json!({"back":["devenv"],"nested":"nested","lib":["devenv","lib"]})),
+        "nested":pinned(json!({"back":["devenv"]})),
+        "lib":pinned(json!({})),
+    });
+    let graph = resolve(&lock("root", nodes.clone())).unwrap();
+    assert_eq!(graph.nodes["root"].inputs["alias"], "parent");
+    assert_eq!(graph.nodes["child"].inputs["back"], "parent");
+    assert_eq!(graph.nodes["nested"].inputs["back"], "parent");
+    assert_eq!(graph.nodes["child"].inputs["lib"], "lib");
+    let mut ambiguous = nodes.clone();
+    ambiguous["root"]["inputs"]["other"] = json!("child");
+    assert_eq!(resolve(&lock("root", ambiguous)), Err(Error::Cycle));
+
+    for edge in [json!(["devenv", "cachix", "back"]), json!("parent")] {
+        nodes["child"]["inputs"]["back"] = edge;
+        assert_eq!(resolve(&lock("root", nodes.clone())), Err(Error::Cycle));
+    }
+}

@@ -629,3 +629,62 @@ fn release_tarballs_require_the_pinned_nar_before_evaluation() {
     let wrong = closure(&flake, &lock, &[("nixpkgs", &changed)], "default").unwrap_err();
     assert!(matches!(wrong, Error::Inputs(_)), "{wrong:?}");
 }
+
+#[test]
+fn nested_parent_follows_is_lazy_as_in_nix_2_36() {
+    let root = r#"{
+      inputs.parent.url = "github:example/parent";
+      outputs = { self, parent }: {
+        packages.x86_64-linux.default = derivation {
+          name = parent.childName;
+          builder = "/never";
+          system = "x86_64-linux";
+        };
+      };
+    }"#;
+    let parent = r#"{
+      inputs.child.url = "github:example/child";
+      inputs.child.inputs.back.follows = "";
+      outputs = { self, child }: {
+        label = "via-parent";
+        childName = child.result;
+      };
+    }"#;
+    let child = archive(&[(
+        "flake.nix",
+        r#"{
+      inputs.back.url = "github:example/parent";
+      outputs = { self, back }: { result = back.label; };
+    }"#,
+    )]);
+    let run = |source: &str| {
+        let mid = archive(&[("flake.nix", source)]);
+        let pin = |repo: &str, hash: &str, inputs: Value| {
+            json!({
+              "original":{"type":"github","owner":"example","repo":repo},
+              "locked":{"type":"github","owner":"example","repo":repo,"rev":REV,
+                        "lastModified":1700000000,"narHash":hash},
+              "inputs": inputs
+            })
+        };
+        let lock = lock(
+            json!({
+                "mid":pin("parent",&mid.hash,json!({"child":"child"})),
+                "child":pin("child",&child.hash,json!({"back":["parent"]})),
+            }),
+            json!({"parent":"mid"}),
+        );
+        closure(root, &lock, &[("mid", &mid), ("child", &child)], "default")
+    };
+    let result = run(parent).unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/rbqzwz9jkvpqrdbwi7irz13dbbzkjk7y-via-parent.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/396x8g628sbqay7q7pxd5f752cnyw0fc-via-parent"
+    );
+    let error = run(&parent.replace("\"via-parent\"", "child.result")).unwrap_err();
+    assert_eq!(error.root(), &Error::Recursion);
+}
