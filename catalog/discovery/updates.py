@@ -5,6 +5,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 import re
+from urllib.parse import unquote
 
 from catalog.discovery.capture import Capture, Missing, decode, digest, read
 from catalog.discovery.discover import (
@@ -17,6 +18,7 @@ from tools.native_batches import CHECKER_PROGRAMS, candidates, checked
 
 FLAKE_REV = re.compile(r"[0-9a-f]{40}")
 GITHUB_REPO = re.compile(r"https://github\.com/([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)/?")
+GITHUB_CHANGELOG = re.compile(r"https://github\.com/([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)/releases/tag/([^/?#]+)")
 
 
 class Snapshot:
@@ -89,7 +91,18 @@ def github_project(hint):
     homepage = hint.get("homepage")
     match = GITHUB_REPO.fullmatch(homepage) if isinstance(homepage, str) else None
     if match is None:
-        return None
+        changelog = hint.get("changelog")
+        match = GITHUB_CHANGELOG.fullmatch(changelog) if isinstance(changelog, str) else None
+        if match is None:
+            return None
+        version = hint["version"]
+        tags = (version, f"v{version}", f"{hint['attr']}-{version}")
+        try:
+            tag = unquote(match[2], errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if tag not in tags:
+            return None
     repo = match[1].lower().removesuffix(".git")
     return repo if repo.split("/")[1] not in {"", ".", ".."} else None
 

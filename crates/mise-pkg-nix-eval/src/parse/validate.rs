@@ -79,7 +79,8 @@ fn visit<'a>(
                 scopes.pop();
             }
         }
-        Expr::Lambda(param, body) => {
+        Expr::Lambda(lambda) => {
+            let super::Lambda { param, body } = lambda.as_ref();
             scopes.push(match param {
                 Param::Name(name) => [name.as_str()].into(),
                 Param::Fields { names, alias, .. } => names
@@ -148,6 +149,7 @@ fn visit<'a>(
         }
         Expr::CurrentPosition(_)
         | Expr::Int(_)
+        | Expr::Float(_)
         | Expr::String(_)
         | Expr::Path(_)
         | Expr::FilesystemRoot

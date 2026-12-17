@@ -19,7 +19,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// with no other URL options.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
 /// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
-/// The shorthand `nixpkgs/REF` requires an indirect original with that
+/// The unstable channels `nixos-unstable` and `nixpkgs-unstable` may also
+/// pin an official nixexprs release tarball. A literal channels.nixos.org
+/// URL must match the locked channel and compression. An indirect
+/// `nixpkgs/CHANNEL` must match the original ID and channel.
+/// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
 /// GitHub also accepts a single named component in place of FULL_REV when it
 /// exactly matches `original.ref`. Names must begin with a lowercase ASCII
@@ -97,8 +101,8 @@ pub(super) fn check_inputs(
             if overridden.contains(name)
                 && matches!(edge, Input::Follows(path) if !path.is_empty())
                 && name != "self"
-                && let Some(Expr::Lambda(Param::Fields { names, .. }, _)) =
-                    root.get("outputs").map(value).transpose()?
+                && let Some(Expr::Lambda(lambda)) = root.get("outputs").map(value).transpose()?
+                && let Param::Fields { names, .. } = &lambda.param
                 && matches!(names.get(name), Some((None, _)))
             {
                 continue;
@@ -241,7 +245,7 @@ fn declared_inputs<'a>(
             ("description", Expr::String(_)) => {}
             ("nixConfig", config) => ignore_cache_hints(config, ignored)?,
             ("inputs", expr) => inputs = Some(nested_fields(expr)?),
-            ("outputs", Expr::Lambda(param, _)) => check_params(param, edges)?,
+            ("outputs", Expr::Lambda(lambda)) => check_params(&lambda.param, edges)?,
             _ => return Err(unsupported("flake metadata or outputs")),
         }
     }
@@ -397,6 +401,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::Github => "github",
         Forge::Gitlab => "gitlab",
         Forge::GithubGit => return super::git::declaration(id, node, original),
+        Forge::NixosReleases => return super::release::declaration(id, source, original),
     };
     // Recognize a pinned shorthand without resolving a registry entry.
     if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {

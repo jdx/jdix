@@ -9,12 +9,13 @@ use std::io::ErrorKind;
 use std::rc::Rc;
 
 // Imported closures borrow their syntax until evaluation ends. Only populate
-// slots on demand, never copy or UTF-8 decode the rest of an archive. All
-// trees of one evaluation share the file slots and the byte budget.
+// slots on demand. A regular entry always borrows the verified NAR bytes,
+// even in a rebased directory. Charge the full text once per canonical path
+// and tree, just as for a separately allocated module.
 pub(super) struct Archives<'a> {
     trees: Vec<OnceCell<Archive<'a>>>,
     copy_index: Cell<usize>,
-    slots: Vec<OnceCell<(Rc<str>, Source<String>)>>,
+    slots: Vec<OnceCell<(Rc<str>, Source<'a>)>>,
     // Symlinks to one canonical path share a slot. A copied root has
     // a distinct tree ID, even when its source bytes are identical.
     canonical: RefCell<BTreeMap<(TreeId, Rc<str>), usize>>,
@@ -179,7 +180,7 @@ impl<'a> Archives<'a> {
         tree: TreeId,
         path: &str,
         import: bool,
-    ) -> Result<(&str, &Source<String>)> {
+    ) -> Result<(&str, &Source<'a>)> {
         match self.lookup(tree, path, import)? {
             Some(slot) => Ok(slot),
             None if import => {
@@ -209,7 +210,7 @@ impl<'a> Archives<'a> {
         tree: TreeId,
         path: &str,
         import: bool,
-    ) -> Result<Option<(&str, &Source<String>)>> {
+    ) -> Result<Option<(&str, &Source<'a>)>> {
         if path.len() > MAX_PATH {
             return Err(Error::InvalidSourcePath);
         }
@@ -269,7 +270,7 @@ impl<'a> Archives<'a> {
         Ok(Some((name.as_ref(), file)))
     }
 
-    fn admit(&self, tree: TreeId, name: String, contents: &[u8], import: bool) -> Result<usize> {
+    fn admit(&self, tree: TreeId, name: String, contents: &'a [u8], import: bool) -> Result<usize> {
         // resolve() confines the canonical path to this archive. A symlink
         // can name entries that cannot be spelled as a Nix path literal.
         if name.len() > MAX_PATH {
@@ -306,7 +307,7 @@ impl<'a> Archives<'a> {
             (
                 name,
                 Source {
-                    text: text.to_owned(),
+                    text,
                     expr: OnceCell::new(),
                 },
             )
@@ -314,6 +315,28 @@ impl<'a> Archives<'a> {
         entry.insert(i);
         Ok(i)
     }
+}
+
+#[test]
+fn archive_files_borrow_verified_text_and_charge_once_per_tree() {
+    use crate::archive::Limits;
+    use mise_pkg_store::source::{nar_from_files, nar_hash};
+
+    let nar = nar_from_files([("mod/default.nix", b"42".as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let bytes = source.file("mod/default.nix").unwrap();
+    let mut limits = Limits::verified_closure();
+    limits.bytes = 1 + bytes.len();
+    let (bundle, _) = Bundle::from_archives("1", &[&source, &source], &limits).unwrap();
+    let files = bundle.archive.unwrap();
+    let (_, module) = files.get(TreeId(0), "mod", true).unwrap();
+    assert!(std::ptr::eq(module.text.as_bytes(), bytes));
+    let (_, reread) = files.get(TreeId(0), "mod/default.nix", false).unwrap();
+    assert!(std::ptr::eq(module, reread));
+    assert!(matches!(
+        files.get(TreeId(1), "mod", true),
+        Err(Error::Limit)
+    ));
 }
 
 #[test]

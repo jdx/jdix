@@ -293,7 +293,7 @@ Each archive is decompressed (gzip, xz or plain tar) and unpacked in memory. Not
 
 Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Each archive may hold 256 MiB of NAR bytes and 100,000 entries, which fits nixpkgs. Across all downloads the limits are 1 GiB and 400,000 entries. Each transfer is bounded by its NAR limit plus a quarter and 1 MiB for archive overhead. `FlakeSources::verify` still accepts only 64 MiB in total, so pass nixpkgs-sized inputs to `FetchedSources::closure` instead. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
 
-`FlakeSources::verify` currently accepts `github` and `gitlab` nodes on the default host and pinned `git+https://github.com/OWNER/REPO[.git]` inputs. Git declarations can include a single matching `?shallow=1`, `?rev=FULL_REV` or simple `?ref=NAME`. The evaluator keeps Git trees distinct from forge archives and rejects Git subdirectory selectors. Fetched `tarball`, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
+`FlakeSources::verify` currently accepts `github` and `gitlab` nodes on the default host, pinned official unstable-channel nixexprs release archives and pinned `git+https://github.com/OWNER/REPO[.git]` inputs. Git declarations can include a single matching `?shallow=1`, `?rev=FULL_REV` or simple `?ref=NAME`. The evaluator keeps Git trees distinct from forge archives and rejects Git subdirectory selectors. Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
 #### Git inputs
 
@@ -389,6 +389,29 @@ if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
 ```
 
 `SubstitutionReceipt` supports Serde for storage between runs. Keep raw narinfos private, bound the serialized input size and supply the trusted selection and signing key independently. Replay verifies the signatures and rehashes the original trees before relocating again. Missing or damaged data stops the install. A receipt does not keep objects alive for garbage collection or cache the flake inputs needed to repeat evaluation.
+
+### Reuse a trusted local build on Linux
+
+Use this for an ordinary single-output `out` package with at least one local build. The snapshot and evaluated closure must be independently authenticated. Every fixed output must already be available from the signed cache. Use the substitution receipt above for a fully cached package.
+
+```rust,ignore
+let recorded = root.plan_recorded(&closure, &client, &store, &builds, cache_get)?;
+// Inspect recorded.plan().builds(), the recipes and all their inputs.
+// Continue only after the caller explicitly authorizes this build.
+let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
+let pin = receipt.publish(&receipt_path)?;
+// Save pin independently in trusted host state, bound to this selection.
+
+// In another process, recover pin from that trusted state.
+let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
+let replayed = saved.replay(
+    &root, &closure, &client, &store, &builds, (&next_stage, &next_prefix),
+)?;
+```
+
+Keep the receipt in a private directory outside the project, store and build trees. Publication creates a new file atomically, refuses replacement and caps the complete receipt at 16 MiB. A local digest beside the receipt provides no independent authentication. Ignore unpinned files left by an interrupted publication. Hold the original store and build directories exclusively and keep the inputs and outputs immutable and protected from collection. Publication does not make these trees durable.
+
+Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success.
 
 ### Replay a development shell on Linux or macOS
 

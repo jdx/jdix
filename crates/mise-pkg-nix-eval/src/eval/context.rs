@@ -30,18 +30,27 @@ pub(super) struct Dependencies {
 #[derive(Default)]
 pub(super) struct StringBuffer {
     pub text: String,
+    #[cfg(feature = "verified-sources")]
+    pub origin: Option<Rc<crate::bundle::SourcePath>>,
     pub context: Context,
 }
 
 impl StringBuffer {
     pub(super) fn finish<'a>(self) -> Head<'a> {
+        #[cfg(feature = "verified-sources")]
+        if self.context.is_empty() && self.origin.is_some() {
+            return Head::String(super::Plain {
+                text: self.text.into(),
+                origin: self.origin,
+            });
+        }
         contextual(self.text.into(), self.context)
     }
 }
 
 pub(super) fn contextual<'a>(text: Rc<str>, context: Context) -> Head<'a> {
     if context.is_empty() {
-        Head::String(text)
+        Head::String(text.into())
     } else {
         Head::ContextString(text, Rc::new(context))
     }
@@ -51,7 +60,7 @@ impl<'a> Head<'a> {
     // Use only where Nix consumes the text independently of its dependencies.
     pub(super) fn without_context(self) -> Self {
         match self {
-            Self::ContextString(text, _) => Self::String(text),
+            Self::ContextString(text, _) => Self::String(text.into()),
             other => other,
         }
     }
@@ -99,7 +108,7 @@ mod operations {
             };
             let value = self.force(body, depth)?;
             let (text, context) = match &value {
-                Head::String(s) => (s, None),
+                Head::String(s) => (&s.text, None),
                 Head::ContextString(s, c) => (s, Some(c.as_ref())),
                 _ => return Err(Error::Type("text object contents")),
             };
@@ -137,7 +146,7 @@ mod operations {
             };
             let value = self.force(id, depth)?;
             let (text, context) = match &value {
-                Head::String(text) => (text, None),
+                Head::String(text) => (&text.text, None),
                 Head::ContextString(text, context) => (text, Some(context.as_ref())),
                 _ => return Err(Error::Type("string for context operation")),
             };
@@ -225,7 +234,7 @@ mod operations {
                     let mut names = Vec::new();
                     for name in &deps.outputs {
                         self.charge(128)?;
-                        names.push(self.push(Thunk::Done(Head::String(name.clone()))));
+                        names.push(self.push(Thunk::Done(Head::String(name.clone().into()))));
                     }
                     attrs.push((
                         "outputs".into(),

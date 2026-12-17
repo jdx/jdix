@@ -133,10 +133,73 @@ fn errors_in_a_found_path_do_not_fall_back() {
 
 #[test]
 fn reject_unsupported_paths_without_guessing() {
-    for path in ["foo..bar", ".", "foo^out", "\"foo.bar\"", &"x".repeat(4097)] {
+    for path in [
+        "foo..bar",
+        ".",
+        "foo^out",
+        "\"foo.bar",
+        "x.\"y\"z",
+        "x.\"\"",
+        &"x".repeat(4097),
+    ] {
         assert!(matches!(
             select("", Some(path)),
             Err(Error::Unsupported("flake attribute path"))
         ));
     }
+}
+
+#[test]
+fn package_selection_matches_nix_build() {
+    // Offline Nix 2.36 build --dry-run --json path:/project[#fragment].
+    let flake = r#"{
+        outputs = {self}: let
+          d = name: derivation { inherit name; system="x86_64-linux"; builder="/does-not-exist"; };
+        in {
+          defaultPackage.x86_64-linux = d "legacy";
+          legacyPackages.x86_64-linux.default = d "legacy-set";
+          packages.x86_64-linux.tools.demo = d "nested";
+          packages.x86_64-linux."tools.demo" = d "quoted";
+          tools.demo = d "raw";
+          other = d "top";
+        };
+    }"#;
+    for (fragment, attribute, drv) in [
+        (
+            "",
+            "defaultPackage.x86_64-linux",
+            "8bam4i3m1bay07yy7j88fbrawhqf3s0i-legacy",
+        ),
+        (
+            "default",
+            "legacyPackages.x86_64-linux.default",
+            "fr5q4by4jchr086c4dvn6rhcvy41fmvm-legacy-set",
+        ),
+        (
+            "tools.demo",
+            "packages.x86_64-linux.tools.demo",
+            "dn9yfdn7lkxfd1cg2xzi72w7yx6q1m7b-nested",
+        ),
+        (
+            r#""tools.demo""#,
+            r#"packages.x86_64-linux."tools.demo""#,
+            "gssd61w11xz3bncbb7krk575m5nrscam-quoted",
+        ),
+        (
+            ".tools.demo",
+            "tools.demo",
+            "l50dckgc8ski1iynbcfm3jcrd0gcdj3c-raw",
+        ),
+        ("other", "other", "jn0hixk5fdznbwpzicyihr2lj25mrx9c-top"),
+    ] {
+        let selected = evaluate(flake, Installable::Package(fragment)).unwrap();
+        assert_eq!(selected.attribute, attribute);
+        assert_eq!(selected.drv_path, format!("/nix/store/{drv}.drv"));
+    }
+    let broken = flake.replace(
+        "other = d",
+        r#"packages.x86_64-linux.other = throw "broken"; other = d"#,
+    );
+    assert!(evaluate(&broken, Installable::Package("other")).is_err());
+    assert!(evaluate(flake, Installable::Package(".outputs.other")).is_err());
 }

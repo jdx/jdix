@@ -50,6 +50,59 @@ fn document() -> Value {
 }
 
 #[test]
+fn replay_checks_every_recipe_and_output_in_dependency_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"never executed");
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document()).unwrap(),
+        ROOT,
+        &builds,
+        &inputs,
+    )
+    .unwrap();
+    let mut records = Vec::new();
+    let mut names = graph.order();
+    let mut paths = Vec::new();
+    let result = graph
+        .run(&mut BuildCache::default(), None, |plan| {
+            fs::create_dir(&plan.directory)?;
+            let path = plan.output_path();
+            fs::write(&path, b"local")?;
+            crate::output::canonicalize(&path, 0)?;
+            paths.push(path);
+            let output = plan.audit()?;
+            records.push(crate::LocalBuild {
+                drv: format!("{STORE}{}", names.next().unwrap()),
+                store_path: output.object.store_path.clone(),
+                recipe_id: output.recipe_id.clone(),
+                nar_hash: output.object.nar_hash.clone(),
+            });
+            Ok(output)
+        })
+        .unwrap();
+    assert_eq!(graph.replay(&records).unwrap().object, result.object);
+    assert!(graph.replay(&records[1..]).is_err());
+    records.swap(1, 2);
+    assert!(graph.replay(&records).is_err());
+    records.swap(1, 2);
+    for field in ["recipe", "path", "hash"] {
+        let mut bad = records.clone();
+        match field {
+            "recipe" => bad[1].recipe_id.clear(),
+            "path" => bad[1].store_path.clear(),
+            _ => bad[1].nar_hash.clear(),
+        }
+        assert!(graph.replay(&bad).is_err());
+    }
+    fs::set_permissions(&paths[0], fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&paths[0], b"other").unwrap();
+    fs::set_permissions(&paths[0], fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(matches!(graph.replay(&records), Err(BuildError::Output(path)) if path == paths[0]));
+    fs::remove_file(&paths[0]).unwrap();
+    assert!(graph.replay(&records).is_err());
+}
+
+#[test]
 fn pass_as_file_matches_nix_and_keeps_references_checked() {
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");

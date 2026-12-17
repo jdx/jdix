@@ -200,7 +200,7 @@ impl Derivation {
         Ok(&out.path)
     }
 
-    /// Relocated builds and development commands do not stage attribute files.
+    /// Relocated builds and macOS development commands do not stage attribute files.
     fn validate_without_build_files(&self, name: &str) -> Result<&str, BuildError> {
         let out = self.validate(name)?;
         if self.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {

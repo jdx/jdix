@@ -19,7 +19,7 @@ mod large;
 mod tarball;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::DirectorySnapshot;
-pub use large::LargeSource;
+pub use large::{LargeSource, PinnedArchive};
 pub use tarball::{TarballLimits, TarballNar, nar_from_files, nar_from_tarball};
 
 use crate::nar::{self, Root, Sink, invalid};
@@ -99,28 +99,28 @@ impl<'a> VerifiedSource<'a> {
         max_nar: usize,
         link_bytes: usize,
     ) -> io::Result<Self> {
+        let digest = Self::check_digest(nar, nar_hash, max_nar)?;
+        Self::index(nar, digest, link_bytes)
+    }
+
+    fn check_digest(nar: &[u8], nar_hash: &str, max_nar: usize) -> io::Result<[u8; 32]> {
         if nar.len() > max_nar {
             return Err(invalid("source NAR exceeds size limit"));
         }
         let digest = Sha256::digest(nar);
         let actual = BASE64_STANDARD.encode(digest);
         if nar_hash.strip_prefix("sha256-") != Some(&actual) {
-            return Err(invalid("source NAR SHA-256 mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source NAR SHA-256 mismatch: got sha256-{actual}"),
+            ));
         }
-        Self::index(nar, digest.into(), link_bytes)
+        Ok(digest.into())
     }
 
     // Only after checking the size and computing the digest over these exact bytes.
     fn index(nar: &'a [u8], digest: [u8; 32], link_bytes: usize) -> io::Result<Self> {
-        let index = nar::decode(nar, |root| match root {
-            Root::Directory => Ok(Index {
-                entries: BTreeMap::new(),
-                remaining: MAX_PATH_BYTES,
-                starts: Vec::new(),
-                link_bytes,
-            }),
-            Root::File => Err(invalid("expected a source directory")),
-        })?;
+        let index = Scan::<true>::decode(nar, link_bytes)?;
         Ok(Self {
             nar_hash: format!("sha256-{}", BASE64_STANDARD.encode(digest)),
             digest,
@@ -187,7 +187,11 @@ fn validate_path(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-struct Index<'a> {
+// The same decoder and budgets validate both passes. When checking a
+// download, count the entries without allocating an index that would be
+// immediately discarded. Only evaluation needs the borrowed tree.
+struct Scan<'a, const INDEX: bool> {
+    count: usize,
     // One start slice per active ancestor, bounded by the decoder depth.
     starts: Vec<&'a [u8]>,
     entries: BTreeMap<Box<[u8]>, Indexed<'a>>,
@@ -195,24 +199,45 @@ struct Index<'a> {
     link_bytes: usize,
 }
 
-impl<'a> Index<'a> {
+impl<'a, const INDEX: bool> Scan<'a, INDEX> {
+    fn decode(nar: &'a [u8], link_bytes: usize) -> io::Result<Self> {
+        nar::decode(nar, |root| match root {
+            Root::Directory => Ok(Self {
+                count: 0,
+                entries: BTreeMap::new(),
+                remaining: MAX_PATH_BYTES,
+                starts: Vec::new(),
+                link_bytes,
+            }),
+            Root::File => Err(invalid("expected a source directory")),
+        })
+    }
+
     fn insert(&mut self, path: &[u8], entry: Entry<'a>) -> io::Result<()> {
         if path.len() > MAX_PATH || path.len() > self.remaining {
             return Err(invalid("source NAR paths exceed limits"));
         }
         self.remaining -= path.len();
-        self.entries
-            .insert(path.into(), Indexed { entry, node: &[] });
+        self.count += 1;
+        if INDEX {
+            self.entries
+                .insert(path.into(), Indexed { entry, node: &[] });
+        }
         Ok(())
     }
 }
 
-impl<'a> Sink<&'a [u8]> for Index<'a> {
+impl<'a, const INDEX: bool> Sink<&'a [u8]> for Scan<'a, INDEX> {
     fn begin_child(&mut self, input: &&'a [u8]) {
-        self.starts.push(input);
+        if INDEX {
+            self.starts.push(input);
+        }
     }
 
     fn end_child(&mut self, path: &[u8], input: &&'a [u8]) {
+        if !INDEX {
+            return;
+        }
         let start = self.starts.pop().expect("balanced NAR node callbacks");
         let indexed = self.entries.get_mut(path).expect("decoded child");
         indexed.node = &start[..start.len() - input.len()];

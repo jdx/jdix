@@ -85,7 +85,7 @@ impl<'a> Eval<'a> {
                 return Err(Error::Type("string key from groupBy"));
             };
             self.charge_insert(&name, groups.len())?;
-            groups.entry(name).or_insert_with(Vec::new).push(item);
+            groups.entry(name.text).or_insert_with(Vec::new).push(item);
         }
         let mut fields = Vec::new();
         for (name, values) in groups {

@@ -156,7 +156,7 @@ impl<'a> Eval<'a> {
                 .outputs
                 .get(name.as_ref())
                 .ok_or(Error::Type("unknown output"))?;
-            deps.outputs.insert(name);
+            deps.outputs.insert(name.text);
             path
         } else {
             deps.all_outputs = true;
@@ -227,7 +227,7 @@ impl<'a> Eval<'a> {
                         let Head::String(name) = self.force(id, depth)? else {
                             return Err(Error::Type("output name"));
                         };
-                        if name.as_ref() == "drvPath" || !outputs.insert(name) {
+                        if name.as_ref() == "drvPath" || !outputs.insert(name.text) {
                             return Err(Error::Type("invalid derivation outputs"));
                         }
                     }

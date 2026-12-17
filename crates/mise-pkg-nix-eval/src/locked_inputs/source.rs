@@ -7,12 +7,19 @@ pub enum Forge {
     Gitlab,
     /// A Git tree fetched over HTTPS from GitHub, not a forge archive.
     GithubGit,
+    /// A pinned channel archive on releases.nixos.org. The corresponding
+    /// download location is [super::Location::Tarball].
+    NixosReleases,
 }
 
 impl Forge {
     pub(super) fn valid_owner(self, owner: &str) -> bool {
         match self {
             Self::Github => component(owner),
+            Self::Gitlab => owner
+                .split("%2F")
+                .flat_map(|s| s.split("%2f"))
+                .all(component),
             Self::GithubGit => {
                 !owner.is_empty()
                     && owner.len() <= 39
@@ -22,20 +29,19 @@ impl Forge {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             }
-            Self::Gitlab => owner
-                .split("%2F")
-                .flat_map(|s| s.split("%2f"))
-                .all(component),
+            Self::NixosReleases => false, // Release paths have their own grammar.
         }
     }
 }
 
-/// A declared pin on the default forge host, never proof of source contents.
+/// A declared source pin, never proof of source contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub forge: Forge,
     /// GitLab subgroup separators stay percent-encoded as supplied by the lock.
+    /// For [Forge::NixosReleases], the channel name.
     pub owner: String,
+    /// For [Forge::NixosReleases], the exact release path relative to the host.
     pub repo: String,
     pub rev: String,
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
@@ -70,6 +76,7 @@ impl Source {
             return Err(Error::InvalidLock);
         }
         let forge = match text("type")? {
+            "tarball" => return super::release::source(id, attrs),
             "github" => Forge::Github,
             "gitlab" => Forge::Gitlab,
             "git" => return super::git::source(id, attrs),

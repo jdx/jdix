@@ -23,8 +23,8 @@ fn offsets_survive_growth_and_out_of_order_hard_links() {
         entries: 6,
     };
     let result = nar_from_tarball(&archive, &sri(&unpacked), limits).unwrap();
-    assert_eq!(result.entries, 6);
-    assert_eq!(result.nar, unpacked);
+    assert_eq!(result.archive.entries(), 6);
+    assert_eq!(result.archive.nar(), unpacked);
     let short = TarballLimits {
         nar_bytes: limits.nar_bytes - 1,
         ..limits

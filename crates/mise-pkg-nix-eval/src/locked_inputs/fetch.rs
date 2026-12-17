@@ -251,7 +251,7 @@ pub(super) fn hostname(host: &str) -> bool {
 
 // Require an explicit HTTPS authority without credentials. The caller's
 // transport remains responsible for redirects and certificate checks.
-fn https_url(url: &str) -> bool {
+pub(super) fn https_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };

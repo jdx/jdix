@@ -54,13 +54,14 @@ pub(crate) fn decode<R: Read, S: Sink<R>>(
         remaining: MAX_NODES,
     };
     archive.expect(MAGIC)?;
-    let kind = archive.kind()?;
-    let mut sink = start(match kind.as_slice() {
+    let mut buf = [0; 16];
+    let kind = archive.kind(&mut buf)?;
+    let mut sink = start(match kind {
         b"regular" => Root::File,
         b"directory" => Root::Directory,
         _ => return Err(invalid("unsupported NAR root")),
     })?;
-    archive.node(&kind, &mut Vec::new(), 0, &mut sink)?;
+    archive.node(kind, &mut Vec::new(), 0, &mut sink)?;
     if archive.input.read(&mut [0])? != 0 {
         return Err(invalid("trailing NAR data"));
     }
@@ -95,17 +96,30 @@ impl<R: Read> Archive<R> {
         Ok(bytes)
     }
 
+    // Fixed grammar tokens fit on the stack. Keep the exact length
+    // separate from padding so a trailing NUL can never match.
+    fn token<'a>(&mut self, buf: &'a mut [u8; 16]) -> io::Result<&'a [u8]> {
+        let len = self.length()?;
+        if len > buf.len() as u64 {
+            return Err(invalid("oversized NAR string"));
+        }
+        let bytes = &mut buf[..len as usize];
+        self.input.read_exact(bytes)?;
+        self.pad(len)?;
+        Ok(bytes)
+    }
+
     fn expect(&mut self, token: &[u8]) -> io::Result<()> {
-        if self.string(16)? != token {
+        if self.token(&mut [0; 16])? != token {
             return Err(invalid("unexpected NAR token"));
         }
         Ok(())
     }
 
-    fn kind(&mut self) -> io::Result<Vec<u8>> {
+    fn kind<'a>(&mut self, buf: &'a mut [u8; 16]) -> io::Result<&'a [u8]> {
         self.expect(b"(")?;
         self.expect(b"type")?;
-        self.string(16)
+        self.token(buf)
     }
 
     fn node(
@@ -124,7 +138,7 @@ impl<R: Read> Archive<R> {
                 sink.directory(path)?;
                 let mut previous = Vec::new();
                 loop {
-                    match self.string(16)?.as_slice() {
+                    match self.token(&mut [0; 16])? {
                         b")" => break,
                         b"entry" => {}
                         _ => return Err(invalid("expected NAR directory entry")),
@@ -141,13 +155,14 @@ impl<R: Read> Archive<R> {
                     }
                     self.expect(b"node")?;
                     sink.begin_child(&self.input);
-                    let kind = self.kind()?;
+                    let mut buf = [0; 16];
+                    let kind = self.kind(&mut buf)?;
                     let parent = path.len();
                     if parent != 0 {
                         path.push(b'/');
                     }
                     path.extend_from_slice(&name);
-                    self.node(&kind, path, depth + 1, sink)?;
+                    self.node(kind, path, depth + 1, sink)?;
                     sink.end_child(path, &self.input);
                     path.truncate(parent);
                     self.expect(b")")?;
@@ -157,7 +172,7 @@ impl<R: Read> Archive<R> {
                 return Ok(());
             }
             b"regular" => {
-                let executable = match self.string(16)?.as_slice() {
+                let executable = match self.token(&mut [0; 16])? {
                     b"executable" => {
                         self.expect(b"")?;
                         self.expect(b"contents")?;
