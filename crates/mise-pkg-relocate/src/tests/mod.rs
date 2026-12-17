@@ -4,7 +4,9 @@ mod support;
 mod terminfo;
 mod universal;
 
-use crate::{Report, StoreObject, TRANSFORM_VERSION, binary, paths::Paths, relocate};
+use crate::{
+    Report, StoreObject, TRANSFORM_VERSION, binary, paths::Paths, relocate, relocate_trees,
+};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -452,4 +454,55 @@ fn private_store_links_use_the_dependency_alias() {
         report.objects[1].path.join("./file").as_os_str()
     );
     assert_eq!(fs::read(link).unwrap(), b"library");
+}
+
+#[test]
+fn separate_trees_relocate_like_one_extracted_store() {
+    let objects = jq();
+    let [libjq, _, _, _, _, jq, _] = objects.as_slice() else {
+        unreachable!()
+    };
+    // A directory object and a file object in unrelated private locations.
+    let first = private();
+    let second = private();
+    let tree = first.path().join("built");
+    fs::create_dir(&tree).unwrap();
+    fs::write(
+        tree.join("wrapper"),
+        format!("#!{}/lib\n", libjq.store_path),
+    )
+    .unwrap();
+    symlink(format!("{}/lib", libjq.store_path), tree.join("lib")).unwrap();
+    let file = second.path().join("file");
+    fs::write(&file, format!("{}\n", jq.store_path)).unwrap();
+    let output = private();
+    let pairs = [(jq.clone(), tree.clone()), (libjq.clone(), file.clone())];
+    let report = relocate_trees(&pairs, output.path(), output.path()).unwrap();
+    let [built, library] = report.objects.as_slice() else {
+        panic!("expected two objects")
+    };
+    assert_eq!(built.source, *jq);
+    assert_eq!(
+        fs::read_to_string(built.path.join("wrapper")).unwrap(),
+        format!("#!{}/lib\n", library.path.display())
+    );
+    assert_eq!(
+        fs::read_link(built.path.join("lib")).unwrap(),
+        library.path.join("lib")
+    );
+    assert_eq!(
+        fs::read_to_string(&library.path).unwrap(),
+        format!("{}\n", built.path.display())
+    );
+    // Sources stay untouched and may not contain the destination.
+    assert!(
+        fs::read_to_string(tree.join("wrapper"))
+            .unwrap()
+            .contains("/nix/store/")
+    );
+    let nested = first.path().join("p");
+    fs::create_dir(&nested).unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+    let pairs = [(jq.clone(), first.path().to_owned())];
+    assert!(relocate_trees(&pairs, &nested, &nested).is_err());
 }

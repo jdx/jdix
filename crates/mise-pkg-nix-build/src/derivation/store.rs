@@ -1,0 +1,669 @@
+//! Builds that see verified, unrelocated inputs at their original store paths.
+
+use super::{Derivation, Document, STORE, check_name, name_byte};
+use crate::{BuildError, Input, check_sandbox, output, paths};
+use BuildError::{Invalid, Unsupported};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+const POLICY: &str = "mise-pkg-nix-build-store-v1";
+const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+
+/// Sandbox locations that the executor provides itself.
+const RESERVED: [&str; 5] = ["/nix", "/build", "/proc", "/dev", "/etc"];
+
+/// A verified, unrelocated Nix store object in a private directory, such as an
+/// object installed by `mise_pkg_store::Client::install`. Builds mount it
+/// read-only at its original store path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalObject {
+    /// Original absolute store path, `/nix/store/<hash>-<name>`.
+    pub store_path: String,
+    /// SHA-256 of the object's NAR in Nix's `sha256:<base32>` format. It is
+    /// the object's identity in recipe IDs and relocation aliases.
+    pub nar_hash: String,
+    /// Canonical private path of the object root: a directory, or a regular
+    /// file for a file object (`<store>/<hash>-<name>/file` in mise-pkg-store).
+    pub path: PathBuf,
+    /// Complete store paths this object references. A self-reference is allowed.
+    pub references: BTreeSet<String>,
+}
+
+/// Verified objects and bindings for builds that use original store paths.
+#[derive(Debug, Clone, Default)]
+pub struct StoreInputs {
+    /// Every object a build may mount: the bound inputs, the sources of sandbox
+    /// paths and their complete reference closures. Unused objects are ignored.
+    pub objects: Vec<LocalObject>,
+    /// The original store path bound to each direct input edge, sources and
+    /// external derivation outputs alike. The derivation does not contain this
+    /// mapping. The caller must authenticate it.
+    pub bindings: BTreeMap<Input, String>,
+    /// Extra read-only mounts outside the store, like Nix's `sandbox-paths`.
+    /// Maps an absolute sandbox path to a store path in `objects`, optionally
+    /// with a suffix inside the object, for example `/bin/sh` to
+    /// `/nix/store/<hash>-busybox/bin/busybox`. The object's closure is mounted
+    /// as well. Paths under `/nix`, `/build`, `/proc`, `/dev` and `/etc` are
+    /// reserved.
+    pub sandbox_paths: BTreeMap<String, String>,
+}
+
+/// One isolated Linux build with its inputs at their original store paths.
+#[derive(Debug)]
+pub struct StorePlan {
+    pub(crate) id: String,
+    pub(crate) directory: PathBuf,
+    pub(crate) output: String,
+    pub(crate) builder: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) env: BTreeMap<String, String>,
+    /// Mounted objects by base name, closed under references.
+    pub(crate) closure: BTreeMap<String, LocalObject>,
+    /// Sandbox path and the resolved private source.
+    pub(crate) sandbox_paths: Vec<(String, PathBuf)>,
+}
+
+/// A successful build, still at its original store path internally.
+#[derive(Debug, Clone)]
+pub struct StoreOutput {
+    /// The private output tree, its NAR hash and the references found in it.
+    /// The path is `<builds>/<recipe ID>/<hash>-<name>`.
+    pub object: LocalObject,
+    pub recipe_id: String,
+    /// The output first, then every object reachable from its references.
+    pub runtime_closure: Vec<LocalObject>,
+}
+
+pub(crate) fn hash_part(name: &str) -> [u8; 32] {
+    name.as_bytes()[..32].try_into().unwrap()
+}
+
+fn store_name(path: &str) -> Result<&str, BuildError> {
+    let name = path
+        .strip_prefix(STORE)
+        .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
+    check_name(name)?;
+    Ok(name)
+}
+
+/// Absolute, canonical and outside `/nix`. The final component may be a
+/// regular file.
+fn canonical(path: &Path) -> Result<(), BuildError> {
+    let parent = path.parent().zip(path.file_name());
+    if !path.is_absolute()
+        || path.starts_with("/nix")
+        || !parent.is_some_and(|(dir, name)| {
+            dir.canonicalize()
+                .is_ok_and(|dir| dir.join(name).as_os_str() == path.as_os_str())
+        })
+    {
+        return Err(Invalid(format!(
+            "expected a canonical private path: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn private_dir(path: &Path) -> Result<(), BuildError> {
+    canonical(path)?;
+    if !path.symlink_metadata()?.is_dir() {
+        return Err(Invalid("expected a private build directory".into()));
+    }
+    Ok(())
+}
+
+fn check_nar_hash(hash: &str) -> bool {
+    hash.strip_prefix("sha256:").is_some_and(|nix32| {
+        nix32.len() == 52
+            && nix32.as_bytes()[0] <= b'1'
+            && nix32.bytes().all(|b| NIX32.contains(&b))
+    })
+}
+
+/// Nix base32 of a digest, most significant digit first.
+pub(crate) fn nix32(bytes: &[u8; 32]) -> String {
+    let mut result = String::from("sha256:");
+    for bit in (0..bytes.len() * 8).step_by(5).rev() {
+        let byte = bit / 8;
+        let pair = u16::from_le_bytes([bytes[byte], bytes.get(byte + 1).copied().unwrap_or(0)]);
+        result.push(NIX32[((pair >> (bit % 8)) & 31) as usize] as char);
+    }
+    result
+}
+
+/// Every complete store reference in a derivation string.
+fn references(mut value: &str) -> Result<Vec<&str>, BuildError> {
+    if value.contains('\0') {
+        return Err(Invalid("NUL in argument or environment".into()));
+    }
+    let mut found = Vec::new();
+    while let Some((_, rest)) = value.split_once(STORE) {
+        let len = rest.bytes().take_while(|&c| name_byte(c)).count();
+        // Like Nix, treat only complete store names as references. A bare
+        // mention of the store directory or a scrubbed hash is plain text.
+        if check_name(&rest[..len]).is_ok() {
+            found.push(&rest[..len]);
+        }
+        value = &rest[len..];
+    }
+    Ok(found)
+}
+
+/// Check that every literal store reference in the builder, arguments and
+/// environment is allowed. The builder must start inside a mounted object.
+pub(super) fn check_references(
+    drv: &Derivation,
+    allowed: impl Fn(&str) -> bool,
+) -> Result<(), BuildError> {
+    let builder = drv.builder.strip_prefix(STORE).unwrap_or_default();
+    let object = builder.split('/').next().unwrap_or_default();
+    if object == drv.outputs["out"].path || !allowed(object) {
+        return Err(Invalid(format!(
+            "builder outside the closure: {}",
+            drv.builder
+        )));
+    }
+    for value in drv.env.values().chain(&drv.args) {
+        if let Some(name) = references(value)?.into_iter().find(|name| !allowed(name)) {
+            return Err(Invalid(format!("unbound {STORE}{name}")));
+        }
+    }
+    Ok(())
+}
+
+/// A validated set of objects keyed by base name.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Pool(BTreeMap<String, LocalObject>);
+
+impl Pool {
+    pub(crate) fn new(objects: &[LocalObject]) -> Result<Self, BuildError> {
+        let mut pool = Self::default();
+        for object in objects {
+            pool.insert(object.clone())?;
+        }
+        Ok(pool)
+    }
+
+    pub(crate) fn insert(&mut self, object: LocalObject) -> Result<(), BuildError> {
+        let name = store_name(&object.store_path)?.to_owned();
+        if !check_nar_hash(&object.nar_hash) {
+            return Err(Invalid(format!(
+                "invalid NAR hash for {}",
+                object.store_path
+            )));
+        }
+        for reference in &object.references {
+            store_name(reference)?;
+        }
+        canonical(&object.path)?;
+        let meta = object.path.symlink_metadata()?;
+        if !(meta.is_dir() || meta.is_file()) {
+            return Err(Invalid(format!(
+                "expected a file or directory for {}",
+                object.store_path
+            )));
+        }
+        match self.0.get(&name) {
+            Some(old) if old != &object => Err(Invalid(format!(
+                "conflicting objects for {}",
+                object.store_path
+            ))),
+            _ => {
+                self.0.insert(name, object);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// The roots and every object they reference, transitively.
+    pub(crate) fn closure<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a str>,
+    ) -> Result<BTreeMap<String, LocalObject>, BuildError> {
+        let mut pending: Vec<String> = roots.into_iter().map(str::to_owned).collect();
+        let mut closure = BTreeMap::new();
+        while let Some(name) = pending.pop() {
+            if closure.contains_key(&name) {
+                continue;
+            }
+            let object = self
+                .0
+                .get(&name)
+                .ok_or_else(|| Invalid(format!("missing closure object {STORE}{name}")))?;
+            pending.extend(
+                object
+                    .references
+                    .iter()
+                    .map(|r| r[STORE.len()..].to_owned()),
+            );
+            closure.insert(name, object.clone());
+        }
+        Ok(closure)
+    }
+}
+
+/// Check sandbox paths against the reserved locations and each other.
+pub(crate) fn check_sandbox_paths(
+    paths: &BTreeMap<String, String>,
+    pool: &Pool,
+) -> Result<(), BuildError> {
+    for (target, source) in paths {
+        let path = Path::new(target);
+        let mut components = path.components();
+        if components.next() != Some(Component::RootDir)
+            || !components.all(|c| matches!(c, Component::Normal(_)))
+            || target.ends_with('/')
+            || path == Path::new("/")
+            || RESERVED
+                .iter()
+                .any(|r| path.starts_with(r) || Path::new(r).starts_with(path))
+            || paths
+                .keys()
+                .any(|other| other != target && Path::new(other).starts_with(path))
+        {
+            return Err(Invalid(format!("unsupported sandbox path {target}")));
+        }
+        let (name, _) = split_source(source)?;
+        if !pool.contains(name) {
+            return Err(Invalid(format!("missing sandbox path source {source}")));
+        }
+    }
+    Ok(())
+}
+
+fn split_source(source: &str) -> Result<(&str, &str), BuildError> {
+    let rest = source.strip_prefix(STORE).unwrap_or_default();
+    let (name, suffix) = rest.split_once('/').unwrap_or((rest, ""));
+    check_name(name)?;
+    if !suffix.is_empty() && suffix.split('/').any(|c| matches!(c, "" | "." | "..")) {
+        return Err(Invalid(format!("unsupported sandbox path source {source}")));
+    }
+    Ok((name, suffix))
+}
+
+/// Shared inputs of a store-path build. Validated by the caller.
+pub(crate) struct Context<'a> {
+    pub builds: &'a Path,
+    pub pool: &'a Pool,
+    pub sandbox_paths: &'a BTreeMap<String, String>,
+}
+
+impl StorePlan {
+    /// Plan an isolated Linux build from a trusted official runtime evaluation.
+    /// Bind every direct edge in `inputs` and supply the verified objects of
+    /// their closures. The builder sees each object read-only at its original
+    /// store path, and creates its output at the original output path. The
+    /// output appears under `builds`, an existing canonical private directory.
+    /// No code runs during this step.
+    pub fn from_runtime(
+        plan: &mise_pkg_nix_runtime::DerivationPlan,
+        builds: &Path,
+        inputs: &StoreInputs,
+    ) -> Result<Self, BuildError> {
+        if !cfg!(target_os = "linux") {
+            return Err(Unsupported(
+                "isolated builds require Linux Bubblewrap".into(),
+            ));
+        }
+        let json = crate::runtime::document(plan)?;
+        let doc: Document = serde_json::from_slice(&json)?;
+        let (name, drv) = doc.derivations.into_iter().next().unwrap();
+        drv.validate(&name)?;
+        private_dir(builds)?;
+        let pool = Pool::new(&inputs.objects)?;
+        check_sandbox_paths(&inputs.sandbox_paths, &pool)?;
+        let context = Context {
+            builds,
+            pool: &pool,
+            sandbox_paths: &inputs.sandbox_paths,
+        };
+        Self::prepare(&drv, &json, &context, &inputs.bindings)
+    }
+
+    pub(super) fn prepare(
+        drv: &Derivation,
+        identity: &[u8],
+        context: &Context<'_>,
+        bindings: &BTreeMap<Input, String>,
+    ) -> Result<Self, BuildError> {
+        let out = drv.outputs["out"].path.as_str();
+        let required = drv.inputs.required()?;
+        if !bindings.keys().eq(required.iter()) {
+            let missing = required.iter().find(|i| !bindings.contains_key(i));
+            return Err(Invalid(match missing {
+                Some(input) => format!("missing binding for {input:?}"),
+                None => "binding for an undeclared input".into(),
+            }));
+        }
+        let mut roots = Vec::new();
+        for (input, path) in bindings {
+            let name = store_name(path)?;
+            if matches!(input, Input::Source(src) if src != name) {
+                return Err(Invalid(format!("invalid binding for {input:?}")));
+            }
+            roots.push(name);
+        }
+        for source in context.sandbox_paths.values() {
+            roots.push(split_source(source)?.0);
+        }
+        let closure = context.pool.closure(roots)?;
+        if closure.contains_key(out) {
+            return Err(Invalid(format!("output {STORE}{out} is also an input")));
+        }
+        check_references(drv, |name| name == out || closure.contains_key(name))?;
+        let roots: Vec<_> = closure.values().map(|o| o.path.clone()).collect();
+        let mut sandbox_paths = Vec::new();
+        for (target, source) in context.sandbox_paths {
+            let (name, suffix) = split_source(source)?;
+            let mut host = closure[name].path.clone();
+            if !suffix.is_empty() {
+                host.push(suffix);
+            }
+            let host = paths::resolve(&host, &roots)
+                .map_err(|_| Invalid(format!("unresolvable sandbox path source {source}")))?;
+            sandbox_paths.push((target.clone(), host));
+        }
+
+        let identities: Vec<_> = closure
+            .values()
+            .map(|o| (&o.store_path, &o.nar_hash))
+            .collect();
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&(
+            POLICY,
+            &identities,
+            bindings.iter().collect::<Vec<_>>(),
+            context.sandbox_paths,
+        ))?);
+        hash.update(identity);
+        let id = hex::encode(hash.finalize());
+
+        // Nix's order: defaults, the derivation, then forced build variables.
+        let mut env: BTreeMap<String, String> = [
+            ("PATH", "/path-not-set"),
+            ("HOME", "/homeless-shelter"),
+            ("NIX_STORE", "/nix/store"),
+            ("NIX_BUILD_CORES", "1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        env.extend(drv.env.clone());
+        for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
+            env.insert(name.into(), "/build".into());
+        }
+        env.insert("NIX_LOG_FD".into(), "2".into());
+        env.insert("TERM".into(), "xterm-256color".into());
+
+        Ok(Self {
+            directory: context.builds.join(&id),
+            id,
+            output: out.to_owned(),
+            builder: drv.builder.clone(),
+            args: drv.args.clone(),
+            env,
+            closure,
+            sandbox_paths,
+        })
+    }
+
+    /// SHA-256 over the executor policy, the derivation, its bindings, sandbox
+    /// paths and the NAR hashes of every mounted object. It does not depend on
+    /// private locations.
+    pub fn recipe_id(&self) -> &str {
+        &self.id
+    }
+
+    /// The original output path the builder creates.
+    pub fn store_path(&self) -> String {
+        format!("{STORE}{}", self.output)
+    }
+
+    /// The private output after a successful build.
+    pub fn output_path(&self) -> PathBuf {
+        self.directory.join(&self.output)
+    }
+
+    /// Run synchronously under Bubblewrap, inheriting stdout and stderr. The
+    /// caller must trust the plan, keep the mounted objects immutable and hold
+    /// the build directory exclusively. Builders must wait for their children.
+    ///
+    /// An existing build directory is never reused or deleted. After the build,
+    /// the output must be a regular file or directory. Its NAR is scanned for the
+    /// hash parts of the mounted closure and the output itself, as Nix does. Any
+    /// other complete store reference fails the build.
+    pub fn execute_trusted(self) -> Result<StoreOutput, BuildError> {
+        check_sandbox()?;
+        match fs::create_dir(&self.directory) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(BuildError::Occupied(self.directory));
+            }
+            result => result?,
+        }
+        let result = self.run();
+        if result.is_err() {
+            // Only clean a reservation this invocation created. A cleanup
+            // failure leaves the directory occupied, never a cache hit.
+            let _ = remove_tree(&self.directory);
+        }
+        result
+    }
+
+    fn run(&self) -> Result<StoreOutput, BuildError> {
+        let store = self.directory.join("store");
+        let build = self.directory.join("build");
+        let etc = self.directory.join("etc");
+        for dir in [&store, &build, &etc] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(
+            etc.join("passwd"),
+            "root:x:0:0:Nix build user:/build:/noshell\n\
+             nixbld:x:1000:100:Nix build user:/build:/noshell\n\
+             nobody:x:65534:65534:Nobody:/:/noshell\n",
+        )?;
+        fs::write(
+            etc.join("group"),
+            "root:x:0:\nnixbld:!:100:\nnogroup:x:65534:\n",
+        )?;
+        fs::write(etc.join("hosts"), "127.0.0.1 localhost\n::1 localhost\n")?;
+        let status = self
+            .isolate(&store, &build, &etc)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .map_err(crate::SandboxError::Launch)?;
+        if !status.success() {
+            return Err(BuildError::Failed(status));
+        }
+        remove_tree(&build)?;
+        remove_tree(&etc)?;
+        // Bubblewrap leaves an empty mount point for every mounted object.
+        // Anything else besides the output was written by the builder.
+        for entry in fs::read_dir(&store)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str() == Some(&self.output) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = path.symlink_metadata()?;
+            let empty = (meta.is_dir() && path.read_dir()?.next().is_none())
+                || (meta.is_file() && meta.len() == 0);
+            if !(empty && name.to_str().is_some_and(|n| self.closure.contains_key(n))) {
+                return Err(BuildError::Output(path));
+            }
+            if meta.is_dir() {
+                fs::remove_dir(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+        }
+        let path = self.output_path();
+        fs::rename(store.join(&self.output), &path)
+            .map_err(|_| BuildError::Output(self.directory.join(&self.output)))?;
+        fs::remove_dir(&store)?;
+        let (nar_sha256, references) = self.audit()?;
+        Ok(self.finish(nar_sha256, references))
+    }
+
+    pub(crate) fn audit(&self) -> Result<([u8; 32], BTreeSet<String>), BuildError> {
+        let mut candidates = BTreeMap::new();
+        for name in self.closure.keys().chain([&self.output]) {
+            candidates.insert(hash_part(name), format!("{STORE}{name}"));
+        }
+        output::audit_store(&self.output_path(), &candidates)
+    }
+
+    pub(crate) fn finish(&self, nar_sha256: [u8; 32], references: BTreeSet<String>) -> StoreOutput {
+        let object = LocalObject {
+            store_path: self.store_path(),
+            nar_hash: nix32(&nar_sha256),
+            path: self.output_path(),
+            references,
+        };
+        let mut pending: Vec<_> = object
+            .references
+            .iter()
+            .map(|r| r[STORE.len()..].to_owned())
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut runtime_closure = vec![object.clone()];
+        while let Some(name) = pending.pop() {
+            if name == self.output || !seen.insert(name.clone()) {
+                continue;
+            }
+            // Audited references and closure members are always mounted.
+            let dependency = &self.closure[&name];
+            pending.extend(
+                dependency
+                    .references
+                    .iter()
+                    .map(|r| r[STORE.len()..].to_owned()),
+            );
+            runtime_closure.push(dependency.clone());
+        }
+        StoreOutput {
+            object,
+            recipe_id: self.id.clone(),
+            runtime_closure,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl StoreOutput {
+    /// Relocate the output and its runtime closure into a private prefix with
+    /// `mise_pkg_relocate`, as for cached objects. `output` and `prefix` follow
+    /// [mise_pkg_relocate::relocate]. The first object in the report is this
+    /// output. Publish only after success.
+    pub fn relocate(
+        &self,
+        output: &Path,
+        prefix: &Path,
+    ) -> Result<mise_pkg_relocate::Report, BuildError> {
+        let objects: Vec<_> = self
+            .runtime_closure
+            .iter()
+            .map(|object| {
+                let source = mise_pkg_relocate::StoreObject {
+                    store_path: object.store_path.clone(),
+                    nar_hash: object.nar_hash.clone(),
+                };
+                (source, object.path.clone())
+            })
+            .collect();
+        Ok(mise_pkg_relocate::relocate_trees(&objects, output, prefix)?)
+    }
+}
+
+/// Remove a tree even if the builder left read-only directories in it.
+pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(path, 0)?;
+            fs::remove_dir_all(path)
+        }
+        result => result,
+    }
+}
+
+fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
+    if depth > 256 || !path.symlink_metadata()?.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        make_writable(&entry?.path(), depth + 1)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nix32_matches_nix() {
+        // `nix hash convert --to nix32` of the SHA-256 of the empty string.
+        assert_eq!(
+            nix32(&Sha256::digest(b"").into()),
+            "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73"
+        );
+        assert!(check_nar_hash(&nix32(&[0xff; 32])));
+    }
+
+    #[test]
+    fn sandbox_paths_avoid_reserved_and_nested_locations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join("sh");
+        fs::write(&path, "").unwrap();
+        let sh = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-sh";
+        let pool = Pool::new(&[LocalObject {
+            store_path: sh.into(),
+            nar_hash: nix32(&[0; 32]),
+            path,
+            references: BTreeSet::new(),
+        }])
+        .unwrap();
+        let check = |target: &str, source: &str| {
+            check_sandbox_paths(&BTreeMap::from([(target.into(), source.into())]), &pool)
+        };
+        assert!(check("/bin/sh", sh).is_ok());
+        assert!(check("/usr/bin/env", &format!("{sh}/bin/env")).is_ok());
+        for target in [
+            "/",
+            "/nix/store/x",
+            "/etc/passwd",
+            "/etc",
+            "/build",
+            "bin/sh",
+            "/bin/../sh",
+            "/bin/",
+        ] {
+            assert!(check(target, sh).is_err(), "{target}");
+        }
+        for source in [
+            "/bin/sh",
+            "/nix/store/cccccccccccccccccccccccccccccccc-sh",
+            &format!("{sh}/../x"),
+            &format!("{sh}//x"),
+        ] {
+            assert!(check("/bin/sh", source).is_err(), "{source}");
+        }
+        let nested = BTreeMap::from([("/opt".into(), sh.into()), ("/opt/sh".into(), sh.into())]);
+        assert!(check_sandbox_paths(&nested, &pool).is_err());
+    }
+}

@@ -1,4 +1,4 @@
-use crate::{BuildError, BuildPlan};
+use crate::{BuildError, BuildPlan, StorePlan};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -197,6 +197,48 @@ impl BuildPlan {
     }
 }
 
+impl StorePlan {
+    /// Mount the closure read-only at its original store paths, over a
+    /// writable private `/nix/store` that receives the output. Bubblewrap
+    /// creates empty mount points for the objects in that directory.
+    pub(super) fn isolate(&self, store: &Path, build: &Path, etc: &Path) -> Command {
+        let mut sandbox = Command::new(BWRAP);
+        sandbox.env_clear().args(ISOLATION);
+        sandbox.args([
+            "--unshare-user",
+            "--uid",
+            "1000",
+            "--gid",
+            "100",
+            "--hostname",
+            "localhost",
+        ]);
+        sandbox.arg("--bind").arg(store).arg("/nix/store");
+        for (name, object) in &self.closure {
+            sandbox
+                .arg("--ro-bind")
+                .arg(&object.path)
+                .arg(format!("/nix/store/{name}"));
+        }
+        for (target, source) in &self.sandbox_paths {
+            sandbox.arg("--ro-bind").arg(source).arg(target);
+        }
+        sandbox.arg("--bind").arg(build).arg("/build");
+        for file in ["passwd", "group", "hosts"] {
+            sandbox
+                .arg("--ro-bind")
+                .arg(etc.join(file))
+                .arg(format!("/etc/{file}"));
+        }
+        sandbox.args(["--remount-ro", "/", "--chdir", "/build"]);
+        for (key, value) in &self.env {
+            sandbox.arg("--setenv").arg(key).arg(value);
+        }
+        sandbox.arg("--").arg(&self.builder).args(&self.args);
+        sandbox
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +278,68 @@ mod tests {
             "--",
             "/private/tool/bin/build",
             "--bind",
+            "two words"
+        ]));
+    }
+
+    #[test]
+    fn store_builds_mount_objects_at_their_original_paths() {
+        let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+        let plan = StorePlan {
+            id: "fixture".into(),
+            directory: "/private/builds/fixture".into(),
+            output: "cccccccccccccccccccccccccccccccc-out".into(),
+            builder: format!("/nix/store/{name}/bin/sh"),
+            args: vec!["-c".into(), "two words".into()],
+            env: [("LD_PRELOAD".to_owned(), "inside".to_owned())].into(),
+            closure: [(
+                name.to_owned(),
+                crate::LocalObject {
+                    store_path: format!("/nix/store/{name}"),
+                    nar_hash: String::new(),
+                    path: "/private/objects/tool".into(),
+                    references: Default::default(),
+                },
+            )]
+            .into(),
+            sandbox_paths: vec![("/bin/sh".into(), "/private/objects/tool/bin/sh".into())],
+        };
+        let dir = Path::new("/private/builds/fixture");
+        let sandbox = plan.isolate(&dir.join("store"), &dir.join("build"), &dir.join("etc"));
+        assert_eq!(sandbox.get_envs().count(), 0);
+        let args: Vec<_> = sandbox.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(args.starts_with(&ISOLATION));
+        let tool = format!("/nix/store/{name}");
+        for expected in [
+            ["--uid", "1000", "--gid"].as_slice(),
+            &["--gid", "100", "--hostname", "localhost"],
+            &["--bind", "/private/builds/fixture/store", "/nix/store"],
+            &["--ro-bind", "/private/objects/tool", &tool],
+            &["--ro-bind", "/private/objects/tool/bin/sh", "/bin/sh"],
+            &["--bind", "/private/builds/fixture/build", "/build"],
+            &[
+                "--ro-bind",
+                "/private/builds/fixture/etc/passwd",
+                "/etc/passwd",
+            ],
+            &["--remount-ro", "/", "--chdir", "/build"],
+        ] {
+            assert!(
+                args.windows(expected.len()).any(|w| w == expected),
+                "{expected:?}"
+            );
+        }
+        // The writable store comes first so objects mount on top of it.
+        let position = |needle: &str| args.iter().position(|a| *a == needle).unwrap();
+        assert!(position("/nix/store") < position(&tool));
+        let builder = format!("/nix/store/{name}/bin/sh");
+        assert!(args.ends_with(&[
+            "--setenv",
+            "LD_PRELOAD",
+            "inside",
+            "--",
+            &builder,
+            "-c",
             "two words"
         ]));
     }

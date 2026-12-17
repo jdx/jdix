@@ -1,12 +1,69 @@
 # mise-pkg-nix-build
 
-Build trusted native derivations locally with pre-relocated inputs and one output per derivation. Evaluation and execution are separate. Planning never runs a builder.
+Build trusted native derivations locally with one output per derivation. Evaluation and execution are separate. Planning never runs a builder.
+
+There are two build modes:
+
+- **Store paths** (`StorePlan::from_runtime` and `BuildGraph`). Bubblewrap mounts verified, unrelocated objects read-only at their original `/nix/store/<hash>-<name>` paths, like Nix's sandbox. Builders keep the real store paths in shebangs, rpaths and wrappers. The output is relocated afterwards, like a cached object.
+- **Pre-relocated inputs** (`BuildPlan`). Inputs are relocated before the build and mounted at their private paths. The builder must be self-contained, and the output may not contain any `/nix/store/` reference. The native locked-flake builds and `BuildPlan::from_runtime` use this mode.
+
+Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. Both modes reject structured attributes (`__structuredAttrs`), dynamic inputs, fixed-output or content-addressed builds, multiple outputs, reference constraints such as `allowedReferences`, and custom sandbox policies. Store-path builds are Linux only. There is no macOS sandbox and no seccomp filter yet.
+
+## Build with original store paths on Linux
+
+Describe the inputs with `StoreInputs`:
+
+- `objects`: every verified object a build may need, as `LocalObject { store_path, nar_hash, path, references }`. Use the objects installed by `mise_pkg_store::Client::install`, with the NAR hash and references from their signed metadata. `path` is the unrelocated object root. For a file object in mise-pkg-store, that is `<store>/<hash>-<name>/file`. Supply the complete reference closure of everything you bind. Extra objects are ignored.
+- `bindings`: the original store path of each direct input edge. The derivation does not contain this mapping, so the caller must authenticate it.
+- `sandbox_paths`: extra read-only mounts outside the store, like Nix's `sandbox-paths`. Stdenv builds need `/bin/sh`, for example `"/bin/sh" => "/nix/store/<hash>-busybox/bin/busybox"`. The object's closure is mounted as well. Paths under `/nix`, `/build`, `/proc`, `/dev` and `/etc` are reserved.
+
+```rust
+use mise_pkg_nix_build::{BuildCache, BuildGraph, StoreInputs, StorePlan};
+
+let inputs = StoreInputs { objects, bindings, sandbox_paths };
+let output = StorePlan::from_runtime(&plan, &builds, &inputs)?.execute_trusted()?;
+// Or a local graph, dependencies first:
+let output = BuildGraph::from_json(&json, root, &builds, &inputs)?
+    .execute_trusted(&mut BuildCache::default())?;
+let report = output.relocate(&prefix, &prefix)?;
+```
+
+`builds` is an existing canonical private directory. Each build reserves `<builds>/<recipe ID>` and never reuses or deletes an existing one. The recipe ID covers the derivation, its bindings, the sandbox paths and the NAR hash of every mounted object. It does not depend on private locations.
+
+The builder runs in new namespaces with no network. It sees:
+
+- the closure of its direct inputs and sandbox paths, read-only at `/nix/store/<hash>-<name>`;
+- a writable `/nix/store`, backed by the build directory, in which it creates its output at the original path;
+- `/build` as its writable working directory;
+- private `/proc` and `/dev`, `/etc/passwd`, `/etc/group` and `/etc/hosts` with a `nixbld` user (uid 1000, gid 100), and the host name `localhost`;
+- `HOME=/homeless-shelter`, `PATH=/path-not-set`, `NIX_STORE=/nix/store`, `NIX_BUILD_CORES=1`, `NIX_LOG_FD=2`, `TERM=xterm-256color`, the derivation's variables (including `out` at its `/nix/store` path), and `NIX_BUILD_TOP`, `TMPDIR`, `TEMPDIR`, `TMP`, `TEMP` and `PWD` set to `/build`.
+
+No host directories, host shell or system Nix are mounted. After a successful build the executor removes `/build`, checks that the builder wrote nothing else into `/nix/store`, and moves the output to `<builds>/<recipe ID>/<hash>-<name>`. It then serializes the output as a NAR and scans it for the hash parts of the mounted closure and the output itself, as Nix does. These are the output's references. A complete reference to any other store path, a special file or a link outside the output and its closure fails the build. The returned `StoreOutput` holds the output as a `LocalObject` with its NAR hash and references, and its runtime closure: the output first, then every object reachable from its references.
+
+`StoreOutput::relocate(output, prefix)` passes that runtime closure to `mise_pkg_relocate::relocate_trees`, with the same rules as cached installs. The first object in the report is the build output. Inputs that the output does not reference, such as the builder script, are not copied.
+
+### Local graphs
+
+`BuildGraph::from_json` takes a trusted v4 JSON document containing the root and exactly the derivations to build locally. Use the bare `.drv` key for the root. Bind each external output and source once. `graph.order()` lists each local derivation once, dependencies first. A node mounts the closure of its direct inputs. For a local dependency, that closure follows the references found in its output. A change on one branch leaves independent siblings reusable.
+
+Keep the build directory exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `BuildCache` between builds in that directory. The executor audits each cached output again, including its NAR hash, before reuse. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
+
+### Run the sandbox tests
+
+To run the synthetic tests, point `MISE_PKG_TEST_STATIC_SH` at a trusted, statically linked BusyBox, such as `/usr/bin/busybox` on Debian and Ubuntu. The tests copy it into a disposable private directory and run it only inside Bubblewrap. The four-node graph checks scheduling and reuse. The store-path test builds a derivation whose builder script starts with a `#!/nix/store/...-busybox/bin/sh` shebang and records another input's store path. It checks the sandbox environment, the detected references and the relocated result, and that a reference outside the closure fails.
+
+```sh
+MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --lib isolated_diamond -- --ignored
+MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --test store -- --ignored
+```
+
+Keep `TMPDIR` short. Relocation uses fixed-width paths, so the prefix must be shorter than the store paths it replaces.
+
+## Build with pre-relocated inputs on Linux
 
 On Linux, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pkg_nix_runtime::DerivationPlan`. Bind each source or derivation output with `StagedInput::from_relocation(edge, original_store_path, &report)`. The caller must authenticate the graph, including the mapping from a derivation and output name to the original store path. Nix's top-level JSON alone cannot establish that mapping. Use a trusted `mise_pkg_relocate::Report` containing only verified dependencies of this build. Keep those private trees immutable and available for the lifetime of the result.
 
-`execute_trusted()` on a runtime plan requires `/usr/bin/bwrap`. It runs the staged builder in new namespaces with no external network, read-only input trees, a writable private build directory, and private proc and dev mounts. No host shell or system Nix is mounted. The current implementation requires a self-contained builder. Missing isolation fails the build. The older `from_json` entry point still requires caller-provided isolation and uses a distinct recipe identity.
-
-Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. The executor rejects structured attributes, dynamic inputs, fixed-output or content-addressed builds, multiple outputs and custom sandbox policies.
+`execute_trusted()` on a runtime plan requires `/usr/bin/bwrap`. It runs the staged builder in new namespaces with no external network, read-only input trees, a writable private build directory, and private proc and dev mounts. No host shell or system Nix is mounted. This mode requires a self-contained builder. Missing isolation fails the build. The older `from_json` entry point still requires caller-provided isolation and uses a distinct recipe identity.
 
 ## Check the sandbox
 
@@ -111,28 +168,6 @@ The offline tests use a trusted static shell supplied via `MISE_PKG_TEST_STATIC_
 
 ```sh
 cargo test --offline --locked -p mise-pkg-nix-build --test native -- --include-ignored
-```
-
-## Build a local graph on Linux
-
-Pass a trusted v4 JSON document containing the root and exactly the derivations to build locally. Use the bare `.drv` key for the root. Supply each external output and source once as a verified `StagedInput`. The graph executor needs no Nix executable. It requires the same Bubblewrap isolation as a runtime plan.
-
-```rust
-use mise_pkg_nix_build::{BuildCache, BuildGraph};
-
-let graph = BuildGraph::from_json(&json, root, &store, &staged)?;
-let mut cache = BuildCache::default();
-let output = graph.execute_trusted(&mut cache)?;
-```
-
-`graph.order()` lists each local derivation once, dependencies first. A node sees its declared inputs and their closures. Its private recipe ID covers its own derivation, store location and staged bindings. For locally built inputs the binding includes both the child's recipe ID and its actual output digest. A change on one branch leaves independent siblings reusable.
-
-Keep the store exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `BuildCache` between builds in that store. The executor audits each cached tree again before reuse. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
-
-To run the synthetic four-node graph offline, point `MISE_PKG_TEST_STATIC_SH` at a trusted statically linked shell that works when installed as `bin/sh`. The test copies it into a disposable private store and runs it only inside Bubblewrap.
-
-```sh
-cargo test --offline --locked -p mise-pkg-nix-build --lib isolated_diamond -- --ignored
 ```
 
 ## Reproduce the offline integration test

@@ -1,5 +1,8 @@
 use super::*;
+use crate::LocalObject;
+use crate::derivation::store::nix32;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 const GRAPH: &[u8] = include_bytes!("../../../tests/fixtures/graph.json");
@@ -7,22 +10,34 @@ const ROOT: &str = "44444444444444444444444444444444-root.drv";
 const LEFT: &str = "22222222222222222222222222222222-left.drv";
 const RIGHT: &str = "33333333333333333333333333333333-right.drv";
 const SEED: &str = "11111111111111111111111111111111-seed.drv";
+const TOOL: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
 
-fn tool(store: &Path, bytes: &[u8]) -> StagedInput {
-    let path = store.join("tool");
+/// A private store with the unrelocated tool, and an empty build directory.
+fn fixture(dir: &Path, bytes: &[u8]) -> (PathBuf, StoreInputs) {
+    let path = dir.join("objects/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool");
     fs::create_dir_all(path.join("bin")).unwrap();
     fs::write(path.join("bin/sh"), bytes).unwrap();
     fs::set_permissions(path.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
-    StagedInput {
-        input: Input::Output {
-            drv: "ffffffffffffffffffffffffffffffff-tool.drv".into(),
-            output: "out".into(),
-        },
-        store_name: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool".into(),
+    let builds = dir.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let tool = LocalObject {
+        store_path: TOOL.into(),
+        nar_hash: nix32(&Sha256::digest(bytes).into()),
         path,
-        closure: Default::default(),
-        receipt_sha256: Sha256::digest(bytes).into(),
-    }
+        references: Default::default(),
+    };
+    let inputs = StoreInputs {
+        objects: vec![tool],
+        bindings: BTreeMap::from([(
+            Input::Output {
+                drv: "ffffffffffffffffffffffffffffffff-tool.drv".into(),
+                output: "out".into(),
+            },
+            TOOL.into(),
+        )]),
+        sandbox_paths: Default::default(),
+    };
+    (builds, inputs)
 }
 
 fn document() -> Value {
@@ -37,43 +52,55 @@ fn document() -> Value {
 #[test]
 fn plans_only_a_complete_acyclic_graph_before_running_anything() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = tmp.path().canonicalize().unwrap();
-    let staged = [tool(&store, b"not executed")];
-    let plan = |doc: &Value, root: &str, leaves: &[StagedInput]| {
-        BuildGraph::from_json(&serde_json::to_vec(doc).unwrap(), root, &store, leaves)
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let plan = |doc: &Value, root: &str, inputs: &StoreInputs| {
+        BuildGraph::from_json(&serde_json::to_vec(doc).unwrap(), root, &builds, inputs)
     };
     let doc = document();
     assert_eq!(
-        plan(&doc, ROOT, &staged)
+        plan(&doc, ROOT, &inputs)
             .unwrap()
             .order()
             .collect::<Vec<_>>(),
         [SEED, LEFT, RIGHT, ROOT]
     );
-    assert!(plan(&doc, LEFT, &staged).is_err());
-    assert!(plan(&doc, "missing", &staged).is_err());
-    assert!(plan(&doc, ROOT, &[]).is_err());
+    assert!(plan(&doc, LEFT, &inputs).is_err());
+    assert!(plan(&doc, "missing", &inputs).is_err());
+    let unbound = StoreInputs {
+        bindings: Default::default(),
+        ..inputs.clone()
+    };
+    assert!(plan(&doc, ROOT, &unbound).is_err());
     let mut cycle = doc.clone();
     cycle["derivations"][SEED]["inputs"]["drvs"][ROOT] =
         json!({"outputs":["out"],"dynamicOutputs":{}});
-    assert!(matches!(plan(&cycle,ROOT,&staged),Err(BuildError::Invalid(s)) if s.contains("cycle")));
+    assert!(matches!(plan(&cycle,ROOT,&inputs),Err(BuildError::Invalid(s)) if s.contains("cycle")));
     let mut bad = doc.clone();
     bad["derivations"][ROOT]["inputs"]["drvs"][LEFT]["outputs"] = json!(["dev"]);
-    assert!(plan(&bad, ROOT, &staged).is_err());
+    assert!(plan(&bad, ROOT, &inputs).is_err());
+    // The seed is neither a direct input of the root nor in a staged closure.
     let mut undeclared = doc.clone();
     undeclared["derivations"][ROOT]["args"][2] =
         json!("/nix/store/55555555555555555555555555555555-seed");
-    assert!(plan(&undeclared, ROOT, &staged).is_err());
-    let mut shadow = staged[0].clone();
-    shadow.input = Input::Output {
-        drv: SEED.into(),
-        output: "out".into(),
-    };
-    assert!(plan(&doc, ROOT, &[staged[0].clone(), shadow]).is_err());
-    let mut missing = staged[0].clone();
-    missing.closure.insert(store.join("missing"));
-    assert!(plan(&doc, ROOT, &[missing]).is_err());
-    assert_eq!(store.read_dir().unwrap().count(), 1);
+    assert!(plan(&undeclared, ROOT, &inputs).is_err());
+    let mut shadow = inputs.clone();
+    shadow.bindings.insert(
+        Input::Output {
+            drv: SEED.into(),
+            output: "out".into(),
+        },
+        TOOL.into(),
+    );
+    assert!(plan(&doc, ROOT, &shadow).is_err());
+    let mut incomplete = inputs.clone();
+    incomplete.objects[0]
+        .references
+        .insert("/nix/store/cccccccccccccccccccccccccccccccc-missing".into());
+    assert!(plan(&doc, ROOT, &incomplete).is_err());
+    let mut relocated = inputs.clone();
+    relocated.objects[0].path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool".into();
+    assert!(plan(&doc, ROOT, &relocated).is_err());
+    assert_eq!(builds.read_dir().unwrap().count(), 0);
 }
 
 #[test]
@@ -83,11 +110,10 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
-    let store = tmp.path().canonicalize().unwrap();
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
-    let staged = [tool(&store, &shell)];
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), &shell);
     let plan = |doc: &Value| {
-        BuildGraph::from_json(&serde_json::to_vec(doc).unwrap(), ROOT, &store, &staged).unwrap()
+        BuildGraph::from_json(&serde_json::to_vec(doc).unwrap(), ROOT, &builds, &inputs).unwrap()
     };
     let mut cache = BuildCache::default();
     let graph = plan(&document());
@@ -97,12 +123,18 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
         plan(&broken).execute_trusted(&mut cache),
         Err(BuildError::Failed(status)) if status.code() == Some(7)
     ));
-    // Only the staged shell and the successfully built seed remain.
-    assert_eq!(store.read_dir().unwrap().count(), 2);
+    // Only the successfully built seed remains.
+    assert_eq!(builds.read_dir().unwrap().count(), 1);
     let output = graph.execute_trusted(&mut cache).unwrap();
-    assert_eq!(fs::read_to_string(&output.path).unwrap(), "42\n");
-    assert_eq!(store.read_dir().unwrap().count(), 5);
-    assert_eq!(graph.execute_trusted(&mut cache).unwrap().path, output.path);
+    assert_eq!(fs::read_to_string(&output.object.path).unwrap(), "42\n");
+    assert_eq!(
+        output.object.store_path,
+        "/nix/store/88888888888888888888888888888888-root"
+    );
+    assert!(output.object.references.is_empty());
+    assert_eq!(builds.read_dir().unwrap().count(), 4);
+    let again = graph.execute_trusted(&mut cache).unwrap();
+    assert_eq!(again.object, output.object);
     assert!(matches!(
         graph.execute_trusted(&mut BuildCache::default()),
         Err(BuildError::Occupied(_))
@@ -110,10 +142,10 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
     let mut changed = document();
     changed["derivations"][LEFT]["args"][2] = json!("printf '22\\n' > \"$out\"");
     let next = plan(&changed).execute_trusted(&mut cache).unwrap();
-    assert_eq!(fs::read_to_string(&next.path).unwrap(), "43\n");
+    assert_eq!(fs::read_to_string(&next.object.path).unwrap(), "43\n");
     assert_ne!(output.recipe_id, next.recipe_id);
-    assert_eq!(store.read_dir().unwrap().count(), 7);
-    fs::write(&output.path, "tampered").unwrap();
+    assert_eq!(builds.read_dir().unwrap().count(), 6);
+    fs::write(&output.object.path, "tampered").unwrap();
     assert!(matches!(
         graph.execute_trusted(&mut cache),
         Err(BuildError::Output(_))
@@ -123,44 +155,50 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
 // CI can exercise scheduling, receipts and tree audits without user namespaces.
 // Only the opt-in sandbox test above launches a builder.
 #[test]
-fn reuse_requires_verified_dependencies_and_propagates_receipt_changes() {
+fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = tmp.path().canonicalize().unwrap();
-    let mut leaf = tool(&store, b"not executed");
+    let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let doc = serde_json::to_vec(&document()).unwrap();
-    let plan = |leaf| BuildGraph::from_json(&doc, ROOT, &store, &[leaf]).unwrap();
+    let plan = |inputs: &StoreInputs| BuildGraph::from_json(&doc, ROOT, &builds, inputs).unwrap();
     let mut cache = BuildCache::default();
     let mut calls = Vec::new();
-    let mut execute = |plan: BuildPlan| {
-        assert!(plan.isolated);
-        let name = plan.env["name"].as_str();
-        // Each sibling sees the tool and seed. The root gets both siblings,
-        // the transitive seed and the tool.
+    let mut execute = |plan: StorePlan| {
+        let name = plan.env["name"].clone();
+        // Each sibling mounts the tool and seed. The root mounts both
+        // siblings and the tool, but not the seed: no output references it.
         assert_eq!(
-            plan.inputs.len(),
-            match name {
+            plan.closure.len(),
+            match name.as_str() {
                 "seed" => 1,
-                "left" | "right" => 2,
-                "root" => 4,
+                "left" | "right" | "root" => 2 + usize::from(name == "root"),
                 _ => unreachable!(),
             }
         );
+        assert_eq!(plan.env["out"], plan.store_path());
+        assert_eq!(plan.env["TMPDIR"], "/build");
         let path = plan.output_path();
-        calls.push((name.to_owned(), path.clone()));
+        calls.push((name.clone(), path.clone()));
         fs::create_dir(&plan.directory)?;
-        fs::write(&path, name)?;
-        Ok(BuiltOutput {
-            recipe_id: plan.id,
-            tree_sha256: output::digest(&path, &plan.inputs)?,
-            path,
-        })
+        // Each output refers to the tool, so it stays in the closure.
+        fs::write(&path, format!("{name} {TOOL}/bin/sh"))?;
+        let (nar_sha256, references) = plan.audit()?;
+        assert_eq!(references, BTreeSet::from([TOOL.to_owned()]));
+        Ok(plan.finish(nar_sha256, references))
     };
-    let graph = plan(leaf.clone());
+    let graph = plan(&inputs);
     let first = graph.run(&mut cache, &mut execute).unwrap();
+    assert_eq!(
+        first
+            .runtime_closure
+            .iter()
+            .map(|o| o.store_path.as_str())
+            .collect::<Vec<_>>(),
+        ["/nix/store/88888888888888888888888888888888-root", TOOL]
+    );
     let second = graph.run(&mut cache, |_| panic!("cache miss")).unwrap();
     assert_eq!(first.recipe_id, second.recipe_id);
-    leaf.receipt_sha256[0] ^= 1;
-    let changed = plan(leaf).run(&mut cache, execute).unwrap();
+    inputs.objects[0].nar_hash = nix32(&[1; 32]);
+    let changed = plan(&inputs).run(&mut cache, execute).unwrap();
     assert_ne!(changed.recipe_id, first.recipe_id);
     assert_eq!(calls.len(), 8);
     assert_eq!(calls[0].0, "seed");

@@ -1,25 +1,33 @@
 //! Build a trusted Nix package in a private prefix.
 //!
-//! The caller owns evaluation, verification, relocation (including scripts and
-//! symlinks) and publication for pre-evaluated plans. [BuildPlan::from_locked_flake]
-//! and [BuildPlan::from_locked_flake_bundle] evaluate pinned inputs in memory.
+//! [StorePlan::from_runtime] and [BuildGraph] mount verified, unrelocated
+//! [LocalObject]s read-only at their original `/nix/store` paths inside Linux
+//! Bubblewrap, as Nix's sandbox does. Builders keep their real store paths in
+//! shebangs, rpaths and wrappers, and create the output at its original path.
+//! The executor maps that path to a private build directory, scans the output
+//! for references like Nix and rejects references outside the input closure.
+//! [StoreOutput::relocate] then copies the output and its runtime closure into
+//! a private prefix with `mise_pkg_relocate`.
+//!
+//! [BuildPlan] is the older mode for self-contained builders. Its inputs are
+//! relocated before the build and mounted at their private paths, and its
+//! audit rejects any literal scratch or `/nix/store/` reference. The caller owns
+//! evaluation, verification, relocation (including scripts and symlinks) and
+//! publication for pre-evaluated plans. [BuildPlan::from_locked_flake] and
+//! [BuildPlan::from_locked_flake_bundle] evaluate pinned inputs in memory.
 //! These constructors and [BuildPlan::from_runtime] require Linux Bubblewrap.
-//! [check_sandbox] reports whether it works on this host and why not.
 //! [BuildPlan::from_json] relies on caller-provided isolation.
+//!
+//! [check_sandbox] reports whether Bubblewrap works on this host and why not.
 //! [FlakeSources::plan_package] inspects a package from pinned input archives
 //! offline. Its result cannot be passed to a [BuildPlan].
-//! Only execute trusted code. The caller owns resource limits.
+//! Only execute trusted code. The caller owns resource limits. Keep input
+//! objects immutable and live for the lifetime of the output.
 //!
-//! [BuildGraph] schedules a v4 graph directly on Linux. Supply staged inputs from
-//! the same verified graph. Keep their entire closures immutable and live for
-//! the lifetime of the output. Return values describe local builds only.
-//!
-//! This first subset excludes structured attributes, dynamic inputs, fixed and
-//! content-addressed outputs, custom sandbox requests and reference checks.
-//! The output must be a regular file or directory. The audit rejects dangling
-//! links, links outside the output and staged closure, and literal scratch or
-//! `/nix/store/` references in regular files. This conservative byte scan can
-//! reject harmless strings and cannot discover computed runtime references.
+//! This subset excludes structured attributes, dynamic inputs, multiple
+//! outputs, fixed and content-addressed outputs, custom sandbox requests and
+//! reference constraints such as `allowedReferences`. Outputs must be a regular
+//! file or directory. The byte scans cannot discover computed runtime references.
 
 mod derivation;
 mod output;
@@ -28,7 +36,10 @@ mod runtime;
 mod sandbox;
 mod sources;
 
-pub use derivation::{BuildCache, BuildGraph, LockedFlake, LockedFlakeBundle, StagedBuilder};
+pub use derivation::{
+    BuildCache, BuildGraph, LocalObject, LockedFlake, LockedFlakeBundle, StagedBuilder,
+    StoreInputs, StoreOutput, StorePlan,
+};
 pub use sandbox::{SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FlakeSources};
 
@@ -52,6 +63,8 @@ pub enum BuildError {
     Failed(ExitStatus),
     #[error("invalid private output: {0}")]
     Output(PathBuf),
+    #[error("output {output} references {reference} outside its input closure")]
+    Reference { output: PathBuf, reference: String },
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
     #[error("private build I/O: {0}")]

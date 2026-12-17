@@ -98,26 +98,72 @@ pub fn relocate(
     closure: &[StoreObject],
 ) -> io::Result<Report> {
     let paths = paths::Paths::new(prefix, closure)?;
+    check_targets(output, prefix)?;
+    let extracted = extracted.canonicalize()?;
+    check_overlap(&extracted, output, prefix)?;
+    let sources = closure
+        .iter()
+        .map(|source| {
+            let input = extracted.join(source.store_path.trim_start_matches("/nix/store/"));
+            (source, input)
+        })
+        .collect::<Vec<_>>();
+    copy_all(&sources, &paths, output)
+}
+
+/// Like [relocate], but read each object from its own unrelocated tree rather
+/// than from one shared extracted directory. Use it for closures that mix
+/// verified cached objects with local build outputs. Each tree is the object
+/// root itself: a directory, or a regular file for a file object. The same
+/// requirements apply to `output` and `prefix`, and to the tree contents.
+pub fn relocate_trees(
+    objects: &[(StoreObject, PathBuf)],
+    output: &Path,
+    prefix: &Path,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    let paths = paths::Paths::new(prefix, &closure)?;
+    check_targets(output, prefix)?;
+    let mut sources = Vec::with_capacity(objects.len());
+    for (source, tree) in objects {
+        let tree = tree.canonicalize()?;
+        check_overlap(&tree, output, prefix)?;
+        sources.push((source, tree));
+    }
+    copy_all(&sources, &paths, output)
+}
+
+fn check_targets(output: &Path, prefix: &Path) -> io::Result<()> {
     tree::check_private(output)?;
     if output.as_os_str() != prefix.as_os_str() {
         tree::check_private(prefix)?;
     }
-    let extracted = extracted.canonicalize()?;
-    if output.starts_with(&extracted) || prefix.starts_with(&extracted) {
+    Ok(())
+}
+
+fn check_overlap(source: &Path, output: &Path, prefix: &Path) -> io::Result<()> {
+    if output.starts_with(source) || prefix.starts_with(source) {
         return Err(invalid("relocation directories overlap the source tree"));
     }
+    Ok(())
+}
+
+fn copy_all(
+    sources: &[(&StoreObject, PathBuf)],
+    paths: &paths::Paths,
+    output: &Path,
+) -> io::Result<Report> {
     let mut report = Report {
         transform_version: TRANSFORM_VERSION,
         ..Report::default()
     };
-    for source in closure {
+    for (source, input) in sources {
         let path = &paths.by_source[&source.store_path];
-        let input = extracted.join(source.store_path.trim_start_matches("/nix/store/"));
         let target = output.join(path.file_name().unwrap());
-        let tree_sha256 = tree::copy(&input, &target, &paths, &mut report, 0)
+        let tree_sha256 = tree::copy(input, &target, paths, &mut report, 0)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         report.objects.push(RelocatedObject {
-            source: source.clone(),
+            source: (*source).clone(),
             path: path.clone(),
             tree_sha256,
         });

@@ -4,7 +4,7 @@ use std::path::Path;
 
 /// Nix v4 uses base names inside the derivation and full paths in the
 /// evaluator's public result. Require these two views to agree.
-fn document(plan: &DerivationPlan) -> Result<Vec<u8>, BuildError> {
+pub(crate) fn document(plan: &DerivationPlan) -> Result<Vec<u8>, BuildError> {
     let name = plan
         .drv_path
         .strip_prefix("/nix/store/")

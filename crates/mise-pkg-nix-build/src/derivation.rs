@@ -7,8 +7,10 @@ use std::path::{Component, Path, PathBuf};
 
 mod graph;
 mod native;
+mod store;
 pub use graph::{BuildCache, BuildGraph};
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
+pub use store::{LocalObject, StoreInputs, StoreOutput, StorePlan};
 
 const STORE: &str = "/nix/store/";
 
