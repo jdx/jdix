@@ -38,10 +38,11 @@ impl Class {
             let first = bytes.next()?;
             match first {
                 b']' if class.mask != 0 => return Some(class),
-                b'[' => {
+                b'[' if bytes.peek() == Some(&b':') => {
                     class.mask |= named(bytes)?;
                     continue;
                 }
+                b'[' if matches!(bytes.peek(), Some(b'.' | b'=')) => return None,
                 b'\\' => return None,
                 b'-' if class.mask != 0 && bytes.peek() != Some(&b']') => return None,
                 _ => {}
@@ -53,7 +54,8 @@ impl Class {
                         class.mask |= (1 << first) | (1 << b'-');
                         return Some(class);
                     }
-                    b'[' | b'\\' => return None,
+                    b'[' if matches!(bytes.peek(), Some(b':' | b'.' | b'=')) => return None,
+                    b'\\' => return None,
                     end if end >= first => end,
                     _ => return None,
                 }
