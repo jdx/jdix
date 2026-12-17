@@ -1,4 +1,4 @@
-use crate::BuildError;
+use crate::{BuildError, Installable};
 use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use mise_pkg_nix_eval::verified::{self, FlakeClosure};
 use mise_pkg_store::source::{LargeSource, TarballLimits, nar_from_tarball};
@@ -143,6 +143,25 @@ impl FetchedSources {
         system: &str,
         package: &str,
     ) -> Result<FlakeClosure, BuildError> {
+        self.installable_closure(
+            root_nar,
+            root_nar_hash,
+            system,
+            Installable::Package(package),
+        )
+    }
+
+    /// Evaluate a package or development shell offline. Supply the same
+    /// independently verified root hash as for [Self::closure]. See
+    /// [verified::installable_closure] for selection and verification.
+    /// This never runs builders or shell hooks.
+    pub fn installable_closure(
+        &self,
+        root_nar: &[u8],
+        root_nar_hash: &str,
+        system: &str,
+        installable: Installable<'_>,
+    ) -> Result<FlakeClosure, BuildError> {
         let invalid = |what: &str, err: io::Error| BuildError::Invalid(format!("{what}: {err}"));
         let root = LargeSource::verify(root_nar, root_nar_hash)
             .map_err(|err| invalid("root source", err))?;
@@ -155,8 +174,13 @@ impl FetchedSources {
         for (label, &index) in &self.labels {
             sources.insert(label.clone(), &verified[index]);
         }
-        verified::flake_closure(&self.lock, &root, &sources, system, package)
-            .map_err(|err| BuildError::Invalid(format!("flake package: {err}")))
+        let kind = match installable {
+            Installable::Package(_) => "package",
+            Installable::DevShell(_) => "dev shell",
+            _ => "installable",
+        };
+        verified::installable_closure(&self.lock, &root, &sources, system, installable)
+            .map_err(|err| BuildError::Invalid(format!("flake {kind}: {err}")))
     }
 
     /// One borrowed NAR per non-root node label, as expected by

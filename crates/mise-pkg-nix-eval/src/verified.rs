@@ -29,6 +29,23 @@ pub fn check_declarations(
     with_graph(root, lock, archives, |_| Ok(()))
 }
 
+/// Which derivation to select from a locked flake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Installable<'a> {
+    /// A literal package name under `packages` or `legacyPackages`.
+    Package(&'a str),
+    /// A `nix develop` output. An omitted or empty fragment tries
+    /// `devShells.<system>.default`, `devShell.<system>`,
+    /// `packages.<system>.default`, then `defaultPackage.<system>`.
+    /// An explicit name (including `default`) tries `devShells`, `packages`
+    /// and `legacyPackages` for the system, then the root outputs.
+    /// Supply a decoded, unquoted attribute path without the leading `#`.
+    /// A leading dot bypasses the system prefixes. Output specifiers and
+    /// paths longer than 4096 bytes are unsupported.
+    DevShell(Option<&'a str>),
+}
+
 /// One derivation in a [FlakeClosure].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosureDerivation {
@@ -38,7 +55,7 @@ pub struct ClosureDerivation {
     pub json: serde_json::Value,
 }
 
-/// A flake package and its complete build closure, as official Nix 2.36
+/// A flake derivation and its complete build closure, as official Nix 2.36
 /// computes it. These are logical identities: nothing is realised, and
 /// nothing here authorizes running a builder.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +126,20 @@ pub fn flake_closure(
     system: &str,
     package: &str,
 ) -> Result<FlakeClosure> {
+    installable_closure(lock, root, inputs, system, Installable::Package(package))
+}
+
+/// Evaluate a package or development shell with the same archive, lock,
+/// authentication and resource requirements as [flake_closure]. Only
+/// derivations with known closures are supported. No builder or shell hook
+/// runs. The returned environment and commands are untrusted data.
+pub fn installable_closure(
+    lock: &str,
+    root: &LargeSource<'_>,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+) -> Result<FlakeClosure> {
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
     if inputs.len() != graph.nodes.len() - 1 {
@@ -170,7 +201,7 @@ pub fn flake_closure(
             &nodes,
             &graph.root,
             system,
-            package,
+            installable,
             &limits,
         )
     })?;
