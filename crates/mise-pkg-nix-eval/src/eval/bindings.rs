@@ -65,52 +65,48 @@ impl<'a> Eval<'a> {
         env: &Env<'a>,
         depth: usize,
     ) -> Result<Head<'a>> {
-        // Nix evaluates the right operand first. Merge a pair directly
-        // from sorted fields, preserving the winning thunk on collisions.
-        if let [left, right] = terms {
-            let right = self.update_operand(right, env, depth)?;
-            let left = self.update_operand(left, env, depth)?;
-            if left.is_empty() {
-                return Ok(Head::Set(right));
-            }
-            if right.is_empty() {
-                return Ok(Head::Set(left));
-            }
-            return self.merge_fields(&left, &right);
-        }
-
-        // Keep flat chains in one map to avoid quadratic intermediate copies.
-        let mut merged = BTreeMap::new();
-        for term in terms.iter().rev() {
-            let fields = self.update_operand(term, env, depth)?;
-            for (name, id) in fields.iter() {
-                self.charge_insert(name, merged.len())?;
-                merged.entry(name.clone()).or_insert(*id);
-            }
-        }
-        Ok(Head::Set(Rc::new(merged.into_iter().collect())))
+        self.update_fields(terms, env, depth).map(Head::Set)
     }
 
-    fn update_operand(
+    fn update_fields(
         &mut self,
-        term: &'a Expr,
+        terms: &'a [Expr],
         env: &Env<'a>,
         depth: usize,
     ) -> Result<Rc<Fields<'a>>> {
-        match self.evaluate(term, env, depth + 1)? {
-            Head::Set(fields) => Ok(fields),
-            Head::Builtins | Head::Recipe(_) => {
-                Err(Error::Unsupported("updating builtins or derivations"))
-            }
-            _ => Err(Error::Type("attribute set operands for //")),
+        if let [term] = terms {
+            return match self.evaluate(term, env, depth + 1)? {
+                Head::Set(fields) => Ok(fields),
+                Head::Builtins | Head::Recipe(_) => {
+                    Err(Error::Unsupported("updating builtins or derivations"))
+                }
+                _ => Err(Error::Type("attribute set operands for //")),
+            };
         }
+        if terms.is_empty() {
+            return Ok(Rc::default());
+        }
+
+        // The operands are already sorted. Merge a flat chain in balanced
+        // halves so each field is copied at most once per level. Evaluate
+        // the right half first, retaining the rightmost thunk on collisions.
+        let (left, right) = terms.split_at(terms.len() / 2);
+        let right = self.update_fields(right, env, depth)?;
+        let left = self.update_fields(left, env, depth)?;
+        if left.is_empty() {
+            return Ok(right);
+        }
+        if right.is_empty() {
+            return Ok(left);
+        }
+        self.merge_fields(&left, &right)
     }
 
     fn merge_fields(
         &mut self,
         mut left: &[(Cow<'a, str>, Id)],
         mut right: &[(Cow<'a, str>, Id)],
-    ) -> Result<Head<'a>> {
+    ) -> Result<Rc<Fields<'a>>> {
         // Reserve once, accounting for both slices even when keys overlap.
         self.charge(size_of_val(left) + size_of_val(right))?;
         let mut result = Fields::with_capacity(left.len() + right.len());
@@ -133,7 +129,7 @@ impl<'a> Eval<'a> {
             self.charge(field.0.len())?;
             result.push(field.clone());
         }
-        Ok(Head::Set(Rc::new(result)))
+        Ok(Rc::new(result))
     }
 
     pub(super) fn apply(&mut self, func: Head<'a>, arg: Id, depth: usize) -> Result<Head<'a>> {

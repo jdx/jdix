@@ -84,6 +84,11 @@ fn enumerate_and_override_packages_offline() {
     // package. The source NAR remains shared and read-only.
     for (attribute, drv, out) in [
         (
+            "age-plugin-yubikey",
+            "/nix/store/3xigs1nvj34j3lmbv07apcbx7s3rqcjx-age-plugin-yubikey-0.5.1.drv",
+            "/nix/store/ybp7y2swjdky27879n8l8qd4f2j389b0-age-plugin-yubikey-0.5.1",
+        ),
+        (
             "cargo",
             "/nix/store/y1zg3wvkz7q4l1fd57ldkam9l5idl6k3-cargo-1.97.1.drv",
             "/nix/store/dv55qwamlq68hdiprg1v104ymwh1c27r-cargo-1.97.1",
