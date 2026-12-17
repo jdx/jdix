@@ -130,6 +130,15 @@ struct Document {
     manifest_sha256: String,
 }
 
+impl Document {
+    fn check_time(&self, now: u64) -> Result<(), Error> {
+        if !(self.issued..self.expires).contains(&now) {
+            return Err(Error::Expired);
+        }
+        Ok(())
+    }
+}
+
 /// Encode the deterministic bytes for the publisher to sign.
 pub fn encode_snapshot(
     sequence: u64,
@@ -178,9 +187,7 @@ impl Snapshot {
         if doc.format != FORMAT || !valid_digest(&doc.manifest_sha256) {
             return Err(Error::Snapshot);
         }
-        if !(doc.issued..doc.expires).contains(&now) {
-            return Err(Error::Expired);
-        }
+        doc.check_time(now)?;
         let checkpoint = Checkpoint::new(doc.sequence, digest(bytes))?;
         if let Some(old) = previous {
             checkpoint.check_floor(old)?;

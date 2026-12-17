@@ -299,3 +299,90 @@ fn bounded_pointer_and_independent_minimum_reject_before_immutable_fetches() {
     );
     assert_eq!(client.checkpoint().unwrap(), floor);
 }
+
+#[test]
+fn cached_use_rechecks_expiry_after_sync_and_propagates_clock_failure() {
+    use mise_pkg_index::feed::{ClientError, Error};
+    let dir = TempDir::new();
+    let key = SigningKey::from_bytes(&KEY);
+    let feed = Feed::new(&key, 1, 200, "edge");
+    let client = Client::new(
+        &dir.0,
+        key.verifying_key().to_bytes(),
+        feed.checkpoint.clone(),
+    );
+    client.initialize().unwrap();
+    client
+        .current("demo", SYSTEM, NOW, |p| feed.fetch(p))
+        .unwrap();
+
+    for end in [99, 200] {
+        let mut times = [199, end].into_iter();
+        let result = client.with_cached(
+            "demo",
+            SYSTEM,
+            || Ok(times.next().unwrap()),
+            |_| panic!("invalid time"),
+        );
+        assert!(matches!(result, Err(ClientError::Feed(Error::Expired))));
+    }
+    let mut times = [Ok(NOW), Err(io::ErrorKind::Interrupted.into())].into_iter();
+    let result = client.with_cached(
+        "demo",
+        SYSTEM,
+        || times.next().unwrap(),
+        |_| panic!("missing clock"),
+    );
+    assert!(matches!(result, Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::Interrupted));
+    client
+        .with_cached(
+            "demo",
+            SYSTEM,
+            || Ok(199),
+            |shard| assert_demo(shard, "edge"),
+        )
+        .unwrap();
+}
+
+#[test]
+fn cached_use_rejects_rotation_during_the_clock_callback() {
+    use mise_pkg_index::feed::{ClientError, Error};
+    let dir = TempDir::new();
+    let key = SigningKey::from_bytes(&KEY);
+    let old = Feed::new(&key, 1, 200, "old");
+    let next = Feed::new(&key, 2, 300, "new");
+    let client = Client::new(
+        &dir.0,
+        key.verifying_key().to_bytes(),
+        old.checkpoint.clone(),
+    );
+    client.initialize().unwrap();
+    client
+        .current("demo", SYSTEM, NOW, |p| old.fetch(p))
+        .unwrap();
+
+    let mut ticks = 0;
+    let result = client.with_cached(
+        "demo",
+        SYSTEM,
+        || {
+            ticks += 1;
+            if ticks == 2 {
+                client
+                    .refresh("demo", SYSTEM, NOW, |p| next.fetch(p))
+                    .unwrap();
+            }
+            Ok(NOW)
+        },
+        |_| panic!("stale shard"),
+    );
+    assert!(matches!(result, Err(ClientError::Feed(Error::Rollback))));
+    client
+        .with_cached(
+            "demo",
+            SYSTEM,
+            || Ok(NOW),
+            |shard| assert_demo(shard, "new"),
+        )
+        .unwrap();
+}
