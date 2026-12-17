@@ -260,10 +260,18 @@ fn github_names_match_exactly_without_changing_the_pin() {
         let mut named = lock();
         named["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
         let raw = named.to_string();
-        let source = ROOT.replace("helpers", &format!("helpers/{name}"));
-        assert_eq!(reconcile(&source, &raw).unwrap(), graph);
-        assert!(reconcile(&source, &lock().to_string()).is_err());
-        for wrong in ["", "/other", "/nixOS-unstable", "?ref=nixos-unstable"] {
+        for suffix in [format!("/{name}"), format!("?ref={name}")] {
+            let source = ROOT.replace("helpers", &format!("helpers{suffix}"));
+            assert_eq!(reconcile(&source, &raw).unwrap(), graph);
+            assert!(reconcile(&source, &lock().to_string()).is_err());
+        }
+        for wrong in [
+            "",
+            "/other",
+            "/nixOS-unstable",
+            "?ref=other",
+            "?rev=nixos-unstable",
+        ] {
             let source = ROOT.replace("helpers", &format!("helpers{wrong}"));
             assert_eq!(
                 reconcile(&source, &raw),
@@ -271,6 +279,35 @@ fn github_names_match_exactly_without_changing_the_pin() {
             );
         }
     }
+}
+
+#[test]
+fn github_ref_query_requires_one_matching_name_and_repository() {
+    let mut named = lock();
+    named["nodes"]["helpers_2"]["original"]["ref"] = json!("main");
+    let source = |url: &str| ROOT.replace("github:tools/helpers", url);
+    let query = "github:tools/helpers?ref=main";
+    let raw = named.to_string();
+    for wrong in [
+        "github:tools/helpers?ref=main&ref=main",
+        "github:tools/helpers?ref=main?ref=main",
+        "github:tools/helpers?ref=main&dir=sub",
+        "github:tools/helpers?dir=sub&ref=main",
+        "github:tools/helpers?ref=%6dain",
+        "github:tools/helpers/main?ref=main",
+        "github:other/helpers?ref=main",
+        "github:tools/other?ref=main",
+        "gitlab:tools/helpers?ref=main",
+    ] {
+        assert!(reconcile(&source(wrong), &raw).is_err(), "{wrong}");
+    }
+    for (key, value) in [("owner", "other"), ("repo", "other"), ("rev", "main")] {
+        let mut changed = named.clone();
+        changed["nodes"]["helpers_2"]["locked"][key] = json!(value);
+        assert!(reconcile(&source(query), &changed.to_string()).is_err());
+    }
+    // The repository name cannot double as a ref when original.ref is absent.
+    assert!(reconcile(&source("github:tools?ref=helpers"), &lock().to_string()).is_err());
 }
 
 #[test]

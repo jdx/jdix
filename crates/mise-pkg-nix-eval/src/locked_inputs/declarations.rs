@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// and an optional boolean `flake`. These pins must match their original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
 /// owners and registry lookups are unsupported. A GitHub root can instead
-/// spell a full revision as `?rev=FULL_REV` with no other URL options.
+/// spell a full revision as `?rev=FULL_REV` or a named ref as `?ref=REF`
+/// with no other URL options.
 /// The shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
 /// GitHub also accepts a single named component in place of FULL_REV when it
@@ -258,15 +259,20 @@ fn direct_matches(declaration: &Fields, url: &str, flake: bool) -> Result<bool, 
         _ => return Err(unsupported("non-boolean input flake flag")),
     };
     let declared = literal(declaration, "url")?;
-    Ok(declared_flake == flake && (declared == url || github_revision_query(declared, url)))
+    Ok(declared_flake == flake && (declared == url || github_pin_query(declared, url)))
 }
 
-// Compare the two literal spellings of a full GitHub revision. The
+// Compare the two literal spellings of a GitHub revision or named ref. The
 // canonical URL is derived from matching original and locked fields.
 // No query decoding, duplicate options or directory suffixes.
-fn github_revision_query(declared: &str, canonical: &str) -> bool {
-    let Some((base, rev)) = declared.split_once("?rev=") else {
+fn github_pin_query(declared: &str, canonical: &str) -> bool {
+    let Some((base, query)) = declared.split_once('?') else {
         return false;
+    };
+    let pin = match query.split_once('=') {
+        Some(("rev", rev)) if revision(rev) => rev,
+        Some(("ref", name)) if github_ref(name) => name,
+        _ => return false,
     };
     // A canonical URL without a revision may itself end in a
     // 40-character hexadecimal repository name. Require OWNER/REPO
@@ -277,9 +283,7 @@ fn github_revision_query(declared: &str, canonical: &str) -> bool {
     !owner.is_empty()
         && !repo.is_empty()
         && !repo.contains('/')
-        && !base.contains('?')
-        && revision(rev)
-        && canonical.rsplit_once('/') == Some((base, rev))
+        && canonical.rsplit_once('/') == Some((base, pin))
 }
 
 fn unsupported(feature: &'static str) -> Error {
