@@ -88,3 +88,30 @@ fn pure_configuration_skips_the_unreachable_filesystem_probe() {
         ));
     }
 }
+
+#[test]
+fn source_fetchers_are_lazy_functions_without_network_access() {
+    // Checked against Nix 2.36 with flakes and pure evaluation enabled.
+    for name in ["fetchGit", "fetchTarball", "fetchTree", "fetchMercurial"] {
+        let lazy = format!(
+            r#"let unused = {name} null; in builtins.isFunction {name} && builtins.isFunction builtins.{name}"#
+        );
+        assert_eq!(PURE.evaluate(&lazy), Ok(Value::Bool(true)));
+        for function in [name.to_string(), format!("builtins.{name}")] {
+            assert_eq!(
+                PURE.evaluate(&format!("{function} null")),
+                Err(Error::UnsupportedBuiltin(name.to_string()))
+            );
+        }
+        let shadow = format!("let {name} = x: x; in {name} true");
+        assert_eq!(PURE.evaluate(&shadow), Ok(Value::Bool(true)));
+    }
+    assert_eq!(
+        PURE.evaluate("builtins.isFunction builtins.fetchurl"),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        PURE.evaluate("if false then fetchurl null else true"),
+        Err(Error::Undefined("fetchurl".into()))
+    );
+}
