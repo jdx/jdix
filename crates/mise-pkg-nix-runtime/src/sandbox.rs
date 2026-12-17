@@ -1,4 +1,4 @@
-use crate::{DerivationPlan, NixRuntime};
+use crate::NixRuntime;
 use std::io;
 use std::path::Path;
 #[cfg(unix)]
@@ -10,7 +10,8 @@ pub(super) fn evaluate(
     source: &Path,
     system: &str,
     package: &str,
-) -> io::Result<DerivationPlan> {
+    recursive: bool,
+) -> io::Result<Vec<u8>> {
     let mut command = Command::new("/usr/bin/bwrap");
     command.args(["--die-with-parent", "--unshare-all", "--new-session"]);
     for dir in ["/usr", "/bin", "/lib", "/lib64"] {
@@ -30,7 +31,7 @@ pub(super) fn evaluate(
         .arg(&runtime.executable)
         .arg("/runtime/nix")
         .args(["--chdir", "/source", "--", "/runtime/nix"]);
-    crate::run_nix(command, Path::new("/work"), system, package)
+    crate::run_nix(command, Path::new("/work"), system, package, recursive)
 }
 
 #[cfg(target_os = "macos")]
@@ -39,7 +40,8 @@ pub(super) fn evaluate(
     source: &Path,
     system: &str,
     package: &str,
-) -> io::Result<DerivationPlan> {
+    recursive: bool,
+) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::PermissionsExt;
 
     let scratch = tempfile::Builder::new()
@@ -73,7 +75,7 @@ pub(super) fn evaluate(
         "#,
         )
         .arg(&runtime.executable);
-    let result = crate::run_nix(command, work, system, package);
+    let result = crate::run_nix(command, work, system, package, recursive);
     if matches!(&result, Err(error) if error.kind() == io::ErrorKind::TimedOut) {
         runtime.cleanup.schedule(job)?;
     } else {
@@ -277,7 +279,7 @@ fn removes_read_only_store_without_changing_symlink_targets() {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn evaluate(_: &NixRuntime, _: &Path, _: &str, _: &str) -> io::Result<DerivationPlan> {
+pub(super) fn evaluate(_: &NixRuntime, _: &Path, _: &str, _: &str, _: bool) -> io::Result<Vec<u8>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Nix evaluation requires a network sandbox",
