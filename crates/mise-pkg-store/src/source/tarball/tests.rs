@@ -576,3 +576,244 @@ fn enforces_limits() {
     let err = nar_from_tarball(b"PK\x03\x04", ANY_HASH, TarballLimits::default()).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
 }
+
+fn pax(records: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (key, value) in records {
+        let body = format!(" {key}={value}\n");
+        // The length counts its own digits.
+        let mut len = body.len() + 1;
+        while len.to_string().len() + body.len() != len {
+            len += 1;
+        }
+        out.extend_from_slice(format!("{len}{body}").as_bytes());
+    }
+    out
+}
+
+#[test]
+fn reads_gnu_and_pax_long_names() {
+    let long_name = "a".repeat(120);
+    let long_target = "t".repeat(120);
+    let archive = gzip(|t| {
+        raw(t, "top/", EntryType::Directory, 0o755, b"");
+        let name = format!("top/{long_name}\0");
+        raw(
+            t,
+            "././@LongLink",
+            EntryType::GNULongName,
+            0o644,
+            name.as_bytes(),
+        );
+        raw(t, "top/truncated", EntryType::Regular, 0o644, b"1");
+        raw(
+            t,
+            "PaxHeader",
+            EntryType::XHeader,
+            0o644,
+            &pax(&[("path", "top/p")]),
+        );
+        raw(t, "top/bogus", EntryType::Regular, 0o644, b"2");
+        let target = format!("{long_target}\0");
+        raw(
+            t,
+            "././@LongLink",
+            EntryType::GNULongLink,
+            0o644,
+            target.as_bytes(),
+        );
+        raw_link(t, "top/s", EntryType::Symlink, 0o777, b"", "short");
+        let records = pax(&[("linkpath", "v"), ("size", "0")]);
+        raw(t, "PaxHeader", EntryType::XHeader, 0o644, &records);
+        raw_link(t, "top/u", EntryType::Symlink, 0o777, b"", "w");
+    });
+    let expected = nar(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        long_name.as_bytes(),
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"1",
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"p",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"2",
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"s",
+        b"node",
+        b"(",
+        b"type",
+        b"symlink",
+        b"target",
+        long_target.as_bytes(),
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"u",
+        b"node",
+        b"(",
+        b"type",
+        b"symlink",
+        b"target",
+        b"v",
+        b")",
+        b")",
+        b")",
+    ]);
+    let result = nar_from_tarball(&archive, &sri(&expected), TarballLimits::default());
+    assert_eq!(result.unwrap().nar, expected);
+}
+
+#[test]
+fn bounds_extension_records() {
+    let huge = vec![b'a'; 70 << 10];
+    rejects(
+        |t| raw(t, "././@LongLink", EntryType::GNULongName, 0o644, &huge),
+        "oversized source archive extension",
+    );
+    rejects(
+        |t| raw(t, "PaxHeader", EntryType::XHeader, 0o644, &huge),
+        "oversized source archive extension",
+    );
+    rejects(
+        |t| {
+            raw(
+                t,
+                "././@LongLink",
+                EntryType::GNULongName,
+                0o644,
+                b"top/a\0",
+            );
+            raw(
+                t,
+                "././@LongLink",
+                EntryType::GNULongName,
+                0o644,
+                b"top/b\0",
+            );
+            raw(t, "top/x", EntryType::Regular, 0o644, b"x");
+        },
+        "repeated",
+    );
+    rejects(
+        |t| {
+            raw(
+                t,
+                "././@LongLink",
+                EntryType::GNULongName,
+                0o644,
+                b"top/a\0",
+            )
+        },
+        "ends after an extension",
+    );
+    rejects(
+        |t| {
+            raw(
+                t,
+                "PaxHeader",
+                EntryType::XHeader,
+                0o644,
+                &pax(&[("size", "5")]),
+            );
+            raw(t, "top/a", EntryType::Regular, 0o644, b"x");
+        },
+        "PAX size",
+    );
+    rejects(
+        |t| {
+            raw(
+                t,
+                "PaxHeader",
+                EntryType::XHeader,
+                0o644,
+                &pax(&[("path", "top/../../x")]),
+            );
+            raw(t, "top/a", EntryType::Regular, 0o644, b"x");
+        },
+        "traversal",
+    );
+}
+
+#[test]
+fn charges_link_targets_and_names() {
+    let target = "t".repeat(90);
+    let archive = gzip(|t| {
+        for name in ["top/a", "top/b", "top/c"] {
+            raw_link(t, name, EntryType::Symlink, 0o777, b"", &target);
+        }
+    });
+    let limits = TarballLimits {
+        nar_bytes: 250,
+        entries: 10,
+    };
+    let err = nar_from_tarball(&archive, ANY_HASH, limits).unwrap_err();
+    assert!(err.to_string().contains("size limit"), "{err}");
+}
+
+#[test]
+fn accepts_plain_v7_and_empty_tar() {
+    let empty = nar(&[b"nix-archive-1", b"(", b"type", b"directory", b")"]);
+    let result = nar_from_tarball(&[0; 1024], &sri(&empty), TarballLimits::default());
+    assert_eq!(result.unwrap().nar, empty);
+
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_old();
+    header.as_old_mut().name[..9].copy_from_slice(b"top/hello");
+    header.set_entry_type(EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(2);
+    header.set_cksum();
+    tar.append(&header, b"hi".as_slice()).unwrap();
+    let v7 = tar.into_inner().unwrap();
+    assert_ne!(&v7[257..262], b"ustar");
+    let expected = nar(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"hello",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"hi",
+        b")",
+        b")",
+        b")",
+    ]);
+    let result = nar_from_tarball(&v7, &sri(&expected), TarballLimits::default());
+    assert_eq!(result.unwrap().nar, expected);
+
+    // A corrupt checksum is not recognized as tar.
+    let mut corrupt = v7.clone();
+    corrupt[0] = b'X';
+    let err = nar_from_tarball(&corrupt, ANY_HASH, TarballLimits::default()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+}
