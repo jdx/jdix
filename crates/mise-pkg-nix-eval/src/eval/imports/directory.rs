@@ -63,6 +63,12 @@ impl<'a> Eval<'a> {
         let Head::ContextString(text, context) = value else {
             return Ok(None);
         };
+        if let Some(reference) = self.known_output(&text, &context)? {
+            return Err(Error::UnrealizedOutput {
+                drv_path: reference.drv.into(),
+                output: reference.output.into(),
+            });
+        }
         self.charge(128 + text.len())?;
         let Some((root, deps)) = context.first_key_value() else {
             return Ok(None);

@@ -19,6 +19,8 @@ mod fetch_tree;
 mod metadata;
 #[path = "flake_closure/tails.rs"]
 mod tails;
+#[path = "flake_closure/unrealized.rs"]
+mod unrealized;
 
 const SYSTEM: &str = "x86_64-linux";
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
