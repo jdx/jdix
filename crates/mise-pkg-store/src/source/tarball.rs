@@ -80,6 +80,7 @@ pub fn nar_from_tarball(
         root: BTreeMap::new(),
         entries: 0,
         content: 0,
+        top: None,
         limits,
     };
     let mut tar = tar::Archive::new(decoded);
@@ -286,6 +287,8 @@ struct Tree {
     root: BTreeMap<Vec<u8>, Node>,
     entries: usize,
     content: usize,
+    // The first top-level name's length until a second one charges it.
+    top: Option<usize>,
     limits: TarballLimits,
 }
 
@@ -389,23 +392,37 @@ impl Tree {
         let limits = self.limits;
         let entries = &mut self.entries;
         let content = &mut self.content;
-        // Each new node retains its name. Charge it with the contents.
-        let mut count = |name: &[u8]| {
+        let top = &mut self.top;
+        // Each new node retains its name. Charge it with the contents. A lone
+        // top-level directory is stripped with its name, so a top-level name
+        // is only charged once a second top-level entry keeps the root.
+        let mut count = |name: &[u8], depth: usize| {
             *entries += 1;
             if *entries > limits.entries {
                 return Err(invalid("source archive exceeds entry limit"));
             }
+            let charge = match (depth, *top) {
+                (0, None) => {
+                    *top = Some(name.len());
+                    0
+                }
+                (0, Some(first)) => {
+                    *top = Some(0);
+                    first + name.len()
+                }
+                _ => name.len(),
+            };
             *content = content
-                .checked_add(name.len())
+                .checked_add(charge)
                 .filter(|total| *total <= limits.nar_bytes)
                 .ok_or_else(|| invalid("source NAR exceeds size limit"))?;
             Ok(())
         };
         let mut dir = &mut self.root;
-        for part in parents {
+        for (depth, part) in parents.iter().enumerate() {
             let child = match dir.entry(part.to_vec()) {
                 Slot::Vacant(slot) => {
-                    count(part)?;
+                    count(part, depth)?;
                     slot.insert(Node::Directory(BTreeMap::new()))
                 }
                 Slot::Occupied(slot) => slot.into_mut(),
@@ -417,7 +434,7 @@ impl Tree {
         }
         match dir.entry(name.to_vec()) {
             Slot::Vacant(slot) => {
-                count(name)?;
+                count(name, parents.len())?;
                 slot.insert(node);
                 Ok(())
             }

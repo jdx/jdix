@@ -817,3 +817,38 @@ fn accepts_plain_v7_and_empty_tar() {
     let err = nar_from_tarball(&corrupt, ANY_HASH, TarballLimits::default()).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
 }
+
+#[test]
+fn charges_top_level_names_only_when_kept() {
+    // The stripped directory's name never reaches the NAR.
+    let top = format!("{}/", "d".repeat(255));
+    let archive = gzip(|t| {
+        raw(
+            t,
+            "././@LongLink",
+            EntryType::GNULongName,
+            0o644,
+            format!("{top}\0").as_bytes(),
+        );
+        raw(t, "ignored/", EntryType::Directory, 0o755, b"");
+    });
+    let empty = nar(&[b"nix-archive-1", b"(", b"type", b"directory", b")"]);
+    let limits = TarballLimits {
+        nar_bytes: empty.len(),
+        entries: 1,
+    };
+    let result = nar_from_tarball(&archive, &sri(&empty), limits).unwrap();
+    assert_eq!(result.nar, empty);
+
+    // Once a second top-level entry keeps the root, both names count.
+    let two = gzip(|t| {
+        raw(t, &"a".repeat(90), EntryType::Regular, 0o644, b"");
+        raw(t, &"b".repeat(90), EntryType::Regular, 0o644, b"");
+    });
+    let limits = TarballLimits {
+        nar_bytes: 150,
+        entries: 10,
+    };
+    let err = nar_from_tarball(&two, ANY_HASH, limits).unwrap_err();
+    assert!(err.to_string().contains("size limit"), "{err}");
+}
