@@ -333,6 +333,18 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         let child = consumer.replace("github:sample/original", url);
         assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
     }
+    let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
+    assert_eq!(check(&helpers, implicit).unwrap().args, ["ok"]);
+    for child in [
+        implicit.replace("self, dep", "self, ..."),
+        implicit.replace("self, dep", "self, dep ? null"),
+        implicit.replace("{ self, dep }", "args"),
+    ] {
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{child}"
+        );
+    }
     for parent in [
         helpers.replace("dep.follows = \"copy\"", "dep.follows = \"shared\""),
         helpers.replace("dep.follows", "extra.follows"),
@@ -341,6 +353,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         helpers.replace("inputs.consumer.inputs.dep.follows = \"copy\";", ""),
     ] {
         assert!(matches!(check(&parent, consumer), Err(Error::Inputs(_))));
+        assert!(matches!(check(&parent, implicit), Err(Error::Inputs(_))));
     }
     for child in [
         consumer.replace("github:sample/original", "path:/outside"),
