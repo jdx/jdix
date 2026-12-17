@@ -32,6 +32,11 @@ impl<'a> Eval<'a> {
         if suffix.is_empty() {
             return Ok(Head::Path(base));
         }
+        // Only explicit path addition may complete a filename. A verified
+        // interpolation base must still be followed by a child suffix.
+        if !suffix.starts_with('/') {
+            return Err(Error::InvalidSourcePath);
+        }
         self.charge(128 + base.target_len() + suffix.len())?;
         Ok(Head::Path(Rc::new(base.append_archive_path(&suffix)?)))
     }

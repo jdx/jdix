@@ -332,15 +332,7 @@ fn joins_remain_paths_inside_the_verified_tree() {
         eval(r#"builtins.readFile (./. + "/lib/version")"#),
         Ok(Value::String("test".into()))
     );
-    for suffix in [
-        "/../secret",
-        "/./n",
-        "/dir//n",
-        "n",
-        "/",
-        "/escape",
-        "/../lib/n",
-    ] {
+    for suffix in ["/../secret", "/./n", "/dir//n", "/", "/escape", "/../lib/n"] {
         assert!(eval(&format!(r#"import (./lib + "{suffix}")"#)).is_err());
     }
     let long = "x".repeat(510);

@@ -107,3 +107,40 @@ fn relative_interpolation_stays_below_its_defining_directory() {
         Err(Error::Syntax { .. })
     ));
 }
+
+#[test]
+fn filename_addition_preserves_the_verified_tree_and_path_type() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+
+    // The same expressions against a synthetic directory in Nix 2.36.
+    assert_eq!(
+        eval(r#"builtins.readFile (./lib/v + "ers" + "ion")"#),
+        Ok(Value::String("test".into()))
+    );
+    assert_eq!(eval(r#"import (./li + "b/n")"#), Ok(Value::Int(42)));
+    assert_eq!(
+        eval(r#"(./lib/v + "ersion") == ./lib/version"#),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(eval(r#"(./lib + "") == ./lib"#), Ok(Value::Bool(true)));
+    assert_eq!(
+        eval(r#"builtins.typeOf (./lib/v + "ersion")"#),
+        Ok(Value::String("path".into()))
+    );
+
+    for expr in [
+        r#"toString (./. + "extra")"#,
+        r#"toString (./li + "b/../lib/n")"#,
+        r#"toString (./li + "b//n")"#,
+        r#"builtins.readFile (./esc + "ape")"#,
+    ] {
+        assert_eq!(eval(expr), Err(Error::InvalidSourcePath), "{expr}");
+    }
+    let suffix = "x".repeat(255);
+    assert_eq!(
+        eval(&format!(r#"toString (./v + "{suffix}")"#)),
+        Err(Error::InvalidSourcePath)
+    );
+}
