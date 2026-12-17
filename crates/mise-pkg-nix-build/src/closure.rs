@@ -22,6 +22,7 @@ const MAX_NARINFO: u64 = 64 * 1024 + 1;
 pub struct ClosurePlan {
     store_path: String,
     objects: BTreeMap<String, LocalObject>,
+    local_sources: BTreeSet<String>,
     cached: Vec<CachedOutput>,
     builds: Vec<String>,
     graph: Option<BuildGraph>,
@@ -53,6 +54,8 @@ pub struct LocalBuild {
 pub enum Origin {
     /// Installed from the binary cache with signature and NAR checks.
     Cache,
+    /// A caller-supplied NAR bound by its recursive store identity.
+    LocalSource,
     /// Built locally by the recipe with this ID.
     Built { recipe_id: String },
 }
@@ -76,11 +79,11 @@ impl ClosurePlan {
     /// narinfo the cache has is installed into `store` with
     /// [Client::install_verbatim], which checks signatures and NAR hashes,
     /// along with its runtime closure. Inputs of a derivation whose needed outputs are
-    /// all cached are never looked up. The other derivations, which always
-    /// include the package itself, form the build graph. Their sources must
-    /// be in the cache too. Builds see `/bin/sh` as the shell of the
-    /// package's `stdenv`, like Nix's `sandbox-paths`. Like the package, the
-    /// shell must be in the closure and the cache.
+    /// all cached are never looked up. The remaining derivations form the build
+    /// graph. Their sources must be in the cache unless supplied to
+    /// [Self::with_sources]. Builds see `/bin/sh` as the shell of the package's
+    /// `stdenv`, like Nix's `sandbox-paths`. The shell must be in the closure
+    /// and the cache.
     ///
     /// `output` names the package output to relocate later. A built package
     /// has only `out`. `store` and `builds` must be existing, canonical,
@@ -102,6 +105,43 @@ impl ClosurePlan {
         builds: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
+        Self::with_sources(
+            closure,
+            output,
+            client,
+            store,
+            builds,
+            &BTreeMap::new(),
+            fetch,
+        )
+    }
+
+    /// Like [Self::new], with caller-authenticated source NARs for Linux builds.
+    ///
+    /// Key each complete, uncompressed NAR by its full original store path in
+    /// `closure.sources`. Only direct source edges of uncached builds use this
+    /// map. For each such match, [mise_pkg_store::install_source] checks the
+    /// recursive SHA-256 store identity (no references), including on reuse.
+    /// Failures never fall back to a cache lookup. Other sources, derivation
+    /// outputs and the sandbox shell retain their normal cache requirements.
+    /// Keep the private store immutable through execution.
+    pub fn with_sources<R: Read>(
+        closure: &FlakeClosure,
+        output: &str,
+        client: &Client,
+        store: &Path,
+        builds: &Path,
+        sources: &BTreeMap<String, &[u8]>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        if !sources.is_empty() && !cfg!(target_os = "linux") {
+            return Err(Unsupported("local closure sources require Linux".into()));
+        }
+        for path in sources.keys() {
+            if !closure.sources.contains(path) {
+                return Err(Invalid(format!("undeclared local source {path}")));
+            }
+        }
         private_dir(store)?;
         private_dir(builds)?;
         let root = closure.drv_path.as_str();
@@ -159,6 +199,7 @@ impl ClosurePlan {
             return Ok(Self {
                 store_path,
                 objects: cache.objects,
+                local_sources: BTreeSet::new(),
                 cached,
                 builds: Vec::new(),
                 graph: None,
@@ -166,18 +207,23 @@ impl ClosurePlan {
         };
         debug_assert_eq!(first, root);
         let building: BTreeSet<&str> = local.iter().copied().collect();
+        let mut local_sources = BTreeSet::new();
         let mut bindings = BTreeMap::new();
         let mut document = serde_json::Map::new();
         for &drv in &local {
             let edges = &derivations.edges[drv];
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
-                if !cache.probe(&path)? {
-                    return Err(Unsupported(format!(
-                        "source {path} of {drv} is not in the binary cache"
-                    )));
+                if sources.contains_key(&path) {
+                    local_sources.insert(path.clone());
+                } else {
+                    if !cache.probe(&path)? {
+                        return Err(Unsupported(format!(
+                            "source {path} of {drv} is not in the binary cache"
+                        )));
+                    }
+                    cache.install(&path)?;
                 }
-                cache.install(&path)?;
                 bindings.insert(Input::Source(src.clone()), path);
             }
             for (input, names) in &edges.drvs {
@@ -202,6 +248,23 @@ impl ClosurePlan {
             )));
         }
         cache.install(&shell_object)?;
+
+        // Finish every signed cache lookup first. A local source must never
+        // satisfy a probe for /bin/sh, a derivation output or a cache reference.
+        for path in &local_sources {
+            let installed = mise_pkg_store::install_source(store, path, sources[path])
+                .map_err(|e| Invalid(format!("local source {path}: {e}")))?;
+            let object = LocalObject {
+                store_path: path.clone(),
+                nar_hash: installed.nar_hash,
+                path: installed.path,
+                references: BTreeSet::new(),
+            };
+            if cache.objects.get(path).is_some_and(|old| old != &object) {
+                return Err(Invalid(format!("conflicting local source {path}")));
+            }
+            cache.objects.insert(path.clone(), object);
+        }
         let inputs = StoreInputs {
             objects: cache.objects.values().cloned().collect(),
             bindings,
@@ -216,6 +279,7 @@ impl ClosurePlan {
         Ok(Self {
             store_path,
             objects: cache.objects,
+            local_sources,
             cached,
             builds,
             graph: Some(graph),
@@ -238,8 +302,8 @@ impl ClosurePlan {
         &self.builds
     }
 
-    /// Every object installed from the cache: the cached outputs, their
-    /// runtime closures, the sources of local builds and the sandbox shell.
+    /// Every installed object, including cached outputs, their runtime
+    /// closures, sources of local builds and the sandbox shell.
     pub fn objects(&self) -> impl Iterator<Item = &LocalObject> {
         self.objects.values()
     }
@@ -280,6 +344,7 @@ impl ClosurePlan {
                     Some(build) => Origin::Built {
                         recipe_id: build.recipe_id.clone(),
                     },
+                    None if self.local_sources.contains(&object.store_path) => Origin::LocalSource,
                     None => Origin::Cache,
                 };
                 (object.store_path.clone(), origin)

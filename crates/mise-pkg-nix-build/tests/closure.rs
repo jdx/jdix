@@ -650,3 +650,174 @@ fn mixed_cache_builds_relocates_and_reports_origins() {
     assert_eq!(String::from_utf8(run.stdout).unwrap(), "tool says hi\n");
     assert!(read("bin/hello").contains(local(TOOL).to_str().unwrap()));
 }
+
+// Only the shell and stdenv are in the binary cache. The app needs the
+// exact source from which the evaluator computed its derivation.
+fn local_app(shell: &[u8]) -> (FlakeClosure, FakeCache, String, Vec<u8>) {
+    use mise_pkg_nix_eval::verified::flake_closure;
+    use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }:
+        let
+          system = "SYSTEM";
+          boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+          shell = "${boot}/bin/sh";
+          stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        in {
+          packages.SYSTEM.default = derivation {
+            name = "app";
+            inherit system stdenv;
+            builder = shell;
+            src = self;
+            args = [ "-ec" ''
+              IFS= read -r line < "$src/message"
+              echo "$line $src" > "$out"
+            '' ];
+          };
+        };
+    }"#
+    .replace("SYSTEM", &system);
+    let nar = nar_from_files([
+        ("flake.nix", flake.as_bytes(), false),
+        ("message", b"from-snapshot\n", false),
+    ])
+    .unwrap();
+    let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let path = root.source_path().unwrap();
+    let lock = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#;
+    let app = flake_closure(lock, &root, &BTreeMap::new(), &system, "default").unwrap();
+    assert_eq!(app.sources, BTreeSet::from([path.clone()]));
+    let output = |name: &str| {
+        &app.derivations
+            .values()
+            .find(|drv| drv.json["name"] == name)
+            .unwrap()
+            .outputs["out"]
+    };
+    let mut cache = FakeCache::new();
+    let bin = Node::Dir(vec![("sh", Node::File(shell.to_vec(), true))]);
+    cache.add(output("boot"), Node::Dir(vec![("bin", bin)]), &[]);
+    cache.add(output("stdenv"), Node::Dir(vec![]), &[output("boot")]);
+    (app, cache, path, nar)
+}
+
+#[test]
+fn src_self_binds_the_verified_root_without_a_cache_request() {
+    let (app, cache, path, nar) = local_app(b"not executed");
+    let dirs = Dirs::new();
+    let plan = |source: &str, bytes: &[u8]| {
+        ClosurePlan::with_sources(
+            &app,
+            "out",
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            &BTreeMap::from([(source.to_owned(), bytes)]),
+            |key| cache.fetch(key),
+        )
+    };
+    assert!(matches!(
+        plan(&app.outputs()["out"], &nar),
+        Err(BuildError::Invalid(_))
+    ));
+    assert!(cache.requests.borrow().is_empty());
+    let planned = plan(&path, &nar).unwrap();
+    assert_eq!(planned.builds(), [app.drv_path.as_str()]);
+    let source = planned.objects().find(|o| o.store_path == path).unwrap();
+    assert_eq!(
+        source.nar_hash,
+        format!("sha256:{}", nix32(&Sha256::digest(&nar)))
+    );
+    assert_eq!(source.path, dirs.store.join(base(&path)));
+    assert!(source.references.is_empty());
+    let message = source.path.join("message");
+    assert_eq!(fs::read(&message).unwrap(), b"from-snapshot\n");
+    assert_eq!(
+        message.metadata().unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    // A warm store cannot mask a wrong archive, nor vice versa.
+    assert!(matches!(
+        plan(&path, b"changed"),
+        Err(BuildError::Invalid(_))
+    ));
+    plan(&path, &nar).unwrap();
+    fs::set_permissions(&message, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&message, b"fake-snapshot\n").unwrap();
+    fs::set_permissions(&message, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(matches!(plan(&path, &nar), Err(BuildError::Invalid(_))));
+    assert!(!cache.requested(&path));
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn src_self_build_reads_snapshot_and_reports_local_origin() {
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let (app, cache, path, nar) = local_app(&shell);
+    let dirs = Dirs::new();
+    let plan = ClosurePlan::with_sources(
+        &app,
+        "out",
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        &BTreeMap::from([(path.clone(), nar.as_slice())]),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    let report = plan
+        .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    assert_eq!(report.built.len(), 1);
+    assert_eq!(report.origins[&path], Origin::LocalSource);
+    let objects = &report.relocation.objects;
+    assert_eq!(objects.len(), 2);
+    assert_eq!(objects[1].source.store_path, path);
+    assert_eq!(
+        fs::read_to_string(&objects[0].path).unwrap(),
+        format!("from-snapshot {}\n", objects[1].path.display())
+    );
+    assert!(!cache.requested(&path));
+}
+
+#[test]
+fn local_sources_never_replace_signed_cache_references_or_the_shell() {
+    let (mut app, mut cache, path, nar) = local_app(b"not executed");
+    let dirs = Dirs::new();
+    let sources = BTreeMap::from([(path.clone(), nar.as_slice())]);
+    let plan = |app: &FlakeClosure, cache: &FakeCache| {
+        ClosurePlan::with_sources(
+            app,
+            "out",
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            &sources,
+            |key| cache.fetch(key),
+        )
+    };
+
+    let stdenv = app
+        .derivations
+        .values_mut()
+        .find(|drv| drv.json["name"] == "stdenv")
+        .unwrap();
+    stdenv.json["env"]["shell"] = json!(format!("{path}/bin/sh"));
+    assert!(matches!(plan(&app, &cache), Err(BuildError::Unsupported(m)) if m.contains("/bin/sh")));
+    assert!(cache.requested(&path));
+
+    // A cached package must get its entire reference closure from the cache.
+    let out = &app.outputs()["out"];
+    cache.add(out, Node::Dir(vec![]), &[&path]);
+    assert!(matches!(plan(&app, &cache), Err(BuildError::Cache(_))));
+    // Without a runtime reference, a hit must skip all build inputs.
+    cache.add(out, Node::Dir(vec![]), &[]);
+    cache.requests.borrow_mut().clear();
+    let hit = plan(&app, &cache).unwrap();
+    assert!(hit.builds().is_empty());
+    assert!(!cache.requested(&path));
+    assert!(!dirs.store.join(base(&path)).exists());
+}
