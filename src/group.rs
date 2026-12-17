@@ -16,7 +16,7 @@
 //!   tool and the package attribute. Without named outputs it installs `bin`
 //!   when the catalog has one and `out` otherwise, like Nix's default.
 //! - Homebrew accepts `*`, `latest` or the exact stable version and currently
-//!   locks one library, or on x86-64 Linux a library with its direct dependency.
+//!   locks one library or a library with its direct dependency.
 //!   Apple silicon groups install only on macOS.
 //! - Conda accepts Conda version expressions such as `>=1,<2`.
 

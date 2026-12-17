@@ -5,8 +5,8 @@
 //! host. A bottle can record a different dependency version than the current
 //! formula index and require a newer glibc than the host provides.
 //!
-//! On Linux and macOS, individual libraries for a [Target] can be staged from
-//! pinned OCI index and bottle bytes. x86-64 Linux also supports a linked pair.
+//! On Linux and macOS, individual libraries or a linked pair for a [Target] can
+//! be staged from pinned OCI index and bottle bytes.
 //! Use `Index::lock` to validate the group against trusted OCI metadata before
 //! downloading archives. Use `GroupLock::install` to publish a complete
 //! private prefix and retain the returned digest separately for offline
