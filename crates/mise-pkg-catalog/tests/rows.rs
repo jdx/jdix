@@ -113,7 +113,12 @@ fn rejects_tampering_and_invalid_descriptors_without_output() {
         ("row_count", json!(2), "row count mismatch"),
         ("row_count", json!(0), "positive review row count"),
         ("row_count", json!(-1), "invalid value"),
-        ("schema", json!("unknown"), "unknown variant"),
+        ("schema", json!("unknown"), "unknown approved row schema"),
+        (
+            "schema",
+            json!({"mise-pkg-approved-rows-v1": null}),
+            "expected a string",
+        ),
         (
             "sha256",
             json!("not-a-digest"),

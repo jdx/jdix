@@ -5,17 +5,12 @@ use std::fs;
 use std::path::Path;
 
 const REVIEW_LIMIT: u64 = 4096;
-
-#[derive(Serialize, Deserialize)]
-enum Schema {
-    #[serde(rename = "mise-pkg-approved-rows-v1")]
-    V1,
-}
+const SCHEMA: &str = "mise-pkg-approved-rows-v1";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Review {
-    schema: Schema,
+    schema: String,
     sha256: String,
     row_count: usize,
 }
@@ -43,7 +38,7 @@ pub(super) fn bundle(dest: &Path, approved: &Path) -> Result<()> {
     let row_count = rows.len();
     let bytes = canonical_rows(rows)?;
     let review = Review {
-        schema: Schema::V1,
+        schema: SCHEMA.into(),
         sha256: digest(&bytes),
         row_count,
     };
@@ -61,6 +56,9 @@ pub(super) fn bundle(dest: &Path, approved: &Path) -> Result<()> {
 
 pub(super) fn verify(review: &Path, object: &Path) -> Result<Vec<u8>> {
     let review: Review = serde_json::from_slice(&read(review, REVIEW_LIMIT)?)?;
+    if review.schema != SCHEMA {
+        return Err("unknown approved row schema".into());
+    }
     if review.row_count == 0 {
         return Err("expected a positive review row count".into());
     }
