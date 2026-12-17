@@ -246,8 +246,15 @@ impl ClosurePlan {
                     bindings.insert(edge, derivations.output(input, name)?.to_owned());
                 }
             }
-            // Outputs of this derivation the cache already supplied, as
-            // needed outputs or in another object's closure, stay valid.
+            document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
+        }
+        let shell = derivations.shell(root)?;
+        let local_sources = cache.finish_inputs(&shell, required_sources, sources)?;
+        // Outputs of a local derivation that the cache already supplied, as
+        // needed outputs or in the closure of any installed object (the shell
+        // and sources included), stay valid. Bind them only once every input
+        // is installed, so none enters the pool unbound.
+        for &drv in &local {
             for (name, path) in &closure.derivations[drv].outputs {
                 if cache.objects.contains_key(path) {
                     let edge = Input::Output {
@@ -257,10 +264,7 @@ impl ClosurePlan {
                     bindings.insert(edge, path.clone());
                 }
             }
-            document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
         }
-        let shell = derivations.shell(root)?;
-        let local_sources = cache.finish_inputs(&shell, required_sources, sources)?;
         let inputs = StoreInputs {
             objects: cache.objects.values().cloned().collect(),
             bindings,

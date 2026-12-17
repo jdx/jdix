@@ -197,6 +197,29 @@ fn a_partially_cached_derivation_builds_and_keeps_its_cached_outputs() {
 }
 
 #[test]
+fn a_cached_output_installed_with_the_sandbox_shell_is_kept() {
+    // Only lib's `dev` is needed and it is missing, so lib is built. Its
+    // cached `out` enters the store only with the sandbox shell, after every
+    // needed output was decided, and must still be kept rather than left
+    // unbound.
+    const SHELL: &str = "/nix/store/mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm-shell";
+    let mut cache = FakeCache::new();
+    populate_multi(&mut cache, b"", &[BUSYBOX, STDENV, SCRIPT2, LIB]);
+    let sh = Node::Dir(vec![("sh", Node::File(Vec::new(), true))]);
+    cache.add(SHELL, Node::Dir(vec![("bin", sh)]), &[LIB]);
+    let mut closure = multi_closure(&["dev"]);
+    closure.sources.insert(SHELL.into());
+    let stdenv = closure.derivations.get_mut(STDENV_DRV).unwrap();
+    stdenv.json["env"]["shell"] = json!(format!("{SHELL}/bin/sh"));
+    let dirs = Dirs::new();
+    let plan = plan_multi(&closure, None, &cache, &dirs).unwrap();
+    assert_eq!(plan.builds(), [LIB_DRV, APP_DRV]);
+    assert!(plan.objects().any(|o| o.store_path == LIB));
+    // It was never a needed output, so it is not reported as substituted.
+    assert!(!cached(&plan).iter().any(|(drv, _, _)| *drv == LIB_DRV));
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn builds_missing_outputs_and_relocates_the_requested_one() {
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
