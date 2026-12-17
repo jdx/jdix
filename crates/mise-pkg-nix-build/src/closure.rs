@@ -11,10 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
 mod develop;
 mod receipt;
-#[cfg(target_os = "linux")]
 pub use develop::dev_shell_inputs;
 pub use receipt::SubstitutionReceipt;
 
@@ -498,7 +496,6 @@ impl<'a> Derivations<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn dev_shell(closure: &FlakeClosure) -> Result<String, BuildError> {
     let graph = Derivations::new(closure)?;
     graph.shell(&closure.drv_path)

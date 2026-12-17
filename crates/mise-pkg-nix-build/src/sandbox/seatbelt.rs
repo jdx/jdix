@@ -13,7 +13,7 @@ use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure}
 use crate::{BuildError, BuildPlan};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub(super) const LAUNCHER: &str = "/usr/bin/sandbox-exec";
@@ -104,25 +104,21 @@ impl Profile {
     }
 }
 
-fn profile(plan: &BuildPlan) -> Profile {
+fn profile(inputs: &[PathBuf], directory: &Path) -> Profile {
     let mut profile = Profile {
         text: format!("{BASE}(allow process-exec file-read* (literal \"{ENV}\"))\n"),
         params: Vec::new(),
     };
-    for path in &plan.inputs {
+    for path in inputs {
         profile.allow("process-exec file-read*", "subpath", path);
     }
-    profile.allow(
-        "process-exec file-read* file-write*",
-        "subpath",
-        &plan.directory,
-    );
+    profile.allow("process-exec file-read* file-write*", "subpath", directory);
     // Programs such as shells call getcwd, which needs to stat every ancestor
     // of the build directory. Metadata never includes a directory's entries.
-    let ancestors: BTreeSet<_> = plan
-        .inputs
+    let ancestors: BTreeSet<_> = inputs
         .iter()
-        .chain([&plan.directory])
+        .map(PathBuf::as_path)
+        .chain([directory])
         .flat_map(|path| path.ancestors().skip(1))
         .filter(|path| path.parent().is_some())
         .collect();
@@ -133,6 +129,14 @@ fn profile(plan: &BuildPlan) -> Profile {
 }
 
 pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, BuildError> {
+    isolate_command(&plan.inputs, &plan.directory, builder)
+}
+
+pub(crate) fn isolate_command(
+    inputs: &[PathBuf],
+    directory: &Path,
+    builder: &Command,
+) -> Result<Command, BuildError> {
     let program = builder.get_program();
     let assignment =
         |key: &std::ffi::OsStr| key.is_empty() || key.as_encoded_bytes().contains(&b'=');
@@ -143,9 +147,9 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
             "builder path or environment name for sandbox-exec".into(),
         ));
     }
-    let Profile { text, params } = profile(plan);
+    let Profile { text, params } = profile(inputs, directory);
     let mut sandbox = Command::new(LAUNCHER);
-    sandbox.env_clear().current_dir(plan.directory.join("work"));
+    sandbox.env_clear().current_dir(directory.join("work"));
     for param in params {
         sandbox.arg("-D").arg(param);
     }
@@ -167,15 +171,22 @@ pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
     /// copied platform binary at exec unless it is signed again, and an ad
     /// hoc signature is part of the bytes, so the copy can move anywhere.
     pub(crate) fn shell() -> Vec<u8> {
+        signed_copy("/bin/dash")
+    }
+
+    pub(crate) fn bash() -> Vec<u8> {
+        signed_copy("/bin/bash")
+    }
+
+    fn signed_copy(source: &str) -> Vec<u8> {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sh");
-        fs::copy("/bin/dash", &path).unwrap();
+        fs::copy(source, &path).unwrap();
         let status = Command::new("/usr/bin/codesign")
             .env_clear()
             .args(["--force", "--sign", "-", "--timestamp=none"])

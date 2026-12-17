@@ -61,13 +61,13 @@ pub use closure::SubstitutionReceipt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::dev_shell_inputs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::AppProgram;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::DevShellPlan;
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
