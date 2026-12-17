@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 mod archive;
+mod discovery;
 mod elf;
 mod lock;
 mod macho;
@@ -229,7 +230,13 @@ impl Bottle {
         )?;
         publish(prefix, |payload| {
             let keg = prepare_keg(payload, self)?;
-            archive::extract(&payload.join("Cellar"), &keg, archive, tab, None)?;
+            archive::extract(
+                &payload.join("Cellar"),
+                &keg,
+                archive,
+                tab,
+                archive::Mode::Single,
+            )?;
             let path = prefix.join("opt").join(&self.name);
             let lib = path.join("lib");
             let environment = PackageEnvironment {

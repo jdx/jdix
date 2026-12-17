@@ -91,7 +91,7 @@ pub(super) fn stage_pair(
     };
     let root = stage(payload, consumer, root_tab, Some(needed))?;
     let opt = payload.join("opt");
-    check_headers(
+    super::discovery::check_disjoint(
         &opt.join(&consumer.bottle.name).join("include"),
         &opt.join(&dependency.bottle.name).join("include"),
     )?;
@@ -131,27 +131,7 @@ pub(super) fn stage_pair(
     })
 }
 
-// Ask the staging filesystem about aliases (including case folding and
-// normalization). Shared directories are fine, overlapping files are not.
-// Extraction has already restricted all links to sibling regular files.
-fn check_headers(consumer: &Path, dependency: &Path) -> io::Result<()> {
-    let mut pending = vec![(consumer.to_owned(), dependency.to_owned())];
-    while let Some((left, right)) = pending.pop() {
-        for entry in std::fs::read_dir(left)? {
-            let entry = entry?;
-            let other = right.join(entry.file_name());
-            if !other.try_exists()? {
-                continue;
-            }
-            if !entry.file_type()?.is_dir() || !other.is_dir() {
-                return Err(invalid("ambiguous header in bottle pair"));
-            }
-            pending.push((entry.path(), other));
-        }
-    }
-    Ok(())
-}
-
+#[derive(Default)]
 pub(super) struct Library<'a> {
     /// The ELF SONAME a consumer needs.
     pub needed: Option<&'a str>,
@@ -180,7 +160,7 @@ fn stage<'a>(
         &keg,
         input.archive,
         tab,
-        Some(&mut library),
+        archive::Mode::Pair(&mut library),
     )?;
     if library.soname.is_empty() {
         return Err(invalid("missing shared library in bottle pair"));

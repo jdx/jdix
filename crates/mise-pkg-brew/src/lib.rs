@@ -5,7 +5,7 @@
 //! host. A bottle can record a different dependency version than the current
 //! formula index and require a newer glibc than the host provides.
 //!
-//! On Linux and macOS, individual libraries or a linked pair for a [Target] can
+//! On Linux and macOS, up to four independent libraries or a linked pair can
 //! be staged from pinned OCI index and bottle bytes.
 //! Use `Index::lock` to validate the group against trusted OCI metadata before
 //! downloading archives. Use `GroupLock::install` to publish a complete
@@ -95,7 +95,8 @@ pub enum Cellar {
 }
 
 /// Upstream identities only. The trusted formula index supplies download URLs.
-/// A single entry is a leaf. In a pair the second entry depends on the first.
+/// Entries are independent leaves or one dependency followed by its consumer.
+/// Verify against the trusted plan and pinned tabs to distinguish these cases.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupLock {
