@@ -1,11 +1,10 @@
 # Flake parity probe
 
 This local-only tool compares the native evaluator with official Nix 2.36.0
-on a small real flake that has one pinned nixpkgs input. For each package it
-reports one of three outcomes: an exact `.drv` and output path match, the
-first derivation where the two diverge, or the native error that stops
-evaluation. It needs official Nix, a 500 MB nixpkgs snapshot and Bubblewrap,
-so CI never runs it. Like the probe in the parent directory, it builds as a
+on a flake with one pinned nixpkgs input. Run the original three examples,
+a matrix of 20 nixpkgs packages, or selected names from either set.
+It needs official Nix, a 500 MB nixpkgs snapshot and Bubblewrap, so CI
+never runs it. Like the probe in the parent directory, it builds as a
 scratch package and adds no edges to the workspace dependency graph.
 
 ## Run it
@@ -42,9 +41,32 @@ To reuse an unpacked runtime, set `MISE_PKG_TEST_NIX` and
 `MISE_PKG_TEST_NIX_STORE` instead of `MISE_PKG_TEST_NIX_ARCHIVE`, as for the
 official tests. Keep the nixpkgs directory on the same filesystem as
 `TMPDIR`. The probe hard-links it into the flake source it gives to Nix, and
-falls back to copying when it can't. A run takes about 20 seconds once
-compiled. Progress and a one-line summary per package go to stderr, and the
+falls back to copying when it can't. The three examples take about 20 seconds
+once compiled. Progress and a one-line summary per package go to stderr, and the
 JSON report goes to stdout.
+
+### Choose packages
+
+Run from the repository root with the inputs above. The default run selects
+`default`, `script` and `imported`. Explicit names run in the requested order.
+Unknown and duplicate names fail before evaluation.
+
+```sh
+probe=crates/mise-pkg-nix-runtime/tests/differential/parity/run.sh
+bash "$probe" --matrix > matrix.json
+jq -r '.packages[] | [.package, .status, .nix.closure_size, (.nix.error // .native["flake-closure"].result.error.message // "")] | @tsv' matrix.json
+bash "$probe" git nodejs default jq > selected.json
+```
+
+Each row's `status` describes the production `flake-closure` comparison.
+`match` requires the same root, derivation paths and derivation JSON.
+`mismatch` includes the differences. `native-rejected` preserves the native
+error. Both diagnostic archive strategies report their own results under
+`native`. If official planning fails, that row gets `official-error` and
+`nix.error`, with no native verdict. The probe continues, writes the report
+and exits nonzero if any official reference is missing. Native differences
+are measurements and do not change the exit code. A setup error such as an
+incorrect snapshot hash still aborts the run.
 
 Two optional variables help with debugging:
 
@@ -65,7 +87,8 @@ input.
 
 `fixture/flake.nix` declares `inputs.nixpkgs.url = "github:NixOS/nixpkgs/<rev>"`
 and uses `pkgs = nixpkgs.legacyPackages.${system}`. That is the most common
-idiom in real flakes. The fixture defines three packages:
+idiom in real flakes. The fixture inherits the matrix directly from `pkgs` and
+defines three examples.
 
 - `default` is a `pkgs.stdenv.mkDerivation` with `pname`, `version`, custom
   `buildPhase` and `installPhase`, and `dontConfigure`. Its `src` is
@@ -121,8 +144,9 @@ each as `file:line:column`.
 
 ## Reading a mismatch
 
-If the native `drvPath` or any output path differs, the tool walks Nix's
-input derivations depth-first. It pairs each with a native value through the
+If the archive probe finds the same `drvPath` but different outputs, compare
+the reported output maps directly. When the paths of the derivations differ,
+the tool walks Nix's input derivations depth-first. It pairs each with a native value through the
 attribute that refers to it. The attribute can hold exactly one output path
 (`stdenv`, `src`), or a list position in a list of derivations
 (`nativeBuildInputs[3]`). Structured attributes are paired through
@@ -157,6 +181,47 @@ is a control. Times are for evaluation only, on one machine.
 | `default` | `gfif54n1…-hello-parity-1.drv` → `61jcw0gs…-hello-parity-1`, 620 derivations, 3.2 s | **match**, 620 derivations and 156 sources, 0.28 s | **match** | **match** |
 | `script` | `qsf1lf6r…-hello-parity-script.drv` → `fzcy6pqg…-hello-parity-script`, 579 derivations, 2.9 s | **match**, 579 derivations and 145 sources, 0.26 s | **match** | **match** |
 | `imported` | `hdlfwiv8…-hello-parity-imported.drv` → `nsq44239…-hello-parity-imported`, 622 derivations, 2.9 s | **match**, 622 derivations and 156 sources, 0.24 s | **match** | **match** |
+
+### Direct nixpkgs matrix
+
+On the same pin and system, official Nix produced all 20 closures. The
+production evaluator matched 19 exactly. Only `yq-go` hit a source size limit.
+These results measure evaluation only. No package was built or run.
+
+| Package | Official derivations | Production closure | Archive and substituted root |
+|---|---:|---|---|
+| `hello` | 621 | match | match |
+| `jq` | 650 | match | match |
+| `zlib` | 420 | match | match |
+| `openssl` | 622 | match | match |
+| `sqlite` | 659 | match | match |
+| `curl` | 889 | match | match |
+| `git` | 1227 | match | match |
+| `bash` | 660 | match | match |
+| `coreutils` | 444 | match | match |
+| `gnumake` | 645 | match | match |
+| `ripgrep` | 1061 | match | match |
+| `fd` | 1060 | match | match |
+| `bat` | 1064 | match | match |
+| `fzf` | 1038 | match | match |
+| `shfmt` | 1027 | match | match |
+| `yq-go` | 2082 | native-rejected | native-rejected |
+| `python3` | 716 | match | match |
+| `nodejs` | 912 | match | mismatch |
+| `go` | 661 | match | match |
+| `rustc` | 960 | match | match |
+
+Git, ripgrep, fd, bat, fzf and shfmt needed 541,205 to 547,421 tokens across
+their imported modules. The `Nixpkgs` profile allows 589,824 tokens.
+`yq-go` reached `lib/fixed-points.nix:331:9` while loading
+`pkgs/development/haskell-modules/hackage-packages.nix`. That file alone
+exceeds both the 2 MiB module limit and the 6 MiB aggregate limit.
+
+The Node.js archive
+probes reported the same `.drv` but listed the outputs of `nodejs-slim`
+through `d.all`. The production comparison agreed on all 912 derivations.
+
+### Native probes
 
 All six native probes produce their expected values.
 

@@ -155,6 +155,8 @@ struct Eval<'a> {
     error_at: Option<&'a crate::parse::Position>,
 }
 
+const GLOBAL_FETCHERS: [&str; 4] = ["fetchGit", "fetchTarball", "fetchTree", "fetchMercurial"];
+
 pub(crate) fn run(
     source: &str,
     inputs: Option<&BTreeMap<String, Value>>,
@@ -245,7 +247,7 @@ impl<'a> Eval<'a> {
             unwind: Vec::new(),
             error_at: None,
         };
-        let globals = BTreeMap::from([
+        let mut globals = BTreeMap::from([
             (
                 "__elem",
                 Thunk::Done(Head::Primitive(Primitive::Elem(None))),
@@ -321,45 +323,49 @@ impl<'a> Eval<'a> {
             ),
             ("true", Thunk::Done(Head::Bool(true))),
         ]);
+        // Nix binds these names even in pure mode. Validating a module may
+        // encounter a fetch in a branch the selected package never forces.
+        for name in GLOBAL_FETCHERS {
+            globals.insert(
+                name,
+                Thunk::Done(Head::Primitive(Primitive::SourceFetcher(name))),
+            );
+        }
         #[cfg(feature = "verified-sources")]
-        let globals = {
-            let mut globals = globals;
-            if bundle.is_some_and(Bundle::is_archive) {
-                globals.insert(
-                    "placeholder",
-                    Thunk::Done(Head::Primitive(Primitive::Placeholder)),
-                );
-                globals.insert(
-                    "__pathExists",
-                    Thunk::Done(Head::Primitive(Primitive::PathExists)),
-                );
-                globals.insert(
-                    "__warn",
-                    Thunk::Done(Head::Primitive(Primitive::Warn(None))),
-                );
-                for (name, op) in [
-                    ("__path", Primitive::Path),
-                    ("__getContext", Primitive::GetContext),
-                    ("__hasContext", Primitive::HasContext),
-                    ("__appendContext", Primitive::AppendContext(None)),
-                ] {
-                    globals.insert(name, Thunk::Done(Head::Primitive(op)));
-                }
-                globals.insert(
-                    "__unsafeDiscardStringContext",
-                    Thunk::Done(Head::Primitive(Primitive::DiscardStringContext)),
-                );
-                globals.insert(
-                    "__unsafeGetAttrPos",
-                    Thunk::Done(Head::Primitive(Primitive::UnsafeGetAttrPos(None))),
-                );
-                globals.insert(
-                    "__readDir",
-                    Thunk::Done(Head::Primitive(Primitive::ReadDir)),
-                );
+        if bundle.is_some_and(Bundle::is_archive) {
+            globals.insert(
+                "placeholder",
+                Thunk::Done(Head::Primitive(Primitive::Placeholder)),
+            );
+            globals.insert(
+                "__pathExists",
+                Thunk::Done(Head::Primitive(Primitive::PathExists)),
+            );
+            globals.insert(
+                "__warn",
+                Thunk::Done(Head::Primitive(Primitive::Warn(None))),
+            );
+            for (name, op) in [
+                ("__path", Primitive::Path),
+                ("__getContext", Primitive::GetContext),
+                ("__hasContext", Primitive::HasContext),
+                ("__appendContext", Primitive::AppendContext(None)),
+            ] {
+                globals.insert(name, Thunk::Done(Head::Primitive(op)));
             }
-            globals
-        };
+            globals.insert(
+                "__unsafeDiscardStringContext",
+                Thunk::Done(Head::Primitive(Primitive::DiscardStringContext)),
+            );
+            globals.insert(
+                "__unsafeGetAttrPos",
+                Thunk::Done(Head::Primitive(Primitive::UnsafeGetAttrPos(None))),
+            );
+            globals.insert(
+                "__readDir",
+                Thunk::Done(Head::Primitive(Primitive::ReadDir)),
+            );
+        }
         validate(expr, &mut vec![globals.keys().copied().collect()])?;
         let fields = globals
             .into_iter()

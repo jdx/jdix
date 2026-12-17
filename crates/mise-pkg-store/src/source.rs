@@ -1,6 +1,7 @@
 //! Verify the complete source NAR before selecting a flake subdirectory.
 //! A match authenticates bytes relative to a caller-trusted pin, not the
-//! lock or repository itself. No filesystem lookup or extraction occurs.
+//! lock or repository itself. Archive verification never reads the host filesystem.
+//! Local snapshots read only the selected source tree.
 //!
 //! ```
 //! use mise_pkg_store::source::VerifiedSource;
@@ -10,6 +11,10 @@
 //! }
 //! ```
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod directory;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use directory::nar_from_directory;
 mod large;
 mod tarball;
 pub use large::LargeSource;
@@ -24,6 +29,25 @@ use std::io;
 const MAX_NAR: usize = 64 << 20;
 const MAX_PATH: usize = 4096;
 const MAX_PATH_BYTES: usize = 8 << 20;
+
+struct Limited {
+    bytes: Vec<u8>,
+    max: usize,
+}
+
+impl io::Write for Limited {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.bytes.len() + buf.len() > self.max {
+            return Err(invalid("source NAR exceeds size limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// A node in the original tree. Names, link targets and contents can be
 /// non-UTF-8. Never use a link target as a host path.

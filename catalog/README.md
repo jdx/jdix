@@ -19,14 +19,18 @@ diff -u <(jq -S . "$work/approved.json") <(jq -S . "$work/proposed.json")
 "$cli" catalog rehearse
 ```
 
-Discovery compares the approved pins with successful builds from one upstream
-Hydra evaluation. It checks the upstream stable release, publication date,
-nixpkgs ancestry and cache signatures. A new build of the same version needs
-manual review. [The review descriptor](review.json) pins the exact canonical
+Discovery checks groups with a reviewed release mapping and a single pin for
+the tool and system. It compares that batch with successful builds from one
+Hydra evaluation and checks the upstream stable release, publication date,
+nixpkgs ancestry and cache signatures. Additional tools, outputs and historical
+pins stay in the proposed array for review. A new build of the same version
+needs manual review. [The review descriptor](review.json) pins the exact canonical
 array of approved rows by SHA-256 and count. A fetch reads that immutable
 object from `https://nix.jdx.dev/rows/<sha256>.json` and checks its digest,
 schema, count and contents before returning any rows.
-Adding a tool also requires a source mapping and a native executable check.
+Adding a tool requires review of its upstream identity and a native executable
+check. Enroll it in daily release proposals by adding a release mapping to
+`catalog/discovery/discover.py`.
 
 The [Nix index workflow](../.github/workflows/nix-index.yml) runs daily at
 06:23 UTC. It stages new candidate rows in R2 and opens one PR for the new
