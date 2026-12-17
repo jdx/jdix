@@ -274,9 +274,8 @@ fn absolute_literals_are_inert_until_demanded() {
     for expr in [
         "import /lib/n",
         "builtins.readFile /lib/version",
-        "toString /.",
+        "toString /nix",
         "builtins.isPath /lib/n",
-        r#"/. + "lib/n""#,
     ] {
         assert_eq!(eval(expr), Err(Error::InvalidSourcePath), "{expr}");
     }
@@ -382,6 +381,9 @@ fn lexical_names_do_not_use_the_copied_path_hash() {
 
 #[test]
 fn archive_ancestors_are_lexical_paths_up_to_the_filesystem_root() {
+    // Nix 2.36.0 compares /. with the result of three dirOf calls
+    // above a flake root. This equality is used by lib.path.hasStorePathPrefix.
+    assert!(Nix2_36.evaluate("toString /.").is_err());
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
     let expr = r#"
@@ -394,6 +396,9 @@ fn archive_ancestors_are_lexical_paths_up_to_the_filesystem_root() {
         && !builtins.isString store && store != builtins.storeDir
         && toString store == builtins.storeDir && toString nix == "/nix"
         && toString root == "/" && dirOf root == root && root != nix
+        && root == /. && builtins.isPath /. && dirOf /. == /.
+        && toString /. == "/" && baseNameOf /. == ""
+        && !(builtins.hasContext (toString /.))
         && !(builtins.hasContext (toString store))
         && dirOf (dirOf ./lib) == store && store != ./.
         && ascend ./lib == [ "lib" (baseNameOf ./.) "store" "nix" ]
@@ -413,12 +418,17 @@ fn archive_ancestors_cannot_grant_source_access() {
         "builtins.readFile p",
         "builtins.readDir p",
         "builtins.pathExists p",
+        r#"builtins.readFile (p + "lib/n")"#,
+        r#"toString (p + "lib/n")"#,
+        r#"import (p + toString ./.)"#,
         "builtins.path { path = p; }",
         r#""${p}""#,
         r#"toString (p + ("/" + baseNameOf ./.))"#,
         r#"builtins.readFile (toString p + "/" + baseNameOf ./. + "/lib/version")"#,
     ] {
-        let expr = format!("let p = dirOf ./.; in {op}");
-        assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{op}");
+        for parent in ["dirOf ./.", "/."] {
+            let expr = format!("let p = {parent}; in {op}");
+            assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{expr}");
+        }
     }
 }
