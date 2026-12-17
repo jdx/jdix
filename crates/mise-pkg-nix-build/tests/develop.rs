@@ -426,6 +426,7 @@ fn hooks_are_explicit_and_scoped_to_one_command() {
 [[ ! -v shellHook && ! -v TEST ]]
 export FROM_SETUP=ready
 set -eu -o pipefail
+shopt -s inherit_errexit nullglob
 set -- ignored
 "#,
     )
@@ -486,6 +487,15 @@ set -- replaced
             "survived\ncommand::two words:$(exit 88):x\n",
         ),
         ("set -e; false; echo bad", 1, ""),
+        (
+            r#"set -e
+[[ $# == 0 ]]
+value=$(false; echo ok)
+printf '%s:%s\n' "$value" /build/no-match-*
+"#,
+            37,
+            "ok:/build/no-match-*\ncommand::two words:$(exit 88):x\n",
+        ),
     ] {
         let out = with_hook(Some(hook)).run_trusted_with_hook(&argv).unwrap();
         assert_eq!(out.status.code(), Some(code), "{hook}: {out:?}");

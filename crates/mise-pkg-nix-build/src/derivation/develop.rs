@@ -49,6 +49,11 @@ if [[ -v mise_dev_hook[0] ]]; then
     trap - EXIT
     set +eu
     set +o pipefail
+    # nix develop starts another Bash after capturing stdenv. Do not
+    # pass setup's arguments or its glob and substitution modes to hooks.
+    set --
+    shopt -u nullglob
+    if shopt -q inherit_errexit 2>/dev/null; then shopt -u inherit_errexit; fi
     export shellHook="${mise_dev_hook[0]}" || exit 125
     builtin eval -- "${mise_dev_hook[0]}"
 fi
