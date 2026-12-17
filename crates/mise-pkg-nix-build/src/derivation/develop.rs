@@ -15,6 +15,14 @@ use std::process::{Command, ExitStatus, Output};
 // even if setup uses `set --`. Never interpolate user text into shell code.
 const SETUP: &str = r#"
 set -e
+# The working directory is always absolute. Only the explicit Linux
+# hook calls prepend this marker and one argument containing trusted code.
+if [[ $1 == --hook ]]; then
+    readonly -a mise_dev_hook=("$2")
+    shift 2
+else
+    readonly -a mise_dev_hook=()
+fi
 readonly mise_dev_dir="$1"
 shift
 readonly -a mise_dev_argv=("$@")
@@ -35,6 +43,15 @@ builtin cd -P -- "$mise_dev_dir" || exit 125
 if [[ $mise_dev_dir != /build && $PWD != /workspace && $PWD != /workspace/* ]]; then
     exit 125
 fi
+if [[ -v mise_dev_hook[0] ]]; then
+    # Match nix develop: a hook may exit the session, including with 0.
+    # An ordinary false command does not abort unless the hook opts in.
+    trap - EXIT
+    set +eu
+    set +o pipefail
+    export shellHook="${mise_dev_hook[0]}" || exit 125
+    builtin eval -- "${mise_dev_hook[0]}"
+fi
 exec -- "${mise_dev_argv[@]}"
 "#;
 
@@ -45,11 +62,13 @@ exec -- "${mise_dev_argv[@]}"
 /// Like `nix develop --command`, run the tool in the environment initialized
 /// by the shell's stdenv instead of building the shell output. This is a pure,
 /// disposable environment with no host network or inherited environment.
-/// Only [Self::status_trusted_in] mounts a checkout. The user shell hook
-/// is returned as data and never evaluated.
+/// Checkout access and evaluation of the derivation's shell hook each
+/// require explicit opt-in for each Linux command.
 pub struct DevShellPlan {
     plan: StorePlan,
     hook: Option<String>,
+    #[cfg(target_os = "linux")]
+    command_hook: Option<String>,
 }
 
 impl DevShellPlan {
@@ -118,7 +137,6 @@ impl DevShellPlan {
         {
             return Err(Invalid("stdenv is not a direct input".into()));
         }
-        plan.env.remove("shellHook");
         let hook = drv.env.get("shellHook").cloned();
         plan.builder = shell;
         plan.args = vec![
@@ -137,7 +155,15 @@ impl DevShellPlan {
             }
         }
         plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
-        Ok(Self { plan, hook })
+        // Remove the hook before setup, after resolving output placeholders.
+        #[cfg(target_os = "macos")]
+        plan.env.remove("shellHook");
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            command_hook: plan.env.remove("shellHook"),
+            plan,
+            hook,
+        })
     }
 
     /// The derivation's original hook, for inspection only.
@@ -154,14 +180,14 @@ impl DevShellPlan {
     /// replace the EXIT trap or exec another program, so success alone cannot
     /// attest that the requested command ran.
     pub fn run_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
-        self.invoke(argv, None, Command::output)
+        self.invoke(argv, None, None, Command::output)
     }
 
     /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
     /// See [Self::run_trusted] for the trust and exit status contract. Setup
     /// receives null stdin. This does not allocate a terminal or enable hooks.
     pub fn status_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<ExitStatus, BuildError> {
-        self.invoke(argv, None, Command::status)
+        self.invoke(argv, None, None, Command::status)
     }
 
     /// Like [Self::status_trusted], with an explicit read-only checkout.
@@ -183,13 +209,55 @@ impl DevShellPlan {
         checkout: &Path,
         cwd: &Path,
     ) -> Result<ExitStatus, BuildError> {
-        self.invoke(argv, Some(Checkout::open(checkout, cwd)?), Command::status)
+        self.invoke(
+            argv,
+            Some(Checkout::open(checkout, cwd)?),
+            None,
+            Command::status,
+        )
+    }
+
+    /// Like [Self::run_trusted], explicitly trusting the shell hook as Bash
+    /// code for this invocation. The hook runs after setup in the same shell
+    /// that launches the command, with access to its streams and arguments.
+    /// It can export variables, change directories, replace the command or
+    /// exit early, even with status zero. A plain `false` does not abort
+    /// unless the hook enables errexit. A missing hook is a no-op.
+    pub fn run_trusted_with_hook(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
+        self.invoke(argv, None, self.command_hook.as_deref(), Command::output)
+    }
+
+    /// Like [Self::run_trusted_with_hook] with inherited standard streams.
+    /// The trusted hook can read stdin before the requested command.
+    pub fn status_trusted_with_hook(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(argv, None, self.command_hook.as_deref(), Command::status)
+    }
+
+    /// Like [Self::status_trusted_in], explicitly trusting the hook with the
+    /// entire checkout and inherited streams. The hook starts in the requested
+    /// directory. See [Self::run_trusted_with_hook] for exit status semantics.
+    pub fn status_trusted_in_with_hook(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: &Path,
+        cwd: &Path,
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(
+            argv,
+            Some(Checkout::open(checkout, cwd)?),
+            self.command_hook.as_deref(),
+            Command::status,
+        )
     }
 
     fn invoke<T>(
         &self,
         argv: &[impl AsRef<OsStr>],
         checkout: Option<Checkout>,
+        hook: Option<&str>,
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
     ) -> Result<T, BuildError> {
         if argv.first().is_none_or(|arg| {
@@ -206,6 +274,9 @@ impl DevShellPlan {
             None => (None, PathBuf::from("/build")),
         };
         let mut command = self.plan.dev_command(etc.path(), root)?;
+        if let Some(code) = hook {
+            command.arg("--hook").arg(code);
+        }
         run(command.arg(cwd).args(argv)).map_err(|err| SandboxError::Launch(err).into())
     }
 }
