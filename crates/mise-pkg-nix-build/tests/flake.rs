@@ -46,10 +46,13 @@ fn mirror(cache: &Path, key: &str) -> io::Result<fs::File> {
 /// Read an upstream download kept under `upstream/` in the mirror. With
 /// `MISE_PKG_TEST_CACHE_FILL` set, download it with `curl` first.
 fn upstream(cache: &Path, url: &str) -> io::Result<fs::File> {
-    assert!(url.starts_with("https://"), "{url}");
-    let name = url.rsplit('/').next().unwrap();
     let fill = std::env::var_os("MISE_PKG_TEST_CACHE_FILL").map(|_| url.to_owned());
-    download(&cache.join("upstream").join(name), fill)
+    download(&upstream_path(cache, url), fill)
+}
+
+fn upstream_path(cache: &Path, url: &str) -> PathBuf {
+    assert!(url.starts_with("https://"), "{url}");
+    cache.join("upstream").join(url.rsplit('/').next().unwrap())
 }
 
 fn download(path: &Path, fill: Option<String>) -> io::Result<fs::File> {
@@ -173,17 +176,28 @@ fn build(dir: &Path, plan: &ClosurePlan, drv: &str, out: &str) -> (ClosureReport
     let prefix = dir.join("p");
     let cache = setting("MISE_PKG_TEST_CACHE");
     let mut downloads = Vec::new();
-    let report = plan
-        .execute_trusted(
-            &mut BuildCache::default(),
-            |url| {
-                downloads.push(url.to_owned());
-                upstream(&cache, url)
-            },
-            &prefix,
-            &prefix,
-        )
-        .unwrap();
+    let mut fresh = Vec::new();
+    let result = plan.execute_trusted(
+        &mut BuildCache::default(),
+        |url| {
+            downloads.push(url.to_owned());
+            let path = upstream_path(&cache, url);
+            if !path.exists() {
+                fresh.push(path);
+            }
+            upstream(&cache, url)
+        },
+        &prefix,
+        &prefix,
+    );
+    // A download is checked only after it is saved. Never keep one this run
+    // added if the build failed, as it may be the bytes that were rejected.
+    let report = result.unwrap_or_else(|error| {
+        for path in &fresh {
+            let _ = fs::remove_file(path);
+        }
+        panic!("{error}")
+    });
     assert_eq!(report.built.len(), 1);
     let built = &report.built[0];
     assert_eq!((built.drv.as_str(), built.store_path.as_str()), (drv, out));
