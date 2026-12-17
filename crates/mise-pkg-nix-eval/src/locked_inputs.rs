@@ -12,6 +12,7 @@
 
 mod declarations;
 mod fetch;
+mod git;
 mod release;
 mod source;
 mod trees;
@@ -132,6 +133,8 @@ impl std::error::Error for Error {
 /// input name and 64 components per follows path. Supports default-host GitHub
 /// and GitLab sources and official unstable-channel nixexprs release archives.
 /// All require a full revision and a SHA-256 NAR pin.
+/// This includes public GitHub smart HTTPS Git trees without submodules,
+/// Git LFS, export filtering or a subdirectory selector.
 /// The `original` reference is descriptive and never used for resolution.
 /// A resolved `follows` can refer back to the root or a direct ancestor
 /// along an unambiguous parent chain. Other cycles are rejected.
@@ -247,7 +250,11 @@ impl Graph {
                 if let wire::Input::Direct(child) = link {
                     parents
                         .entry(child.as_str())
-                        .and_modify(|p| *p = None)
+                        .and_modify(|parent| {
+                            if *parent != Some(id.as_str()) {
+                                *parent = None;
+                            }
+                        })
                         .or_insert(Some(id.as_str()));
                 }
             }

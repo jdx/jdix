@@ -138,8 +138,7 @@ impl<'a> Eval<'a> {
             .imports
             .as_ref()
             .ok_or(Error::InvalidSourcePath)?
-            .globals
-            .fields
+            .global_fields()?
             .clone();
         let source = self
             .lookup(&globals, "builtins")?

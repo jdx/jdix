@@ -162,7 +162,7 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     })
 }
 
-fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error> {
+pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error> {
     let invalid = || Error::InvalidSource(id.into());
     let unsupported = |feature| Error::UnsupportedFeature {
         node: id.into(),

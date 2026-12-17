@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// owners and registry lookups are unsupported. A GitHub root can instead
 /// spell a full revision as `?rev=FULL_REV` or a named ref as `?ref=REF`
 /// with no other URL options.
+/// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
+/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
 /// The unstable channels `nixos-unstable` and `nixpkgs-unstable` may also
 /// pin an official nixexprs release tarball. A literal channels.nixos.org
 /// URL must match the locked channel and compression. An indirect
@@ -43,12 +45,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// At the root, an empty follows string names the root itself and can
 /// replace a source-only dependency with a literal `flake = false` flag.
 ///
-/// Literal string lists under `nixConfig.extra-substituters` and
-/// `nixConfig.extra-trusted-public-keys` are ignored. A flake cannot change
-/// the caller's cache configuration or grant trust to a signing key.
+/// Literal strings or lists of strings under `nixConfig.extra-substituters` and
+/// `nixConfig.extra-trusted-public-keys` are ignored, as are a literal
+/// `commit-lock-file-summary` string and `allow-import-from-derivation = false`.
+/// Flakes cannot enable imports from derivations, change the caller's cache
+/// configuration or grant trust to a signing key.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
-/// limits. Relative literals in the outputs body are parsed in a virtual root.
+/// limits. The outputs body uses the verified source grammar. Path literals
+/// are syntax only, including absolute paths in unselected expressions.
 /// No expression is evaluated, source opened or bytes authenticated. Only
 /// the root's declarations are available here. Verify the lock and sources
 /// independently and check child declarations before binding any inputs.
@@ -58,8 +63,10 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
     let urls = direct_urls(&raw, &graph)?;
-    let expr = parse::parse_file(source, Some(Origin::root()), &ParseState::new())
-        .map_err(Error::Flake)?;
+    // Match the grammar used for a verified flake without raising the
+    // standalone limits. This check never evaluates the outputs body.
+    let state = ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
+    let expr = parse::parse_file(source, Some(Origin::root()), &state).map_err(Error::Flake)?;
     check_inputs(
         &expr,
         &raw,
@@ -171,6 +178,9 @@ fn replaced_url(declaration: &Fields, empty_follows: bool) -> Result<bool, Error
         return Ok(false);
     }
     let url = literal(declaration, "url")?;
+    if let Some(locator) = url.strip_prefix("git+") {
+        return Ok(super::git::replaced_url(locator));
+    }
     if let Some(locator) = url.strip_prefix("https://") {
         return Ok(url.len() <= 4096 && archive_locator(locator));
     }
@@ -211,19 +221,28 @@ fn archive_locator(locator: &str) -> bool {
         .any(|extension| path.ends_with(extension))
 }
 
+fn cache_hint(expr: &Expr) -> bool {
+    match expr {
+        Expr::String(_) => true,
+        Expr::List(items) => items.iter().all(|item| matches!(item, Expr::String(_))),
+        _ => false,
+    }
+}
+
 // Do not evaluate, store or relay any of these values. Only the static
 // names are safe to expose in diagnostics, even for a verified source.
-fn ignore_cache_hints(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
+fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
     for (name, binding) in nested_fields(config)? {
-        let setting = match name.as_str() {
-            "extra-substituters" => "extra-substituters",
-            "extra-trusted-public-keys" => "extra-trusted-public-keys",
+        let setting = match (name.as_str(), value(binding)?) {
+            ("extra-substituters", hint) if cache_hint(hint) => "extra-substituters",
+            ("extra-trusted-public-keys", hint) if cache_hint(hint) => "extra-trusted-public-keys",
+            ("commit-lock-file-summary", Expr::String(_)) => "commit-lock-file-summary",
+            // Native evaluation never builds a derivation to import it.
+            ("allow-import-from-derivation", Expr::Var(flag, _)) if flag == "false" => {
+                "allow-import-from-derivation"
+            }
             _ => return Err(unsupported("nixConfig setting")),
         };
-        if !matches!(value(binding)?, Expr::List(items) if items.iter().all(|item| matches!(item, Expr::String(_))))
-        {
-            return Err(unsupported("non-literal nixConfig string list"));
-        }
         ignored.insert(setting);
     }
     Ok(())
@@ -238,7 +257,7 @@ fn declared_inputs<'a>(
     for (key, binding) in root {
         match (key.as_str(), value(binding)?) {
             ("description", Expr::String(_)) => {}
-            ("nixConfig", config) => ignore_cache_hints(config, ignored)?,
+            ("nixConfig", config) => ignore_nix_config(config, ignored)?,
             ("inputs", expr) => inputs = Some(nested_fields(expr)?),
             ("outputs", Expr::Lambda(lambda)) => check_params(&lambda.param, edges)?,
             _ => return Err(unsupported("flake metadata or outputs")),
@@ -369,8 +388,7 @@ pub(super) fn direct_urls<'a>(
                     return Err(Error::SharedNode(id.clone()));
                 }
                 let source = graph.nodes[id].source.as_ref().ok_or(Error::InvalidLock)?;
-                let original = raw.nodes[id].original.as_ref().ok_or(Error::InvalidLock)?;
-                urls.insert(id.as_str(), canonical_url(id, source, original)?);
+                urls.insert(id.as_str(), canonical_url(id, source, &raw.nodes[id])?);
             }
         }
     }
@@ -391,10 +409,12 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
 
 // Construct the canonical spelling from validated components. Never
 // decode, normalize, follow a redirect or interpret arbitrary URL options.
-fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<String, Error> {
+fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String, Error> {
+    let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
     let forge = match source.forge {
         Forge::Github => "github",
         Forge::Gitlab => "gitlab",
+        Forge::GithubGit => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
     };
     // Recognize a pinned shorthand without resolving a registry entry.
@@ -453,7 +473,7 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
 
 // Keep a narrow subset of Git names. A lowercase initial excludes symbolic
 // names like HEAD. Reject even abbreviated hexadecimal revision spellings.
-fn github_ref(name: &str) -> bool {
+pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && component(name)

@@ -305,6 +305,12 @@ fn nested_follows_can_reuse_an_enclosing_flake_but_must_resolve() {
     assert_eq!(graph.nodes["child"].inputs["back"], "parent");
     assert_eq!(graph.nodes["nested"].inputs["back"], "parent");
     assert_eq!(graph.nodes["child"].inputs["lib"], "lib");
+    // Graph inspection permits distinct input names sharing a label.
+    let mut shared = nodes.clone();
+    shared["parent"]["inputs"]["also"] = json!("child");
+    let graph = resolve(&lock("root", shared)).unwrap();
+    assert_eq!(graph.nodes["child"].inputs["back"], "parent");
+
     let mut ambiguous = nodes.clone();
     ambiguous["root"]["inputs"]["other"] = json!("child");
     assert_eq!(resolve(&lock("root", ambiguous)), Err(Error::Cycle));

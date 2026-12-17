@@ -125,7 +125,7 @@ pub struct ResolvedInstallable {
     /// Only present for [Installable::App]. An untrusted logical store path,
     /// with no guarantee that the file exists or is safe to run.
     pub program: Option<String>,
-    /// Untrusted cache suggestions in `nixConfig` across the locked flakes.
+    /// Untrusted settings in `nixConfig` across the locked flakes.
     /// Only recognized setting names are reported, once each in sorted order.
     /// The values are never applied. Callers may warn about the ignored names.
     pub ignored_nix_config: Vec<&'static str>,
@@ -412,6 +412,9 @@ fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
         ("rev", Meta::Text(pin.rev.clone())),
         ("shortRev", Meta::Text(pin.rev.chars().take(7).collect())),
     ];
+    if pin.forge == locked_inputs::Forge::GithubGit {
+        info.push(("submodules", Meta::Bool(false)));
+    }
     if let Some(time) = pin.last_modified {
         info.extend(modified_fields(time));
     }

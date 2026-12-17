@@ -58,19 +58,32 @@ pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 type Fields<'a> = Vec<(FieldName<'a>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;
 
-#[derive(Default)]
 struct Scope<'a> {
     parent: Option<Env<'a>>,
-    with_source: Option<Id>,
-    fields: Rc<Fields<'a>>,
+    frame: Frame<'a>,
+}
+
+enum Frame<'a> {
+    Shared(Rc<Fields<'a>>),
+    // A positional argument only belongs to this frame. Store its binding
+    // here instead of allocating a shared vector for a single entry.
+    Argument(&'a str, Id),
+    With(Id),
 }
 
 impl<'a> Scope<'a> {
-    fn extend(self: &Rc<Self>, fields: Rc<Fields<'a>>) -> Env<'a> {
+    fn binding(&self, index: usize) -> Option<Id> {
+        match &self.frame {
+            Frame::Shared(fields) => fields.get(index).map(|(_, id)| *id),
+            Frame::Argument(_, id) if index == 0 => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn extend(self: &Rc<Self>, frame: Frame<'a>) -> Env<'a> {
         Rc::new(Self {
             parent: Some(self.clone()),
-            with_source: None,
-            fields,
+            frame,
         })
     }
 }
@@ -102,6 +115,10 @@ enum Thunk<'a> {
         function: u32,
         key: FieldName<'a>,
         argument: u32,
+    },
+    Generated {
+        function: Id,
+        index: i64,
     },
     Mapped {
         function: Id,
@@ -404,8 +421,8 @@ impl<'a> Eval<'a> {
             .map(|(name, thunk)| (name.into(), eval.push(thunk)))
             .collect();
         let scope = Rc::new(Scope {
-            fields: Rc::new(fields),
-            ..Scope::default()
+            parent: None,
+            frame: Frame::Shared(Rc::new(fields)),
         });
         eval.imports = bundle.map(|bundle| Imports::new(bundle, scope.clone()));
         Ok((eval, scope))
@@ -480,6 +497,21 @@ impl<'a> Eval<'a> {
         }
     }
 
+    fn force_mapped(
+        &mut self,
+        id: Id,
+        function: Id,
+        argument: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        if depth >= self.depth_limit {
+            return Err(Error::Limit);
+        }
+        self.busy(id);
+        let func = self.force(function, depth + 1)?;
+        self.apply(func, argument, depth + 1)
+    }
+
     fn force_thunk(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
         let thunk = self.heap[id].clone();
         // A compact field may be a bare variable. Expand it before dispatch
@@ -545,13 +577,15 @@ impl<'a> Eval<'a> {
                 let partial = self.apply(func, key, depth + 2)?;
                 self.apply(partial, argument as usize, depth + 1)?
             }
+            Thunk::Generated { function, index } => {
+                // genList already paid for this argument. Publish the mapping
+                // before busy() logs it so tryEval retries reuse the same slot.
+                let argument = self.push(Thunk::Done(Head::Int(index)));
+                self.heap[id] = Thunk::Mapped { function, argument };
+                self.force_mapped(id, function, argument, depth)?
+            }
             Thunk::Mapped { function, argument } => {
-                if depth >= self.depth_limit {
-                    return Err(Error::Limit);
-                }
-                self.busy(id);
-                let func = self.force(function, depth + 1)?;
-                self.apply(func, argument, depth + 1)?
+                self.force_mapped(id, function, argument, depth)?
             }
             Thunk::Flake(node) => {
                 self.busy(id);
