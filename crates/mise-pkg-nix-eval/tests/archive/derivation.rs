@@ -90,3 +90,46 @@ fn constructing_metadata_demands_all_output_names_and_limits_expansion() {
     "#;
     assert_eq!(Nix2_36.evaluate_archive(expr, &source), Err(Error::Limit));
 }
+
+#[test]
+fn output_placeholders_are_plain_strings_only_in_archive_evaluation() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    // Synthetic vectors from Nix 2.36.0. This builtin accepts arbitrary
+    // string arguments even if they would be invalid as store object names.
+    for (name, token) in [
+        (
+            "out",
+            "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9",
+        ),
+        (
+            "dev",
+            "/02qcpld1y6xhs5gz9bchpxaw0xdhmsp5dv88lh25r2ss44kh8dxz",
+        ),
+        ("", "/171rf4jhx57xqz3p7swniwkig249cif71pa08p80mgaf0mqz5bmr"),
+        (
+            "x/y",
+            "/16imh4b5g2g1w16y1n282f9q1g8j1p0f2m8z78ank7nx1n1khd9k",
+        ),
+        ("λ", "/1s5jcwp1gwvypgiwmjd617vnbwbcflpp61yw3rjc7nwc5dkryyr6"),
+    ] {
+        for function in ["placeholder", "builtins.placeholder"] {
+            let expr = format!(r#"{function} "{name}""#);
+            assert_eq!(eval(&expr), Ok(Value::String(token.into())));
+            assert!(Nix2_36.evaluate(&expr).is_err());
+        }
+    }
+    for expr in [
+        r#"placeholder 1"#,
+        r#"placeholder { outPath = "dev"; }"#,
+        r#"placeholder ./lib"#,
+    ] {
+        assert!(matches!(eval(expr), Err(Error::Type(_))));
+    }
+    assert!(eval(r#"builtins.readFile (placeholder "out")"#).is_err());
+    assert_eq!(
+        eval(r#"placeholder (throw "forced")"#),
+        Err(Error::Throw("forced".into()))
+    );
+}

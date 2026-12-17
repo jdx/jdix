@@ -9,6 +9,26 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+/// Return the deferred output token for a context-free Nix string. This is
+/// plain text, never a path to resolve or evidence that the output exists.
+pub fn placeholder(name: &str) -> String {
+    let digest = Sha256::new_with_prefix(b"nix-output:")
+        .chain_update(name)
+        .finalize();
+    let mut token = String::from("/");
+    append_nix32(&mut token, &digest);
+    token
+}
+
+// Nix treats the digest as a little-endian integer, most significant digit first.
+pub(crate) fn append_nix32(result: &mut String, bytes: &[u8]) {
+    for bit in (0..bytes.len() * 8).step_by(5).rev() {
+        let byte = bit / 8;
+        let pair = u16::from_le_bytes([bytes[byte], bytes.get(byte + 1).copied().unwrap_or(0)]);
+        result.push(ALPHABET[((pair >> (bit % 8)) & 31) as usize] as char);
+    }
+}
+
 /// A recursive SHA-256 fixed output or source tree without self-references.
 /// Pass the hash of the uncompressed NAR and the full store paths it
 /// references, treated as a set. The caller must exclude self-referencing
@@ -117,17 +137,8 @@ fn finish(mut state: Sha256, name: &str, inner: [u8; 32]) -> Result<String, Erro
     for (i, byte) in state.finalize().into_iter().enumerate() {
         folded[i % 20] ^= byte;
     }
-    // Five little-endian bytes yield eight Nix32 digits. Emit the most
-    // significant digit of the most significant block first.
     let mut path = String::from(PREFIX);
-    for block in folded.rchunks_exact(5) {
-        let mut bytes = [0; 8];
-        bytes[..5].copy_from_slice(block);
-        let value = u64::from_le_bytes(bytes);
-        for i in (0..8).rev() {
-            path.push(ALPHABET[((value >> (i * 5)) & 31) as usize] as char);
-        }
-    }
+    append_nix32(&mut path, &folded);
     path.push('-');
     path.push_str(name);
     path_hash(&path).ok_or(Error::InvalidPath)?;

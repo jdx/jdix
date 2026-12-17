@@ -164,6 +164,8 @@ impl<'a> Eval<'a> {
                 "getAttr" => Primitive::GetAttr(None),
                 "listToAttrs" => Primitive::ListToAttrs,
                 #[cfg(feature = "verified-sources")]
+                "placeholder" if self.archive_source().is_some() => Primitive::Placeholder,
+                #[cfg(feature = "verified-sources")]
                 "pathExists" if self.archive_source().is_some() => Primitive::PathExists,
                 #[cfg(feature = "verified-sources")]
                 "readDir" if self.archive_source().is_some() => Primitive::ReadDir,

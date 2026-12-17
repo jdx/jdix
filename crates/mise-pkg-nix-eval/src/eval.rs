@@ -320,6 +320,10 @@ impl<'a> Eval<'a> {
             let mut globals = globals;
             if bundle.and_then(Bundle::archive_source).is_some() {
                 globals.insert(
+                    "placeholder",
+                    Thunk::Done(Head::Primitive(Primitive::Placeholder)),
+                );
+                globals.insert(
                     "__pathExists",
                     Thunk::Done(Head::Primitive(Primitive::PathExists)),
                 );

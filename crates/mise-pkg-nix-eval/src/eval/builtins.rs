@@ -51,6 +51,8 @@ pub(super) enum Primitive {
     Derivation,
     Import,
     #[cfg(feature = "verified-sources")]
+    Placeholder,
+    #[cfg(feature = "verified-sources")]
     PathExists,
     #[cfg(feature = "verified-sources")]
     ReadDir,
@@ -172,6 +174,16 @@ impl<'a> Eval<'a> {
             Primitive::IntersectAttrs(Some(keys)) => self.intersect_attrs(keys, arg, depth),
             Primitive::TypeOf => Ok(Head::String(self.kind(arg, depth)?.name().into())),
             Primitive::Is(expected) => Ok(Head::Bool(self.kind(arg, depth)? == expected)),
+            #[cfg(feature = "verified-sources")]
+            Primitive::Placeholder => {
+                let Head::String(name) = self.force(arg, depth)? else {
+                    return Err(Error::Type("string argument to placeholder"));
+                };
+                self.charge(128 + name.len())?;
+                Ok(Head::String(
+                    mise_pkg_store::identity::placeholder(&name).into(),
+                ))
+            }
             #[cfg(feature = "verified-sources")]
             Primitive::PathExists | Primitive::ReadDir => self.archive_query(op, arg, depth),
             Primitive::ReadFile => self.read_file(arg, depth),
