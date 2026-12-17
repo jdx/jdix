@@ -83,6 +83,10 @@ impl std::fmt::Display for NewerGlibc {
 
 impl std::error::Error for NewerGlibc {}
 
+pub(super) fn newer_glibc(required: (u32, u32)) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, NewerGlibc(required))
+}
+
 pub(super) fn requires_newer_glibc(err: &io::Error) -> bool {
     err.get_ref().is_some_and(|inner| inner.is::<NewerGlibc>())
 }
@@ -188,10 +192,7 @@ pub(super) fn verify_metadata(
         _ => return Err(invalid("unsupported bottle relocation inventory")),
     };
     if newer_glibc {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            NewerGlibc(required),
-        ));
+        return Err(self::newer_glibc(required));
     }
     Ok((
         Tab {

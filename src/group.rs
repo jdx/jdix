@@ -268,7 +268,7 @@ pub fn install(
                 local: Local::Nix(reports),
             })
         }
-        (Verified::Brew(plan), Pins::Brew(pins)) => {
+        (Verified::Brew(plan, manifests), Pins::Brew(pins)) => {
             let source = sources
                 .brew
                 .as_ref()
@@ -286,7 +286,16 @@ pub fn install(
                     source.index,
                     &lock.requests,
                     source.glibc,
-                    source.manifest,
+                    // The installer verifies the same plan again, in order,
+                    // from the manifests verification already obtained.
+                    {
+                        let mut manifests = manifests.into_iter();
+                        move |bottle| {
+                            manifests
+                                .next()
+                                .ok_or_else(|| missing_artifacts(Provider::Brew, &bottle.name))
+                        }
+                    },
                     |bottle| {
                         archives
                             .get(bottle.name.as_str())
@@ -421,7 +430,8 @@ fn compatible(
 
 enum Verified<'a> {
     Nix(Vec<catalog::Output<'a>>),
-    Brew(Vec<brew::Bottle>),
+    /// The plan and the manifests its verification used, in plan order.
+    Brew(Vec<brew::Bottle>, Vec<brew::PinnedManifest<'a>>),
     Conda,
 }
 
@@ -466,10 +476,16 @@ fn verify<'a>(sources: &Sources<'a>, lock: &GroupLock) -> Result<Verified<'a>, E
                 .brew
                 .as_ref()
                 .ok_or(Error::MissingSource(Provider::Brew))?;
+            // Keep the manifests, so installation never needs a second lookup.
+            let mut manifests = Vec::new();
             let plan = pins
-                .verify_linux_x86_64(source.index, &lock.requests, source.glibc, source.manifest)
+                .verify_linux_x86_64(source.index, &lock.requests, source.glibc, |bottle| {
+                    let manifest = (source.manifest)(bottle)?;
+                    manifests.push(manifest);
+                    Ok(manifest)
+                })
                 .map_err(Error::Brew)?;
-            Ok(Verified::Brew(plan))
+            Ok(Verified::Brew(plan, manifests))
         }
         Pins::Conda(pins) => {
             let source = sources

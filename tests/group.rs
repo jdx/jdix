@@ -786,3 +786,93 @@ fn nix_file_outputs_and_dangling_links_have_no_search_directories() {
     let (_parent, installed) = install(link_nar("missing"));
     assert_eq!(installed.environment, PackageEnvironment::default());
 }
+
+#[test]
+fn brew_install_reuses_the_manifests_it_verified() {
+    use std::cell::Cell;
+    const TAG: &str = "x86_64_linux";
+    // Not a bottle: installation stops after every manifest lookup.
+    let archive = b"not a bottle".to_vec();
+    let archive_sha256 = format!("{:x}", Sha256::digest(&archive));
+    let tab = json!({
+        "arch": "x86_64",
+        "runtime_dependencies": [],
+        "binary_relocation_files": [],
+        "linkage_files": [],
+        "changed_files": []
+    });
+    let manifest = serde_json::to_vec(&json!({
+        "annotations": {
+            "org.opencontainers.image.title": "zlib",
+            "org.opencontainers.image.version": "1.4",
+            "org.opencontainers.image.ref.name": "1.4"
+        },
+        "manifests": [{
+            "platform": {"os": "linux", "architecture": "amd64"},
+            "annotations": {
+                "org.opencontainers.image.ref.name": format!("1.4.{TAG}"),
+                "sh.brew.bottle.digest": archive_sha256,
+                "sh.brew.bottle.size": archive.len().to_string(),
+                "sh.brew.bottle.glibc.version": "2.39",
+                "sh.brew.bottle.cpu.variant": "core2",
+                "sh.brew.tab": tab.to_string()
+            }
+        }]
+    }))
+    .unwrap();
+    let manifest_sha256 = format!("{:x}", Sha256::digest(&manifest));
+    let formula = json!([{
+        "name": "zlib",
+        "versions": {"stable": "1.4"},
+        "revision": 0,
+        "disabled": false,
+        "post_install_defined": false,
+        "dependencies": [],
+        "uses_from_macos": [],
+        "aliases": [],
+        "bottle": {"stable": {"rebuild": 0, "files": {(TAG): {
+            "cellar": ":any",
+            "url": format!("https://ghcr.io/v2/homebrew/core/zlib/blobs/sha256:{archive_sha256}"),
+            "sha256": archive_sha256
+        }}}}
+    }]);
+    let index = mise_pkg_brew::Index::from_reader(formula.to_string().as_bytes()).unwrap();
+    let lookups = Cell::new(0);
+    let lookup = |_: &mise_pkg_brew::Bottle| {
+        lookups.set(lookups.get() + 1);
+        Ok(mise_pkg_brew::PinnedManifest {
+            sha256: &manifest_sha256,
+            bytes: &manifest,
+        })
+    };
+    let sources = Sources {
+        brew: Some(BrewSource {
+            index: &index,
+            glibc: (2, 39),
+            manifest: &lookup,
+        }),
+        ..Sources::default()
+    };
+    let policy = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Brew],
+    };
+    let (_, selection) = group::lock(&[request("zlib", "*")], &policy, None, &sources).unwrap();
+    let (_, lock) = selection.selected.unwrap();
+
+    struct Bottles<'a>(&'a [u8]);
+    impl Artifacts for Bottles<'_> {
+        fn brew(&mut self, _: &mise_pkg_brew::Bottle) -> io::Result<Box<dyn Read>> {
+            Ok(Box::new(Cursor::new(self.0.to_vec())))
+        }
+    }
+    let parent = private_dir();
+    let root = fresh_root(&parent.path().canonicalize().unwrap(), "r");
+    lookups.set(0);
+    assert!(matches!(
+        group::install(&lock, &sources, &mut Bottles(&archive), &root),
+        Err(Error::Brew(_))
+    ));
+    // One lookup per bottle, during verification. The installer reuses it.
+    assert_eq!(lookups.get(), 1);
+}
