@@ -34,9 +34,13 @@
 //! pre-relocated inputs of the same verified graph. Return values describe
 //! local builds only.
 //!
-//! This subset excludes structured attributes, dynamic inputs, multiple
-//! outputs, fixed and content-addressed outputs, custom sandbox requests and
-//! reference constraints such as `allowedReferences`. Outputs must be a regular
+//! [BuildGraph::execute_trusted_with_fetcher] realizes fixed-output
+//! derivations without running their builders: from a binary cache, or by
+//! downloading nixpkgs' `fetchurl` and `fetchzip` sources through a [Fetcher]
+//! and checking the pinned hash. Builds otherwise exclude structured
+//! attributes, dynamic inputs, multiple outputs, fixed and content-addressed
+//! outputs, custom sandbox requests and reference constraints such as
+//! `allowedReferences`. Outputs must be a regular
 //! file or directory. The byte scans cannot discover computed runtime references.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -51,8 +55,8 @@ mod sources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
 pub use derivation::{
-    BuildCache, BuildGraph, LocalObject, LockedFlake, LockedFlakeBundle, RelocatedBuildCache,
-    RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
+    BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
+    RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
 };
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FetchedSources, FlakeSources};
@@ -83,6 +87,8 @@ pub enum BuildError {
     Sandbox(#[from] SandboxError),
     #[error("private build I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("fixed-output derivation {drv}: {reason}")]
+    Fixed { drv: String, reason: String },
     #[error("binary cache: {0}")]
     Cache(#[from] mise_pkg_store::Error),
     #[error("fetching {url}: {source}")]
