@@ -19,6 +19,10 @@ def save(seconds, args):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
 
+    # The separate session lets a timeout kill the whole upload group.
+    # If the supervisor itself is killed with SIGKILL, containment relies
+    # on the hosted agent destroying the job VM on exit.
+    # https://buildkite.com/docs/agent/buildkite-hosted
     with subprocess.Popen(
         ["buildkite-agent", "cache", "save", *args], start_new_session=True
     ) as agent:
