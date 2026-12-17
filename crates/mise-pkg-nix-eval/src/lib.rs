@@ -39,8 +39,10 @@
 //! `builtins.match` and `__match` match a whole string using ASCII literal
 //! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
 //! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
-//! on individual atoms. Captures cannot be nested or repeated. Patterns
-//! are limited to 1024 bytes and the matching table shares the work budget.
+//! on individual atoms. An optional final `$` and captures containing
+//! nonempty, unescaped literal alternatives such as `(tar|gz)` are supported.
+//! Captures cannot be nested or repeated. Patterns are limited to 1024 bytes.
+//! The matching table and candidate comparisons share the work budget.
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.

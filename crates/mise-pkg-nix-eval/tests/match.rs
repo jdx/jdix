@@ -33,6 +33,16 @@ fn full_matches_and_greedy_captures() {
 fn match_rejects_unsupported_patterns_before_forcing_text() {
     for pattern in [
         "a|ab",
+        "(a|)",
+        "(|b)",
+        "(a||b)",
+        "(a|b)*",
+        "(a|b+)",
+        "(a|[b])",
+        "((a|b))",
+        "(a|b",
+        "a$b",
+        "a$$",
         "[a",
         "[]",
         "[^]",
@@ -129,4 +139,36 @@ fn bracket_sets_match_ascii_bytes_and_greedy_captures() {
     ] {
         assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
     }
+}
+
+#[test]
+fn ordered_literal_choices_and_final_anchors() {
+    // Cross-checked with Nix 2.36.0. Prefix greediness takes priority,
+    // then the first alternative that still lets the suffix match.
+    for source in [
+        r#"builtins.match "(.*)\\.(git|tar|zip|gz|bz|bz2)$" "pkg.tar.gz" == ["pkg.tar" "gz"]"#,
+        r#"builtins.match "(.*)\\.(tar|gz)$" "pkg.tar.gz.sig" == null"#,
+        r#"builtins.match "(.*)\\.(tar|gz)$" ".gz" == ["" "gz"]"#,
+        r#"builtins.match "(.*)(aa|a)$" "aaa" == ["aa" "a"]"#,
+        r#"builtins.match "(a|aa)(.*)$" "aaa" == ["a" "aa"]"#,
+        r#"builtins.match "(aa|a)(.*)$" "aaa" == ["aa" "a"]"#,
+        r#"builtins.match "(a|aa)(b|bb)" "aabb" == ["aa" "bb"]"#,
+        r#"__match "(a|b)$" "" == null"#,
+        r#"builtins.match "$" "" == []"#,
+        r#"builtins.match "([a|b])$" "|" == ["|"]"#,
+        r#"builtins.match "(a\\|b)\\$" "a|b$" == ["a|b"]"#,
+        r#"builtins.match "(x|y)$" "y\n" == null"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+#[test]
+fn choices_are_metered_even_in_a_single_capture() {
+    let pattern = format!("({}|b)$", "a".repeat(950));
+    let text = "a".repeat(10000);
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
+        Err(Error::Limit)
+    );
 }

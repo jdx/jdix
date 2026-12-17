@@ -109,9 +109,19 @@ fn enumerate_and_override_packages_offline() {
             "/nix/store/a6yq1vjmqhwy5vw11mn3mrh9crzg7jxf-fzf-0.74.3",
         ),
         (
+            "git",
+            "/nix/store/w1rqkj3sd9z542x1zv474rkh1186ysxm-git-2.55.0.drv",
+            "/nix/store/8yjpgadavqdwphcd2kw4dfvxmgdp5sb3-git-2.55.0",
+        ),
+        (
             "nodejs",
             "/nix/store/azflkcvc103gq1ddlc5if1r8qpd1xk6c-nodejs-24.19.0.drv",
             "/nix/store/lfaydgacdyngci7p60s8wwvgdm74fjkx-nodejs-24.19.0",
+        ),
+        (
+            "postgresql",
+            "/nix/store/pqbvifjgz5r7i29mdrbkawvzvr4l5lpf-postgresql-18.6.drv",
+            "/nix/store/h9aczmrkpcmm9z47648m5n9sg67vi5gw-postgresql-18.6",
         ),
         (
             "ripgrep",
