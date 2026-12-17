@@ -1,0 +1,368 @@
+//! Seatbelt isolation for macOS builds, through `sandbox-exec`.
+//!
+//! The profile denies everything by default, including network access, IPC,
+//! Mach services and every host file. On top of that it allows only what a
+//! dynamically linked macOS program needs to start, the staged inputs
+//! (read and execute), the private build directory (read, write and execute)
+//! and a few virtual devices. Unlike Linux, macOS has no supported static
+//! executables, so dyld and its shared cache stay readable. Nothing else
+//! from the host is, including `/bin/sh` and the libraries that Darwin
+//! derivations list in `__impureHostDeps`.
+
+use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
+use crate::{BuildError, BuildPlan};
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub(super) const LAUNCHER: &str = "/usr/bin/sandbox-exec";
+pub(super) const NAME: &str = "sandbox-exec";
+pub(super) const LAUNCH_ADVICE: &str = "";
+
+/// Applies the derivation environment inside the sandbox. dyld removes
+/// `DYLD_*` variables from SIP-protected programs such as `sandbox-exec`, and
+/// derivation variables must never configure the launcher anyway. They travel
+/// as arguments to this trampoline, which starts with an empty environment.
+const ENV: &str = "/usr/bin/env";
+
+/// Rules shared by every build and by [probe]. Later rules take precedence,
+/// so the process table stays hidden even though other sysctls are readable.
+const BASE: &str = r#"(version 1)
+(deny default)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target self))
+(allow sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.proc"))
+(allow file-read*
+  (literal "/")
+  (literal "/usr/lib/dyld")
+  (subpath "/System/Library/dyld")
+  (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
+  (literal "/dev/random")
+  (literal "/dev/urandom"))
+(allow file-read* file-write-data
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (subpath "/dev/fd"))
+"#;
+
+/// `sandbox-exec` prefixes its own diagnostics with its name. A failed
+/// `execvp` means the sandbox was applied and only the command could not run.
+fn setup_failure(success: bool, stderr: &str) -> Option<String> {
+    if success || !stderr.starts_with("sandbox-exec: ") || stderr.contains(": execvp() of ") {
+        return None;
+    }
+    Some(diagnostic(stderr, "sandbox-exec failed"))
+}
+
+pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
+    let program = "/usr/bin/true";
+    let profile = format!("{BASE}(allow process-exec file-read* (literal \"{program}\"))\n");
+    let output = match Command::new(LAUNCHER)
+        .env_clear()
+        .arg("-p")
+        .arg(profile)
+        .arg(program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => return launch_failure(error),
+    };
+    if output.status.success() {
+        return Ok(SandboxCheck::Verified);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match setup_failure(false, &stderr) {
+        Some(message) => Err(SandboxError::Setup {
+            message,
+            hint: SandboxHint::Unknown,
+        }),
+        None => Ok(SandboxCheck::Unverified),
+    }
+}
+
+/// Paths enter the profile only as `-D` parameters, never as profile text.
+struct Profile {
+    text: String,
+    params: Vec<OsString>,
+}
+
+impl Profile {
+    fn allow(&mut self, operations: &str, filter: &str, path: &Path) {
+        let name = format!("P{}", self.params.len());
+        let mut param = OsString::from(format!("{name}="));
+        param.push(path);
+        self.params.push(param);
+        self.text.push_str(&format!(
+            "(allow {operations} ({filter} (param \"{name}\")))\n"
+        ));
+    }
+}
+
+fn profile(plan: &BuildPlan) -> Profile {
+    let mut profile = Profile {
+        text: format!("{BASE}(allow process-exec file-read* (literal \"{ENV}\"))\n"),
+        params: Vec::new(),
+    };
+    for path in &plan.inputs {
+        profile.allow("process-exec file-read*", "subpath", path);
+    }
+    profile.allow(
+        "process-exec file-read* file-write*",
+        "subpath",
+        &plan.directory,
+    );
+    // Programs such as shells call getcwd, which needs to stat every ancestor
+    // of the build directory. Metadata never includes a directory's entries.
+    let ancestors: BTreeSet<_> = plan
+        .inputs
+        .iter()
+        .chain([&plan.directory])
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(|path| path.parent().is_some())
+        .collect();
+    for path in ancestors {
+        profile.allow("file-read-metadata", "literal", path);
+    }
+    profile
+}
+
+pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, BuildError> {
+    let program = builder.get_program();
+    let assignment =
+        |key: &std::ffi::OsStr| key.is_empty() || key.as_encoded_bytes().contains(&b'=');
+    // `env` reads leading NAME=VALUE arguments. The program must not look
+    // like one, and every name must end at the first `=`.
+    if assignment(program) || builder.get_envs().any(|(key, _)| assignment(key)) {
+        return Err(BuildError::Invalid(
+            "builder path or environment name for sandbox-exec".into(),
+        ));
+    }
+    let Profile { text, params } = profile(plan);
+    let mut sandbox = Command::new(LAUNCHER);
+    sandbox.env_clear().current_dir(plan.directory.join("work"));
+    for param in params {
+        sandbox.arg("-D").arg(param);
+    }
+    sandbox.arg("-p").arg(text).args([ENV, "-i", "--"]);
+    for (key, value) in builder.get_envs() {
+        if let Some(value) = value {
+            let mut assignment = key.to_owned();
+            assignment.push("=");
+            assignment.push(value);
+            sandbox.arg(assignment);
+        }
+    }
+    sandbox.arg(program).args(builder.get_args());
+    Ok(sandbox)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
+    /// copied platform binary at exec unless it is signed again, and an ad
+    /// hoc signature is part of the bytes, so the copy can move anywhere.
+    pub(crate) fn shell() -> Vec<u8> {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sh");
+        fs::copy("/bin/dash", &path).unwrap();
+        let status = Command::new("/usr/bin/codesign")
+            .env_clear()
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(&path)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "codesign failed");
+        fs::read(path).unwrap()
+    }
+
+    fn plan(store: &Path, script: &str) -> BuildPlan {
+        let tool = store.join("tool");
+        let directory = store.join("build");
+        let env = [
+            ("out", directory.join("out")),
+            ("tool", tool.clone()),
+            ("store", store.into()),
+            ("DYLD_FALLBACK_LIBRARY_PATH", "inside".into()),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_str().unwrap().to_owned()))
+        .into();
+        BuildPlan {
+            id: "fixture".into(),
+            isolated: true,
+            builder: tool.join("bin/sh"),
+            builder_sha256: None,
+            args: vec!["-eu".into(), "-c".into(), script.into()],
+            env,
+            inputs: vec![store.join("alias"), tool],
+            directory,
+        }
+    }
+
+    fn staged(store: &Path, script: &str) -> BuildPlan {
+        let tool = store.join("tool");
+        fs::create_dir_all(tool.join("bin")).unwrap();
+        fs::write(tool.join("bin/sh"), shell()).unwrap();
+        fs::set_permissions(tool.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(tool.join("data"), "staged\n").unwrap();
+        // A staged root may itself be a link into another staged root.
+        std::os::unix::fs::symlink("tool", store.join("alias")).unwrap();
+        plan(store, script)
+    }
+
+    #[test]
+    fn environment_and_paths_reach_only_the_inner_process() {
+        let plan = plan(Path::new("/private/store"), "");
+        let mut builder = Command::new(&plan.builder);
+        builder
+            .env_clear()
+            .env("DYLD_INSERT_LIBRARIES", "inside")
+            .args(["two words", "X=1"]);
+        let sandbox = plan.isolate(&builder).unwrap();
+        assert_eq!(sandbox.get_program(), LAUNCHER);
+        assert_eq!(sandbox.get_envs().count(), 0);
+        assert_eq!(
+            sandbox.get_current_dir(),
+            Some(Path::new("/private/store/build/work"))
+        );
+        let args: Vec<_> = sandbox.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(args.ends_with(&[
+            "/usr/bin/env",
+            "-i",
+            "--",
+            "DYLD_INSERT_LIBRARIES=inside",
+            "/private/store/tool/bin/sh",
+            "two words",
+            "X=1",
+        ]));
+        let text = args[args.iter().position(|a| *a == "-p").unwrap() + 1];
+        assert!(text.starts_with("(version 1)\n(deny default)\n"));
+        assert!(!text.contains("network") && !text.contains("/private/store"));
+        for param in [
+            "P0=/private/store/alias",
+            "P1=/private/store/tool",
+            "P2=/private/store/build",
+            "P3=/private",
+            "P4=/private/store",
+        ] {
+            assert!(args.windows(2).any(|a| a == ["-D", param]), "{param}");
+        }
+        assert!(text.contains("(allow process-exec file-read* (subpath (param \"P1\")))"));
+        assert!(
+            text.contains("(allow process-exec file-read* file-write* (subpath (param \"P2\")))")
+        );
+        assert!(text.contains("(allow file-read-metadata (literal (param \"P4\")))"));
+        assert_eq!(text.matches("(param ").count(), 5);
+
+        let mut named = Command::new(&plan.builder);
+        named.env("A=B", "x");
+        assert!(plan.isolate(&named).is_err());
+        assert!(plan.isolate(&Command::new("/private/a=b")).is_err());
+    }
+
+    #[test]
+    fn only_sandbox_exec_setup_failures_refuse_builds() {
+        assert_eq!(
+            setup_failure(false, "sandbox-exec: unbound variable: bogus\n"),
+            Some("sandbox-exec: unbound variable: bogus".into())
+        );
+        assert_eq!(
+            setup_failure(
+                false,
+                "sandbox-exec: execvp() of '/usr/bin/true' failed: Operation not permitted\n"
+            ),
+            None
+        );
+        assert_eq!(setup_failure(true, "sandbox-exec: noise"), None);
+        assert_eq!(setup_failure(false, "true: crashed"), None);
+        let error = SandboxError::Setup {
+            message: "sandbox-exec: sandbox_apply: Operation not permitted".into(),
+            hint: SandboxHint::Unknown,
+        };
+        assert_eq!(
+            BuildError::from(error).to_string(),
+            "sandbox-exec could not create the build sandbox: \
+             sandbox-exec: sandbox_apply: Operation not permitted"
+        );
+        assert!(
+            SandboxError::Launch(std::io::ErrorKind::NotFound.into())
+                .to_string()
+                .starts_with("could not launch /usr/bin/sandbox-exec for isolated build: ")
+        );
+    }
+
+    #[test]
+    fn host_sandbox_is_verified() {
+        assert_eq!(
+            super::super::check_sandbox().unwrap(),
+            SandboxCheck::Verified
+        );
+    }
+
+    /// The same guarantees as Bubblewrap: staged inputs are read-only, only
+    /// the build directory is writable, nothing else on the host is visible,
+    /// the environment is exactly the derivation's, and loader variables
+    /// reach the builder.
+    #[test]
+    fn builds_see_only_staged_inputs_and_write_only_their_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: PathBuf = tmp.path().canonicalize().unwrap();
+        fs::write(store.join("secret"), "unstaged\n").unwrap();
+        let plan = staged(
+            &store,
+            r#"
+            test "$DYLD_FALLBACK_LIBRARY_PATH" = inside
+            test -z "${USER+x}"
+            test "$HOME" = /homeless-shelter
+            test "$(pwd)" = "${out%/out}/work"
+            read -r line < "$tool/data"
+            test "$line" = staged
+            read -r line < "$store/alias/data"
+            test "$line" = staged
+            ! (printf x > "$tool/data") 2>/dev/null
+            ! (printf x > "$tool/new") 2>/dev/null
+            ! (read -r line < "$store/secret") 2>/dev/null
+            ! (printf x > "$store/escape") 2>/dev/null
+            ! (read -r line < /etc/hosts) 2>/dev/null
+            ! test -e /bin/sh
+            ! test -e /usr/bin/env
+            ! (/usr/bin/true) 2>/dev/null
+            printf scratch > scratch
+            "$tool/bin/sh" -c 'printf "%s\n" "$0" > "$out"' built
+            "#,
+        );
+        let out = plan.output_path();
+        let built = plan.execute_trusted().unwrap();
+        assert_eq!(built.path, out);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "built\n");
+        assert_eq!(
+            fs::read_to_string(store.join("tool/data")).unwrap(),
+            "staged\n"
+        );
+        assert!(!store.join("tool/new").exists() && !store.join("escape").exists());
+    }
+
+    #[test]
+    fn failed_builds_report_the_builder_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: PathBuf = tmp.path().canonicalize().unwrap();
+        let plan = staged(&store, "exit 7");
+        let directory = plan.directory.clone();
+        assert!(matches!(
+            plan.execute_trusted(),
+            Err(BuildError::Failed(status)) if status.code() == Some(7)
+        ));
+        assert!(!directory.exists());
+    }
+}

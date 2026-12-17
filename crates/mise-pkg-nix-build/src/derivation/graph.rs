@@ -12,7 +12,7 @@ pub struct BuildCache {
     digests: BTreeMap<String, [u8; 32]>,
 }
 
-/// A dependency-ordered Linux build. Only the selected root's uncached
+/// A dependency-ordered Linux or macOS build. Only the selected root's uncached
 /// derivations belong in the document. Provide pre-relocated leaves separately.
 pub struct BuildGraph {
     store: PathBuf,
@@ -44,8 +44,10 @@ impl BuildGraph {
         store: &Path,
         staged: &[StagedInput],
     ) -> Result<Self, BuildError> {
-        if !cfg!(target_os = "linux") {
-            return Err(Unsupported("graph builds require Linux Bubblewrap".into()));
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(Unsupported(
+                "graph builds require Linux Bubblewrap or macOS sandbox-exec".into(),
+            ));
         }
         let doc: Document = serde_json::from_slice(json)?;
         if doc.version != 4 {
@@ -143,7 +145,8 @@ impl BuildGraph {
         self.nodes.iter().map(|node| node.name.as_str())
     }
 
-    /// Run trusted builders sequentially under Bubblewrap. Keep the private
+    /// Run trusted builders sequentially under the host sandbox: Bubblewrap on
+    /// Linux, `sandbox-exec` on macOS. Keep the private
     /// store and all staged closures immutable and exclusively held throughout.
     /// Revalidate cached outputs before any consumer sees them. A failed node
     /// stops execution and successful dependencies remain available for retry.
@@ -212,5 +215,5 @@ impl BuildGraph {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;

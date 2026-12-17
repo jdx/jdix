@@ -45,7 +45,7 @@ impl LockedFlakeBundle<'_> {
 }
 
 impl BuildPlan {
-    /// Plan a pinned Linux package with [mise_pkg_nix_eval::plan_locked_package_bundle].
+    /// Plan a pinned Linux or macOS package with [mise_pkg_nix_eval::plan_locked_package_bundle].
     /// Imports read only the authenticated source map. No source is mounted.
     /// The trust, isolation and immutability requirements of
     /// [Self::from_locked_flake] apply through [Self::execute_trusted].
@@ -54,8 +54,10 @@ impl BuildPlan {
         store: &Path,
         builder: &StagedBuilder<'_>,
     ) -> Result<Self, BuildError> {
-        if !cfg!(target_os = "linux") {
-            return Err(Unsupported("native builds require Linux Bubblewrap".into()));
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(Unsupported(
+                "native builds require Linux Bubblewrap or macOS sandbox-exec".into(),
+            ));
         }
         if flake.lock.len() > 16 * 1024 {
             return Err(Invalid("flake lock exceeds 16 KiB".into()));
@@ -66,7 +68,11 @@ impl BuildPlan {
             return Err(Invalid("flake bundle or lock digest mismatch".into()));
         }
         let identity = NativeIdentity {
-            policy: "mise-pkg-native-bundle-bwrap-v1",
+            policy: if cfg!(target_os = "macos") {
+                "mise-pkg-native-bundle-seatbelt-v1"
+            } else {
+                "mise-pkg-native-bundle-bwrap-v1"
+            },
             source_sha256: flake.sources_sha256,
             lock_sha256: flake.lock_sha256,
             package: flake.package,

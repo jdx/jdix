@@ -1,4 +1,4 @@
-use super::{EXE, Fixture, LOCK};
+use super::{EXE, Fixture, LOCK, host_system, trusted_shell};
 use mise_pkg_nix_build::{BuildError, BuildPlan, LockedFlakeBundle, StagedBuilder};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -10,8 +10,7 @@ fn sources() -> Sources {
     BTreeMap::from([
         (
             "flake.nix".into(),
-            include_str!("../fixtures/native-bundle/flake.nix")
-                .replace("x86_64-linux", &format!("{}-linux", std::env::consts::ARCH)),
+            host_system(include_str!("../fixtures/native-bundle/flake.nix")),
         ),
         (
             "package.nix".into(),
@@ -129,10 +128,12 @@ fn authenticated_sources_cannot_grant_builder_or_import_access() {
 }
 
 #[test]
-#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"
+)]
 fn two_file_build_requires_the_original_import_pin() {
-    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
-    let f = Fixture::new(&shell);
+    let f = Fixture::new(&trusted_shell());
     let mut files = sources();
     let original = pinned(&files);
     let pin = original.sources_sha256;
