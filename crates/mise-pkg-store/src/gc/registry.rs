@@ -1,0 +1,454 @@
+use super::{Error, Graph, Inventory, Object, Plan, Root, RootKind, decide, validate};
+use crate::{
+    metadata,
+    store::{self, StoreLock},
+};
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, fsync, open, renameat_with};
+use rustix::io::Errno;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+const DIRECTORY: &str = ".mise-pkg-roots-v1";
+const PENDING: &str = ".pending-";
+const RANDOM_LEN: usize = 16;
+const MAX_RECORD: u64 = 512;
+
+fn invalid(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+// A pre-rename file sync cannot persist the directory entry. On macOS
+// fsync alone does not ask the device to flush its volatile write cache.
+fn sync_directory(dir: &File) -> io::Result<()> {
+    fsync(dir)?;
+    #[cfg(target_os = "macos")]
+    rustix::fs::fcntl_fullfsync(dir)?;
+    Ok(())
+}
+
+// A cache key can identify only one name in a complete inventory. Compare
+// directory entries byte-for-byte even on case-insensitive filesystems.
+// Return absent names so callers can recognize later publication races.
+fn missing_names<'a>(
+    store: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> io::Result<HashSet<&'a str>> {
+    let mut expected = HashMap::new();
+    for name in names {
+        let (key, _) = name
+            .split_once('-')
+            .ok_or_else(|| invalid("invalid store name"))?;
+        if expected
+            .insert(key, (name, false))
+            .is_some_and(|(old, _)| old != name)
+        {
+            return Err(invalid(Error::Ambiguous(name.to_owned())));
+        }
+    }
+    for entry in fs::read_dir(store)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(name) = filename.to_str() else {
+            continue;
+        };
+        let Some((key, _)) = name.split_once('-') else {
+            continue;
+        };
+        if let Some((wanted, found)) = expected.get_mut(key) {
+            if *wanted != name {
+                return Err(invalid(Error::Ambiguous(name.to_owned())));
+            }
+            let kind = entry.file_type()?;
+            if !kind.is_file() && !kind.is_dir() {
+                return Err(invalid("unexpected store object type"));
+            }
+            *found = true;
+        }
+    }
+    Ok(expected
+        .into_values()
+        .filter_map(|(name, found)| (!found).then_some(name))
+        .collect())
+}
+
+// The shared store lock held by installers excludes concurrent initialization.
+fn open_registry(store: &Path) -> io::Result<Option<File>> {
+    match store::open_private(&store.join(DIRECTORY)) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// Scan once before any dependency can be accepted or published. Published
+// objects are never replaced, so only initially missing names can race.
+pub(crate) fn preflight<'a>(
+    store: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> io::Result<HashSet<&'a str>> {
+    let Some(directory) = open_registry(store)? else {
+        return Ok(HashSet::new());
+    };
+    let _guard = StoreLock::shared(directory)?;
+    missing_names(store, names)
+}
+
+pub(crate) fn check_reuse(store: &Path, name: &str) -> io::Result<()> {
+    if !preflight(store, [name])?.is_empty() {
+        return Err(invalid("installed name differs from signed name"));
+    }
+    Ok(())
+}
+
+// Only opted-in stores need to serialize the name check and rename.
+pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<StoreLock>> {
+    let Some(directory) = open_registry(store)? else {
+        return Ok(None);
+    };
+    let guard = StoreLock::exclusive(directory)?;
+    missing_names(store, [name])?;
+    Ok(Some(guard))
+}
+
+/// Persistent, additive roots in a dedicated private [crate::Client::install]
+/// store. Use a stable path under trusted parents and cooperating writers.
+/// There is no root retirement or object removal. The registry does not
+/// discover old installations or track use after a cache install returns.
+/// A durable root commits to the signed metadata of the root object. Callers
+/// still authenticate the full transitive inventory for every snapshot.
+/// In an initialized store, publication checks the new name against existing
+/// cache keys under the same lock used to register durable roots.
+pub struct Registry {
+    store: PathBuf,
+}
+
+/// Keep this guard alive from before using an object through publication of
+/// its receipt. Each holder has an independent shared lock. Process exit or
+/// dropping the last guard ends protection without removing the record.
+#[must_use]
+pub struct Lease<'a> {
+    registry: &'a Registry,
+    object: &'a Object,
+    _guard: StoreLock,
+}
+
+impl Lease<'_> {
+    /// Verify the installed root and persist its receipt before publishing the
+    /// relocated installation. If publication subsequently fails, the extra
+    /// receipt conservatively retains the tree.
+    pub fn record_receipt(&self) -> io::Result<()> {
+        self.registry.register(self.object, RootKind::Receipt)?;
+        Ok(())
+    }
+}
+
+impl Registry {
+    /// Bootstrap under a trusted, stable, already durable parent directory.
+    /// Only the final store directory may be absent. Retry interrupted
+    /// initialization without replacing records. Reserved staging directories are
+    /// left for installer recovery and prevent a plan until then.
+    /// Supply existing installations as external roots until reconciled.
+    /// Use [Self::open] on restart so a missing registry never looks empty.
+    /// Returns WouldBlock if another operation is using the store. Refuses
+    /// unknown entries and ambiguous cache keys before enabling the registry.
+    pub fn initialize(store: &Path) -> io::Result<Self> {
+        let store = std::path::absolute(store.components().as_path())?;
+        let parent = store
+            .parent()
+            .ok_or_else(|| invalid("missing store parent"))?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let parent = File::from(open(parent, flags, Mode::empty())?);
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&store)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        let dir = StoreLock::try_exclusive(store::open_private(&store)?)?;
+        // A legacy store can contain two independent names with the same
+        // cache key. Do not activate rules that would disable warm reuse.
+        let mut keys = BTreeSet::new();
+        let mut initialized = false;
+        for entry in fs::read_dir(&store)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if !kind.is_file() && !kind.is_dir() {
+                return Err(invalid(Error::Incomplete));
+            }
+            let name = entry.file_name();
+            if name == DIRECTORY {
+                store::open_private(&entry.path())?;
+                initialized = true;
+                continue;
+            }
+            if kind.is_dir() && store::is_stage_name(&name) {
+                continue;
+            }
+            let name = name.to_str().ok_or_else(|| invalid(Error::Incomplete))?;
+            let path = format!("{}{name}", metadata::PREFIX);
+            let key = metadata::path_hash(&path).ok_or_else(|| invalid(Error::Incomplete))?;
+            if !keys.insert(key.to_owned()) {
+                return Err(invalid(Error::Ambiguous(path)));
+            }
+        }
+        // Persist the name of the store before exposing the registry.
+        // Repeat on retry even if an interrupted mkdir left a directory.
+        sync_directory(&parent)?;
+        if !initialized {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(store.join(DIRECTORY))?;
+        }
+        sync_directory(&dir.0)?;
+        Ok(Self { store })
+    }
+
+    /// Open an existing registry without creating or cleaning anything.
+    pub fn open(store: &Path) -> io::Result<Self> {
+        let store = std::path::absolute(store.components().as_path())?;
+        store::open_private(&store)?;
+        store::open_private(&store.join(DIRECTORY))?;
+        Ok(Self { store })
+    }
+
+    /// Lease a verified identity before installation or use. A live lease
+    /// for a still-missing object prevents a complete plan.
+    pub fn lease<'a>(&'a self, object: &'a Object) -> io::Result<Lease<'a>> {
+        Ok(Lease {
+            registry: self,
+            object,
+            _guard: self.register(object, RootKind::Lease)?,
+        })
+    }
+
+    /// Permanently retain an authenticated offline pin and its dependencies.
+    /// The root must match the installed tree and every direct reference
+    /// must be installed under its exact signed name.
+    pub fn pin(&self, object: &Object) -> io::Result<()> {
+        self.register(object, RootKind::Pin)?;
+        Ok(())
+    }
+
+    fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
+        let activity = StoreLock::shared(store::open_private(&self.store)?)?;
+        let directory = self.store.join(DIRECTORY);
+        let dir = store::open_private(&directory)?;
+        let (name, record) = encode(kind, object)?;
+        let path = directory.join(name);
+        // Durable roles share a cache key. Serialize the check of the other
+        // role and publication so conflicting concurrent writers cannot both
+        // commit. A lease, in contrast, may expire without a durable root.
+        let other = match kind {
+            RootKind::Receipt => Some(RootKind::Pin),
+            RootKind::Pin => Some(RootKind::Receipt),
+            RootKind::Lease => None,
+        };
+        let dir = if let Some(other) = other {
+            let guard = StoreLock::exclusive(dir)?;
+            // A link-free NAR can still declare dependencies. Check those
+            // names too before permanently binding the signed edges.
+            let names = std::iter::once(&object.store_path)
+                .chain(&object.references)
+                .map(|path| &path[metadata::PREFIX.len()..]);
+            if !missing_names(&self.store, names)?.is_empty() {
+                return Err(invalid("root or direct reference is not installed"));
+            }
+            store::verify_inventory_object(&self.store, object)?;
+            // A concurrent installer can have renamed the tree but not
+            // yet flushed the store. Persist its name before the record.
+            sync_directory(&activity.0)?;
+            let (name, expected) = encode(other, object)?;
+            match read_record(&directory.join(name)) {
+                Ok((_, text)) if text == expected => {}
+                Ok(_) => return Err(invalid("conflicting durable root")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            guard
+        } else {
+            StoreLock::shared(dir)?
+        };
+        let mut pending = tempfile::Builder::new()
+            .prefix(PENDING)
+            .rand_bytes(RANDOM_LEN)
+            .tempfile_in(&directory)?;
+        pending.write_all(record.as_bytes())?;
+        pending.as_file().sync_all()?;
+        // Never replace a record. Other processes may hold leases on its inode.
+        // A link/unlink fallback could leave two names after a crash, which
+        // would violate the single-link check on every subsequent read.
+        let file = match renameat_with(CWD, pending.path(), CWD, &path, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+                pending.disable_cleanup(true);
+                pending.into_file()
+            }
+            Err(Errno::EXIST) => {
+                let (file, existing) = read_record(&path)?;
+                if existing != record {
+                    return Err(invalid("conflicting root record"));
+                }
+                file
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let guard = StoreLock::shared(file)?;
+        sync_directory(&dir.0)?;
+        Ok(guard)
+    }
+
+    /// Dry run against caller-authenticated entries and all external roots.
+    /// The caller must still attest completeness and discard uncertain grace
+    /// history, including when a lease could have come and gone between scans.
+    /// Returns WouldBlock during an install or root registration. Unknown
+    /// files, unfinished object stages and inconsistent evidence fail closed.
+    /// This validates the regular store layout, not verbatim build inputs.
+    pub fn plan<'a>(
+        &self,
+        inventory: &Inventory<'a>,
+        now: u64,
+        grace: u64,
+    ) -> io::Result<Plan<'a>> {
+        if !inventory.complete {
+            return Err(invalid(Error::Incomplete));
+        }
+        // New leases cannot start under this lock. Concurrent drops can
+        // only over-retain objects until the next snapshot.
+        let _activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
+        let graph = validate(inventory.entries, now).map_err(invalid)?;
+        let mut missing: BTreeSet<_> = graph.keys().copied().collect();
+        for entry in fs::read_dir(&self.store)? {
+            let name = entry?.file_name();
+            if name == DIRECTORY {
+                continue;
+            }
+            let name = name.to_str().ok_or_else(|| invalid(Error::Incomplete))?;
+            if !missing.remove(format!("{}{name}", metadata::PREFIX).as_str()) {
+                return Err(invalid(Error::Incomplete));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(invalid(Error::Incomplete));
+        }
+        let mut roots = inventory.roots.to_vec();
+        self.read_roots(&graph, &mut roots)?;
+        for entry in inventory.entries {
+            store::verify_inventory_object(&self.store, entry.object)?;
+        }
+        decide(graph, &roots, now, grace).map_err(invalid)
+    }
+
+    fn read_roots<'a>(&self, graph: &Graph<'a>, roots: &mut Vec<Root<'a>>) -> io::Result<()> {
+        let directory = self.store.join(DIRECTORY);
+        store::open_private(&directory)?;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            let pending = bytes
+                .strip_prefix(PENDING.as_bytes())
+                .is_some_and(|suffix| {
+                    suffix.len() == RANDOM_LEN && suffix.iter().all(u8::is_ascii_alphanumeric)
+                });
+            if !entry.file_type()?.is_file() {
+                return Err(invalid("unexpected root registry entry"));
+            }
+            let (file, record) = read_record(&entry.path())?;
+            if pending {
+                // An interrupted write cannot commit a root. Only private,
+                // regular staging files are eligible for this exception.
+                continue;
+            }
+            let mut fields = record.split('\n');
+            let kind = match fields.next() {
+                Some("lease") => RootKind::Lease,
+                Some("receipt") => RootKind::Receipt,
+                Some("pin") => RootKind::Pin,
+                _ => return Err(invalid("unknown root kind")),
+            };
+            let path = fields.next().unwrap_or_default();
+            if kind == RootKind::Lease {
+                if name != lease_name(&record).as_str() {
+                    return Err(invalid("invalid lease record"));
+                }
+                match StoreLock::try_exclusive(file) {
+                    Ok(_idle) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let object = graph
+                .get(path)
+                .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
+                .object;
+            let (expected_name, expected) = encode(kind, object)?;
+            if name != expected_name.as_str() || record != expected {
+                return Err(invalid("registered root disagrees with signed metadata"));
+            }
+            roots.push(Root {
+                kind,
+                store_path: &object.store_path,
+                nar_hash: &object.nar_hash,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
+    let path = &object.store_path;
+    let hash = &object.nar_hash;
+    let key = metadata::path_hash(path).ok_or_else(|| invalid("invalid root path"))?;
+    if !hash.strip_prefix("sha256:").is_some_and(metadata::digest)
+        || !(1..=1 << 30).contains(&object.nar_size)
+        || object.references.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(invalid("invalid root metadata"));
+    }
+
+    // NAR bytes alone do not commit to declared references. Bind the signed
+    // size and ordered reference list too, without storing unbounded lists.
+    let mut digest = Sha256::new_with_prefix(object.nar_size.to_be_bytes());
+    for reference in &object.references {
+        if metadata::path_hash(reference).is_none() {
+            return Err(invalid("invalid root reference"));
+        }
+        digest.update(reference.as_bytes());
+        digest.update([0]);
+    }
+    let tag = match kind {
+        RootKind::Receipt => "receipt",
+        RootKind::Pin => "pin",
+        RootKind::Lease => "lease",
+    };
+    let record = format!("{tag}\n{path}\n{hash}\n{:x}\n", digest.finalize());
+    let name = if kind == RootKind::Lease {
+        lease_name(&record)
+    } else {
+        format!("{tag}-{key}")
+    };
+    Ok((name, record))
+}
+
+fn lease_name(record: &str) -> String {
+    format!("lease-{:x}", Sha256::digest(record.as_bytes()))
+}
+
+fn read_record(path: &Path) -> io::Result<(File, String)> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = File::from(open(path, flags, Mode::empty())?);
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+        || meta.len() > MAX_RECORD
+    {
+        return Err(invalid("unsafe root record"));
+    }
+    let mut text = String::new();
+    (&file).take(MAX_RECORD + 1).read_to_string(&mut text)?;
+    Ok((file, text))
+}
