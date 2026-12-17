@@ -1,6 +1,11 @@
+#[path = "tool.rs"]
+mod tool;
+
 use super::{SYSTEM, base64, fresh_root, nar_tokens, private_dir, signed_cache};
 use mise_pkg::group::{Error, Local};
-use mise_pkg::nix::nixpkgs::{LargeSource, Output, install_group, select, select_locked};
+use mise_pkg::nix::nixpkgs::{
+    LargeSource, Output, SelectError, install_group, select, select_library, select_library_locked,
+};
 use mise_pkg::nix::{Client, InstallError};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -20,6 +25,10 @@ const SOURCE: &str = r#"{ system, ... }: {
 // Each fixture has at most one file below each top-level directory.
 // Entries are supplied in NAR order.
 fn directory(entries: &[(&str, &str)]) -> Vec<u8> {
+    directory_with_mode(entries, false)
+}
+
+fn directory_with_mode(entries: &[(&str, &str)], executable: bool) -> Vec<u8> {
     let mut tokens = vec!["nix-archive-1", "(", "type", "directory"];
     for &(path, contents) in entries {
         let mut depth = 0;
@@ -30,7 +39,11 @@ fn directory(entries: &[(&str, &str)]) -> Vec<u8> {
             tokens.extend(["entry", "(", "name", component, "node", "("]);
             depth += 1;
         }
-        tokens.extend(["type", "regular", "contents", contents]);
+        tokens.extend(["type", "regular"]);
+        if executable {
+            tokens.extend(["executable", ""]);
+        }
+        tokens.extend(["contents", contents]);
         tokens.extend(std::iter::repeat_n(")", 2 * depth));
     }
     tokens.push(")");
@@ -41,10 +54,117 @@ fn outputs(system: &str, module: &str) -> [Output; 2] {
     let nar = directory(&[("default.nix", module)]);
     let pin = format!("sha256-{}", base64(&Sha256::digest(&nar)));
     let source = LargeSource::verify(&nar, &pin).unwrap();
-    ["dev", "out"].map(|name| {
-        let output = select(&source, system, "demo", name).unwrap();
-        select_locked(&source, system, "demo", name, output.record()).unwrap()
-    })
+    let selected = select_library(&source, system, "demo").unwrap();
+    let records: Vec<_> = selected.iter().map(|o| o.record().clone()).collect();
+    select_library_locked(&source, system, "demo", &records)
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+#[test]
+fn library_replay_requires_exact_intrinsic_outputs_in_discovery_order() {
+    let nar = directory(&[("default.nix", SOURCE)]);
+    let pin = format!("sha256-{}", base64(&Sha256::digest(&nar)));
+    let source = LargeSource::verify(&nar, &pin).unwrap();
+    let [dev, out] = ["dev", "out"].map(|name| {
+        select(&source, SYSTEM, "demo", name)
+            .unwrap()
+            .record()
+            .clone()
+    });
+    let replay = |lock: &[_]| select_library_locked(&source, SYSTEM, "demo", lock);
+    let lock = [dev.clone(), out.clone()];
+    replay(&lock).unwrap();
+    for bad in [
+        &lock[..0],
+        &lock[..1],
+        &lock[1..],
+        &[out.clone(), dev.clone()],
+        &[dev.clone(), out.clone(), out.clone()],
+    ] {
+        assert!(matches!(replay(bad), Err(SelectError::LockMismatch)));
+    }
+    for i in 0..2 {
+        let mut bad = lock.clone();
+        bad[i].store_path.push('x');
+        assert!(matches!(replay(&bad), Err(SelectError::LockMismatch)));
+    }
+    let other = directory(&[("default.nix", &format!("{SOURCE}\n"))]);
+    let pin = format!("sha256-{}", base64(&Sha256::digest(&other)));
+    let changed = LargeSource::verify(&other, &pin).unwrap();
+    assert!(matches!(
+        select_library_locked(&changed, SYSTEM, "demo", &lock),
+        Err(SelectError::LockMismatch)
+    ));
+}
+
+#[test]
+fn only_an_absent_development_output_permits_out_alone() {
+    let module = r#"{ system, ... }:
+      let mk = outputs: derivation {
+        inherit system outputs; name = "lib"; builder = "/never-run";
+      } // { version = "edge"; };
+      single = mk [ "out" ];
+      split = mk [ "out" "dev" ];
+      in {
+        demo = single // { dev = throw "passthrough"; meta.mainProgram = throw "unused"; };
+        forged = split // { dev = single.out; };
+        invalid = split // { version = null; };
+        missing = mk [ "dev" ];
+        rejected = split // { out = single.out; version = throw "unused version"; };
+        rejectedTool = single // { out = split.out; meta.mainProgram = throw "unused name"; };
+        broken = split // { dev = throw "bad dev"; };
+        badVersion = single // { version = throw "bad version"; };
+      }"#;
+    let nar = directory(&[("default.nix", module)]);
+    let pin = format!("sha256-{}", base64(&Sha256::digest(&nar)));
+    let source = LargeSource::verify(&nar, &pin).unwrap();
+    let out = select(&source, SYSTEM, "demo", "out").unwrap();
+    let lock = std::slice::from_ref(out.record());
+    let selected = select_library_locked(&source, SYSTEM, "demo", lock).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].record(), out.record());
+    assert!(matches!(
+        select(&source, SYSTEM, "rejected", "out"),
+        Err(SelectError::InvalidOutput)
+    ));
+    assert!(matches!(
+        mise_pkg::nix::nixpkgs::select_tool(&source, SYSTEM, "rejectedTool"),
+        Err(SelectError::InvalidOutput)
+    ));
+    for attr in ["forged", "invalid", "missing", "rejected"] {
+        assert!(
+            matches!(
+                select_library(&source, SYSTEM, attr),
+                Err(SelectError::InvalidOutput)
+            ),
+            "{attr}"
+        );
+        assert!(
+            matches!(
+                select_library_locked(&source, SYSTEM, attr, lock),
+                Err(SelectError::InvalidOutput)
+            ),
+            "{attr}"
+        );
+    }
+    for attr in ["broken", "badVersion"] {
+        assert!(
+            matches!(
+                select_library(&source, SYSTEM, attr),
+                Err(SelectError::Evaluation(_))
+            ),
+            "{attr}"
+        );
+        assert!(
+            matches!(
+                select_library_locked(&source, SYSTEM, attr, lock),
+                Err(SelectError::Evaluation(_))
+            ),
+            "{attr}"
+        );
+    }
 }
 
 // The cache publishes read-only trees. Restore owner permissions for cleanup.

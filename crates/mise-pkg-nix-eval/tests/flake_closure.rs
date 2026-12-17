@@ -180,6 +180,80 @@ fn darwin_sandbox_metadata_matches_nix_2_36() {
 }
 
 #[test]
+fn copying_a_flake_root_keeps_its_store_basename_and_its_verified_contents() {
+    // Nix 2.36.0, offline derivation show on this three-file flake.
+    let flake = r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = derivation {
+      name = "root-copy";
+      system = "x86_64-linux";
+      builder = "/never";
+      original = self.outPath;
+      lexical = toString ./.;
+      src = ./.;
+      interpolated = "${./.}";
+      message = builtins.readFile "${./.}/data";
+      fromOriginal = import ./where.nix;
+      fromCopy = import "${./.}/where.nix";
+      repeated = builtins.path { path = "${./.}"; };
+      explicit = builtins.path { path = "${./.}"; name = "named"; };
+    };
+  };
+}
+"#;
+    let files = archive(&[
+        ("flake.nix", flake),
+        ("data", "example"),
+        ("where.nix", "toString ./.\n"),
+    ]);
+    let root = LargeSource::verify(&files.nar, &files.hash).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let plan = flake_closure(&lock, &root, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let original = "/nix/store/r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source";
+    let copied =
+        "/nix/store/inqnss4366g60248fskvzqkh9y11jl9b-r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source";
+    assert_eq!(
+        plan.drv_path,
+        "/nix/store/dyj526zk07izybfk57p58mgl4jsc0b8p-root-copy.drv"
+    );
+    let env = &plan.derivations[&plan.drv_path].json["env"];
+    assert_eq!(env["original"], original);
+    assert_eq!(env["lexical"], original);
+    assert_eq!(env["src"], copied);
+    assert_eq!(env["interpolated"], copied);
+    assert_eq!(env["message"], "example");
+    assert_eq!(env["fromOriginal"], original);
+    assert_eq!(env["fromCopy"], copied);
+    assert_eq!(
+        env["explicit"],
+        "/nix/store/s94s63fhvpnkn9rrrkg7y6q7i2m0rci6-named"
+    );
+    assert_eq!(
+        env["repeated"],
+        "/nix/store/bjnvyz914lfyfi76y0fc0ccsmhvp0imh-inqnss4366g60248fskvzqkh9y11jl9b-r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source"
+    );
+    assert!(plan.sources.contains(copied) && plan.sources.contains(original));
+}
+
+#[test]
+fn a_copied_root_cannot_authorize_other_names_or_parent_components() {
+    let lock = lock(json!({}), json!({}));
+    for expr in [
+        r#"builtins.unsafeDiscardStringContext "${./.}/flake.nix""#,
+        r#""${./.}/../flake.nix""#,
+        r#""${./.}suffix/flake.nix""#,
+        r#""${./.}${self.outPath}/flake.nix""#,
+    ] {
+        let flake = r#"{ outputs = { self }: { packages.x86_64-linux.default = derivation {
+            name = "no-read"; system = "x86_64-linux"; builder = "/never";
+            value = builtins.readFile (EXPR);
+        }; }; }"#
+            .replace("EXPR", expr);
+        assert!(closure(&flake, &lock, &[], "default").is_err(), "{expr}");
+    }
+}
+
+#[test]
 fn closure_exports_only_referenced_filtered_nars() {
     let flake = r#"{
       outputs = { self }: let
@@ -363,9 +437,9 @@ fn exposes_locked_source_metadata_like_call_flake() {
 fn follows_and_source_only_inputs() {
     let pkgs = nixpkgs();
     let tool = archive(&[(
-        "flake.nix",
+        "flakes/tool/flake.nix",
         r#"{
-              inputs.nixpkgs.url = "github:example/other";
+              inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
               outputs = { self, nixpkgs }: {
                 packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.hello;
               };
@@ -383,6 +457,8 @@ fn follows_and_source_only_inputs() {
         "tool": github("tool", &tool.hash),
         "data": github("data", &data.hash),
     });
+    nodes["tool"]["original"]["dir"] = json!("flakes/tool");
+    nodes["tool"]["locked"]["dir"] = json!("flakes/tool");
     nodes["tool"]["inputs"] = json!({ "nixpkgs": ["nixpkgs"] });
     nodes["data"]["flake"] = json!(false);
     let lock = lock(
@@ -391,7 +467,7 @@ fn follows_and_source_only_inputs() {
     );
     let flake = r#"{
       inputs.nixpkgs.url = "github:example/pkgs";
-      inputs.tool.url = "github:example/tool";
+      inputs.tool.url = "github:example/tool?dir=flakes/tool";
       inputs.tool.inputs.nixpkgs.follows = "nixpkgs";
       inputs.data = { url = "github:example/data"; flake = false; };
       outputs = { self, nixpkgs, tool, data }: {

@@ -136,11 +136,12 @@ fn large_import_is_scoped_to_one_verified_closure_module() {
 
 #[test]
 fn reading_an_imported_file_still_pays_for_all_text() {
-    let large = format!(r#"{{ x = "ok"; }}{}"#, " ".repeat(6 << 20));
+    let large = format!(r#"{{ x = "ok"; }}{}"#, " ".repeat(7 << 20));
     let files = [("x", large.as_bytes())];
     assert_eq!(plan("(import ./x).x", &files), Ok("ok".into()));
     assert_eq!(
         plan("(import ./x).x + builtins.readFile ./x", &files)
+            .map(|contents| contents.len())
             .unwrap_err()
             .root(),
         &Error::Limit

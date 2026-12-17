@@ -91,7 +91,7 @@ pub(crate) fn hash_part(name: &str) -> [u8; 32] {
     name.as_bytes()[..32].try_into().unwrap()
 }
 
-fn store_name(path: &str) -> Result<&str, BuildError> {
+pub(crate) fn store_name(path: &str) -> Result<&str, BuildError> {
     let name = path
         .strip_prefix(STORE)
         .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
@@ -621,13 +621,7 @@ impl StorePlan {
         result
     }
 
-    fn run(&self) -> Result<StoreOutput, BuildError> {
-        let store = self.directory.join("store");
-        let build = self.directory.join("build");
-        let etc = self.directory.join("etc");
-        for dir in [&store, &build, &etc] {
-            fs::create_dir(dir)?;
-        }
+    pub(super) fn write_etc(etc: &Path) -> io::Result<()> {
         fs::write(
             etc.join("passwd"),
             "root:x:0:0:Nix build user:/build:/noshell\n\
@@ -638,7 +632,17 @@ impl StorePlan {
             etc.join("group"),
             "root:x:0:\nnixbld:!:100:\nnogroup:x:65534:\n",
         )?;
-        fs::write(etc.join("hosts"), "127.0.0.1 localhost\n::1 localhost\n")?;
+        fs::write(etc.join("hosts"), "127.0.0.1 localhost\n::1 localhost\n")
+    }
+
+    fn run(&self) -> Result<StoreOutput, BuildError> {
+        let store = self.directory.join("store");
+        let build = self.directory.join("build");
+        let etc = self.directory.join("etc");
+        for dir in [&store, &build, &etc] {
+            fs::create_dir(dir)?;
+        }
+        Self::write_etc(&etc)?;
         if let Some((json, sh)) = &self.attrs {
             for (file, text) in [(structured::JSON_FILE, json), (structured::SH_FILE, sh)] {
                 let path = build.join(file);

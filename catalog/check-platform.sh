@@ -16,7 +16,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Use the same verified bytes as the publisher, without any R2 credentials.
+# Check every resolution in the same verified object used by the publisher.
 checker=$(python3 -B -m catalog.build --check "$work/approved.json")
 
 # Keep the job environment out of the installer.

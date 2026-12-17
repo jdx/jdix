@@ -12,6 +12,8 @@ from pathlib import Path
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from catalog.rows import resolution
+
 HYDRA = "hydra.nixos.org"
 GITHUB = "api.github.com"
 # Attribute -> (official release repository, tag prefix, executable output).
@@ -224,8 +226,9 @@ def verify_cache(paths):
 
 def managed_batch(rows):
     require(isinstance(rows, list) and rows, "invalid approved list")
+    resolutions = [resolution(row) for row in rows]
     groups, seen = {}, set()
-    for index, row in enumerate(rows):
+    for index, row in enumerate(resolutions):
         validate_shape(row)
         pair = (row["tool"], row["system"])
         key = (*pair, row["attr"], row["version"], row["output"])
@@ -233,12 +236,14 @@ def managed_batch(rows):
         seen.add(key)
         groups.setdefault(pair, []).append(index)
 
-    # Leave groups with several versions or outputs for review as a group.
+    # The mapped updater manages only implicit singleton preferences.
     for (tool, system), indexes in groups.items():
         if len(indexes) != 1 or tool not in PROJECTS or system not in SYSTEMS:
             continue
         index = indexes[0]
-        row = rows[index]
+        if "preferred" in rows[index]:
+            continue
+        row = resolutions[index]
         if row["attr"] == tool and row["output"] == PROJECTS[tool][2]:
             validate(row)
             yield index, row

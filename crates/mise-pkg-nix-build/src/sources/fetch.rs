@@ -1,6 +1,6 @@
 use crate::{BuildError, Installable, ResolvedInstallable};
 use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
-use mise_pkg_nix_eval::verified::{self, FlakeClosure};
+use mise_pkg_nix_eval::verified::{self, FlakeClosure, LocalGitRevision};
 use mise_pkg_store::source::{LargeSource, TarballLimits, nar_from_tarball};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -191,6 +191,18 @@ impl FetchedSources {
         system: &str,
         installable: Installable<'_>,
     ) -> Result<ResolvedInstallable, BuildError> {
+        self.resolve_installable_at(root_nar, root_nar_hash, "", system, installable, None)
+    }
+
+    pub(crate) fn resolve_installable_at(
+        &self,
+        root_nar: &[u8],
+        root_nar_hash: &str,
+        root_dir: &str,
+        system: &str,
+        installable: Installable<'_>,
+        git: Option<&LocalGitRevision>,
+    ) -> Result<ResolvedInstallable, BuildError> {
         let invalid = |what: &str, err: io::Error| BuildError::Invalid(format!("{what}: {err}"));
         let root = LargeSource::verify(root_nar, root_nar_hash)
             .map_err(|err| invalid("root source", err))?;
@@ -209,8 +221,16 @@ impl FetchedSources {
             Installable::App(_) => "app",
             _ => "installable",
         };
-        verified::resolve_installable(&self.lock, &root, &sources, system, installable)
-            .map_err(|err| BuildError::Invalid(format!("flake {kind}: {err}")))
+        verified::resolve_installable_at_with_git(
+            &self.lock,
+            &root,
+            root_dir,
+            &sources,
+            system,
+            installable,
+            git,
+        )
+        .map_err(|err| BuildError::Invalid(format!("flake {kind}: {err}")))
     }
 
     /// One borrowed NAR per non-root node label, as expected by

@@ -217,6 +217,7 @@ fn verify_resolve_and_install_without_a_catalog() -> Result<(), Box<dyn std::err
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[ignore = "requires NIXPKGS_NAR and NIXPKGS_CACHE for the pinned Linux closures"]
 fn install_pinned_nixpkgs_offline() -> Result<(), Box<dyn std::error::Error>> {
+    use mise_pkg::nix::nixpkgs::{select_tool, select_tool_locked};
     use std::io::Read;
     use std::path::PathBuf;
     // The private store publishes immutable directories. Make only this
@@ -259,34 +260,59 @@ fn install_pinned_nixpkgs_offline() -> Result<(), Box<dyn std::error::Error>> {
     );
     let dir = &scratch.0;
     let store = dir.path().join("store");
-    for (attr, output, root, file) in [
+    for (attr, output, root) in [
         (
             "hello",
             "out",
             "/nix/store/wzr035k31pmpn2caabq8qwv1npg571z9-hello-2.12.3",
-            "bin/hello",
         ),
         (
             "jq",
             "bin",
             "/nix/store/xvd6920kffyyshg7mbw5wvfk6lg9wfkl-jq-1.8.2-bin",
-            "bin/jq",
-        ),
-        (
-            "zlib",
-            "out",
-            "/nix/store/l3p6y554mkxi4vipnnp8809kxj0g1lyv-zlib-1.3.2",
-            "lib/libz.so",
         ),
     ] {
-        let selected = select(&source, SYSTEM, attr, output)?;
-        assert_eq!(selected.record().store_path, root);
+        let tool = select_tool(&source, SYSTEM, attr)?;
+        let lock = tool.record();
+        assert_eq!(lock.selection.output, output);
+        assert_eq!(lock.selection.store_path, root);
+        assert_eq!(lock.main_program, attr);
+        if attr == "hello" {
+            assert_eq!(lock.selection.version, "2.12.3");
+            assert_eq!(
+                lock.selection.drv_path,
+                "/nix/store/vlp8xby1jjmif5hdsck5vfdq4fljpvli-hello-2.12.3.drv"
+            );
+        }
+        let replay = select_tool_locked(&source, SYSTEM, attr, &lock)?;
+        let objects = replay.output().resolve(&client, read)?;
         let prefix = dir.path().join(attr);
         fs::DirBuilder::new().mode(0o700).create(&prefix)?;
-        let report = selected.install(&client, &store, &prefix, read)?;
+        let report = replay.install(&client, &store, &prefix, read)?;
+        assert_eq!(report.objects.len(), objects.len());
         assert_eq!(report.objects[0].source.store_path, root);
-        let installed = report.objects[0].path.join(file).canonicalize()?;
+        let installed = report.objects[0]
+            .path
+            .join("bin")
+            .join(attr)
+            .canonicalize()?;
         assert!(installed.starts_with(&prefix) && installed.is_file());
     }
+    // A valid signed library closure is not necessarily a runnable tool.
+    let library = select_tool(&source, SYSTEM, "zlib")?;
+    assert_eq!(
+        library.output().record().store_path,
+        "/nix/store/l3p6y554mkxi4vipnnp8809kxj0g1lyv-zlib-1.3.2"
+    );
+    let prefix = dir.path().join("zlib");
+    fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+    assert!(
+        matches!(library.install(&client, &store, &prefix, read), Err(InstallError::Local(e)) if e.kind() == io::ErrorKind::NotFound)
+    );
+    assert!(
+        prefix
+            .read_dir()?
+            .any(|entry| entry.unwrap().path().join("lib/libz.so").is_file())
+    );
     Ok(())
 }

@@ -1,9 +1,8 @@
 mod closure;
 mod collect;
 
-use super::{Eval, Fields, Head, Id, Thunk};
+use super::{Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -21,7 +20,8 @@ impl<'a> Eval<'a> {
 
     pub(super) fn map_attrs(&mut self, function: Id, set: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(set, depth)?;
-        let mut mapped = Fields::new();
+        self.charge(32 * fields.len())?;
+        let mut mapped = Fields::with_capacity(fields.len());
         for (name, value) in fields.iter() {
             // mapAttrs defers even the callback type check until selection.
             self.charge(name.len())?;
@@ -33,13 +33,13 @@ impl<'a> Eval<'a> {
 
     // Both mapAttrs and zipAttrsWith delay the two callback applications
     // until this field is selected. Share the original argument thunk.
-    fn mapped_field(&mut self, function: Id, name: &str, value: Id) -> Result<Id> {
-        // Reserve a single field thunk and an owned key. Allocate the key's
-        // argument slot only if the result is demanded.
-        self.charge(128 + 32 + name.len())?;
+    fn mapped_field(&mut self, function: Id, name: &FieldName<'a>, value: Id) -> Result<Id> {
+        // Share the field name until the callback needs its string argument.
+        // The caller already charged for the result vector.
+        self.charge(128)?;
         Ok(self.push(Thunk::MappedField {
             function,
-            key: name.into(),
+            key: name.clone(),
             argument: value,
         }))
     }
@@ -123,7 +123,9 @@ impl<'a> Eval<'a> {
                 return Err(Error::Type("string name in listToAttrs"));
             };
             self.charge_insert(&name, result.len())?;
-            result.entry(Cow::Owned(name.to_string())).or_insert(fields);
+            result
+                .entry(FieldName::from(name.to_string()))
+                .or_insert(fields);
         }
         // Nix demands all names before checking that each winning record
         // contains a value. A later duplicate need not even provide one.

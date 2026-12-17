@@ -146,6 +146,7 @@ impl<'a> Eval<'a> {
                 "partition" => Primitive::Partition(None),
                 "groupBy" => Primitive::GroupBy(None),
                 "filter" => Primitive::Filter(None),
+                "sort" => Primitive::Sort(None),
                 "concatLists" => Primitive::ConcatLists,
                 "concatStringsSep" => Primitive::ConcatStringsSep(None),
                 "fromJSON" => Primitive::FromJson,

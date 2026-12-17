@@ -1,3 +1,4 @@
+use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
 use super::{Error, Forge, Graph, Source, resolve_lock, wire};
 use crate::bundle::Origin;
@@ -8,9 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// Accepts static `inputs.NAME.url` strings of the form `github:OWNER/REPO`
 /// or `gitlab:OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
-/// and an optional boolean `flake`. Every lock pin must match its original
+/// and an optional boolean `flake`. These pins must match their original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
 /// owners, implicit inputs and registry lookups are unsupported.
+/// The shorthand `nixpkgs/REF` requires an indirect original with that
+/// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
 /// GitHub also accepts a single named component in place of FULL_REV when it
 /// exactly matches `original.ref`. Names must begin with a lowercase ASCII
 /// letter and contain only ASCII letters, digits, dots, underscores or hyphens.
@@ -20,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// No branch or tag is resolved or checked for current membership.
 /// A direct flake may override an immediate dependency with
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
-/// [super::reconcile_all] also checks the replaced declaration in the child.
+/// [super::reconcile_all] also checks the replaced literal forge URL in the
+/// child, including an optional revision, supported GitHub ref or subdirectory.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -112,19 +116,30 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
             .eq(path.iter().map(String::as_str)))
 }
 
-// Only replace a plain forge URL. Do not silently discard other options,
-// nested overrides or a second follows declaration.
+// The parent already validated the exact replacement edge. The child's
+// original URL has no corresponding pin, so check its syntax alone.
 fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if declaration.len() != 1 {
         return Ok(false);
     }
     let url = literal(declaration, "url")?;
-    let Some(("github" | "gitlab", repo)) = url.split_once(':') else {
+    let Some((forge @ ("github" | "gitlab"), locator)) = url.split_once(':') else {
         return Ok(false);
     };
-    Ok(repo.split_once('/').is_some_and(|(owner, name)| {
-        super::source::component(owner) && super::source::component(name)
-    }))
+    let path = match locator.split_once('?') {
+        Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
+        Some(_) => return Ok(false),
+        None => locator,
+    };
+    let mut components = path.splitn(3, '/');
+    let (Some(owner), Some(repo)) = (components.next(), components.next()) else {
+        return Ok(false);
+    };
+    Ok(component(owner)
+        && component(repo)
+        && components.next().is_none_or(|reference| {
+            revision(reference) || (forge == "github" && github_ref(reference))
+        }))
 }
 
 fn declared_inputs<'a>(
@@ -239,9 +254,36 @@ pub(super) fn direct_urls<'a>(
     Ok(urls)
 }
 
+fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result<&'a str, Error> {
+    // Git's null object ID cannot pin a named ref.
+    if source.rev.bytes().all(|b| b == b'0') {
+        return Err(Error::InvalidSource(id.into()));
+    }
+    original
+        .get("ref")
+        .and_then(|value| value.as_str())
+        .filter(|name| github_ref(name))
+        .ok_or_else(|| Error::UnsupportedSource(id.into()))
+}
+
 // Construct the only accepted spelling from validated components. Never
 // decode, normalize, follow a redirect or interpret arbitrary URL options.
 fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<String, Error> {
+    // Recognize a pinned shorthand without resolving a registry entry.
+    if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
+        if original
+            .keys()
+            .any(|key| !matches!(key.as_str(), "type" | "id" | "ref"))
+            || original.get("id").and_then(|v| v.as_str()) != Some("nixpkgs")
+            || source.forge != Forge::Github
+            || source.owner != "NixOS"
+            || source.repo != "nixpkgs"
+            || source.dir.is_some()
+        {
+            return Err(Error::UnsupportedSource(id.into()));
+        }
+        return Ok(format!("nixpkgs/{}", named_ref(id, source, original)?));
+    }
     let forge = match source.forge {
         Forge::Github => "github",
         Forge::Gitlab => "gitlab",
@@ -271,13 +313,7 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
         if source.forge != Forge::Github || original.contains_key("rev") {
             return Err(Error::UnsupportedSource(id.into()));
         }
-        // Git's null object ID cannot pin a named ref.
-        if source.rev.bytes().all(|b| b == b'0') {
-            return Err(Error::InvalidSource(id.into()));
-        }
-        let name = text("ref")
-            .filter(|name| github_ref(name))
-            .ok_or_else(|| Error::UnsupportedSource(id.into()))?;
+        let name = named_ref(id, source, original)?;
         url.push('/');
         url.push_str(name);
     } else if original.contains_key("rev") {
@@ -296,7 +332,7 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
 fn github_ref(name: &str) -> bool {
     name.len() <= 255
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && super::source::component(name)
+        && component(name)
         && !name.contains("..")
         && !name.ends_with('.')
         && !name.ends_with(".lock")

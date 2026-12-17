@@ -32,6 +32,11 @@ impl Limits {
         Self {
             large_set: true,
             work: 288 * eval::WORK_BUDGET,
+            // The locked nix-update shell at c0642193 imports 872 files
+            // (~6.7 MiB, 651k tokens) across its two verified archives.
+            files: 8 * bundle::MAX_FILES,
+            bytes: 7 * parse::MAX_SOURCE,
+            tokens: 672 * 1024,
             ..ArchiveProfile::Nixpkgs.limits()
         }
     }
@@ -119,11 +124,11 @@ mod tests {
         // parsed tree immediately to keep this test's peak allocation small.
         const CHUNK: usize = 4096;
         let module = format!("[{}]", "0 ".repeat(CHUNK - 2));
-        for (profile, tokens) in [
-            (ArchiveProfile::Standard, 131_072),
-            (ArchiveProfile::Nixpkgs, 589_824),
+        for (limits, tokens) in [
+            (ArchiveProfile::Standard.limits(), 131_072),
+            (ArchiveProfile::Nixpkgs.limits(), 589_824),
+            (Limits::verified_closure(), 688_128),
         ] {
-            let limits = profile.limits();
             let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);
             for _ in 0..tokens / CHUNK {
                 parse::parse_module(&module, None, &state, Some("data.nix")).unwrap();

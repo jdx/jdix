@@ -1,7 +1,6 @@
-use super::{Env, Eval, Head, Id, Scope};
+use super::{Env, Eval, FieldName, Head, Id, Scope};
 use crate::parse::LexicalSlot;
 use crate::{Error, Result};
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
 
@@ -12,14 +11,14 @@ fn frames<'s, 'a>(env: &'s Env<'a>) -> impl Iterator<Item = &'s Scope<'a>> {
 impl<'a> Eval<'a> {
     pub(super) fn lookup(
         &mut self,
-        fields: &[(Cow<'_, str>, Id)],
+        fields: &[(FieldName<'_>, Id)],
         name: &str,
     ) -> Result<Option<Id>> {
         Ok(self.field_index(fields, name)?.map(|i| fields[i].1))
     }
 
     // Charge before each comparison, including repeated long common prefixes.
-    fn field_index(&mut self, fields: &[(Cow<'_, str>, Id)], name: &str) -> Result<Option<usize>> {
+    fn field_index(&mut self, fields: &[(FieldName<'_>, Id)], name: &str) -> Result<Option<usize>> {
         let mut start = 0;
         let mut end = fields.len();
         while start < end {

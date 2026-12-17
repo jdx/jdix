@@ -19,6 +19,71 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Files = BTreeMap<String, String>;
 
+/// Caller-authenticated metadata for a local Git snapshot without submodules.
+/// The caller must check HEAD and the contents of the exact snapshot.
+#[derive(Debug, Clone)]
+pub struct LocalGitRevision {
+    revision: String,
+    last_modified: u64,
+    rev_count: Option<u64>,
+    dirty: bool,
+}
+
+impl LocalGitRevision {
+    /// Describe a clean snapshot of HEAD. Supply the commit's Unix timestamp
+    /// and, if known, the number of commits reachable from HEAD.
+    pub fn clean(revision: &str, last_modified: u64, rev_count: Option<u64>) -> Result<Self> {
+        Self::new(revision, last_modified, rev_count, false)
+    }
+
+    /// Describe a tracked working tree snapshot with changes from HEAD.
+    /// The revision and timestamp identify HEAD, even for a dirty tree.
+    pub fn dirty(revision: &str, last_modified: u64) -> Result<Self> {
+        Self::new(revision, last_modified, None, true)
+    }
+
+    fn new(
+        revision: &str,
+        last_modified: u64,
+        rev_count: Option<u64>,
+        dirty: bool,
+    ) -> Result<Self> {
+        if revision.len() != 40
+            || !revision
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || revision.bytes().all(|b| b == b'0')
+            || i64::try_from(last_modified).is_err()
+            || rev_count.is_some_and(|count| count == 0 || i64::try_from(count).is_err())
+        {
+            return Err(Error::InvalidPackage("invalid local Git metadata"));
+        }
+        Ok(Self {
+            revision: revision.to_owned(),
+            last_modified,
+            rev_count,
+            dirty,
+        })
+    }
+
+    fn source_fields(&self) -> Vec<(&'static str, Meta)> {
+        let short = &self.revision[..7];
+        let mut info = Vec::from(modified_fields(self.last_modified));
+        info.push(("submodules", Meta::Bool(false)));
+        if self.dirty {
+            info.push(("dirtyRev", Meta::Text(format!("{}-dirty", self.revision))));
+            info.push(("dirtyShortRev", Meta::Text(format!("{short}-dirty"))));
+        } else {
+            info.push(("rev", Meta::Text(self.revision.clone())));
+            info.push(("shortRev", Meta::Text(short.to_owned())));
+            if let Some(count) = self.rev_count {
+                info.push(("revCount", Meta::Int(count as i64)));
+            }
+        }
+        info
+    }
+}
+
 /// Check all declarations and archive bindings without evaluating outputs.
 /// The caller must independently authenticate the exact lock text and root map.
 pub fn check_declarations(
@@ -138,8 +203,9 @@ impl FlakeClosure {
 /// `readDir` accept an input, its `outPath` or a string below it.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
-/// with two exceptions. Planning the entire closure allows 288 times the usual
-/// work budget, shared across all trees on one scoped worker. One imported
+/// with larger shared budgets of 1,024 files, 2,048 lookup paths, 7 MiB
+/// of source, 688,128 tokens and 288 times the usual work budget across
+/// all trees on one scoped worker. One imported
 /// module above 2 MiB may contain a flat set of static bindings, optionally
 /// behind function parameters. It has a separate allowance of 16 MiB and
 /// 2,097,152 tokens. Up to 32,768 fields, 8,192 tokens per field or header,
@@ -186,20 +252,71 @@ pub fn resolve_installable(
     system: &str,
     installable: Installable<'_>,
 ) -> Result<ResolvedInstallable> {
+    resolve_installable_at(lock, root, "", inputs, system, installable)
+}
+
+/// Like [resolve_installable], select a flake in `root_dir` inside the complete
+/// verified source archive. `root_dir` must be a canonical slash-separated path
+/// relative to the source root, or empty. Every component names a directory
+/// in the archive. The lock is bound to the selected
+/// directory, while source identities are computed over the entire archive.
+pub fn resolve_installable_at(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+) -> Result<ResolvedInstallable> {
+    resolve_installable_at_with_git(lock, root, root_dir, inputs, system, installable, None)
+}
+
+/// Like [resolve_installable_at], with optional caller-authenticated Git
+/// metadata. Revision fields describe the whole root archive, including when
+/// `root_dir` selects a nested flake. The NAR still determines its store identity.
+pub fn resolve_installable_at_with_git(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+    git: Option<&LocalGitRevision>,
+) -> Result<ResolvedInstallable> {
+    let (resolved, _) = root
+        .resolve(root_dir)
+        .map_err(|_| Error::InvalidSourcePath)?;
+    if resolved != root_dir {
+        return Err(Error::InvalidSourcePath);
+    }
+    let has_lock = root
+        .read_dir(root_dir)
+        .map_err(|_| Error::InvalidSourcePath)?
+        .any(|(name, _)| name == b"flake.lock");
+    let prefix = if root_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{root_dir}/")
+    };
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
     if inputs.len() != graph.nodes.len() - 1 {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
-    match root.file("flake.lock") {
+    match root.file(&format!("{prefix}flake.lock")) {
         Ok(text) if text == lock.as_bytes() => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && graph.nodes.len() == 1 => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && !has_lock
+                && graph.nodes.len() == 1 => {}
         _ => return Err(Error::InvalidPackage("root flake.lock must equal the lock")),
     }
     // The root is the first tree. Inputs follow in label order.
     let mut sources = vec![root];
-    let mut trees =
-        BTreeMap::from([(graph.root.clone(), (TreeId::archive(0), "flake.nix".into()))]);
+    let mut trees = BTreeMap::from([(
+        graph.root.clone(),
+        (TreeId::archive(0), format!("{prefix}flake.nix")),
+    )]);
     for (label, node) in &graph.nodes {
         let Some(pin) = &node.source else { continue };
         let archive = inputs
@@ -222,20 +339,22 @@ pub fn resolve_installable(
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, _) = trees[label];
-            let info = match &node.source {
-                Some(pin) => source_info(pin),
-                None => vec![("narHash", Meta::Text(root.nar_hash().to_owned()))],
+            let (dir, info) = match &node.source {
+                Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
+                None => {
+                    let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
+                    if let Some(git) = git {
+                        info.extend(git.source_fields());
+                    }
+                    (root_dir, info)
+                }
             };
             nodes.insert(
                 label.clone(),
                 LockedNode {
                     tree,
                     flake: node.flake,
-                    dir: node
-                        .source
-                        .as_ref()
-                        .and_then(|pin| pin.dir.as_deref())
-                        .unwrap_or(""),
+                    dir,
                     inputs: &node.inputs,
                     info,
                 },
@@ -276,16 +395,22 @@ fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
         ("shortRev", Meta::Text(pin.rev.chars().take(7).collect())),
     ];
     if let Some(time) = pin.last_modified {
-        info.push((
-            "lastModified",
-            Meta::Int(time.try_into().unwrap_or(i64::MAX)),
-        ));
-        info.push(("lastModifiedDate", Meta::Text(timestamp(time))));
+        info.extend(modified_fields(time));
     }
     if let Some(count) = pin.rev_count {
         info.push(("revCount", Meta::Int(count.try_into().unwrap_or(i64::MAX))));
     }
     info
+}
+
+fn modified_fields(time: u64) -> [(&'static str, Meta); 2] {
+    [
+        (
+            "lastModified",
+            Meta::Int(time.try_into().unwrap_or(i64::MAX)),
+        ),
+        ("lastModifiedDate", Meta::Text(timestamp(time))),
+    ]
 }
 
 // UTC as %Y%m%d%H%M%S, from days since the epoch with the proleptic
