@@ -161,6 +161,12 @@ fn validation_rejects_attributes_with_unsupported_effects() {
             false,
         ),
         (json!({"outputChecks": {"out": {"maxSize": -1}}}), false),
+        (json!({"outputChecks": {"out": {"maxSize": 1.5}}}), false),
+        (json!({"outputChecks": {"out": {"maxSize": -1.0}}}), false),
+        (
+            json!({"outputChecks": {"out": {"maxSize": 1.8446744073709552e19}}}),
+            false,
+        ),
     ] {
         let error = check(attrs.clone()).unwrap_err();
         assert_eq!(
@@ -262,5 +268,8 @@ fn output_checks_match_nix() {
             ..
         })
     ));
+    // A Nix float with no fraction is the same limit.
+    let float = map(json!({"outputChecks": {"out": {"maxSize": 100.0}}}));
+    assert_eq!(OutputChecks::parse(&float, OUT).unwrap().unwrap(), parsed);
     assert_eq!(OutputChecks::parse(&Map::new(), OUT).unwrap(), None);
 }

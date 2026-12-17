@@ -1,7 +1,6 @@
-use super::{Env, Eval, Fields, Head, Id, Thunk};
+use super::{Env, Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::parse::{Binding, Bindings, Expr, Param};
 use crate::{Error, Result};
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -14,10 +13,11 @@ impl<'a> Eval<'a> {
         recursive: bool,
         depth: usize,
     ) -> Result<Rc<Fields<'a>>> {
-        let mut ids = Fields::new();
+        self.charge(128 * fields.named.len())?;
+        let mut ids = Fields::with_capacity(fields.named.len());
         for (name, id) in fields.named.keys().zip(self.heap.len()..) {
-            self.charge(128 + name.len())?;
-            ids.push((name.as_str().into(), id));
+            self.charge(name.len())?;
+            ids.push((FieldName::Parsed(name), id));
         }
         // Only static names introduce lexical bindings, even in a recursive set.
         let ids = Rc::new(ids);
@@ -52,7 +52,7 @@ impl<'a> Eval<'a> {
             self.charge_insert(&name, all.len())?;
             self.note_position(pos)?;
             let id = self.push(Thunk::Pending(value, scope.clone()));
-            if all.insert(Cow::Owned(name.to_string()), id).is_some() {
+            if all.insert(FieldName::from(name.to_string()), id).is_some() {
                 return Err(Error::Duplicate(name.to_string()));
             }
         }
@@ -104,8 +104,8 @@ impl<'a> Eval<'a> {
 
     fn merge_fields(
         &mut self,
-        mut left: &[(Cow<'a, str>, Id)],
-        mut right: &[(Cow<'a, str>, Id)],
+        mut left: &[(FieldName<'a>, Id)],
+        mut right: &[(FieldName<'a>, Id)],
     ) -> Result<Rc<Fields<'a>>> {
         // Reserve once, accounting for both slices even when keys overlap.
         self.charge(size_of_val(left) + size_of_val(right))?;
@@ -168,7 +168,7 @@ impl<'a> Eval<'a> {
     ) -> Result<Env<'a>> {
         let mut defaults = Vec::new();
         let bindings = match param {
-            Param::Name(name) => [(name.as_str().into(), arg)].into(),
+            Param::Name(name) => [(FieldName::Parsed(name), arg)].into(),
             Param::Fields { names, open, alias } => {
                 let fields = match self.force(arg, depth)? {
                     Head::Set(fields) => fields,
@@ -179,7 +179,7 @@ impl<'a> Eval<'a> {
                         for name in names.keys() {
                             self.charge(64 + name.len())?;
                             if let Some(id) = self.flake_field(&flake, name)? {
-                                requested.push((name.as_str().into(), id));
+                                requested.push((FieldName::Parsed(name), id));
                             }
                         }
                         Rc::new(requested)
@@ -187,9 +187,11 @@ impl<'a> Eval<'a> {
                     Head::FlakeSelf(_) => return Err(Error::Unsupported("closed flake pattern")),
                     _ => return Err(Error::Type("attribute set argument")),
                 };
-                let mut bindings = Fields::new();
+                self.charge(64 * names.len())?;
+                let mut bindings =
+                    Fields::with_capacity(names.len() + usize::from(alias.is_some()));
                 for (name, (default, _)) in names {
-                    self.charge(64 + name.len())?;
+                    self.charge(name.len())?;
                     let id = match self.lookup(&fields, name)? {
                         Some(id) => id,
                         None => {
@@ -202,7 +204,7 @@ impl<'a> Eval<'a> {
                             id
                         }
                     };
-                    bindings.push((name.as_str().into(), id));
+                    bindings.push((FieldName::Parsed(name), id));
                 }
                 if !open && fields.len() != names.len() - defaults.len() {
                     for (name, _) in fields.iter() {
@@ -217,7 +219,7 @@ impl<'a> Eval<'a> {
                     self.charge_insert(name, bindings.len())?;
                     let position =
                         bindings.partition_point(|(key, _)| key.as_ref() < name.as_str());
-                    bindings.insert(position, (name.as_str().into(), arg));
+                    bindings.insert(position, (FieldName::Parsed(name), arg));
                 }
                 bindings
             }

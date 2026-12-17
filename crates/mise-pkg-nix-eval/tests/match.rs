@@ -332,3 +332,24 @@ fn repeated_groups_charge_loop_rows_and_require_progress() {
         );
     }
 }
+
+#[test]
+fn literal_choices_decode_escaped_metacharacters_like_nix_2_36() {
+    for expr in [
+        r#"builtins.match "^(\\^|>=|>)?[[:space:]]*([0-9]+\\.[0-9]+)\\.[0-9]+.*$" "^3.6.1" == ["^" "3.6"]"#,
+        r#"builtins.match "(a\\|b|c)" "a|b" == ["a|b"]"#,
+        r#"builtins.match "(a\\)|b)" "a)" == ["a)"]"#,
+        r#"builtins.match "(a\\\\|b)" "a\\" == ["a\\"]"#,
+        r#"builtins.match "(\\+|\\*)?" "" == [null]"#,
+        r#"builtins.match "([a|b])" "|" == ["|"]"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    for pattern in [r"(a|\\d)", r"(\\||)", r"(a|b*)"] {
+        let expr = format!(r#"builtins.match "{pattern}" (throw "unused")"#);
+        assert!(
+            matches!(evaluate(&expr), Err(Error::Unsupported(_))),
+            "{expr}"
+        );
+    }
+}

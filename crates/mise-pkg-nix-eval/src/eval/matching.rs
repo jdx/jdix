@@ -4,14 +4,14 @@ use crate::{Error, Result};
 use std::ops::Range;
 use std::rc::Rc;
 
-enum Atom<'a> {
+enum Atom {
     // Separate a quantified capture's start offset from the preceding
     // capture's end. An optional capture can jump over its entire body.
     Enter { skip: Option<usize> },
     // A loop always passes a mandatory byte before it can return here.
     Repeat { start: usize, required: usize },
     Single(Single),
-    Alternatives(Vec<&'a [u8]>),
+    Alternatives(Vec<Vec<u8>>),
 }
 
 struct Single {
@@ -20,15 +20,36 @@ struct Single {
     repeat: bool,
 }
 
-struct Pattern<'a> {
-    atoms: Vec<Atom<'a>>,
+struct Pattern {
+    atoms: Vec<Atom>,
     alternative_bytes: usize,
     captures: Vec<Range<usize>>,
 }
 
-impl<'a> Pattern<'a> {
-    fn parse(pattern: &'a str) -> Result<Self> {
-        const META: &[u8] = br"\[{()^$?*+|.";
+const META: &[u8] = br"\[{()^$?*+|.";
+
+// Recognize only complete choices of nonempty literal strings. Leave other
+// groups to the normal parser, including brackets containing a literal pipe.
+fn literal_choices(rest: &str) -> Option<(usize, Vec<Vec<u8>>)> {
+    let mut bytes = rest.bytes();
+    let mut choices = Vec::new();
+    let mut choice = Vec::new();
+    loop {
+        match bytes.next()? {
+            b'\\' => choice.push(bytes.next().filter(|b| META.contains(b))?),
+            b'|' if !choice.is_empty() => choices.push(std::mem::take(&mut choice)),
+            b')' if !choices.is_empty() && !choice.is_empty() => {
+                choices.push(choice);
+                return Some((rest.len() - bytes.len() - 1, choices));
+            }
+            b if META.contains(&b) => return None,
+            b => choice.push(b),
+        }
+    }
+}
+
+impl Pattern {
+    fn parse(pattern: &str) -> Result<Self> {
         let unsupported = Error::Unsupported("match regular expression");
         if !pattern.is_ascii() || pattern.contains('\0') {
             return Err(unsupported);
@@ -48,20 +69,11 @@ impl<'a> Pattern<'a> {
                 b'(' if open.is_none() => {
                     let start = atoms.len();
                     let rest = &pattern[pattern.len() - bytes.len()..];
-                    // Recognize a complete literal choice as one atom. Leave
-                    // escapes and bracket sets to the ordinary parser below.
-                    if let Some((body, _)) = rest.split_once(')')
-                        && body.contains('|')
-                        && body.bytes().all(|b| b == b'|' || !META.contains(&b))
-                    {
-                        let choices: Vec<_> = body.split('|').map(str::as_bytes).collect();
-                        if choices.iter().any(|choice| choice.is_empty()) {
-                            return Err(unsupported);
-                        }
-                        alternative_bytes += body.len();
+                    if let Some((length, choices)) = literal_choices(rest) {
+                        alternative_bytes += length;
                         atoms.push(Atom::Alternatives(choices));
                         // Let the usual closing parenthesis handle the capture.
-                        bytes.nth(body.len() - 1);
+                        bytes.nth(length - 1);
                     }
                     open = Some(start);
                     continue;
@@ -175,7 +187,7 @@ impl<'a> Pattern<'a> {
     }
 }
 
-impl Atom<'_> {
+impl Atom {
     fn end(&self, text: &[u8], j: usize, ends: &[Option<usize>], pos: usize) -> Option<usize> {
         let width = text.len() + 1;
         let atom = match self {

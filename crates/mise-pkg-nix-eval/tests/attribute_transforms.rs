@@ -203,3 +203,26 @@ fn mapped_fields_detect_recursion_during_the_first_application() {
         );
     }
 }
+
+#[test]
+fn declared_and_generated_names_share_order_and_collision_rules() {
+    let expr = r#"
+        let
+          declared = { a = 1; c = 3; };
+          aKey = "a";
+          bKey = "b";
+          generated = { ${bKey} = 2; ${aKey} = 4; };
+          merged = declared // generated;
+          grouped = builtins.zipAttrsWith (k: vs: [k vs]) [ declared generated ];
+          names = builtins.mapAttrs (k: _: k) merged;
+        in merged == { a = 4; b = 2; c = 3; }
+            && (generated // declared).a == 1
+            && grouped.a == ["a" [1 4]]
+            && builtins.attrValues names == ["a" "b" "c"]
+    "#;
+    assert_eq!(evaluate(expr), Ok(Value::Bool(true)));
+    assert_eq!(
+        evaluate(r#"let key = "a"; in { a = 1; ${key} = 2; }"#),
+        Err(Error::Duplicate("a".into()))
+    );
+}

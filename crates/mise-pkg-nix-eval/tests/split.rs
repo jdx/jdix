@@ -74,7 +74,7 @@ fn bracket_splits_reject_unsupported_forms_and_meter_every_run() {
         "[z-a]+",
         "[λ]+",
         "[[:bad:]]+",
-        "[a]+|b",
+        "[a]+|bc",
         "([a])+",
     ] {
         assert!(
@@ -89,6 +89,46 @@ fn bracket_splits_reject_unsupported_forms_and_meter_every_run() {
         evaluate(&format!(
             r#"builtins.length (builtins.split "([a]+)" "{}")"#,
             "ab".repeat(30000)
+        )),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn version_and_identifier_runs_match_nix_2_36() {
+    for expr in [
+        r#"builtins.split "(0|[1-9][0-9]*)" "010" == ["" ["0"] "" ["10"] ""]"#,
+        r#"builtins.split "([a-z][a-z0-9]*)" "a9b 1λc0" == ["" ["a9b"] " 1λ" ["c0"] ""]"#,
+        r#"builtins.split "(x|[x][0-9]*)" "x123" == ["" ["x123"] ""]"#,
+        r#"builtins.split "([a]+|b)" "λbaaaλ" == ["λ" ["b"] "" ["aaa"] "λ"]"#,
+        r#"builtins.split "[a][^b]*|a" "aλb" == ["" [] "b"]"#,
+        r#"builtins.split "([^a][^b]*)" "aλb" == ["a" ["λ"] "" ["b"] ""]"#,
+        r#"builtins.split "\\|" "a|b" == ["a" [] "b"]"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+}
+
+#[test]
+fn run_alternatives_reject_nullable_or_partial_character_matches() {
+    for pattern in [
+        "[^x][a]*",
+        "[x][y]*|",
+        "[x]*|y",
+        "x|[a]+|b",
+        "x|[a][b]+",
+        "x|[a]**",
+    ] {
+        let expr = format!(r#"builtins.split "{pattern}" (throw "unused")"#);
+        assert!(
+            matches!(evaluate(&expr), Err(Error::Unsupported(_))),
+            "{expr}"
+        );
+    }
+    let input = "0".repeat(30_000);
+    assert_eq!(
+        evaluate(&format!(
+            r#"builtins.length (builtins.split "(0|[1-9][0-9]*)" "{input}")"#
         )),
         Err(Error::Limit)
     );
