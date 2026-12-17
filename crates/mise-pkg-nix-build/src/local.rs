@@ -28,6 +28,7 @@ impl LocalFlake {
 
     /// Snapshot an entire source tree and select a flake within it. `flake_dir`
     /// is a canonical slash-separated path relative to `root`, or empty.
+    /// Each component names a directory in the snapshot.
     /// The selected flake and its adjacent lock are read from the complete
     /// snapshot, which also preserves any files the flake imports from siblings.
     pub fn snapshot_at(
@@ -38,6 +39,12 @@ impl LocalFlake {
         let nar = nar_from_directory(root, include)?;
         let hash = nar_hash(&nar);
         let source = LargeSource::verify(&nar, &hash)?;
+        let (resolved, _) = source.resolve(flake_dir)?;
+        if resolved != flake_dir {
+            return Err(BuildError::Invalid(
+                "expected an exact local flake directory".into(),
+            ));
+        }
         let has_lock = source
             .read_dir(flake_dir)?
             .any(|(name, _)| name == b"flake.lock");

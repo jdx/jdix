@@ -135,3 +135,37 @@ fn nested_flake_selection_cannot_escape_the_snapshot() {
     symlink("missing", root.join("sub/flake.lock")).unwrap();
     assert!(LocalFlake::snapshot_at(root, "sub", |_| true).is_err());
 }
+
+#[test]
+fn nested_flake_selection_requires_the_named_directory() {
+    use mise_pkg_nix_eval::{Error, verified::resolve_installable_at};
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("sub/nested")).unwrap();
+    fs::write(
+        root.join("sub/nested/flake.nix"),
+        include_bytes!("fixtures/native/flake.nix"),
+    )
+    .unwrap();
+    symlink("sub", root.join("alias")).unwrap();
+    symlink("sub/nested", root.join("leaf")).unwrap();
+
+    let snapshot = LocalFlake::snapshot_at(root, "sub/nested", |_| true).unwrap();
+    let inputs = snapshot.fetch(no_network).unwrap();
+    let verified = LargeSource::verify(snapshot.nar(), snapshot.nar_hash()).unwrap();
+    for alias in ["alias/nested", "leaf"] {
+        let local = LocalFlake::snapshot_at(root, alias, |_| true);
+        let direct = resolve_installable_at(
+            inputs.lock(),
+            &verified,
+            alias,
+            &BTreeMap::new(),
+            "x86_64-linux",
+            Installable::Package("default"),
+        );
+        assert!(local.is_err(), "snapshot selected {alias}");
+        assert_eq!(direct, Err(Error::InvalidSourcePath), "evaluated {alias}");
+    }
+}

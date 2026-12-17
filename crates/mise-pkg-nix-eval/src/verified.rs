@@ -182,7 +182,8 @@ pub fn resolve_installable(
 
 /// Like [resolve_installable], select a flake in `root_dir` inside the complete
 /// verified source archive. `root_dir` must be a canonical slash-separated path
-/// relative to the source root, or empty. The lock is bound to the selected
+/// relative to the source root, or empty. Every component names a directory
+/// in the archive. The lock is bound to the selected
 /// directory, while source identities are computed over the entire archive.
 pub fn resolve_installable_at(
     lock: &str,
@@ -192,6 +193,12 @@ pub fn resolve_installable_at(
     system: &str,
     installable: Installable<'_>,
 ) -> Result<ResolvedInstallable> {
+    let (resolved, _) = root
+        .resolve(root_dir)
+        .map_err(|_| Error::InvalidSourcePath)?;
+    if resolved != root_dir {
+        return Err(Error::InvalidSourcePath);
+    }
     let has_lock = root
         .read_dir(root_dir)
         .map_err(|_| Error::InvalidSourcePath)?
