@@ -8,11 +8,20 @@ use std::sync::OnceLock;
 
 const BWRAP: &str = "/usr/bin/bwrap";
 
-/// Namespaces and mounts shared by every build and by [check_sandbox].
-const ISOLATION: [&str; 9] = [
+/// Namespaces and mounts shared by every build and by [check_sandbox]. Like
+/// Nix's sandbox, every build runs in a new user namespace as uid 1000 and
+/// gid 100 with the host name `localhost`, so the check requests them too.
+const ISOLATION: [&str; 16] = [
     "--die-with-parent",
     "--new-session",
     "--unshare-all",
+    "--unshare-user",
+    "--uid",
+    "1000",
+    "--gid",
+    "100",
+    "--hostname",
+    "localhost",
     "--cap-drop",
     "ALL",
     "--dev",
@@ -284,15 +293,6 @@ impl StorePlan {
     pub(super) fn isolate(&self, store: &Path, build: &Path, etc: &Path) -> Command {
         let mut sandbox = Command::new(BWRAP);
         sandbox.env_clear().args(ISOLATION);
-        sandbox.args([
-            "--unshare-user",
-            "--uid",
-            "1000",
-            "--gid",
-            "100",
-            "--hostname",
-            "localhost",
-        ]);
         sandbox.arg("--bind").arg(store).arg("/nix/store");
         for (name, object) in &self.closure {
             sandbox
@@ -347,6 +347,16 @@ mod tests {
         // The probe checks exactly the namespaces and mounts builds request.
         assert!(args.starts_with(&ISOLATION));
         assert!(args.contains(&"--unshare-all"));
+        // Builds and the check request a user namespace explicitly, so a
+        // setuid Bubblewrap cannot silently skip it.
+        assert!(args.contains(&"--unshare-user"));
+        for expected in [
+            ["--uid", "1000"],
+            ["--gid", "100"],
+            ["--hostname", "localhost"],
+        ] {
+            assert!(args.windows(2).any(|a| a == expected), "{expected:?}");
+        }
         assert!(
             args.windows(3)
                 .any(|a| a == ["--ro-bind", "/private/tool", "/private/tool"])
