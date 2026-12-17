@@ -33,7 +33,7 @@ fn decodes_plain_data_with_owned_names_and_inert_strings() {
 }
 
 #[test]
-fn numbers_must_fit_the_evaluators_integer_model() {
+fn plain_numeric_results_must_be_signed_integers() {
     for number in [i64::MIN, 0, i64::MAX] {
         assert_eq!(decode(&number.to_string()), Ok(Value::Int(number)));
     }
@@ -77,7 +77,7 @@ fn checks_the_entire_document_even_for_overwritten_and_unused_values() {
         Err(Error::Overflow)
     );
     let unused = r#"(builtins.fromJSON ''{"ok":1,"bad":2.5}'').ok"#;
-    assert!(matches!(evaluate(unused), Err(Error::Unsupported(_))));
+    assert_eq!(evaluate(unused), Ok(Value::Int(1)));
     assert_eq!(
         evaluate(r#"builtins.fromJSON (throw "input")"#),
         Err(Error::Throw("input".into()))
@@ -165,4 +165,122 @@ fn negative_integer_zero_is_distinct_from_strings_floats_and_exponents() {
     for invalid in ["1-0", "-01", "--0", "[-0-0]", "[-0,]", "-0 0"] {
         assert!(decode(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn float_equality_promotes_only_mixed_pairs() {
+    let expr = r#"let a = 9007199254740993; b = 9007199254740992;
+        f = builtins.fromJSON "9007199254740993.0";
+        in a != b && a == f && f == b && [ f ] == [ a ]
+           && builtins.isFloat f && !(builtins.isInt f)
+           && builtins.typeOf f == "float"
+           && toString f == "9007199254740992.000000""#;
+    assert_eq!(evaluate(expr), Ok(Value::Bool(true)));
+}
+
+#[test]
+fn floating_sums_and_coercion_are_bounded() {
+    let expr = r#"let z = builtins.fromJSON "-0.0"; n = builtins.fromJSON "1.25";
+        in toString [ z (z + z) (n + 2) (1 + n) ]"#;
+    assert_eq!(
+        evaluate(expr),
+        Ok(Value::String("-0.000000 0.000000 3.250000 2.250000".into()))
+    );
+    for expr in [
+        r#"builtins.concatStringsSep "," [ (builtins.fromJSON "1.25") ]"#,
+        r#"builtins.elemAt [ 0 ] (builtins.fromJSON "0.0")"#,
+    ] {
+        assert!(matches!(evaluate(expr), Err(Error::Type(_))));
+    }
+    assert_eq!(
+        evaluate(r#"let n = builtins.fromJSON "1e308"; in toString (n + n)"#),
+        Err(Error::Unsupported("non-finite sum"))
+    );
+    assert_eq!(
+        evaluate(r#"toString (builtins.fromJSON "-1e-400")"#),
+        Ok(Value::String("-0.000000".into()))
+    );
+}
+
+#[test]
+fn only_recipe_argument_lists_coerce_floats() {
+    let source = r#"{
+        outputs = { self }: {
+            packages.x86_64-linux.default = builtins.derivation {
+                name = "finite";
+                builder = "/bin/echo";
+                system = "x86_64-linux";
+                args = builtins.fromJSON "[0.0,-0.0,[1.25,1e2],2.3456785]";
+            };
+        };
+    }"#;
+    let lock = include_str!("fixtures/locked/flake.lock");
+    let plan = |text: &str| plan_locked_package(text, lock, "x86_64-linux", "default");
+    assert_eq!(
+        plan(source).unwrap().args,
+        ["0.000000", "-0.000000", "1.250000 100.000000", "2.345678"]
+    );
+    for text in [
+        r#""finite""#,
+        r#""/bin/echo""#,
+        r#""x86_64-linux""#,
+        r#"builtins.fromJSON "[0.0,-0.0,[1.25,1e2],2.3456785]""#,
+    ] {
+        assert!(plan(&source.replace(text, r#"builtins.fromJSON "1.5""#)).is_err());
+    }
+    assert!(decode(r#"{"args":[1.25]}"#).is_err());
+}
+
+#[test]
+fn rounds_manifest_settings_without_saturating_or_losing_integer_precision() {
+    let source = r#"let config = builtins.fromJSON ''{"jobs":2.75,"memory":255.4,"offset":-1.25}'';
+        in toString [ (builtins.floor config.jobs) (builtins.ceil config.memory)
+            (builtins.ceil config.offset) (builtins.floor config.offset) ]"#;
+    assert_eq!(evaluate(source), Ok(Value::String("2 256 -1 -2".into())));
+    for op in ["floor", "ceil"] {
+        let round = |n: &str| evaluate(&format!(r#"builtins.{op} (builtins.fromJSON "{n}")"#));
+        for n in [i64::MIN, 9007199254740994, 9223372036854774784] {
+            assert_eq!(round(&n.to_string()), Ok(Value::Int(n)));
+        }
+        for n in [i64::MAX, i64::MIN + 1, 9007199254740993] {
+            assert!(matches!(round(&n.to_string()), Err(Error::Unsupported(_))));
+        }
+        assert_eq!(round("-9223372036854775808.0"), Ok(Value::Int(i64::MIN)));
+        for n in ["9223372036854775808.0", "1e99", "-1e99"] {
+            assert_eq!(round(n), Err(Error::Overflow));
+        }
+        assert!(matches!(round("null"), Err(Error::Type(_))));
+    }
+}
+
+#[test]
+fn accepts_one_initial_bom_and_counts_it_towards_the_document_limit() {
+    const BOM: char = '\u{feff}';
+    assert_eq!(decode(&format!("{BOM}123")), Ok(Value::Int(123)));
+    assert_eq!(decode(&format!("{BOM}-0")), Ok(Value::Int(0)));
+    assert_eq!(
+        decode(&format!(r#""{BOM}""#)),
+        Ok(Value::String(BOM.into()))
+    );
+    // Use double quotes so Nix indented strings cannot strip leading spaces.
+    for doc in [
+        format!(" {BOM}1"),
+        format!("{BOM}{BOM}1"),
+        format!("[{BOM}1]"),
+        format!("1{BOM}"),
+        BOM.to_string(),
+    ] {
+        assert!(matches!(
+            evaluate(&format!(r#"builtins.fromJSON "{doc}""#)),
+            Err(Error::Type(_))
+        ));
+    }
+    let padding = " ".repeat((1 << 19) - 1);
+    let padded = |prefix: &str| {
+        evaluate(&format!(
+            r#"let s = "{padding}"; in builtins.fromJSON ("{prefix}" + s + s + "1")"#
+        ))
+    };
+    assert_eq!(padded(""), Ok(Value::Int(1)));
+    assert_eq!(padded(&BOM.to_string()), Err(Error::Limit));
 }

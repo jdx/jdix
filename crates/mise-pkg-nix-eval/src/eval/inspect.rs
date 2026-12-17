@@ -73,6 +73,7 @@ impl<'a> Eval<'a> {
             Head::Null => Kind::Null,
             Head::Bool(_) => Kind::Bool,
             Head::Int(_) => Kind::Int,
+            Head::Float(_) => Kind::Float,
             Head::String(_) | Head::RawPath(..) => Kind::String,
             Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self inspection")),
             Head::Path(_) => Kind::Path,

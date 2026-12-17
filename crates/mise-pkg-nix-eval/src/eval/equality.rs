@@ -39,6 +39,10 @@ impl<'a> Eval<'a> {
             (Head::Null, Head::Null) | (Head::Builtins, Head::Builtins) => Ok(true),
             (Head::Bool(a), Head::Bool(b)) => Ok(a == b),
             (Head::Int(a), Head::Int(b)) => Ok(a == b),
+            (Head::Float(a), Head::Float(b)) => Ok(a == b),
+            // Nix promotes only mixed operands. Above 2^53 this relation
+            // need not be transitive, so it must stay separate from Rust Eq.
+            (Head::Float(f), Head::Int(i)) | (Head::Int(i), Head::Float(f)) => Ok(f == i as f64),
             (Head::String(a), Head::String(b)) => {
                 self.charge(a.len().min(b.len()))?;
                 Ok(a == b)

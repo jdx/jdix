@@ -16,7 +16,9 @@ impl<'a> Eval<'a> {
             return Err(Error::Limit);
         }
         self.charge(text.len())?;
-        let bytes = self.integer_zeros(&text)?;
+        // Charge the original bytes before accepting one initial UTF-8 BOM.
+        let document = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let bytes = self.integer_zeros(document)?;
         let mut parser = serde_json::Deserializer::from_slice(&bytes);
         let mut failure = Error::Type("valid JSON document");
         let value = Node {
@@ -128,8 +130,11 @@ impl<'de, 'a> Visitor<'de> for Node<'_, 'a> {
             .map_err(|_| self.fail(Error::Overflow))
     }
 
-    fn visit_f64<E: de::Error>(mut self, _: f64) -> std::result::Result<Self::Value, E> {
-        Err(self.fail(Error::Unsupported("floating-point JSON number")))
+    fn visit_f64<E: de::Error>(mut self, value: f64) -> std::result::Result<Self::Value, E> {
+        if !value.is_finite() {
+            return Err(self.fail(Error::Unsupported("non-finite JSON number")));
+        }
+        Ok(Head::Float(value))
     }
 
     fn visit_str<E: de::Error>(mut self, text: &str) -> std::result::Result<Self::Value, E> {
