@@ -25,6 +25,8 @@
 //! between ASCII digits and other characters. It preserves leading zeros
 //! and omits empty components. It does not compare or order versions.
 //!
+//! `builtins.head` forces only the first element. `builtins.tail` returns the
+//! remaining elements without forcing any of them. Both require nonempty lists.
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
 //! `map`, `filter`, `foldl'`, `genList`, `concatMap`, `concatLists`, `concatStringsSep`,
 //! `attrNames`, `attrValues`, `catAttrs`, `zipAttrsWith`, `hasAttr`, `getAttr`,

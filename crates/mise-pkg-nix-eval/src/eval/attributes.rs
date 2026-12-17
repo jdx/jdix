@@ -99,6 +99,8 @@ impl<'a> Eval<'a> {
                 "isNull" => Primitive::Is(Kind::Null),
                 "isPath" => Primitive::Is(Kind::Path),
                 "isString" => Primitive::Is(Kind::String),
+                "head" => Primitive::Head,
+                "tail" => Primitive::Tail,
                 "length" => Primitive::Length,
                 "elemAt" => Primitive::ElemAt(None),
                 "map" => Primitive::Map(None),

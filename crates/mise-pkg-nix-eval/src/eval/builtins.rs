@@ -12,6 +12,8 @@ pub(super) enum Primitive {
     IntersectAttrs(Option<Id>),
     TypeOf,
     Is(Kind),
+    Head,
+    Tail,
     Length,
     ElemAt(Option<Id>),
     Map(Option<Id>),
@@ -162,6 +164,16 @@ impl<'a> Eval<'a> {
                 )?;
                 Ok(Head::String(output.into()))
             }
+            Primitive::Head => {
+                let Head::List(items) = self.force(arg, depth)? else {
+                    return Err(Error::Type("list argument to head"));
+                };
+                let id = items
+                    .first()
+                    .ok_or(Error::Type("non-empty list for head"))?;
+                self.force(*id, depth)
+            }
+            Primitive::Tail => self.tail(arg, depth),
             Primitive::Length => {
                 let Head::List(items) = self.force(arg, depth)? else {
                     return Err(Error::Type("list argument to length"));

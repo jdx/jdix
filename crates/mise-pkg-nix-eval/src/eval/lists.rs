@@ -36,6 +36,18 @@ impl<'a> Eval<'a> {
         Ok(())
     }
 
+    pub(super) fn tail(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::List(items) = self.force(arg, depth)? else {
+            return Err(Error::Type("list argument to tail"));
+        };
+        let (_, rest) = items
+            .split_first()
+            .ok_or(Error::Type("non-empty list for tail"))?;
+        let mut ids = Vec::new();
+        self.append_list(&mut ids, rest)?;
+        Ok(Head::List(Rc::new(ids)))
+    }
+
     pub(super) fn concat(
         &mut self,
         terms: &'a [Expr],
