@@ -120,12 +120,14 @@ pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<St
 /// Persistent, additive roots in a dedicated private [crate::Client::install]
 /// store. Use a stable path under trusted parents and cooperating writers.
 /// There is no root retirement or object removal. The registry does not
-/// discover old installations. Use [Self::install] to hold a lease through
-/// relocation and publish with an additive receipt.
+/// discover old installations or track use after a cache install returns.
 /// A durable root commits to the signed metadata of the root object. Callers
 /// still authenticate the full transitive inventory for every snapshot.
 /// In an initialized store, publication checks the new name against existing
 /// cache keys under the same lock used to register durable roots.
+///
+/// Use [Self::install] to extend protection beyond [crate::Client::install]
+/// through relocation and the handoff to a receipt or another live root.
 pub struct Registry {
     store: PathBuf,
 }

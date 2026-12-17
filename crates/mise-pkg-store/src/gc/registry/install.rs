@@ -1,5 +1,5 @@
 use super::{Registry, RootKind, StoreLock, store};
-use crate::{Client, Error, Installed};
+use crate::{Client, Error, Installed, Object};
 use std::io::{self, Read};
 
 /// An installed closure whose root stays leased while the caller prepares
@@ -47,6 +47,12 @@ impl Registry {
 }
 
 impl LeasedInstall<'_> {
+    /// The authenticated output to register before passing control to a
+    /// different owner. Keep this guard alive until the handoff succeeds.
+    pub fn root(&self) -> &Object {
+        &self.objects[0].object
+    }
+
     /// Borrow the verified closure for relocation while its root stays live.
     pub fn objects(&self) -> &[Installed] {
         &self.objects
@@ -58,8 +64,7 @@ impl LeasedInstall<'_> {
     /// If the callback fails or the process exits, the extra receipt stays
     /// live. A receipt is evidence for retention, never proof of publication.
     pub fn publish<T>(self, publish: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        self.registry
-            .register(&self.objects[0].object, RootKind::Receipt)?;
+        self.registry.register(self.root(), RootKind::Receipt)?;
         publish()
     }
 }

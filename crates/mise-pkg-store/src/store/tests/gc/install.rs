@@ -144,3 +144,40 @@ fn exit_during_publication_leaves_a_receipt_without_a_live_lease() {
         BTreeSet::from([reason(&object, RootKind::Receipt)])
     );
 }
+
+#[test]
+fn handoff_protects_the_dependency_closure_until_the_next_owner_exits() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dependency = Cache::signed(DEP, "", &bytes, &bytes);
+    let install = registry
+        .install(&root.client, ROOT, |key| {
+            Ok(if key.starts_with('1') {
+                dependency.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+        .unwrap();
+    assert_eq!(install.root().store_path, ROOT);
+    let selected = install.root().clone();
+    let dep = install.objects()[1].object.clone();
+    let entries = [&selected, &dep].map(|object| Entry {
+        object,
+        unreferenced_since: None,
+    });
+    let snapshot = || registry.plan(&inventory(&entries), 1, 0).unwrap();
+    let next = registry.lease(&selected).unwrap();
+    drop(install);
+    for object in snapshot().objects {
+        assert_eq!(
+            object.reasons,
+            BTreeSet::from([reason(&selected, RootKind::Lease)])
+        );
+    }
+    drop(next);
+    assert!(snapshot().objects.iter().all(|d| d.is_candidate()));
+}
