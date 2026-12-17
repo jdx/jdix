@@ -1,7 +1,7 @@
 use super::declarations::{check_inputs, direct_urls};
 use super::{Error, Graph, Source, resolve_lock, wire};
 use crate::bundle::{Bundle, ROOT, ROOT_TREE, TreeId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A caller-authenticated source tree for one non-root lock node.
 ///
@@ -20,9 +20,10 @@ pub struct FlakeInput<'a> {
 ///
 /// Supply exactly one [FlakeInput] per non-root node, keyed by its lock
 /// label. The root and lock must be independently authenticated. Equal pins
-/// with distinct labels need separate entries. Source-only inputs and
-/// overrides are unsupported. A child's `follows` starts at that child,
-/// whereas the corresponding lock path starts at the graph root.
+/// with distinct labels need separate entries. Source-only inputs are unsupported.
+/// A `follows` path starts at the declaring flake, including when it
+/// overrides a child's plain `github:OWNER/REPO` or `gitlab:OWNER/REPO` URL.
+/// The corresponding lock path starts at the graph root.
 ///
 /// Uses the [same declaration subset](super::reconcile) and the
 /// [bundle limits](crate::plan_locked_package_bundle) across all trees
@@ -83,21 +84,22 @@ impl<'a> Prepared<'a> {
         // direct_urls rejected repeated direct targets. Visit each label
         // along its unique declaration path, never along an alias. Carry
         // input names, not labels, to compare root-relative lock paths.
-        let mut pending = vec![(&raw.root, Vec::new())];
+        let mut pending = vec![(&raw.root, Vec::new(), BTreeSet::new())];
         let mut visited = 0;
-        while let Some((id, prefix)) = pending.pop() {
+        while let Some((id, prefix, overridden)) = pending.pop() {
             let (_, expr) = self
                 .bundle
                 .load(self.trees[id], ROOT)
                 .map_err(|e| at_node(id, Error::Flake(e)))?;
             let edges = &raw.nodes[id].inputs;
-            check_inputs(expr, raw, urls, edges, &prefix).map_err(|e| at_node(id, e))?;
+            let mut overrides = check_inputs(expr, raw, urls, edges, &prefix, &overridden)
+                .map_err(|e| at_node(id, e))?;
             visited += 1;
             for (name, edge) in edges {
                 if let wire::Input::Direct(child) = edge {
                     let mut path = prefix.clone();
                     path.push(name.as_str());
-                    pending.push((child, path));
+                    pending.push((child, path, overrides.remove(child).unwrap_or_default()));
                 }
             }
         }
