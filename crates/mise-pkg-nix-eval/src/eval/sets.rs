@@ -1,7 +1,7 @@
 use super::{Eval, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 impl<'a> Eval<'a> {
@@ -13,6 +13,56 @@ impl<'a> Eval<'a> {
             }
             _ => Err(Error::Type("attribute set")),
         }
+    }
+
+    pub(super) fn map_attrs(&mut self, function: Id, set: Id, depth: usize) -> Result<Head<'a>> {
+        let fields = self.ordinary_fields(set, depth)?;
+        let mut mapped = Fields::new();
+        for (name, value) in fields.iter() {
+            // Cover three thunks, the name argument and a possibly owned key.
+            self.charge(3 * 128 + 2 * name.len())?;
+            let key = self.push(Thunk::Done(Head::String(name.as_ref().into())));
+            // Even checking whether the callback is a function waits until
+            // this field is selected. Share the original value thunk.
+            let partial = self.push(Thunk::Mapped {
+                function,
+                argument: key,
+            });
+            let result = self.push(Thunk::Mapped {
+                function: partial,
+                argument: *value,
+            });
+            mapped.push((name.clone(), result));
+        }
+        Ok(Head::Set(Rc::new(mapped)))
+    }
+
+    pub(super) fn remove_attrs(&mut self, set: Id, names: Id, depth: usize) -> Result<Head<'a>> {
+        let fields = self.ordinary_fields(set, depth)?;
+        let Head::List(items) = self.force(names, depth)? else {
+            return Err(Error::Type("list argument to removeAttrs"));
+        };
+        // Validate every name in order, even for an empty set. Charge each
+        // lookup, including names already seen, before comparing strings.
+        let mut removed = BTreeSet::new();
+        for &id in items.iter() {
+            let Head::String(name) = self.force(id, depth)? else {
+                return Err(Error::Type("string name in removeAttrs"));
+            };
+            self.charge_insert(&name, removed.len())?;
+            removed.insert(name);
+        }
+        if removed.is_empty() {
+            return Ok(Head::Set(fields));
+        }
+        let mut kept = Fields::new();
+        for (name, value) in fields.iter() {
+            self.charge_insert(name, removed.len())?;
+            if !removed.contains(name.as_ref()) {
+                kept.push((name.clone(), *value));
+            }
+        }
+        Ok(Head::Set(Rc::new(kept)))
     }
 
     pub(super) fn intersect_attrs(
