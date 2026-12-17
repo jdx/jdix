@@ -1,17 +1,20 @@
 mod attributes;
+mod bindings;
 mod builtins;
 mod equality;
 mod imports;
+mod inspect;
 mod lists;
 mod validate;
 mod values;
 
 use crate::bundle::{Bundle, SourcePath};
-use crate::parse::{Binding, Bindings, Expr, Param};
+use crate::parse::{Expr, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
 use imports::Imports;
+use inspect::Kind;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -148,6 +151,10 @@ impl<'a> Eval<'a> {
                     Thunk::Unsupported("built-in")
                 },
             ),
+            (
+                "isNull",
+                Thunk::Done(Head::Primitive(Primitive::Is(Kind::Null))),
+            ),
             ("map", Thunk::Done(Head::Primitive(Primitive::Map(None)))),
             ("null", Thunk::Done(Head::Null)),
             ("throw", Thunk::Done(Head::Primitive(Primitive::Throw))),
@@ -282,153 +289,6 @@ impl<'a> Eval<'a> {
         };
         self.heap[id] = Thunk::Done(result.clone());
         Ok(result)
-    }
-
-    fn bind(
-        &mut self,
-        fields: &'a Bindings,
-        env: &Env<'a>,
-        recursive: bool,
-        depth: usize,
-    ) -> Result<Rc<Fields<'a>>> {
-        let mut ids = Fields::new();
-        for (name, id) in fields.named.keys().zip(self.heap.len()..) {
-            self.charge(128 + name.len())?;
-            ids.push((name.as_str().into(), id));
-        }
-        // Only static names introduce lexical bindings, even in a recursive set.
-        let ids = Rc::new(ids);
-        let scope = if recursive {
-            env.extend(ids.clone())
-        } else {
-            env.clone()
-        };
-        self.charge(128 * fields.sources.len())?;
-        let source_base = self.heap.len() + ids.len();
-        for (name, binding) in &fields.named {
-            self.push(match binding {
-                Binding::Value(expr) => Thunk::Pending(expr, scope.clone()),
-                Binding::Outer(var) => Thunk::Pending(var, env.clone()),
-                Binding::From(index) => Thunk::Inherited(source_base + index, name),
-            });
-        }
-        for source in &fields.sources {
-            self.push(Thunk::Pending(source, scope.clone()));
-        }
-        if fields.dynamic.is_empty() {
-            return Ok(ids);
-        }
-        let mut all: BTreeMap<_, _> = ids.iter().cloned().collect();
-        for (key, value) in &fields.dynamic {
-            let name = match self.evaluate(key, &scope, depth + 1)? {
-                Head::Null => continue,
-                Head::String(name) => name,
-                _ => return Err(Error::Type("string or null attribute name")),
-            };
-            self.charge_insert(&name, all.len())?;
-            let id = self.push(Thunk::Pending(value, scope.clone()));
-            if all.insert(Cow::Owned(name.to_string()), id).is_some() {
-                return Err(Error::Duplicate(name.to_string()));
-            }
-        }
-        Ok(Rc::new(all.into_iter().collect()))
-    }
-
-    fn update(&mut self, terms: &'a [Expr], env: &Env<'a>, depth: usize) -> Result<Head<'a>> {
-        // Nix evaluates the right operand first. Retain its field IDs on
-        // collisions without forcing values or rebuilding intermediate sets.
-        let mut merged = BTreeMap::new();
-        for term in terms.iter().rev() {
-            let fields = match self.evaluate(term, env, depth + 1)? {
-                Head::Set(fields) => fields,
-                Head::Builtins | Head::Recipe(_) => {
-                    return Err(Error::Unsupported("updating builtins or derivations"));
-                }
-                _ => return Err(Error::Type("attribute set operands for //")),
-            };
-            for (name, id) in fields.iter() {
-                self.charge_insert(name, merged.len())?;
-                merged.entry(name.clone()).or_insert(*id);
-            }
-        }
-        Ok(Head::Set(Rc::new(merged.into_iter().collect())))
-    }
-
-    fn apply(&mut self, func: Head<'a>, arg: Id, depth: usize) -> Result<Head<'a>> {
-        if depth >= MAX_EVAL_DEPTH {
-            return Err(Error::Limit);
-        }
-        match func {
-            Head::Closure(param, body, env) => {
-                let scope = self.bind_argument(param, arg, &env, depth)?;
-                self.evaluate(body, &scope, depth + 1)
-            }
-            Head::Primitive(op) => self.apply_primitive(op, arg, depth),
-            Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
-                Err(Error::Unsupported("callable attribute sets"))
-            }
-            _ => Err(Error::Type("function")),
-        }
-    }
-
-    fn bind_argument(
-        &mut self,
-        param: &'a Param,
-        arg: Id,
-        env: &Env<'a>,
-        depth: usize,
-    ) -> Result<Env<'a>> {
-        let mut defaults = Vec::new();
-        let bindings = match param {
-            Param::Name(name) => [(name.as_str().into(), arg)].into(),
-            Param::Fields { names, open, alias } => {
-                let Head::Set(fields) = self.force(arg, depth)? else {
-                    return Err(Error::Type("attribute set argument"));
-                };
-                let mut bindings = Fields::new();
-                for (name, default) in names {
-                    self.charge(64 + name.len())?;
-                    let id = match self.lookup(&fields, name)? {
-                        Some(id) => id,
-                        None => {
-                            let expr = default
-                                .as_ref()
-                                .ok_or_else(|| Error::Missing(name.clone()))?;
-                            self.charge(128)?;
-                            let id = self.heap.len() + defaults.len();
-                            defaults.push(expr);
-                            id
-                        }
-                    };
-                    bindings.push((name.as_str().into(), id));
-                }
-                if !open && fields.len() != names.len() - defaults.len() {
-                    for (name, _) in fields.iter() {
-                        if self.lookup(&bindings, name)?.is_none() {
-                            return Err(Error::Unexpected(name.to_string()));
-                        }
-                    }
-                }
-                // The alias names the raw argument. It is not an accepted
-                // keyword and does not acquire any absent default fields.
-                if let Some(name) = alias {
-                    self.charge_insert(name, bindings.len())?;
-                    let position =
-                        bindings.partition_point(|(key, _)| key.as_ref() < name.as_str());
-                    bindings.insert(position, (name.as_str().into(), arg));
-                }
-                bindings
-            }
-        };
-        // Install all parameters before capturing the scope for defaults.
-        // A missing field can refer to any sibling, including a later default.
-        let scope = env.extend(Rc::new(bindings));
-        self.heap.extend(
-            defaults
-                .into_iter()
-                .map(|expr| Thunk::Pending(expr, scope.clone())),
-        );
-        Ok(scope)
     }
 
     fn condition(&mut self, expr: &'a Expr, env: &Env<'a>, depth: usize) -> Result<bool> {

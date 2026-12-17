@@ -1,4 +1,4 @@
-use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH, Thunk};
+use super::{Eval, Fields, Head, Id, Kind, MAX_EVAL_DEPTH, Thunk};
 use crate::{Error, Result};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 pub(super) enum Primitive {
+    TypeOf,
+    Is(Kind),
     Length,
     ElemAt(Option<Id>),
     Map(Option<Id>),
@@ -36,6 +38,8 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            Primitive::TypeOf => Ok(Head::String(self.kind(arg, depth)?.name().into())),
+            Primitive::Is(expected) => Ok(Head::Bool(self.kind(arg, depth)? == expected)),
             Primitive::Import => self.import(arg, depth),
             Primitive::Derivation => Ok(Head::Recipe(arg)),
             Primitive::Map(None) => Ok(Head::Primitive(Primitive::Map(Some(arg)))),

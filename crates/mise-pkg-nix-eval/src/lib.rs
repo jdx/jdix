@@ -9,8 +9,13 @@
 //!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
 //! `map`, `filter`, `concatLists`, `concatStringsSep`, `attrNames`, `hasAttr`,
-//! `getAttr` and `listToAttrs`. Both `map` and `toString` are available without
-//! the `builtins.` prefix. Explicit `toString` accepts plain values and sets
+//! `getAttr` and `listToAttrs`. `builtins.typeOf` and the `isAttrs`, `isBool`,
+//! `isFloat`, `isFunction`, `isInt`, `isList`, `isNull`, `isPath` and `isString`
+//! predicates inspect only the outer type. Float values remain unsupported.
+//! `map`, `isNull` and `toString` are available without
+//! the `builtins.` prefix. As a global, `isNull` takes precedence over a
+//! helper supplied by `with helpers;`. Use `helpers.isNull` for that helper.
+//! Explicit `toString` accepts plain values and sets
 //! with `__toString` or `outPath`.
 //! Interpolation requires strings. A computed null name omits the field in a
 //! definition. A pattern alias retains the original set without filling in defaults.
