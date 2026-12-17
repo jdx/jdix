@@ -371,3 +371,83 @@ fn evaluates_the_closure_of_a_package_from_fetched_inputs() {
         .unwrap_err();
     assert!(err.to_string().contains("legacyPackages"), "{err}");
 }
+
+#[derive(Default)]
+struct MemoryCache(RefCell<BTreeMap<String, Vec<u8>>>);
+
+impl super::SourceCache for MemoryCache {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        Ok(self
+            .0
+            .borrow()
+            .get(hash)
+            .map(|nar| Box::new(io::Cursor::new(nar.clone())) as _))
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        assert_eq!(sri(nar), hash);
+        assert!(
+            self.0
+                .borrow_mut()
+                .insert(hash.into(), nar.into())
+                .is_none()
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn verified_nars_replay_offline_across_projects_by_hash() {
+    let cache = MemoryCache::default();
+    let hash = sri(&expected_nar());
+    let first = lock(&hash);
+    let fetched = FetchedSources::fetch_cached(&first, digest(&first), &cache, |url| {
+        assert_eq!(url, URL);
+        Ok(io::Cursor::new(github_tarball(FLAKE)))
+    })
+    .unwrap();
+    assert_eq!(fetched.downloads(), 1);
+    assert_eq!(cache.0.borrow().len(), 1);
+
+    let second = first.replace("demo", "mirror");
+    let offline = || {
+        FetchedSources::fetch_cached::<&[u8]>(&second, digest(&second), &cache, |_| {
+            panic!("unexpected network")
+        })
+    };
+    let cached = offline().unwrap();
+    assert_eq!(cached.downloads(), 0);
+    assert_eq!(cached.archives(), fetched.archives());
+
+    cache.0.borrow_mut().get_mut(&hash).unwrap()[0] ^= 1;
+    assert!(matches!(offline(), Err(BuildError::Invalid(msg)) if msg.contains("cached source")));
+}
+
+#[test]
+fn failed_verification_never_populates_the_cache() {
+    let cache = MemoryCache::default();
+    let lock = lock(&sri(&expected_nar()));
+    let result = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |_| {
+        Ok(io::Cursor::new(github_tarball(b"wrong")))
+    });
+    assert!(matches!(result, Err(BuildError::Invalid(_))));
+    assert!(cache.0.borrow().is_empty());
+}
+
+#[test]
+fn cached_inputs_obey_both_remaining_budgets() {
+    let nar = expected_nar();
+    let hash = sri(&nar);
+    let check = |nar_bytes, entries| {
+        super::cache::verify(
+            nar.as_slice(),
+            &hash,
+            super::TarballLimits { nar_bytes, entries },
+            "lib",
+        )
+    };
+    let nodes = check(nar.len(), 5).unwrap().1;
+    assert_eq!(nodes, 5);
+    assert!(check(nar.len() - 1, nodes).is_err());
+    assert!(check(nar.len(), nodes - 1).is_err());
+}

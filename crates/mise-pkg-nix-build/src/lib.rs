@@ -64,7 +64,7 @@ pub use derivation::{
 };
 pub use mise_pkg_nix_eval::verified::Installable;
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
-pub use sources::{BoundSource, FetchedSources, FlakeSources};
+pub use sources::{BoundSource, FetchedSources, FlakeSources, SourceCache};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
