@@ -36,6 +36,9 @@
 //! 24 nested delimiters, 32 unquoted dots along one nested path (including
 //! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
+//! `builtins.split` accepts nonempty literal delimiters, escaped ERE
+//! metacharacters, and an optional capture around the whole delimiter.
+//!
 //! `builtins.splitVersion` splits a string at dots, hyphens and transitions
 //! between ASCII digits and other characters. It preserves leading zeros
 //! and omits empty components. [`builtins.compareVersions`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-compareVersions)

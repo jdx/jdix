@@ -9,6 +9,7 @@ mod json;
 mod lists;
 mod replace;
 mod sets;
+mod split;
 mod toml;
 mod validate;
 mod values;

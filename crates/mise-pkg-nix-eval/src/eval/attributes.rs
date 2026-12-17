@@ -143,6 +143,7 @@ impl<'a> Eval<'a> {
                 "concatStringsSep" => Primitive::ConcatStringsSep(None),
                 "fromJSON" => Primitive::FromJson,
                 "fromTOML" => Primitive::FromToml,
+                "split" => Primitive::Split(None),
                 "splitVersion" => Primitive::SplitVersion,
                 "lessThan" => Primitive::LessThan(None),
                 "compareVersions" => Primitive::CompareVersions(None),

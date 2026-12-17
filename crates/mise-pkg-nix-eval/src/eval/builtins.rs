@@ -9,6 +9,7 @@ pub(super) enum Primitive {
     FromToml,
     GetEnv,
     SplitVersion,
+    Split(Option<Id>),
     CompareVersions(Option<Id>),
     LessThan(Option<Id>),
     Seq(Option<Id>),
@@ -92,6 +93,8 @@ impl<'a> Eval<'a> {
             }
             Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
+            Primitive::Split(None) => Ok(Head::Primitive(Primitive::Split(Some(arg)))),
+            Primitive::Split(Some(pattern)) => self.split(pattern, arg, depth),
             Primitive::LessThan(None) => Ok(Head::Primitive(Primitive::LessThan(Some(arg)))),
             Primitive::LessThan(Some(left)) => {
                 let lhs = self.force(left, depth)?;
