@@ -13,7 +13,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 
+mod go_vendor;
 mod substitution;
+pub(crate) use go_vendor::GoVendorEnv;
+pub use go_vendor::{GoVendorLimits, GoVendorOutput};
 
 /// A selected executable and its authenticated, verbatim runtime closure.
 pub struct CachedProgram {

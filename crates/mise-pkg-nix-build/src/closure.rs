@@ -22,7 +22,9 @@ mod receipt;
 mod replay;
 pub use develop::dev_shell_inputs;
 #[cfg(target_os = "linux")]
-pub use program::{CachedProgram, CachedProgramReceipt};
+pub(crate) use program::GoVendorEnv;
+#[cfg(target_os = "linux")]
+pub use program::{CachedProgram, CachedProgramReceipt, GoVendorLimits, GoVendorOutput};
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
 #[cfg(target_os = "linux")]

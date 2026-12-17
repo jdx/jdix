@@ -8,6 +8,8 @@ mod develop;
 mod fixed_nars;
 #[path = "closure/go_proxy.rs"]
 mod go_proxy;
+#[path = "closure/go_vendor.rs"]
+mod go_vendor;
 #[path = "closure/multi.rs"]
 mod multi;
 #[path = "closure/program.rs"]
