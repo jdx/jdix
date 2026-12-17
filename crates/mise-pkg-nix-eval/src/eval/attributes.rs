@@ -125,6 +125,7 @@ impl<'a> Eval<'a> {
                 "elem" => Primitive::Elem(None),
                 "elemAt" => Primitive::ElemAt(None),
                 "map" => Primitive::Map(None),
+                "genericClosure" => Primitive::GenericClosure,
                 "genList" => Primitive::GenList(None),
                 "concatMap" => Primitive::ConcatMap(None),
                 "mapAttrs" => Primitive::MapAttrs(None),

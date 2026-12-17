@@ -240,6 +240,10 @@ impl<'a> Eval<'a> {
                 "__match",
                 Thunk::Done(Head::Primitive(Primitive::Match(None))),
             ),
+            (
+                "__genericClosure",
+                Thunk::Done(Head::Primitive(Primitive::GenericClosure)),
+            ),
             ("__seq", Thunk::Done(Head::Primitive(Primitive::Seq(None)))),
             (
                 "__deepSeq",

@@ -1,3 +1,4 @@
+mod closure;
 mod collect;
 
 use super::{Eval, Fields, Head, Id, Thunk};
