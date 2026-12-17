@@ -37,10 +37,15 @@ pub enum SandboxError {
 }
 
 /// A likely cause of a failed sandbox setup, detected from the host.
+///
+/// Detection reads marker files and sysctls; it does not establish which
+/// control denied the setup. Each hint therefore leads with the binary cache,
+/// and presents any change to host or container policy as a trade-off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SandboxHint {
-    /// Docker's default seccomp, AppArmor and `/proc` masking block it.
+    /// Running in Docker, whose default seccomp, AppArmor and `/proc`
+    /// masking block Bubblewrap.
     Docker,
     /// Another container runtime, such as Podman.
     Container,
@@ -55,26 +60,28 @@ impl fmt::Display for SandboxHint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             Self::Docker => {
-                "Docker's default profiles block the namespaces and mounts it needs. \
-                 Start the container with --security-opt seccomp=unconfined \
-                 --security-opt apparmor=unconfined --security-opt systempaths=unconfined, \
-                 or install from a binary cache instead of building"
+                "Install from a binary cache instead of building. This is a Docker \
+                 container, and Docker's default seccomp and AppArmor profiles and \
+                 masked /proc paths block Bubblewrap. Relaxing them with \
+                 --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+                 --security-opt systempaths=unconfined weakens the isolation between \
+                 the container and its host"
             }
             Self::Container => {
-                "Container runtimes usually block the namespaces and mounts it needs. \
-                 Allow unprivileged user namespaces, mounts and a new /proc in the \
-                 container, or install from a binary cache instead of building"
+                "Install from a binary cache instead of building. This is a container, \
+                 and its runtime may block the user namespaces, mounts or new /proc \
+                 that Bubblewrap needs"
             }
             Self::AppArmor => {
-                "This kernel restricts unprivileged user namespaces through AppArmor \
-                 (kernel.apparmor_restrict_unprivileged_userns = 1). Allow them for \
-                 /usr/bin/bwrap with an AppArmor profile, or install from a binary \
-                 cache instead of building"
+                "Install from a binary cache instead of building. This kernel restricts \
+                 unprivileged user namespaces through AppArmor \
+                 (kernel.apparmor_restrict_unprivileged_userns = 1). An AppArmor profile \
+                 for /usr/bin/bwrap can allow them"
             }
             Self::UserNamespacesDisabled => {
-                "Unprivileged user namespaces are disabled (kernel.unprivileged_userns_clone \
-                 or user.max_user_namespaces). Enable them, or install from a binary cache \
-                 instead of building"
+                "Install from a binary cache instead of building. Unprivileged user \
+                 namespaces are disabled (kernel.unprivileged_userns_clone or \
+                 user.max_user_namespaces), and no container setting changes that"
             }
             Self::Unknown => return Ok(()),
         };
@@ -92,7 +99,13 @@ impl SandboxHint {
 
     fn classify(exists: impl Fn(&str) -> bool, read: impl Fn(&str) -> Option<String>) -> Self {
         let sysctl = |path| read(path).map(|value| value.trim().to_owned());
-        if exists("/.dockerenv") {
+        // A disabled namespace sysctl blocks Bubblewrap whatever the container
+        // allows, so it takes precedence over container markers.
+        if sysctl("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0")
+            || sysctl("/proc/sys/user/max_user_namespaces").as_deref() == Some("0")
+        {
+            Self::UserNamespacesDisabled
+        } else if exists("/.dockerenv") {
             Self::Docker
         } else if exists("/run/.containerenv") {
             Self::Container
@@ -100,10 +113,6 @@ impl SandboxHint {
             == Some("1")
         {
             Self::AppArmor
-        } else if sysctl("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0")
-            || sysctl("/proc/sys/user/max_user_namespaces").as_deref() == Some("0")
-        {
-            Self::UserNamespacesDisabled
         } else {
             Self::Unknown
         }
@@ -333,6 +342,14 @@ mod tests {
             classify(&[("/proc/sys/user/max_user_namespaces", "63000\n")]),
             SandboxHint::Unknown
         );
+        // Relaxing Docker's profiles cannot lift a disabled sysctl.
+        assert_eq!(
+            classify(&[
+                ("/.dockerenv", ""),
+                ("/proc/sys/user/max_user_namespaces", "0\n")
+            ]),
+            SandboxHint::UserNamespacesDisabled
+        );
     }
 
     #[test]
@@ -349,6 +366,18 @@ mod tests {
             "systempaths=unconfined",
         ] {
             assert!(text.contains(flag), "{text}");
+        }
+        for hint in [
+            SandboxHint::Docker,
+            SandboxHint::Container,
+            SandboxHint::AppArmor,
+            SandboxHint::UserNamespacesDisabled,
+        ] {
+            let text = hint.to_string();
+            assert!(
+                text.starts_with(". Install from a binary cache instead of building."),
+                "{text}"
+            );
         }
         let plain = SandboxError::Setup {
             message: "bwrap exited with exit status: 1".into(),

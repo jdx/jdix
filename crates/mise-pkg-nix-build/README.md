@@ -10,7 +10,7 @@ Only run code you trust. The caller remains responsible for time and resource li
 
 ## Check the sandbox
 
-Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the isolation every build uses (namespaces, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`, and remembers a success for the rest of the process. This happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: Docker, another container runtime, AppArmor's restriction on unprivileged user namespaces, or user namespaces disabled by a sysctl. A builder that fails is still reported as `BuildError::Failed`.
+Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the isolation every build uses (namespaces, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`, and remembers a success for the rest of the process. This happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: user namespaces disabled by a sysctl, Docker, another container runtime, or AppArmor's restriction on unprivileged user namespaces. Hints come from marker files and sysctls, not from the control that actually denied the setup, so every hint recommends the binary cache first. The Docker hint names the options that relax its profiles only as a trade-off. A builder that fails is still reported as `BuildError::Failed`.
 
 Call `check_sandbox()` ahead of time to skip builds on a host that can't run them. An error means no build can run here, so go straight to a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when Bubblewrap set up the isolation every build uses but the probe didn't run: the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, or those binds were refused.
 
@@ -27,7 +27,7 @@ if let Err(error) = check_sandbox() {
 }
 ```
 
-Docker's default seccomp and AppArmor profiles, along with its masked `/proc` paths, block the sandbox. A container needs all three of these options:
+Docker's default seccomp and AppArmor profiles, along with its masked `/proc` paths, block the sandbox. If you accept weaker isolation between the container and its host, and user namespaces aren't disabled on the host, a container needs all three of these options:
 
 ```sh
 docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
