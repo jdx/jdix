@@ -9,6 +9,7 @@ pub(super) enum Primitive {
     FromToml,
     GetEnv,
     SplitVersion,
+    Match(Option<Id>),
     Split(Option<Id>),
     Substring(Option<Id>),
     Slice { start: Id, length: Id },
@@ -101,6 +102,8 @@ impl<'a> Eval<'a> {
                 Ok(Head::Primitive(Primitive::Slice { start, length: arg }))
             }
             Primitive::Slice { start, length } => self.substring(start, length, arg, depth),
+            Primitive::Match(None) => Ok(Head::Primitive(Primitive::Match(Some(arg)))),
+            Primitive::Match(Some(pattern)) => self.match_string(pattern, arg, depth),
             Primitive::Split(None) => Ok(Head::Primitive(Primitive::Split(Some(arg)))),
             Primitive::Split(Some(pattern)) => self.split(pattern, arg, depth),
             Primitive::LessThan(None) => Ok(Head::Primitive(Primitive::LessThan(Some(arg)))),

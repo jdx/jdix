@@ -36,6 +36,11 @@
 //! 24 nested delimiters, 32 unquoted dots along one nested path (including
 //! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
+//! `builtins.match` and `__match` match a whole string using ASCII literal
+//! bytes, escaped metacharacters, single-byte dots and greedy `*`, `+`, `?`
+//! on individual atoms. Captures cannot be nested or repeated. Patterns
+//! are limited to 1024 bytes and the matching table shares the work budget.
+//!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.
 //! `builtins.split` accepts nonempty literal delimiters, escaped ERE

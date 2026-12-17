@@ -7,6 +7,7 @@ mod imports;
 mod inspect;
 mod json;
 mod lists;
+mod matching;
 mod replace;
 mod sets;
 mod split;
@@ -234,6 +235,10 @@ impl<'a> Eval<'a> {
             (
                 "__elem",
                 Thunk::Done(Head::Primitive(Primitive::Elem(None))),
+            ),
+            (
+                "__match",
+                Thunk::Done(Head::Primitive(Primitive::Match(None))),
             ),
             ("__seq", Thunk::Done(Head::Primitive(Primitive::Seq(None)))),
             (
