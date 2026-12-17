@@ -87,3 +87,48 @@ Only an explicit first use without such a floor should supply `None`.
 Missing or corrupt state after initialization must fail closed. Keep a
 separate checkpoint for each trusted feed, including during key rotation.
 The library leaves clock trust, HTTP policy and state storage to the caller.
+
+## Selective installer client
+
+`mise_pkg::nix::catalog::feed::Client` implements the refresh protocol above
+for v2 installer catalogs. Provide a trusted public key and minimum checkpoint
+out of band. Use a persistent absolute directory under private trusted parents
+on a filesystem with exclusive file locking and atomic replacement. Protect
+the state against local replacement and rollback. Never put it in a project
+or in a directory that cache cleanup can remove.
+
+```rust
+use mise_pkg::nix::catalog::{self, feed::{Checkpoint, Client}};
+
+let floor: Checkpoint = trusted_checkpoint.parse()?;
+let client = Client::new(state, key, floor);
+if first_use {
+    client.initialize()?;
+}
+let shard = client.refresh("jq", "x86_64-linux", now, fetch)?;
+let output = catalog::select(&shard, "jq", "x86_64-linux", "jq", ["1.8.2"], "bin")?;
+let locked = output.record().clone();
+// A later offline lookup checks the full saved identity.
+let cached = client.cached("jq", "x86_64-linux", now)?;
+catalog::select_locked(&cached, "jq", "x86_64-linux", "jq", "1.8.2", "bin", &locked)?;
+```
+
+- Call `initialize` only during explicit first-use provisioning for this key.
+  It creates a new key namespace below the existing directory. Lost or broken
+  state requires trusted recovery. Never infer first use from a failed read.
+- For fresh resolution, `refresh` reads the pointer and reuses verified immutable
+  bytes. A cold lookup reads one pointer, two signed documents with detached
+  signatures and one requested shard. It advances the checkpoint only after
+  verifying the shard, under an exclusive lock that rechecks the durable floor.
+  Concurrent fetches run outside the lock. A losing stale refresh fails.
+- For a lock, `current` skips the pointer and reads through immutable cache
+  misses at the effective checkpoint. Use `cached` to forbid network access.
+  Pass the shard to `select_locked` with an independently retained record
+  and the exact requested identity. No expired snapshot or alternative release
+  is accepted. On expiry, explicitly refresh and check the same lock again.
+- The host supplies trusted Unix seconds at the start of each operation.
+  The callback receives relative paths under `v1/<key-sha256>/`. Stream bytes
+  from a fixed trusted origin, reject redirects off origin and unsuccessful
+  responses, and enforce timeouts. The client limits each read before parsing.
+  A failed download or corrupt cached object fails the request. It never
+  silently retries with older state. Immutable files accumulate across renewals.
