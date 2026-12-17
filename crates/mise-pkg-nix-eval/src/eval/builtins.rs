@@ -72,7 +72,10 @@ impl<'a> Eval<'a> {
                 if matches!(op, Primitive::GetAttr(_)) {
                     return self.select(set, &key, depth);
                 }
-                if !matches!(set, Head::Set(_) | Head::Builtins | Head::Recipe(_)) {
+                if !matches!(
+                    set,
+                    Head::Set(_) | Head::Builtins | Head::Recipe(_) | Head::FlakeSelf(_)
+                ) {
                     return Err(Error::Type("attribute set"));
                 }
                 Ok(Head::Bool(self.has_field(&set, &key, depth)?))
@@ -212,6 +215,7 @@ impl<'a> Eval<'a> {
                 self.stringify(result, output, ancestors, depth + 1, mode)?;
                 ancestors.pop();
             }
+            Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),
             Head::Builtins => return Err(Error::Unsupported("builtins attribute set")),
