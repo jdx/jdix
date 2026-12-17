@@ -229,6 +229,8 @@ class Replay(unittest.TestCase):
         job = plan["batches"][0][0]
         self.assertEqual(job["resolution"]["tool"], "new")
         self.assertEqual(plan["remaining_jobs"], 0)
+        obj, = job["closure"].values()
+        self.assertEqual(plan["closure"], dict(objects=1, archive_bytes=obj["file_bytes"], nar_bytes=obj["nar_bytes"]))
         failing = self.root / "failure.json"
         passing = self.root / "success.json"
         expired = self.root / "expired.json"
@@ -248,6 +250,8 @@ class Replay(unittest.TestCase):
         self.assertEqual(plan["batches"], [])
         self.assertEqual(plan["held_receipts"], 0)
         self.assertEqual(plan["reused_passing_receipts"], 1)
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.advance_daily("unverified", receipts={self.system: [(passing, "0" * 64)]})
 
     def test_daily_retry_budget_preserves_unattempted_jobs(self):
         def stop(_root, jobs, _narinfos, **_options):
