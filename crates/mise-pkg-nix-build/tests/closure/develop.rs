@@ -1,0 +1,129 @@
+use super::*;
+use mise_pkg_nix_build::{Installable, dev_shell_inputs};
+use mise_pkg_nix_eval::verified::installable_closure;
+use mise_pkg_store::source::{LargeSource, nar_hash};
+
+#[test]
+fn selects_and_stages_a_shell_with_a_local_source() {
+    let (_, cache, path, nar) = local_app(b"not executable shell code");
+    let snapshot = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let shell = installable_closure(
+        r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#,
+        &snapshot,
+        &BTreeMap::new(),
+        &system,
+        Installable::DevShell(None),
+    )
+    .unwrap();
+    assert_eq!(shell.attribute, format!("devShells.{system}.default"));
+    let dirs = Dirs::new();
+    let plan = |source: &str, bytes: &[u8]| {
+        dev_shell_inputs(
+            &shell,
+            &cache.client(),
+            &dirs.store,
+            &BTreeMap::from([(source.to_owned(), bytes)]),
+            |key| cache.fetch(key),
+        )
+    };
+    assert!(matches!(
+        plan(&shell.outputs()["out"], &nar),
+        Err(BuildError::Invalid(_))
+    ));
+    assert!(cache.requests.borrow().is_empty());
+    let staged = plan(&path, &nar).unwrap();
+    assert_eq!(staged.len(), 3);
+    let src = staged.iter().find(|o| o.store_path == path).unwrap();
+    assert_eq!(
+        fs::read(src.path.join("message")).unwrap(),
+        b"from-snapshot\n"
+    );
+    assert!(!cache.requested(&shell.outputs()["out"]));
+    assert!(matches!(
+        plan(&path, b"bad archive"),
+        Err(BuildError::Invalid(_))
+    ));
+    assert!(!cache.requested(&path));
+}
+
+#[test]
+fn skips_the_shell_output_and_build_only_inputs_even_on_a_root_cache_hit() {
+    let mut cache = FakeCache::new();
+    populate(
+        &mut cache,
+        b"not executed",
+        &[OUT, BUSYBOX, TOOL, STDENV, BUILDER, SRC],
+    );
+    let dirs = Dirs::new();
+    let staged = dev_shell_inputs(
+        &closure(),
+        &cache.client(),
+        &dirs.store,
+        &BTreeMap::new(),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert_eq!(
+        store_paths(staged.iter().map(|object| object.store_path.as_str())),
+        store_paths([BUSYBOX, TOOL, STDENV, BUILDER, SRC])
+    );
+    assert!(!cache.requested(OUT));
+    assert!(!cache.requested(BOOT));
+    let requests = cache.requests.borrow();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|key| **key == narinfo_key(BUSYBOX))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn misses_and_corrupt_inputs_never_fall_back_to_a_build() {
+    let mut cache = FakeCache::new();
+    populate(
+        &mut cache,
+        b"not executed",
+        &[BUSYBOX, STDENV, BUILDER, SRC],
+    );
+    let dirs = Dirs::new();
+    let stage = |cache: &FakeCache| {
+        dev_shell_inputs(
+            &closure(),
+            &cache.client(),
+            &dirs.store,
+            &BTreeMap::new(),
+            |key| cache.fetch(key),
+        )
+    };
+    assert!(
+        matches!(stage(&cache), Err(BuildError::Unsupported(msg)) if msg.contains(TOOL_DRV) && msg.contains(TOOL))
+    );
+    populate(&mut cache, b"", &[TOOL]);
+    cache.files.insert(narinfo_key(TOOL), b"malformed".to_vec());
+    assert!(matches!(stage(&cache), Err(BuildError::Cache(_))));
+    assert!(!cache.requested(OUT));
+    assert!(!cache.requested(BOOT));
+}
+
+#[test]
+fn local_sources_cannot_satisfy_signed_runtime_references() {
+    let (app, mut cache, path, nar) = local_app(b"not executed");
+    let dirs = Dirs::new();
+    let stdenv = app.derivations[&app.drv_path].json["env"]["stdenv"]
+        .as_str()
+        .unwrap();
+    cache.add(stdenv, Node::Dir(vec![]), &[&path]);
+    let result = dev_shell_inputs(
+        &app,
+        &cache.client(),
+        &dirs.store,
+        &BTreeMap::from([(path.clone(), nar.as_slice())]),
+        |key| cache.fetch(key),
+    );
+    assert!(matches!(result, Err(BuildError::Cache(_))));
+    assert!(cache.requested(&path));
+    assert!(!dirs.store.join(base(&path)).exists());
+}

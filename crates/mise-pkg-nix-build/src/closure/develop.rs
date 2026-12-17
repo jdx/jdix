@@ -1,0 +1,71 @@
+use super::{Cache, Derivations, STORE, Transport, private_dir};
+use crate::{BuildError, LocalObject};
+use BuildError::{Invalid, Unsupported};
+use mise_pkg_nix_eval::verified::FlakeClosure;
+use mise_pkg_store::Client;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
+use std::path::Path;
+
+/// Stage the inputs of a selected development shell without building anything.
+///
+/// Pass an authenticated [FlakeClosure] and an existing private directory for
+/// verbatim store objects. The requested dependency outputs, sandbox shell and
+/// their runtime closures must be available in the signed cache. Neither the
+/// shell derivation's own output nor the build inputs of cached dependencies
+/// are requested. A missing input fails planning without trying a local build.
+///
+/// As in [super::ClosurePlan::with_sources], `sources` maps original source
+/// store paths to complete, uncompressed NARs. Only direct source edges may
+/// use them. A failed identity check never falls back to the cache. Supply an
+/// empty map to require all sources from the cache. The transport returns
+/// [io::ErrorKind::NotFound] only for definite misses.
+///
+/// Keep the returned verified objects immutable through command execution.
+pub fn dev_shell_inputs<R: Read>(
+    closure: &FlakeClosure,
+    client: &Client,
+    store: &Path,
+    sources: &BTreeMap<String, &[u8]>,
+    fetch: impl FnMut(&str) -> io::Result<R>,
+) -> Result<Vec<LocalObject>, BuildError> {
+    private_dir(store)?;
+    let root = closure.drv_path.as_str();
+    let graph = Derivations::new(closure)?;
+    graph.check_buildable(root)?;
+    let shell = graph.shell(root)?;
+    for path in sources.keys() {
+        if !closure.sources.contains(path) {
+            return Err(Invalid(format!("undeclared local source {path}")));
+        }
+    }
+
+    let mut cache = Cache {
+        client,
+        store,
+        transport: Transport::new(fetch),
+        objects: BTreeMap::new(),
+    };
+    let edges = &graph.edges[root];
+    for (drv, outputs) in &edges.drvs {
+        for output in outputs {
+            let path = graph.output(drv, output)?;
+            if !cache.probe(path)? {
+                return Err(Unsupported(format!(
+                    "development shell input {drv}:{output} ({path}) is not in the binary cache"
+                )));
+            }
+            cache.install(path)?;
+        }
+    }
+    let mut local = BTreeSet::new();
+    for src in &edges.srcs {
+        let path = format!("{STORE}{src}");
+        if !closure.sources.contains(&path) {
+            return Err(Invalid(format!("undeclared shell source {path}")));
+        }
+        cache.source(&path, root, sources, &mut local)?;
+    }
+    cache.finish_inputs(&shell, local, sources)?;
+    Ok(cache.objects.into_values().collect())
+}
