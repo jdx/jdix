@@ -123,6 +123,46 @@ fn rejected(output: Output) {
 }
 
 #[test]
+fn standalone_catalog_accepts_dash_prefixed_paths() {
+    let dir = tempdir().unwrap();
+    fs::copy(fixture(), dir.path().join("--help")).unwrap();
+
+    let cli = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mise-pkg-catalog"));
+        command.current_dir(dir.path());
+        command
+    };
+    let (input, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(&[7; 32]).unwrap();
+    drop(writer);
+    let checkpoint = success(
+        cli()
+            .args(["stage", "-release", "1", "100", "200", "--help"])
+            .stdin(input)
+            .output()
+            .unwrap(),
+    );
+
+    for key in ["-trusted.key", "-h", "--help", "--"] {
+        fs::copy(dir.path().join("-release/public.key"), dir.path().join(key)).unwrap();
+        assert_eq!(
+            success(
+                cli()
+                    .args(["verify", "-release/catalog", key, "150", "new"])
+                    .output()
+                    .unwrap(),
+            ),
+            checkpoint,
+        );
+    }
+
+    for args in [["help", "verify"], ["verify", "--help"]] {
+        let help = success(cli().args(args).output().unwrap());
+        assert!(help.contains("Usage: mise-pkg-catalog verify"));
+    }
+}
+
+#[test]
 fn enforce_validity_and_monotonic_checkpoints() {
     let dir = tempdir().unwrap();
     let one = dir.path().join("one");

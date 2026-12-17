@@ -22,8 +22,9 @@ manual review. See [the approval list](approved.json) for the initial scope.
 Adding a tool also requires a source mapping and a native executable check.
 
 The [Nix index workflow](../.github/workflows/nix-index.yml) runs daily at
-06:23 UTC. It can open one review PR for new pins. Buildkite installs the
-changed selection in temporary prefixes on Linux x64 and Apple Silicon,
+06:23 UTC. It can open one review PR for new pins. Buildkite tests pin changes
+and every main commit. It installs the approved packages in temporary
+prefixes on Linux x64 and Apple Silicon,
 checks the relocated binaries and removes the prefixes. It never runs them.
 Review the source revision, version, output and store path before merging.
 The signing job reads only the checked-in approvals on green `main`. Failed
@@ -50,7 +51,7 @@ before uploading, checks immutable objects through HTTPS, then conditionally
 replaces the channel pointer and confirms the write. The journal stores only
 public checkpoints. The previous preview remains independent.
 
-If an upload stopped, rerun with `publish`. A pointer matching the recorded
+If an upload stopped, rerun with `publish`. A pointer matching any outstanding
 candidate completes the interrupted transition. A different pointer or
 missing journal stops publication. Restore independent journal evidence
 before retrying. Never reset the sequence for an existing key. To revert a

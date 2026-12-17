@@ -61,22 +61,20 @@ advisories_needed() {
   ! git diff --quiet "origin/$base...HEAD" -- Cargo.lock ':(glob)**/Cargo.toml' deny.toml
 }
 
-# Run on the existing native test agents for changes to the approved pins
-# or the installer check. A missing base is a reason to test, never to skip.
-catalog_changed() {
-  local base=HEAD^..HEAD
-  if [[ ${BUILDKITE_PULL_REQUEST:-false} != false ]]; then
-    local branch=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}
-    git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 0
-    base="origin/$branch...HEAD"
-  fi
+# The publisher trusts final on the exact main commit. Always validate that
+# tree on both platforms, even when one push contains several commits.
+catalog_check_needed() {
+  [[ ${BUILDKITE_PULL_REQUEST:-false} == false ]] && return 0
+  local branch=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}
+  git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 0
+  local base="origin/$branch...HEAD"
   ! git diff --quiet "$base" -- catalog/approved.json catalog/check-platform.sh examples/check_platform.rs
 }
 
 status=0
 echo "+++ mise run $task"
 mise run "$task" || status=$?
-if [[ $task == test* && $status == 0 ]] && catalog_changed; then
+if [[ $task == test* && $status == 0 ]] && catalog_check_needed; then
   echo "+++ Check approved Nix installs"
   mise run catalog:check || status=$?
 fi

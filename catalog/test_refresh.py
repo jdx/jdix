@@ -57,6 +57,24 @@ class JournalTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 journal.Journal("key", rollback)
 
+    def test_late_completion_survives_another_reservation_and_write(self):
+        for reserve_only in (True, False):
+            with self.subTest(reserve_only=reserve_only):
+                self.state.update(confirmed=pointer(1).decode(), pending=None, reserved=1)
+                first = journal.Journal("key", pointer(1))
+                first.reserve()
+                first.prepared(pointer(2))
+                retry = journal.Journal("key", pointer(1))
+                retry.reserve()
+                if not reserve_only:
+                    retry.prepared(pointer(3))
+                recovered = journal.Journal("key", pointer(2))
+                self.assertEqual(recovered.previous, pointer(2))
+                self.assertIsNone(self.state["pending"])
+                self.assertEqual(recovered.reserve(), 4)
+                with self.assertRaises(ValueError):
+                    journal.Journal("key", pointer(3))
+
     def test_wrong_signer_fails(self):
         with self.assertRaises(ValueError):
             journal.Journal("other", None)

@@ -16,6 +16,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 
 pub use args::{PromoteInstall, Stage, StageInstall, Verify, VerifyInstall};
 
@@ -50,6 +51,23 @@ fn raw<const N: usize>(path: &Path) -> Result<[u8; N]> {
     read(path, N as u64)?
         .try_into()
         .map_err(|_| format!("expected {N} bytes at {}", path.display()).into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn persist_directory(staged: TempDir, dest: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    renameat_with(CWD, staged.path(), CWD, dest, RenameFlags::NOREPLACE)?;
+    let _ = staged.keep();
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn persist_directory(_: TempDir, _: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic create-only directory publication is unsupported on this platform",
+    ))
 }
 
 // Read only the identities needed to visit every entry. Manifest owns validation
@@ -172,11 +190,7 @@ fn stage(
         .snapshot
         .checkpoint()
         .to_string();
-    if !matches!(dest.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-        return Err("destination already exists".into());
-    }
-    fs::rename(tmp.path(), dest)?;
-    let _ = tmp.keep();
+    persist_directory(tmp, dest)?;
     Ok(checkpoint)
 }
 
@@ -193,4 +207,22 @@ fn verify_install(
         );
     }
     Ok(rebuilt)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_empty_destination_created_during_staging() {
+        let parent = tempfile::tempdir().unwrap();
+        let staged = tempfile::tempdir_in(parent.path()).unwrap();
+        fs::write(staged.path().join("artifact"), b"prepared catalog").unwrap();
+        let dest = parent.path().join("catalog");
+        fs::create_dir(&dest).unwrap();
+
+        let error = persist_directory(staged, &dest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(fs::read_dir(dest).unwrap().next().is_none());
+    }
 }

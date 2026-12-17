@@ -49,26 +49,27 @@ class Journal:
         if type(self.sequence) is not int or self.sequence < 0:
             raise ValueError("invalid reserved sequence")
         floor = parse_pointer(confirmed.encode())[0] if confirmed is not None else 0
-        if floor > self.sequence or (
-            pending is not None
-            and not (floor < parse_pointer(pending.encode())[0] == self.sequence)
-        ):
+        if floor > self.sequence or (pending is not None and not isinstance(pending, list)):
             raise ValueError("inconsistent publication journal")
-        # A previous run might have advanced R2 but lost the response.
-        if pending is not None and remote == pending.encode():
-            self.previous = remote
-            self.save(None)
-        else:
-            self.previous = confirmed.encode() if confirmed is not None else None
-            if self.previous != remote:
-                raise ValueError("R2 pointer does not match the independent journal")
+        self.pending = [p.encode() for p in pending or []]
+        for candidate in self.pending:
+            number = parse_pointer(candidate)[0]
+            if not floor < number <= self.sequence:
+                raise ValueError("inconsistent publication journal")
+            floor = number
 
-    def save(self, pending):
+        self.previous = confirmed.encode() if confirmed is not None else None
+        if remote in self.pending:
+            self.confirm(remote)
+        elif self.previous != remote:
+            raise ValueError("R2 pointer does not match the independent journal")
+
+    def save(self):
         state = {
             "key": self.key,
             "reserved": self.sequence,
             "confirmed": self.previous.decode() if self.previous else None,
-            "pending": pending.decode() if pending else None,
+            "pending": [p.decode() for p in self.pending] or None,
         }
         result = github(
             self.path,
@@ -86,14 +87,21 @@ class Journal:
     def reserve(self):
         # Reserve before using the signing key. A failed attempt burns its sequence.
         self.sequence += 1
-        self.save(None)
+        self.save()
         return self.sequence
 
     def prepared(self, pointer):
         if parse_pointer(pointer)[0] != self.sequence:
             raise ValueError("staged sequence differs from reservation")
-        self.save(pointer)
+        # A timed-out conditional PUT may still win after we read the old pointer.
+        self.pending.append(pointer)
+        self.save()
 
     def confirm(self, pointer):
+        if pointer not in self.pending:
+            raise ValueError("cannot confirm an unprepared publication")
+        # Every outstanding PUT was conditional on the same previous pointer.
+        # Once one wins the others can no longer commit.
+        self.pending.clear()
         self.previous = pointer
-        self.save(None)
+        self.save()
