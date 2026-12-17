@@ -1,11 +1,12 @@
 use super::{LargeSource, Limited, MAX_PATH, MAX_PATH_BYTES, invalid};
 use crate::nar::{MAGIC, MAX_DEPTH, MAX_NODES, padding, write_string};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, readlinkat, statat};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const READ: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
@@ -20,12 +21,23 @@ const READ: OFlags = OFlags::RDONLY
 /// copied as link text, never traversed. Only the owner execute bit matters.
 /// This is a bounded read, not an atomic filesystem snapshot. Use the
 /// returned bytes for both hashing and evaluation, never reopen the inputs.
-pub fn nar_from_directory(
+pub fn nar_from_directory(root: &Path, include: impl FnMut(&Path) -> bool) -> io::Result<Vec<u8>> {
+    nar_from_directory_with_empty_dirs(root, include, &BTreeSet::new())
+}
+
+/// Like [nar_from_directory], but encode selected entries in `empty_dirs`
+/// as empty directories regardless of their on-disk type. Paths are relative
+/// to the root and only matched against entries encountered during traversal.
+/// Missing or excluded paths add nothing. Matching entries are never opened,
+/// followed, or descended into.
+pub fn nar_from_directory_with_empty_dirs(
     root: &Path,
     mut include: impl FnMut(&Path) -> bool,
+    empty_dirs: &BTreeSet<PathBuf>,
 ) -> io::Result<Vec<u8>> {
     let dir = File::from(open(root, READ | OFlags::DIRECTORY, Mode::empty())?);
     let mut snapshot = Snapshot {
+        empty_dirs,
         out: Limited {
             bytes: Vec::new(),
             max: LargeSource::MAX_NAR,
@@ -38,13 +50,14 @@ pub fn nar_from_directory(
     Ok(snapshot.out.bytes)
 }
 
-struct Snapshot {
+struct Snapshot<'a> {
+    empty_dirs: &'a BTreeSet<PathBuf>,
     out: Limited,
     entries: usize,
     paths: usize,
 }
 
-impl Snapshot {
+impl Snapshot<'_> {
     fn directory(
         &mut self,
         dir: &File,
@@ -84,6 +97,9 @@ impl Snapshot {
             self.tokens(&[b"entry", b"(", b"name", &raw, b"node"])?;
             let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
             match FileType::from_raw_mode(stat.st_mode) {
+                _ if self.empty_dirs.contains(&child) => {
+                    self.tokens(&[b"(", b"type", b"directory", b")"])?;
+                }
                 FileType::Directory => {
                     let sub =
                         File::from(openat(dir, name, READ | OFlags::DIRECTORY, Mode::empty())?);

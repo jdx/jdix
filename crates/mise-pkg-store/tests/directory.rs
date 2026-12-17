@@ -1,6 +1,9 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use mise_pkg_store::source::{Entry, LargeSource, nar_from_directory, nar_from_files, nar_hash};
+use mise_pkg_store::source::{
+    Entry, LargeSource, nar_from_directory, nar_from_directory_with_empty_dirs, nar_from_files,
+    nar_hash,
+};
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
@@ -65,4 +68,40 @@ fn refuses_oversized_sparse_file_before_reading() {
         .set_len(LargeSource::MAX_NAR as u64 + 1)
         .unwrap();
     assert!(nar_from_directory(dir.path(), |_| true).is_err());
+}
+
+#[test]
+fn empty_directory_overrides_never_open_entries_or_follow_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    let expected = nar_from_directory(&root, |_| true).unwrap();
+    let paths = ["sub".into()].into();
+    let snapshot = || {
+        nar_from_directory_with_empty_dirs(
+            &root,
+            |p| {
+                assert_eq!(p, Path::new("sub"));
+                true
+            },
+            &paths,
+        )
+        .unwrap()
+    };
+    fs::write(root.join("sub/private"), "must not be visited").unwrap();
+    assert_eq!(snapshot(), expected);
+    fs::remove_dir_all(root.join("sub")).unwrap();
+    File::create(root.join("sub"))
+        .unwrap()
+        .set_len(LargeSource::MAX_NAR as u64 + 1)
+        .unwrap();
+    assert_eq!(snapshot(), expected);
+    fs::remove_file(root.join("sub")).unwrap();
+    fs::write(dir.path().join("outside"), "private").unwrap();
+    symlink("../outside", root.join("sub")).unwrap();
+    assert_eq!(snapshot(), expected);
+    fs::remove_file(dir.path().join("outside")).unwrap();
+    assert_eq!(snapshot(), expected);
+    fs::remove_file(root.join("sub")).unwrap();
+    assert_eq!(snapshot(), nar_from_files([]).unwrap());
 }

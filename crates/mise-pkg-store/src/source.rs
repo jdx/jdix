@@ -14,7 +14,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod directory;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use directory::nar_from_directory;
+pub use directory::{nar_from_directory, nar_from_directory_with_empty_dirs};
 mod large;
 mod tarball;
 pub use large::LargeSource;
