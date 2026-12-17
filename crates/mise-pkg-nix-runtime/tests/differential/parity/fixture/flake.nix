@@ -12,6 +12,11 @@
     in
     {
       packages.${system} = {
+        inherit (pkgs)
+          hello jq zlib openssl sqlite curl git bash coreutils gnumake
+          ripgrep fd bat fzf shfmt yq-go python3 nodejs go rustc
+          ;
+
         default = pkgs.stdenv.mkDerivation {
           pname = "hello-parity";
           version = "1";
