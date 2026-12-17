@@ -70,9 +70,9 @@ enum Head<'a> {
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
-    // Only the packages field is known. An ordinary set would silently
-    // report absent metadata for presence tests and selection fallbacks.
-    FlakeSelf(Id),
+    // The root is opaque apart from its outputs and packages. Keep the
+    // complete declared output set separate from unknown source metadata.
+    FlakeSelf(Rc<Fields<'a>>),
     Primitive(Primitive),
     Recipe(Id),
     Closure(&'a Param, &'a Expr, Env<'a>),
@@ -123,9 +123,9 @@ pub(crate) fn package(
     let packages = eval
         .lookup(&fields, "packages")?
         .ok_or_else(|| Error::Missing("packages".into()))?;
-    // Publish the original field before forcing it. All aliases share the
-    // same memoized thunks, cycle detection and evaluation budget.
-    eval.heap[this] = Thunk::Done(Head::FlakeSelf(packages));
+    // Publish the outputs before forcing packages. Both self.packages and
+    // self.outputs.packages share the original thunks and cycle detection.
+    eval.heap[this] = Thunk::Done(Head::FlakeSelf(fields));
     let mut result = eval.force(packages, 0)?;
     for component in [system, name] {
         result = eval.select(result, component, 0)?;
