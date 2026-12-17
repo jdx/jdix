@@ -1,5 +1,5 @@
 use base64::prelude::*;
-use mise_pkg_store::source::{Entry, VerifiedSource};
+use mise_pkg_store::source::{Entry, LargeSource, VerifiedSource};
 use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 
@@ -242,4 +242,130 @@ fn repeated_prefixes_are_charged_for_every_entry() {
     assert!(nar.len() < 512 * 1024);
     let err = VerifiedSource::verify(&nar, &pin(&nar)).err().unwrap();
     assert_eq!(err.to_string(), "source NAR paths exceed limits");
+}
+
+#[test]
+fn large_source_verifies_the_whole_tree_and_borrows_selected_files() {
+    let nar = tree(true, b"payload", b"lib");
+    let source = LargeSource::verify(&nar, EXEC).unwrap();
+    assert_eq!(source.nar_hash(), EXEC);
+    assert_eq!(source.nar_size(), nar.len());
+    assert_eq!(
+        source.resolve("alias/flake.nix").unwrap().0,
+        "lib/flake.nix"
+    );
+    let file = source.file("alias/flake.nix").unwrap();
+    assert_eq!(file, FLAKE);
+    assert!(nar.as_ptr_range().contains(&file.as_ptr()));
+    assert_eq!(source.file("data").unwrap(), b"\0\x80\xff");
+    let root = source.read_dir("").unwrap().collect::<Vec<_>>();
+    assert_eq!(root.len(), 4);
+    assert!(matches!(root[0], (b"alias", Entry::Symlink { .. })));
+    assert_eq!(root[2], (b"lib".as_slice(), &Entry::Directory));
+    {
+        let mut children = source.read_dir("alias").unwrap();
+        assert!(matches!(
+            children.next(),
+            Some((b"flake.nix", Entry::Regular { .. }))
+        ));
+        assert!(children.next().is_none());
+    }
+    assert!(source.read_dir("run").is_err());
+    assert!(source.file("alias").is_err());
+    assert_eq!(
+        source.file("alias/absent").unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert!(LargeSource::verify(&tree(true, b"changed", b"lib"), EXEC).is_err());
+    let mut trailing = nar;
+    trailing.push(0);
+    assert!(LargeSource::verify(&trailing, &pin(&trailing)).is_err());
+}
+
+#[test]
+fn links_resolve_component_by_component_inside_the_archive() {
+    let mut nar = pack(&[b"nix-archive-1", b"(", b"type", b"directory"]);
+    nar.extend(entry(b".version", b"symlink"));
+    nar.extend(pack(&[b"target", b"lib/.version", b")", b")"]));
+    nar.extend(entry(b"lib", b"directory"));
+    nar.extend(entry(b".version", b"regular"));
+    nar.extend(pack(&[b"contents", b"1", b")", b")"]));
+    nar.extend(entry(b"link", b"symlink"));
+    nar.extend(pack(&[
+        b"target",
+        b"../.version",
+        b")",
+        b")",
+        b")",
+        b")",
+        b")",
+    ]));
+    let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+    assert_eq!(source.file(".version").unwrap(), b"1");
+    assert_eq!(source.resolve("lib/link").unwrap().0, "lib/.version");
+    assert!(source.file("lib/link/child").is_err());
+
+    for target in [
+        b"/run".as_slice(),
+        b"../run",
+        b"lib/../../run",
+        b"lib//flake.nix",
+        b"missing/../run",
+        b"run/../run",
+        b"C:/run",
+        b"lib\\flake.nix",
+        b"\xff",
+        b"alias",
+        b"alias/../run",
+        &[b'x'; 256],
+    ] {
+        let nar = tree(true, b"payload", target);
+        let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+        assert!(source.resolve("alias").is_err(), "{target:?}");
+        assert_eq!(source.file("run").unwrap(), b"payload");
+    }
+}
+
+#[test]
+fn link_traversal_and_expanded_paths_are_bounded() {
+    let nar = tree(true, b"payload", b".");
+    let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+    let path = format!("{}run", "alias/".repeat(40));
+    assert_eq!(source.file(&path).unwrap(), b"payload");
+    assert!(source.file(&format!("alias/{path}")).is_err());
+    for path in [
+        "./run",
+        "/run",
+        "../run",
+        "alias//run",
+        "lib/../run",
+        "C:/run",
+        "lib\\run",
+        "run\0",
+    ] {
+        assert_eq!(
+            source.resolve(path).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    let target = format!("{}lib", "./".repeat(2046));
+    let nar = tree(true, b"payload", target.as_bytes());
+    let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+    assert_eq!(source.resolve("alias").unwrap().0, "lib");
+    assert!(source.file("alias/flake.nix").is_err());
+}
+
+#[test]
+fn large_source_bounds_copied_link_targets_separately() {
+    let mut nar = pack(&[b"nix-archive-1", b"(", b"type", b"directory"]);
+    for i in 0..=2048 {
+        nar.extend(entry(format!("{i:04}").as_bytes(), b"symlink"));
+        nar.extend(pack(&[b"target", &[b'x'; 4096], b")", b")"]));
+    }
+    nar.extend(pack(&[b")"]));
+    let hash = pin(&nar);
+    assert!(VerifiedSource::verify(&nar, &hash).is_ok());
+    let err = LargeSource::verify(&nar, &hash).err().unwrap();
+    assert_eq!(err.to_string(), "source NAR link targets exceed limit");
 }
