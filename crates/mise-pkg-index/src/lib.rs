@@ -7,6 +7,7 @@ pub mod feed;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -106,20 +107,24 @@ pub struct Bundle {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct Document<'a> {
     format: String,
-    shards: Vec<Entry>,
+    #[serde(borrow)]
+    shards: Vec<Entry<'a>>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
-    tool: String,
-    system: String,
-    sha256: String,
+struct Entry<'a> {
+    #[serde(borrow)]
+    tool: Cow<'a, str>,
+    #[serde(borrow)]
+    system: Cow<'a, str>,
+    #[serde(borrow)]
+    sha256: Cow<'a, str>,
 }
 
-impl Entry {
+impl Entry<'_> {
     fn key(&self) -> (&str, &str) {
         (&self.tool, &self.system)
     }
@@ -256,9 +261,9 @@ fn encode(format: &str, rows: impl Iterator<Item = Row>) -> Result<Bundle, Error
         let sha256 = digest(&bytes);
         shards.insert(sha256.clone(), bytes);
         doc.shards.push(Entry {
-            tool,
-            system,
-            sha256,
+            tool: tool.into(),
+            system: system.into(),
+            sha256: sha256.into(),
         });
     }
     Ok(Bundle {
@@ -291,12 +296,33 @@ fn validate(tool: &str, system: &str, rows: &[Row]) -> Result<(), Error> {
 }
 
 /// Signature-verified directory of immutable shards.
-pub struct Manifest(Document);
+pub struct Manifest(Document<'static>);
 
 impl Manifest {
     /// Authenticate before parsing. The trust anchor must come from outside the index.
     pub fn verify(
         bytes: &[u8],
+        signature: &[u8; 64],
+        trusted_key: &[u8; 32],
+    ) -> Result<Self, Error> {
+        Ok(Document::verify(bytes, signature, trusted_key)?.into_owned())
+    }
+
+    pub fn digest(&self, tool: &str, system: &str) -> Option<&str> {
+        self.0.digest(tool, system)
+    }
+
+    /// Check the exact bytes against this entry before decoding any resolutions.
+    pub fn open(&self, tool: &str, system: &str, bytes: &[u8]) -> Result<Shard, Error> {
+        self.0.open(tool, system, bytes)
+    }
+}
+
+impl<'a> Document<'a> {
+    // The feed client needs the directory for one lookup only. Borrow plain
+    // JSON strings and let serde allocate only when unescaping is necessary.
+    fn verify(
+        bytes: &'a [u8],
         signature: &[u8; 64],
         trusted_key: &[u8; 32],
     ) -> Result<Self, Error> {
@@ -317,23 +343,37 @@ impl Manifest {
         {
             return Err(Error::Manifest);
         }
-        Ok(Self(doc))
+        Ok(doc)
     }
 
-    pub fn digest(&self, tool: &str, system: &str) -> Option<&str> {
-        let entries = &self.0.shards;
+    fn into_owned(self) -> Manifest {
+        Manifest(Document {
+            format: self.format,
+            shards: self
+                .shards
+                .into_iter()
+                .map(|entry| Entry {
+                    tool: Cow::Owned(entry.tool.into_owned()),
+                    system: Cow::Owned(entry.system.into_owned()),
+                    sha256: Cow::Owned(entry.sha256.into_owned()),
+                })
+                .collect(),
+        })
+    }
+
+    fn digest(&self, tool: &str, system: &str) -> Option<&str> {
+        let entries = &self.shards;
         let index = entries
             .binary_search_by(|e| e.key().cmp(&(tool, system)))
             .ok()?;
         Some(&entries[index].sha256)
     }
 
-    /// Check the exact bytes against this entry before decoding any resolutions.
-    pub fn open(&self, tool: &str, system: &str, bytes: &[u8]) -> Result<Shard, Error> {
+    fn open(&self, tool: &str, system: &str, bytes: &[u8]) -> Result<Shard, Error> {
         if self.digest(tool, system).ok_or(Error::Missing)? != digest(bytes) {
             return Err(Error::Digest);
         }
-        let rows: Vec<Row> = if self.0.format == INSTALL_FORMAT {
+        let rows: Vec<Row> = if self.format == INSTALL_FORMAT {
             serde_json::from_slice::<Vec<InstallRow>>(bytes)?
                 .into_iter()
                 .map(Row::Install)
@@ -422,5 +462,42 @@ impl Shard {
                 .map(|output| self.lookup(attr, version, output))
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn directory_borrows_plain_strings_and_checks_even_unrequested_escaped_keys() {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let public = key.verifying_key().to_bytes();
+        let hash = "ab".repeat(32);
+        let bytes = format!(
+            r#"{{"format":"mise-pkg-index-v2","shards":[
+            {{"tool":"demo","system":"linux","sha256":"{hash}"}},
+            {{"tool":"oth\u0065r","system":"linux","sha256":"{hash}"}}
+        ]}}"#
+        );
+        let signature = key.sign(bytes.as_bytes()).to_bytes();
+        let doc = Document::verify(bytes.as_bytes(), &signature, &public).unwrap();
+        let first = &doc.shards[0];
+        assert!(matches!(first.tool, Cow::Borrowed(_)));
+        assert!(matches!(first.system, Cow::Borrowed(_)));
+        assert!(matches!(first.sha256, Cow::Borrowed(_)));
+        assert_eq!(doc.digest("other", "linux"), Some(hash.as_str()));
+        assert_eq!(
+            doc.into_owned().digest("other", "linux"),
+            Some(hash.as_str())
+        );
+
+        let duplicate = bytes.replace(r"oth\u0065r", r"d\u0065mo");
+        let signature = key.sign(duplicate.as_bytes()).to_bytes();
+        assert!(matches!(
+            Document::verify(duplicate.as_bytes(), &signature, &public),
+            Err(Error::Manifest)
+        ));
     }
 }

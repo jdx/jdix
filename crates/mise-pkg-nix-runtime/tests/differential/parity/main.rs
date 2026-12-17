@@ -1,5 +1,6 @@
 //! Local-only parity probe: the native evaluator against official Nix on a
 //! small real flake with pinned nixpkgs. See README.md for inputs and output.
+mod dev_shells;
 mod native;
 mod source;
 
@@ -496,6 +497,11 @@ fn verdict(
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, scratch] = args.as_slice()
+        && mode == "--dev-shells"
+    {
+        return dev_shells::run(Path::new(scratch));
+    }
     let selected = select(&args)?;
     let nixpkgs = setting("MISE_PKG_TEST_NIXPKGS").ok_or_else(|| {
         Error::other("set MISE_PKG_TEST_NIXPKGS to an unpacked nixpkgs tree (see README.md)")

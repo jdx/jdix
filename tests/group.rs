@@ -2,6 +2,10 @@
 //! End-to-end group selection, locking and installation with synthetic
 //! Nix and Conda sources. Homebrew participates through selection only.
 
+#[cfg(feature = "nix-eval")]
+#[path = "group/nixpkgs.rs"]
+mod nixpkgs;
+
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg::group::{
     self, Artifacts, BrewSource, CondaSource, Error, GroupLock, GroupPolicy, Local, NixSource,
@@ -225,21 +229,9 @@ fn nix_fixture() -> NixFixture {
     nix_closure_fixture(&[(STORE_PATH, nar(), &[])])
 }
 
-/// Sign a narinfo and NAR for each `(store path, NAR, references)`. The
-/// first object is the catalog's `demo` `bin` output.
-fn nix_closure_fixture(objects: &[(&str, Vec<u8>, &[&str])]) -> NixFixture {
-    nix_catalog_fixture(objects, &[("bin", 50)])
-}
-
-/// Like [`nix_closure_fixture`], with a catalog row for each
-/// `(output, signed prefix limit)`, all resolving to the first object.
-fn nix_catalog_fixture(
-    objects: &[(&str, Vec<u8>, &[&str])],
-    outputs: &[(&str, usize)],
-) -> NixFixture {
+fn signed_cache(objects: &[(&str, Vec<u8>, &[&str])]) -> (Client, HashMap<String, Vec<u8>>) {
     let cache_key = SigningKey::from_bytes(&[7; 32]);
     let mut cache = HashMap::new();
-    let mut root_narinfo = None;
     for (store_path, nar, references) in objects {
         let nar_hash = format!("sha256:{}", nix32(&Sha256::digest(nar)));
         let fingerprint = format!(
@@ -260,20 +252,35 @@ fn nix_catalog_fixture(
             refs = names.join(" "),
             sig = base64(&cache_key.sign(fingerprint.as_bytes()).to_bytes()),
         );
-        root_narinfo.get_or_insert_with(|| narinfo.clone());
         cache.insert(
             mise_pkg::narinfo_path(store_path).unwrap(),
             narinfo.into_bytes(),
         );
         cache.insert(url, nar.clone());
     }
-    let narinfo = root_narinfo.unwrap();
     let client = Client::new(&format!(
         "test:{}",
         base64(cache_key.verifying_key().as_bytes())
     ))
     .unwrap();
 
+    (client, cache)
+}
+
+/// Sign a narinfo and NAR for each `(store path, NAR, references)`. The
+/// first object is the catalog's `demo` `bin` output.
+fn nix_closure_fixture(objects: &[(&str, Vec<u8>, &[&str])]) -> NixFixture {
+    nix_catalog_fixture(objects, &[("bin", 50)])
+}
+
+/// Like [`nix_closure_fixture`], with a catalog row for each
+/// `(output, signed prefix limit)`, all resolving to the first object.
+fn nix_catalog_fixture(
+    objects: &[(&str, Vec<u8>, &[&str])],
+    outputs: &[(&str, usize)],
+) -> NixFixture {
+    let (client, cache) = signed_cache(objects);
+    let narinfo = &cache[&mise_pkg::narinfo_path(objects[0].0).unwrap()];
     let records = outputs
         .iter()
         .map(|&(output, max_prefix_bytes)| InstallRecord {
@@ -290,7 +297,7 @@ fn nix_catalog_fixture(
                 output: output.into(),
                 store_path: objects[0].0.into(),
             },
-            narinfo_sha256: hex::encode(Sha256::digest(narinfo.as_bytes())),
+            narinfo_sha256: hex::encode(Sha256::digest(narinfo)),
             max_prefix_bytes,
         })
         .collect();

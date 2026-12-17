@@ -5,6 +5,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 enum Atom<'a> {
+    // An extra table row chooses between taking a capture and jumping to
+    // the first atom after it. A taken capture can itself match zero bytes.
+    Optional(usize),
     Single(Single),
     Alternatives(Vec<&'a [u8]>),
 }
@@ -15,10 +18,32 @@ struct Single {
     repeat: bool,
 }
 
+struct Tail {
+    start: usize,
+    required: usize,
+    optional: bool,
+}
+
+impl Tail {
+    fn new(atoms: &[Atom<'_>], start: usize, op: u8) -> Result<Self> {
+        // Each iteration must consume a byte. A nullable group has different
+        // capture semantics, including a possible final empty iteration.
+        let required = (start..atoms.len())
+            .find(|&i| matches!(&atoms[i], Atom::Single(single) if !single.optional))
+            .ok_or(Error::Unsupported("match regular expression"))?;
+        Ok(Self {
+            start,
+            required,
+            optional: op == b'*',
+        })
+    }
+}
+
 struct Pattern<'a> {
     atoms: Vec<Atom<'a>>,
     alternative_bytes: usize,
     captures: Vec<Range<usize>>,
+    tail: Option<Tail>,
 }
 
 impl<'a> Pattern<'a> {
@@ -28,10 +53,14 @@ impl<'a> Pattern<'a> {
         if !pattern.is_ascii() || pattern.contains('\0') {
             return Err(unsupported);
         }
+        // match requires the entire subject, so one leading anchor is
+        // redundant. Keep interior and escaped carets for the parser.
+        let pattern = pattern.strip_prefix('^').unwrap_or(pattern);
         let mut bytes = pattern.bytes().peekable();
         let mut captures = Vec::new();
         let mut atoms = Vec::with_capacity(pattern.len());
         let mut open = None;
+        let mut tail = None;
         let mut alternative_bytes = 0;
         while let Some(byte) = bytes.next() {
             let class = match byte {
@@ -52,18 +81,30 @@ impl<'a> Pattern<'a> {
                         }
                         alternative_bytes += body.len();
                         atoms.push(Atom::Alternatives(choices));
-                        captures.push(start..atoms.len());
-                        bytes.nth(body.len()); // consume the closing parenthesis
-                    } else {
-                        open = Some(start);
+                        // Let the usual closing parenthesis handle the capture.
+                        bytes.nth(body.len() - 1);
                     }
+                    open = Some(start);
                     continue;
                 }
                 b')' => {
                     let Some(start) = open.take() else {
                         return Err(unsupported);
                     };
-                    captures.push(start..atoms.len());
+                    if let Some(op) = bytes.next_if(|b| matches!(b, b'*' | b'+')) {
+                        let rest = &pattern[pattern.len() - bytes.len()..];
+                        if !matches!(rest, "" | "$") {
+                            return Err(unsupported);
+                        }
+                        tail = Some(Tail::new(&atoms, start, op)?);
+                        break;
+                    }
+                    if bytes.next_if_eq(&b'?').is_some() {
+                        atoms.insert(start, Atom::Optional(atoms.len() + 1));
+                        captures.push(start + 1..atoms.len());
+                    } else {
+                        captures.push(start..atoms.len());
+                    }
                     continue;
                 }
                 b'.' => Class::ANY,
@@ -91,55 +132,115 @@ impl<'a> Pattern<'a> {
         Ok(Self {
             atoms,
             captures,
+            tail,
             alternative_bytes,
         })
     }
 
     // Each cell gives the greedy end of one atom, provided the remaining
     // atoms can consume the entire suffix. Compute once from right to left.
-    fn boundaries(&self, text: &[u8], cells: usize) -> Option<Vec<usize>> {
+    fn boundaries(&self, text: &[u8], cells: usize) -> Option<Vec<Option<Range<usize>>>> {
         let width = text.len() + 1;
         let mut ends = vec![None; cells];
         ends[cells - 1] = Some(text.len());
-        for (i, atom) in self.atoms.iter().enumerate().rev() {
-            let atom = match atom {
-                Atom::Single(atom) => atom,
-                Atom::Alternatives(choices) => {
-                    // Keep declaration order for ties. Take the first branch
-                    // that leaves a match for the rest of the pattern.
-                    for j in 0..text.len() {
-                        ends[i * width + j] = choices.iter().find_map(|choice| {
-                            let end = j + choice.len();
-                            (text[j..].starts_with(choice) && ends[(i + 1) * width + end].is_some())
-                                .then_some(end)
-                        });
-                    }
-                    continue;
+        let prefix = self
+            .tail
+            .as_ref()
+            .map_or(self.atoms.len(), |tail| tail.start);
+        if let Some(tail) = &self.tail {
+            // Start each column at a mandatory atom. It only depends on
+            // later columns because it must consume a byte. Work backwards
+            // through the group, wrapping at its start so trailing optional
+            // atoms can skip straight to a new iteration at the same byte.
+            for j in (0..width).rev() {
+                for i in (prefix..=tail.required).rev() {
+                    let pos = i * width + j;
+                    ends[pos] = self.atoms[i].end(text, j, &ends, pos);
                 }
-            };
+                if j < text.len() {
+                    ends[self.atoms.len() * width + j] = ends[prefix * width + j];
+                }
+                for i in (tail.required + 1..self.atoms.len()).rev() {
+                    let pos = i * width + j;
+                    ends[pos] = self.atoms[i].end(text, j, &ends, pos);
+                }
+            }
+            // Allow zero iterations only at the entry to a star, never
+            // partway through a mandatory atom of the repeated group.
+            if tail.optional {
+                ends[prefix * width + text.len()] = Some(text.len());
+            }
+        }
+        for (i, atom) in self.atoms[..prefix].iter().enumerate().rev() {
             for j in (0..width).rev() {
                 let pos = i * width + j;
-                let mut end = None;
-                if j < text.len() && atom.class.contains(text[j]) {
-                    if atom.repeat {
-                        end = ends[pos + 1];
-                    }
-                    if end.is_none() && ends[pos + width + 1].is_some() {
-                        end = Some(j + 1);
-                    }
-                }
-                if end.is_none() && atom.optional && ends[pos + width].is_some() {
-                    end = Some(j);
-                }
-                ends[pos] = end;
+                ends[pos] = atom.end(text, j, &ends, pos);
             }
         }
         ends[0]?;
-        let mut offsets = vec![0];
-        for i in 0..self.atoms.len() {
-            offsets.push(ends[i * width + offsets[i]]?);
+        let mut offsets = vec![Some(0)];
+        while offsets.len() <= prefix {
+            let i = offsets.len() - 1;
+            let j = offsets[i]?;
+            if let Atom::Optional(end) = self.atoms[i]
+                && ends[(i + 1) * width + j].is_none()
+            {
+                // Prefer participation, even an empty match. Only a skipped
+                // group lacks a start offset and produces a null capture.
+                offsets.resize(end, None);
+            }
+            offsets.push(Some(ends[i * width + j]?));
         }
-        Some(offsets)
+        let mut captures: Vec<_> = self
+            .captures
+            .iter()
+            .map(|range| Some(offsets[range.start]?..offsets[range.end]?))
+            .collect();
+        if self.tail.is_some() {
+            let mut j = offsets[prefix]?;
+            let mut last = None;
+            while j < text.len() {
+                let start = j;
+                for i in prefix..self.atoms.len() {
+                    j = ends[i * width + j]?;
+                }
+                debug_assert!(j > start);
+                last = Some(start..j);
+            }
+            captures.push(last);
+        }
+        Some(captures)
+    }
+}
+
+impl Atom<'_> {
+    fn end(&self, text: &[u8], j: usize, ends: &[Option<usize>], pos: usize) -> Option<usize> {
+        let width = text.len() + 1;
+        let atom = match self {
+            Self::Optional(end) => {
+                return (ends[pos + width].is_some() || ends[end * width + j].is_some())
+                    .then_some(j);
+            }
+            Self::Single(atom) => atom,
+            Self::Alternatives(choices) => {
+                // Keep declaration order for ties.
+                return choices.iter().find_map(|choice| {
+                    (text[j..].starts_with(choice) && ends[pos + width + choice.len()].is_some())
+                        .then_some(j + choice.len())
+                });
+            }
+        };
+        if j < text.len() && atom.class.contains(text[j]) {
+            if atom.repeat
+                && let Some(end) = ends[pos + 1]
+            {
+                return Some(end);
+            }
+            if ends[pos + width + 1].is_some() {
+                return Some(j + 1);
+            }
+        }
+        (atom.optional && ends[pos + width].is_some()).then_some(j)
     }
 }
 
@@ -173,13 +274,18 @@ impl<'a> Eval<'a> {
                 .checked_mul(size_of::<Option<usize>>())
                 .ok_or(Error::Limit)?,
         )?;
-        let Some(offsets) = pattern.boundaries(text.as_bytes(), cells) else {
+        let Some(captures) = pattern.boundaries(text.as_bytes(), cells) else {
             return Ok(Head::Null);
         };
         let mut ids = Vec::new();
-        for range in pattern.captures {
+        for range in captures {
+            let Some(range) = range else {
+                self.charge(128)?;
+                ids.push(self.push(Thunk::Done(Head::Null)));
+                continue;
+            };
             let capture = text
-                .get(offsets[range.start]..offsets[range.end])
+                .get(range)
                 .ok_or(Error::Unsupported("non-UTF-8 match capture"))?;
             self.charge(128 + capture.len())?;
             ids.push(self.push(Thunk::Done(Head::String(capture.into()))));

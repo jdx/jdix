@@ -1,5 +1,6 @@
 //! Builds that see verified, unrelocated inputs at their original store paths.
 
+use super::structured::{self, OutputChecks};
 use super::{Derivation, Document, STORE, check_name, name_byte};
 use crate::{BuildError, Input, check_sandbox, output};
 use BuildError::{Invalid, Unsupported};
@@ -10,7 +11,9 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-const POLICY: &str = "mise-pkg-nix-build-store-v1";
+// v2: placeholders resolve to the output path, and structured attributes
+// reach the builder through files.
+const POLICY: &str = "mise-pkg-nix-build-store-v2";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// Sandbox locations that the executor provides itself.
@@ -64,6 +67,9 @@ pub struct StorePlan {
     pub(crate) builder: String,
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
+    /// `.attrs.json` and `.attrs.sh` for structured attributes.
+    pub(crate) attrs: Option<(String, String)>,
+    pub(crate) checks: Option<OutputChecks>,
     /// Mounted objects by base name, closed under references.
     pub(crate) closure: BTreeMap<String, LocalObject>,
     /// Sandbox path and the resolved private source.
@@ -139,6 +145,14 @@ pub(crate) fn nix32(bytes: &[u8; 32]) -> String {
     result
 }
 
+/// `builtins.placeholder output`: a slash and the Nix base-32 SHA-256 of
+/// `nix-output:<output>`. Input-addressed derivations keep it, and Nix
+/// replaces it with the output path when the build starts.
+pub(crate) fn placeholder(output: &str) -> String {
+    let hash = nix32(&Sha256::digest(format!("nix-output:{output}")).into());
+    format!("/{}", &hash["sha256:".len()..])
+}
+
 /// Every complete store reference in a derivation string.
 fn references(mut value: &str) -> Result<Vec<&str>, BuildError> {
     if value.contains('\0') {
@@ -176,7 +190,14 @@ pub(super) fn check_references(
             drv.builder
         )));
     }
-    for value in drv.env.values().chain(&drv.args) {
+    let attrs = drv.structured_attrs.iter().flat_map(structured::strings);
+    for value in drv
+        .env
+        .values()
+        .map(String::as_str)
+        .chain(drv.args.iter().map(String::as_str))
+        .chain(attrs)
+    {
         if let Some(name) = references(value)?.into_iter().find(|name| !allowed(name)) {
             return Err(Invalid(format!("unbound {STORE}{name}")));
         }
@@ -508,7 +529,34 @@ impl StorePlan {
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
-        env.extend(drv.env.clone());
+        // Nix resolves the output placeholder in everything the builder sees,
+        // but the recipe identity keeps the derivation as written.
+        let (placeholder, path) = (placeholder("out"), format!("{STORE}{out}"));
+        let resolve = |s: &str| s.replace(&placeholder, &path);
+        // Structured attributes reach the builder only through the two files.
+        let (attrs, checks) = match &drv.structured_attrs {
+            Some(attrs) => {
+                for (name, file) in [
+                    ("NIX_ATTRS_JSON_FILE", structured::JSON_FILE),
+                    ("NIX_ATTRS_SH_FILE", structured::SH_FILE),
+                ] {
+                    env.insert(name.into(), format!("/build/{file}"));
+                }
+                (
+                    // Like Nix, render first and rewrite the text, so keys
+                    // keep the order of the attributes as written.
+                    Some({
+                        let (json, sh) = structured::files(attrs, out);
+                        (resolve(&json), resolve(&sh))
+                    }),
+                    OutputChecks::parse(attrs, out)?,
+                )
+            }
+            None => {
+                env.extend(drv.env.iter().map(|(k, v)| (k.clone(), resolve(v))));
+                (None, None)
+            }
+        };
         for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
             env.insert(name.into(), "/build".into());
         }
@@ -520,8 +568,10 @@ impl StorePlan {
             id,
             output: out.to_owned(),
             builder: drv.builder.clone(),
-            args: drv.args.clone(),
+            args: drv.args.iter().map(|a| resolve(a)).collect(),
             env,
+            attrs,
+            checks,
             closure,
             sandbox_paths,
         })
@@ -593,6 +643,17 @@ impl StorePlan {
             fs::create_dir(dir)?;
         }
         Self::write_etc(&etc)?;
+        if let Some((json, sh)) = &self.attrs {
+            for (file, text) in [(structured::JSON_FILE, json), (structured::SH_FILE, sh)] {
+                let path = build.join(file);
+                fs::write(&path, text)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+                }
+            }
+        }
         let status = self
             .isolate(&store, &build, &etc)?
             .stdin(std::process::Stdio::null())
@@ -629,19 +690,24 @@ impl StorePlan {
             .map_err(|_| BuildError::Output(self.directory.join(&self.output)))?;
         fs::remove_dir(&store)?;
         output::canonicalize(&path, 0)?;
-        let (nar_sha256, references) = self.audit()?;
-        Ok(self.finish(nar_sha256, references))
+        self.audit()
     }
 
-    pub(crate) fn audit(&self) -> Result<([u8; 32], BTreeSet<String>), BuildError> {
+    /// Hash and scan the output, then apply the derivation's output checks.
+    pub(crate) fn audit(&self) -> Result<StoreOutput, BuildError> {
         let mut candidates = BTreeMap::new();
         for name in self.closure.keys().chain([&self.output]) {
             candidates.insert(hash_part(name), format!("{STORE}{name}"));
         }
-        output::audit_store(&self.output_path(), &candidates)
+        let audit = output::audit_store(&self.output_path(), &candidates)?;
+        let output = self.finish(audit.nar_sha256, audit.references);
+        if let Some(checks) = &self.checks {
+            checks.check(&output, audit.nar_size)?;
+        }
+        Ok(output)
     }
 
-    pub(crate) fn finish(&self, nar_sha256: [u8; 32], references: BTreeSet<String>) -> StoreOutput {
+    fn finish(&self, nar_sha256: [u8; 32], references: BTreeSet<String>) -> StoreOutput {
         let object = LocalObject {
             store_path: self.store_path(),
             nar_hash: nix32(&nar_sha256),
@@ -784,6 +850,15 @@ mod tests {
         }
         remove_tree(&top).unwrap();
         assert!(!top.exists());
+    }
+
+    #[test]
+    fn placeholder_matches_nix() {
+        // `builtins.placeholder "out"` in official Nix 2.36.
+        assert_eq!(
+            placeholder("out"),
+            "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9"
+        );
     }
 
     #[test]

@@ -25,6 +25,8 @@ exec -- "${mise_dev_argv[@]}"
 "#;
 
 /// A Linux development shell for a single-output stdenv derivation using Bash.
+/// Structured shell roots are unsupported. A structured stdenv input may
+/// still provide the shell used to run a conventional root.
 ///
 /// Like `nix develop --command`, run the tool in the environment initialized
 /// by the shell's stdenv instead of building the shell output. This is a pure,
@@ -48,6 +50,13 @@ impl DevShellPlan {
             .ok_or_else(|| Invalid("expected a store derivation".into()))?;
         let root = &closure.derivations[&closure.drv_path];
         let drv: Derivation = serde_json::from_value(root.json.clone())?;
+        // A structured shell can supply hooks and startup settings through
+        // .attrs.sh, outside the environment checks below. Never source it.
+        if drv.structured_attrs.is_some() {
+            return Err(Unsupported(
+                "structured development shell attributes".into(),
+            ));
+        }
         let out = drv.validate(name)?;
         if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
             return Err(Invalid(format!("inconsistent shell output {out}")));
@@ -94,7 +103,8 @@ impl DevShellPlan {
         {
             return Err(Invalid("stdenv is not a direct input".into()));
         }
-        let hook = plan.env.remove("shellHook");
+        plan.env.remove("shellHook");
+        let hook = drv.env.get("shellHook").cloned();
         plan.builder = shell;
         plan.args = vec![
             "--noprofile".into(),

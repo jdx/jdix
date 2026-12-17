@@ -29,6 +29,37 @@ pub fn check_declarations(
     with_graph(root, lock, archives, |_| Ok(()))
 }
 
+/// Which derivation to select from a locked flake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Installable<'a> {
+    /// A literal package name under `packages` or `legacyPackages`.
+    Package(&'a str),
+    /// A `nix develop` output. An omitted or empty fragment tries
+    /// `devShells.<system>.default`, `devShell.<system>`,
+    /// `packages.<system>.default`, then `defaultPackage.<system>`.
+    /// An explicit name (including `default`) tries `devShells`, `packages`
+    /// and `legacyPackages` for the system, then the root outputs.
+    /// Supply a decoded, unquoted attribute path without the leading `#`.
+    /// A leading dot bypasses the system prefixes. Output specifiers and
+    /// paths longer than 4096 bytes are unsupported.
+    DevShell(Option<&'a str>),
+    /// A `nix run` output. Search as for [Self::DevShell], replacing
+    /// `devShells` and `devShell` with `apps` and `defaultApp`.
+    /// [resolve_installable] also returns the declared program path.
+    App(Option<&'a str>),
+}
+
+/// An evaluated installable. This describes a build and never executes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedInstallable {
+    /// The selected derivation and its complete build graph.
+    pub closure: FlakeClosure,
+    /// Only present for [Installable::App]. An untrusted logical store path,
+    /// with no guarantee that the file exists or is safe to run.
+    pub program: Option<String>,
+}
+
 /// One derivation in a [FlakeClosure].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosureDerivation {
@@ -38,7 +69,7 @@ pub struct ClosureDerivation {
     pub json: serde_json::Value,
 }
 
-/// A flake package and its complete build closure, as official Nix 2.36
+/// A flake derivation and its complete build closure, as official Nix 2.36
 /// computes it. These are logical identities: nothing is realised, and
 /// nothing here authorizes running a builder.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +84,9 @@ pub struct FlakeClosure {
     /// Every source store path an input derivation references, such as
     /// copied files, `builtins.toFile` text and whole flake inputs.
     pub sources: BTreeSet<String>,
+    /// Canonical NAR bytes for filtered `builtins.path` outputs referenced
+    /// by this closure, keyed by their full logical source store path.
+    pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
 impl FlakeClosure {
@@ -62,8 +96,9 @@ impl FlakeClosure {
     }
 
     /// A version 4 derivation graph document, keyed by `.drv` base names,
-    /// as `nix derivation show --recursive` prints it and `BuildGraph`
-    /// accepts it.
+    /// as `nix derivation show --recursive` prints it. It covers the whole
+    /// closure, including fixed-output and structured-attribute
+    /// derivations that a local build graph may not accept.
     pub fn to_json(&self) -> serde_json::Value {
         let derivations: serde_json::Map<String, serde_json::Value> = self
             .derivations
@@ -82,11 +117,15 @@ impl FlakeClosure {
 /// its complete derivation closure.
 ///
 /// `root` is the root flake's directory as a verified archive, which Nix
-/// would copy to the store. If it contains `flake.lock`, that file must be
-/// exactly `lock`. `inputs` holds one archive per non-root lock label; each
-/// must match its node's `narHash` and covers the whole repository even
-/// when `dir` selects a subdirectory. The caller must authenticate the
-/// lock and root independently. Every flake's input declarations are
+/// would copy to the store. Its `flake.lock` must be exactly `lock`, as
+/// Nix reads the lock from the root. Only a lock without inputs may be
+/// absent from the root. Check this before downloading inputs. `inputs`
+/// holds one archive per non-root lock label; each must match its node's
+/// `narHash` and covers the whole repository even when `dir` selects a
+/// subdirectory. As in Nix, `dir` only selects the entrypoint: code can
+/// read any file of a verified archive through its `outPath`, but never
+/// the host or an archive outside the lock. The caller must authenticate
+/// the lock and root independently. Every flake's input declarations are
 /// checked against the lock before any output is evaluated.
 ///
 /// Each input is called as Nix's call-flake does: a flake is its outputs
@@ -109,6 +148,35 @@ pub fn flake_closure(
     system: &str,
     package: &str,
 ) -> Result<FlakeClosure> {
+    installable_closure(lock, root, inputs, system, Installable::Package(package))
+}
+
+/// Evaluate a package, development shell or app with the same archive, lock,
+/// authentication and resource requirements as [flake_closure]. Only
+/// derivations with known closures are supported. No builder or shell hook
+/// runs. The returned environment and commands are untrusted data.
+pub fn installable_closure(
+    lock: &str,
+    root: &LargeSource<'_>,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+) -> Result<FlakeClosure> {
+    Ok(resolve_installable(lock, root, inputs, system, installable)?.closure)
+}
+
+/// Like [installable_closure], also report the program selected for an app.
+/// The program string must refer to a single known derivation output.
+/// For a package fallback, select `bin/<name>` under the primary output
+/// using `meta.mainProgram`, `pname` or the unversioned derivation name.
+/// The same authentication requirements as [flake_closure] apply.
+pub fn resolve_installable(
+    lock: &str,
+    root: &LargeSource<'_>,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+) -> Result<ResolvedInstallable> {
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
     if inputs.len() != graph.nodes.len() - 1 {
@@ -170,11 +238,11 @@ pub fn flake_closure(
             &nodes,
             &graph.root,
             system,
-            package,
+            installable,
             &limits,
         )
     })?;
-    Ok(FlakeClosure {
+    let closure = FlakeClosure {
         attribute: found.attribute,
         drv_path: found.drv_path,
         derivations: found
@@ -183,6 +251,11 @@ pub fn flake_closure(
             .map(|(path, (outputs, json))| (path, ClosureDerivation { outputs, json }))
             .collect(),
         sources: found.sources,
+        generated_sources: found.generated_sources,
+    };
+    Ok(ResolvedInstallable {
+        closure,
+        program: found.program,
     })
 }
 

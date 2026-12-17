@@ -238,34 +238,10 @@ pub fn install(
             for (i, output) in outputs.iter().enumerate() {
                 output.check_prefix(&root.join(i.to_string()))?;
             }
-            let mut reports = Vec::with_capacity(outputs.len());
-            for (i, output) in outputs.iter().enumerate() {
-                let prefix = root.join(i.to_string());
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&prefix)
-                    .map_err(Error::Local)?;
-                reports.push(output.install(source.client, source.store, &prefix, |key| {
+            install_nix_outputs(&outputs, root, |output, prefix| {
+                output.install(source.client, source.store, prefix, |key| {
                     artifacts.nix(key)
-                })?);
-            }
-            // A file output has no search directories. Directory outputs may
-            // link search directories into their verified closure.
-            let mut roots = Vec::with_capacity(reports.len());
-            for report in &reports {
-                let output = &report.objects[0].path;
-                if fs::metadata(output).map_err(Error::Local)?.is_dir() {
-                    roots.push(output);
-                }
-            }
-            let environment = mise_pkg_env::from_closure_roots(
-                roots,
-                reports.iter().flat_map(|r| &r.objects).map(|o| &o.path),
-            )
-            .map_err(Error::Local)?;
-            Ok(Installed {
-                environment,
-                local: Local::Nix(reports),
+                })
             })
         }
         (Verified::Brew(plan, manifests), Pins::Brew(pins)) => {
@@ -338,6 +314,42 @@ pub fn install(
         }
         _ => unreachable!("verification follows the pinned provider"),
     }
+}
+
+// Both catalog pins and evaluated outputs install one verified closure per
+// output. Their different selection and cache checks stay with each caller.
+pub(crate) fn install_nix_outputs<T>(
+    outputs: &[T],
+    root: &Path,
+    mut install: impl FnMut(&T, &Path) -> Result<nix::Report, nix::InstallError>,
+) -> Result<Installed, Error> {
+    let mut reports = Vec::with_capacity(outputs.len());
+    for (i, output) in outputs.iter().enumerate() {
+        let prefix = root.join(i.to_string());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&prefix)
+            .map_err(Error::Local)?;
+        reports.push(install(output, &prefix)?);
+    }
+    // A file output has no search directories. Directory outputs may
+    // link search directories into their verified closure.
+    let mut roots = Vec::with_capacity(reports.len());
+    for report in &reports {
+        let output = &report.objects[0].path;
+        if fs::metadata(output).map_err(Error::Local)?.is_dir() {
+            roots.push(output);
+        }
+    }
+    let environment = mise_pkg_env::from_closure_roots(
+        roots,
+        reports.iter().flat_map(|r| &r.objects).map(|o| &o.path),
+    )
+    .map_err(Error::Local)?;
+    Ok(Installed {
+        environment,
+        local: Local::Nix(reports),
+    })
 }
 
 /// Buffer one bottle, refusing more bytes than any manifest may declare.

@@ -159,7 +159,7 @@ fn direct_matches(declaration: &Fields, url: &str, flake: bool) -> Result<bool, 
     }
     let declared_flake = match declaration.get("flake").map(value).transpose()? {
         None => true,
-        Some(Expr::Var(v)) if v == "true" || v == "false" => v == "true",
+        Some(Expr::Var(v, _)) if v == "true" || v == "false" => v == "true",
         _ => return Err(unsupported("non-boolean input flake flag")),
     };
     Ok(declared_flake == flake && literal(declaration, "url")? == url)

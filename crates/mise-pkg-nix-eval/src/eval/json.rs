@@ -1,3 +1,5 @@
+mod encode;
+
 use super::{Eval, Head, Id, MAX_DATA_DEPTH, Thunk};
 use crate::parse::MAX_SOURCE;
 use crate::{Error, Result};

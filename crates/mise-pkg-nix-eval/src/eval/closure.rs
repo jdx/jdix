@@ -1,9 +1,13 @@
-//! Call a locked flake graph the way Nix does for `nix build`, then report
-//! the selected package's complete derivation closure. Every node is a
+//! Call a locked flake graph and report the selected derivation's
+//! complete build closure. Every node is a
 //! verified archive. No input is fetched and no builder runs.
+mod app;
+mod selector;
+
 use super::context::{Context, Dependencies, contextual};
 use super::{Eval, Fields, Head, Id, Thunk};
 use crate::bundle::{Bundle, TreeId};
+use crate::verified::Installable;
 use crate::{Error, Result};
 use serde_json::Value as Json;
 use std::borrow::Cow;
@@ -31,9 +35,11 @@ pub(crate) struct LockedNode<'s> {
 /// The selected package and every derivation needed to build it.
 pub(crate) struct Evaluated {
     pub attribute: String,
+    pub program: Option<String>,
     pub drv_path: String,
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
+    pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
 pub(crate) fn evaluate(
@@ -42,15 +48,13 @@ pub(crate) fn evaluate(
     nodes: &BTreeMap<String, LockedNode<'_>>,
     root: &str,
     system: &str,
-    package: &str,
+    installable: Installable<'_>,
     limits: &crate::archive::Limits,
 ) -> Result<Evaluated> {
-    let (mut eval, _) = Eval::new(expr, bundle.order(), true, Some(bundle))?;
-    eval.target = Some(crate::CompatibilityTarget::Nix2_36);
-    eval.depth_limit = limits.depth;
-    eval.budget = limits.work;
+    let (mut eval, _) =
+        Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
-    match eval.locked_package(nodes, root, system, package) {
+    match eval.locked_package(nodes, root, system, installable) {
         Ok(found) => Ok(found),
         Err(error) => Err(eval.located(error)),
     }
@@ -62,7 +66,7 @@ impl<'a> Eval<'a> {
         nodes: &BTreeMap<String, LockedNode<'_>>,
         root: &str,
         system: &str,
-        package: &str,
+        installable: Installable<'_>,
     ) -> Result<Evaluated> {
         // Reserve one thunk per label before linking any edges, so an
         // input shared through follows is a single value.
@@ -76,18 +80,26 @@ impl<'a> Eval<'a> {
             self.heap[ids[label.as_str()]] = thunk;
         }
         let flake = self.force(ids[root], 0)?;
-        let (attribute, value) = self.installable(flake, system, package)?;
+        let (attribute, value) = self.installable(flake, system, installable)?;
+        if matches!(installable, Installable::App(_)) {
+            let (drv_path, program) = self.app(&attribute, value)?;
+            return self.closure(attribute, drv_path, Some(program));
+        }
+        let drv_path = self.package_drv(&value)?;
+        self.closure(attribute, drv_path, None)
+    }
+
+    fn package_drv(&mut self, value: &Head<'a>) -> Result<String> {
         if !matches!(
-            self.try_select(&value, "type", 0)?.map(Head::without_context),
+            self.try_select(value, "type", 0)?.map(Head::without_context),
             Some(Head::String(kind)) if kind.as_ref() == "derivation"
         ) {
             return Err(Error::Type("derivation package"));
         }
-        let drv_path = match self.select(value, "drvPath", 0)?.without_context() {
-            Head::String(path) => path.to_string(),
-            _ => return Err(Error::Type("derivation path string")),
-        };
-        self.closure(attribute, drv_path)
+        match self.select(value.clone(), "drvPath", 0)?.without_context() {
+            Head::String(path) => Ok(path.to_string()),
+            _ => Err(Error::Type("derivation path string")),
+        }
     }
 
     // Nix's call-flake gives each flake `outputs // sourceInfo // { outPath;
@@ -202,39 +214,14 @@ impl<'a> Eval<'a> {
         Ok(Head::Set(Rc::new(merged.into_iter().collect())))
     }
 
-    // `nix build .#NAME` tries packages, then legacyPackages, for the
-    // current system. Only a missing attribute moves on to the next one.
-    fn installable(
-        &mut self,
-        flake: Head<'a>,
-        system: &str,
-        package: &str,
-    ) -> Result<(String, Head<'a>)> {
-        for prefix in ["packages", "legacyPackages"] {
-            let mut value = flake.clone();
-            let mut found = true;
-            for name in [prefix, system, package] {
-                match self.try_select(&value, name, 0)? {
-                    Some(next) => value = next,
-                    None if matches!(value, Head::Set(_)) => {
-                        found = false;
-                        break;
-                    }
-                    None => return Err(Error::Type("attribute set")),
-                }
-            }
-            if found {
-                return Ok((format!("{prefix}.{system}.{package}"), value));
-            }
-        }
-        Err(Error::Missing(format!(
-            "packages.{system}.{package} or legacyPackages.{system}.{package}"
-        )))
-    }
-
     // Every input of a lowered derivation was itself lowered first, since
     // its hash enters the dependent's identity.
-    fn closure(&mut self, attribute: String, drv_path: String) -> Result<Evaluated> {
+    fn closure(
+        &mut self,
+        attribute: String,
+        drv_path: String,
+        program: Option<String>,
+    ) -> Result<Evaluated> {
         let mut records = self.identities.records.take().unwrap_or_default();
         let mut derivations = BTreeMap::new();
         let mut sources = BTreeSet::new();
@@ -250,11 +237,15 @@ impl<'a> Eval<'a> {
             sources.extend(record.sources);
             derivations.insert(path, (record.outputs, record.json));
         }
+        let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
+        generated_sources.retain(|path, _| sources.contains(path));
         Ok(Evaluated {
             attribute,
+            program,
             drv_path,
             derivations,
             sources,
+            generated_sources,
         })
     }
 }

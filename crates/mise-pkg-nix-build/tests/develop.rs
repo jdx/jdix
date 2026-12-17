@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use mise_pkg_nix_build::{BuildError, DevShellPlan, LocalObject};
-use mise_pkg_nix_eval::verified::{FlakeClosure, flake_closure};
+use mise_pkg_nix_eval::verified::{FlakeClosure, Installable, installable_closure};
 use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -31,18 +31,17 @@ fn fixture(dir: &Path) -> (FlakeClosure, Vec<LocalObject>) {
             shellHook = "echo should-not-run; exit 42";
             MESSAGE = "literal $(exit 77)";
           };
-          packages.SYSTEM.default = self.devShells.SYSTEM.default;
         };
     }"#
     .replace("SYSTEM", &system);
     let nar = nar_from_files([("flake.nix", flake.as_bytes(), false)]).unwrap();
     let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
-    let closure = flake_closure(
+    let closure = installable_closure(
         r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
         &root,
         &BTreeMap::new(),
         &system,
-        "default",
+        Installable::DevShell(None),
     )
     .unwrap();
     let objects: Vec<_> = ["stdenv", "boot", "tool"]
@@ -92,6 +91,31 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
         DevShellPlan::new(&closure, &objects),
         Err(BuildError::Invalid(_))
     ));
+}
+
+#[test]
+fn structured_shells_cannot_bypass_hook_and_startup_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    let stdenv = closure
+        .derivations
+        .values_mut()
+        .find(|drv| drv.json["name"] == "stdenv")
+        .unwrap();
+    stdenv.json["structuredAttrs"] = stdenv.json["env"].take();
+    stdenv.json["env"] = json!({"out": stdenv.outputs["out"]});
+    assert_eq!(
+        DevShellPlan::new(&closure, &objects).unwrap().shell_hook(),
+        Some(HOOK)
+    );
+
+    let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+    root.json["structuredAttrs"] = root.json["env"].take();
+    root.json["env"] = json!({"out": root.outputs["out"]});
+    root.json["structuredAttrs"]["BASH_ENV"] = json!("/build/untrusted");
+    assert!(
+        matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(msg)) if msg.contains("structured development shell"))
+    );
 }
 
 // Run the host Bash as a synthetic store object. A static shell starts
