@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 mod catalog;
 
 use mise_pkg_index::Manifest;

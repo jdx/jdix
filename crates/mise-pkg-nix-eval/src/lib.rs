@@ -7,11 +7,26 @@
 //! boolean operators (`!`, `&&`, `||`, `->`), integer/string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
 //!
+//! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
+//! Callable sets retain their set type. `builtins.isFunction` returns false
+//! and `builtins.functionArgs` requires an actual function.
+//!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
-//! `map`, `filter`, `genList`, `concatMap`, `concatLists`, `concatStringsSep`,
-//! `attrNames`, `hasAttr`, `getAttr`, `listToAttrs`, `intersectAttrs`, `mapAttrs`
+//! `map`, `filter`, `foldl'`, `genList`, `concatMap`, `concatLists`, `concatStringsSep`,
+//! `attrNames`, `attrValues`, `catAttrs`, `zipAttrsWith`, `hasAttr`, `getAttr`,
+//! `listToAttrs`, `intersectAttrs`, `mapAttrs`
 //! and `removeAttrs`. `genList` delays each application to a zero-based index.
+//! `foldl'` applies a curried function from left to right, forcing each step's
+//! result only to its outer value. The initial value and items stay lazy.
+//! `any` and `all` stop at the first decisive result. `partition` visits
+//! each item before applying the predicate, collecting matches under
+//! `right` and the remaining items under `wrong`. `groupBy` groups items
+//! by string key in input order without forcing unused elements.
 //! `concatMap` evaluates each returned list but leaves its elements lazy.
+//! `attrValues` returns values in attribute name order. `catAttrs` collects a
+//! named field from a list of sets, skipping missing fields. `zipAttrsWith`
+//! groups values by name in input order and applies a function to each
+//! name and list on demand. These operations require ordinary sets.
 //! `mapAttrs` delays the callback until a field is demanded. `removeAttrs`
 //! checks every name and keeps the remaining values lazy. These transforms
 //! and `intersectAttrs` operate on ordinary attribute sets.
@@ -56,7 +71,6 @@
 //! [syntax](https://nix.dev/manual/nix/2.35/language/syntax.html),
 //! [operators](https://nix.dev/manual/nix/2.35/language/operators.html) and
 //! [evaluation](https://nix.dev/manual/nix/2.35/language/evaluation.html).
-#![forbid(unsafe_code)]
 
 mod bundle;
 mod eval;

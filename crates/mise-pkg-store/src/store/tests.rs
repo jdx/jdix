@@ -355,32 +355,41 @@ fn relative_store_returns_absolute_paths() {
     );
 }
 
+const DEP: &str = "/nix/store/11111111111111111111111111111111-library";
+
+fn install_link(
+    store: &Path,
+    dep: &Cache,
+    target: &str,
+    reference: &str,
+) -> Result<Vec<Installed>, Error> {
+    let bytes = tree("bin", target);
+    let root = Cache::signed(ROOT, reference, &bytes, &bytes);
+    root.client.install(ROOT, store, |key| {
+        if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+            Ok(dep.fetch(key))
+        } else {
+            Ok(root.fetch(key))
+        }
+    })
+}
+
 #[test]
 fn dependency_links_are_relative_and_rehashed_as_signed() {
-    const DEP: &str = "/nix/store/11111111111111111111111111111111-library";
     let dep_name = &DEP[PREFIX.len()..];
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("file", ".");
     let dep = Cache::signed(DEP, "", &bytes, &bytes);
-    let install = |target: &str, reference: &str| {
-        let bytes = tree("bin", target);
-        let root = Cache::signed(ROOT, reference, &bytes, &bytes);
-        root.client.install(ROOT, &store, |key| {
-            if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
-                Ok(dep.fetch(key))
-            } else {
-                Ok(root.fetch(key))
-            }
-        })
-    };
+    let install = |target: &str, reference: &str| install_link(&store, &dep, target, reference);
     let target = format!("{DEP}/file");
     for bad in [
         format!("{DEP}/link/file"),
         format!("{DEP}/link"),
         format!("{DEP}/../{dep_name}/file"),
         format!("{DEP}//file"),
-        format!("{DEP}/./file"),
+        format!("{DEP}/link/./file"),
+        format!("{DEP}/file/."),
         format!("../{dep_name}/file"),
     ] {
         assert!(install(&bad, DEP).is_err(), "{bad}");
@@ -406,5 +415,76 @@ fn dependency_links_are_relative_and_rehashed_as_signed() {
     assert!(install(&target, DEP).is_err());
     for entry in installed {
         fs::set_permissions(entry.path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn dependency_directory_and_library_alias_keep_the_signed_spelling() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut bytes = nar(&[
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        "lib",
+        "node",
+    ]);
+    let inner = tree("file", "file");
+    // Nest a directory node without the archive header.
+    let header = nar(&[]).len();
+    bytes.extend(&inner[header..]);
+    bytes.extend(&nar(&[")", ")"])[header..]);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    for suffix in ["lib", "lib/./link", "./lib/file"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let target = format!("{DEP}/{suffix}");
+        let install = || install_link(&store, &dep, &target, DEP);
+        let installed = install().unwrap();
+        let link = installed[0].path.join("link");
+        let expected = format!("../{}/{suffix}", &DEP[PREFIX.len()..]);
+        assert_eq!(
+            fs::read_link(&link).unwrap().as_os_str().as_bytes(),
+            expected.as_bytes()
+        );
+        let file = if suffix == "lib" {
+            link.join("file")
+        } else {
+            link
+        };
+        assert_eq!(fs::read(file).unwrap(), b"data");
+        assert_eq!(install().unwrap(), installed);
+        fs::set_permissions(&installed[0].path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&installed[1].path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            installed[1].path.join("lib"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn dependency_alias_must_name_a_regular_sibling_directly() {
+    for alias in ["link", "missing", "file/", "./file", "file/../file"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let bytes = tree("file", alias);
+        let dep = Cache::signed(DEP, "", &bytes, &bytes);
+        assert!(
+            install_link(&store, &dep, &format!("{DEP}/link"), DEP).is_err(),
+            "{alias}"
+        );
+        assert!(!store.join(NAME).exists());
+        if store.join(&DEP[PREFIX.len()..]).exists() {
+            fs::set_permissions(
+                store.join(&DEP[PREFIX.len()..]),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
     }
 }

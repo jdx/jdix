@@ -12,6 +12,9 @@ repository = "https://github.com/jdx/mise-pkg"
 mise-pkg-core = { version = "=0.0.2", path = "crates/mise-pkg-core" }
 serde = { version = "1", features = ["derive"] }
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [package]
 name = "mise-pkg"
 version.workspace = true
@@ -45,3 +48,6 @@ rattler_conda_types = "0.58"
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 tempfile = "3"
+
+[lints]
+workspace = true

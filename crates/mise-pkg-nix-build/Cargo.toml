@@ -22,3 +22,6 @@ mise-pkg-relocate = { version = "=0.0.2", path = "../mise-pkg-relocate" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

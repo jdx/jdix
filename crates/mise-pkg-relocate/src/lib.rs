@@ -2,7 +2,6 @@
 //!
 //! The caller owns verification, exclusive access to both trees, publication,
 //! and cleanup on failure. No package code runs during relocation.
-#![forbid(unsafe_code)]
 #![cfg(unix)]
 
 mod binary;

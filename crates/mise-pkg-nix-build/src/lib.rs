@@ -19,7 +19,6 @@
 //! links, links outside the output and staged closure, and literal scratch or
 //! `/nix/store/` references in regular files. This conservative byte scan can
 //! reject harmless strings and cannot discover computed runtime references.
-#![forbid(unsafe_code)]
 
 mod derivation;
 mod output;

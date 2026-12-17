@@ -12,7 +12,6 @@
 //! private prefix and retain the returned digest separately for offline
 //! validation with `GroupLock::validate_linux_x86_64`. No downloads or
 //! formula execution.
-#![forbid(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;

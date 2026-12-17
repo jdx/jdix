@@ -38,6 +38,7 @@ run = "cargo test --workspace --all-features --locked"
 
 [tasks.lint]
 run = [
+  "bash scripts/check-workspace-lints.sh",
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
   "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings bans licenses sources",

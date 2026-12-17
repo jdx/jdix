@@ -1,5 +1,4 @@
 //! Native, non-executing installation check for catalog/check-platform.sh.
-#![forbid(unsafe_code)]
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() {

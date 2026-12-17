@@ -1,3 +1,5 @@
+mod classify;
+
 use super::{Env, Eval, Head, Id, Thunk};
 use crate::parse::Expr;
 use crate::{Error, Result};
@@ -44,7 +46,7 @@ impl<'a> Eval<'a> {
         Ok(Head::List(Rc::new(ids)))
     }
 
-    fn list_function(
+    pub(super) fn list_function(
         &mut self,
         function: Id,
         depth: usize,
@@ -52,8 +54,9 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         match self.force(function, depth)? {
             func @ (Head::Closure(..) | Head::Primitive(_)) => Ok(func),
+            // Presence suffices. Only application demands the hook.
             Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
-                Err(Error::Unsupported("callable attribute sets"))
+                Ok(Head::Set(fields))
             }
             _ => Err(Error::Type(expected)),
         }
@@ -113,6 +116,28 @@ impl<'a> Eval<'a> {
             .map(|&argument| self.push(Thunk::Mapped { function, argument }))
             .collect();
         Ok(Head::List(Rc::new(mapped)))
+    }
+
+    pub(super) fn fold_left(
+        &mut self,
+        function: Id,
+        mut accumulator: Id,
+        list: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        let func = self.list_function(function, depth, "function argument to foldl'")?;
+        let Head::List(items) = self.force(list, depth)? else {
+            return Err(Error::Type("list argument to foldl'"));
+        };
+        // Only step results are strict. Pass the initial value and each
+        // element as thunks, and keep fields of returned sets lazy.
+        for &item in items.iter() {
+            self.charge(128)?;
+            let step = self.apply(func.clone(), accumulator, depth + 1)?;
+            let result = self.apply(step, item, depth + 1)?;
+            accumulator = self.push(Thunk::Done(result));
+        }
+        self.force(accumulator, depth)
     }
 
     pub(super) fn filter(&mut self, predicate: Id, list: Id, depth: usize) -> Result<Head<'a>> {
