@@ -69,6 +69,13 @@ fn internal_aliases_are_deduplicated_and_external_links_are_rejected() {
     let package = from_output_roots([&output]).unwrap();
     assert_eq!(package.library_dirs, [output.join("lib")]);
     assert_eq!(package.pkg_config_dirs, [output.join("lib/pkgconfig")]);
+    // A file link is never a search directory, even outside the output.
+    fs::write(temp.path().join("header.h"), "").unwrap();
+    symlink(temp.path().join("header.h"), output.join("include")).unwrap();
+    assert_eq!(
+        from_output_roots([&output]).unwrap().include_dirs,
+        [] as [&Path; 0]
+    );
     symlink("../..", output.join("lib/cmake")).unwrap();
     assert_eq!(
         from_output_roots([&output]).unwrap_err().kind(),

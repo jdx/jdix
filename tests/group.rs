@@ -8,7 +8,7 @@ use mise_pkg::group::{
     Pins, RepoDataRecord, SelectionReason, Sources, Subdir,
 };
 use mise_pkg::nix::{Client, catalog};
-use mise_pkg::{PackageRequest, Provider};
+use mise_pkg::{PackageEnvironment, PackageRequest, Provider};
 use mise_pkg_index::{Flake, InstallRecord, Resolution, generate_install};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -151,8 +151,7 @@ fn base64(bytes: &[u8]) -> String {
 
 /// A NAR for `{ lib = { "libdemo.a" = <bytes>; }; }`.
 fn nar() -> Vec<u8> {
-    let mut out = Vec::new();
-    for token in [
+    nar_tokens(&[
         &b"nix-archive-1"[..],
         b"(",
         b"type",
@@ -180,7 +179,35 @@ fn nar() -> Vec<u8> {
         b")",
         b")",
         b")",
-    ] {
+    ])
+}
+
+/// A NAR for `{ lib -> <target>; }`.
+fn link_nar(target: &str) -> Vec<u8> {
+    nar_tokens(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"lib",
+        b"node",
+        b"(",
+        b"type",
+        b"symlink",
+        b"target",
+        target.as_bytes(),
+        b")",
+        b")",
+        b")",
+    ])
+}
+
+fn nar_tokens(tokens: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for token in tokens {
         out.extend_from_slice(&(token.len() as u64).to_le_bytes());
         out.extend_from_slice(token);
         out.resize(out.len().next_multiple_of(8), 0);
@@ -195,17 +222,43 @@ struct NixFixture {
 }
 
 fn nix_fixture() -> NixFixture {
+    nix_closure_fixture(&[(STORE_PATH, nar(), &[])])
+}
+
+/// Sign a narinfo and NAR for each `(store path, NAR, references)`. The
+/// first object is the catalog's `demo` output.
+fn nix_closure_fixture(objects: &[(&str, Vec<u8>, &[&str])]) -> NixFixture {
     let cache_key = SigningKey::from_bytes(&[7; 32]);
-    let nar = nar();
-    let nar_hash = format!("sha256:{}", nix32(&Sha256::digest(&nar)));
-    let fingerprint = format!("1;{STORE_PATH};{nar_hash};{};", nar.len());
-    let url = format!("nar/{}.nar", nar_hash.trim_start_matches("sha256:"));
-    let narinfo = format!(
-        "StorePath: {STORE_PATH}\nURL: {url}\nCompression: none\nFileHash: {nar_hash}\n\
-         FileSize: {size}\nNarHash: {nar_hash}\nNarSize: {size}\nReferences: \nSig: test:{sig}\n",
-        size = nar.len(),
-        sig = base64(&cache_key.sign(fingerprint.as_bytes()).to_bytes()),
-    );
+    let mut cache = HashMap::new();
+    let mut root_narinfo = None;
+    for (store_path, nar, references) in objects {
+        let nar_hash = format!("sha256:{}", nix32(&Sha256::digest(nar)));
+        let fingerprint = format!(
+            "1;{store_path};{nar_hash};{};{}",
+            nar.len(),
+            references.join(",")
+        );
+        let names: Vec<_> = references
+            .iter()
+            .map(|r| r.trim_start_matches("/nix/store/"))
+            .collect();
+        let url = format!("nar/{}.nar", nar_hash.trim_start_matches("sha256:"));
+        let narinfo = format!(
+            "StorePath: {store_path}\nURL: {url}\nCompression: none\nFileHash: {nar_hash}\n\
+             FileSize: {size}\nNarHash: {nar_hash}\nNarSize: {size}\nReferences: {refs}\n\
+             Sig: test:{sig}\n",
+            size = nar.len(),
+            refs = names.join(" "),
+            sig = base64(&cache_key.sign(fingerprint.as_bytes()).to_bytes()),
+        );
+        root_narinfo.get_or_insert_with(|| narinfo.clone());
+        cache.insert(
+            mise_pkg::narinfo_path(store_path).unwrap(),
+            narinfo.into_bytes(),
+        );
+        cache.insert(url, nar.clone());
+    }
+    let narinfo = root_narinfo.unwrap();
     let client = Client::new(&format!(
         "test:{}",
         base64(cache_key.verifying_key().as_bytes())
@@ -224,7 +277,7 @@ fn nix_fixture() -> NixFixture {
             },
             attr: "demo".into(),
             output: "bin".into(),
-            store_path: STORE_PATH.into(),
+            store_path: objects[0].0.into(),
         },
         narinfo_sha256: hex::encode(Sha256::digest(narinfo.as_bytes())),
         max_prefix_bytes: 50,
@@ -242,11 +295,10 @@ fn nix_fixture() -> NixFixture {
         .open("demo", SYSTEM, bundle.shards.values().next().unwrap())
         .unwrap();
 
-    let narinfo_key = mise_pkg::narinfo_path(STORE_PATH).unwrap();
     NixFixture {
         client,
         shards: HashMap::from([("demo".into(), shard)]),
-        cache: HashMap::from([(narinfo_key, narinfo.into_bytes()), (url, nar)]),
+        cache,
     }
 }
 
@@ -574,4 +626,80 @@ fn install_refuses_a_lock_without_requests() {
     let err = group::install(&empty, &sources, &mut Fixtures::default(), &root).unwrap_err();
     assert!(matches!(err, Error::EmptyGroup));
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn nix_outputs_link_only_files_into_other_objects() {
+    // Discovery accepts only directories inside the requested output. That is
+    // the whole closure boundary: the store refuses any link into another
+    // object unless it names a regular file in a signed dependency.
+    const LIB_PATH: &str = "/nix/store/22222222222222222222222222222222-demo-lib-1.0";
+    for target in [format!("{LIB_PATH}/lib"), LIB_PATH.to_owned()] {
+        let fixture = nix_closure_fixture(&[
+            (STORE_PATH, link_nar(&target), &[LIB_PATH]),
+            (LIB_PATH, nar(), &[]),
+        ]);
+        let parent = private_dir();
+        let parent = parent.path().canonicalize().unwrap();
+        let store = parent.join("store");
+        let sources = Sources {
+            nix: Some(nix_sources(&fixture, &store)),
+            ..Sources::default()
+        };
+        let policy = GroupPolicy {
+            explicit: None,
+            preference: &[Provider::Nix],
+        };
+        let (_, selection) =
+            group::lock(&[request("demo", "1.0")], &policy, None, &sources).unwrap();
+        let (_, lock) = selection.selected.unwrap();
+
+        let root = fresh_root(&parent, "r");
+        let mut fixtures = Fixtures {
+            nix: fixture.cache.clone(),
+            ..Fixtures::default()
+        };
+        let err = group::install(&lock, &sources, &mut fixtures, &root).unwrap_err();
+        assert!(matches!(err, Error::NixInstall(_)), "{target}: {err:?}");
+        assert!(
+            !root.join("0").read_dir().unwrap().any(|_| true),
+            "{target}"
+        );
+    }
+
+    // A link to a dependency's file is allowed and is not a search directory.
+    let fixture = nix_closure_fixture(&[
+        (
+            STORE_PATH,
+            link_nar(&format!("{LIB_PATH}/lib/libdemo.a")),
+            &[LIB_PATH],
+        ),
+        (LIB_PATH, nar(), &[]),
+    ]);
+    let parent = private_dir();
+    let parent = parent.path().canonicalize().unwrap();
+    let store = parent.join("store");
+    let sources = Sources {
+        nix: Some(nix_sources(&fixture, &store)),
+        ..Sources::default()
+    };
+    let policy = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Nix],
+    };
+    let (_, selection) = group::lock(&[request("demo", "1.0")], &policy, None, &sources).unwrap();
+    let (_, lock) = selection.selected.unwrap();
+    let root = fresh_root(&parent, "r");
+    let mut fixtures = Fixtures {
+        nix: fixture.cache.clone(),
+        ..Fixtures::default()
+    };
+    let installed = group::install(&lock, &sources, &mut fixtures, &root).unwrap();
+    let Local::Nix(reports) = &installed.local else {
+        panic!("expected a Nix installation")
+    };
+    assert_eq!(reports[0].objects.len(), 2);
+    let output = &reports[0].objects[0].path;
+    assert_eq!(fs::read(output.join("lib")).unwrap(), b"!<arch>\n");
+    assert_eq!(installed.environment, PackageEnvironment::default());
 }
