@@ -1,0 +1,440 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+//! End-to-end group selection, locking and installation with synthetic
+//! Nix and Conda sources. Homebrew participates through selection only.
+
+use ed25519_dalek::{Signer, SigningKey};
+use mise_pkg::group::{
+    self, Artifacts, BrewSource, CondaSource, Error, GroupLock, GroupPolicy, Local, NixSource,
+    Pins, RepoDataRecord, SelectionReason, Sources, Subdir,
+};
+use mise_pkg::nix::{Client, catalog};
+use mise_pkg::{PackageRequest, Provider};
+use mise_pkg_index::{Flake, InstallRecord, Resolution, generate_install};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Cursor, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const SYSTEM: &str = "x86_64-linux";
+const STORE_PATH: &str = "/nix/store/11111111111111111111111111111111-demo-1.0";
+
+fn request(name: &str, version: &str) -> PackageRequest {
+    PackageRequest {
+        name: name.into(),
+        version: version.into(),
+        outputs: vec![],
+    }
+}
+
+// Keep canonical roots short even on macOS, where /tmp is a symlink.
+fn private_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("g")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
+        .unwrap()
+}
+
+fn fresh_root(parent: &Path, name: &str) -> PathBuf {
+    let root = parent.join(name);
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    root
+}
+
+#[derive(Default)]
+struct Fixtures {
+    nix: HashMap<String, Vec<u8>>,
+    conda: HashMap<String, Vec<u8>>,
+}
+
+impl Artifacts for Fixtures {
+    fn nix(&mut self, key: &str) -> io::Result<Box<dyn Read>> {
+        let bytes = self.nix.get(key).ok_or(io::ErrorKind::NotFound)?;
+        Ok(Box::new(Cursor::new(bytes.clone())))
+    }
+
+    fn conda(&mut self, package: &mise_pkg_conda::LockedPackage) -> io::Result<Vec<u8>> {
+        Ok(self
+            .conda
+            .get(&package.filename)
+            .ok_or(io::ErrorKind::NotFound)?
+            .clone())
+    }
+}
+
+// --- Conda: one legacy .tar.bz2 package with a library and an executable.
+
+fn conda_archive() -> Vec<u8> {
+    let files: [(&str, &[u8]); 2] = [("bin/app", b"synthetic\n"), ("lib/libapp.a", b"!<arch>\n")];
+    let paths: Vec<_> = files
+        .iter()
+        .map(|(path, bytes)| {
+            json!({
+                "_path": path,
+                "path_type": "hardlink",
+                "sha256": hex::encode(Sha256::digest(bytes)),
+                "size_in_bytes": bytes.len(),
+            })
+        })
+        .collect();
+    let index = json!({
+        "name": "app", "version": "1", "build": "0", "build_number": 0,
+        "subdir": "linux-64", "depends": [],
+    });
+    let index = serde_json::to_vec(&index).unwrap();
+    let paths = serde_json::to_vec(&json!({"paths_version": 1, "paths": paths})).unwrap();
+    let mut tar = tar::Builder::new(Vec::new());
+    let info: [(&str, &[u8]); 2] = [("info/index.json", &index), ("info/paths.json", &paths)];
+    for (path, bytes) in files.into_iter().chain(info) {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(if path.starts_with("bin/") {
+            0o755
+        } else {
+            0o644
+        });
+        header.set_size(bytes.len() as u64);
+        tar.append_data(&mut header, path, bytes).unwrap();
+    }
+    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+    encoder.write_all(&tar.into_inner().unwrap()).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn conda_record(bytes: &[u8]) -> RepoDataRecord {
+    serde_json::from_value(json!({
+        "name": "app", "version": "1", "build": "0", "build_number": 0,
+        "depends": [], "subdir": "linux-64", "fn": "app-1-0.tar.bz2",
+        "url": "https://example.org/linux-64/app-1-0.tar.bz2",
+        "sha256": hex::encode(Sha256::digest(bytes)),
+    }))
+    .unwrap()
+}
+
+// --- Nix: a signed catalog row and a signed cache entry for one directory.
+
+fn nix32(bytes: &[u8]) -> String {
+    const CHARS: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+    let len = (bytes.len() * 8 - 1) / 5 + 1;
+    (0..len)
+        .rev()
+        .map(|n| {
+            let (i, j) = (n * 5 / 8, n * 5 % 8);
+            let high = bytes.get(i + 1).map_or(0, |&b| u16::from(b) << (8 - j));
+            CHARS[usize::from(((u16::from(bytes[i]) >> j) | high) & 0x1f)] as char
+        })
+        .collect()
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(CHARS[(n >> (18 - 6 * i) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A NAR for `{ lib = { "libdemo.a" = <bytes>; }; }`.
+fn nar() -> Vec<u8> {
+    let mut out = Vec::new();
+    for token in [
+        &b"nix-archive-1"[..],
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"lib",
+        b"node",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"libdemo.a",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"!<arch>\n",
+        b")",
+        b")",
+        b")",
+        b")",
+        b")",
+    ] {
+        out.extend_from_slice(&(token.len() as u64).to_le_bytes());
+        out.extend_from_slice(token);
+        out.resize(out.len().next_multiple_of(8), 0);
+    }
+    out
+}
+
+struct NixFixture {
+    client: Client,
+    shards: HashMap<String, catalog::Shard>,
+    cache: HashMap<String, Vec<u8>>,
+}
+
+fn nix_fixture() -> NixFixture {
+    let cache_key = SigningKey::from_bytes(&[7; 32]);
+    let nar = nar();
+    let nar_hash = format!("sha256:{}", nix32(&Sha256::digest(&nar)));
+    let fingerprint = format!("1;{STORE_PATH};{nar_hash};{};", nar.len());
+    let url = format!("nar/{}.nar", nar_hash.trim_start_matches("sha256:"));
+    let narinfo = format!(
+        "StorePath: {STORE_PATH}\nURL: {url}\nCompression: none\nFileHash: {nar_hash}\n\
+         FileSize: {size}\nNarHash: {nar_hash}\nNarSize: {size}\nReferences: \nSig: test:{sig}\n",
+        size = nar.len(),
+        sig = base64(&cache_key.sign(fingerprint.as_bytes()).to_bytes()),
+    );
+    let client = Client::new(&format!(
+        "test:{}",
+        base64(cache_key.verifying_key().as_bytes())
+    ))
+    .unwrap();
+
+    let record = InstallRecord {
+        resolution: Resolution {
+            tool: "demo".into(),
+            version: "1.0".into(),
+            system: SYSTEM.into(),
+            flake: Flake::Github {
+                owner: "example".into(),
+                repo: "test".into(),
+                rev: "a".repeat(40),
+            },
+            attr: "demo".into(),
+            output: "bin".into(),
+            store_path: STORE_PATH.into(),
+        },
+        narinfo_sha256: hex::encode(Sha256::digest(narinfo.as_bytes())),
+        max_prefix_bytes: 50,
+    };
+    let bundle = generate_install(vec![record]).unwrap();
+    let catalog_key = SigningKey::from_bytes(&[42; 32]);
+    let signature = catalog_key.sign(&bundle.manifest).to_bytes();
+    let manifest = catalog::Manifest::verify(
+        &bundle.manifest,
+        &signature,
+        catalog_key.verifying_key().as_bytes(),
+    )
+    .unwrap();
+    let shard = manifest
+        .open("demo", SYSTEM, bundle.shards.values().next().unwrap())
+        .unwrap();
+
+    let narinfo_key = mise_pkg::narinfo_path(STORE_PATH).unwrap();
+    NixFixture {
+        client,
+        shards: HashMap::from([("demo".into(), shard)]),
+        cache: HashMap::from([(narinfo_key, narinfo.into_bytes()), (url, nar)]),
+    }
+}
+
+#[test]
+fn conda_installs_after_unconfigured_and_unsupported_providers_are_skipped() {
+    let bytes = conda_archive();
+    let records = [conda_record(&bytes)];
+    let index = mise_pkg_brew::Index::from_reader(&b"[]"[..]).unwrap();
+    let manifest = |_: &mise_pkg_brew::Bottle| -> io::Result<_> { unreachable!() };
+    let sources = Sources {
+        brew: Some(BrewSource {
+            index: &index,
+            glibc: (2, 35),
+            manifest: &manifest,
+        }),
+        conda: Some(CondaSource {
+            platform: Subdir::Linux64,
+            virtual_packages: &[],
+            records: &records,
+        }),
+        ..Sources::default()
+    };
+    let requests = [request("app", "==1")];
+    let policy = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Nix, Provider::Brew, Provider::Conda],
+    };
+
+    let (reason, selection) = group::lock(&requests, &policy, None, &sources).unwrap();
+    assert_eq!(reason, SelectionReason::Preference);
+    let skipped: Vec<_> = selection.skipped.iter().map(|(p, _)| *p).collect();
+    assert_eq!(skipped, [Provider::Nix, Provider::Brew]);
+    assert!(selection.skipped[0].1.contains("no Nix source"));
+    let (provider, lock) = selection.selected.unwrap();
+    assert_eq!(provider, Provider::Conda);
+
+    // The portable lock survives a round trip and holds no local paths.
+    let text = serde_json::to_string(&lock).unwrap();
+    assert!(text.contains(r#""provider":"conda""#));
+    assert!(!text.contains("/tmp"));
+    assert_eq!(serde_json::from_str::<GroupLock>(&text).unwrap(), lock);
+
+    let parent = private_dir();
+    let root = fresh_root(&parent.path().canonicalize().unwrap(), "r");
+    let mut fixtures = Fixtures {
+        conda: HashMap::from([("app-1-0.tar.bz2".into(), bytes)]),
+        ..Fixtures::default()
+    };
+    let installed = group::install(&lock, &sources, &mut fixtures, &root).unwrap();
+    let Local::Conda { prefix } = &installed.local else {
+        panic!("expected a Conda installation")
+    };
+    assert!(prefix.starts_with(&root));
+    assert_eq!(fs::read(prefix.join("bin/app")).unwrap(), b"synthetic\n");
+    assert_eq!(installed.environment.library_dirs, [prefix.join("lib")]);
+    assert_eq!(installed.environment.runtime_dirs, [prefix.join("bin")]);
+}
+
+#[test]
+fn compatible_locks_replay_and_changed_requests_solve_again() {
+    let bytes = conda_archive();
+    let records = [conda_record(&bytes)];
+    let sources = Sources {
+        conda: Some(CondaSource {
+            platform: Subdir::Linux64,
+            virtual_packages: &[],
+            records: &records,
+        }),
+        ..Sources::default()
+    };
+    let policy = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Conda],
+    };
+    let requests = [request("app", "==1")];
+    let (_, selection) = group::lock(&requests, &policy, None, &sources).unwrap();
+    let (_, lock) = selection.selected.unwrap();
+
+    let (reason, replay) = group::lock(&requests, &policy, Some(lock.clone()), &sources).unwrap();
+    assert_eq!(reason, SelectionReason::Locked);
+    assert_eq!(replay.selected, Some((Provider::Conda, lock.clone())));
+
+    let changed = [request("app", ">=1")];
+    let (reason, fresh) = group::lock(&changed, &policy, Some(lock.clone()), &sources).unwrap();
+    assert_eq!(reason, SelectionReason::Preference);
+    assert_eq!(fresh.selected.unwrap().1.requests, changed);
+
+    // A tampered pin is an error, never a reason to solve again.
+    let mut tampered = lock.clone();
+    let Pins::Conda(pins) = &mut tampered.pins else {
+        panic!("expected Conda pins")
+    };
+    pins.packages[0].sha256 = "0".repeat(64);
+    let err = group::lock(&requests, &policy, Some(tampered), &sources).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Conda(mise_pkg_conda::Error::LockMismatch)
+    ));
+
+    // A lock for a provider that is no longer configured fails closed.
+    let err = group::lock(&requests, &policy, Some(lock), &Sources::default()).unwrap_err();
+    assert!(matches!(err, Error::MissingSource(Provider::Conda)));
+}
+
+#[test]
+fn explicit_provider_ignores_other_locks_and_never_falls_back() {
+    let bytes = conda_archive();
+    let records = [conda_record(&bytes)];
+    let sources = Sources {
+        conda: Some(CondaSource {
+            platform: Subdir::Linux64,
+            virtual_packages: &[],
+            records: &records,
+        }),
+        ..Sources::default()
+    };
+    let requests = [request("app", "==1")];
+    let any = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Conda],
+    };
+    let (_, selection) = group::lock(&requests, &any, None, &sources).unwrap();
+    let lock = selection.selected.unwrap().1;
+
+    let nix_only = GroupPolicy {
+        explicit: Some(Provider::Nix),
+        preference: &[Provider::Conda],
+    };
+    let (reason, selection) = group::lock(&requests, &nix_only, Some(lock), &sources).unwrap();
+    assert_eq!(reason, SelectionReason::Explicit);
+    assert_eq!(selection.selected, None);
+    assert_eq!(selection.skipped.len(), 1);
+    assert_eq!(selection.skipped[0].0, Provider::Nix);
+}
+
+#[test]
+fn nix_installs_the_default_output_from_a_signed_catalog() {
+    let fixture = nix_fixture();
+    let parent = private_dir();
+    let parent = parent.path().canonicalize().unwrap();
+    let store = parent.join("store");
+    let sources = Sources {
+        nix: Some(NixSource {
+            system: SYSTEM,
+            shards: &fixture.shards,
+            client: &fixture.client,
+            store: &store,
+        }),
+        ..Sources::default()
+    };
+    let policy = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Nix],
+    };
+
+    // Only exact catalog versions are available.
+    let (_, selection) = group::lock(&[request("demo", "*")], &policy, None, &sources).unwrap();
+    assert_eq!(selection.selected, None);
+    assert!(selection.skipped[0].1.contains("demo *"), "{selection:?}");
+
+    let requests = [request("demo", "1.0")];
+    let (_, selection) = group::lock(&requests, &policy, None, &sources).unwrap();
+    let (_, lock) = selection.selected.unwrap();
+    let Pins::Nix(records) = &lock.pins else {
+        panic!("expected Nix pins")
+    };
+    assert_eq!(records[0].resolution.output, "bin");
+
+    let root = fresh_root(&parent, "r");
+    let mut fixtures = Fixtures {
+        nix: fixture.cache.clone(),
+        ..Fixtures::default()
+    };
+    let installed = group::install(&lock, &sources, &mut fixtures, &root).unwrap();
+    let Local::Nix(reports) = &installed.local else {
+        panic!("expected a Nix installation")
+    };
+    let output = &reports[0].objects[0].path;
+    assert!(output.starts_with(root.join("0")));
+    assert_eq!(
+        fs::read(output.join("lib/libdemo.a")).unwrap(),
+        b"!<arch>\n"
+    );
+    assert_eq!(installed.environment.library_dirs, [output.join("lib")]);
+
+    // The same lock replays, and a nonempty root is refused before any fetch.
+    let (reason, _) = group::lock(&requests, &policy, Some(lock.clone()), &sources).unwrap();
+    assert_eq!(reason, SelectionReason::Locked);
+    let err = group::install(&lock, &sources, &mut Fixtures::default(), &root).unwrap_err();
+    assert!(matches!(err, Error::Local(e) if e.kind() == io::ErrorKind::InvalidInput));
+}
