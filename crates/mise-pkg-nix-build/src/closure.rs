@@ -219,11 +219,7 @@ impl ClosurePlan {
             let edges = &derivations.edges[drv];
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
-                if cache.source_from_cache(&path, drv, sources)? {
-                    cache.install(&path)?;
-                } else {
-                    required_sources.insert(path.clone());
-                }
+                cache.source(&path, drv, sources, &mut required_sources)?;
                 bindings.insert(Input::Source(src.clone()), path);
             }
             for (input, names) in &edges.drvs {
@@ -241,7 +237,7 @@ impl ClosurePlan {
             document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
         }
         let shell = derivations.shell(root)?;
-        let local_sources = cache.finish_inputs(&shell, required_sources, sources, vec![])?;
+        let local_sources = cache.finish_inputs(&shell, required_sources, sources)?;
         let inputs = StoreInputs {
             objects: cache.objects.values().cloned().collect(),
             bindings,
@@ -555,21 +551,23 @@ struct Cache<'a, F> {
 }
 
 impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
-    fn source_from_cache(
+    fn source(
         &mut self,
         path: &str,
         drv: &str,
         sources: &BTreeMap<String, &[u8]>,
-    ) -> Result<bool, BuildError> {
+        local: &mut BTreeSet<String>,
+    ) -> Result<(), BuildError> {
         if sources.contains_key(path) {
-            return Ok(false);
+            local.insert(path.to_owned());
+            return Ok(());
         }
         if !self.probe(path)? {
             return Err(Unsupported(format!(
                 "source {path} of {drv} is not in the binary cache"
             )));
         }
-        Ok(true)
+        self.install(path)
     }
 
     fn finish_inputs(
@@ -577,7 +575,6 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         shell: &str,
         required_sources: BTreeSet<String>,
         sources: &BTreeMap<String, &[u8]>,
-        mut signed: Vec<String>,
     ) -> Result<BTreeSet<String>, BuildError> {
         let shell_object = format!("{STORE}{}", object_name(shell)?);
         if !self.probe(&shell_object)? {
@@ -585,14 +582,15 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
                 "sandbox /bin/sh: {shell} is not in the binary cache"
             )));
         }
-        if !self.objects.contains_key(&shell_object) {
-            signed.push(shell_object);
-        }
-        if !signed.is_empty() {
-            let roots: Vec<_> = signed.iter().map(String::as_str).collect();
-            self.install_many(&roots)?;
-        }
+        self.install(&shell_object)?;
+        self.install_sources(required_sources, sources)
+    }
 
+    fn install_sources(
+        &mut self,
+        required_sources: BTreeSet<String>,
+        sources: &BTreeMap<String, &[u8]>,
+    ) -> Result<BTreeSet<String>, BuildError> {
         // Finish every signed cache lookup first. A local source must never
         // satisfy a probe for /bin/sh, a derivation output or a cache reference.
         let mut local_sources = BTreeSet::new();
