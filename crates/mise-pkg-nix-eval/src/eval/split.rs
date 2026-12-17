@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 enum Delimiter {
     Literal(String),
+    Padded(String),
     Separated {
         atom: char,
         separator: char,
@@ -21,6 +22,12 @@ impl Delimiter {
     fn next<'s>(&self, text: &'s str) -> Option<(&'s str, &'s str, &'s str)> {
         let (start, length) = match self {
             Self::Literal(literal) => (text.find(literal)?, literal.len()),
+            Self::Padded(literal) => {
+                let at = text.find(literal)?;
+                let start = text[..at].trim_end_matches(' ').len();
+                let rest = text[at + literal.len()..].trim_start_matches(' ');
+                (start, text.len() - rest.len() - start)
+            }
             Self::Separated { atom, separator } => {
                 let start = text.find(*atom)?;
                 let mut rest = text[start..].trim_start_matches(*atom);
@@ -133,7 +140,8 @@ fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
     if let Some(run) = run(body) {
         return Ok((run, group.is_some()));
     }
-    let mut chars = body.chars();
+    let padded = body.strip_prefix(" *").and_then(|s| s.strip_suffix(" *"));
+    let mut chars = padded.unwrap_or(body).chars();
     let mut literal = String::new();
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -150,7 +158,15 @@ fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
     if literal.is_empty() {
         return Err(unsupported);
     }
-    Ok((Delimiter::Literal(literal), group.is_some()))
+    let delimiter = if padded.is_some() {
+        if literal.starts_with(' ') || literal.ends_with(' ') {
+            return Err(unsupported);
+        }
+        Delimiter::Padded(literal)
+    } else {
+        Delimiter::Literal(literal)
+    };
+    Ok((delimiter, group.is_some()))
 }
 
 impl<'a> Eval<'a> {

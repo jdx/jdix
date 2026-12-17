@@ -51,14 +51,15 @@
 //! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
 //! (ranges, negation and POSIX named classes), greedy `*`, `+`, `?` and exact positive counts `{n}`
 //! on individual atoms. Optional leading `^` and trailing `$` anchors and
-//! captures containing nonempty literal alternatives (including escaped metacharacters) such as
+//! captures containing nonempty alternatives of literals and single-byte dots such as
 //! `(tar|gz)` are supported.
 //! A capture without alternatives that requires at least one byte
 //! may repeat with `*` or `+`. It returns its last match or null for zero
 //! iterations. A capture followed by `?` returns null when skipped and the
 //! empty string when it participates without consuming a byte. Nested
-//! captures are unsupported. The 1024-byte pattern limit also charges one
-//! byte for each additional copy of an atom in an exact count.
+//! captures allow one inner level, without repeated groups at either level.
+//! The 1024-byte pattern limit also charges one byte for each additional
+//! copy of an atom in an exact count.
 //! The matching table and candidate comparisons share the work budget.
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
@@ -66,6 +67,7 @@
 //! `builtins.split` accepts nonempty literal delimiters with escaped ERE
 //! metacharacters or ASCII bracket runs (`[a]+` or `[a][b]*`). Runs may
 //! alternate with one literal ASCII character, as in `0|[1-9][0-9]*`.
+//! A literal can have optional spaces on both sides, as in ` *, *`.
 //! Either delimiter can be enclosed in a capture. For two distinct ASCII
 //! literals `A` and `B`, `A+(BA+)*` captures the final repeated group or
 //! null. This includes the path delimiter `/+(\./+)*`.
