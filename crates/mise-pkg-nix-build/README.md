@@ -246,6 +246,28 @@ The result lists every derivation in the closure with its `.drv` path, output pa
 
 An input declared with `flake = false` supplies files without evaluating its `flake.nix`. For example, `builtins.readFile "${inputs.data}/version"` reads the exact text and `import (inputs.data + "/module.nix")` evaluates a module inside that verified tree. Only strings derived from the evaluator's own `outPath` grant access; a matching plain string does not.
 
+## Install a cached flake output on macOS or Linux
+
+Use `ClosurePlan::substitute` with an unmodified closure evaluated from a trusted flake. It requests only the named package output and its signed runtime references. It never plans or runs a build.
+
+```rust
+use mise_pkg_nix_build::{ClosurePlan, LocalFlake};
+use mise_pkg_store::Client;
+
+let flake = LocalFlake::snapshot(&project, include_file)?;
+let inputs = flake.fetch(fetch_source)?;
+let closure = flake.closure(&inputs, "aarch64-darwin", "default")?;
+let result = ClosurePlan::substitute(
+    &closure, "bin", &Client::default(), &store, &prefix, &prefix,
+    |key| cache_get(key),
+)?;
+if let Some(report) = result {
+    assert_eq!(report.objects[0].source.store_path, closure.outputs()["bin"]);
+}
+```
+
+Use a dedicated private verbatim store and a separate empty, short private prefix. Pass an unpublished staging directory before the prefix to stage relocation elsewhere. Publish only on success. The report distinguishes original NAR hashes from local tree digests. Only a definite miss for the root narinfo returns `None`. Missing references, verification failures and unsupported roots (including fixed outputs) return errors.
+
 ## Build a self-contained locked flake on Linux or macOS
 
 `BuildPlan::from_locked_flake` evaluates one package with the native evaluator. It reads the supplied strings in memory and never invokes Nix. The v7 lock must contain just the empty root. Pin both files independently because the lock does not authenticate the root source. The supported package has `name`, the host `system`, an approved `builder` and an optional `args` list. Each outer item becomes one argument. Strings, integers, booleans, null and nested lists are supported. For example, `[ 42 true false null [ "a" "b" ] ]` becomes `["42", "1", "", "", "a b"]`. Additional derivation attributes, external flake inputs and literal `/nix/store/` references in arguments are unsupported.
