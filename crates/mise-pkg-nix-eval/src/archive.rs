@@ -35,6 +35,10 @@ impl Limits {
         // one work budget (4.19 billion units for this shell).
         Self {
             large_set: true,
+            // The git-hooks.nix shell at 98ad280 imports Hackage and
+            // TeX Live. The latter uses dotted keys in a 2,672,911-byte
+            // module, so it needs the ordinary parser and shared budgets.
+            module_bytes: 3 << 20,
             // Cap at usize::MAX on 32-bit targets.
             work: eval::WORK_BUDGET.saturating_mul(512),
             files: 2048,
