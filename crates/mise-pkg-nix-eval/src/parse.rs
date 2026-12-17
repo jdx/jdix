@@ -1,6 +1,7 @@
 #[cfg(feature = "verified-sources")]
 pub(crate) mod large;
 mod lexer;
+mod number;
 mod validate;
 pub(crate) use validate::validate;
 mod position;
@@ -68,6 +69,7 @@ pub(crate) struct LexicalSlot {
 pub(crate) enum Expr {
     CurrentPosition(Option<Position>),
     Int(i64),
+    Float(f64),
     String(String),
     Interpolate(Vec<Expr>),
     List(Vec<Expr>),
@@ -543,7 +545,7 @@ impl<'a> Parser<'a> {
                 && !matches!(next, "rec" | "{" | "(" | "[")
                 && !next.starts_with('"')
                 && !next.starts_with("''")
-                && !next.starts_with(|c: char| c.is_ascii_digit())
+                && !number::starts(next.as_bytes())
             {
                 break;
             }
@@ -606,9 +608,7 @@ impl<'a> Parser<'a> {
             }
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,
-            text if text.starts_with(|c: char| c.is_ascii_digit()) => {
-                Expr::Int(self.take().parse().map_err(|_| Error::Overflow)?)
-            }
+            text if number::starts(text.as_bytes()) => number::literal(self.take())?,
             _ => return Err(self.syntax("expression")),
         };
         if !self.eat(".") {
