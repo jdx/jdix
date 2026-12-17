@@ -28,8 +28,43 @@ pub fn text(name: &str, contents: &[u8], references: &[&str]) -> Result<String, 
 
 /// Flat fixed output. Pass the SHA-256 of the file bytes, without NAR framing.
 pub fn flat(name: &str, file_sha256: [u8; 32]) -> Result<String, Error> {
-    let inner = Sha256::digest(format!("fixed:out:sha256:{}:", hex(file_sha256)));
-    finish(Sha256::new_with_prefix("output:out"), name, inner.into())
+    let inner = fixed_hash("sha256", file_sha256, "");
+    finish(Sha256::new_with_prefix("output:out"), name, inner)
+}
+
+/// A single fixed `out` dependency. Its identity is independent of the
+/// builder and fetch location used to supply the specified content.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FixedOutput {
+    pub path: String,
+    /// Substitute this digest for the dependency's .drv path when masking.
+    pub input_hash: [u8; 32],
+}
+
+impl FixedOutput {
+    /// SHA-256 of the file bytes.
+    pub fn flat(name: &str, file_sha256: [u8; 32]) -> Result<Self, Error> {
+        let path = flat(name, file_sha256)?;
+        Ok(Self {
+            input_hash: fixed_hash("sha256", file_sha256, &path),
+            path,
+        })
+    }
+
+    /// SHA-256 of the uncompressed NAR, without references.
+    pub fn nar(name: &str, nar_sha256: [u8; 32]) -> Result<Self, Error> {
+        let path = nar(name, nar_sha256, &[])?;
+        Ok(Self {
+            input_hash: fixed_hash("r:sha256", nar_sha256, &path),
+            path,
+        })
+    }
+}
+
+// A flat path uses the empty suffix. An input hash includes the final
+// logical path, even for recursive outputs whose paths use source hashing.
+fn fixed_hash(method: &str, digest: [u8; 32], path: &str) -> [u8; 32] {
+    Sha256::digest(format!("fixed:out:{method}:{}:{path}", hex(digest))).into()
 }
 
 /// Input-addressed output. The caller supplies the SHA-256 of the fully

@@ -8,9 +8,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Error, ErrorKind, Result};
 
-/// One ordinary dependency and the outputs selected from it.
+/// A dependency and the outputs selected from it.
 pub struct Input<'a> {
-    /// The dependency's [Computed::input_hash], including its output paths.
+    /// The dependency's [Computed::input_hash] or
+    /// [identity::FixedOutput::input_hash] for a fixed `out` dependency.
     pub input_hash: [u8; 32],
     pub outputs: BTreeSet<&'a str>,
 }
@@ -118,8 +119,12 @@ impl Derivation<'_> {
                 "{:x}",
                 sha2::digest::Output::<Sha256>::from(input.input_hash)
             );
-            if hashes.insert(hash, &input.outputs).is_some() {
-                return Err(invalid("duplicate input derivation hash"));
+            // Different fetch derivations can supply the same fixed output.
+            // Keep both .drv paths on disk but only one masked input.
+            if let Some(previous) = hashes.insert(hash, &input.outputs)
+                && previous != &input.outputs
+            {
+                return Err(invalid("conflicting output selections for one input hash"));
             }
         }
         let edge = |key: &str, outputs: &BTreeSet<&str>| {
@@ -271,6 +276,47 @@ mod tests {
             format!("{:x}", Sha256::digest(&c.aterm)),
             "230aeaf69acc65e3d24b606c22ae16c30537c4db1f148a9a2a1d212b111fd20f"
         );
+    }
+
+    // Stock 2.36.0: two derivations with different tags supply the same
+    // fixed output. The consumer includes both paths in its x variable.
+    #[test]
+    fn fixed_dependencies_share_a_masked_input() {
+        let hash = Sha256::digest(b"payload").into();
+        for (fixed, first, second, drv, out) in [
+            (
+                identity::FixedOutput::flat("demo", hash).unwrap(),
+                "/nix/store/d69lcn878hv8j6bdhp72jz3dxk47r5dq-demo.drv",
+                "/nix/store/w0spa1jknafd2bjjnfznhnm8m3d1f2ij-demo.drv",
+                "/nix/store/zxhbig9754bbns3dkk3ci64nw4r52m12-next.drv",
+                "/nix/store/d6samcqpkfz97jrmpvi0gffdjhk4s7n4-next",
+            ),
+            (
+                identity::FixedOutput::nar("demo", hash).unwrap(),
+                "/nix/store/540175smzdb3x977nmlnwqpfarsalgbl-demo.drv",
+                "/nix/store/igh07wfhkfvcjm6id2md8rqr0yq55dl6-demo.drv",
+                "/nix/store/d3j7qc37hha2hcj7zniyink2nmvcw75z-next.drv",
+                "/nix/store/5ip8zxv5w6aq325vaz5wkds0yjf3z4ms-next",
+            ),
+        ] {
+            let x = format!("{0}:{0}", fixed.path);
+            let mut next = sample("next");
+            next.env.insert("x", &x);
+            for path in [first, second] {
+                next.inputs.insert(
+                    path,
+                    Input {
+                        input_hash: fixed.input_hash,
+                        outputs: BTreeSet::from(["out"]),
+                    },
+                );
+            }
+            let computed = next.compute().unwrap();
+            assert_eq!(computed.drv_path, drv);
+            assert_eq!(computed.outputs["out"], out);
+            next.inputs.remove(second);
+            assert_eq!(next.compute().unwrap().outputs["out"], out);
+        }
     }
 
     #[test]
