@@ -51,10 +51,10 @@ impl<'a> Eval<'a> {
         cache: &Cell<Option<LexicalSlot>>,
     ) -> Result<Option<Id>> {
         if let Some(slot) = cache.get() {
-            self.charge(1 + slot.parents)?;
+            self.charge(1 + slot.parents as usize)?;
             let (_, id) = frames(env)
-                .nth(slot.parents)
-                .and_then(|scope| scope.fields.get(slot.index))
+                .nth(slot.parents as usize)
+                .and_then(|scope| scope.fields.get(slot.index as usize))
                 .ok_or_else(|| Error::Undefined(name.to_owned()))?;
             return Ok(Some(*id));
         }
@@ -77,7 +77,10 @@ impl<'a> Eval<'a> {
         for (parents, frame) in frames(env).enumerate() {
             if let (index, true) = self.field_index(&frame.fields, name)? {
                 return Ok(Some((
-                    LexicalSlot { parents, index },
+                    LexicalSlot {
+                        parents: parents.try_into().map_err(|_| Error::Limit)?,
+                        index: index.try_into().map_err(|_| Error::Limit)?,
+                    },
                     frame.fields[index].1,
                 )));
             }

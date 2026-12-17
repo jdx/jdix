@@ -99,8 +99,8 @@ pub(super) fn check_inputs(
             if overridden.contains(name)
                 && matches!(edge, Input::Follows(path) if !path.is_empty())
                 && name != "self"
-                && let Some(Expr::Lambda(Param::Fields { names, .. }, _)) =
-                    root.get("outputs").map(value).transpose()?
+                && let Some(Expr::Lambda(lambda)) = root.get("outputs").map(value).transpose()?
+                && let Param::Fields { names, .. } = &lambda.param
                 && matches!(names.get(name), Some((None, _)))
             {
                 continue;
@@ -240,7 +240,7 @@ fn declared_inputs<'a>(
             ("description", Expr::String(_)) => {}
             ("nixConfig", config) => ignore_cache_hints(config, ignored)?,
             ("inputs", expr) => inputs = Some(nested_fields(expr)?),
-            ("outputs", Expr::Lambda(param, _)) => check_params(param, edges)?,
+            ("outputs", Expr::Lambda(lambda)) => check_params(&lambda.param, edges)?,
             _ => return Err(unsupported("flake metadata or outputs")),
         }
     }
