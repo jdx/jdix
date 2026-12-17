@@ -481,6 +481,23 @@ fn verified_nars_replay_offline_across_projects_by_hash() {
     let cached = offline().unwrap();
     assert_eq!(cached.downloads(), 0);
     assert_eq!(cached.archives(), fetched.archives());
+    for inputs in [&fetched, &cached] {
+        for label in ["lib", "lib_2", "other"] {
+            let source = inputs.source(label).unwrap();
+            assert_eq!(source.nar_hash(), hash);
+            let file = source.file("flake.nix").unwrap();
+            assert_eq!(file, FLAKE);
+            assert!(
+                inputs
+                    .nar(label)
+                    .unwrap()
+                    .as_ptr_range()
+                    .contains(&file.as_ptr())
+            );
+        }
+        assert!(inputs.source("root").is_err());
+        assert!(inputs.source("missing").is_err());
+    }
 
     cache.0.borrow_mut().get_mut(&hash).unwrap()[0] ^= 1;
     assert!(matches!(offline(), Err(BuildError::Invalid(msg)) if msg.contains("cached source")));

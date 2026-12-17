@@ -402,6 +402,20 @@ impl FetchedSources {
             .collect()
     }
 
+    /// Index a complete, verified input archive for direct evaluation
+    /// (for example, a pinned nixpkgs tree). This does not select a flake
+    /// subdirectory. The root and unknown labels have no fetched archive.
+    /// As in [Self::closure], indexing enforces the evaluation link budget.
+    pub fn source(&self, label: &str) -> Result<LargeSource<'_>, BuildError> {
+        let index = self
+            .labels
+            .get(label)
+            .ok_or_else(|| BuildError::Invalid(format!("missing source node {label:?}")))?;
+        self.nars[*index]
+            .index()
+            .map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))
+    }
+
     /// The verified NAR of one node label.
     pub fn nar(&self, label: &str) -> Option<&[u8]> {
         self.labels.get(label).map(|index| self.nars[*index].nar())
