@@ -159,6 +159,17 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     result
 }
 
+pub(crate) fn decode_hex<const N: usize>(hash: &str) -> Option<[u8; N]> {
+    if hash.len() != N * 2 || !hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut digest = [0; N];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
 fn finish(mut state: Sha256, name: &str, inner: [u8; 32]) -> Result<String, Error> {
     if name.len() > 211 {
         return Err(Error::InvalidPath);

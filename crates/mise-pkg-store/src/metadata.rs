@@ -26,6 +26,26 @@ pub(super) fn digest(hash: &str) -> bool {
         && hash.bytes().all(|b| ALPHABET.contains(&b))
 }
 
+fn archive_uuid(name: &str) -> bool {
+    name.len() == 36
+        && name.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+fn transfer_hash(value: &str) -> Result<String, &'static str> {
+    let invalid = "expected a SHA-256 file hash in Nix base32 or lowercase hex";
+    let hash = value.strip_prefix("sha256:").ok_or(invalid)?;
+    if digest(hash) {
+        return Ok(value.to_owned());
+    }
+    let bytes = crate::identity::decode_hex::<32>(hash).ok_or(invalid)?;
+    let mut canonical = String::from("sha256:");
+    crate::identity::append_nix32(&mut canonical, &bytes);
+    Ok(canonical)
+}
+
 impl Client {
     /// Use a trusted key in `name:base64` form, supplied independently of the cache.
     pub fn new(public_key: &str) -> Result<Self, Error> {
@@ -78,13 +98,6 @@ impl Client {
         if field("StorePath")? != path {
             return Err("store path mismatch");
         }
-        let hash = |key| {
-            let value = field(key)?;
-            if !value.strip_prefix("sha256:").is_some_and(digest) {
-                return Err("expected a SHA-256 hash in Nix base32");
-            }
-            Ok(value.to_owned())
-        };
         let size = |key| {
             let value = field(key)?;
             let size = value.parse::<u64>().map_err(|_| "invalid size")?;
@@ -93,7 +106,10 @@ impl Client {
             }
             Ok(size)
         };
-        let nar_hash = hash("NarHash")?;
+        let nar_hash = field("NarHash")?;
+        if !nar_hash.strip_prefix("sha256:").is_some_and(digest) {
+            return Err("expected a SHA-256 hash in Nix base32");
+        }
         let nar_size = size("NarSize")?;
         let mut references = Vec::new();
         for name in fields
@@ -128,18 +144,18 @@ impl Client {
         if !url
             .strip_prefix("nar/")
             .and_then(|s| s.strip_suffix(suffix))
-            .is_some_and(digest)
+            .is_some_and(|name| digest(name) || archive_uuid(name))
         {
             return Err("invalid archive URL");
         }
         Ok(Object {
             store_path: path.into(),
-            nar_hash,
+            nar_hash: nar_hash.to_owned(),
             nar_size,
             references,
             url: url.into(),
             compression,
-            file_hash: hash("FileHash")?,
+            file_hash: transfer_hash(field("FileHash")?)?,
             file_size: size("FileSize")?,
         })
     }
