@@ -171,7 +171,21 @@ fn locks_and_replays_only_a_linked_pair_with_the_exact_runtime_dependency() {
         .verify_linux_x86_64(&linked, &requests, (2, 39), manifest)
         .unwrap();
     assert_eq!((&replay[0], &replay[1]), (&dep.bottle, &app.bottle));
+    // An older target is the only problem: the pair is unsupported.
+    let older = |app: &Fixture| {
+        linked.lock_linux_x86_64(&requests, (2, 38), |b| {
+            let fixture = if b.name == "dep" { &dep } else { app };
+            Ok(PinnedManifest {
+                sha256: &fixture.pin,
+                bytes: &fixture.index,
+            })
+        })
+    };
+    assert!(matches!(older(&app).unwrap(), Availability::Unsupported(_)));
     app.edit_tab(|tab| tab["runtime_dependencies"][0]["version"] = "1.5".into());
+    // Invalid metadata in the second bottle is an error even when the first
+    // bottle already needs a newer glibc.
+    assert!(older(&app).is_err());
     assert!(
         linked
             .lock_linux_x86_64(&requests, (2, 39), |b| {

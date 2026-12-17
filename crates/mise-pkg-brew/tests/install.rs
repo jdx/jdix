@@ -649,6 +649,14 @@ fn metadata_lock_requires_a_trusted_manifest_and_bounded_archive() {
     };
     assert!(lock(&"0".repeat(64), &bytes).is_err());
     assert!(lock(&sha256(&bytes), &bytes).is_ok());
+    // Invalid metadata is an error even when the bottle needs a newer glibc.
+    let mismatched = manifest(payload, &["other"], "2.40");
+    assert!(lock(&sha256(&mismatched), &mismatched).is_err());
+    let newer = manifest(payload, &[], "2.40");
+    assert!(matches!(
+        lock(&sha256(&newer), &newer).unwrap(),
+        mise_pkg_core::Availability::Unsupported(_)
+    ));
     // An unauthenticated glibc requirement is an error, never unsupported.
     let newer = manifest(payload, &[], "2.40");
     assert!(lock(&"0".repeat(64), &newer).is_err());

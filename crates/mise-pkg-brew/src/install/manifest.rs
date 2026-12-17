@@ -151,12 +151,9 @@ pub(super) fn verify_metadata(
         .and_then(|s| s.split_once('.'))
         .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
         .ok_or_else(|| invalid("invalid bottle glibc requirement"))?;
-    if glibc < required {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            NewerGlibc(required),
-        ));
-    }
+    // Report a newer glibc only after every other check passes, so a target
+    // mismatch never hides invalid metadata.
+    let newer_glibc = glibc < required;
     let raw: RawTab = serde_json::from_str(
         a["sh.brew.tab"]
             .as_str()
@@ -190,6 +187,12 @@ pub(super) fn verify_metadata(
         }
         _ => return Err(invalid("unsupported bottle relocation inventory")),
     };
+    if newer_glibc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            NewerGlibc(required),
+        ));
+    }
     Ok((
         Tab {
             changed_files: raw.changed_files,

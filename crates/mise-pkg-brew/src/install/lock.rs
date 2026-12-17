@@ -86,6 +86,9 @@ fn pin<'a>(
         return Err(invalid("invalid Homebrew bottle version"));
     }
     let mut bottles = Vec::with_capacity(plan.len());
+    // Check every bottle before reporting a newer glibc, so the target
+    // mismatch is the only reason a fresh lock can be unsupported.
+    let mut newer_glibc = None;
     for (i, bottle) in plan.iter().enumerate() {
         let role = if plan.len() == 1 {
             Role::Single
@@ -95,7 +98,13 @@ fn pin<'a>(
             Role::Consumer(&plan[0])
         };
         let input = manifest(bottle)?;
-        verify_metadata(bottle, input.sha256, input.bytes, glibc, role)?;
+        match verify_metadata(bottle, input.sha256, input.bytes, glibc, role) {
+            Err(err) if requires_newer_glibc(&err) => {
+                newer_glibc.get_or_insert(err);
+                continue;
+            }
+            result => result?,
+        };
         bottles.push(LockedBottle {
             name: bottle.name.clone(),
             version: bottle.version.clone(),
@@ -103,6 +112,9 @@ fn pin<'a>(
             sha256: bottle.sha256.clone(),
             manifest_sha256: input.sha256.to_owned(),
         });
+    }
+    if let Some(err) = newer_glibc {
+        return Err(err);
     }
     Ok(GroupLock {
         tag: TAG.into(),
