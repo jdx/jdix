@@ -21,3 +21,7 @@ proptest.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "evaluate_archive"
+required-features = ["verified-sources"]

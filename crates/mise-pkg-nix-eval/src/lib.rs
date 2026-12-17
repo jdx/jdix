@@ -122,6 +122,10 @@
 //! [operators](https://nix.dev/manual/nix/2.35/language/operators.html) and
 //! [evaluation](https://nix.dev/manual/nix/2.35/language/evaluation.html).
 
+#[cfg(feature = "verified-sources")]
+mod archive;
+#[cfg(feature = "verified-sources")]
+pub use archive::ArchiveProfile;
 mod bundle;
 mod eval;
 pub mod locked_inputs;
@@ -240,7 +244,19 @@ pub enum CompatibilityTarget {
 
 impl CompatibilityTarget {
     /// Evaluate an expression at the root of a caller-verified archive.
-    /// Only relative path literals grant access to `import` and `builtins.readFile`.
+    /// `derivation` and `builtins.derivation` expose lazy attributes and
+    /// named outputs. This never runs a builder or computes `drvPath` or
+    /// `outPath`. Reading metadata does not validate a build plan.
+    /// Direct derivation equality requires output paths, even for `d == d`,
+    /// so this operation also returns [Error::Unsupported].
+    /// `placeholder` and `builtins.placeholder` return a deferred output
+    /// token as plain text. This grants no access to a store or host path.
+    /// Relative path literals can be extended by canonical suffixes such as
+    /// `./pkgs + "/by-name"`.
+    /// Only archive path values grant access to `import`, `builtins.readFile`,
+    /// `builtins.readDir` and `builtins.pathExists`. Strings and sets are rejected.
+    /// `pathExists` checks the final entry without following its link. `readDir`
+    /// follows confined links to the directory and reports child links as symlinks.
     /// Static absolute path literals can occur in unused expressions. Forcing
     /// one returns [Error::InvalidSourcePath], even for a path inside the archive.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete
@@ -259,20 +275,7 @@ impl CompatibilityTarget {
         expression: &str,
         source: &mise_pkg_store::source::LargeSource<'_>,
     ) -> Result<Value> {
-        // Parse, evaluate and drop the syntax tree on the same stack,
-        // independently of the embedding application's thread stack size.
-        std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(scope, || {
-                    let (bundle, expr) = bundle::Bundle::from_archive(expression, source)?;
-                    eval::archive(&expr, &bundle, self)
-                })
-                .map_err(|_| Error::Limit)?;
-            worker
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        })
+        self.evaluate_archive_with_profile(expression, source, ArchiveProfile::Standard)
     }
 
     /// Evaluate plain data with an explicit language target. [evaluate] and

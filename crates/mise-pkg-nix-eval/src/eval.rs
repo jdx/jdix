@@ -1,6 +1,8 @@
 mod attributes;
 mod bindings;
 mod builtins;
+#[cfg(feature = "verified-sources")]
+mod derivation;
 mod equality;
 mod flakes;
 mod imports;
@@ -34,6 +36,7 @@ use validate::validate;
 // thunk arena. Even mutually recursive closures are released with the arena.
 type Id = usize;
 const MAX_DATA_DEPTH: usize = 64;
+pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 // Sorted for metered binary search. Only computed names need owned storage.
 type Fields<'a> = Vec<(Cow<'a, str>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;
@@ -64,6 +67,11 @@ enum Thunk<'a> {
         inputs: Rc<Fields<'a>>,
         nar_hash: Option<Id>,
     },
+    #[cfg(feature = "verified-sources")]
+    Output {
+        fields: Rc<Fields<'a>>,
+        name: Id,
+    },
     Mapped {
         function: Id,
         argument: Id,
@@ -83,7 +91,7 @@ enum Head<'a> {
     Int(i64),
     Float(f64),
     String(Rc<str>),
-    Path(&'a SourcePath),
+    Path(Rc<SourcePath>),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
@@ -102,7 +110,7 @@ struct Eval<'a> {
     order: &'a IdentifierOrder,
     budget: usize,
     depth_limit: usize,
-    planning: bool,
+    derivations: bool,
     target: Option<crate::CompatibilityTarget>,
     imports: Option<Imports<'a>>,
 }
@@ -179,11 +187,13 @@ pub(crate) fn archive(
     expr: &Expr,
     bundle: &Bundle<'_>,
     target: crate::CompatibilityTarget,
+    limits: &crate::archive::Limits,
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, bundle.order(), false, Some(bundle))?;
+    let (mut eval, globals) = Eval::new(expr, bundle.order(), true, Some(bundle))?;
     eval.target = Some(target);
     // The archive entry point supplies a dedicated stack for deeper imports.
-    eval.depth_limit = 192;
+    eval.depth_limit = limits.depth;
+    eval.budget = limits.work;
     let head = eval.evaluate(expr, &globals, 0)?;
     eval.materialize(head, &mut Vec::new())
 }
@@ -221,16 +231,16 @@ impl<'a> Eval<'a> {
     fn new(
         expr: &Expr,
         order: &'a IdentifierOrder,
-        planning: bool,
+        derivations: bool,
         bundle: Option<&'a Bundle<'a>>,
     ) -> Result<(Self, Env<'a>)> {
         // Globals are lexical bindings too. They take precedence over with.
         let mut eval = Self {
             heap: Vec::new(),
             order,
-            budget: 8 * 1024 * 1024,
+            budget: WORK_BUDGET,
             depth_limit: 96,
-            planning,
+            derivations,
             target: None,
             imports: None,
         };
@@ -268,7 +278,7 @@ impl<'a> Eval<'a> {
             ("builtins", Thunk::Done(Head::Builtins)),
             (
                 "derivation",
-                if planning {
+                if derivations {
                     Thunk::Done(Head::Primitive(Primitive::Derivation))
                 } else {
                     Thunk::Unsupported("built-in")
@@ -305,6 +315,25 @@ impl<'a> Eval<'a> {
             ),
             ("true", Thunk::Done(Head::Bool(true))),
         ]);
+        #[cfg(feature = "verified-sources")]
+        let globals = {
+            let mut globals = globals;
+            if bundle.and_then(Bundle::archive_source).is_some() {
+                globals.insert(
+                    "placeholder",
+                    Thunk::Done(Head::Primitive(Primitive::Placeholder)),
+                );
+                globals.insert(
+                    "__pathExists",
+                    Thunk::Done(Head::Primitive(Primitive::PathExists)),
+                );
+                globals.insert(
+                    "__readDir",
+                    Thunk::Done(Head::Primitive(Primitive::ReadDir)),
+                );
+            }
+            globals
+        };
         validate(expr, &mut vec![globals.keys().copied().collect()])?;
         let fields = globals
             .into_iter()
@@ -429,6 +458,8 @@ impl<'a> Eval<'a> {
                 self.heap[id] = Thunk::Busy;
                 self.evaluate(expr, &env, depth + 1)?
             }
+            #[cfg(feature = "verified-sources")]
+            Thunk::Output { fields, name } => self.output_metadata(&fields, name)?,
             Thunk::Mapped { function, argument } => {
                 // A curried mapAttrs application can itself be a mapped thunk.
                 if depth >= self.depth_limit {
@@ -472,7 +503,7 @@ impl<'a> Eval<'a> {
         }
         self.charge(128)?;
         match expr {
-            Expr::Path(path) => Ok(Head::Path(path)),
+            Expr::Path(path) => Ok(Head::Path(path.clone())),
             Expr::BlockedPath => Err(Error::InvalidSourcePath),
             Expr::Int(n) => Ok(Head::Int(*n)),
             Expr::String(s) => {
@@ -586,6 +617,17 @@ impl<'a> Eval<'a> {
                             if path.is_empty() =>
                         {
                             self.raw_path(tree, &suffix)?
+                        }
+                        #[cfg(feature = "verified-sources")]
+                        (Arithmetic::Add, Head::Path(base), Head::String(suffix))
+                            if self
+                                .imports
+                                .as_ref()
+                                .and_then(Imports::archive_root)
+                                .is_some() =>
+                        {
+                            self.charge(128 + base.target_len() + suffix.len())?;
+                            Head::Path(Rc::new(base.append_archive_path(&suffix)?))
                         }
                         (Arithmetic::Add, Head::Path(_), _)
                         | (Arithmetic::Add, _, Head::Path(_)) => {

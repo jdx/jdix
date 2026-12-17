@@ -89,5 +89,8 @@ impl<'a> Eval<'a> {
     }
 }
 
+#[cfg(feature = "verified-sources")]
+mod directory;
+
 #[cfg(test)]
 mod tests;

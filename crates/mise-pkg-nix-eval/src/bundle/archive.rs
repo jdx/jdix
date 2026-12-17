@@ -17,6 +17,10 @@ pub(super) struct Archive<'a> {
 }
 
 impl<'a> Bundle<'a> {
+    pub(crate) fn archive_source(&self) -> Option<&'a LargeSource<'a>> {
+        self.archive.as_ref().map(|archive| archive.source)
+    }
+
     pub(crate) fn archive_root(&self) -> Option<&str> {
         self.archive.as_ref().map(|archive| archive.root.as_str())
     }
@@ -24,11 +28,13 @@ impl<'a> Bundle<'a> {
     pub(crate) fn from_archive(
         expression: &str,
         source: &'a LargeSource<'a>,
+        limits: &crate::archive::Limits,
     ) -> Result<(Self, parse::Expr)> {
-        let bytes = parse::MAX_SOURCE
+        let bytes = limits
+            .bytes
             .checked_sub(expression.len())
             .ok_or(Error::Limit)?;
-        let state = parse::ParseState::archive();
+        let state = parse::ParseState::archive(limits.tokens);
         let expr = parse::parse_file(expression, Some(Origin::root()), &state)?;
         Ok((
             Self {

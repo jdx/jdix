@@ -1,4 +1,4 @@
-use crate::metadata::{ALPHABET, PREFIX};
+use crate::metadata::PREFIX;
 use crate::{Client, Compression, Error, Object};
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256};
@@ -343,14 +343,9 @@ impl<W: Write> Write for CheckedWriter<W> {
     }
 }
 
-// Nix treats the digest as a little-endian integer, most significant digit first.
 fn nix_hash(bytes: &[u8; 32]) -> String {
     let mut result = String::from("sha256:");
-    for bit in (0..256).step_by(5).rev() {
-        let byte = bit / 8;
-        let pair = u16::from_le_bytes([bytes[byte], bytes.get(byte + 1).copied().unwrap_or(0)]);
-        result.push(ALPHABET[((pair >> (bit % 8)) & 31) as usize] as char);
-    }
+    crate::identity::append_nix32(&mut result, bytes);
     result
 }
 

@@ -3,6 +3,11 @@
 use mise_pkg_nix_eval::{CompatibilityTarget::Nix2_36, Error, Value};
 use mise_pkg_store::source::LargeSource;
 
+#[path = "archive/derivation.rs"]
+mod derivation;
+#[path = "archive/directory.rs"]
+mod directory;
+
 // Independent SHA-256 SRI for the synthetic tree below.
 const PIN: &str = "sha256-XEk3l2ApwdtTQ5NVBUvnBTwOjgtKS5efhDm6SJ/JVRs=";
 
@@ -263,4 +268,59 @@ fn absolute_path_tokens_are_static_and_distinct_from_division_and_updates() {
     assert_eq!(eval("builtins.length [ 7 /2 ]"), Ok(Value::Int(2)));
     assert_eq!(eval("builtins.length [ 7/2 ]"), Ok(Value::Int(1)));
     assert!(eval("7 /2").is_err());
+}
+
+#[test]
+fn nixpkgs_profile_expands_only_the_selected_call() {
+    use mise_pkg_nix_eval::ArchiveProfile;
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let large =
+        |expr: &str| Nix2_36.evaluate_archive_with_profile(expr, &source, ArchiveProfile::Nixpkgs);
+    let deep = "let f = n: if n == 0 then 2 else f (n - 1); in f 140";
+    for expr in [deep, "import ./big + import ./more"] {
+        assert_eq!(Nix2_36.evaluate_archive(expr, &source), Err(Error::Limit));
+        assert_eq!(large(expr), Ok(Value::Int(2)));
+        assert_eq!(Nix2_36.evaluate_archive(expr, &source), Err(Error::Limit));
+    }
+    assert_eq!(large("let f = n: f n; in f 0"), Err(Error::Limit));
+    assert_eq!(large(&" ".repeat((1 << 20) + 1)), Err(Error::Limit));
+    assert_eq!(large("import ./escape"), Err(Error::InvalidSourcePath));
+    assert!(large("builtins.readFile /etc/passwd").is_err());
+}
+
+#[test]
+fn joins_remain_paths_inside_the_verified_tree() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    assert_eq!(
+        eval(r#"let child = "n"; in import (./. + "/lib" + ("/" + child))"#),
+        Ok(Value::Int(42))
+    );
+    assert_eq!(
+        eval(r#"(./lib + "/version") == ./lib/version"#),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        eval(r#"builtins.readFile (./. + "/lib/version")"#),
+        Ok(Value::String("test".into()))
+    );
+    for suffix in [
+        "/../secret",
+        "/./n",
+        "/dir//n",
+        "n",
+        "/",
+        "/escape",
+        "/../lib/n",
+    ] {
+        assert!(eval(&format!(r#"import (./lib + "{suffix}")"#)).is_err());
+    }
+    let long = "x".repeat(510);
+    assert_eq!(
+        eval(&format!(r#"toString (./lib + "/{long}")"#)),
+        Err(Error::InvalidSourcePath)
+    );
+    assert!(eval(r#"builtins.readFile (./. + "/escape")"#).is_err());
 }
