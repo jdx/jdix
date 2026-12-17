@@ -34,8 +34,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
 /// [super::reconcile_all] also checks the replaced literal forge URL in the
 /// child, including an optional revision, supported GitHub ref or subdirectory.
-/// Only such a checked parent override may supply a required child output
-/// parameter with no input declaration. Other implicit inputs are unsupported.
+/// A checked parent override may supply a required child output parameter
+/// with no input declaration.
+/// A required `flake-utils` outputs argument can omit its declaration when
+/// the original is exactly the indirect ID `flake-utils` and the lock pins
+/// the root of GitHub's `numtide/flake-utils`. No registry is consulted.
+/// Other implicit inputs are unsupported.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -93,11 +97,14 @@ pub(super) fn check_inputs(
     for (name, edge) in edges {
         let mismatch = || Error::DeclarationMismatch(name.clone());
         let Some(binding) = inputs.get(name) else {
-            // The parent's literal follows already agrees with this lock
-            // edge. Only an explicit, required output argument can introduce
-            // an implicit dependency. Never infer one from an open pattern.
-            if overridden.contains(name)
-                && matches!(edge, Input::Follows(path) if !path.is_empty())
+            // Only a required outputs argument can introduce a dependency.
+            // A direct edge needs the same bare indirect ID as the argument.
+            // For follows, the parent already checked the exact replacement.
+            let implicit = match edge {
+                Input::Direct(id) => raw.nodes[id].flake && urls[id.as_str()] == *name,
+                Input::Follows(path) => overridden.contains(name) && !path.is_empty(),
+            };
+            if implicit
                 && name != "self"
                 && let Some(Expr::Lambda(lambda)) = root.get("outputs").map(value).transpose()?
                 && let Param::Fields { names, .. } = &lambda.param
@@ -399,6 +406,15 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
     };
     // Recognize a pinned shorthand without resolving a registry entry.
     if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
+        if original.len() == 2
+            && original.get("id").and_then(|v| v.as_str()) == Some("flake-utils")
+            && source.forge == Forge::Github
+            && source.owner == "numtide"
+            && source.repo == "flake-utils"
+            && source.dir.is_none()
+        {
+            return Ok("flake-utils".into());
+        }
         if original
             .keys()
             .any(|key| !matches!(key.as_str(), "type" | "id" | "ref"))

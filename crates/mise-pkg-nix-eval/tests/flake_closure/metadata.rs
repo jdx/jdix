@@ -3,6 +3,40 @@ use super::{
 };
 
 #[test]
+fn required_indirect_input_matches_offline_nix_2_36_without_registries() {
+    let lib = archive(&[(
+        "flake.nix",
+        "{ outputs = { self }: { label = \"child\"; }; }\n",
+    )]);
+    let lock = lock(
+        json!({"lib":{
+            "original":{"type":"indirect","id":"flake-utils"},
+            "locked":{"type":"github","owner":"numtide","repo":"flake-utils",
+                      "rev":super::REV,"narHash":lib.hash,"lastModified":1700000000}
+        }}),
+        json!({"flake-utils":"lib"}),
+    );
+    let root = r#"{
+      outputs = { self, flake-utils, ... }: {
+        packages.x86_64-linux.default = derivation {
+          name = flake-utils.label;
+          system = "x86_64-linux";
+          builder = "/never";
+        };
+      };
+    }"#;
+    let result = closure(root, &lock, &[("lib", &lib)], "default").unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/al23hhx6mszz2ggm03k4z74c8ia90kxj-child.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/4d7xsgyhzddzbvp53gimd6v86cil94gh-child"
+    );
+}
+
+#[test]
 fn darwin_sandbox_metadata_matches_nix_2_36() {
     let metadata = r#"
         __darwinAllowLocalNetworking = true;

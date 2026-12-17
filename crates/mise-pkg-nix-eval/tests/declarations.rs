@@ -521,3 +521,42 @@ fn github_revision_query_cannot_use_the_repository_name_as_a_revision() {
         .is_ok()
     );
 }
+
+#[test]
+fn implicit_flake_utils_requires_the_exact_indirect_pin_and_required_argument() {
+    let source = "{ outputs = { self, flake-utils, ... }: {}; }";
+    let mut graph = lock();
+    graph["nodes"]["app"]["inputs"] = json!({"flake-utils":"helpers_2"});
+    let node = &mut graph["nodes"]["helpers_2"];
+    node["original"] = json!({"type":"indirect","id":"flake-utils"});
+    node["locked"]["owner"] = json!("numtide");
+    node["locked"]["repo"] = json!("flake-utils");
+    let lock = graph.to_string();
+    assert_eq!(reconcile(source, &lock).unwrap(), resolve(&lock).unwrap());
+    for pattern in ["{ self, ... }", "{ self, flake-utils ? null, ... }", "args"] {
+        let changed = source.replace("{ self, flake-utils, ... }", pattern);
+        assert!(reconcile(&changed, &lock).is_err(), "{changed}");
+    }
+    for (part, key, value) in [
+        ("original", "id", json!("other")),
+        ("original", "type", json!("github")),
+        ("original", "ref", json!("main")),
+        ("original", "dir", json!("sub")),
+        ("locked", "owner", json!("other")),
+        ("locked", "repo", json!("other")),
+        ("locked", "type", json!("gitlab")),
+        ("locked", "dir", json!("sub")),
+    ] {
+        let mut changed = graph.clone();
+        changed["nodes"]["helpers_2"][part][key] = value;
+        assert!(
+            reconcile(source, &changed.to_string()).is_err(),
+            "{part}.{key}"
+        );
+    }
+    let mut other = graph.clone();
+    other["nodes"]["app"]["inputs"] = json!({"alias":"helpers_2"});
+    assert!(reconcile(&source.replace("flake-utils", "alias"), &other.to_string()).is_err());
+    graph["nodes"]["helpers_2"]["flake"] = json!(false);
+    assert!(reconcile(source, &graph.to_string()).is_err());
+}
