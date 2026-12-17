@@ -45,6 +45,7 @@ pub(crate) enum Expr {
     Concat(Vec<Expr>),
     Var(String),
     Path(SourcePath),
+    BlockedPath,
     Let(Box<Bindings>, Box<Expr>),
     Set {
         recursive: bool,
@@ -422,10 +423,11 @@ impl<'a> Parser<'a> {
                 }
             }
             name if identifier(name) => Expr::Var(self.take().to_owned()),
-            text if lexer::relative_path(text) => Expr::Path(SourcePath::parse(
+            text if lexer::relative_path(text) => SourcePath::parse(
                 self.origin.clone().ok_or(Error::Unsupported("paths"))?,
                 self.take(),
-            )?),
+            )?
+            .map_or(Expr::BlockedPath, Expr::Path),
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,
             text if text.starts_with(|c: char| c.is_ascii_digit()) => {

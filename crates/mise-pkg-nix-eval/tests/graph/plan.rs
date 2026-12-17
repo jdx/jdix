@@ -412,3 +412,44 @@ fn raw_reads_and_unused_files_count_against_shared_limits() {
     let repeated = r#"(builtins.readFile (inputs.data + "/big")) "#.repeat(12);
     assert_eq!(raw(&repeated, large), Err(Error::Limit));
 }
+
+#[test]
+fn unused_parent_imports_do_not_block_local_outputs_in_a_selected_directory() {
+    let mut lock = lock();
+    for field in ["original", "locked"] {
+        lock["nodes"]["node_2"][field]["dir"] = json!("sub");
+    }
+    let lock = lock.to_string();
+    let graph = resolve(&lock).unwrap();
+    let mut inputs = trees(&graph);
+    inputs.get_mut("node_1").unwrap().files =
+        root(&HELPERS.replace("sample/library", "sample/library?dir=sub"));
+    let mut files = root(
+        r#"{
+        outputs = { self }: {
+            value = import ./name.nix;
+            parent = import ../name.nix;
+            outside = import ../../outside.nix;
+            reentry = import ./temp/../../sub/name.nix;
+            path = ../name.nix;
+        };
+    }"#,
+    );
+    files.insert("name.nix".into(), r#""sub""#.into());
+    inputs.get_mut("node_2").unwrap().files = files;
+    let check = |expr: &str| {
+        let mut app = root(&APP.replace("value = inputs.direct.value;", &recipe(expr)));
+        app.insert("name.nix".into(), r#""root""#.into());
+        plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default")
+    };
+    assert_eq!(check("inputs.direct.value").unwrap().args, ["sub"]);
+    for expr in [
+        "inputs.direct.parent",
+        "inputs.direct.outside",
+        "inputs.direct.reentry",
+        "(builtins.typeOf inputs.direct.path)",
+        r#"(inputs.direct.parent or "fallback")"#,
+    ] {
+        assert_eq!(check(expr), Err(Error::InvalidSourcePath), "{expr}");
+    }
+}

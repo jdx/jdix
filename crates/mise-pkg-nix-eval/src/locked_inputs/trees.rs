@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// selecting `source.dir`. Supply regular UTF-8 files relative to that
 /// directory, including `flake.nix` for flakes, without following symlinks. The
 /// evaluator checks descriptor agreement but cannot authenticate these bytes.
-/// The selected directory is a hard boundary. Even an unused path literal
-/// in a parsed file cannot reference its parent outside this view.
+/// The selected directory is a hard boundary. A relative literal that
+/// would leave an input tree has no target and fails if evaluated.
+/// Checking declarations alone does not force these expressions.
 pub struct FlakeInput<'a> {
     pub source: &'a Source,
     pub files: BTreeMap<String, String>,

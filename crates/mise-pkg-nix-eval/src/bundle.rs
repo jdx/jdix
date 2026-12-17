@@ -176,7 +176,10 @@ pub(crate) struct SourcePath {
 }
 
 impl SourcePath {
-    pub(crate) fn parse(importer: Rc<Origin>, relative: &str) -> Result<Self> {
+    // An input can export independent lazy outputs. If a relative literal
+    // escapes, retain no target, even if later components would return to
+    // the original directory. Still check syntax and length before deferring.
+    pub(crate) fn parse(importer: Rc<Origin>, relative: &str) -> Result<Option<Self>> {
         if !relative.contains('/') {
             return Err(Error::InvalidSourcePath);
         }
@@ -186,6 +189,7 @@ impl SourcePath {
         let mut slashes = importer.path.rmatch_indices('/');
         let mut prefix_len = slashes.next().map_or(0, |(i, _)| i + 1);
         let mut tail = String::new();
+        let mut escaped = false;
         for part in relative.split('/') {
             match part {
                 "." => {}
@@ -193,6 +197,7 @@ impl SourcePath {
                 ".." if prefix_len > 0 => {
                     prefix_len = slashes.next().map_or(0, |(i, _)| i + 1);
                 }
+                ".." if importer.tree != ROOT_TREE => escaped = true,
                 part if valid_name(part) => {
                     if !tail.is_empty() {
                         tail.push('/');
@@ -209,11 +214,14 @@ impl SourcePath {
         if prefix_len + tail.len() > MAX_PATH {
             return Err(Error::InvalidSourcePath);
         }
-        Ok(Self {
+        if escaped {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             importer,
             prefix_len,
             tail,
-        })
+        }))
     }
 
     pub(crate) fn target(&self) -> (TreeId, String) {
