@@ -133,7 +133,15 @@ and Python tooling. Official Nix returned
 `lnm2h6m1k8sgn8a9xpllvksxqv3k8cgz-nix-shell`. The native evaluator reported
 `invalid virtual source path` at `lib/path/default.nix:354:7` in nixpkgs'
 `lib.path.removePrefix`. That location identifies the failing binding.
-The underlying path operation still needs investigation.
+
+A reduction with the same lock reproduces that location by setting a
+derivation attribute to `nixpkgs.lib.path.removePrefix ./. ./flake.nix`.
+Nix returns `"./flake.nix"`. The path library repeatedly takes the parent
+until it reaches the filesystem root. Even in the standalone flake,
+`toString (dirOf ./.)` yields `"/nix/store"` in Nix and the same path error
+natively, whereas `toString (dirOf ./flake.nix)` agrees. This isolates a
+difference in path values. Reading files outside the verified archive
+must still be prohibited.
 
 ## The fixture
 
