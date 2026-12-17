@@ -153,6 +153,10 @@ test -z "${shellHook+x}"
 test -z "${MISE_PKG_TEST_STATIC_SH+x}"
 test ! -e "$HOME"
 test ! -e /usr/bin
+test ! -e /etc/shadow
+[[ $(</etc/passwd) == *nixbld:x:1000:100:* ]]
+[[ $(</etc/group) == *nixbld:!:100:* ]]
+[[ $(</etc/hosts) == *"127.0.0.1 localhost"* ]]
 test ! -e /build/marker
 : > /build/marker
 echo setup-diagnostic

@@ -125,8 +125,10 @@ impl DevShellPlan {
             return Err(Invalid("expected a development command".into()));
         }
         check_sandbox()?;
+        let etc = tempfile::tempdir()?;
+        StorePlan::write_etc(etc.path())?;
         self.plan
-            .dev_command()
+            .dev_command(etc.path())
             .args(argv)
             .output()
             .map_err(|err| SandboxError::Launch(err).into())
