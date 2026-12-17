@@ -63,6 +63,8 @@ pub(crate) enum Expr {
     Path(Rc<SourcePath>),
     BlockedPath,
     FetchUrlPath,
+    // The name inside <...>. No search path is ever configured.
+    LookupPath(String),
     Let(Box<Bindings>, Box<Expr>),
     Set {
         recursive: bool,
@@ -491,7 +493,7 @@ impl<'a> Parser<'a> {
             if !identifier(next)
                 && !lexer::relative_path(next)
                 && !lexer::absolute_path(next)
-                && next != lexer::FETCH_URL
+                && lexer::lookup_token(next).is_none()
                 && !matches!(next, "rec" | "{" | "(" | "[")
                 && !next.starts_with('"')
                 && !next.starts_with("''")
@@ -540,6 +542,10 @@ impl<'a> Parser<'a> {
             lexer::FETCH_URL => {
                 self.take();
                 Expr::FetchUrlPath
+            }
+            text if lexer::lookup_token(text).is_some() => {
+                self.take();
+                Expr::LookupPath(lexer::lookup_token(text).unwrap_or_default().to_owned())
             }
             // An absolute literal never names a file in the source tree.
             // Retain no target, even if it points inside the archive's store path.
