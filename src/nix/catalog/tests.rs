@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod resolve;
 
 use super::*;
 use mise_pkg_index::{Flake, Resolution, generate_install};
