@@ -427,11 +427,16 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Not(Box::new(self.add(depth + 1)?)));
         }
         if self.eat("-") {
-            if !self.peek(0).starts_with(|c: char| c.is_ascii_digit()) {
-                return Err(Error::Unsupported("non-literal negation"));
+            if depth + 1 >= 64 {
+                return Err(Error::Limit);
             }
-            let n: i64 = self.take().parse().map_err(|_| Error::Overflow)?;
-            return Ok(Expr::Int(-n));
+            // Bind through application and selection, but stop before ?.
+            // Nix subtracts from integer zero, including for floating zero.
+            let value = self.operand(depth + 1)?;
+            return Ok(Expr::Arithmetic(
+                Box::new(Expr::Int(0)),
+                vec![(Arithmetic::Subtract, value)],
+            ));
         }
         self.application(depth)
     }

@@ -84,3 +84,47 @@ fn long_mixed_chains_stay_flat() {
         Ok(Value::Int(1))
     );
 }
+
+#[test]
+fn unary_minus_binds_to_applications_and_selections() {
+    for (source, result) in [
+        ("--2", 2),
+        ("- - (3+4)", 7),
+        ("let f = n: n+1; in -f 3 * 2 + 1", -7),
+        ("let s = { x = 3; }; in -s.x", -3),
+        ("-{}.missing or 4", -4),
+        ("let n = 4; in 2 - -n", 6),
+        (r#"if true then 1 else -throw "unused""#, 1),
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Int(result)), "{source}");
+    }
+    for source in ["-{} ? x", "-!false", "-3 4"] {
+        assert!(matches!(evaluate(source), Err(Error::Type(_))), "{source}");
+    }
+    assert_eq!(
+        evaluate(r#"-throw "fail""#),
+        Err(Error::Throw("fail".into()))
+    );
+}
+
+#[test]
+fn unary_minus_uses_bounded_checked_subtraction() {
+    for source in [
+        "-9223372036854775808",
+        r#"-(builtins.fromJSON "-9223372036854775808")"#,
+    ] {
+        assert_eq!(evaluate(source), Err(Error::Overflow), "{source}");
+    }
+    for (number, result) in [
+        ("0.0", "0.000000"),
+        ("-0.0", "0.000000"),
+        ("1.25", "-1.250000"),
+    ] {
+        let source = format!(r#"builtins.toString (- (builtins.fromJSON "{number}"))"#);
+        assert_eq!(evaluate(&source), Ok(Value::String(result.into())));
+    }
+    assert_eq!(
+        evaluate(&format!("{}1", "-".repeat(4096))),
+        Err(Error::Limit)
+    );
+}
