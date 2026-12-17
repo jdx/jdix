@@ -43,31 +43,31 @@
   },
   {
     "tool": "miller",
-    "version": "6.22.0",
+    "version": "6.24.0",
     "system": "x86_64-linux",
     "flake": {
       "type": "github",
       "owner": "NixOS",
       "repo": "nixpkgs",
-      "rev": "55ba7f49ef2962b42cbd126522b7df5f95037679"
+      "rev": "722abdacbf7ae24e706661d2cba41f47566a7623"
     },
     "attr": "miller",
     "output": "out",
-    "store_path": "/nix/store/5lb3ra50x024755pdd1p0mlmw2cjn4ab-miller-6.22.0"
+    "store_path": "/nix/store/9gcnpgx7cl9cafmmxkg34pa8xj9zrv6k-miller-6.24.0"
   },
   {
     "tool": "shfmt",
-    "version": "3.14.1",
+    "version": "3.15.0",
     "system": "x86_64-linux",
     "flake": {
       "type": "github",
       "owner": "NixOS",
       "repo": "nixpkgs",
-      "rev": "55ba7f49ef2962b42cbd126522b7df5f95037679"
+      "rev": "722abdacbf7ae24e706661d2cba41f47566a7623"
     },
     "attr": "shfmt",
     "output": "out",
-    "store_path": "/nix/store/z3lmnqc5kx9f8q64yhx54jr2n35pqiwq-shfmt-3.14.1"
+    "store_path": "/nix/store/6kp0sz46siniqa9g9agpn063ans0kah6-shfmt-3.15.0"
   },
   {
     "tool": "yq-go",
