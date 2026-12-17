@@ -1,6 +1,6 @@
 use super::wire::{Input, Lock};
 use super::{Error, Forge, Graph, Source, resolve_lock, wire};
-use crate::bundle::ROOT;
+use crate::bundle::Origin;
 use crate::parse::{self, Binding, Expr, Param, ParseState};
 use std::collections::BTreeMap;
 
@@ -27,7 +27,8 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
     let urls = direct_urls(&raw, &graph)?;
-    let expr = parse::parse_file(source, Some(ROOT), &ParseState::new()).map_err(Error::Flake)?;
+    let expr = parse::parse_file(source, Some(Origin::root()), &ParseState::new())
+        .map_err(Error::Flake)?;
     let edges = &raw.nodes[&raw.root].inputs;
     let empty = BTreeMap::new();
     let inputs = root_inputs(&expr, edges)?.unwrap_or(&empty);

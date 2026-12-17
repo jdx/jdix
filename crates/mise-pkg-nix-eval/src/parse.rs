@@ -2,7 +2,7 @@ mod lexer;
 mod strings;
 
 use self::lexer::{Token, identifier, tokenize};
-use crate::bundle::SourcePath;
+use crate::bundle::{Origin, SourcePath};
 use crate::{Error, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -115,7 +115,7 @@ pub(crate) fn parse(source: &str) -> Result<Expr> {
     parse_file(source, None, &ParseState::new())
 }
 
-pub(crate) fn parse_file(source: &str, origin: Option<&str>, state: &ParseState) -> Result<Expr> {
+pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseState) -> Result<Expr> {
     if source.len() > MAX_SOURCE {
         return Err(Error::Limit);
     }
@@ -132,7 +132,7 @@ pub(crate) fn parse_file(source: &str, origin: Option<&str>, state: &ParseState)
     }
     let mut parser = Parser {
         tokens: &tokens,
-        origin: origin.map(Rc::from),
+        origin: origin.map(Rc::new),
         order: state.order.clone(),
     };
     let expr = parser.expression(0)?;
@@ -141,7 +141,7 @@ pub(crate) fn parse_file(source: &str, origin: Option<&str>, state: &ParseState)
 }
 
 struct Parser<'a> {
-    origin: Option<Rc<str>>,
+    origin: Option<Rc<Origin>>,
     order: Rc<IdentifierOrder>,
     tokens: &'a [Token<'a>],
 }

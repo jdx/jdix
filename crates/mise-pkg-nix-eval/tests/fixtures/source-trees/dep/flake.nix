@@ -1,0 +1,3 @@
+{
+  outputs = { ... }: import ./lib;
+}
