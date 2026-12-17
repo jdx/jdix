@@ -1,0 +1,82 @@
+use super::{Eval, Fields, Head, Id, Thunk};
+use crate::{Error, Result};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+impl<'a> Eval<'a> {
+    fn ordinary_fields(&mut self, arg: Id, depth: usize) -> Result<Rc<Fields<'a>>> {
+        match self.force(arg, depth)? {
+            Head::Set(fields) => Ok(fields),
+            Head::Recipe(_) | Head::Builtins => {
+                Err(Error::Unsupported("enumerating derivations or builtins"))
+            }
+            _ => Err(Error::Type("attribute set")),
+        }
+    }
+
+    pub(super) fn intersect_attrs(
+        &mut self,
+        keys: Id,
+        values: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        let left = self.ordinary_fields(keys, depth)?;
+        let right = self.ordinary_fields(values, depth)?;
+        // Scan the smaller set in key order. In either direction retain
+        // exactly the right-hand thunks without forcing either set's fields.
+        let scan_left = left.len() <= right.len();
+        let (small, large) = if scan_left {
+            (&left, &right)
+        } else {
+            (&right, &left)
+        };
+        let mut result = Fields::new();
+        for (name, id) in small.iter() {
+            self.charge(32)?;
+            if let Some(other) = self.lookup(large, name)? {
+                self.charge(64 + name.len())?;
+                result.push((name.clone(), if scan_left { other } else { *id }));
+            }
+        }
+        Ok(Head::Set(Rc::new(result)))
+    }
+
+    pub(super) fn attr_names(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let fields = self.ordinary_fields(arg, depth)?;
+        let mut names = Vec::new();
+        for (name, _) in fields.iter() {
+            self.charge(128 + name.len())?;
+            names.push(self.push(Thunk::Done(Head::String(name.as_ref().into()))));
+        }
+        Ok(Head::List(Rc::new(names)))
+    }
+
+    pub(super) fn list_to_attrs(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::List(items) = self.force(arg, depth)? else {
+            return Err(Error::Type("list argument to listToAttrs"));
+        };
+        let mut result = BTreeMap::new();
+        for &id in items.iter() {
+            let fields = self.ordinary_fields(id, depth)?;
+            let name_id = self
+                .lookup(&fields, "name")?
+                .ok_or_else(|| Error::Missing("name".into()))?;
+            let Head::String(name) = self.force(name_id, depth)? else {
+                return Err(Error::Type("string name in listToAttrs"));
+            };
+            self.charge_insert(&name, result.len())?;
+            result.entry(Cow::Owned(name.to_string())).or_insert(fields);
+        }
+        // Nix demands all names before checking that each winning record
+        // contains a value. A later duplicate need not even provide one.
+        let mut fields = Fields::new();
+        for (name, record) in result {
+            let value = self
+                .lookup(&record, "value")?
+                .ok_or_else(|| Error::Missing("value".into()))?;
+            fields.push((name, value));
+        }
+        Ok(Head::Set(Rc::new(fields)))
+    }
+}

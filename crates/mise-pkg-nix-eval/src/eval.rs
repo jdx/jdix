@@ -5,6 +5,7 @@ mod equality;
 mod imports;
 mod inspect;
 mod lists;
+mod sets;
 mod validate;
 mod values;
 
