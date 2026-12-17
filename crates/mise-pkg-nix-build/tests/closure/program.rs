@@ -1,6 +1,8 @@
 use super::*;
 use mise_pkg_nix_build::{CachedProgram, CachedProgramReceipt};
 
+const RUNTIME_DATA: &str = "/nix/store/55555555555555555555555555555555-runtime-data";
+
 #[test]
 fn cached_program_replays_signed_metadata_and_verifies_each_object() {
     let dirs = Dirs::new();
@@ -10,9 +12,9 @@ fn cached_program_replays_signed_metadata_and_verifies_each_object() {
     primary.add(
         OUT,
         Node::Dir(vec![("hello", Node::File(b"exit 37\n".to_vec(), true))]),
-        &[SRC],
+        &[RUNTIME_DATA],
     );
-    fallback.add(SRC, Node::File(b"actual".to_vec(), false), &[]);
+    fallback.add(RUNTIME_DATA, Node::File(b"actual".to_vec(), false), &[]);
     let keys = [&primary.client(), &fallback.client()];
     let exe = Some(Path::new("hello"));
     let (_, receipt) = CachedProgram::stage_recorded(OUT, exe, &dirs.store, &keys, |index, key| {
@@ -24,7 +26,7 @@ fn cached_program_replays_signed_metadata_and_verifies_each_object() {
         serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
     receipt.replay(OUT, exe, &dirs.store, &keys).unwrap();
     assert!(matches!(
-        receipt.replay(SRC, exe, &dirs.store, &keys),
+        receipt.replay(RUNTIME_DATA, exe, &dirs.store, &keys),
         Err(BuildError::Invalid(_))
     ));
     assert!(matches!(
@@ -37,7 +39,7 @@ fn cached_program_replays_signed_metadata_and_verifies_each_object() {
         Err(BuildError::Cache(mise_pkg_store::Error::Store { .. }))
     ));
 
-    let changed = dirs.store.join(base(SRC));
+    let changed = dirs.store.join(base(RUNTIME_DATA));
     fs::set_permissions(&changed, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&changed, b"forged").unwrap();
     fs::set_permissions(&changed, fs::Permissions::from_mode(0o444)).unwrap();
@@ -86,7 +88,7 @@ fn cached_program_rejects_a_program_link_outside_the_signed_closure() {
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
 fn cached_program_runs_original_paths_inside_the_sandbox() {
     const DATA: &str = "/nix/store/44444444444444444444444444444444-stdenv/file";
-    const DATA_LINK: &str = "/nix/store/55555555555555555555555555555555-src.txt/alias";
+    const DATA_LINK: &str = "/nix/store/55555555555555555555555555555555-runtime-data/alias";
     const ABSOLUTE: &str = "/nix/store/77777777777777777777777777777777-hello/hello";
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let dirs = Dirs::new();
@@ -102,7 +104,11 @@ fn cached_program_runs_original_paths_inside_the_sandbox() {
         Node::Dir(vec![("file", Node::File(b"dependency\n".to_vec(), false))]),
         &[],
     );
-    cache.add(SRC, Node::Dir(vec![("alias", Node::Link(DATA))]), &[STDENV]);
+    cache.add(
+        RUNTIME_DATA,
+        Node::Dir(vec![("alias", Node::Link(DATA))]),
+        &[STDENV],
+    );
     let script = format!(
         r#"#!{BUSYBOX}/bin/sh
 set -eu
@@ -133,7 +139,7 @@ exit 37
             ("absolute", Node::Link(ABSOLUTE)),
             ("resource", Node::Link(DATA_LINK)),
         ]),
-        &[BUSYBOX, SRC, OUT],
+        &[BUSYBOX, RUNTIME_DATA, OUT],
     );
     let client = cache.client();
     let exe = Some(Path::new("run"));
