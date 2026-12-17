@@ -318,7 +318,7 @@ fn only_closure_planning_gets_the_larger_work_budget() {
     for (limits, multiplier) in [
         (ArchiveProfile::Standard.limits(), 1),
         (ArchiveProfile::Nixpkgs.limits(), 144),
-        (Limits::verified_closure(), 384),
+        (Limits::verified_closure(), 512),
     ] {
         let (mut eval, _) = Eval::new_archive(
             bundle.root().unwrap(),
@@ -327,7 +327,8 @@ fn only_closure_planning_gets_the_larger_work_budget() {
             &limits,
         )
         .unwrap();
-        eval.charge(multiplier * super::WORK_BUDGET).unwrap();
+        eval.charge(super::WORK_BUDGET.saturating_mul(multiplier))
+            .unwrap();
         assert!(matches!(eval.charge(1), Err(Error::Limit)));
     }
 }

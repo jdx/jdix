@@ -165,6 +165,7 @@ struct Eval<'a> {
     budget: usize,
     depth_limit: usize,
     toml_bytes: usize,
+    json_bytes: usize,
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
     #[cfg(feature = "verified-sources")]
@@ -262,6 +263,7 @@ impl<'a> Eval<'a> {
         eval.depth_limit = limits.depth;
         eval.budget = limits.work;
         eval.toml_bytes = limits.toml_bytes;
+        eval.json_bytes = limits.json_bytes;
         Ok((eval, globals))
     }
 
@@ -280,6 +282,7 @@ impl<'a> Eval<'a> {
             budget: WORK_BUDGET,
             depth_limit: 96,
             toml_bytes: DEFAULT_TOML_BYTES,
+            json_bytes: crate::parse::MAX_SOURCE,
             #[cfg(feature = "verified-sources")]
             identities: Default::default(),
             #[cfg(feature = "verified-sources")]

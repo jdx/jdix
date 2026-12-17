@@ -135,8 +135,31 @@ fn large_import_is_scoped_to_one_verified_closure_module() {
 }
 
 #[test]
+fn only_verified_closures_decode_large_json_manifests() {
+    let expr = "(builtins.fromJSON (builtins.readFile ./manifest.json)).name";
+    let mut data = br#"{"name":"ok"}"#.to_vec();
+    data.resize(3 << 20, b' ');
+    assert_eq!(plan(expr, &[("manifest.json", &data)]), Ok("ok".into()));
+    data.push(b' ');
+    assert_eq!(
+        plan(expr, &[("manifest.json", &data)]).unwrap_err().root(),
+        &Error::Limit
+    );
+
+    // The Nixpkgs archive profile can read this file, but its JSON
+    // decoder still stops at one MiB outside closure planning.
+    data.truncate((1 << 20) + 1);
+    let nar = nar_from_files([("manifest.json", data.as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    assert_eq!(
+        Nix2_36.evaluate_archive_with_profile(expr, &source, ArchiveProfile::Nixpkgs),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
 fn reading_an_imported_file_still_pays_for_all_text() {
-    let large = format!(r#"{{ x = "ok"; }}{}"#, " ".repeat(8448 * 1024));
+    let large = format!(r#"{{ x = "ok"; }}{}"#, " ".repeat(12 << 20));
     let files = [("x", large.as_bytes())];
     assert_eq!(plan("(import ./x).x", &files), Ok("ok".into()));
     assert_eq!(
