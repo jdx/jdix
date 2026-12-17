@@ -12,6 +12,7 @@ const MAX_NAR_BYTES: usize = 1 << 30;
 const MAX_ENTRIES: usize = 400_000;
 
 mod cache;
+mod git;
 pub use cache::SourceCache;
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,
@@ -23,6 +24,46 @@ pub struct FetchedSources {
     // Each distinct input with the narHash it matched.
     nars: Vec<(Vec<u8>, String)>,
     labels: BTreeMap<String, usize>,
+    git: BTreeMap<String, GitSourceInfo>,
+}
+
+/// The locked metadata Nix's git fetcher puts in a `git` input's
+/// `sourceInfo`. A download checks `last_modified` and `rev_count` against
+/// the fetched commit. A cache hit takes them from the lock, as Nix does
+/// for a store path it already has. Either is `None` when the lock omits it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GitSourceInfo {
+    /// The full commit ID.
+    pub rev: String,
+    pub shallow: bool,
+    /// Committer time of `rev`.
+    pub last_modified: Option<u64>,
+    /// Commits reachable from `rev`, including itself.
+    pub rev_count: Option<u64>,
+}
+
+impl GitSourceInfo {
+    /// The first seven hex digits of `rev`, as `sourceInfo.shortRev`.
+    pub fn short_rev(&self) -> &str {
+        &self.rev[..7]
+    }
+}
+
+/// One HTTPS request made while fetching flake inputs.
+///
+/// Archive downloads are plain GETs. A `git` input adds the smart HTTP
+/// requests of Git's protocol version 2: a GET of `info/refs` and POSTs to
+/// `git-upload-pack`, each with the headers given here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Request<'a> {
+    /// An HTTPS URL.
+    pub url: &'a str,
+    /// Headers to send in addition to the transport's own.
+    pub headers: &'a [(&'a str, &'a str)],
+    /// The body of a POST, or `None` for a GET.
+    pub body: Option<&'a [u8]>,
 }
 
 impl FetchedSources {
@@ -33,8 +74,9 @@ impl FetchedSources {
     ///
     /// `fetch` receives an HTTPS URL. Set timeouts, send no credentials and
     /// restrict redirects to trusted origins. Only `github` and `gitlab` nodes
-    /// (on any host) and `tarball` nodes are supported. Other input types fail
-    /// with [BuildError::Unsupported] before any request is made. The first
+    /// (on any host) and `tarball` nodes are supported. `git` nodes need
+    /// [Self::fetch_with]. Other input types fail with
+    /// [BuildError::Unsupported] before any request is made. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
     /// Each archive is limited to 256 MiB of NAR bytes and 100,000 entries,
@@ -62,6 +104,54 @@ impl FetchedSources {
         cache: &dyn SourceCache,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
+        Self::fetch_inner(lock, lock_sha256, cache, false, |request: &Request<'_>| {
+            fetch(request.url)
+        })
+    }
+
+    /// Like [Self::fetch_cached] with a transport that can also send the
+    /// headers and POST bodies of [Request], which `git` inputs need.
+    ///
+    /// A `git` node is fetched from its HTTPS URL with Git's smart HTTP
+    /// protocol version 2. The server must allow fetching the locked commit
+    /// by ID, as protocol version 2 servers do. It requests only the locked
+    /// `rev` and, when the server supports it, only that commit
+    /// (`deepen 1`). The tree is serialized as Nix 2.36's git fetcher does: no
+    /// `.git` directory, executable bits and symlinks kept, submodules as
+    /// empty directories. The result must match `narHash`. A `dir` selects
+    /// only an entrypoint and does not change the archive. A locked
+    /// `lastModified` must equal the commit's committer time. A locked
+    /// `revCount` is checked against the commit history, fetched with
+    /// `filter tree:0` when the server supports it, limited to 128 MiB and
+    /// 2,000,000 objects. See [locked_inputs::fetch_pins] for the git
+    /// attributes that are rejected. SHA-256 repositories, protocol version
+    /// 0 servers and thin packs are unsupported.
+    ///
+    /// Send each request's headers and body unchanged, decode any
+    /// `Content-Encoding`, and fail on a non-success status. The other
+    /// transport requirements of [Self::fetch] apply.
+    pub fn fetch_with<R: Read>(
+        lock: &str,
+        lock_sha256: [u8; 32],
+        cache: &dyn SourceCache,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        Self::fetch_inner(lock, lock_sha256, cache, true, send)
+    }
+
+    /// The `sourceInfo` metadata of a fetched `git` node, or `None` for
+    /// other node types.
+    pub fn git_source_info(&self, label: &str) -> Option<&GitSourceInfo> {
+        self.git.get(label)
+    }
+
+    fn fetch_inner<R: Read>(
+        lock: &str,
+        lock_sha256: [u8; 32],
+        cache: &dyn SourceCache,
+        git: bool,
+        mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
         if lock.len() > 256 * 1024 {
             return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
         }
@@ -74,17 +164,43 @@ impl FetchedSources {
             {
                 BuildError::Unsupported(format!("flake lock: {err}"))
             }
-            locked_inputs::Error::UnsupportedSource(_) => {
+            locked_inputs::Error::UnsupportedSource(_)
+            | locked_inputs::Error::UnsupportedFeature { .. } => {
                 BuildError::Unsupported(format!("flake lock: {err}"))
             }
             _ => BuildError::Invalid(format!("flake lock: {err}")),
         })?;
         // Group labels by the exact download and expected hash.
-        let mut unique: BTreeMap<(String, &str), Vec<&str>> = BTreeMap::new();
+        let mut unique: BTreeMap<(String, &str), (&FetchPin, Vec<&str>)> = BTreeMap::new();
+        let mut infos = BTreeMap::new();
         for (label, pin) in &pins {
+            if let Location::Git {
+                rev,
+                shallow,
+                last_modified,
+                rev_count,
+                ..
+            } = &pin.location
+            {
+                if !git {
+                    return Err(BuildError::Unsupported(format!(
+                        "source node {label:?}: git inputs need FetchedSources::fetch_with"
+                    )));
+                }
+                infos.insert(
+                    label.clone(),
+                    GitSourceInfo {
+                        rev: rev.clone(),
+                        shallow: *shallow,
+                        last_modified: *last_modified,
+                        rev_count: *rev_count,
+                    },
+                );
+            }
             unique
                 .entry((url(label, pin)?, &pin.nar_hash))
-                .or_default()
+                .or_insert_with(|| (pin, Vec::new()))
+                .1
                 .push(label);
         }
         let mut nar_bytes = MAX_NAR_BYTES;
@@ -92,7 +208,7 @@ impl FetchedSources {
         let mut downloads = 0;
         let mut nars = Vec::with_capacity(unique.len());
         let mut labels = BTreeMap::new();
-        for ((url, nar_hash), shared) in unique {
+        for ((url, nar_hash), (pin, shared)) in unique {
             let copies = shared.len();
             let limits = TarballLimits {
                 nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
@@ -101,7 +217,27 @@ impl FetchedSources {
             let (nar, count) = if let Some(reader) = cache.open(nar_hash)? {
                 cache::verify(reader, nar_hash, limits, shared[0])?
             } else {
-                let input = download(&mut fetch, &url, nar_hash, limits, shared[0])?;
+                let input = match &pin.location {
+                    Location::Git {
+                        url,
+                        rev,
+                        last_modified,
+                        rev_count,
+                        ..
+                    } => git::download(
+                        &mut send,
+                        &git::Pin {
+                            url,
+                            rev,
+                            last_modified: *last_modified,
+                            rev_count: *rev_count,
+                        },
+                        nar_hash,
+                        limits,
+                        shared[0],
+                    )?,
+                    _ => download(&mut send, &url, nar_hash, limits, shared[0])?,
+                };
                 cache.store(nar_hash, &input.0)?;
                 downloads += 1;
                 input
@@ -118,6 +254,7 @@ impl FetchedSources {
             downloads,
             nars,
             labels,
+            git: infos,
         })
     }
 
@@ -256,7 +393,7 @@ impl FetchedSources {
 }
 
 fn download<R: Read>(
-    fetch: &mut impl FnMut(&str) -> io::Result<R>,
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     url: &str,
     nar_hash: &str,
     limits: TarballLimits,
@@ -267,12 +404,16 @@ fn download<R: Read>(
     // incompressible content, so allow a quarter more plus 1 MiB.
     let max_transfer = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
     let mut archive = Vec::new();
-    fetch(url)
-        .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
-        .map_err(|source| BuildError::Fetch {
-            url: url.to_owned(),
-            source,
-        })?;
+    send(&Request {
+        url,
+        headers: &[],
+        body: None,
+    })
+    .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
+    .map_err(|source| BuildError::Fetch {
+        url: url.to_owned(),
+        source,
+    })?;
     if archive.len() > max_transfer {
         return Err(BuildError::Invalid(format!(
             "source node {:?}: download exceeds the remaining budget",
@@ -318,6 +459,10 @@ fn url(label: &str, pin: &FetchPin) -> Result<String, BuildError> {
             host.as_deref().unwrap_or("gitlab.com")
         ),
         Location::Tarball { url } => url.clone(),
+        // A grouping key only. Requests go to the repository URL.
+        Location::Git {
+            url, rev, shallow, ..
+        } => format!("git+{url}?rev={rev}&shallow={shallow}"),
         // Forge and Location are non-exhaustive.
         _ => {
             return Err(BuildError::Unsupported(format!(

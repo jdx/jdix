@@ -247,16 +247,48 @@ let sources = FlakeSources::verify(lock, lock_sha256, &fetched.archives())?;
 | `github` | `https://github.com/<owner>/<repo>/archive/<rev>.tar.gz`, or `https://<host>/api/v3/repos/<owner>/<repo>/tarball/<rev>` when `host` is set |
 | `gitlab` | `https://<host or gitlab.com>/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?sha=<rev>` |
 | `tarball` | The locked `url`, which must use HTTPS and contain no credentials |
+| `git` | Git smart HTTP (protocol version 2) at the locked `url`, which must use HTTPS and contain no credentials, query or fragment. Needs `FetchedSources::fetch_with` |
 
-Every other type, including `git`, `path`, `indirect` and `mercurial`, fails with `BuildError::Unsupported` before any request is made. So do fetcher attributes that could change the tree, such as `submodules`.
+Every other type, including `path`, `indirect` and `mercurial`, fails with `BuildError::Unsupported` before any request is made. So do fetcher attributes that could change the tree, such as `submodules`.
 
 Each archive is decompressed (gzip, xz or plain tar) and unpacked in memory. Nothing is written to disk. As in current Nix, a lone top-level directory is stripped (otherwise the archive root is kept) and the tree is serialized as a NAR, with sorted entries, only the executable bit and symlinks kept as links. The NAR's SHA-256 must match the node's `narHash` before anything is returned. Absolute paths, `..`, device files, FIFOs and hard links to anything but an earlier regular file in the same archive are rejected. Xz dictionaries are limited to 96 MiB of decoder memory and each GNU long-name or PAX record to 64 KiB. File contents, names and link targets are charged to the NAR budget as they are read.
 
 Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Each archive may hold 256 MiB of NAR bytes and 100,000 entries, which fits nixpkgs. Across all downloads the limits are 1 GiB and 400,000 entries. Each transfer is bounded by its NAR limit plus a quarter and 1 MiB for archive overhead. `FlakeSources::verify` still accepts only 64 MiB in total, so pass nixpkgs-sized inputs to `FetchedSources::closure` instead. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
 
-`FlakeSources::verify` currently accepts only `github` and `gitlab` nodes on the default host. Fetched `tarball` and custom-host nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources`.
+`FlakeSources::verify` currently accepts only `github` and `gitlab` nodes on the default host. Fetched `tarball`, `git` and custom-host nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
-An ignored test downloads two small inputs from github.com with `curl` and checks them against the `narHash` values of a real lock:
+#### Git inputs
+
+A `git` node needs more than a GET, so `FetchedSources::fetch_with` takes a transport that receives a `Request`: a URL, extra headers, and a body for a POST. Archive downloads go through the same transport as plain GETs.
+
+```rust
+use mise_pkg_nix_build::{FetchedSources, Request};
+
+let fetched = FetchedSources::fetch_with(lock, lock_sha256, &cache, |request: &Request<'_>| {
+    match request.body {
+        None => http_get(request.url, request.headers),
+        Some(body) => http_post(request.url, request.headers, body),
+    }
+})?;
+let info = fetched.git_source_info("my-input"); // rev, lastModified, revCount
+```
+
+The transport sends the requests of Git's smart HTTP protocol version 2: a GET of `<url>/info/refs?service=git-upload-pack` and POSTs to `<url>/git-upload-pack`. Send each request's headers and body unchanged, decode any `Content-Encoding`, and fail on a non-success status. There is no `git` binary, SSH or local repository, and nothing touches the disk. `ssh://`, `file://`, `http://`, scp-style and credential-bearing URLs fail with `BuildError::Unsupported` before any request.
+
+The locked `rev` must be a full 40-hex commit. The fetcher asks for exactly that commit (`want <rev>`), which protocol version 2 servers allow. When the server supports shallow fetches it asks for that one commit only (`deepen 1`), whatever the lock's `shallow` says. A shallow fetch gives the same tree, and the tree is all the `narHash` covers. The pack is checked against its SHA-1 trailer and decoded in memory, including offset and reference deltas. Thin packs are never requested. The commit's tree is then serialized as Nix 2.36's git fetcher does: no `.git` directory, entries sorted by name bytes, file modes read as libgit2 normalizes them (any execute bit gives an executable file), symlinks kept as links, and submodule entries as empty directories. As with other types, `dir` only selects an entrypoint and the `narHash` covers the whole repository. The NAR's SHA-256 must match `narHash` before anything is returned.
+
+A locked `lastModified` must equal the commit's committer time. A locked `revCount` (only non-shallow locks have one) is checked against the number of commits reachable from `rev`. For that, a second request fetches the history, commits only (`filter tree:0`) when the server supports filters, and the whole history otherwise. The history fetch may transfer 128 MiB and 2,000,000 objects. `git_source_info` returns the lock's `rev`, `shallow`, `lastModified` and `revCount`. They have been checked against the commit on a download, and are taken from the lock on a cache hit, as Nix does for a store path it already has.
+
+These are rejected:
+
+- `submodules = true`, `lfs = true` and `exportIgnore = true`, with `BuildError::Unsupported`. A submodule would need its own repository fetched and placed in the tree. Use a separate input for it.
+- Commit signature checks (`verifyCommit`, `keytype`, `publicKey`, `publicKeys`), with `BuildError::Unsupported`. They cannot be checked here.
+- `shallow = true` together with a locked `revCount`, as invalid. Nix rejects that lock too.
+- Servers that speak only protocol version 0 or 1, and SHA-256 repositories, with `BuildError::Unsupported`.
+
+`ref` and `allRefs` are kept in the lock but do not affect the fetch. Each tree fetch may transfer the NAR budget plus a quarter and 1 MiB, inflate twice the NAR budget plus 16 MiB, and hold one object per tree entry plus the commit. A server without shallow support sends the whole history in that budget, which only fits small repositories.
+
+An ignored test downloads two small inputs from github.com with `curl` and checks them against the `narHash` values of a real lock. Another fetches two `git` inputs from github.com over smart HTTP, a shallow one and one with a `revCount`, and checks them against their entries in real locks:
 
 ```sh
 cargo test --locked -p mise-pkg-nix-build --test fetch -- --ignored

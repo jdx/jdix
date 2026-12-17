@@ -273,7 +273,7 @@ fn fails_closed_before_or_during_transfer() {
         .err()
         .unwrap();
     assert!(
-        matches!(&err, BuildError::Unsupported(message) if message.contains("unsupported input type \"git\"")),
+        matches!(&err, BuildError::Unsupported(message) if message.contains("git inputs need FetchedSources::fetch_with")),
         "{err}"
     );
 
