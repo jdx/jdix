@@ -110,4 +110,58 @@ independently. The candidate tree sets `approved` to false and fits the
 existing native batch planner. Keep the capture and generated reports in a
 private workspace. The replay itself runs offline.
 
+## Compare pinned releases for updates
+
+Use the exact approved rows and independently pinned manifests for the old
+approved releases and the newer channel. Pass `--previous` for each snapshot
+needed to reproduce the approved pins, including disjoint snapshots of one
+release. The comparator runs offline
+and writes a private `proposed.json` and `report.json`.
+
+```sh
+python3 -B -m catalog.discovery.updates "$proposal" \
+  --approved "$verified_rows" "$approved_digest" \
+  --previous "$previous_tree" "$previous_manifest_digest" \
+  --current "$current_tree" "$current_manifest_digest" \
+  --evidence "$update_capture" "$evidence_ledger_digest"
+```
+
+The comparator starts from the approved preferred row or sole resolution in
+each tool and platform group. Its previous snapshot must reproduce that
+exact pin. The newer release must retain the nixpkgs attribute, output and
+executable, declare the same GitHub homepage repository and have a complete
+signed cache closure. New versions must match the upstream project's latest
+stable GitHub release. Recognized tags are the exact version, `v` followed
+by the version, or the nixpkgs attribute followed by a hyphen and the
+version. The older stable tag must use the same convention and predate the
+latest release. The comparison reads publication dates and checks that
+the newer nixpkgs revision descends from the approved revision.
+
+Use the same observation ledger format as capture. The report lists missing
+Hydra jobs and exact GitHub URLs with their intended ledger filenames. An
+empty `sources.jsonl` starts a comparison with no GitHub observations. A later
+run can supply the captured response bytes and updated ledger digest. The
+comparator preserves pins with missing evidence, unsupported tag conventions
+or same-version rebuilds. It relies on publication timestamps and treats
+version strings as opaque.
+
+Each proposed update retains all old pins and places the preferred resolution
+in the batch for review. All retained pins require usable cache closures for
+publication and renewal. When a retained closure becomes unavailable, restore
+its availability or review an approval that removes the affected pin.
+
+Review the proposed batch and run native verification through the approval
+path. Before staging and again before accepting the descriptor change, compare
+the report baseline with the current main branch's approved digest.
+
+```sh
+git fetch origin main &&
+  baseline=$(jq -er .baseline_sha256 "$proposal/report.json") &&
+  current=$(git show origin/main:catalog/review.json | jq -er .sha256) &&
+  test "$baseline" = "$current"
+```
+
+If the digest changed, rerun the comparison on the current approved rows and
+submit the resulting proposal for review and native verification.
+
 Run the offline fixtures with `python3 -B -m unittest discover -s catalog/discovery`.
