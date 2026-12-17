@@ -4,6 +4,7 @@
 //! symlinks) and publication for pre-evaluated plans. [BuildPlan::from_locked_flake]
 //! and [BuildPlan::from_locked_flake_bundle] evaluate pinned inputs in memory.
 //! These constructors and [BuildPlan::from_runtime] require Linux Bubblewrap.
+//! [check_sandbox] reports whether it works on this host and why not.
 //! [BuildPlan::from_json] relies on caller-provided isolation.
 //! [FlakeSources::plan_package] inspects a package from pinned input archives
 //! offline. Its result cannot be passed to a [BuildPlan]. [FetchedSources]
@@ -29,6 +30,7 @@ mod sandbox;
 mod sources;
 
 pub use derivation::{BuildCache, BuildGraph, LockedFlake, LockedFlakeBundle, StagedBuilder};
+pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FetchedSources, FlakeSources};
 
 use serde::Serialize;
@@ -51,8 +53,8 @@ pub enum BuildError {
     Failed(ExitStatus),
     #[error("invalid private output: {0}")]
     Output(PathBuf),
-    #[error("could not launch /usr/bin/bwrap for isolated build: {0}")]
-    Isolation(#[source] std::io::Error),
+    #[error(transparent)]
+    Sandbox(#[from] SandboxError),
     #[error("private build I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("fetching {url}: {source}")]
@@ -133,6 +135,9 @@ impl BuildPlan {
         if let Some(expected) = self.builder_sha256 {
             self.verify_builder(expected)?;
         }
+        if self.isolated {
+            check_sandbox()?;
+        }
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));
@@ -168,7 +173,7 @@ impl BuildPlan {
             self.isolate(&command)?
                 .stdin(Stdio::null())
                 .status()
-                .map_err(BuildError::Isolation)?
+                .map_err(SandboxError::Launch)?
         } else {
             command.stdin(Stdio::null()).status()?
         };

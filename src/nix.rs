@@ -15,7 +15,7 @@ mod tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use {
     mise_pkg_relocate::Report,
-    mise_pkg_store::{Client, Object, STORE_FORMAT_VERSION, gc},
+    mise_pkg_store::{Client, Object, gc},
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
@@ -45,9 +45,6 @@ pub enum InstallError {
 /// Reserve `prefix` as an empty 0700 directory in a private, writable parent.
 /// Use disjoint, canonical absolute paths under trusted parents. The store
 /// must be a dedicated private directory or absent with an existing parent.
-/// When supporting rollback, use separate store directories keyed by
-/// [STORE_FORMAT_VERSION] (for example, `store-v2`). Older readers reject
-/// objects with links to sibling dependencies. Published copies are independent.
 /// The prefix must be stable and short enough for binary relocation.
 /// Its filesystem must support exclusive rename (no replacement), directory
 /// locks and user extended attributes. Names starting with `@` or

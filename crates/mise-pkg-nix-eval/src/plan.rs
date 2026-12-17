@@ -61,7 +61,9 @@ pub fn plan_locked_package(
 /// compares normalized relative paths in the same source tree without
 /// opening files. A path and a string are unequal. Cross-tree comparisons,
 /// constructing paths from strings, coercion and path results are unsupported.
-/// Absolute and search paths are unsupported. There is no filesystem fallback.
+/// Absolute paths are unsupported. A lookup path such as `<nixpkgs>` fails
+/// with [crate::Error::LookupPath], since no search path is configured.
+/// There is no filesystem fallback.
 ///
 /// Use at most 128 files with canonical slash-separated names up to 512
 /// bytes each. Components contain ASCII letters, digits, `+`, `-`, `.` or `_`

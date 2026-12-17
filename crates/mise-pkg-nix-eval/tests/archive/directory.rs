@@ -150,3 +150,85 @@ fn listing_rejects_non_utf8_keys_and_bounds_large_directories() {
         Err(Error::Limit)
     );
 }
+
+#[test]
+fn pure_existence_checks_report_strings_outside_the_store_as_missing() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    // These exist on most hosts, but pure evaluation never looks.
+    for path in [
+        "/.config/nixpkgs/overlays.nix",
+        "/.config/nixpkgs/overlays/.",
+        "/tmp",
+        "/etc/passwd",
+        "/lib",
+        "/nixos",
+        "/nix/var",
+        "/nix/storex",
+        "/nix/store/../var",
+        "//tmp/",
+    ] {
+        for op in ["builtins.pathExists", "__pathExists"] {
+            let expr = format!(r#"{op} "{path}""#);
+            assert_eq!(
+                Nix2_36.evaluate_archive(&expr, &source),
+                Ok(Value::Bool(false)),
+                "{expr}"
+            );
+        }
+    }
+    // The archive itself lives in the store. Answering needs a real lookup.
+    for path in [
+        "/",
+        "/nix",
+        "/nix/",
+        "/nix/store",
+        "/nix/store/x-source/lib",
+        "/nix/./store",
+        "//nix//store",
+        "/tmp/../nix/store/x",
+        "/../../nix",
+    ] {
+        let expr = format!(r#"builtins.pathExists "{path}""#);
+        assert_eq!(
+            Nix2_36.evaluate_archive(&expr, &source),
+            Err(Error::Unsupported("pathExists on a store path string")),
+            "{expr}"
+        );
+    }
+    // A coerced archive path is a store path string with context.
+    for expr in [
+        "builtins.pathExists (toString ./lib)",
+        r#"builtins.pathExists "${./lib}""#,
+        r#"builtins.readDir "/tmp""#,
+    ] {
+        assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn impure_overlay_discovery_finds_nothing_under_pure_evaluation() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    // A synthetic version of how package sets look for user overlays.
+    let expr = r#"
+      let
+        try = x: def: let res = builtins.tryEval x; in if res.success then res.value else def;
+        home = builtins.getEnv "HOME";
+        isDir = path: builtins.pathExists (path + "/.");
+        fromPath = try (toString <nixpkgs-overlays>) "";
+        file = home + "/.config/nixpkgs/overlays.nix";
+        dir = home + "/.config/nixpkgs/overlays";
+        load = path: if isDir path then throw "directory" else import path;
+      in
+      if fromPath != "" && builtins.pathExists fromPath then load fromPath
+      else if builtins.pathExists file && builtins.pathExists dir then throw "both"
+      else if builtins.pathExists file then load file
+      else if builtins.pathExists dir then load dir
+      else [ ]
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(Vec::new()))
+    );
+}

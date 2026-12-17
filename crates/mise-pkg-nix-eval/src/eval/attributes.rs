@@ -167,6 +167,7 @@ impl<'a> Eval<'a> {
                 "hasAttr" => Primitive::HasAttr(None),
                 "getAttr" => Primitive::GetAttr(None),
                 "listToAttrs" => Primitive::ListToAttrs,
+                "tryEval" => Primitive::TryEval,
                 #[cfg(feature = "verified-sources")]
                 "placeholder" if self.archive_source().is_some() => Primitive::Placeholder,
                 #[cfg(feature = "verified-sources")]

@@ -21,6 +21,35 @@ pub(super) fn absolute_path(text: &str) -> bool {
     text.starts_with('/') && text.as_bytes().get(1).is_some_and(|&b| component_byte(b))
 }
 
+// A lookup path is one or more components separated by single slashes
+// between angle brackets, as in <nixpkgs> or <nixpkgs/lib>. Return its
+// length, or zero if the bytes after < do not form one.
+fn lookup_path(bytes: &[u8]) -> usize {
+    let mut i = 1;
+    loop {
+        let n = bytes[i..]
+            .iter()
+            .take_while(|&&b| component_byte(b))
+            .count();
+        if n == 0 {
+            return 0;
+        }
+        i += n;
+        match bytes.get(i) {
+            Some(b'/') => i += 1,
+            Some(b'>') => return i + 1,
+            _ => return 0,
+        }
+    }
+}
+
+// Only called on whole tokens. A comparison operator is at most two bytes.
+pub(super) fn lookup_token(text: &str) -> Option<&str> {
+    text.strip_prefix('<')?
+        .strip_suffix('>')
+        .filter(|name| !name.is_empty())
+}
+
 // Look ahead through the first component before treating dots as selection,
 // digits as numbers or + as addition. Remember failed lookahead so a long
 // a.b.c chain is scanned once, not once per identifier.
@@ -54,6 +83,11 @@ pub(super) fn tokenize<'a>(
         }
         let offset = source.len() - rest.len();
         let bytes = rest.as_bytes();
+        let lookup = if bytes[0] == b'<' {
+            lookup_path(bytes)
+        } else {
+            0
+        };
         let len = match bytes[0] {
             _ if starts_path(bytes, offset, &mut scanned)
                 || (state.archive && absolute_path(rest)) =>
@@ -161,6 +195,9 @@ pub(super) fn tokenize<'a>(
             b'|' if rest.starts_with("||") => 2,
             b'-' if rest.starts_with("->") => 2,
             b'<' if state.archive && rest.starts_with(FETCH_URL) => FETCH_URL.len(),
+            // Like Nix, prefer the longest token, so a<b>c contains a lookup path.
+            b'<' if lookup > 0 => lookup,
+            // Leave other bracketed text such as <a//b> unsupported.
             b'<' if bytes[1..]
                 .iter()
                 .find(|&&b| !component_byte(b) && b != b'/')

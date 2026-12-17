@@ -242,7 +242,7 @@ fn refuse_external_paths_and_path_coercion() {
         assert!(
             matches!(
                 plan(&files),
-                Err(Error::InvalidSourcePath | Error::Unsupported(_))
+                Err(Error::InvalidSourcePath | Error::Unsupported(_) | Error::LookupPath(_))
             ),
             "{source}: {:?}",
             plan(&files)

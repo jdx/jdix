@@ -1,20 +1,254 @@
 use crate::{BuildError, BuildPlan};
-use std::process::Command;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+const BWRAP: &str = "/usr/bin/bwrap";
+
+/// Namespaces and mounts shared by every build and by [check_sandbox].
+const ISOLATION: [&str; 9] = [
+    "--die-with-parent",
+    "--new-session",
+    "--unshare-all",
+    "--cap-drop",
+    "ALL",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+];
+
+/// Bubblewrap could not provide the isolation an executable build requires.
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxError {
+    #[error(
+        "could not launch {BWRAP} for isolated build (install Bubblewrap to build locally): {0}"
+    )]
+    Launch(#[source] io::Error),
+    #[error("Bubblewrap could not create the build sandbox: {message}{hint}")]
+    Setup {
+        /// Bubblewrap's own diagnostic, or its exit status if it printed none.
+        message: String,
+        hint: SandboxHint,
+    },
+}
+
+/// A likely cause of a failed sandbox setup, detected from the host.
+///
+/// Detection reads marker files and sysctls; it does not establish which
+/// control denied the setup. Each hint therefore leads with the binary cache,
+/// and presents any change to host or container policy as a trade-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SandboxHint {
+    /// Running in Docker, whose default seccomp, AppArmor and `/proc`
+    /// masking block Bubblewrap.
+    Docker,
+    /// Another container runtime, such as Podman.
+    Container,
+    /// `kernel.apparmor_restrict_unprivileged_userns` is enabled.
+    AppArmor,
+    /// Unprivileged user namespaces are disabled by a sysctl.
+    UserNamespacesDisabled,
+    Unknown,
+}
+
+impl fmt::Display for SandboxHint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::Docker => {
+                "Install from a binary cache instead of building. This is a Docker \
+                 container, and Docker's default seccomp and AppArmor profiles and \
+                 masked /proc paths block Bubblewrap. Relaxing them with \
+                 --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+                 --security-opt systempaths=unconfined weakens the isolation between \
+                 the container and its host"
+            }
+            Self::Container => {
+                "Install from a binary cache instead of building. This is a container, \
+                 and its runtime may block the user namespaces, mounts or new /proc \
+                 that Bubblewrap needs"
+            }
+            Self::AppArmor => {
+                "Install from a binary cache instead of building. This kernel restricts \
+                 unprivileged user namespaces through AppArmor \
+                 (kernel.apparmor_restrict_unprivileged_userns = 1). An AppArmor profile \
+                 for /usr/bin/bwrap can allow them"
+            }
+            Self::UserNamespacesDisabled => {
+                "Install from a binary cache instead of building. Unprivileged user \
+                 namespaces are disabled (kernel.unprivileged_userns_clone or \
+                 user.max_user_namespaces), and no container setting changes that"
+            }
+            Self::Unknown => return Ok(()),
+        };
+        write!(f, ". {text}")
+    }
+}
+
+impl SandboxHint {
+    fn detect() -> Self {
+        Self::classify(
+            |path| Path::new(path).exists(),
+            |path| fs::read_to_string(path).ok(),
+        )
+    }
+
+    fn classify(exists: impl Fn(&str) -> bool, read: impl Fn(&str) -> Option<String>) -> Self {
+        let sysctl = |path| read(path).map(|value| value.trim().to_owned());
+        // A disabled namespace sysctl blocks Bubblewrap whatever the container
+        // allows, so it takes precedence over container markers.
+        if sysctl("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0")
+            || sysctl("/proc/sys/user/max_user_namespaces").as_deref() == Some("0")
+        {
+            Self::UserNamespacesDisabled
+        } else if exists("/.dockerenv") {
+            Self::Docker
+        } else if exists("/run/.containerenv") {
+            Self::Container
+        } else if sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").as_deref()
+            == Some("1")
+        {
+            Self::AppArmor
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// The outcome of a [check_sandbox] that found no reason to refuse a build.
+///
+/// Both results describe the host, not a particular build. The check never
+/// sees a build's staged inputs or private build directory, so a build can
+/// still fail with [BuildError::Failed] if the host denies one of those binds.
+/// Handle that failure as well when deciding whether to use a binary cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxCheck {
+    /// The host's `true` ran inside a sandbox with the namespaces, `/dev`,
+    /// `/proc` and read-only root that every build uses, plus read-only
+    /// system directories.
+    Verified,
+    /// The check was inconclusive. It found no Bubblewrap setup failure but
+    /// never saw the probe run: no host `true`, it could not run with the
+    /// system directories (or those binds were refused), the probe was killed
+    /// by a signal, or it could not be started because of a temporary resource
+    /// limit, such as running out of file descriptors or memory. This is not
+    /// evidence that the sandbox works.
+    Unverified,
+}
+
+/// Check that Bubblewrap can create the build sandbox on this host.
+///
+/// Runs the host's `true` with the isolation every build uses, plus
+/// read-only system directories. If that fails, a second run requests only
+/// the isolation every build uses. A Bubblewrap setup failure there, or any
+/// failure to launch Bubblewrap other than a temporary resource limit, is an
+/// error. Executable builds run
+/// this check before reserving their directory and refuse only on an error.
+/// An error means no build can run here, so a caller can go straight to a
+/// binary cache. A success is a
+/// host-level diagnostic: see [SandboxCheck]. A verified result is
+/// remembered for the process.
+pub fn check_sandbox() -> Result<SandboxCheck, SandboxError> {
+    static VERIFIED: OnceLock<()> = OnceLock::new();
+    if VERIFIED.get().is_some() {
+        return Ok(SandboxCheck::Verified);
+    }
+    let check = probe()?;
+    if check == SandboxCheck::Verified {
+        let _ = VERIFIED.set(());
+    }
+    Ok(check)
+}
+
+/// Bubblewrap exits with status 1 for its own failures, including a failed
+/// `execvp` of the command after setup. Any other status comes from the
+/// command itself, for example 127 from a dynamic loader.
+fn setup_failure(code: Option<i32>, stderr: &str) -> Option<String> {
+    if code != Some(1) || stderr.contains("bwrap: execvp ") {
+        return None;
+    }
+    let message: String = stderr
+        .trim()
+        .trim_end_matches('.')
+        .chars()
+        .take(1024)
+        .collect();
+    Some(if message.is_empty() {
+        "bwrap exited with status 1".into()
+    } else {
+        message
+    })
+}
+
+fn probe() -> Result<SandboxCheck, SandboxError> {
+    let host_true = ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file());
+    if let Some(program) = host_true
+        && let Ok(output) = run_probe(true, program)
+        && output.status.success()
+    {
+        return Ok(SandboxCheck::Verified);
+    }
+    // Nothing is mounted at this path, so a working sandbox reaches a failed
+    // `execvp`. Only a failure before that point refuses a build.
+    let output = match run_probe(false, "/usr/bin/true") {
+        Ok(output) => output,
+        Err(error) => return launch_failure(error),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match setup_failure(output.status.code(), &stderr) {
+        Some(message) => Err(SandboxError::Setup {
+            message,
+            hint: SandboxHint::detect(),
+        }),
+        None => Ok(SandboxCheck::Unverified),
+    }
+}
+
+/// Most launch failures, such as a missing, non-executable, corrupt or
+/// wrong-architecture Bubblewrap, would stop every build as well. Only a
+/// temporary resource limit, such as running out of file descriptors for the
+/// probe's stderr pipe, says nothing about the sandbox.
+fn launch_failure(error: io::Error) -> Result<SandboxCheck, SandboxError> {
+    // ENFILE and EMFILE have these values on both Linux and macOS.
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    let temporary = matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory | io::ErrorKind::Interrupted
+    ) || matches!(error.raw_os_error(), Some(ENFILE | EMFILE));
+    if temporary {
+        Ok(SandboxCheck::Unverified)
+    } else {
+        Err(SandboxError::Launch(error))
+    }
+}
+
+fn run_probe(system: bool, program: &str) -> io::Result<std::process::Output> {
+    let mut command = Command::new(BWRAP);
+    command.env_clear().args(ISOLATION);
+    if system {
+        for dir in ["/usr", "/bin", "/lib", "/lib64"] {
+            command.args(["--ro-bind-try", dir, dir]);
+        }
+    }
+    command
+        .args(["--remount-ro", "/", "--", program])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+}
 
 impl BuildPlan {
     pub(super) fn isolate(&self, builder: &Command) -> Result<Command, BuildError> {
-        let mut sandbox = Command::new("/usr/bin/bwrap");
-        sandbox.env_clear().args([
-            "--die-with-parent",
-            "--new-session",
-            "--unshare-all",
-            "--cap-drop",
-            "ALL",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-        ]);
+        let mut sandbox = Command::new(BWRAP);
+        sandbox.env_clear().args(ISOLATION);
         for path in &self.inputs {
             if path.is_symlink() {
                 sandbox.arg("--symlink").arg(path.read_link()?).arg(path);
@@ -68,6 +302,8 @@ mod tests {
         assert_eq!(sandbox.get_program(), "/usr/bin/bwrap");
         assert_eq!(sandbox.get_envs().count(), 0);
         let args: Vec<_> = sandbox.get_args().map(|s| s.to_str().unwrap()).collect();
+        // The probe checks exactly the namespaces and mounts builds request.
+        assert!(args.starts_with(&ISOLATION));
         assert!(args.contains(&"--unshare-all"));
         assert!(
             args.windows(3)
@@ -82,5 +318,175 @@ mod tests {
             "--bind",
             "two words"
         ]));
+    }
+
+    fn classify(files: &[(&str, &str)]) -> SandboxHint {
+        SandboxHint::classify(
+            |path| files.iter().any(|(p, _)| *p == path),
+            |path| {
+                files
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, v)| (*v).into())
+            },
+        )
+    }
+
+    #[test]
+    fn hints_name_the_detected_restriction() {
+        let apparmor = (
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "1\n",
+        );
+        assert_eq!(classify(&[]), SandboxHint::Unknown);
+        assert_eq!(
+            classify(&[("/.dockerenv", ""), apparmor]),
+            SandboxHint::Docker
+        );
+        assert_eq!(
+            classify(&[("/run/.containerenv", ""), apparmor]),
+            SandboxHint::Container
+        );
+        assert_eq!(classify(&[apparmor]), SandboxHint::AppArmor);
+        assert_eq!(
+            classify(&[(
+                "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+                "0\n"
+            )]),
+            SandboxHint::Unknown
+        );
+        assert_eq!(
+            classify(&[("/proc/sys/kernel/unprivileged_userns_clone", "0\n")]),
+            SandboxHint::UserNamespacesDisabled
+        );
+        assert_eq!(
+            classify(&[("/proc/sys/user/max_user_namespaces", "0\n")]),
+            SandboxHint::UserNamespacesDisabled
+        );
+        assert_eq!(
+            classify(&[("/proc/sys/user/max_user_namespaces", "63000\n")]),
+            SandboxHint::Unknown
+        );
+        // Relaxing Docker's profiles cannot lift a disabled sysctl.
+        assert_eq!(
+            classify(&[
+                ("/.dockerenv", ""),
+                ("/proc/sys/user/max_user_namespaces", "0\n")
+            ]),
+            SandboxHint::UserNamespacesDisabled
+        );
+    }
+
+    #[test]
+    fn setup_errors_include_bwrap_output_and_hint() {
+        let error = SandboxError::Setup {
+            message: "bwrap: Can't mount proc on /newroot/proc: Operation not permitted".into(),
+            hint: SandboxHint::Docker,
+        };
+        let text = BuildError::from(error).to_string();
+        assert!(text.starts_with("Bubblewrap could not create the build sandbox: bwrap: Can't"));
+        for flag in [
+            "seccomp=unconfined",
+            "apparmor=unconfined",
+            "systempaths=unconfined",
+        ] {
+            assert!(text.contains(flag), "{text}");
+        }
+        for hint in [
+            SandboxHint::Docker,
+            SandboxHint::Container,
+            SandboxHint::AppArmor,
+            SandboxHint::UserNamespacesDisabled,
+        ] {
+            let text = hint.to_string();
+            assert!(
+                text.starts_with(". Install from a binary cache instead of building."),
+                "{text}"
+            );
+        }
+        let plain = SandboxError::Setup {
+            message: "bwrap exited with exit status: 1".into(),
+            hint: SandboxHint::Unknown,
+        };
+        assert_eq!(
+            plain.to_string(),
+            "Bubblewrap could not create the build sandbox: bwrap exited with exit status: 1"
+        );
+    }
+
+    /// Manual check of this host, for example inside a container:
+    /// `cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture`
+    #[test]
+    #[ignore = "depends on the host's Bubblewrap and namespace policy"]
+    fn host_sandbox_works() {
+        match check_sandbox() {
+            Ok(SandboxCheck::Verified) => {}
+            Ok(SandboxCheck::Unverified) => {
+                panic!("not verified: the probe program could not run inside the sandbox")
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn only_bwrap_setup_failures_refuse_builds() {
+        assert_eq!(
+            setup_failure(
+                Some(1),
+                "bwrap: Can't mount proc on /newroot/proc: Operation not permitted\n"
+            ),
+            Some("bwrap: Can't mount proc on /newroot/proc: Operation not permitted".into())
+        );
+        assert_eq!(
+            setup_failure(Some(1), ""),
+            Some("bwrap exited with status 1".into())
+        );
+        // The sandbox was set up, but the command could not run in it.
+        assert_eq!(
+            setup_failure(
+                Some(1),
+                "bwrap: execvp /usr/bin/true: No such file or directory\n"
+            ),
+            None
+        );
+        assert_eq!(setup_failure(Some(0), ""), None);
+        assert_eq!(
+            setup_failure(Some(127), "true: error while loading shared libraries\n"),
+            None
+        );
+        assert_eq!(setup_failure(None, ""), None);
+    }
+
+    #[test]
+    fn only_temporary_launch_failures_are_unverified() {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut fatal = vec![
+            io::Error::from(io::ErrorKind::NotFound),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        ];
+        // ENOEXEC (corrupt or wrong-architecture binary), ELOOP and ENOTDIR.
+        #[cfg(target_os = "linux")]
+        fatal.extend([8, 40, 20].map(io::Error::from_raw_os_error));
+        for error in fatal {
+            assert!(matches!(
+                launch_failure(error),
+                Err(SandboxError::Launch(_))
+            ));
+        }
+        // ENFILE and EMFILE (same values on Linux and macOS), EAGAIN, ENOMEM
+        // and EINTR.
+        let temporary = [
+            io::Error::from_raw_os_error(23),
+            io::Error::from_raw_os_error(24),
+            io::Error::from(io::ErrorKind::WouldBlock),
+            io::Error::from(io::ErrorKind::OutOfMemory),
+            io::Error::from(io::ErrorKind::Interrupted),
+        ];
+        for error in temporary {
+            assert!(matches!(
+                launch_failure(error),
+                Ok(SandboxCheck::Unverified)
+            ));
+        }
     }
 }
