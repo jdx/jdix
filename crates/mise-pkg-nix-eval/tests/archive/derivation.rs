@@ -68,6 +68,29 @@ fn computed_paths_never_fall_back_to_user_strings() {
 }
 
 #[test]
+fn direct_derivation_equality_needs_output_paths_even_for_the_same_binding() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |body: &str| {
+        let expr = format!(
+            r#"let d = derivation {{ name = "tiny"; system = "x86_64-linux"; builder = throw "forced"; }}; in {body}"#
+        );
+        Nix2_36.evaluate_archive(&expr, &source)
+    };
+    // Stock Nix 2.36 forces the builder expression in these comparisons.
+    // Returning true by identity would conceal errors during path calculation.
+    for body in ["d == d", "d.out == d"] {
+        assert_eq!(
+            eval(body),
+            Err(Error::Unsupported("computed derivation path"))
+        );
+    }
+    for body in ["[ d ] == [ d ]", "builtins.elem d [ d ]"] {
+        assert_eq!(eval(body), Ok(Value::Bool(true)));
+    }
+}
+
+#[test]
 fn constructing_metadata_demands_all_output_names_and_limits_expansion() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();

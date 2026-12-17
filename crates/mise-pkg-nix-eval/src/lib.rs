@@ -247,6 +247,8 @@ impl CompatibilityTarget {
     /// `derivation` and `builtins.derivation` expose lazy attributes and
     /// named outputs. This never runs a builder or computes `drvPath` or
     /// `outPath`. Reading metadata does not validate a build plan.
+    /// Direct derivation equality requires output paths, even for `d == d`,
+    /// so this operation also returns [Error::Unsupported].
     /// `placeholder` and `builtins.placeholder` return a deferred output
     /// token as plain text. This grants no access to a store or host path.
     /// Relative path literals can be extended by canonical suffixes such as
