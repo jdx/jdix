@@ -536,11 +536,39 @@ fn warm_reuse_checks_the_exact_registered_store_name() {
     assert_eq!(install(&store, DEP).unwrap()[0].object, object);
     registry.pin(&object).unwrap();
 
-    // Exercise the warm check on case-sensitive volumes as well. Simulate
-    // two distinct names already occupying this key at opt-in.
+    // Ambiguous unregistered stores remain usable and untouched on
+    // failed opt-in. Do not partially activate the new name requirement.
     let other = temp.path().join("other");
     install(&other, DEP).unwrap();
     install(&other, ALIAS).unwrap();
-    Registry::initialize(&other).unwrap();
-    assert!(install(&other, DEP).is_err());
+    assert!(Registry::initialize(&other).is_err());
+    assert!(!other.join(".mise-pkg-roots-v1").exists());
+    install(&other, DEP).unwrap();
+    install(&other, ALIAS).unwrap();
+}
+
+#[test]
+fn warm_install_checks_every_name_in_a_closure() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let install = || {
+        root.client.install(ROOT, &store, |key| {
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+    };
+    let installed = install().unwrap();
+    Registry::initialize(&store).unwrap();
+    assert_eq!(install().unwrap(), installed);
+
+    // Simulate an unrelated conflicting entry appearing after activation.
+    // Even a warm closure with an unambiguous root must check the dependency.
+    fs::copy(&installed[1].path, store.join(&ALIAS[PREFIX.len()..])).unwrap();
+    assert!(install().is_err());
 }

@@ -80,10 +80,13 @@ fn open_registry(store: &Path) -> io::Result<Option<File>> {
 
 // Resolving a pathname on a case-insensitive volume doesn't prove that
 // its exact signed spelling can be used in a receipt.
-pub(crate) fn check_reuse(store: &Path, name: &str) -> io::Result<()> {
+pub(crate) fn check_reuse<'a>(
+    store: &Path,
+    names: impl Iterator<Item = &'a str>,
+) -> io::Result<()> {
     if let Some(directory) = open_registry(store)? {
         let _guard = StoreLock::shared(directory)?;
-        if !installed_names(store, [name])? {
+        if !installed_names(store, names)? {
             return Err(invalid("installed name differs from signed name"));
         }
     }
@@ -136,10 +139,28 @@ impl Registry {
     /// Explicitly bootstrap the registry, once. Existing installations must
     /// still be supplied as external roots until reconciled. Use [Self::open]
     /// on restart so a missing registry never looks like an empty one.
-    /// Returns WouldBlock if another operation is using the store.
+    /// Returns WouldBlock if another operation is using the store. Refuses
+    /// unknown entries and ambiguous cache keys before enabling the registry.
     pub fn initialize(store: &Path) -> io::Result<Self> {
         let store = std::path::absolute(store.components().as_path())?;
         let dir = StoreLock::try_exclusive(store::create_private(&store)?)?;
+        // A legacy store can contain two independent names with the same
+        // cache key. Do not activate rules that would disable warm reuse.
+        let mut keys = BTreeSet::new();
+        for entry in fs::read_dir(&store)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if !kind.is_file() && !kind.is_dir() {
+                return Err(invalid(Error::Incomplete));
+            }
+            let name = entry.file_name();
+            let name = name.to_str().ok_or_else(|| invalid(Error::Incomplete))?;
+            let path = format!("{}{name}", metadata::PREFIX);
+            let key = metadata::path_hash(&path).ok_or_else(|| invalid(Error::Incomplete))?;
+            if !keys.insert(key.to_owned()) {
+                return Err(invalid(Error::Ambiguous(path)));
+            }
+        }
         fs::DirBuilder::new()
             .mode(0o700)
             .create(store.join(DIRECTORY))?;

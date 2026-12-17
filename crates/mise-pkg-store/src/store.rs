@@ -61,6 +61,7 @@ pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<
         verbatim: false,
     };
     install_archive(&path, &links, nar.len() as u64, &nar_hash, || Ok(nar))?;
+    crate::gc::check_reuse(store, std::iter::once(basename))?;
     Ok(InstalledSource { path, nar_hash })
 }
 
@@ -175,6 +176,19 @@ impl Client {
             })?;
             verified.insert(object.store_path.as_str());
         }
+        // Include warm hits and lost publication races in one exact-name
+        // scan. Every new object was also checked under the publication
+        // lock before its rename. No registry guard crosses a fetch.
+        crate::gc::check_reuse(
+            &store,
+            objects
+                .iter()
+                .map(|object| &object.store_path[PREFIX.len()..]),
+        )
+        .map_err(|source| Error::Store {
+            path: store.display().to_string(),
+            source,
+        })?;
         let installed = objects
             .into_iter()
             .map(|object| Installed {
@@ -375,12 +389,8 @@ fn install_archive<R: Read>(
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash);
-    let reuse = || {
-        crate::gc::check_reuse(links.store, basename)?;
-        verify(path)
-    };
     match path.symlink_metadata() {
-        Ok(_) => return reuse(),
+        Ok(_) => return verify(path),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -409,7 +419,7 @@ fn install_archive<R: Read>(
         }
         if error.kind() == io::ErrorKind::AlreadyExists {
             // A concurrent installer won publication. Verify its tree too.
-            return reuse();
+            return verify(path);
         }
         return Err(error);
     }
