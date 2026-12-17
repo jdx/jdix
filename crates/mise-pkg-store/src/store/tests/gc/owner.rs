@@ -1,0 +1,294 @@
+use super::*;
+
+#[test]
+fn overlapping_applications_retain_only_their_reachable_closure() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dependency = Cache::signed(DEP, "", &bytes, &bytes);
+    let installed = root
+        .client
+        .install(ROOT, &store, |key| {
+            Ok(if key.starts_with('1') {
+                dependency.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+        .unwrap();
+    let object = installed[0].object.clone();
+    let dep = installed[1].object.clone();
+    let entries = [&object, &dep].map(|object| Entry {
+        object,
+        unreferenced_since: None,
+    });
+    let snapshot = || {
+        Registry::open(&store)
+            .unwrap()
+            .plan(&inventory(&entries), 1, 0)
+            .unwrap()
+    };
+    let first = registry.start_application(&object).unwrap();
+    let second = registry.start_application(&object).unwrap();
+    first.finish().unwrap();
+    let snapshot_while_running = snapshot();
+    for entry in snapshot_while_running.objects {
+        assert_eq!(
+            entry.reasons,
+            BTreeSet::from([reason(&object, RootKind::Lease)])
+        );
+    }
+    second.finish().unwrap();
+    assert!(snapshot().objects.iter().all(|d| d.is_candidate()));
+    assert_eq!(fs::read(store.join(NAME)).unwrap(), b"data");
+}
+
+#[test]
+fn application_launcher_process() {
+    if std::env::var_os("MISE_PKG_TEST_APP_CHILD").is_none() {
+        return;
+    }
+    let registry = Registry::open(Path::new("store")).unwrap();
+    let object = identity(&fixture());
+    let _app = registry.start_application(&object).unwrap();
+    // Simulate launcher death between spawn and wait.
+    std::process::exit(0);
+}
+
+#[test]
+fn lost_supervisor_cannot_release_a_surviving_application() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::tests::gc::owner::application_launcher_process",
+        ])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("MISE_PKG_TEST_APP_CHILD", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // An unrelated successful invocation must not clear the abandoned one.
+    registry
+        .start_application(&object)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: Some(0),
+    }];
+    let plan = Registry::open(&store)
+        .unwrap()
+        .plan(&inventory(&entries), u64::MAX, 0)
+        .unwrap();
+    assert_eq!(
+        plan.objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Lease)])
+    );
+    assert_eq!(plan.objects[0].unreferenced_since, None);
+}
+
+#[test]
+fn application_claims_are_checked_against_durable_roots_in_both_orders() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let original = fixture().install(&store).unwrap().remove(0).object;
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let changed = identity(&Cache::signed(ROOT, ROOT, &bytes, &bytes));
+    let app = registry.start_application(&original).unwrap();
+    assert!(registry.start_application(&changed).is_err());
+    assert!(registry.pin(&changed).is_err());
+    app.finish().unwrap();
+    registry.pin(&changed).unwrap();
+    assert!(registry.start_application(&original).is_err());
+}
+
+// A synthetic consumer with no registry handles and no inherited environment.
+// Wait for the supervisor to finish its concurrency checks before reading again.
+#[test]
+fn application_consumer_process() {
+    if std::env::var_os("MISE_PKG_TEST_APP_CONSUMER").is_none() {
+        return;
+    }
+    let path = Path::new("store").join(NAME);
+    assert_eq!(fs::read(&path).unwrap(), b"data");
+    println!("\nconsumer ready");
+    io::stdout().flush().unwrap();
+    let mut request = String::new();
+    io::stdin().read_line(&mut request).unwrap();
+    assert_eq!(request.trim(), "finish");
+    assert_eq!(fs::read(path).unwrap(), b"data");
+}
+
+#[test]
+fn running_application_survives_warm_installs_and_repeated_plans() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    let install = || cache.install(&store).unwrap();
+    let object = install().remove(0).object;
+    let app = registry.start_application(&object).unwrap();
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let evidence = inventory(&entries);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::tests::gc::owner::application_consumer_process",
+            "--nocapture",
+        ])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("MISE_PKG_TEST_APP_CONSUMER", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let ready = (&mut output)
+        .lines()
+        .any(|line| line.unwrap() == "consumer ready");
+    for now in 1..=3 {
+        drop(install());
+        let plan = Registry::open(&store)
+            .unwrap()
+            .plan(&evidence, now, 0)
+            .unwrap();
+        assert_eq!(
+            plan.objects[0].reasons,
+            BTreeSet::from([reason(&object, RootKind::Lease)])
+        );
+        assert!(child.try_wait().unwrap().is_none());
+    }
+    writeln!(child.stdin.take().unwrap(), "finish").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(ready);
+    app.finish().unwrap();
+    let after = registry.plan(&evidence, 4, 2).unwrap();
+    assert_eq!(after.objects[0].unreferenced_since, Some(4));
+    assert_eq!(after.objects[0].reasons, BTreeSet::from([Reason::Grace]));
+}
+
+#[test]
+fn damaged_application_cannot_be_mistaken_for_an_idle_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let app = registry.start_application(&object).unwrap();
+    let directory = store.join(".mise-pkg-roots-v1");
+    let active = fs::read_dir(&directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let text = fs::read_to_string(&active).unwrap();
+    let root = text.splitn(3, '\n').nth(2).unwrap();
+    let idle = directory.join(format!("lease-{:x}", Sha256::digest(root.as_bytes())));
+    fs::rename(&active, &idle).unwrap();
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    assert!(registry.plan(&inventory(&entries), 1, 0).is_err());
+    assert!(app.finish().is_err());
+
+    // Restore the interrupted marker. Losing its handle is conservative.
+    fs::rename(idle, active).unwrap();
+    let reopened = Registry::open(&store).unwrap();
+    assert!(!reopened.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate());
+}
+
+#[test]
+fn retiring_one_prefix_cannot_clear_another_or_a_new_installation() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let snapshot = || {
+        Registry::open(&store)
+            .unwrap()
+            .plan(&inventory(&entries), 20, 0)
+            .unwrap()
+    };
+    let barrier = Barrier::new(2);
+    let install = || {
+        barrier.wait();
+        registry.record_installation(&object).unwrap()
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let other = scope.spawn(install);
+        (install(), other.join().unwrap())
+    });
+    assert_ne!(first, second);
+    let reopened = Registry::open(&store).unwrap();
+    reopened.retire_installation(&object, &first).unwrap();
+    assert_eq!(
+        snapshot().objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Receipt)])
+    );
+    let app = reopened.start_application(&object).unwrap();
+    reopened.retire_installation(&object, &second).unwrap();
+    assert_eq!(
+        snapshot().objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Lease)])
+    );
+    app.finish().unwrap();
+    assert!(snapshot().objects[0].is_candidate());
+
+    let next = registry.record_installation(&object).unwrap();
+    reopened.retire_installation(&object, &first).unwrap();
+    assert!(!snapshot().objects[0].is_candidate());
+    registry.retire_installation(&object, &next).unwrap();
+    assert!(snapshot().objects[0].is_candidate());
+    assert_eq!(fs::read(store.join(NAME)).unwrap(), b"data");
+}
+
+#[test]
+fn invalid_retirements_and_retired_owners_cannot_affect_permanent_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let id = registry.record_installation(&object).unwrap();
+    let mut changed = object.clone();
+    changed.references.push(ROOT.to_owned());
+    assert!(registry.retire_installation(&changed, &id).is_err());
+    for invalid in ["", "..", "abcdefghijklmn/.", "0123456789abcdefg"] {
+        assert!(registry.retire_installation(&object, invalid).is_err());
+    }
+    assert!(registry.pin(&changed).is_err());
+    registry.lease(&object).unwrap().record_receipt().unwrap();
+    registry.pin(&object).unwrap();
+    registry.retire_installation(&object, &id).unwrap();
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let plan = registry.plan(&inventory(&entries), 2, 0).unwrap();
+    assert_eq!(
+        plan.objects[0].reasons,
+        BTreeSet::from([
+            reason(&object, RootKind::Receipt),
+            reason(&object, RootKind::Pin)
+        ])
+    );
+}

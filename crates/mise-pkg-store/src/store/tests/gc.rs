@@ -670,3 +670,5 @@ fn bootstrap_requires_an_existing_parent_and_creates_only_the_store() {
         .plan(&inventory(&[]), 0, 0)
         .unwrap();
 }
+
+mod owner;

@@ -20,6 +20,9 @@ pub use registry::{Lease, Registry};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use registry::{check_reuse, lock_publication, preflight};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use registry::ApplicationLease;
+
 #[cfg(test)]
 mod tests;
 
