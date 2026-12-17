@@ -130,6 +130,16 @@ struct Recipe {
     kind: Kind,
 }
 
+/// Where a fixed output's bytes came from. A receipt keeps the source of
+/// its first realization, so reuse reports it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedSource {
+    /// A signed binary cache.
+    Cache,
+    /// A native download through the upstream transport.
+    Download,
+}
+
 /// A fixed-output derivation in a graph.
 pub(super) struct Fixed {
     drv: String,
@@ -292,18 +302,18 @@ impl Fixed {
         builds: &Path,
         pool: &Pool,
         fetcher: Option<&mut Fetcher<'_>>,
-        receipts: &mut BTreeMap<PathBuf, LocalObject>,
-    ) -> Result<StoreOutput, BuildError> {
+        receipts: &mut BTreeMap<PathBuf, (LocalObject, FixedSource)>,
+    ) -> Result<(StoreOutput, FixedSource), BuildError> {
         let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
             POLICY,
             self.store_path(),
         ))?));
         let directory = builds.join(&id);
-        let object = if let Some(object) = receipts.get(&directory) {
+        let (object, source) = if let Some((object, source)) = receipts.get(&directory) {
             if nix32(&nar_digest::<Sha256>(&object.path)?.into()) != object.nar_hash {
                 return Err(BuildError::Output(object.path.clone()));
             }
-            object.clone()
+            (object.clone(), *source)
         } else {
             let fetcher = fetcher.ok_or_else(|| {
                 Unsupported(format!(
@@ -312,18 +322,19 @@ impl Fixed {
                 ))
             })?;
             reserve(&directory)?;
-            let object = self.fill(&directory, pool, fetcher).inspect_err(|_| {
+            let filled = self.fill(&directory, pool, fetcher).inspect_err(|_| {
                 // Only clean a reservation this invocation created.
                 let _ = remove_tree(&directory);
             })?;
-            receipts.insert(directory, object.clone());
-            object
+            receipts.insert(directory, filled.clone());
+            filled
         };
-        Ok(StoreOutput {
+        let output = StoreOutput {
             runtime_closure: vec![object.clone()],
             object,
             recipe_id: id,
-        })
+        };
+        Ok((output, source))
     }
 
     fn fill(
@@ -331,11 +342,11 @@ impl Fixed {
         directory: &Path,
         pool: &Pool,
         fetcher: &mut Fetcher<'_>,
-    ) -> Result<LocalObject, BuildError> {
+    ) -> Result<(LocalObject, FixedSource), BuildError> {
         if let Some((client, fetch)) = &mut fetcher.cache
             && let Some(object) = self.substitute(client, fetch, directory)?
         {
-            return Ok(object);
+            return Ok((object, FixedSource::Cache));
         }
         let recipe = self.recipe.as_ref().map_err(|reason| {
             Unsupported(format!("fixed-output derivation {}: {reason}", self.drv))
@@ -384,7 +395,10 @@ impl Fixed {
             // A transport failure tries the next URL, as fetchurl does. Once
             // a response is accepted, any failure is final.
             match (fetcher.upstream)(&url) {
-                Ok(body) => return self.download(body, &recipe.kind, directory),
+                Ok(body) => {
+                    let object = self.download(body, &recipe.kind, directory)?;
+                    return Ok((object, FixedSource::Download));
+                }
                 Err(source) => failure = Some(BuildError::Fetch { url, source }),
             }
         }

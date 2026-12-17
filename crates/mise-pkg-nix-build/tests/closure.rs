@@ -4,7 +4,9 @@
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_nix_build::{BuildCache, BuildError, ClosurePlan, Origin};
+use mise_pkg_nix_build::{
+    BuildCache, BuildError, BuildGraph, ClosurePlan, Fetcher, Origin, StoreInputs,
+};
 use mise_pkg_nix_eval::verified::{ClosureDerivation, FlakeClosure};
 use mise_pkg_store::Client;
 use mise_pkg_store::derivation::FixedHash;
@@ -675,6 +677,79 @@ fn unsupported_fixed_output_fetchers_name_the_derivation() {
         assert!(plan.fetches().is_empty());
         assert_eq!(plan.builds(), [ROOT_DRV]);
     }
+}
+
+#[test]
+fn fixed_outputs_report_where_their_bytes_came_from() {
+    // The package is the fixed output itself, so nothing needs a sandbox.
+    let mut closure = closure();
+    closure.drv_path = SRC_DRV.into();
+    let empty = FakeCache::new();
+
+    // Downloaded now: fetched, and relocated as such.
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &empty).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert!(plan.builds().is_empty());
+    let upstream = Upstream::new(SRC_URL, SRC_TEXT);
+    let report = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    let fetched: Vec<_> = report.fetched.iter().map(|f| f.drv.as_str()).collect();
+    assert_eq!(fetched, [SRC_DRV]);
+    assert!(report.cached.is_empty() && report.built.is_empty());
+    assert_eq!(
+        report.origins,
+        BTreeMap::from([(src().to_owned(), Origin::Fetched)])
+    );
+    assert_eq!(
+        fs::read(&report.relocation.objects[0].path).unwrap(),
+        SRC_TEXT
+    );
+
+    // Realized earlier from a signed binary cache into the same builds
+    // directory and BuildCache: the reused receipt keeps its cache origin.
+    let dirs = Dirs::new();
+    let mut signed = FakeCache::new();
+    populate(&mut signed, b"", &[src()]);
+    let client = signed.client();
+    let document = json!({
+        "version": 4,
+        "derivations": { base(SRC_DRV): closure.derivations[SRC_DRV].json },
+    });
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    let mut builds = BuildCache::default();
+    let mut fetcher = Fetcher::new(no_upstream).with_binary_cache(&client, |key| signed.fetch(key));
+    graph
+        .execute_trusted_with_fetcher(&mut builds, &mut fetcher)
+        .unwrap();
+    let plan = dirs.plan_closure(&closure, &empty).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    let report = plan
+        .execute_trusted(&mut builds, no_upstream, &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    assert!(report.fetched.is_empty());
+    let cached: Vec<_> = report
+        .cached
+        .iter()
+        .map(|c| (c.drv.as_str(), c.store_path.as_str()))
+        .collect();
+    assert_eq!(cached, [(SRC_DRV, src())]);
+    assert_eq!(
+        report.origins,
+        BTreeMap::from([(src().to_owned(), Origin::Cache)])
+    );
 }
 
 #[test]

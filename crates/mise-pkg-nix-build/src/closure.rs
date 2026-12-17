@@ -1,7 +1,7 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
-use crate::derivation::fetch_input;
 use crate::derivation::store::{private_dir, relocate_objects};
+use crate::derivation::{FixedSource, fetch_input};
 use crate::{BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -39,7 +39,8 @@ pub struct CachedOutput {
     pub store_path: String,
 }
 
-/// An uncached fixed output, downloaded and checked against its pinned hash.
+/// A fixed output downloaded and checked against its pinned hash, by this
+/// execution or an earlier one that shared the [BuildCache].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FetchedOutput {
     /// The full `.drv` store path.
@@ -82,9 +83,10 @@ pub struct ClosureReport {
     pub relocation: mise_pkg_relocate::Report,
     /// The origin of every relocated object, by original store path.
     pub origins: BTreeMap<String, Origin>,
-    /// Every derivation output installed from the cache, as planned.
+    /// Every derivation output installed from the cache: those planned, then
+    /// any planned fetch that reused a [BuildCache] receipt from a binary cache.
     pub cached: Vec<CachedOutput>,
-    /// Every uncached fixed output, fetched before its consumers.
+    /// Every planned fetch whose bytes were downloaded, before its consumers.
     pub fetched: Vec<FetchedOutput>,
     /// Every derivation built locally, dependencies first.
     pub built: Vec<LocalBuild>,
@@ -397,30 +399,45 @@ impl ClosurePlan {
         output: &Path,
         prefix: &Path,
     ) -> Result<ClosureReport, BuildError> {
+        let mut cached = self.cached.clone();
         let mut fetched = Vec::new();
         let mut built = Vec::new();
         let closure = match &self.graph {
             Some(graph) => {
                 let mut fetcher = Fetcher::new(upstream);
                 let nodes = graph.execute_each_trusted(cache, Some(&mut fetcher))?;
-                for (name, node) in &nodes {
+                for (name, node, source) in &nodes {
                     let drv = format!("{STORE}{name}");
-                    if self.fetches.contains(&drv) {
-                        fetched.push(FetchedOutput {
-                            drv,
-                            store_path: node.object.store_path.clone(),
-                            nar_hash: node.object.nar_hash.clone(),
-                        });
-                        continue;
+                    let store_path = node.object.store_path.clone();
+                    // Report where the bytes came from, not what was planned:
+                    // a shared BuildCache can hold a receipt from a binary cache.
+                    match source {
+                        Some(FixedSource::Download) => {
+                            fetched.push(FetchedOutput {
+                                drv,
+                                store_path,
+                                nar_hash: node.object.nar_hash.clone(),
+                            });
+                            continue;
+                        }
+                        Some(FixedSource::Cache) => {
+                            cached.push(CachedOutput {
+                                drv,
+                                output: "out".to_owned(),
+                                store_path,
+                            });
+                            continue;
+                        }
+                        None => {}
                     }
                     built.push(LocalBuild {
                         drv,
-                        store_path: node.object.store_path.clone(),
+                        store_path,
                         recipe_id: node.recipe_id.clone(),
                         nar_hash: node.object.nar_hash.clone(),
                     });
                 }
-                let (_, root) = nodes.into_iter().last().expect("a graph contains its root");
+                let (_, root, _) = nodes.into_iter().last().expect("a graph contains its root");
                 root.runtime_closure
             }
             None => self.runtime_closure()?,
@@ -444,7 +461,7 @@ impl ClosurePlan {
         Ok(ClosureReport {
             relocation,
             origins,
-            cached: self.cached.clone(),
+            cached,
             fetched,
             built,
         })

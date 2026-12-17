@@ -1,4 +1,4 @@
-use super::fixed::{Fetcher, Fixed, is_fixed};
+use super::fixed::{Fetcher, Fixed, FixedSource, is_fixed};
 use super::store::{Context, Pool, StoreInputs, StoreOutput, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, nix32, private_dir};
 use super::{Derivation, STORE};
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct BuildCache {
     nar_hashes: BTreeMap<PathBuf, String>,
-    fixed: BTreeMap<PathBuf, LocalObject>,
+    fixed: BTreeMap<PathBuf, (LocalObject, FixedSource)>,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +57,9 @@ struct Node {
     recipe: Recipe,
     edges: BTreeSet<Input>,
 }
+
+/// A node's .drv key and output, with a fixed output's source.
+pub(crate) type Realized<'a> = (&'a str, StoreOutput, Option<FixedSource>);
 
 fn edge(name: &str) -> Input {
     Input::Output {
@@ -267,14 +270,19 @@ impl BuildGraph {
     }
 
     /// Like [Self::execute_trusted_with_fetcher], but return every node's
-    /// output in [Self::order], each with its .drv key.
+    /// output in [Self::order], each with its .drv key. A fixed output also
+    /// has the source of its bytes, kept through receipt reuse.
     pub(crate) fn execute_each_trusted(
         &self,
         cache: &mut BuildCache,
         fetcher: Option<&mut Fetcher<'_>>,
-    ) -> Result<Vec<(&str, StoreOutput)>, BuildError> {
+    ) -> Result<Vec<Realized<'_>>, BuildError> {
         let outputs = self.run_each(cache, fetcher, StorePlan::execute_trusted)?;
-        Ok(self.order().zip(outputs).collect())
+        Ok(self
+            .order()
+            .zip(outputs)
+            .map(|(name, (output, source))| (name, output, source))
+            .collect())
     }
 
     fn run(
@@ -286,7 +294,8 @@ impl BuildGraph {
         let mut outputs = self.run_each(cache, fetcher, execute)?;
         Ok(outputs
             .pop()
-            .expect("a validated graph always contains its root"))
+            .expect("a validated graph always contains its root")
+            .0)
     }
 
     fn run_each(
@@ -294,7 +303,7 @@ impl BuildGraph {
         cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
         mut execute: impl FnMut(StorePlan) -> Result<StoreOutput, BuildError>,
-    ) -> Result<Vec<StoreOutput>, BuildError> {
+    ) -> Result<Vec<(StoreOutput, Option<FixedSource>)>, BuildError> {
         let mut pool = self.pool.clone();
         let mut built = BTreeMap::new();
         let mut outputs = Vec::with_capacity(self.nodes.len());
@@ -310,7 +319,7 @@ impl BuildGraph {
             let drv = match &node.recipe {
                 Recipe::Build(drv) => drv,
                 Recipe::Fixed(fixed) => {
-                    let output = fixed.realize(
+                    let (output, source) = fixed.realize(
                         &self.builds,
                         &pool,
                         fetcher.as_deref_mut(),
@@ -320,7 +329,7 @@ impl BuildGraph {
                         pool.insert(output.object.clone())?;
                         built.insert(edge(&node.name), output.object.store_path.clone());
                     }
-                    outputs.push(output);
+                    outputs.push((output, Some(source)));
                     continue;
                 }
             };
@@ -353,7 +362,7 @@ impl BuildGraph {
                 pool.insert(output.object.clone())?;
                 built.insert(edge(&node.name), output.object.store_path.clone());
             }
-            outputs.push(output);
+            outputs.push((output, None));
         }
         Ok(outputs)
     }
