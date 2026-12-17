@@ -11,6 +11,12 @@ from catalog import r2
 REVIEW = Path(__file__).with_name("review.json")
 
 
+def resolution(row):
+    if isinstance(row, dict) and row.keys() == {"preferred"}:
+        return row["preferred"]
+    return row
+
+
 def verify(executable: Path, review: Path, path: Path) -> bytes:
     return subprocess.check_output(
         [executable, "catalog", "verify-rows", review, path],

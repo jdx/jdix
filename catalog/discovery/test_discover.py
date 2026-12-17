@@ -133,6 +133,13 @@ class Discovery(unittest.TestCase):
         self.responses[d.GITHUB, "/repos/jqlang/jq/releases/latest"]["tag_name"] = "jq-1.10.0"
         self.assertEqual(d.discover([self.old]), [self.old])
 
+    def test_existing_discovery_preserves_explicit_preferences(self):
+        preferred = {"preferred": self.old}
+        history = dict(self.old, version="1.7.1", store_path=output("3", "jq-1.7.1-bin"))
+        self.assertEqual(d.discover([preferred]), [preferred])
+        self.assertEqual(d.discover([preferred, history]), [preferred, history])
+        self.fetch.assert_not_called()
+
     def test_no_mapping_or_revision_switch(self):
         for obj, change in [
             (self.build, {"jobset": "stable"}),

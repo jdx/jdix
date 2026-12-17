@@ -133,6 +133,26 @@ class JournalTests(unittest.TestCase):
 
 
 class CaptureTests(unittest.TestCase):
+    def test_refresh_preserves_preferred_marker_and_captures_all_versions(self):
+        history = {"store_path": "/nix/store/old"}
+        preferred = {"store_path": "/nix/store/new"}
+        rows = [history, {"preferred": preferred}]
+
+        def stage(args, **_):
+            self.assertEqual(args[2], "stage-install")
+            self.assertEqual([json.loads(Path(path).read_bytes()) for path in args[8:]], rows)
+            raise RuntimeError("stop before signing fixture")
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(refresh, "approved", return_value=json.dumps(rows).encode()),
+            patch.object(refresh, "capture") as capture,
+            patch.object(refresh.subprocess, "check_output", side_effect=stage),
+            self.assertRaisesRegex(RuntimeError, "stop before signing fixture"),
+        ):
+            refresh.refresh(Path(tmp), False, Path("fixture"))
+        capture.assert_called_once_with([history, preferred], Path(tmp) / "staging")
+
     @patch.object(refresh, "fetch")
     def test_recursive_capture_is_bounded_by_cache_object_names(self, fetch):
         root = "0" * 32 + "-root"

@@ -10,6 +10,7 @@ import subprocess
 from catalog.discovery.capture import Capture, Missing, decode, digest, read
 from catalog.discovery.discover import HYDRA, NIXPKGS, STORE, cache_record, require, validate_shape
 from catalog.discovery.release import package_hint, packages, release_inputs, store_paths
+from catalog.rows import resolution
 
 
 def approved_rows(path, expected):
@@ -18,7 +19,8 @@ def approved_rows(path, expected):
     rows = decode(raw)
     require(isinstance(rows, list), "approved rows must be an array")
     grouped, keys, tool_names = defaultdict(list), set(), set()
-    for row in rows:
+    for item in rows:
+        row = resolution(item)
         validate_shape(row)
         pair = row["tool"], row["system"]
         key = (*pair, row["attr"], row["version"], row["output"])
