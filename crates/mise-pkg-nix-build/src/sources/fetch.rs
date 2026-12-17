@@ -1,4 +1,4 @@
-use crate::{BuildError, Installable};
+use crate::{BuildError, Installable, ResolvedInstallable};
 use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use mise_pkg_nix_eval::verified::{self, FlakeClosure};
 use mise_pkg_store::source::{LargeSource, TarballLimits, nar_from_tarball};
@@ -159,7 +159,7 @@ impl FetchedSources {
         )
     }
 
-    /// Evaluate a package or development shell offline. Supply the same
+    /// Evaluate a package, development shell or app offline. Supply the same
     /// independently verified root hash as for [Self::closure]. See
     /// [verified::installable_closure] for selection and verification.
     /// This never runs builders or shell hooks.
@@ -170,6 +170,20 @@ impl FetchedSources {
         system: &str,
         installable: Installable<'_>,
     ) -> Result<FlakeClosure, BuildError> {
+        Ok(self
+            .resolve_installable(root_nar, root_nar_hash, system, installable)?
+            .closure)
+    }
+
+    /// As [Self::installable_closure], also return the untrusted logical
+    /// program path for [Installable::App]. This never executes a program.
+    pub fn resolve_installable(
+        &self,
+        root_nar: &[u8],
+        root_nar_hash: &str,
+        system: &str,
+        installable: Installable<'_>,
+    ) -> Result<ResolvedInstallable, BuildError> {
         let invalid = |what: &str, err: io::Error| BuildError::Invalid(format!("{what}: {err}"));
         let root = LargeSource::verify(root_nar, root_nar_hash)
             .map_err(|err| invalid("root source", err))?;
@@ -185,9 +199,10 @@ impl FetchedSources {
         let kind = match installable {
             Installable::Package(_) => "package",
             Installable::DevShell(_) => "dev shell",
+            Installable::App(_) => "app",
             _ => "installable",
         };
-        verified::installable_closure(&self.lock, &root, &sources, system, installable)
+        verified::resolve_installable(&self.lock, &root, &sources, system, installable)
             .map_err(|err| BuildError::Invalid(format!("flake {kind}: {err}")))
     }
 

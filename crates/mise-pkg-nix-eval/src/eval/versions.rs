@@ -53,6 +53,19 @@ fn compare(left: &str, right: &str) -> Ordering {
     }
 }
 
+pub(super) fn split_drv_name(text: &str) -> (&str, &str) {
+    // A trailing hyphen stays in the name. Both cuts border an ASCII
+    // hyphen, even when the first byte of the version starts a UTF-8 run.
+    let split = text
+        .as_bytes()
+        .windows(2)
+        .position(|pair| pair[0] == b'-' && !pair[1].is_ascii_alphabetic());
+    match split {
+        Some(i) => (&text[..i], &text[i + 1..]),
+        None => (text, ""),
+    }
+}
+
 impl<'a> Eval<'a> {
     pub(super) fn compare_versions(
         &mut self,
@@ -81,16 +94,7 @@ impl<'a> Eval<'a> {
         };
         // Pay for scanning the input, copying both parts and their thunks.
         self.charge(2 * text.len() + 2 * 128)?;
-        // A trailing hyphen stays in the name. Both cuts border an ASCII
-        // hyphen, even when the first byte of the version starts a UTF-8 run.
-        let split = text
-            .as_bytes()
-            .windows(2)
-            .position(|pair| pair[0] == b'-' && !pair[1].is_ascii_alphabetic());
-        let (name, version) = match split {
-            Some(i) => (&text[..i], &text[i + 1..]),
-            None => (text.as_ref(), ""),
-        };
+        let (name, version) = split_drv_name(&text);
         Ok(Head::Set(Rc::new(vec![
             (
                 "name".into(),
