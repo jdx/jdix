@@ -1,6 +1,8 @@
 mod arithmetic;
 mod attributes;
 mod bindings;
+#[cfg(feature = "verified-sources")]
+mod builtin_fields;
 mod builtins;
 mod class;
 #[cfg(feature = "verified-sources")]
@@ -143,6 +145,8 @@ struct Eval<'a> {
     toml_bytes: usize,
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
+    #[cfg(feature = "verified-sources")]
+    builtin_fields: Option<Rc<Fields<'a>>>,
     derivations: bool,
     target: Option<crate::CompatibilityTarget>,
     imports: Option<Imports<'a>>,
@@ -253,6 +257,8 @@ impl<'a> Eval<'a> {
             toml_bytes: DEFAULT_TOML_BYTES,
             #[cfg(feature = "verified-sources")]
             identities: Default::default(),
+            #[cfg(feature = "verified-sources")]
+            builtin_fields: None,
             derivations,
             target: None,
             imports: None,

@@ -77,6 +77,8 @@ impl<'a> Eval<'a> {
         if let [term] = terms {
             return match self.evaluate(term, env, depth + 1)? {
                 Head::Set(fields) => Ok(fields),
+                #[cfg(feature = "verified-sources")]
+                Head::Builtins if self.identities.records.is_some() => self.builtin_fields(),
                 Head::Builtins | Head::Recipe(_) => {
                     Err(Error::Unsupported("updating builtins or derivations"))
                 }
