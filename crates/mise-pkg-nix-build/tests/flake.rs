@@ -56,24 +56,29 @@ fn download(path: &Path, fill: Option<String>) -> io::Result<fs::File> {
     if !path.exists()
         && let Some(url) = fill
     {
-        fs::create_dir_all(path.parent().unwrap())?;
-        let partial = path.with_extension("partial");
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        // Each download gets its own temporary file, so tests filling the
+        // same mirror at once never publish each other's partial files.
+        let partial = tempfile::Builder::new()
+            .prefix(".partial-")
+            .tempfile_in(dir)?;
         let status = Command::new("curl")
             .args(["-sS", "--proto", "=https", "-o"])
-            .arg(&partial)
+            .arg(partial.path())
             .args(["-w", "%{http_code}"])
             .arg(url)
             .output()?;
         // curl prints the status code even when the transfer fails.
         if !status.status.success() {
-            let _ = fs::remove_file(&partial);
             return Err(io::Error::other(format!("{key}: curl {}", status.status)));
         }
         match String::from_utf8_lossy(&status.stdout).as_ref() {
-            "200" => fs::rename(&partial, path)?,
-            "404" => {
-                let _ = fs::remove_file(&partial);
+            // The rename is atomic. A concurrent winner wrote the same bytes.
+            "200" => {
+                partial.persist(path).map_err(|e| e.error)?;
             }
+            "404" => {}
             code => return Err(io::Error::other(format!("{key}: HTTP {code}"))),
         }
     }
