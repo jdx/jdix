@@ -44,8 +44,13 @@ jobs:
         with:
           min_version: 2026.12.0
           # The cargo wrapper needs mr-boxington.
-          install_args: mr-boxington github:rust-fuzz/cargo-fuzz
+          install_args: mr-boxington
           cache: false
+        env:
+          MISE_LOCKED: "1"
+      # Built with cargo install, which runs through the cargo wrapper, so
+      # install it only after mr-boxington.
+      - run: mise install cargo:cargo-fuzz
         env:
           MISE_LOCKED: "1"
       - run: rustup toolchain install nightly --profile minimal
