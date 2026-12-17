@@ -1,7 +1,8 @@
-use super::{Env, Eval, Fields, Head, Id, MAX_EVAL_DEPTH, Thunk};
+use super::{Env, Eval, Fields, Head, Id, Thunk};
 use crate::parse::{Binding, Bindings, Expr, Param};
 use crate::{Error, Result};
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -62,17 +63,24 @@ impl<'a> Eval<'a> {
         env: &Env<'a>,
         depth: usize,
     ) -> Result<Head<'a>> {
-        // Nix evaluates the right operand first. Retain its field IDs on
-        // collisions without forcing values or rebuilding intermediate sets.
+        // Nix evaluates the right operand first. Merge a pair directly
+        // from sorted fields, preserving the winning thunk on collisions.
+        if let [left, right] = terms {
+            let right = self.update_operand(right, env, depth)?;
+            let left = self.update_operand(left, env, depth)?;
+            if left.is_empty() {
+                return Ok(Head::Set(right));
+            }
+            if right.is_empty() {
+                return Ok(Head::Set(left));
+            }
+            return self.merge_fields(&left, &right);
+        }
+
+        // Keep flat chains in one map to avoid quadratic intermediate copies.
         let mut merged = BTreeMap::new();
         for term in terms.iter().rev() {
-            let fields = match self.evaluate(term, env, depth + 1)? {
-                Head::Set(fields) => fields,
-                Head::Builtins | Head::Recipe(_) => {
-                    return Err(Error::Unsupported("updating builtins or derivations"));
-                }
-                _ => return Err(Error::Type("attribute set operands for //")),
-            };
+            let fields = self.update_operand(term, env, depth)?;
             for (name, id) in fields.iter() {
                 self.charge_insert(name, merged.len())?;
                 merged.entry(name.clone()).or_insert(*id);
@@ -81,8 +89,53 @@ impl<'a> Eval<'a> {
         Ok(Head::Set(Rc::new(merged.into_iter().collect())))
     }
 
+    fn update_operand(
+        &mut self,
+        term: &'a Expr,
+        env: &Env<'a>,
+        depth: usize,
+    ) -> Result<Rc<Fields<'a>>> {
+        match self.evaluate(term, env, depth + 1)? {
+            Head::Set(fields) => Ok(fields),
+            Head::Builtins | Head::Recipe(_) => {
+                Err(Error::Unsupported("updating builtins or derivations"))
+            }
+            _ => Err(Error::Type("attribute set operands for //")),
+        }
+    }
+
+    fn merge_fields(
+        &mut self,
+        mut left: &[(Cow<'a, str>, Id)],
+        mut right: &[(Cow<'a, str>, Id)],
+    ) -> Result<Head<'a>> {
+        // Reserve once, accounting for both slices even when keys overlap.
+        self.charge(size_of_val(left) + size_of_val(right))?;
+        let mut result = Fields::with_capacity(left.len() + right.len());
+        while let (Some((a, xs)), Some((b, ys))) = (left.split_first(), right.split_first()) {
+            self.charge(1 + a.0.len().min(b.0.len()))?;
+            let order = a.0.cmp(&b.0);
+            if order != Ordering::Greater {
+                left = xs;
+            }
+            let field = if order == Ordering::Less {
+                a
+            } else {
+                right = ys;
+                b
+            };
+            self.charge(field.0.len())?;
+            result.push(field.clone());
+        }
+        for field in left.iter().chain(right) {
+            self.charge(field.0.len())?;
+            result.push(field.clone());
+        }
+        Ok(Head::Set(Rc::new(result)))
+    }
+
     pub(super) fn apply(&mut self, func: Head<'a>, arg: Id, depth: usize) -> Result<Head<'a>> {
-        if depth >= MAX_EVAL_DEPTH {
+        if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
         match func {

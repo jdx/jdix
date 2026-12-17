@@ -1,4 +1,4 @@
-use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH, Primitive, Thunk};
+use super::{Eval, Fields, Head, Id, Primitive, Thunk};
 use crate::parse::Param;
 use crate::{Error, Result};
 use std::collections::HashSet;
@@ -45,7 +45,7 @@ impl<'a> Eval<'a> {
             loop {
                 // Bound this iterative walk separately. force checks the
                 // call depth if it actually needs to evaluate a thunk.
-                if seen.len() >= MAX_EVAL_DEPTH {
+                if seen.len() >= self.depth_limit {
                     return Err(Error::Limit);
                 }
                 self.charge(32 + seen.len())?;
@@ -103,7 +103,7 @@ impl<'a> Eval<'a> {
         depth: usize,
         seen: &mut HashSet<Id>,
     ) -> Result<()> {
-        if depth >= MAX_EVAL_DEPTH {
+        if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
         self.charge(64)?;

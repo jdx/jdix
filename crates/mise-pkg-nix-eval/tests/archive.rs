@@ -154,3 +154,113 @@ fn symlink_target_is_an_archive_name_not_a_path_literal() {
         Ok(Value::Int(42))
     );
 }
+
+#[test]
+fn explicit_path_strings_use_the_complete_verified_source() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    // Nix 2.36 fetchTree on the restored fixture, with the default name.
+    let root = "/nix/store/p9v9mhmxjzjyq54pvqf4d41182axa4vv-source";
+    for (expr, suffix) in [
+        ("toString ./.", ""),
+        ("toString ./.version", "/.version"),
+        ("builtins.toString ./lib/../missing", "/missing"),
+        ("toString ./lib/version", "/lib/version"),
+    ] {
+        assert_eq!(
+            Nix2_36.evaluate_archive(expr, &source),
+            Ok(Value::String(format!("{root}{suffix}")))
+        );
+    }
+    for expr in [
+        "builtins.readFile (toString ./.version)",
+        "import (toString ./lib)",
+        r#""${./lib}""#,
+        "toString ../escape",
+    ] {
+        assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn archive_evaluation_is_bounded_independently_of_the_callers_stack() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = "let f = n: if n == 0 then 42 else f (n - 1); in f 64";
+    assert_eq!(Nix2_36.evaluate(expr), Err(Error::Limit));
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn_scoped(scope, || {
+                assert_eq!(Nix2_36.evaluate_archive(expr, &source), Ok(Value::Int(42)));
+                let endless = "let f = x: f x; in f 0";
+                assert_eq!(
+                    Nix2_36.evaluate_archive(endless, &source),
+                    Err(Error::Limit)
+                );
+                assert_eq!(
+                    Nix2_36.evaluate_archive("import ./lib/n", &source),
+                    Ok(Value::Int(42))
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+#[test]
+fn absolute_literals_are_inert_until_demanded() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    for expr in [
+        r#"let convert = x: /. + builtins.unsafeDiscardStringContext x; in 42"#,
+        "if true then 42 else import /lib/n",
+        "(x: 42) /pkg-1.0+test/path",
+        "let x = /../lib/n; in 42",
+    ] {
+        assert_eq!(eval(expr), Ok(Value::Int(42)), "{expr}");
+        assert!(Nix2_36.evaluate(expr).is_err(), "{expr}");
+    }
+    for expr in [
+        "import /lib/n",
+        "builtins.readFile /lib/version",
+        "toString /.",
+        "builtins.isPath /lib/n",
+        r#"/. + "lib/n""#,
+    ] {
+        assert_eq!(eval(expr), Err(Error::InvalidSourcePath), "{expr}");
+    }
+    let store_path = format!("import {}/lib/n", source.source_path().unwrap());
+    assert_eq!(eval(&store_path), Err(Error::InvalidSourcePath));
+    assert_eq!(eval("import ./lib/n"), Ok(Value::Int(42)));
+}
+
+#[test]
+fn absolute_path_tokens_are_static_and_distinct_from_division_and_updates() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    for path in [
+        "/",
+        "/foo/",
+        "/x//y",
+        "/foo/*comment*/",
+        r#"/x${"y"}"#,
+        r#"/${"y"}"#,
+    ] {
+        assert!(
+            eval(&format!("if true then 42 else {path}")).is_err(),
+            "{path}"
+        );
+    }
+    let long = format!("if true then 42 else /{}", "x".repeat(512));
+    assert_eq!(eval(&long), Err(Error::InvalidSourcePath));
+    for expr in ["7 / 2", "7/ 2", "7 / /* ignored */ 2", "({x=1;}//{x=3;}).x"] {
+        assert_eq!(eval(expr), Ok(Value::Int(3)), "{expr}");
+    }
+    assert_eq!(eval("builtins.length [ 7 /2 ]"), Ok(Value::Int(2)));
+    assert_eq!(eval("builtins.length [ 7/2 ]"), Ok(Value::Int(1)));
+    assert!(eval("7 /2").is_err());
+}

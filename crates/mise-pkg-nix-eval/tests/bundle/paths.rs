@@ -199,3 +199,9 @@ fn nested_derivations_observe_outputs_replaced_by_a_named_output() {
         assert_eq!(plan(&named(&failed)), Err(Error::Throw("later".into())));
     }
 }
+
+#[test]
+fn bundle_plans_still_reject_unused_absolute_literals() {
+    let files = named(r#"if true then "ok" else import /package.nix"#);
+    assert!(matches!(plan(&files), Err(Error::Unsupported(_))));
+}

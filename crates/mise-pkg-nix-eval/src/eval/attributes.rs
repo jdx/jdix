@@ -106,6 +106,7 @@ impl<'a> Eval<'a> {
                 "nixVersion" if self.target == Some(CompatibilityTarget::Nix2_36) => {
                     return Ok(Some(Head::String("2.36.0".into())));
                 }
+                "addErrorContext" => Primitive::AddErrorContext,
                 "seq" => Primitive::Seq(None),
                 "deepSeq" => Primitive::DeepSeq(None),
                 "abort" => Primitive::Abort,
@@ -125,6 +126,7 @@ impl<'a> Eval<'a> {
                 "elem" => Primitive::Elem(None),
                 "elemAt" => Primitive::ElemAt(None),
                 "map" => Primitive::Map(None),
+                "genericClosure" => Primitive::GenericClosure,
                 "genList" => Primitive::GenList(None),
                 "concatMap" => Primitive::ConcatMap(None),
                 "mapAttrs" => Primitive::MapAttrs(None),
@@ -144,6 +146,7 @@ impl<'a> Eval<'a> {
                 "concatStringsSep" => Primitive::ConcatStringsSep(None),
                 "fromJSON" => Primitive::FromJson,
                 "fromTOML" => Primitive::FromToml,
+                "match" => Primitive::Match(None),
                 "split" => Primitive::Split(None),
                 "substring" => Primitive::Substring(None),
                 "splitVersion" => Primitive::SplitVersion,

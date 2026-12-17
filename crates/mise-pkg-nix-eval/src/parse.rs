@@ -112,13 +112,23 @@ impl IdentifierOrder {
 }
 
 pub(crate) struct ParseState {
+    archive: bool,
     remaining: Cell<usize>,
     pub(crate) order: IdentifierOrder,
 }
 
 impl ParseState {
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn archive() -> Self {
+        Self {
+            archive: true,
+            ..Self::new()
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
+            archive: false,
             remaining: Cell::new(MAX_TOKENS),
             order: IdentifierOrder::default(),
         }
@@ -134,7 +144,7 @@ pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseStat
     if source.len() > MAX_SOURCE {
         return Err(Error::Limit);
     }
-    let tokens = tokenize(source, origin.is_some(), state.remaining.get())?;
+    let tokens = tokenize(source, origin.is_some(), state)?;
     // The sentinel marking the end of a file does not consume a token.
     state
         .remaining
@@ -448,6 +458,7 @@ impl<'a> Parser<'a> {
             let next = self.peek(0);
             if !identifier(next)
                 && !lexer::relative_path(next)
+                && !lexer::absolute_path(next)
                 && !matches!(next, "rec" | "{" | "(" | "[")
                 && !next.starts_with('"')
                 && !next.starts_with("''")
@@ -493,6 +504,12 @@ impl<'a> Parser<'a> {
                 }
             }
             name if identifier(name) => Expr::Var(self.take().to_owned()),
+            // An absolute literal never names a file in the source tree.
+            // Retain no target, even if it points inside the archive's store path.
+            text if lexer::absolute_path(text) => {
+                self.take();
+                Expr::BlockedPath
+            }
             text if lexer::relative_path(text) => SourcePath::parse(
                 self.origin.clone().ok_or(Error::Unsupported("paths"))?,
                 self.take(),

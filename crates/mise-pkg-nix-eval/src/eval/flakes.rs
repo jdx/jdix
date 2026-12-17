@@ -1,4 +1,4 @@
-use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH, Thunk};
+use super::{Eval, Fields, Head, Id, Thunk};
 use crate::bundle::ROOT;
 use crate::locked_inputs::Prepared;
 use crate::{Error, Result, Value};
@@ -69,7 +69,7 @@ impl<'a> Eval<'a> {
         nar_hash: Option<Id>,
         depth: usize,
     ) -> Result<Head<'a>> {
-        if depth >= MAX_EVAL_DEPTH {
+        if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
         self.charge(256 + 128 * inputs.len())?;

@@ -109,3 +109,51 @@ fn nesting_and_repeated_updates_remain_bounded() {
     let flat = format!("{} {{ a = 42; }}", "{} // ".repeat(1000));
     assert_eq!(evaluate(&format!("({flat}).a")), Ok(Value::Int(42)));
 }
+
+#[test]
+fn pair_updates_merge_interleaved_keys_lazily_and_prefer_the_right_thunk() {
+    let expr = r#"
+      let
+        f = x: x;
+        key = "c";
+        a = { a = 1; ${key} = throw "old"; d = 4; g = 7; };
+        b = { b = 2; c = f; ${"e"} = throw "unused"; };
+        merged = a // b;
+      in builtins.attrNames merged == [ "a" "b" "c" "d" "e" "g" ]
+        && [ merged.a merged.b merged.d merged.g ] == [ 1 2 4 7 ]
+        && builtins.elem f (builtins.attrValues ({ c = throw "old"; } // { c = f; }))
+        && merged.c 42 == 42
+        && builtins.attrNames (b // a) == builtins.attrNames merged
+        && ({} // merged).a == (merged // {}).a
+    "#;
+    assert_eq!(evaluate(expr), Ok(Value::Bool(true)));
+    assert_eq!(
+        evaluate(r#"(throw "left") // (throw "right")"#),
+        Err(Error::Throw("right".into()))
+    );
+}
+
+#[test]
+fn pair_updates_charge_comparisons_and_owned_key_copies() {
+    let source = r#"
+      let
+        key = "LONG";
+        a = { ${key} = 1; };
+        b = { ${key + "x"} = 2; };
+      in map (_: builtins.seq (a // b) 1) (builtins.genList (x: x) 100)
+    "#
+    .replace("LONG", &"k".repeat(30_000));
+    assert_eq!(evaluate(&source), Err(Error::Limit));
+}
+
+#[test]
+fn repeated_small_overlays_fit_the_normal_budget() {
+    let source = r#"
+      let
+        field = i: { name = toString i; value = throw "unused"; };
+        base = builtins.listToAttrs (builtins.genList field 1024);
+        overlay = i: (base // { answer = i; }).answer == i;
+      in builtins.all overlay (builtins.genList (i: i) 80)
+    "#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+}

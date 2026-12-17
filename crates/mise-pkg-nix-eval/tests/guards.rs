@@ -125,3 +125,38 @@ fn select_applicable_features_and_reject_conflicting_build_modes() {
     );
     assert_eq!(plan("invalid"), Err(Error::AssertionFailed));
 }
+
+#[test]
+fn error_context_preserves_lazy_results_and_primary_errors() {
+    for expr in [
+        r#"__addErrorContext (abort "unused") 42"#,
+        r#"let x = x; in (builtins.addErrorContext x { n = 42; ignored = throw "later"; }).n"#,
+        r#"let wrap = builtins.addErrorContext (throw "unused"); in (wrap (x: x)) 42"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Int(42)), "{expr}");
+    }
+    for (expr, expected) in [
+        (
+            r#"builtins.addErrorContext (abort "context") (throw "body")"#,
+            Error::Throw("body".into()),
+        ),
+        (
+            r#"builtins.addErrorContext 1 (abort "body")"#,
+            Error::Abort("body".into()),
+        ),
+        (
+            r#"builtins.addErrorContext "outer" (builtins.addErrorContext "inner" (1 / 0))"#,
+            Error::DivisionByZero,
+        ),
+        (
+            r#"(builtins.addErrorContext "outer" { x = throw "field"; }).x"#,
+            Error::Throw("field".into()),
+        ),
+        (
+            r#"builtins.addErrorContext "outer" (builtins.genList (x: x) 1000000)"#,
+            Error::Limit,
+        ),
+    ] {
+        assert_eq!(evaluate(expr), Err(expected), "{expr}");
+    }
+}

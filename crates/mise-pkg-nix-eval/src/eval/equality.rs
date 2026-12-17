@@ -1,4 +1,4 @@
-use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH};
+use super::{Eval, Fields, Head, Id};
 use crate::{Error, Result};
 
 impl<'a> Eval<'a> {
@@ -33,7 +33,7 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn less(&mut self, left: Head<'a>, right: Head<'a>, depth: usize) -> Result<bool> {
-        if depth >= MAX_EVAL_DEPTH {
+        if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
         match (left, right) {
@@ -62,7 +62,7 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn equal(&mut self, left: Head<'a>, right: Head<'a>, depth: usize) -> Result<bool> {
-        if depth >= MAX_EVAL_DEPTH {
+        if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
         match (left, right) {
@@ -207,15 +207,12 @@ fn shared_cached_recipe_at_comparison_limit_needs_no_recursive_evaluation() {
     let (mut eval, _) = Eval::new(&Expr::Int(0), &order, true, None).unwrap();
     let attrs = eval.push(Thunk::Done(Head::Set(Default::default())));
     let recipe = eval.push(Thunk::Done(Head::Recipe(attrs)));
-    assert!(
-        eval.equal_item(recipe, recipe, super::MAX_EVAL_DEPTH)
-            .unwrap()
-    );
+    assert!(eval.equal_item(recipe, recipe, eval.depth_limit).unwrap());
 
     let pending = eval.push(Thunk::Inherited(attrs, "not_cached"));
     let recipe = eval.push(Thunk::Done(Head::Recipe(pending)));
     assert_eq!(
-        eval.equal_item(recipe, recipe, super::MAX_EVAL_DEPTH),
+        eval.equal_item(recipe, recipe, eval.depth_limit),
         Err(Error::Limit)
     );
 }

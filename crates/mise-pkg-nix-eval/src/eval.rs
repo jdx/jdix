@@ -7,6 +7,7 @@ mod imports;
 mod inspect;
 mod json;
 mod lists;
+mod matching;
 mod replace;
 mod sets;
 mod split;
@@ -32,7 +33,6 @@ use validate::validate;
 // Environments and attribute sets only hold indices into the evaluation's
 // thunk arena. Even mutually recursive closures are released with the arena.
 type Id = usize;
-const MAX_EVAL_DEPTH: usize = 96;
 const MAX_DATA_DEPTH: usize = 64;
 // Sorted for metered binary search. Only computed names need owned storage.
 type Fields<'a> = Vec<(Cow<'a, str>, Id)>;
@@ -101,6 +101,7 @@ struct Eval<'a> {
     heap: Vec<Thunk<'a>>,
     order: &'a IdentifierOrder,
     budget: usize,
+    depth_limit: usize,
     planning: bool,
     target: Option<crate::CompatibilityTarget>,
     imports: Option<Imports<'a>>,
@@ -181,6 +182,8 @@ pub(crate) fn archive(
 ) -> Result<Value> {
     let (mut eval, globals) = Eval::new(expr, bundle.order(), false, Some(bundle))?;
     eval.target = Some(target);
+    // The archive entry point supplies a dedicated stack for deeper imports.
+    eval.depth_limit = 192;
     let head = eval.evaluate(expr, &globals, 0)?;
     eval.materialize(head, &mut Vec::new())
 }
@@ -226,6 +229,7 @@ impl<'a> Eval<'a> {
             heap: Vec::new(),
             order,
             budget: 8 * 1024 * 1024,
+            depth_limit: 96,
             planning,
             target: None,
             imports: None,
@@ -234,6 +238,18 @@ impl<'a> Eval<'a> {
             (
                 "__elem",
                 Thunk::Done(Head::Primitive(Primitive::Elem(None))),
+            ),
+            (
+                "__match",
+                Thunk::Done(Head::Primitive(Primitive::Match(None))),
+            ),
+            (
+                "__genericClosure",
+                Thunk::Done(Head::Primitive(Primitive::GenericClosure)),
+            ),
+            (
+                "__addErrorContext",
+                Thunk::Done(Head::Primitive(Primitive::AddErrorContext)),
             ),
             ("__seq", Thunk::Done(Head::Primitive(Primitive::Seq(None)))),
             (
@@ -395,7 +411,7 @@ impl<'a> Eval<'a> {
             Thunk::Busy => return Err(Error::Recursion),
             Thunk::Done(value) => return Ok(value),
             Thunk::Pending(Expr::Var(name), env) => {
-                if depth + 1 >= MAX_EVAL_DEPTH {
+                if depth + 1 >= self.depth_limit {
                     return Err(Error::Limit);
                 }
                 self.charge(128)?;
@@ -415,7 +431,7 @@ impl<'a> Eval<'a> {
             }
             Thunk::Mapped { function, argument } => {
                 // A curried mapAttrs application can itself be a mapped thunk.
-                if depth >= MAX_EVAL_DEPTH {
+                if depth >= self.depth_limit {
                     return Err(Error::Limit);
                 }
                 self.heap[id] = Thunk::Busy;
@@ -431,7 +447,7 @@ impl<'a> Eval<'a> {
                 self.apply_flake(id, entry, inputs, nar_hash, depth)?
             }
             Thunk::Inherited(source, name) => {
-                if depth >= MAX_EVAL_DEPTH {
+                if depth >= self.depth_limit {
                     return Err(Error::Limit);
                 }
                 self.heap[id] = Thunk::Busy;
@@ -451,7 +467,7 @@ impl<'a> Eval<'a> {
     }
 
     fn evaluate(&mut self, expr: &'a Expr, env: &Env<'a>, depth: usize) -> Result<Head<'a>> {
-        if depth >= MAX_EVAL_DEPTH {
+        if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
         self.charge(128)?;

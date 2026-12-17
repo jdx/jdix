@@ -1,4 +1,4 @@
-use super::{Eval, Head, Id, Kind, MAX_EVAL_DEPTH, Thunk};
+use super::{Eval, Head, Id, Kind, Thunk};
 use crate::{Error, Result};
 use std::rc::Rc;
 
@@ -9,11 +9,14 @@ pub(super) enum Primitive {
     FromToml,
     GetEnv,
     SplitVersion,
+    Match(Option<Id>),
     Split(Option<Id>),
     Substring(Option<Id>),
     Slice { start: Id, length: Id },
     CompareVersions(Option<Id>),
     LessThan(Option<Id>),
+    AddErrorContext,
+    ContextBody,
     Seq(Option<Id>),
     DeepSeq(Option<Id>),
     Abort,
@@ -28,6 +31,7 @@ pub(super) enum Primitive {
     Elem(Option<Id>),
     ElemAt(Option<Id>),
     Map(Option<Id>),
+    GenericClosure,
     GenList(Option<Id>),
     ConcatMap(Option<Id>),
     MapAttrs(Option<Id>),
@@ -75,6 +79,11 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            // The public result carries only the primary error. Nix uses the
+            // first argument solely for trace rendering. Even a failing
+            // context leaves the original error intact.
+            Primitive::AddErrorContext => Ok(Head::Primitive(Primitive::ContextBody)),
+            Primitive::ContextBody => self.force(arg, depth),
             Primitive::Seq(None) => Ok(Head::Primitive(Primitive::Seq(Some(arg)))),
             Primitive::DeepSeq(None) => Ok(Head::Primitive(Primitive::DeepSeq(Some(arg)))),
             Primitive::Seq(Some(first)) => {
@@ -101,6 +110,8 @@ impl<'a> Eval<'a> {
                 Ok(Head::Primitive(Primitive::Slice { start, length: arg }))
             }
             Primitive::Slice { start, length } => self.substring(start, length, arg, depth),
+            Primitive::Match(None) => Ok(Head::Primitive(Primitive::Match(Some(arg)))),
+            Primitive::Match(Some(pattern)) => self.match_string(pattern, arg, depth),
             Primitive::Split(None) => Ok(Head::Primitive(Primitive::Split(Some(arg)))),
             Primitive::Split(Some(pattern)) => self.split(pattern, arg, depth),
             Primitive::LessThan(None) => Ok(Head::Primitive(Primitive::LessThan(Some(arg)))),
@@ -153,6 +164,7 @@ impl<'a> Eval<'a> {
             Primitive::Derivation => Ok(Head::Recipe(arg)),
             Primitive::Map(None) => Ok(Head::Primitive(Primitive::Map(Some(arg)))),
             Primitive::Map(Some(function)) => self.map(function, arg, depth),
+            Primitive::GenericClosure => self.generic_closure(arg, depth),
             Primitive::GenList(None) => Ok(Head::Primitive(Primitive::GenList(Some(arg)))),
             Primitive::GenList(Some(function)) => self.gen_list(function, arg, depth),
             Primitive::ConcatMap(None) => Ok(Head::Primitive(Primitive::ConcatMap(Some(arg)))),
@@ -378,7 +390,7 @@ impl<'a> Eval<'a> {
         depth: usize,
         mode: Coercion,
     ) -> Result<()> {
-        if depth >= MAX_EVAL_DEPTH {
+        if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
         // Covers a scalar (including any decimal i64), separators and new thunks.
@@ -438,6 +450,23 @@ impl<'a> Eval<'a> {
                 ancestors.pop();
             }
             Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
+            #[cfg(feature = "verified-sources")]
+            Head::Path(literal) if mode == Coercion::Explicit => {
+                // toString preserves the lexical suffix, even for a symlink
+                // or missing file. The string grants no import authority.
+                self.charge(literal.target_len() + 128)?;
+                let root = self
+                    .imports
+                    .as_ref()
+                    .and_then(|i| i.archive_root())
+                    .ok_or(Error::Unsupported("path string coercion"))?;
+                let (_, path) = literal.target();
+                output.push_str(root);
+                if !path.is_empty() {
+                    output.push('/');
+                    output.push_str(&path);
+                }
+            }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),
             Head::Builtins => return Err(Error::Unsupported("builtins attribute set")),

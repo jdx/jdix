@@ -10,6 +10,11 @@ pub(super) struct Imports<'a> {
 }
 
 impl<'a> Imports<'a> {
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn archive_root(&self) -> Option<&str> {
+        self.bundle.archive_root()
+    }
+
     pub(super) fn new(bundle: &'a Bundle<'a>, globals: Env<'a>) -> Self {
         Self {
             bundle,

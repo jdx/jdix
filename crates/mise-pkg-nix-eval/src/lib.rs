@@ -36,6 +36,11 @@
 //! 24 nested delimiters, 32 unquoted dots along one nested path (including
 //! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
+//! `builtins.match` and `__match` match a whole string using ASCII literal
+//! bytes, escaped metacharacters, single-byte dots and greedy `*`, `+`, `?`
+//! on individual atoms. Captures cannot be nested or repeated. Patterns
+//! are limited to 1024 bytes and the matching table shares the work budget.
+//!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.
 //! `builtins.split` accepts nonempty literal delimiters, escaped ERE
@@ -47,6 +52,8 @@
 //! returns -1, 0 or 1 using Nix component order. The optional [CompatibilityTarget]
 //! enables version and pure environment queries. Other unsupported built-ins still fail closed.
 //! `abort` and `builtins.abort` return [Error::Abort] when demanded.
+//! `builtins.addErrorContext` preserves the primary error. Trace messages
+//! are not rendered, so the context expression remains unevaluated.
 //!
 //! `builtins.head` forces only the first element. `builtins.tail` returns the
 //! remaining elements without forcing any of them. Both require nonempty lists.
@@ -234,18 +241,38 @@ pub enum CompatibilityTarget {
 impl CompatibilityTarget {
     /// Evaluate an expression at the root of a caller-verified archive.
     /// Only relative path literals grant access to `import` and `builtins.readFile`.
+    /// Static absolute path literals can occur in unused expressions. Forcing
+    /// one returns [Error::InvalidSourcePath], even for a path inside the archive.
+    /// Explicit `toString` uses the logical `fetchTree` path for the complete
+    /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when
     /// imported via a link. The calling expression is separate from the tree.
     /// The expression and demanded files share 1 MiB, 128 files and the
     /// usual token and work budgets. Up to 256 lookup paths are cached.
+    ///
+    /// Each call starts one scoped worker with a 16 MiB stack and waits for
+    /// it to finish. Callers should bound concurrent calls. The evaluation
+    /// depth limit is 192. Failure to start the worker returns [Error::Limit].
     #[cfg(feature = "verified-sources")]
     pub fn evaluate_archive(
         self,
         expression: &str,
         source: &mise_pkg_store::source::LargeSource<'_>,
     ) -> Result<Value> {
-        let (bundle, expr) = bundle::Bundle::from_archive(expression, source)?;
-        eval::archive(&expr, &bundle, self)
+        // Parse, evaluate and drop the syntax tree on the same stack,
+        // independently of the embedding application's thread stack size.
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let (bundle, expr) = bundle::Bundle::from_archive(expression, source)?;
+                    eval::archive(&expr, &bundle, self)
+                })
+                .map_err(|_| Error::Limit)?;
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     /// Evaluate plain data with an explicit language target. [evaluate] and

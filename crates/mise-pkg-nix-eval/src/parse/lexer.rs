@@ -1,3 +1,4 @@
+use super::ParseState;
 use crate::{Error, Result};
 
 pub(super) struct Token<'a> {
@@ -12,6 +13,10 @@ fn component_byte(b: u8) -> bool {
 // Only called on whole tokens. Quoted text and // also can contain slashes.
 pub(super) fn relative_path(text: &str) -> bool {
     text.as_bytes().first().copied().is_some_and(component_byte) && text.contains('/')
+}
+
+pub(super) fn absolute_path(text: &str) -> bool {
+    text.starts_with('/') && text.as_bytes().get(1).is_some_and(|&b| component_byte(b))
 }
 
 // Look ahead through the first component before treating dots as selection,
@@ -29,7 +34,12 @@ fn starts_path(bytes: &[u8], offset: usize, scanned: &mut usize) -> bool {
             .is_some_and(|&b| component_byte(b) || b == b'$')
 }
 
-pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<Token<'_>>> {
+pub(super) fn tokenize<'a>(
+    source: &'a str,
+    bundle: bool,
+    state: &ParseState,
+) -> Result<Vec<Token<'a>>> {
+    let limit = state.remaining.get();
     let mut tokens = Vec::new();
     let mut rest = source;
     let mut scanned = 0;
@@ -43,7 +53,9 @@ pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<T
         let offset = source.len() - rest.len();
         let bytes = rest.as_bytes();
         let len = match bytes[0] {
-            _ if starts_path(bytes, offset, &mut scanned) => {
+            _ if starts_path(bytes, offset, &mut scanned)
+                || (state.archive && absolute_path(rest)) =>
+            {
                 if !bundle {
                     return Err(Error::Unsupported("paths"));
                 }
@@ -51,6 +63,13 @@ pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<T
                     .iter()
                     .take_while(|&&b| b == b'/' || component_byte(b))
                     .count();
+                if bytes[0] == b'/'
+                    && (len > crate::bundle::MAX_PATH
+                        || rest[..len].ends_with('/')
+                        || rest[..len].contains("//"))
+                {
+                    return Err(Error::InvalidSourcePath);
+                }
                 // Never split a dynamic path into a literal and another token.
                 if bytes.get(len) == Some(&b'$') {
                     return Err(Error::InvalidSourcePath);

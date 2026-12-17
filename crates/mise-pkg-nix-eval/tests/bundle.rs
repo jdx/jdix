@@ -508,3 +508,9 @@ fn shared_recipes_demand_explicit_output_names_but_leave_other_fields_lazy() {
         assert_eq!(plan(&named(&bad)), Err(Error::Throw("output".into())));
     }
 }
+
+#[test]
+fn package_plans_keep_the_normal_evaluation_depth_limit() {
+    let name = r#"let f = n: if n == 0 then "name" else f (n - 1); in f 64"#;
+    assert_eq!(plan(&named(name)), Err(Error::Limit));
+}
