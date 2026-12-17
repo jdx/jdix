@@ -395,12 +395,24 @@ impl Fixed {
             let narinfo = format!("{}.narinfo", &self.out[..32]);
             // A fixed output has no references, not even to itself. Check the
             // signed root metadata before any archive is requested. Refusing
-            // any other narinfo stops the walk at the first dependency.
-            let mut root_only = |key: &str| {
-                if key.ends_with(".narinfo") && key != narinfo {
-                    return Err(io::Error::other("fixed output has references"));
+            // any other narinfo stops the walk at the first dependency. The
+            // installer resolves the root again, so it gets the exact bytes
+            // checked here, never a second response.
+            let mut root_info: Option<Vec<u8>> = None;
+            let mut root_only = |key: &str| -> io::Result<Box<dyn Read + '_>> {
+                if key != narinfo {
+                    if key.ends_with(".narinfo") {
+                        return Err(io::Error::other("fixed output has references"));
+                    }
+                    return fetch(key);
                 }
-                fetch(key)
+                if root_info.is_none() {
+                    // The client reads at most 64 KiB of a narinfo.
+                    let mut bytes = Vec::new();
+                    fetch(key)?.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+                    root_info = Some(bytes);
+                }
+                Ok(Box::new(io::Cursor::new(root_info.clone().unwrap())))
             };
             let resolved = match client.resolve(&store_path, &mut root_only) {
                 Err(mise_pkg_store::Error::Fetch { key, source })

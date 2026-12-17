@@ -918,6 +918,36 @@ fn the_binary_cache_is_consulted_before_any_download() {
         assert_eq!(s.builds.read_dir().unwrap().count(), 0);
     }
 
+    // The installer sees the exact root metadata that was checked: a cache
+    // that would answer a second request with a self-reference gets one.
+    let s = scratch();
+    let clean = Cache::new(&path, file_nar(data, false));
+    let changed = Cache::with_references(&path, file_nar(data, false), &[path.as_str()]);
+    let narinfos = RefCell::new(0);
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| upstream.get(url)).with_binary_cache(
+                &clean.client,
+                |key: &str| {
+                    if !key.ends_with(".narinfo") {
+                        return clean.get(key);
+                    }
+                    *narinfos.borrow_mut() += 1;
+                    if *narinfos.borrow() == 1 {
+                        clean.get(key)
+                    } else {
+                        changed.get(key)
+                    }
+                },
+            ),
+        )
+        .unwrap();
+    assert_eq!(*narinfos.borrow(), 1);
+    assert!(output.object.references.is_empty());
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
     // A validly signed object whose contents do not match the hash fails.
     let s = scratch();
     let wrong = Cache::new(&path, file_nar(b"signed but wrong", false));
