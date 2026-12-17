@@ -12,6 +12,7 @@ impl<'a> Eval<'a> {
         let mut name = None;
         let mut literal = None;
         let mut filter = None;
+        let mut plain_file = false;
         for (key, id) in args.iter() {
             self.charge(64 + key.len())?;
             match key.as_ref() {
@@ -26,6 +27,18 @@ impl<'a> Eval<'a> {
                 "path" => {
                     let path = match self.force(*id, depth)? {
                         Head::Path(path) => path,
+                        // LLVM patch lists in nixpkgs construct names with
+                        // toString and interpolation. Accept only an exact
+                        // file identity in the authenticated closure. Never
+                        // issue a path value or import/read authority for it.
+                        Head::String(text) if self.identities.records.is_some() => {
+                            self.charge(128 + text.len())?;
+                            let (tree, path) = self
+                                .archive_tree_of(&text)
+                                .ok_or(Error::InvalidSourcePath)?;
+                            plain_file = true;
+                            crate::bundle::SourcePath::archive_entry(tree, path)?.into()
+                        }
                         value => self
                             .archive_string_path(value, depth)?
                             .ok_or(Error::Type("archive path for builtins.path"))?,
@@ -60,7 +73,7 @@ impl<'a> Eval<'a> {
         let name = name
             .as_deref()
             .unwrap_or_else(|| basename.rsplit('/').next().unwrap());
-        let charge = |bytes| {
+        let mut charge = |bytes| {
             self.charge(bytes + 32)
                 .map_err(|_| ErrorKind::QuotaExceeded.into())
         };
@@ -79,6 +92,17 @@ impl<'a> Eval<'a> {
                 _ => Error::InvalidSourcePath,
             }
         };
+        if plain_file {
+            if filter.is_some() {
+                return Err(Error::Unsupported("filter on a plain path string"));
+            }
+            let (resolved, entry) = source
+                .resolve_metered(&path, false, &mut charge)
+                .map_err(source_error)?;
+            if resolved != path || !matches!(entry, Entry::Regular { .. }) {
+                return Err(Error::InvalidSourcePath);
+            }
+        }
         let copied = if let Some(filter) = filter {
             let (resolved, entry) = source
                 .resolve_metered(&path, true, charge)

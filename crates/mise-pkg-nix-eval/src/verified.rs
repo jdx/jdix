@@ -136,6 +136,9 @@ impl FlakeClosure {
 /// only `outPath` and `narHash`, like a `path:` flake without
 /// modification time. `import`, `builtins.readFile`, `pathExists` and
 /// `readDir` accept an input, its `outPath` or a string below it.
+/// `builtins.path` can also compute the store identity of a regular file
+/// from its exact logical path in a verified archive. Such plain strings
+/// support no filters, links, directory copies, reads or imports.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
 /// except for work. Planning the entire closure allows 288 times the usual
