@@ -45,11 +45,53 @@ impl<'a> Eval<'a> {
                 let (tree, path) = literal.target();
                 self.module(tree, &path)?
             }
+            #[cfg(feature = "verified-sources")]
+            Head::Set(fields) if self.archive_source().is_some() => {
+                self.import_input(&fields, depth + 1)?
+            }
             Head::Raw(tree, _) => self.module(tree, "")?,
             Head::RawPath(tree, path) => self.module(tree, &path)?,
             _ => return Err(Error::Unsupported("import requires a relative path value")),
         };
         self.force(id, depth + 1)
+    }
+
+    #[cfg(feature = "verified-sources")]
+    fn import_input(&mut self, fields: &super::Fields<'a>, depth: usize) -> Result<Id> {
+        use crate::bundle::ROOT_TREE;
+        // Nix gives a custom coercion hook precedence over outPath. Don't
+        // silently skip one or use its string result as a path.
+        if self.lookup(fields, "__toString")?.is_some() {
+            return Err(Error::Unsupported("custom import coercion"));
+        }
+        let id = self
+            .lookup(fields, "outPath")?
+            .ok_or(Error::Unsupported("import requires a relative path value"))?;
+        let authenticated = match self.force(id, depth)? {
+            Head::Path(literal) => {
+                self.charge(128 + literal.target_len())?;
+                let (tree, path) = literal.target();
+                tree == ROOT_TREE && path.is_empty()
+            }
+            Head::ContextString(text, context) => {
+                self.charge(128 + text.len())?;
+                let root = self
+                    .imports
+                    .as_ref()
+                    .and_then(Imports::archive_root)
+                    .ok_or(Error::InvalidSourcePath)?;
+                text.as_ref() == root
+                    && context.len() == 1
+                    && context.get(root).is_some_and(|deps| deps.archive_root_copy)
+            }
+            _ => false,
+        };
+        if !authenticated {
+            return Err(Error::Unsupported("unverified archive input outPath"));
+        }
+        // Never interpret the rendered text. Load only the already
+        // verified root through the ordinary confined module cache.
+        self.module(ROOT_TREE, "")
     }
 
     pub(super) fn read_file(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {

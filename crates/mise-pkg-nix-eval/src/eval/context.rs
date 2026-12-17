@@ -10,6 +10,11 @@ pub(super) type Context = BTreeMap<Rc<str>, Dependencies>;
 #[derive(Default)]
 pub(super) struct Dependencies {
     pub path: bool,
+    // Provenance of a copy of the typed root path, separate from Nix's
+    // public path flag. Neither getContext nor merge_context carries it
+    // across to a reconstructed string.
+    #[cfg(feature = "verified-sources")]
+    pub archive_root_copy: bool,
     pub all_outputs: bool,
     pub outputs: BTreeSet<Rc<str>>,
 }

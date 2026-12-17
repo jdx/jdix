@@ -194,6 +194,7 @@ impl<'a> Eval<'a> {
                     return Err(Error::InvalidSourcePath);
                 }
                 let source = self.archive_source().ok_or(Error::InvalidSourcePath)?;
+                let root_copy = path.is_empty();
                 let copied = source
                     .copied_path_metered(&path, |bytes| {
                         self.charge(bytes + 32)
@@ -205,7 +206,9 @@ impl<'a> Eval<'a> {
                         _ => Error::InvalidSourcePath,
                     })?;
                 output.text.push_str(&copied);
-                output.context.entry(copied.into()).or_default().path = true;
+                let deps = output.context.entry(copied.into()).or_default();
+                deps.path = true;
+                deps.archive_root_copy = root_copy;
             }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),
