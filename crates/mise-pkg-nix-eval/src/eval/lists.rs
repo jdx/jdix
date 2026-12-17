@@ -4,7 +4,7 @@ use crate::{Error, Result};
 use std::rc::Rc;
 
 impl<'a> Eval<'a> {
-    // Both ++ and concatLists preserve the identities of the element thunks.
+    // All concatenation operations preserve the identities of the element thunks.
     // Charge for every copy, including repeated references to the same list.
     fn append_list(&mut self, ids: &mut Vec<Id>, items: &[Id]) -> Result<()> {
         self.charge(size_of_val(items))?;
@@ -44,6 +44,59 @@ impl<'a> Eval<'a> {
         Ok(Head::List(Rc::new(ids)))
     }
 
+    fn list_function(
+        &mut self,
+        function: Id,
+        depth: usize,
+        expected: &'static str,
+    ) -> Result<Head<'a>> {
+        match self.force(function, depth)? {
+            func @ (Head::Closure(..) | Head::Primitive(_)) => Ok(func),
+            Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
+                Err(Error::Unsupported("callable attribute sets"))
+            }
+            _ => Err(Error::Type(expected)),
+        }
+    }
+
+    pub(super) fn gen_list(&mut self, function: Id, length: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::Int(count) = self.force(length, depth)? else {
+            return Err(Error::Type("integer length for genList"));
+        };
+        if count < 0 {
+            return Err(Error::Type("non-negative length for genList"));
+        }
+        // Even a zero length demands a function, but no application.
+        self.list_function(function, depth, "function argument to genList")?;
+        // The caller controls the length. Pay for both thunks per item
+        // before reserving any space, including on narrower hosts.
+        let len = usize::try_from(count).map_err(|_| Error::Limit)?;
+        self.charge(len.checked_mul(2 * 128).ok_or(Error::Limit)?)?;
+        let mut items = Vec::with_capacity(len);
+        for i in 0..count {
+            let argument = self.push(Thunk::Done(Head::Int(i)));
+            items.push(self.push(Thunk::Mapped { function, argument }));
+        }
+        Ok(Head::List(Rc::new(items)))
+    }
+
+    pub(super) fn concat_map(&mut self, function: Id, list: Id, depth: usize) -> Result<Head<'a>> {
+        // concatMap checks the callback first, even for an empty input.
+        let func = self.list_function(function, depth, "function argument to concatMap")?;
+        let Head::List(items) = self.force(list, depth)? else {
+            return Err(Error::Type("list argument to concatMap"));
+        };
+        let mut ids = Vec::new();
+        for &arg in items.iter() {
+            self.charge(128)?;
+            let Head::List(part) = self.apply(func.clone(), arg, depth + 1)? else {
+                return Err(Error::Type("list result from concatMap callback"));
+            };
+            self.append_list(&mut ids, &part)?;
+        }
+        Ok(Head::List(Rc::new(ids)))
+    }
+
     pub(super) fn map(&mut self, function: Id, list: Id, depth: usize) -> Result<Head<'a>> {
         let Head::List(items) = self.force(list, depth)? else {
             return Err(Error::Type("list argument to map"));
@@ -53,13 +106,7 @@ impl<'a> Eval<'a> {
         if items.is_empty() {
             return Ok(Head::List(items));
         }
-        match self.force(function, depth)? {
-            Head::Closure(..) | Head::Primitive(_) => {}
-            Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
-                return Err(Error::Unsupported("callable attribute sets"));
-            }
-            _ => return Err(Error::Type("function argument to map")),
-        }
+        self.list_function(function, depth, "function argument to map")?;
         self.charge(128 * items.len())?;
         let mapped = items
             .iter()
