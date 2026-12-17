@@ -328,6 +328,7 @@ fn closure() -> FlakeClosure {
         drv_path: ROOT_DRV.into(),
         derivations,
         sources: [BUILDER, BOOT].map(String::from).into(),
+        generated_sources: BTreeMap::new(),
     }
 }
 

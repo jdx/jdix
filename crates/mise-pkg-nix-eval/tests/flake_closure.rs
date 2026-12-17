@@ -93,6 +93,35 @@ fn names(closure: &FlakeClosure) -> Vec<&str> {
     names
 }
 
+#[test]
+fn closure_exports_only_referenced_filtered_nars() {
+    let flake = r#"{
+      outputs = { self }: let
+        copy = name: builtins.path {
+          path = self.outPath;
+          inherit name;
+          filter = p: t: t == "regular" && builtins.baseNameOf p == "keep";
+        };
+      in { packages.x86_64-linux.default = builtins.seq (copy "unused") (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = copy "source";
+      }); };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[("flake.nix", flake), ("keep", "one"), ("drop", "two")]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let expected = archive(&[("keep", "one")]);
+    let path = LargeSource::verify(&expected.nar, &expected.hash)
+        .unwrap()
+        .source_path()
+        .unwrap();
+    assert_eq!(result.sources, [path.clone()].into());
+    assert_eq!(result.generated_sources, [(path, expected.nar)].into());
+}
+
 const ROOT: &str = include_str!("fixtures/flake-closure/app/flake.nix");
 
 fn root_lock(pkgs: &Archive) -> String {

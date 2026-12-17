@@ -70,6 +70,9 @@ pub struct FlakeClosure {
     /// Every source store path an input derivation references, such as
     /// copied files, `builtins.toFile` text and whole flake inputs.
     pub sources: BTreeSet<String>,
+    /// Canonical NAR bytes for filtered `builtins.path` outputs referenced
+    /// by this closure, keyed by their full logical source store path.
+    pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
 impl FlakeClosure {
@@ -219,6 +222,7 @@ pub fn installable_closure(
             .map(|(path, (outputs, json))| (path, ClosureDerivation { outputs, json }))
             .collect(),
         sources: found.sources,
+        generated_sources: found.generated_sources,
     })
 }
 

@@ -339,8 +339,9 @@ impl CompatibilityTarget {
     /// `builtins.toFile` calculates a logical path for text with plain source
     /// references. It never writes a file or authorizes reads from the store.
     /// `builtins.path` computes a recursive source identity for an archive
-    /// path, optionally with a new name. Filters, hash assertions and flat
-    /// copies are unsupported. Its result cannot be used to open a file.
+    /// path, optionally with a new name or a predicate over child paths and
+    /// types. Hash assertions and flat copies are unsupported. Its result
+    /// cannot be used to open a file.
     /// Direct `import <nix/fetchurl.nix>` uses a native metadata helper for
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
