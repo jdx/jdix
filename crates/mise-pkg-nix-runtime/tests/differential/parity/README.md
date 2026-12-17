@@ -121,7 +121,8 @@ attribute that refers to it. The attribute can hold exactly one output path
 (`nativeBuildInputs[3]`). Structured attributes are paired through
 `structuredAttrs`. An input the native side also has is skipped. If the
 native parent holds that input in an attribute, its output map must also
-equal Nix's; the parent's own evaluation already reports it. The report
+equal Nix's; the parent's own evaluation already reports it. An input held
+in several attributes is followed through each of them. The report
 names the deepest diverging derivation on the first diverging branch, with
 the attribute chain that leads to it. It also lists that derivation's
 field-by-field differences: outputs, input derivations and sources, system,

@@ -298,11 +298,11 @@ impl Walk<'_> {
                     continue;
                 }
                 match self.pair(&info, nix, node, &child) {
-                    Some(next) => {
+                    next if !next.is_empty() => {
                         self.visited.insert(child);
-                        children.push(next);
+                        children.extend(next);
                     }
-                    None => {
+                    _ => {
                         // Reached only through text, such as a builder path.
                         // Show native inputs with the same name for reference.
                         let name = |p: &str| bare(p).split_once('-').map(|(_, n)| n.to_owned());
@@ -338,8 +338,13 @@ impl Walk<'_> {
     /// Nix value is exactly one of the input's output paths, or the same
     /// position in a list of derivations. References embedded in longer
     /// strings (for example a builder path) cannot be followed natively.
-    fn pair(&self, info: &Info, nix: &Json, parent: &Node, child: &str) -> Option<Node> {
-        let env = nix["env"].as_object()?;
+    /// Every native selector that holds `child`. Each is walked, so one that
+    /// matches cannot hide another whose outputs differ.
+    fn pair(&self, info: &Info, nix: &Json, parent: &Node, child: &str) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        let Some(env) = nix["env"].as_object() else {
+            return nodes;
+        };
         // Structured attributes keep values, including lists, as JSON.
         let empty = Map::new();
         let structured = nix["structuredAttrs"].as_object().unwrap_or(&empty);
@@ -381,13 +386,13 @@ impl Walk<'_> {
                 Some(native::Kind::List(_)) => format!("{}.{key}[{index}]", parent.address),
                 _ => format!("{}.{key}", parent.address),
             };
-            return Some(Node {
+            nodes.push(Node {
                 address,
                 selector,
                 nix_drv: child.to_owned(),
             });
         }
-        None
+        nodes
     }
 }
 
@@ -566,12 +571,12 @@ mod tests {
         a = mk "a" { };
         b = mk "b" { dep = a; };
         # The same .drv as a with another output path, as an inconsistent
-        # evaluator could produce. It sorts before nativeBuildInputs.
+        # evaluator could produce. It sorts after nativeBuildInputs.
         alias = a // { all = [ (a // { outPath = "/nix/store/00000000000000000000000000000000-a-alias"; }) ]; };
       in {
         inherit a b;
         root = mk "root" {
-          aaa = alias; stdenv = b; nativeBuildInputs = [ a b ]; flags = [ [ ] "x" [ ] "y" ];
+          zzz = alias; stdenv = b; nativeBuildInputs = [ a b ]; flags = [ [ ] "x" [ ] "y" ];
         };
       }"#;
     const NIXPKGS_FLAKE: &str =
@@ -747,8 +752,8 @@ mod tests {
             "{report:#}"
         );
 
-        // Two attributes share a's .drv but disagree on outputs. The walk
-        // follows the one whose outputs differ from Nix's.
+        // Two attributes share a's .drv but disagree on outputs. The one
+        // that matches sorts first; the walk still follows the other.
         let root = native.package("default", false).unwrap();
         let derivations = BTreeMap::from([
             (
@@ -760,7 +765,7 @@ mod tests {
                 drv(
                     "root",
                     &[&a.drv_path],
-                    json!({ "name": "root", "aaa": a_out }),
+                    json!({ "name": "root", "nativeBuildInputs": format!("{a_out} {}", fake("b")), "zzz": a_out }),
                     &fake("root"),
                 ),
             ),
@@ -776,7 +781,7 @@ mod tests {
         let report = verdict(&native, &closure, "default", false, Ok(root)).unwrap();
         let divergence = &report["divergence"];
         assert_eq!(divergence["nix_drv"], a.drv_path.as_str(), "{report:#}");
-        let step = format!("packages.x86_64-linux.default.aaa ({})", a.drv_path);
+        let step = format!("packages.x86_64-linux.default.zzz ({})", a.drv_path);
         assert_eq!(divergence["chain"][1], step.as_str());
     }
 }
