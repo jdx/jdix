@@ -136,6 +136,20 @@ new manifest digest to restart the sweep without `--after`.
 
 ## Compare pinned releases for updates
 
+To locate archived releases for reviewed nixpkgs revisions, pass their full
+hashes to the release locator. The locator starts with the official current
+channel and searches the requested release series in the public archive.
+
+```sh
+python3 -B -m catalog.discovery.release_locations "$reviewed_revision" \
+  --series 27.05 --pages 4 > "$release_locations"
+```
+
+Omit `--series` to search the current release series. The result reports
+unresolved revisions and any series whose page or revision budget ran out.
+Use the located release names with `collect init` to verify their checksums,
+Git commit and Hydra evaluation before collecting candidate jobs.
+
 Use the exact approved rows and independently pinned manifests for the old
 approved releases and the newer channel. Pass `--previous` for each snapshot
 needed to reproduce the approved pins, including disjoint snapshots of one
