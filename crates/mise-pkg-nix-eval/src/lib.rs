@@ -91,7 +91,9 @@
 //! to use a helper of the same name.
 //! Explicit `toString` accepts plain values and sets
 //! with `__toString` or `outPath`.
-//! Interpolation requires strings. A computed null name omits the field in a
+//! Interpolation requires strings. Verified archive evaluation also accepts
+//! sets whose `__toString` or `outPath` resolves to a string.
+//! A computed null name omits the field in a
 //! definition. A pattern alias retains the original set without filling in defaults.
 //! Only static names introduce variables in a recursive set.
 //! A `with` expression consults sets lazily after lexical lookup. Opening

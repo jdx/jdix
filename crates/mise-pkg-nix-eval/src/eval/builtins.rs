@@ -87,7 +87,7 @@ pub(super) enum Primitive {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Coercion {
+pub(super) enum Coercion {
     Explicit,
     StringOnly,
 }
@@ -456,7 +456,7 @@ impl<'a> Eval<'a> {
     }
 
     // Append directly into one bounded buffer, even for deeply nested lists.
-    fn stringify(
+    pub(super) fn stringify(
         &mut self,
         value: Head<'a>,
         output: &mut String,
