@@ -97,7 +97,7 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
         json!("/nix/store/55555555555555555555555555555555-seed");
     let graph = plan(&deferred, ROOT, &inputs).unwrap();
     let error = graph
-        .run(&mut BuildCache::default(), |plan: StorePlan| {
+        .run(&mut BuildCache::default(), None, |plan: StorePlan| {
             fs::create_dir(&plan.directory)?;
             fs::write(plan.output_path(), "")?;
             crate::output::canonicalize(&plan.output_path(), 0)?;
@@ -215,7 +215,7 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
         Ok(plan.finish(nar_sha256, references))
     };
     let graph = plan(&inputs);
-    let first = graph.run(&mut cache, &mut execute).unwrap();
+    let first = graph.run(&mut cache, None, &mut execute).unwrap();
     assert_eq!(
         first
             .runtime_closure
@@ -224,7 +224,9 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
             .collect::<Vec<_>>(),
         ["/nix/store/88888888888888888888888888888888-root", TOOL]
     );
-    let second = graph.run(&mut cache, |_| panic!("cache miss")).unwrap();
+    let second = graph
+        .run(&mut cache, None, |_| panic!("cache miss"))
+        .unwrap();
     assert_eq!(first.recipe_id, second.recipe_id);
     // A copy with the same NAR hash keeps the recipe ID but can look
     // different to a builder. Every node mounts the tool, so each one builds
@@ -234,12 +236,12 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
     fs::write(copy.join("bin/sh"), b"not executed").unwrap();
     let mut moved = inputs.clone();
     moved.objects[0].path = copy;
-    let elsewhere = plan(&moved).run(&mut cache, &mut execute).unwrap();
+    let elsewhere = plan(&moved).run(&mut cache, None, &mut execute).unwrap();
     assert_eq!(elsewhere.recipe_id, first.recipe_id);
     assert_ne!(elsewhere.object.path, first.object.path);
     assert_eq!(builds.read_dir().unwrap().count(), 8);
     inputs.objects[0].nar_hash = nix32(&[1; 32]);
-    let changed = plan(&inputs).run(&mut cache, execute).unwrap();
+    let changed = plan(&inputs).run(&mut cache, None, execute).unwrap();
     assert_ne!(changed.recipe_id, first.recipe_id);
     assert_eq!(calls.len(), 12);
     assert_eq!(calls[0].0, "seed");
@@ -247,7 +249,7 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
     fs::write(&calls[0].1, "tampered").unwrap();
     fs::set_permissions(&calls[0].1, fs::Permissions::from_mode(0o444)).unwrap();
     assert!(matches!(
-        graph.run(&mut cache, |_| panic!("cache miss")),
+        graph.run(&mut cache, None, |_| panic!("cache miss")),
         Err(BuildError::Output(path)) if path == calls[0].1
     ));
 }

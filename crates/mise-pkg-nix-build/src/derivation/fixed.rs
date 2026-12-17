@@ -1,0 +1,729 @@
+//! Fixed-output derivations realized natively, without running a builder or
+//! giving any sandbox network access. The output is pinned by its hash, so
+//! any procedure that reproduces the pinned bytes is a valid realization.
+
+use super::store::{LocalObject, Pool, StoreOutput, nix32, remove_tree};
+use super::{Inputs, STORE, check_name};
+use crate::output::{DigestWriter, nar_digest};
+use crate::{BuildError, Input};
+use BuildError::{Invalid, Unsupported};
+use base64::prelude::*;
+use mise_pkg_store::Client;
+use mise_pkg_store::derivation::FixedHash;
+use mise_pkg_store::identity::FixedOutput;
+use mise_pkg_store::source::{LargeSource, TarballLimits, nar_from_tarball};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256, Sha512};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
+/// Largest flat or single-file download.
+const MAX_FILE: u64 = 1 << 30;
+/// Largest mirrors list read from a bound object.
+const MAX_MIRRORS: u64 = 1 << 20;
+
+type Transport<'a> = Box<dyn FnMut(&str) -> io::Result<Box<dyn Read + 'a>> + 'a>;
+
+fn boxed<'a, R: Read + 'a>(mut fetch: impl FnMut(&str) -> io::Result<R> + 'a) -> Transport<'a> {
+    Box::new(move |key| fetch(key).map(|r| Box::new(r) as Box<dyn Read + 'a>))
+}
+
+/// Network access for fixed-output derivations. The library never opens a
+/// connection itself and never gives a builder network access.
+///
+/// Each fixed output is looked up in the binary cache first, if one is set.
+/// On a miss, a supported fetcher is realized natively by downloading through
+/// `upstream`, and the result is checked against the pinned hash before it
+/// becomes a [LocalObject].
+pub struct Fetcher<'a> {
+    upstream: Transport<'a>,
+    cache: Option<(&'a Client, Transport<'a>)>,
+}
+
+impl<'a> Fetcher<'a> {
+    /// `upstream` receives an HTTPS URL from the derivation and returns the
+    /// response body. Return an error for any unsuccessful response. Set
+    /// timeouts, send no credentials and restrict redirects.
+    pub fn new<R: Read + 'a>(upstream: impl FnMut(&str) -> io::Result<R> + 'a) -> Self {
+        Self {
+            upstream: boxed(upstream),
+            cache: None,
+        }
+    }
+
+    /// Look up every fixed output in a binary cache before downloading it.
+    /// `fetch` receives relative cache keys, as for [Client::install]. Return
+    /// [io::ErrorKind::NotFound] for a missing `.narinfo`, which falls back
+    /// to the upstream download. Any other failure stops the build.
+    pub fn with_binary_cache<R: Read + 'a>(
+        mut self,
+        client: &'a Client,
+        fetch: impl FnMut(&str) -> io::Result<R> + 'a,
+    ) -> Self {
+        self.cache = Some((client, boxed(fetch)));
+        self
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Json {
+    version: u32,
+    name: String,
+    #[allow(dead_code)]
+    system: String,
+    #[allow(dead_code)]
+    builder: String,
+    #[allow(dead_code)]
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    inputs: Inputs,
+    outputs: BTreeMap<String, JsonOutput>,
+    #[serde(default)]
+    structured_attrs: Option<Map<String, Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonOutput {
+    hash: String,
+    method: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Flat,
+    Nar,
+}
+
+#[derive(Clone, Copy)]
+enum Hash {
+    Sha256([u8; 32]),
+    Sha512([u8; 64]),
+}
+
+impl Hash {
+    fn sri(&self) -> String {
+        match self {
+            Hash::Sha256(h) => format!("sha256-{}", BASE64_STANDARD.encode(h)),
+            Hash::Sha512(h) => format!("sha512-{}", BASE64_STANDARD.encode(h)),
+        }
+    }
+}
+
+/// What the fetcher's builder would do with the download.
+enum Kind {
+    /// The download is the output, a regular file.
+    File { executable: bool },
+    /// fetchzip: unpack a tarball and strip its lone top-level directory.
+    Unpack,
+}
+
+struct Recipe {
+    urls: Vec<String>,
+    /// Base name of the bound mirrors list, needed for `mirror://` URLs.
+    mirrors: Option<String>,
+    kind: Kind,
+}
+
+/// A fixed-output derivation in a graph.
+pub(super) struct Fixed {
+    drv: String,
+    /// Output base name, `<hash>-<name>`.
+    pub(super) out: String,
+    method: Method,
+    hash: Hash,
+    /// Direct inputs. Only a mirrors list is ever read.
+    pub(super) inputs: BTreeSet<Input>,
+    /// The reason it cannot be realized natively. A cache hit still works.
+    recipe: Result<Recipe, String>,
+}
+
+pub(super) fn is_fixed(value: &Value) -> bool {
+    value["outputs"]
+        .as_object()
+        .is_some_and(|outputs| outputs.values().any(|o| o.get("hash").is_some()))
+}
+
+fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
+    BASE64_STANDARD.decode(text).ok()?.try_into().ok()
+}
+
+impl Fixed {
+    pub(super) fn parse(drv: &str, value: Value) -> Result<Self, BuildError> {
+        check_name(drv)?;
+        let json: Json = serde_json::from_value(value)?;
+        if !drv.ends_with(".drv") || json.version != 4 {
+            return Err(Unsupported("expected v4 .drv".into()));
+        }
+        let unsupported =
+            |reason: &str| Unsupported(format!("fixed-output derivation {drv}: {reason}"));
+        let output = json
+            .outputs
+            .get("out")
+            .filter(|_| json.outputs.len() == 1)
+            .ok_or_else(|| unsupported("expected one output named out"))?;
+        let method = match output.method.as_str() {
+            "flat" => Method::Flat,
+            "nar" => Method::Nar,
+            other => return Err(unsupported(&format!("output method {other}"))),
+        };
+        let (algo, digest) = output
+            .hash
+            .split_once('-')
+            .ok_or_else(|| Invalid(format!("{drv}: expected an SRI output hash")))?;
+        let bad = || Invalid(format!("{drv}: bad output hash {}", output.hash));
+        let (hash, fixed) = match algo {
+            "sha256" => {
+                let h = decode(digest).ok_or_else(bad)?;
+                let fixed = match method {
+                    Method::Flat => FixedHash::Flat(h),
+                    Method::Nar => FixedHash::Nar(h),
+                };
+                (Hash::Sha256(h), fixed)
+            }
+            "sha512" => {
+                let h = decode(digest).ok_or_else(bad)?;
+                let fixed = match method {
+                    Method::Flat => FixedHash::FlatSha512(h),
+                    Method::Nar => FixedHash::NarSha512(h),
+                };
+                (Hash::Sha512(h), fixed)
+            }
+            other => return Err(unsupported(&format!("{other} output hash"))),
+        };
+        let path = FixedOutput::from_hash(&json.name, fixed)
+            .map_err(|_| Invalid(format!("{drv}: invalid output name {}", json.name)))?
+            .path;
+        if json.env.get("out") != Some(&path) {
+            return Err(Invalid(format!("{drv}: out does not match {path}")));
+        }
+        let out = path[STORE.len()..].to_owned();
+        let inputs = json.inputs.required()?;
+        let recipe = match &json.structured_attrs {
+            Some(attrs) => recipe(attrs, method, hash, &inputs),
+            None => Err("unsupported fetcher without structured fetchurl attributes".into()),
+        };
+        Ok(Self {
+            drv: drv.into(),
+            out,
+            method,
+            hash,
+            inputs,
+            recipe,
+        })
+    }
+
+    /// The input this realization reads, if any.
+    pub(super) fn mirrors(&self) -> Option<Input> {
+        let recipe = self.recipe.as_ref().ok()?;
+        recipe.mirrors.clone().map(Input::Source)
+    }
+
+    fn store_path(&self) -> String {
+        format!("{STORE}{}", self.out)
+    }
+
+    /// Reuse a receipt, or reserve a directory under `builds` and fill it
+    /// from the binary cache or by a native download.
+    pub(super) fn realize(
+        &self,
+        builds: &Path,
+        pool: &Pool,
+        fetcher: Option<&mut Fetcher<'_>>,
+        receipts: &mut BTreeMap<PathBuf, LocalObject>,
+    ) -> Result<StoreOutput, BuildError> {
+        let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            POLICY,
+            self.store_path(),
+        ))?));
+        let directory = builds.join(&id);
+        let object = if let Some(object) = receipts.get(&directory) {
+            if nix32(&nar_digest::<Sha256>(&object.path)?.into()) != object.nar_hash {
+                return Err(BuildError::Output(object.path.clone()));
+            }
+            object.clone()
+        } else {
+            let fetcher = fetcher.ok_or_else(|| {
+                Unsupported(format!(
+                    "fixed-output derivation {} needs a Fetcher",
+                    self.drv
+                ))
+            })?;
+            reserve(&directory)?;
+            let object = self.fill(&directory, pool, fetcher).inspect_err(|_| {
+                // Only clean a reservation this invocation created.
+                let _ = remove_tree(&directory);
+            })?;
+            receipts.insert(directory, object.clone());
+            object
+        };
+        Ok(StoreOutput {
+            runtime_closure: vec![object.clone()],
+            object,
+            recipe_id: id,
+        })
+    }
+
+    fn fill(
+        &self,
+        directory: &Path,
+        pool: &Pool,
+        fetcher: &mut Fetcher<'_>,
+    ) -> Result<LocalObject, BuildError> {
+        if let Some((client, fetch)) = &mut fetcher.cache
+            && let Some(object) = self.substitute(client, fetch, directory)?
+        {
+            return Ok(object);
+        }
+        let recipe = self.recipe.as_ref().map_err(|reason| {
+            Unsupported(format!("fixed-output derivation {}: {reason}", self.drv))
+        })?;
+        let mirrors = match &recipe.mirrors {
+            Some(name) => mirror_list(pool, name)?,
+            None => BTreeMap::new(),
+        };
+        let mut urls = Vec::new();
+        for url in &recipe.urls {
+            match url.strip_prefix("mirror://") {
+                Some(rest) => {
+                    let (site, file) = rest
+                        .split_once('/')
+                        .filter(|(site, file)| !site.is_empty() && !file.is_empty())
+                        .ok_or_else(|| Invalid(format!("{}: bad URL {url}", self.drv)))?;
+                    // Like fetchurl, skip an unknown site.
+                    for base in mirrors.get(site).into_iter().flatten() {
+                        urls.push(format!("{base}{file}"));
+                    }
+                }
+                None => urls.push(url.clone()),
+            }
+        }
+        // Only HTTPS goes to the transport, never plain HTTP, FTP or a file.
+        urls.retain(|url| url.starts_with("https://"));
+        for url in &urls {
+            let authority = url["https://".len()..]
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default();
+            if authority.is_empty()
+                || authority.contains('@')
+                || url
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(Invalid(format!("{}: unsupported URL {url:?}", self.drv)));
+            }
+        }
+        let mut failure = None;
+        for url in urls {
+            // A transport failure tries the next URL, as fetchurl does. Once
+            // a response is accepted, any failure is final.
+            match (fetcher.upstream)(&url) {
+                Ok(body) => return self.download(body, &recipe.kind, directory),
+                Err(source) => failure = Some(BuildError::Fetch { url, source }),
+            }
+        }
+        Err(failure.unwrap_or_else(|| self.failed("no HTTPS URL to download")))
+    }
+
+    fn failed(&self, reason: &str) -> BuildError {
+        BuildError::Fixed {
+            drv: self.drv.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    fn mismatch(&self) -> BuildError {
+        self.failed(&format!("hash mismatch, expected {}", self.hash.sri()))
+    }
+
+    /// Install a signed cache object. A missing narinfo for this path is a
+    /// miss. Every other failure, including a hash mismatch, is final.
+    fn substitute(
+        &self,
+        client: &Client,
+        fetch: &mut Transport<'_>,
+        directory: &Path,
+    ) -> Result<Option<LocalObject>, BuildError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let store_path = self.store_path();
+            let narinfo = format!("{}.narinfo", &self.out[..32]);
+            let installed = match client.install(&store_path, directory, &mut *fetch) {
+                Err(mise_pkg_store::Error::Fetch { key, source })
+                    if key == narinfo && source.kind() == io::ErrorKind::NotFound =>
+                {
+                    return Ok(None);
+                }
+                result => result?,
+            };
+            let [item] = installed.as_slice() else {
+                return Err(self.failed("cached output has references"));
+            };
+            if !item.object.references.is_empty() {
+                return Err(self.failed("cached output has references"));
+            }
+            // mise-pkg-store keeps a file object below its directory.
+            let file = item.path.join("file");
+            let mut candidates = vec![item.path.clone()];
+            if file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                candidates.insert(0, file);
+            }
+            for path in candidates {
+                if nix32(&nar_digest::<Sha256>(&path)?.into()) != item.object.nar_hash {
+                    continue;
+                }
+                self.verify(&path)?;
+                return Ok(Some(LocalObject {
+                    store_path,
+                    nar_hash: item.object.nar_hash.clone(),
+                    path,
+                    references: BTreeSet::new(),
+                }));
+            }
+            Err(BuildError::Output(item.path.clone()))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (client, fetch, directory);
+            Ok(None)
+        }
+    }
+
+    /// Check a local tree against the pinned output hash.
+    fn verify(&self, path: &Path) -> Result<(), BuildError> {
+        let matches = match (self.method, self.hash) {
+            (Method::Nar, Hash::Sha256(h)) => nar_digest::<Sha256>(path)?[..] == h,
+            (Method::Nar, Hash::Sha512(h)) => nar_digest::<Sha512>(path)?[..] == h,
+            (Method::Flat, hash) => {
+                let meta = path.symlink_metadata()?;
+                if !meta.is_file() || executable(&meta) {
+                    return Err(self.failed("expected a non-executable regular file"));
+                }
+                let mut file = fs::File::open(path)?;
+                match hash {
+                    Hash::Sha256(h) => file_digest::<Sha256>(&mut file)?[..] == h,
+                    Hash::Sha512(h) => file_digest::<Sha512>(&mut file)?[..] == h,
+                }
+            }
+        };
+        if !matches {
+            return Err(self.mismatch());
+        }
+        Ok(())
+    }
+
+    fn download(
+        &self,
+        body: Box<dyn Read + '_>,
+        kind: &Kind,
+        directory: &Path,
+    ) -> Result<LocalObject, BuildError> {
+        let path = directory.join(&self.out);
+        match kind {
+            Kind::File { executable } => {
+                let mut file = fs::File::create_new(&path)?;
+                let copied = io::copy(&mut body.take(MAX_FILE + 1), &mut file)?;
+                file.sync_all()?;
+                drop(file);
+                if copied > MAX_FILE {
+                    return Err(self.failed("download exceeds 1 GiB"));
+                }
+                set_mode(&path, if *executable { 0o555 } else { 0o444 })?;
+                self.verify(&path)?;
+            }
+            Kind::Unpack => {
+                let Hash::Sha256(_) = self.hash else {
+                    unreachable!("recipe requires SHA-256 for unpacked outputs")
+                };
+                let limits = TarballLimits {
+                    nar_bytes: LargeSource::MAX_NAR,
+                    ..TarballLimits::default()
+                };
+                // Archive overhead: headers, padding and incompressible data.
+                let max = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
+                let mut archive = Vec::new();
+                body.take(max as u64 + 1).read_to_end(&mut archive)?;
+                if archive.len() > max {
+                    return Err(self.failed("download exceeds the archive limit"));
+                }
+                let sri = self.hash.sri();
+                let unpacked = nar_from_tarball(&archive, &sri, limits).map_err(|err| {
+                    if err.kind() == io::ErrorKind::Unsupported {
+                        Unsupported(format!("fixed-output derivation {}: {err}", self.drv))
+                    } else {
+                        self.failed(&err.to_string())
+                    }
+                })?;
+                drop(archive);
+                let tree = LargeSource::verify(&unpacked.nar, &sri)
+                    .map_err(|err| self.failed(&err.to_string()))?;
+                materialize(&tree, &path)?;
+                // Check what landed on disk, not only the archive.
+                self.verify(&path)
+                    .map_err(|_| BuildError::Output(path.clone()))?;
+            }
+        }
+        Ok(LocalObject {
+            store_path: self.store_path(),
+            nar_hash: nix32(&nar_digest::<Sha256>(&path)?.into()),
+            path,
+            references: BTreeSet::new(),
+        })
+    }
+}
+
+fn reserve(directory: &Path) -> Result<(), BuildError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(directory) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(BuildError::Occupied(directory.into()))
+        }
+        result => Ok(result?),
+    }
+}
+
+fn file_digest<D: Digest>(file: &mut fs::File) -> io::Result<sha2::digest::Output<D>> {
+    let mut hash = D::new();
+    io::copy(file, &mut DigestWriter(&mut hash))?;
+    Ok(hash.finalize())
+}
+
+fn executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// Write a verified tree below `root`. Names and link targets come from the
+/// archive and are used as raw bytes. Links are created, never followed.
+fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), BuildError> {
+    let unsupported = |_| Unsupported("non-UTF-8 name in an unpacked source".into());
+    fs::create_dir(root)?;
+    let mut pending = vec![(String::new(), root.to_owned())];
+    while let Some((relative, host)) = pending.pop() {
+        for (name, entry) in tree.read_dir(&relative)? {
+            let name = std::str::from_utf8(name).map_err(unsupported)?;
+            let path = host.join(name);
+            match entry {
+                mise_pkg_store::source::Entry::Directory => {
+                    fs::create_dir(&path)?;
+                    let child = if relative.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{relative}/{name}")
+                    };
+                    pending.push((child, path));
+                }
+                mise_pkg_store::source::Entry::Regular {
+                    contents,
+                    executable,
+                } => {
+                    fs::File::create_new(&path)?.write_all(contents)?;
+                    set_mode(&path, if *executable { 0o555 } else { 0o444 })?;
+                }
+                mise_pkg_store::source::Entry::Symlink { target } => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::ffi::OsStrExt;
+                        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), &path)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = target;
+                        return Err(Unsupported("symlinks in an unpacked source".into()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read `declare -a _mirror_<site>=(...)` lines written by `lib.toShellVars`
+/// from the bound mirrors list. Only unquoted words are accepted.
+fn mirror_list(pool: &Pool, name: &str) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
+    let object = pool
+        .get(name)
+        .ok_or_else(|| Invalid(format!("missing mirrors list {STORE}{name}")))?;
+    let mut text = String::new();
+    fs::File::open(&object.path)?
+        .take(MAX_MIRRORS + 1)
+        .read_to_string(&mut text)?;
+    let bad = || Invalid(format!("unsupported mirrors list {STORE}{name}"));
+    if text.len() as u64 > MAX_MIRRORS {
+        return Err(bad());
+    }
+    let mut sites = BTreeMap::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (site, words) = line
+            .strip_prefix("declare -a _mirror_")
+            .and_then(|rest| rest.split_once("=("))
+            .and_then(|(site, rest)| Some((site, rest.strip_suffix(')')?)))
+            .ok_or_else(bad)?;
+        let words: Vec<String> = words.split(' ').map(str::to_owned).collect();
+        // Words that needed shell quoting are not plain URLs.
+        if words.iter().any(|word| {
+            word.is_empty()
+                || !word
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b",._+:@%/-".contains(&b))
+        }) {
+            return Err(bad());
+        }
+        sites.insert(site.to_owned(), words);
+    }
+    Ok(sites)
+}
+
+/// The tail of fetchzip's `postFetch` after the temporary file name, with
+/// `stripRoot = true` and no extra `postFetch` at the pinned nixpkgs.
+const FETCHZIP_HEAD: &str =
+    "unpackDir=\"$TMPDIR/unpack\"\nmkdir \"$unpackDir\"\ncd \"$unpackDir\"\n\nrenamed=\"$TMPDIR/";
+const FETCHZIP_TAIL: &str = "\"\nmv \"$downloadedFile\" \"$renamed\"\nunpackFile \"$renamed\"\nchmod -R +w \"$unpackDir\"\nif [ $(ls -A \"$unpackDir\" | wc -l) != 1 ]; then\n  echo \"error: zip file must contain a single file or directory.\"\n  echo \"hint: Pass stripRoot=false; to fetchzip to assume flat list of files.\"\n  exit 1\nfi\nfn=$(cd \"$unpackDir\" && ls -A)\nif [ -f \"$unpackDir/$fn\" ]; then\n  mkdir $out\nfi\nmv \"$unpackDir/$fn\" \"$out\"\n\n\nchmod 755 \"$out\"\n";
+
+fn is_fetchzip(script: &str) -> bool {
+    script
+        .strip_prefix(FETCHZIP_HEAD)
+        .and_then(|rest| rest.strip_suffix(FETCHZIP_TAIL))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-=,@%".contains(&b))
+        })
+}
+
+/// Recognize nixpkgs' `fetchurl` and `fetchzip` from their structured
+/// attributes. Anything that could change what is downloaded is unsupported.
+fn recipe(
+    attrs: &Map<String, Value>,
+    method: Method,
+    hash: Hash,
+    inputs: &BTreeSet<Input>,
+) -> Result<Recipe, String> {
+    let flag = |key: &str| match attrs.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{key} is not a boolean")),
+    };
+    let string = |key: &str| match attrs.get(key) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(value)) => Ok(value.as_str()),
+        Some(_) => Err(format!("{key} is not a string")),
+    };
+    let urls = attrs
+        .get("urls")
+        .and_then(Value::as_array)
+        .ok_or("unsupported fetcher without fetchurl's urls")?
+        .iter()
+        .map(|url| url.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .filter(|urls| !urls.is_empty())
+        .ok_or("urls must be a nonempty list of strings")?;
+    let no_list = match attrs.get("curlOptsList") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(list)) => list.is_empty(),
+        Some(_) => false,
+    };
+    if !string("curlOpts")?.is_empty() || !no_list {
+        return Err("curl options are unsupported".into());
+    }
+    if !string("netrcPhase")?.is_empty() {
+        return Err("netrcPhase is unsupported".into());
+    }
+    if flag("showURLs")? {
+        return Err("showURLs is unsupported".into());
+    }
+    let declared = match string("outputHashMode")? {
+        "" => method,
+        "flat" => Method::Flat,
+        "recursive" | "nar" => Method::Nar,
+        other => return Err(format!("outputHashMode {other} is unsupported")),
+    };
+    if declared != method {
+        return Err("outputHashMode disagrees with the output".into());
+    }
+    let executable = flag("executable")?;
+    let to_temp = flag("downloadToTemp")?;
+    let post_fetch = string("postFetch")?;
+    let kind = if post_fetch.is_empty() && !to_temp {
+        if executable && method == Method::Flat {
+            return Err("a flat output cannot be executable".into());
+        }
+        Kind::File { executable }
+    } else if to_temp
+        && is_fetchzip(post_fetch)
+        && method == Method::Nar
+        && !executable
+        && !matches!(attrs.get("stripRoot"), Some(Value::Bool(false)))
+    {
+        if !matches!(hash, Hash::Sha256(_)) {
+            return Err("fetchzip with a non-SHA-256 hash is unsupported".into());
+        }
+        Kind::Unpack
+    } else {
+        return Err("postFetch is unsupported".into());
+    };
+    let mirrors = if urls.iter().any(|url| url.starts_with("mirror://")) {
+        let list = string("mirrorsListFile")?;
+        let name = list
+            .strip_prefix(STORE)
+            .filter(|name| inputs.contains(&Input::Source((*name).to_owned())))
+            .ok_or("mirror:// URLs need mirrorsListFile among the sources")?;
+        Some(name.to_owned())
+    } else {
+        None
+    };
+    Ok(Recipe {
+        urls,
+        mirrors,
+        kind,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetchzip_script_matches_the_pinned_nixpkgs() {
+        // postFetch of fetchFromGitHub at nixpkgs dd3cfcafd3168dacca0c76edcb40f60247041ade.
+        let script = format!("{FETCHZIP_HEAD}download.tar.gz{FETCHZIP_TAIL}");
+        assert!(is_fetchzip(&script));
+        assert!(!is_fetchzip(&format!("{FETCHZIP_HEAD}{FETCHZIP_TAIL}")));
+        assert!(!is_fetchzip(&format!(
+            "{FETCHZIP_HEAD}x\"; curl evil; \"{FETCHZIP_TAIL}"
+        )));
+        assert!(!is_fetchzip(&format!(
+            "{FETCHZIP_HEAD}download.tar.gz{FETCHZIP_TAIL}rm -r $out\n"
+        )));
+    }
+}

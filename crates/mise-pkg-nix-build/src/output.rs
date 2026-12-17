@@ -367,6 +367,113 @@ pub(super) fn canonicalize(path: &Path, depth: usize) -> Result<(), BuildError> 
     Ok(())
 }
 
+/// The NAR digest of a fixed output, whose contents are pinned by its hash
+/// rather than audited for references. The root must be a regular file or
+/// directory. Links are hashed as data and never followed. As in Nix, a
+/// file is executable exactly when its owner can execute it.
+pub(super) fn nar_digest<D: Digest>(root: &Path) -> Result<sha2::digest::Output<D>, BuildError> {
+    fn string<D: Digest>(hash: &mut D, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+        hash.update(&[0; 8][..(8 - bytes.len() % 8) % 8]);
+    }
+    let mut hash = D::new();
+    string(&mut hash, b"nix-archive-1");
+    // Directory entries are closed after their children.
+    enum Step {
+        Open(PathBuf, usize),
+        Close(usize),
+    }
+    let mut pending = vec![Step::Open(root.to_owned(), 0)];
+    while let Some(step) = pending.pop() {
+        let (path, depth) = match step {
+            Step::Open(path, depth) => (path, depth),
+            Step::Close(depth) => {
+                string(&mut hash, b")");
+                if depth > 0 {
+                    string(&mut hash, b")");
+                }
+                continue;
+            }
+        };
+        let invalid = || BuildError::Output(path.clone());
+        if depth > 256 {
+            return Err(invalid());
+        }
+        let meta = path.symlink_metadata()?;
+        if depth > 0 {
+            string(&mut hash, b"entry");
+            string(&mut hash, b"(");
+            string(&mut hash, b"name");
+            string(&mut hash, path.file_name().unwrap().as_encoded_bytes());
+            string(&mut hash, b"node");
+        }
+        string(&mut hash, b"(");
+        string(&mut hash, b"type");
+        if meta.is_dir() {
+            string(&mut hash, b"directory");
+            let mut names = fs::read_dir(&path)?
+                .map(|entry| entry.map(|e| e.file_name()))
+                .collect::<Result<Vec<_>, _>>()?;
+            names.sort_unstable();
+            pending.push(Step::Close(depth));
+            pending.extend(
+                names
+                    .into_iter()
+                    .rev()
+                    .map(|name| Step::Open(path.join(name), depth + 1)),
+            );
+            continue;
+        }
+        if meta.is_file() {
+            string(&mut hash, b"regular");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o100 != 0 {
+                    string(&mut hash, b"executable");
+                    string(&mut hash, b"");
+                }
+            }
+            string(&mut hash, b"contents");
+            hash.update(meta.len().to_le_bytes());
+            let copied = std::io::copy(&mut File::open(&path)?, &mut DigestWriter(&mut hash))?;
+            if copied != meta.len() {
+                return Err(invalid());
+            }
+            hash.update(&[0; 8][..((8 - meta.len() % 8) % 8) as usize]);
+        } else if meta.is_symlink() && depth > 0 {
+            string(&mut hash, b"symlink");
+            string(&mut hash, b"target");
+            string(
+                &mut hash,
+                fs::read_link(&path)?.as_os_str().as_encoded_bytes(),
+            );
+        } else {
+            return Err(invalid());
+        }
+        string(&mut hash, b")");
+        if depth > 0 {
+            string(&mut hash, b")");
+        }
+    }
+    Ok(hash.finalize())
+}
+
+/// Feeds written bytes into a digest.
+pub(super) struct DigestWriter<'a, D>(pub &'a mut D);
+
+impl<D: Digest> std::io::Write for DigestWriter<'_, D> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Serialize an unrelocated output as a NAR. Returns its SHA-256 and the
 /// candidate store paths whose hash parts occur in it. The root must be a
 /// regular file or directory and every file mode canonical. Special files,
@@ -534,6 +641,26 @@ mod tests {
         let (hash, references) = audit_store(&root, &candidates).unwrap();
         assert_eq!(hash, <[u8; 32]>::from(Sha256::digest(&nar)));
         assert_eq!(references, BTreeSet::from([A.to_owned()]));
+        assert_eq!(nar_digest::<Sha256>(&root).unwrap()[..], hash[..]);
+        let file = root.join("bin/run");
+        let mut single = Vec::new();
+        for t in [
+            "nix-archive-1",
+            "(",
+            "type",
+            "regular",
+            "executable",
+            "",
+            "contents",
+            &contents,
+            ")",
+        ] {
+            token(&mut single, t.as_bytes());
+        }
+        assert_eq!(
+            nar_digest::<Sha256>(&file).unwrap(),
+            Sha256::digest(&single)
+        );
 
         for (target, ok) in [
             (format!("{A}/bin/sh"), true),

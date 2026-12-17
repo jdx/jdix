@@ -223,6 +223,10 @@ impl Pool {
         self.0.contains_key(name)
     }
 
+    pub(crate) fn get(&self, name: &str) -> Option<&LocalObject> {
+        self.0.get(name)
+    }
+
     /// The roots and every object they reference, transitively.
     pub(crate) fn closure<'a>(
         &self,
