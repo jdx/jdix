@@ -15,8 +15,7 @@ pub(super) fn linked_flake() -> Vec<u8> {
 }
 
 fn tree(flake: Vec<u8>) -> Vec<u8> {
-    let mut nar = encode(&[b"nix-archive-1"]);
-    nar.extend(directory(&[
+    from_entries(&[
         (b"alias", symlink(b"sub")),
         (b"data", file(b"\0\xff")),
         (b"flake.nix", flake),
@@ -29,11 +28,16 @@ fn tree(flake: Vec<u8>) -> Vec<u8> {
             ]),
         ),
         (b"unused", file(b"unused")),
-    ]));
+    ])
+}
+
+pub(super) fn from_entries(entries: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+    let mut nar = encode(&[b"nix-archive-1"]);
+    nar.extend(directory(entries));
     nar
 }
 
-fn directory(entries: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+pub(super) fn directory(entries: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
     let mut nar = encode(&[b"(", b"type", b"directory"]);
     for (name, node) in entries {
         push(&mut nar, &[b"entry", b"(", b"name", name, b"node"]);
@@ -44,11 +48,11 @@ fn directory(entries: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
     nar
 }
 
-fn file(contents: &[u8]) -> Vec<u8> {
+pub(super) fn file(contents: &[u8]) -> Vec<u8> {
     encode(&[b"(", b"type", b"regular", b"contents", contents, b")"])
 }
 
-fn symlink(target: &[u8]) -> Vec<u8> {
+pub(super) fn symlink(target: &[u8]) -> Vec<u8> {
     encode(&[b"(", b"type", b"symlink", b"target", target, b")"])
 }
 

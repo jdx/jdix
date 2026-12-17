@@ -1,3 +1,5 @@
+mod inputs;
+
 use crate::BuildError;
 use mise_pkg_nix_eval::locked_inputs::{self, Graph, Source};
 use mise_pkg_store::source::{Entry, VerifiedSource};
@@ -7,9 +9,9 @@ use std::io;
 
 /// Verified external inputs of one independently pinned v7 flake lock.
 ///
-/// This read-only view borrows the lock and uncompressed archives. It does
-/// not authenticate the root flake, check declarations, evaluate expressions,
-/// fetch inputs, or authorize a build.
+/// This read-only view borrows the lock and uncompressed archives. Verification
+/// alone does not check the root flake or any declarations. Use
+/// [Self::check_declarations] for that separate step.
 pub struct FlakeSources<'a> {
     lock: &'a str,
     graph: Graph,
