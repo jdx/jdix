@@ -50,6 +50,9 @@ impl<'a> Pattern<'a> {
         if !pattern.is_ascii() || pattern.contains('\0') {
             return Err(unsupported);
         }
+        // match requires the entire subject, so one leading anchor is
+        // redundant. Keep interior and escaped carets for the parser.
+        let pattern = pattern.strip_prefix('^').unwrap_or(pattern);
         let mut bytes = pattern.bytes().peekable();
         let mut captures = Vec::new();
         let mut atoms = Vec::with_capacity(pattern.len());
