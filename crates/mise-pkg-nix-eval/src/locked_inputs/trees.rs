@@ -78,40 +78,66 @@ impl<'a> Prepared<'a> {
             trees,
             nar_hashes: BTreeMap::new(),
         };
-        prepared.check(&raw, &urls)?;
+        check_declarations(&raw, &urls, prepared.graph.nodes.len(), |id| {
+            prepared
+                .bundle
+                .load(prepared.trees[id], ROOT)
+                .map(|(_, expr)| expr)
+        })?;
         Ok(prepared)
     }
+}
 
-    fn check(&self, raw: &wire::Lock, urls: &BTreeMap<&str, String>) -> Result<(), Error> {
-        // direct_urls rejected repeated direct targets. Visit each label
-        // along its unique declaration path, never along an alias. Carry
-        // input names, not labels, to compare root-relative lock paths.
-        let mut pending = vec![(&raw.root, Vec::new(), BTreeSet::new())];
-        let mut visited = 0;
-        while let Some((id, prefix, overridden)) = pending.pop() {
-            visited += 1;
-            // The wire parser requires source-only nodes to be leaves.
-            if !raw.nodes[id].flake {
-                continue;
-            }
-            let (_, expr) = self
-                .bundle
-                .load(self.trees[id], ROOT)
-                .map_err(|e| at_node(id, Error::Flake(e)))?;
-            let edges = &raw.nodes[id].inputs;
-            let mut overrides = check_inputs(expr, raw, urls, edges, &prefix, &overridden)
-                .map_err(|e| at_node(id, e))?;
-            for (name, edge) in edges {
-                if let wire::Input::Direct(child) = edge {
-                    let mut path = prefix.clone();
-                    path.push(name.as_str());
-                    pending.push((child, path, overrides.remove(child).unwrap_or_default()));
-                }
+/// Check each flake's declarations against a lock whose nodes are bound to
+/// archive trees. `trees` maps every lock label to its tree and the path
+/// of its `flake.nix` inside that tree.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn check_archives(
+    lock: &str,
+    bundle: &Bundle<'_>,
+    trees: &BTreeMap<String, (TreeId, String)>,
+) -> Result<Graph, Error> {
+    let raw = wire::parse(lock)?;
+    let graph = resolve_lock(&raw)?;
+    let urls = direct_urls(&raw, &graph)?;
+    check_declarations(&raw, &urls, graph.nodes.len(), |id| {
+        let (tree, path) = &trees[id];
+        bundle.load(*tree, path).map(|(_, expr)| expr)
+    })?;
+    Ok(graph)
+}
+
+fn check_declarations<'e>(
+    raw: &wire::Lock,
+    urls: &BTreeMap<&str, String>,
+    nodes: usize,
+    mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
+) -> Result<(), Error> {
+    // direct_urls rejected repeated direct targets. Visit each label
+    // along its unique declaration path, never along an alias. Carry
+    // input names, not labels, to compare root-relative lock paths.
+    let mut pending = vec![(&raw.root, Vec::new(), BTreeSet::new())];
+    let mut visited = 0;
+    while let Some((id, prefix, overridden)) = pending.pop() {
+        visited += 1;
+        // The wire parser requires source-only nodes to be leaves.
+        if !raw.nodes[id].flake {
+            continue;
+        }
+        let expr = load(id).map_err(|e| at_node(id, Error::Flake(e)))?;
+        let edges = &raw.nodes[id].inputs;
+        let mut overrides = check_inputs(expr, raw, urls, edges, &prefix, &overridden)
+            .map_err(|e| at_node(id, e))?;
+        for (name, edge) in edges {
+            if let wire::Input::Direct(child) = edge {
+                let mut path = prefix.clone();
+                path.push(name.as_str());
+                pending.push((child, path, overrides.remove(child).unwrap_or_default()));
             }
         }
-        if visited != self.graph.nodes.len() {
-            return Err(Error::Unreachable);
-        }
-        Ok(())
     }
+    if visited != nodes {
+        return Err(Error::Unreachable);
+    }
+    Ok(())
 }

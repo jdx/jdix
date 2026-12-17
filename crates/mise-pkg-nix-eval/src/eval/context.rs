@@ -10,6 +10,12 @@ pub(super) type Context = BTreeMap<Rc<str>, Dependencies>;
 #[derive(Default)]
 pub(super) struct Dependencies {
     pub path: bool,
+    // Provenance of an evaluator-issued reference to a complete verified
+    // archive: a copy of its typed root path or a locked input's outPath.
+    // It is separate from Nix's public path flag. Concatenation keeps it,
+    // but getContext and appendContext never recreate it.
+    #[cfg(feature = "verified-sources")]
+    pub archive_root_copy: bool,
     pub all_outputs: bool,
     pub outputs: BTreeSet<Rc<str>>,
 }
@@ -51,6 +57,10 @@ impl Eval<'_> {
             self.charge_insert(path, dest.len())?;
             let entry = dest.entry(path.clone()).or_default();
             entry.path |= deps.path;
+            #[cfg(feature = "verified-sources")]
+            {
+                entry.archive_root_copy |= deps.archive_root_copy;
+            }
             entry.all_outputs |= deps.all_outputs;
             for name in &deps.outputs {
                 self.charge_insert(name, entry.outputs.len())?;
@@ -64,7 +74,7 @@ impl Eval<'_> {
 #[cfg(feature = "verified-sources")]
 mod operations {
     use super::{Context, Dependencies, Eval, Head, contextual};
-    use crate::eval::{Fields, Id, Imports, Primitive, Thunk};
+    use crate::eval::{Fields, Id, Primitive, Thunk};
     use crate::{Error, Result};
     use std::rc::Rc;
 
@@ -133,23 +143,24 @@ mod operations {
             let Head::Set(entries) = self.force(arg, depth)? else {
                 return Err(Error::Type("context attribute set"));
             };
-            let root = self
-                .imports
-                .as_ref()
-                .and_then(Imports::archive_root)
-                .ok_or(Error::InvalidSourcePath)?;
-            let mut add = false;
+            let mut roots = Vec::new();
             for (path, id) in entries.iter() {
                 self.charge(128 + path.len())?;
                 // Nix checks store validity even for a false path flag. The
-                // archive is our only verified object, never one of its files.
-                if path != root {
+                // complete archives are our only verified objects, never
+                // one of their files.
+                let complete = self
+                    .archive_tree_of(path)
+                    .is_some_and(|(_, rest)| rest.is_empty());
+                if !complete {
                     return Err(Error::Unsupported("unverified string context"));
                 }
                 let Head::Set(attrs) = self.force(*id, depth)? else {
                     return Err(Error::Type("context entry"));
                 };
-                add = self.context_flag(&attrs, "path", depth)?;
+                if self.context_flag(&attrs, "path", depth)? {
+                    roots.push(path.clone());
+                }
                 if self.context_flag(&attrs, "allOutputs", depth)? {
                     return Err(Error::Unsupported("derivation context on archive"));
                 }
@@ -162,17 +173,20 @@ mod operations {
                     }
                 }
             }
-            if !add {
+            if roots.is_empty() {
                 return Ok(value);
             }
-            self.charge(128 + root.len())?;
-            let mut result = Context::from([(
-                root.into(),
-                Dependencies {
-                    path: true,
-                    ..Default::default()
-                },
-            )]);
+            let mut result = Context::new();
+            for root in roots {
+                self.charge(128 + root.len())?;
+                result.insert(
+                    root.as_ref().into(),
+                    Dependencies {
+                        path: true,
+                        ..Default::default()
+                    },
+                );
+            }
             if let Some(old) = context {
                 self.merge_context(&mut result, old)?;
             }

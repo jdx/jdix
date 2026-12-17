@@ -21,9 +21,12 @@
 //! [BuildPlan::from_json] relies on caller-provided isolation.
 //!
 //! [check_sandbox] reports whether the host sandbox works and why not.
-//! [FlakeSources::plan_package] inspects a package from pinned input archives
-//! offline. Its result cannot be passed to a [BuildPlan]. [FetchedSources]
-//! downloads those archives through a caller-supplied transport.
+//! [FetchedSources] downloads pinned flake inputs through a caller-supplied
+//! transport, and [FetchedSources::closure] evaluates a package from them
+//! offline into the complete derivation closure that [BuildGraph] schedules.
+//! [FlakeSources] checks the declarations of smaller input sets.
+//! [ClosurePlan] installs what a binary cache has from such a closure,
+//! builds the rest as a [BuildGraph] and relocates the package.
 //! Only execute trusted code. The caller owns resource limits. Keep input
 //! objects immutable and live for the lifetime of the output.
 //!
@@ -40,6 +43,8 @@
 //! `allowedReferences`. Outputs must be a regular
 //! file or directory. The byte scans cannot discover computed runtime references.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod closure;
 mod derivation;
 mod output;
 mod paths;
@@ -47,6 +52,8 @@ mod runtime;
 mod sandbox;
 mod sources;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,

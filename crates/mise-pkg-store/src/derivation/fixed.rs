@@ -3,6 +3,24 @@ use crate::metadata::ALPHABET;
 use base64::prelude::*;
 
 impl FixedHash {
+    /// The SRI form Nix's derivation JSON uses for a fixed output's hash.
+    pub fn sri(&self) -> String {
+        match self {
+            Self::Flat(h) | Self::Nar(h) => format!("sha256-{}", BASE64_STANDARD.encode(h)),
+            Self::FlatSha512(h) | Self::NarSha512(h) => {
+                format!("sha512-{}", BASE64_STANDARD.encode(h))
+            }
+        }
+    }
+
+    /// The content-addressing method name in Nix's derivation JSON.
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::Flat(_) | Self::FlatSha512(_) => "flat",
+            Self::Nar(_) | Self::NarSha512(_) => "nar",
+        }
+    }
+
     /// Parse canonical SHA-256 and SHA-512 hashes for a fixed `out`.
     /// Bare base64, Nix base32 and lowercase hex require an explicit algorithm.
     pub fn parse(hash: &str, algo: Option<&str>, mode: Option<&str>) -> Result<Self> {

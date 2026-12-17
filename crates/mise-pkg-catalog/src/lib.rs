@@ -1,22 +1,26 @@
 mod args;
 mod install;
 mod promote;
+mod rows;
 
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg_index::{
     Bundle, Resolution,
     feed::{Snapshot, encode_snapshot},
-    generate, generate_install,
+    generate, generate_install_with_preference,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-pub use args::{PromoteInstall, Stage, StageInstall, Verify, VerifyInstall};
+pub use args::{
+    BundleRows, PromoteInstall, Stage, StageInstall, Verify, VerifyInstall, VerifyRows,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const LIMIT: u64 = 16 << 20; // Match mise-pkg lookup's manifest and shard limits.
@@ -129,23 +133,58 @@ fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<Verifi
     })
 }
 
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum InputRow {
+    Preferred { preferred: Resolution },
+    Plain(Resolution),
+}
+
 fn build(cache: Option<&Path>, compare: Option<&Path>, files: &[PathBuf]) -> Result<Bundle> {
     let rows = files
         .iter()
-        .map(|file| -> Result<Resolution> {
+        .map(|file| -> Result<InputRow> {
             Ok(serde_json::from_slice(&read(file, LIMIT)?)
                 .map_err(|err| format!("{}: {err}", file.display()))?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let bundle = match cache {
-        Some(cache) => generate_install(
-            rows.into_iter()
-                .map(|row| install::record(cache, compare, row))
-                .collect::<Result<_>>()?,
-        )?,
-        None => generate(rows)?,
+
+    let Some(cache) = cache else {
+        let resolutions = rows
+            .into_iter()
+            .map(|row| match row {
+                InputRow::Plain(resolution) => Ok(resolution),
+                InputRow::Preferred { .. } => {
+                    Err("preferred rows require an install catalog".into())
+                }
+            })
+            .collect::<Result<_>>()?;
+        return Ok(generate(resolutions)?);
     };
-    Ok(bundle)
+
+    let mut preferred = HashMap::new();
+    let mut records = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let resolution = match row {
+            InputRow::Plain(resolution) => resolution,
+            InputRow::Preferred { preferred: row } => {
+                let key = (row.tool.as_str(), row.system.as_str());
+                if preferred.insert(key, row).is_some() {
+                    return Err(format!(
+                        "multiple preferred rows for {} on {}",
+                        row.tool, row.system
+                    )
+                    .into());
+                }
+                row
+            }
+        };
+        records.push(install::record(cache, compare, resolution.clone())?);
+    }
+    Ok(generate_install_with_preference(records, |record| {
+        let row = &record.resolution;
+        preferred.get(&(row.tool.as_str(), row.system.as_str())) == Some(&row)
+    })?)
 }
 
 fn stage(

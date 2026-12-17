@@ -38,7 +38,19 @@ impl CompatibilityTarget {
         source: &LargeSource<'_>,
         profile: ArchiveProfile,
     ) -> Result<Value> {
-        let limits = match profile {
+        let limits = profile.limits();
+        // Parse, evaluate and drop the syntax tree on the same stack,
+        // independently of the embedding application's thread stack size.
+        on_worker(&limits, || {
+            let (bundle, expr) = bundle::Bundle::from_archive(expression, source, &limits)?;
+            eval::archive(&expr, &bundle, self, &limits)
+        })
+    }
+}
+
+impl ArchiveProfile {
+    pub(crate) fn limits(self) -> Limits {
+        match self {
             ArchiveProfile::Standard => Limits {
                 stack_bytes: 16 << 20,
                 depth: 192,
@@ -57,20 +69,22 @@ impl CompatibilityTarget {
                 tokens: 4 * parse::MAX_TOKENS,
                 work: 144 * eval::WORK_BUDGET,
             },
-        };
-        // Parse, evaluate and drop the syntax tree on the same stack,
-        // independently of the embedding application's thread stack size.
-        std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .stack_size(limits.stack_bytes)
-                .spawn_scoped(scope, || {
-                    let (bundle, expr) = bundle::Bundle::from_archive(expression, source, &limits)?;
-                    eval::archive(&expr, &bundle, self, &limits)
-                })
-                .map_err(|_| Error::Limit)?;
-            worker
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        })
+        }
     }
+}
+
+/// Run one evaluation on a scoped worker with the profile's stack size.
+pub(crate) fn on_worker<T: Send>(
+    limits: &Limits,
+    run: impl FnOnce() -> Result<T> + Send,
+) -> Result<T> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .stack_size(limits.stack_bytes)
+            .spawn_scoped(scope, run)
+            .map_err(|_| Error::Limit)?;
+        worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }

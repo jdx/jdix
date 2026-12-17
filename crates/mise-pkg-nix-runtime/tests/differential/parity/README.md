@@ -65,8 +65,7 @@ input.
 
 `fixture/flake.nix` declares `inputs.nixpkgs.url = "github:NixOS/nixpkgs/<rev>"`
 and uses `pkgs = nixpkgs.legacyPackages.${system}`. That is the most common
-idiom in real flakes, and it is what the native evaluator would have to
-handle in production. It defines two packages:
+idiom in real flakes. The fixture defines three packages:
 
 - `default` is a `pkgs.stdenv.mkDerivation` with `pname`, `version`, custom
   `buildPhase` and `installPhase`, and `dontConfigure`. Its `src` is
@@ -77,6 +76,8 @@ handle in production. It defines two packages:
 - `script` is `pkgs.writeShellScriptBin`. Its text reads
   `self.packages.${system}.default.pname`, which exercises the flake's
   recursive `self`.
+- `imported` uses the other common idiom, `import nixpkgs { inherit system; }`,
+  and wraps that package set's `hello` in `writeShellScriptBin`.
 
 ## What runs on each side
 
@@ -88,14 +89,18 @@ point at the snapshot as `path:/source/nixpkgs` with the same `narHash`. The
 runtime mounts the source at `/source`. Nix checks the `narHash` and copies
 the input to the same `/nix/store/…-source` path the GitHub input would get.
 The path input has no `rev`, so `lib.trivial.versionSuffix` comes out as
-`.19700101.dirty` on both sides. None of the fixture's derivations depend on
-it.
+`.19700101.dirty` there and in the native archive strategies. `flake-closure`
+passes the locked `rev` and `lastModified`, as a GitHub fetch would. None of
+the fixture's derivations depend on them.
 
 **Native** runs three strategies:
 
-1. `locked-graph`: `verified::plan_package` with the GitHub-locked fixture
-   unchanged and a `VerifiedSource` of the snapshot. This is the planner a
-   locked flake would use today.
+1. `flake-closure`: `verified::flake_closure` with the GitHub-locked fixture
+   unchanged and a `LargeSource` of the snapshot. It calls the flake the way
+   `nix build` does, with source metadata from the lock, and returns every
+   derivation. This is the API a locked flake uses. The tool compares the
+   whole closure: every `.drv` path and every derivation's JSON must equal
+   Nix's `nix derivation show --recursive` output.
 2. `archive`: `evaluate_archive_with_profile` with the `Nixpkgs` profile.
    The expression calls the fixture's `outputs` the way Nix's call-flake does.
    It builds the `nixpkgs` input from nixpkgs' own `flake.nix` and gives it
@@ -107,8 +112,10 @@ it.
    shows that the rest of the evaluation agrees with Nix.
 
 The report also lists probes, small expressions that localize native
-failures. The native evaluator's errors carry no source position. So for a
-probe that names a file, the tool scans that file for lookup paths
+failures. Probes run through the archive evaluator, whose errors carry no
+source position. (Errors from `flake_closure` name the file, line and column
+of the binding being evaluated.) So for a probe that names a file, the tool
+scans that file for lookup paths
 (`<name>`) and for each `builtins.NAME` the evaluator rejects, and reports
 each as `file:line:column`.
 
@@ -138,47 +145,43 @@ such as a builder path or a script. It lists such inputs under
 Reconstructing the environment relies on the evaluator's own coercion rules.
 It covers plain and structured attributes, but not `passAsFile` contents.
 
-## Current result (2026-12-17, main at 7778877)
+## Current result (2026-12-17)
 
-| Package | Official Nix | `locked-graph` | `archive` | `archive-substituted` |
+`flake-closure` returns the same closure as official Nix for all three
+packages: the same `.drv` paths and identical derivation JSON. The archive
+strategies match the root derivation and output paths. The substituted run
+is a control. Times are for evaluation only, on one machine.
+
+| Package | Official Nix | `flake-closure` | `archive` | `archive-substituted` |
 |---|---|---|---|---|
-| `default` | `gfif54n1…-hello-parity-1.drv` → `61jcw0gs…-hello-parity-1`, 620 derivations, 2.8 s | rejected: source NAR exceeds size limit | rejected: `search paths` | **match**, 0.24 s |
-| `script` | `qsf1lf6r…-hello-parity-script.drv` → `fzcy6pqg…-hello-parity-script`, 579 derivations, 2.7 s | rejected: source NAR exceeds size limit | rejected: `search paths` | **match**, 0.22 s |
+| `default` | `gfif54n1…-hello-parity-1.drv` → `61jcw0gs…-hello-parity-1`, 620 derivations, 3.2 s | **match**, 620 derivations and 156 sources, 0.28 s | **match** | **match** |
+| `script` | `qsf1lf6r…-hello-parity-script.drv` → `fzcy6pqg…-hello-parity-script`, 579 derivations, 2.9 s | **match**, 579 derivations and 145 sources, 0.26 s | **match** | **match** |
+| `imported` | `hdlfwiv8…-hello-parity-imported.drv` → `nsq44239…-hello-parity-imported`, 622 derivations, 2.9 s | **match**, 622 derivations and 156 sources, 0.24 s | **match** | **match** |
 
-Probes:
+All six native probes produce their expected values.
 
-| Probe | Official Nix (pure) | Native |
-|---|---|---|
-| `import ./. { system; config = {}; overlays = []; }` hello `.drvPath` | `.drv` path | ok |
-| nixpkgs `flake.nix` `lib.trivial.release` | `"26.11"` | ok |
-| `import ./pkgs/top-level/impure-overlays.nix` | `[ ]` | `search paths`, raised by the lexer at `<nixpkgs-overlays>` (16:32). The same file uses `builtins.tryEval` at 10:13, which is unsupported. |
-| `builtins.pathExists "/.config/nixpkgs/overlays.nix"` | `false` | `expected an archive path` |
-| `import { outPath = "${./.}"; } { … }` (the `import nixpkgs { … }` idiom) | imports `default.nix` | `import requires a relative path value` |
-| nixpkgs `flake.nix` `legacyPackages.x86_64-linux.hello.name` | `"hello-2.12.3"` | `search paths` |
+| Probe | Native result |
+|---|---|
+| `import ./. { … }` hello `.drvPath` | `cndmmlpr…-hello-2.12.3.drv` |
+| nixpkgs `flake.nix` `lib.trivial.release` | `"26.11"` |
+| `import ./pkgs/top-level/impure-overlays.nix` | `[ ]` |
+| `builtins.pathExists "/.config/nixpkgs/overlays.nix"` | `false` |
+| `(import { outPath = "${./.}"; } { … }).hello.name` | `"hello-2.12.3"` |
+| nixpkgs `flake.nix` `legacyPackages.x86_64-linux.hello.name` | `"hello-2.12.3"` |
 
-In this order, the gaps block evaluating the fixture as written:
+The scan still flags `<nixpkgs-overlays>` in `impure-overlays.nix`. In pure
+evaluation the lookup fails inside `builtins.tryEval`, and nixpkgs falls
+back to an empty list. Check the probe's `native` value when interpreting
+these static warnings.
 
-1. **The nixpkgs flake's `legacyPackages` under pure evaluation.**
-   `pkgs/top-level/impure-overlays.nix` needs three things. First, a lookup
-   path `<nixpkgs-overlays>` that lexes and then fails catchably, since pure
-   mode has no `NIX_PATH`. Second, `builtins.tryEval` to catch it. Third,
-   `builtins.pathExists` on absolute strings outside the archive returning
-   `false` (`HOME` is empty, so the file probes `/.config/nixpkgs/…`). This is
-   the only thing between the native evaluator and a match on both packages.
-   Any flake that uses `nixpkgs.legacyPackages` hits it.
-2. **`import` of a flake input.** `import nixpkgs { … }` coerces the input
-   set through `outPath`. The native evaluator only accepts relative path
-   values. This is the second most common idiom.
-3. **The locked-graph planner cannot take nixpkgs.** `VerifiedSource` caps
-   NARs at 64 MiB (nixpkgs is 210 MiB, about 95,000 entries). The graph
-   budget allows 128 files and 1 MiB of text across all selected trees. In
-   graph mode `derivation` returns an opaque recipe with only name, system,
-   builder and args, with no `drvPath` or `outPath`. Today only the archive
-   evaluator computes store identities. Joining the two means a graph
-   planner that reads nixpkgs from a `LargeSource` with the `Nixpkgs`
-   profile, and exposes derivation metadata.
-4. **Errors without positions.** Native errors name no file or line, and
-   unsupported built-ins don't name the built-in (`Unsupported("built-in")`).
-   The probe works around this with targeted scans, but evaluator errors
-   that carry the file, the offset and the built-in name would make failures
-   on real flakes much quicker to diagnose.
+The `import nixpkgs { … }` probe and the `imported` package exercise a set
+whose `outPath` the evaluator issued for a verified archive root. A matching
+string or a context constructed with `builtins.appendContext` cannot grant
+access to a source.
+
+## Remaining limits
+
+Only the official side substitutes a `path:` input, so this run can't catch
+a difference in source metadata that a derivation depends on. The synthetic
+tests in `mise-pkg-nix-eval/tests/flake_closure.rs` cover those values
+instead.

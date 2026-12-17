@@ -10,11 +10,6 @@ pub(super) struct Imports<'a> {
 }
 
 impl<'a> Imports<'a> {
-    #[cfg(feature = "verified-sources")]
-    pub(super) fn archive_root(&self) -> Option<&'a str> {
-        self.bundle.archive_root()
-    }
-
     pub(super) fn new(bundle: &'a Bundle<'a>, globals: Env<'a>) -> Self {
         Self {
             bundle,
@@ -30,7 +25,7 @@ impl<'a> Eval<'a> {
         // intrinsic. Never resolve strings, ambient search paths or files.
         #[cfg(feature = "verified-sources")]
         if let Thunk::Pending(crate::parse::Expr::FetchUrlPath, env) = self.heap[arg].clone()
-            && self.archive_source().is_some()
+            && self.archive_mode()
         {
             self.charge(128)?;
             if self.lexical("__findFile", &env)?.is_some()
@@ -47,6 +42,25 @@ impl<'a> Eval<'a> {
             }
             Head::Raw(tree, _) => self.module(tree, "")?,
             Head::RawPath(tree, path) => self.module(tree, &path)?,
+            // Never interpret other text: load only a verified tree through
+            // the ordinary confined module cache.
+            #[cfg(feature = "verified-sources")]
+            value => {
+                let set = matches!(value, Head::Set(_));
+                match self.archive_string_path(value, depth)? {
+                    Some(literal) => {
+                        let (tree, path) = literal.target();
+                        self.module(tree, &path)?
+                    }
+                    None if set => {
+                        return Err(Error::Unsupported("unverified archive input outPath"));
+                    }
+                    None => {
+                        return Err(Error::Unsupported("import requires a relative path value"));
+                    }
+                }
+            }
+            #[cfg(not(feature = "verified-sources"))]
             _ => return Err(Error::Unsupported("import requires a relative path value")),
         };
         self.force(id, depth + 1)
@@ -59,6 +73,15 @@ impl<'a> Eval<'a> {
                 self.read_text(tree, &path)
             }
             Head::RawPath(tree, path) => self.read_text(tree, &path),
+            #[cfg(feature = "verified-sources")]
+            value => match self.archive_string_path(value, depth)? {
+                Some(literal) => {
+                    let (tree, path) = literal.target();
+                    self.read_text(tree, &path)
+                }
+                None => Err(Error::Unsupported("readFile requires a source path")),
+            },
+            #[cfg(not(feature = "verified-sources"))]
             _ => Err(Error::Unsupported("readFile requires a source path")),
         }
     }

@@ -132,7 +132,7 @@ impl<'a> Eval<'a> {
             }
             (Head::Path(_), Head::String(_)) | (Head::String(_), Head::Path(_)) => Ok(false),
             #[cfg(feature = "verified-sources")]
-            (Head::Path(_), _) | (_, Head::Path(_)) if self.archive_source().is_some() => Ok(false),
+            (Head::Path(_), _) | (_, Head::Path(_)) if self.archive_mode() => Ok(false),
             (Head::Path(_) | Head::Raw(..) | Head::RawPath(..), _)
             | (_, Head::Path(_) | Head::Raw(..) | Head::RawPath(..)) => {
                 Err(Error::Unsupported("path comparison"))

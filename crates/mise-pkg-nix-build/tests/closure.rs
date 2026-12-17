@@ -1,0 +1,652 @@
+//! Substitute or build a synthetic flake closure against a fake, signed
+//! binary cache.
+#![cfg(target_os = "linux")]
+
+use base64::prelude::*;
+use ed25519_dalek::{Signer, SigningKey};
+use mise_pkg_nix_build::{BuildCache, BuildError, ClosurePlan, Origin};
+use mise_pkg_nix_eval::verified::{ClosureDerivation, FlakeClosure};
+use mise_pkg_store::Client;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::{self, Cursor};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
+const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
+const BOOT: &str = "/nix/store/33333333333333333333333333333333-boot.sh";
+const STDENV: &str = "/nix/store/44444444444444444444444444444444-stdenv";
+const SRC: &str = "/nix/store/55555555555555555555555555555555-src.txt";
+const TOOL: &str = "/nix/store/66666666666666666666666666666666-tool";
+const OUT: &str = "/nix/store/77777777777777777777777777777777-hello";
+const BUSYBOX_DRV: &str = "/nix/store/88888888888888888888888888888888-busybox.drv";
+const STDENV_DRV: &str = "/nix/store/99999999999999999999999999999999-stdenv.drv";
+const SRC_DRV: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv";
+const TOOL_DRV: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool.drv";
+const ROOT_DRV: &str = "/nix/store/cccccccccccccccccccccccccccccccc-hello.drv";
+
+/// One builder for the tool and the package, run by the cached BusyBox.
+const SCRIPT: &str = r#"set -eu
+bin=/nix/store/11111111111111111111111111111111-busybox/bin
+$bin/mkdir -p "$out/bin"
+case "$role" in
+tool)
+  printf '#!%s/sh\necho "tool says $1"\n' "$bin" > "$out/bin/tool"
+  $bin/chmod +x "$out/bin/tool"
+  ;;
+package)
+  $bin/mkdir -p "$out/share"
+  IFS= read -r line < "$stdenv/setup"
+  printf '%s\n' "$line" > "$out/share/setup"
+  IFS= read -r line < "$src"
+  printf '%s\n' "$line" > "$out/share/src"
+  /bin/sh -c 'echo sandbox-sh' > "$out/share/sh"
+  printf '#!%s/sh\nexec %s/bin/tool "$@"\n' "$bin" "$tool" > "$out/bin/hello"
+  $bin/chmod +x "$out/bin/hello"
+  ;;
+esac
+"#;
+
+fn base(path: &str) -> &str {
+    &path["/nix/store/".len()..]
+}
+
+enum Node {
+    File(Vec<u8>, bool),
+    Dir(Vec<(&'static str, Node)>),
+    Link(&'static str),
+}
+
+fn token(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+    out.resize(out.len().next_multiple_of(8), 0);
+}
+
+fn encode(out: &mut Vec<u8>, node: &Node) {
+    token(out, b"(");
+    token(out, b"type");
+    match node {
+        Node::File(contents, executable) => {
+            token(out, b"regular");
+            if *executable {
+                token(out, b"executable");
+                token(out, b"");
+            }
+            token(out, b"contents");
+            token(out, contents);
+        }
+        Node::Dir(entries) => {
+            token(out, b"directory");
+            let mut entries: Vec<_> = entries.iter().collect();
+            entries.sort_by_key(|(name, _)| *name);
+            for (name, child) in entries {
+                token(out, b"entry");
+                token(out, b"(");
+                token(out, b"name");
+                token(out, name.as_bytes());
+                token(out, b"node");
+                encode(out, child);
+                token(out, b")");
+            }
+        }
+        Node::Link(target) => {
+            token(out, b"symlink");
+            token(out, b"target");
+            token(out, target.as_bytes());
+        }
+    }
+    token(out, b")");
+}
+
+fn nix32(digest: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+    let len = (digest.len() * 8).div_ceil(5);
+    (0..len)
+        .rev()
+        .map(|n| {
+            let (byte, bit) = (n * 5 / 8, n * 5 % 8);
+            let low = u16::from(digest[byte]) >> bit;
+            let high = digest
+                .get(byte + 1)
+                .map_or(0, |b| u16::from(*b) << (8 - bit));
+            ALPHABET[usize::from((low | high) & 31)] as char
+        })
+        .collect()
+}
+
+/// A signed cache in memory that records every request. Absent keys are
+/// definite misses.
+struct FakeCache {
+    key: SigningKey,
+    files: HashMap<String, Vec<u8>>,
+    requests: RefCell<Vec<String>>,
+}
+
+impl FakeCache {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::from_bytes(&[7; 32]),
+            files: HashMap::new(),
+            requests: RefCell::default(),
+        }
+    }
+
+    fn client(&self) -> Client {
+        let public = BASE64_STANDARD.encode(self.key.verifying_key().as_bytes());
+        Client::new(&format!("test:{public}")).unwrap()
+    }
+
+    fn add(&mut self, store_path: &str, node: Node, references: &[&str]) {
+        let mut nar = Vec::new();
+        token(&mut nar, b"nix-archive-1");
+        encode(&mut nar, &node);
+        let nar_hash = format!("sha256:{}", nix32(&Sha256::digest(&nar)));
+        let mut references: Vec<_> = references.to_vec();
+        references.sort_unstable();
+        let fingerprint = format!(
+            "1;{store_path};{nar_hash};{};{}",
+            nar.len(),
+            references.join(",")
+        );
+        let url = format!("nar/{}.nar", &nar_hash[7..]);
+        let names: Vec<_> = references.iter().map(|r| base(r)).collect();
+        let narinfo = format!(
+            "StorePath: {store_path}\nURL: {url}\nCompression: none\nFileHash: {nar_hash}\n\
+             FileSize: {size}\nNarHash: {nar_hash}\nNarSize: {size}\nReferences: {refs}\n\
+             Sig: test:{sig}\n",
+            size = nar.len(),
+            refs = names.join(" "),
+            sig = BASE64_STANDARD.encode(self.key.sign(fingerprint.as_bytes()).to_bytes()),
+        );
+        self.files
+            .insert(narinfo_key(store_path), narinfo.into_bytes());
+        self.files.insert(url, nar);
+    }
+
+    fn fetch(&self, key: &str) -> io::Result<Cursor<Vec<u8>>> {
+        self.requests.borrow_mut().push(key.to_owned());
+        self.files
+            .get(key)
+            .map(|bytes| Cursor::new(bytes.clone()))
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn requested(&self, store_path: &str) -> bool {
+        self.requests.borrow().contains(&narinfo_key(store_path))
+    }
+}
+
+fn narinfo_key(store_path: &str) -> String {
+    format!("{}.narinfo", &base(store_path)[..32])
+}
+
+/// The objects every case may have in its cache.
+fn populate(cache: &mut FakeCache, shell: &[u8], wanted: &[&str]) {
+    let has = |path: &str| wanted.contains(&path);
+    if has(BUSYBOX) {
+        let mut bin = vec![("sh", Node::File(shell.to_vec(), true))];
+        for applet in ["mkdir", "chmod"] {
+            bin.push((applet, Node::Link("sh")));
+        }
+        cache.add(BUSYBOX, Node::Dir(vec![("bin", Node::Dir(bin))]), &[]);
+    }
+    if has(BUILDER) {
+        // Sources keep no references here, so the miss cases can reach
+        // the sandbox shell check without BusyBox in the cache.
+        cache.add(BUILDER, Node::File(SCRIPT.into(), false), &[]);
+    }
+    if has(BOOT) {
+        cache.add(BOOT, Node::File(b"exit 1\n".to_vec(), false), &[]);
+    }
+    if has(STDENV) {
+        let setup = Node::File(b"stdenv setup\n".to_vec(), false);
+        cache.add(STDENV, Node::Dir(vec![("setup", setup)]), &[BUSYBOX]);
+    }
+    if has(SRC) {
+        cache.add(SRC, Node::File(b"fetched source\n".to_vec(), false), &[]);
+    }
+    if has(TOOL) {
+        let tool = Node::File(format!("#!{BUSYBOX}/bin/sh\necho cached\n").into(), true);
+        let bin = Node::Dir(vec![("tool", tool)]);
+        cache.add(TOOL, Node::Dir(vec![("bin", bin)]), &[BUSYBOX]);
+    }
+    if has(OUT) {
+        let hello = Node::File(format!("#!{BUSYBOX}/bin/sh\necho cached\n").into(), true);
+        let bin = Node::Dir(vec![("hello", hello)]);
+        cache.add(OUT, Node::Dir(vec![("bin", bin)]), &[BUSYBOX]);
+    }
+}
+
+fn derivation(name: &str, output: Option<&str>, env: Value, drvs: &[&str], srcs: &[&str]) -> Value {
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let builder = format!("{BUSYBOX}/bin/sh");
+    let mut full_env = json!({ "builder": builder, "name": name, "system": system });
+    full_env
+        .as_object_mut()
+        .unwrap()
+        .extend(env.as_object().unwrap().clone());
+    let outputs = match output {
+        Some(path) => {
+            full_env["out"] = json!(path);
+            json!({ "out": { "path": base(path) } })
+        }
+        None => {
+            json!({ "out": { "hash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "method": "flat" } })
+        }
+    };
+    let drvs: serde_json::Map<_, _> = drvs
+        .iter()
+        .map(|drv| {
+            (
+                base(drv).to_owned(),
+                json!({ "outputs": ["out"], "dynamicOutputs": {} }),
+            )
+        })
+        .collect();
+    json!({
+        "version": 4,
+        "name": name,
+        "system": system,
+        "builder": builder,
+        "args": [BUILDER],
+        "env": full_env,
+        "inputs": { "srcs": srcs.iter().map(|s| base(s)).collect::<Vec<_>>(), "drvs": drvs },
+        "outputs": outputs,
+    })
+}
+
+/// hello <- tool, stdenv, src (fixed output), busybox; stdenv and tool
+/// <- busybox; busybox <- a bootstrap source.
+fn closure() -> FlakeClosure {
+    let entry = |output: &str, json: Value| ClosureDerivation {
+        outputs: BTreeMap::from([("out".to_owned(), output.to_owned())]),
+        json,
+    };
+    let mut busybox = derivation("busybox", Some(BUSYBOX), json!({}), &[], &[BOOT]);
+    busybox["builder"] = json!(BOOT);
+    busybox["env"]["builder"] = busybox["builder"].clone();
+    let derivations = BTreeMap::from([
+        (BUSYBOX_DRV.to_owned(), entry(BUSYBOX, busybox)),
+        (
+            STDENV_DRV.to_owned(),
+            entry(
+                STDENV,
+                derivation(
+                    "stdenv",
+                    Some(STDENV),
+                    json!({ "shell": format!("{BUSYBOX}/bin/sh") }),
+                    &[BUSYBOX_DRV],
+                    &[BUILDER],
+                ),
+            ),
+        ),
+        (
+            SRC_DRV.to_owned(),
+            entry(
+                SRC,
+                derivation("src.txt", None, json!({ "out": SRC }), &[BUSYBOX_DRV], &[]),
+            ),
+        ),
+        (
+            TOOL_DRV.to_owned(),
+            entry(
+                TOOL,
+                derivation(
+                    "tool",
+                    Some(TOOL),
+                    json!({ "role": "tool" }),
+                    &[BUSYBOX_DRV],
+                    &[BUILDER],
+                ),
+            ),
+        ),
+        (
+            ROOT_DRV.to_owned(),
+            entry(
+                OUT,
+                derivation(
+                    "hello",
+                    Some(OUT),
+                    json!({ "role": "package", "stdenv": STDENV, "tool": TOOL, "src": SRC }),
+                    &[BUSYBOX_DRV, STDENV_DRV, SRC_DRV, TOOL_DRV],
+                    &[BUILDER],
+                ),
+            ),
+        ),
+    ]);
+    FlakeClosure {
+        attribute: "packages.x86_64-linux.default".into(),
+        drv_path: ROOT_DRV.into(),
+        derivations,
+        sources: [BUILDER, BOOT].map(String::from).into(),
+    }
+}
+
+struct Dirs {
+    _tmp: tempfile::TempDir,
+    store: PathBuf,
+    builds: PathBuf,
+    prefix: PathBuf,
+}
+
+impl Dirs {
+    fn new() -> Self {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let [store, builds, prefix] = ["store", "builds", "p"].map(|name| {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        });
+        Self {
+            _tmp: tmp,
+            store,
+            builds,
+            prefix,
+        }
+    }
+
+    fn plan(&self, cache: &FakeCache) -> Result<ClosurePlan, BuildError> {
+        ClosurePlan::new(
+            &closure(),
+            "out",
+            &cache.client(),
+            &self.store,
+            &self.builds,
+            |key| cache.fetch(key),
+        )
+    }
+}
+
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        // Cached objects are sealed read-only.
+        let mut stack = vec![self.store.clone(), self.builds.clone()];
+        while let Some(dir) = stack.pop() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+}
+
+fn store_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
+    paths.into_iter().collect()
+}
+
+#[test]
+fn cache_hit_installs_the_package_without_looking_at_its_inputs() {
+    let mut cache = FakeCache::new();
+    let everything = [BUSYBOX, BUILDER, BOOT, STDENV, SRC, TOOL, OUT];
+    populate(&mut cache, b"#!/not/executed\n", &everything);
+    let dirs = Dirs::new();
+    let plan = dirs.plan(&cache).unwrap();
+    assert!(plan.builds().is_empty());
+    assert_eq!(plan.store_path(), OUT);
+    assert_eq!(plan.cached().len(), 1);
+    assert_eq!(
+        (
+            plan.cached()[0].drv.as_str(),
+            plan.cached()[0].store_path.as_str()
+        ),
+        (ROOT_DRV, OUT)
+    );
+    // Only the package and its runtime closure, never its build inputs.
+    assert_eq!(
+        store_paths(plan.objects().map(|o| o.store_path.as_str())),
+        store_paths([OUT, BUSYBOX])
+    );
+    for input in [TOOL, STDENV, SRC, BUILDER] {
+        assert!(!cache.requested(input), "{input} was looked up");
+    }
+
+    // Nothing to build, so this needs no sandbox.
+    let report = plan
+        .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    assert!(report.built.is_empty());
+    assert_eq!(report.relocation.objects[0].source.store_path, OUT);
+    assert_eq!(
+        report.origins,
+        BTreeMap::from([(OUT.into(), Origin::Cache), (BUSYBOX.into(), Origin::Cache)])
+    );
+    let hello = report.relocation.objects[0].path.join("bin/hello");
+    let busybox = &report.relocation.objects[1].path;
+    assert_eq!(
+        fs::read_to_string(hello).unwrap(),
+        format!("#!{}/bin/sh\necho cached\n", busybox.display())
+    );
+}
+
+#[test]
+fn cache_miss_fails_clearly_before_anything_runs() {
+    // Nothing cached: the fixed-output source would have to be fetched.
+    let cache = FakeCache::new();
+    let dirs = Dirs::new();
+    let error = dirs.plan(&cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("fixed-output") && m.contains(SRC_DRV)),
+        "{error}"
+    );
+
+    // With the fixed output cached, the local builds still need sources.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[SRC]);
+    let error = dirs.plan(&cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.starts_with("source ") && m.contains("binary cache")),
+        "{error}"
+    );
+
+    // Every derivation output missing, BusyBox included, leaves no /bin/sh.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[SRC, BUILDER, BOOT]);
+    let error = dirs.plan(&cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("/bin/sh") && m.contains(BUSYBOX)),
+        "{error}"
+    );
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn mixed_cache_builds_only_what_it_cannot_substitute() {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, SRC]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan(&cache).unwrap();
+    assert_eq!(plan.builds(), [TOOL_DRV, ROOT_DRV]);
+    let cached: BTreeMap<_, _> = plan
+        .cached()
+        .iter()
+        .map(|c| (c.drv.as_str(), c.store_path.as_str()))
+        .collect();
+    assert_eq!(
+        cached,
+        BTreeMap::from([(BUSYBOX_DRV, BUSYBOX), (STDENV_DRV, STDENV), (SRC_DRV, SRC)])
+    );
+    // A cached output's own build inputs are never needed.
+    assert!(!cache.requested(BOOT));
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn dynamic_outputs_matter_only_for_local_builds() {
+    let with_dynamic = || {
+        let mut closure = closure();
+        let tool = closure.derivations.get_mut(TOOL_DRV).unwrap();
+        tool.json["inputs"]["drvs"][base(BUSYBOX_DRV)]["dynamicOutputs"] =
+            json!({ "out": { "outputs": ["bin"], "dynamicOutputs": {} } });
+        closure
+    };
+    let plan = |cache: &FakeCache, dirs: &Dirs| {
+        ClosurePlan::new(
+            &with_dynamic(),
+            "out",
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
+    };
+    // The tool is cached, so its dynamic input never matters.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, SRC, TOOL]);
+    let dirs = Dirs::new();
+    assert_eq!(plan(&cache, &dirs).unwrap().builds(), [ROOT_DRV]);
+    // Building it locally is unsupported.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, SRC]);
+    let dirs = Dirs::new();
+    let error = plan(&cache, &dirs).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("dynamic outputs") && m.contains(TOOL_DRV)),
+        "{error}"
+    );
+}
+
+#[test]
+fn cache_failures_fail_closed() {
+    let everything = [BUSYBOX, BUILDER, BOOT, STDENV, SRC, TOOL, OUT];
+    let dirs = Dirs::new();
+
+    // A transport failure is not a miss.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &everything);
+    let error = ClosurePlan::new(
+        &closure(),
+        "out",
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        |key| match key.ends_with(".narinfo") {
+            true => Err(io::Error::from(io::ErrorKind::TimedOut)),
+            false => cache.fetch(key),
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, BuildError::Fetch { .. }), "{error}");
+
+    // So is a NotFound while reading a narinfo the transport returned.
+    struct Broken;
+    impl io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+    let error = ClosurePlan::new(
+        &closure(),
+        "out",
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        |key| match key.ends_with(".narinfo") {
+            true => Ok(Box::new(Broken) as Box<dyn io::Read>),
+            false => Ok(Box::new(cache.fetch(key)?)),
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, BuildError::Fetch { .. }), "{error}");
+
+    // A cached package whose reference is missing cannot be built instead.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[OUT]);
+    let error = dirs.plan(&cache).err().unwrap();
+    assert!(matches!(error, BuildError::Cache(_)), "{error}");
+
+    // Nor can one signed by another key.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &everything);
+    let other = FakeCache {
+        key: SigningKey::from_bytes(&[8; 32]),
+        ..FakeCache::new()
+    };
+    let error = ClosurePlan::new(
+        &closure(),
+        "out",
+        &other.client(),
+        &dirs.store,
+        &dirs.builds,
+        |key| cache.fetch(key),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, BuildError::Cache(_)), "{error}");
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn mixed_cache_builds_relocates_and_reports_origins() {
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, SRC]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan(&cache).unwrap();
+    let report = plan
+        .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+        .unwrap();
+
+    let built: Vec<_> = report
+        .built
+        .iter()
+        .map(|b| (b.drv.as_str(), b.store_path.as_str()))
+        .collect();
+    assert_eq!(built, [(TOOL_DRV, TOOL), (ROOT_DRV, OUT)]);
+    let recipe = |path: &str| {
+        let build = report.built.iter().find(|b| b.store_path == path).unwrap();
+        assert_eq!(build.recipe_id.len(), 64);
+        Origin::Built {
+            recipe_id: build.recipe_id.clone(),
+        }
+    };
+    // The package references the tool and BusyBox, not stdenv or the source.
+    assert_eq!(
+        report.origins,
+        BTreeMap::from([
+            (OUT.into(), recipe(OUT)),
+            (TOOL.into(), recipe(TOOL)),
+            (BUSYBOX.into(), Origin::Cache),
+        ])
+    );
+    assert_eq!(report.cached, plan.cached());
+
+    let local = |store_path: &str| -> &Path {
+        &report
+            .relocation
+            .objects
+            .iter()
+            .find(|o| o.source.store_path == store_path)
+            .unwrap()
+            .path
+    };
+    let out = local(OUT);
+    assert!(out.starts_with(&dirs.prefix));
+    let read = |relative: &str| fs::read_to_string(out.join(relative)).unwrap();
+    assert_eq!(read("share/setup"), "stdenv setup\n");
+    assert_eq!(read("share/src"), "fetched source\n");
+    assert_eq!(read("share/sh"), "sandbox-sh\n");
+    // Run the relocated package. It execs the relocated tool through the
+    // relocated BusyBox, outside any sandbox.
+    let run = std::process::Command::new(out.join("bin/hello"))
+        .arg("hi")
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), "tool says hi\n");
+    assert!(read("bin/hello").contains(local(TOOL).to_str().unwrap()));
+}

@@ -1,0 +1,260 @@
+//! Call a locked flake graph the way Nix does for `nix build`, then report
+//! the selected package's complete derivation closure. Every node is a
+//! verified archive. No input is fetched and no builder runs.
+use super::context::{Context, Dependencies, contextual};
+use super::{Eval, Fields, Head, Id, Thunk};
+use crate::bundle::{Bundle, TreeId};
+use crate::{Error, Result};
+use serde_json::Value as Json;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+/// Source metadata that Nix exposes on a locked input besides `outPath`.
+pub(crate) enum Meta {
+    Int(i64),
+    Text(String),
+}
+
+/// One lock node bound to an archive tree.
+pub(crate) struct LockedNode<'s> {
+    pub tree: TreeId,
+    pub flake: bool,
+    /// The flake's subdirectory inside its archive, or empty.
+    pub dir: &'s str,
+    /// Input name to lock label, with follows resolved.
+    pub inputs: &'s BTreeMap<String, String>,
+    /// `sourceInfo` fields other than `outPath`, such as `narHash` and `rev`.
+    pub info: Vec<(&'static str, Meta)>,
+}
+
+/// The selected package and every derivation needed to build it.
+pub(crate) struct Evaluated {
+    pub attribute: String,
+    pub drv_path: String,
+    pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
+    pub sources: BTreeSet<String>,
+}
+
+pub(crate) fn evaluate(
+    bundle: &Bundle<'_>,
+    expr: &crate::parse::Expr,
+    nodes: &BTreeMap<String, LockedNode<'_>>,
+    root: &str,
+    system: &str,
+    package: &str,
+    limits: &crate::archive::Limits,
+) -> Result<Evaluated> {
+    let (mut eval, _) = Eval::new(expr, bundle.order(), true, Some(bundle))?;
+    eval.target = Some(crate::CompatibilityTarget::Nix2_36);
+    eval.depth_limit = limits.depth;
+    eval.budget = limits.work;
+    eval.identities.records = Some(BTreeMap::new());
+    match eval.locked_package(nodes, root, system, package) {
+        Ok(found) => Ok(found),
+        Err(error) => Err(eval.located(error)),
+    }
+}
+
+impl<'a> Eval<'a> {
+    fn locked_package(
+        &mut self,
+        nodes: &BTreeMap<String, LockedNode<'_>>,
+        root: &str,
+        system: &str,
+        package: &str,
+    ) -> Result<Evaluated> {
+        // Reserve one thunk per label before linking any edges, so an
+        // input shared through follows is a single value.
+        let mut ids = BTreeMap::new();
+        for label in nodes.keys() {
+            self.charge(128 + label.len())?;
+            ids.insert(label.as_str(), self.push(Thunk::Busy));
+        }
+        for (label, node) in nodes {
+            let thunk = self.locked_node(node, &ids)?;
+            self.heap[ids[label.as_str()]] = thunk;
+        }
+        let flake = self.force(ids[root], 0)?;
+        let (attribute, value) = self.installable(flake, system, package)?;
+        if !matches!(
+            self.try_select(&value, "type", 0)?.map(Head::without_context),
+            Some(Head::String(kind)) if kind.as_ref() == "derivation"
+        ) {
+            return Err(Error::Type("derivation package"));
+        }
+        let drv_path = match self.select(value, "drvPath", 0)?.without_context() {
+            Head::String(path) => path.to_string(),
+            _ => return Err(Error::Type("derivation path string")),
+        };
+        self.closure(attribute, drv_path)
+    }
+
+    // Nix's call-flake gives each flake `outputs // sourceInfo // { outPath;
+    // inputs; outputs; sourceInfo; _type = "flake"; }`. A source-only input
+    // is `sourceInfo // { outPath; sourceInfo; }`.
+    fn locked_node(
+        &mut self,
+        node: &LockedNode<'_>,
+        ids: &BTreeMap<&str, Id>,
+    ) -> Result<Thunk<'a>> {
+        let (_, store_path) = self.archive(node.tree)?;
+        self.charge(1024 + 2 * store_path.len() + node.dir.len())?;
+        let context = |path: &str| {
+            Context::from([(
+                Rc::from(path),
+                Dependencies {
+                    path: true,
+                    archive_root_copy: true,
+                    ..Default::default()
+                },
+            )])
+        };
+        let source_path = self.push(Thunk::Done(contextual(
+            store_path.into(),
+            context(store_path),
+        )));
+        let out_path = if node.dir.is_empty() {
+            source_path
+        } else {
+            let path = format!("{store_path}/{}", node.dir);
+            self.push(Thunk::Done(contextual(path.into(), context(store_path))))
+        };
+        let mut info = BTreeMap::from([(Cow::Borrowed("outPath"), source_path)]);
+        for (key, value) in &node.info {
+            let value = match value {
+                Meta::Int(n) => Head::Int(*n),
+                Meta::Text(text) => {
+                    self.charge(text.len())?;
+                    Head::String(text.as_str().into())
+                }
+            };
+            info.insert(Cow::Borrowed(*key), self.push(Thunk::Done(value)));
+        }
+        let source_info: Fields<'a> = info.clone().into_iter().collect();
+        let source_info = self.push(Thunk::Done(Head::Set(Rc::new(source_info))));
+        let mut overlay = info;
+        overlay.insert(Cow::Borrowed("outPath"), out_path);
+        overlay.insert(Cow::Borrowed("sourceInfo"), source_info);
+        if !node.flake {
+            return Ok(Thunk::Done(Head::Set(Rc::new(
+                overlay.into_iter().collect(),
+            ))));
+        }
+        let mut inputs = Fields::new();
+        for (name, label) in node.inputs {
+            self.charge(128 + name.len())?;
+            let id = *ids
+                .get(label.as_str())
+                .ok_or_else(|| Error::MissingSource(label.clone()))?;
+            inputs.push((Cow::Owned(name.clone()), id));
+        }
+        let inputs = Rc::new(inputs);
+        let kind = self.push(Thunk::Done(Head::String("flake".into())));
+        let input_set = self.push(Thunk::Done(Head::Set(inputs.clone())));
+        overlay.insert(Cow::Borrowed("inputs"), input_set);
+        overlay.insert(Cow::Borrowed("_type"), kind);
+        let path = if node.dir.is_empty() {
+            "flake.nix".to_owned()
+        } else {
+            format!("{}/flake.nix", node.dir)
+        };
+        Ok(Thunk::LockedFlake {
+            tree: node.tree,
+            path: path.into(),
+            inputs,
+            overlay: Rc::new(overlay.into_iter().collect()),
+        })
+    }
+
+    // The node's thunk is Busy while the outputs function runs. Its fields
+    // see the memoized flake once the call returns, as `self` does in Nix.
+    pub(super) fn apply_locked_flake(
+        &mut self,
+        this: Id,
+        (tree, path): (TreeId, &str),
+        inputs: &Fields<'a>,
+        overlay: &Fields<'a>,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        if depth >= self.depth_limit {
+            return Err(Error::Limit);
+        }
+        self.charge(256 + 128 * (inputs.len() + overlay.len()))?;
+        let entry = self.module(tree, path)?;
+        let module = self.force(entry, depth + 1)?;
+        let outputs = self.select(module, "outputs", depth + 1)?;
+        let mut args = inputs.to_vec();
+        let at = args.partition_point(|(key, _)| key.as_ref() < "self");
+        if args.get(at).is_some_and(|(key, _)| key == "self") {
+            return Err(Error::Duplicate("self".into()));
+        }
+        args.insert(at, (Cow::Borrowed("self"), this));
+        let arg = self.push(Thunk::Done(Head::Set(Rc::new(args))));
+        let Head::Set(fields) = self.apply(outputs, arg, depth + 1)? else {
+            return Err(Error::Type("flake outputs attribute set"));
+        };
+        self.charge(128 * fields.len())?;
+        let outputs = self.push(Thunk::Done(Head::Set(fields.clone())));
+        let mut merged: BTreeMap<Cow<'a, str>, Id> = fields.iter().cloned().collect();
+        merged.extend(overlay.iter().cloned());
+        merged.insert(Cow::Borrowed("outputs"), outputs);
+        Ok(Head::Set(Rc::new(merged.into_iter().collect())))
+    }
+
+    // `nix build .#NAME` tries packages, then legacyPackages, for the
+    // current system. Only a missing attribute moves on to the next one.
+    fn installable(
+        &mut self,
+        flake: Head<'a>,
+        system: &str,
+        package: &str,
+    ) -> Result<(String, Head<'a>)> {
+        for prefix in ["packages", "legacyPackages"] {
+            let mut value = flake.clone();
+            let mut found = true;
+            for name in [prefix, system, package] {
+                match self.try_select(&value, name, 0)? {
+                    Some(next) => value = next,
+                    None if matches!(value, Head::Set(_)) => {
+                        found = false;
+                        break;
+                    }
+                    None => return Err(Error::Type("attribute set")),
+                }
+            }
+            if found {
+                return Ok((format!("{prefix}.{system}.{package}"), value));
+            }
+        }
+        Err(Error::Missing(format!(
+            "packages.{system}.{package} or legacyPackages.{system}.{package}"
+        )))
+    }
+
+    // Every input of a lowered derivation was itself lowered first, since
+    // its hash enters the dependent's identity.
+    fn closure(&mut self, attribute: String, drv_path: String) -> Result<Evaluated> {
+        let mut records = self.identities.records.take().unwrap_or_default();
+        let mut derivations = BTreeMap::new();
+        let mut sources = BTreeSet::new();
+        let mut pending = vec![drv_path.clone()];
+        while let Some(path) = pending.pop() {
+            if derivations.contains_key(&path) {
+                continue;
+            }
+            let record = records
+                .remove(&path)
+                .ok_or(Error::Unsupported("unknown input derivation"))?;
+            pending.extend(record.inputs);
+            sources.extend(record.sources);
+            derivations.insert(path, (record.outputs, record.json));
+        }
+        Ok(Evaluated {
+            attribute,
+            drv_path,
+            derivations,
+            sources,
+        })
+    }
+}

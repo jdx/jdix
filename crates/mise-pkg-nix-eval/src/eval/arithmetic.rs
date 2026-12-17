@@ -1,6 +1,6 @@
-use super::{Eval, Head, StringBuffer};
 #[cfg(feature = "verified-sources")]
-use super::{Imports, builtins};
+use super::builtins;
+use super::{Eval, Head, StringBuffer};
 use crate::parse::Arithmetic;
 use crate::{Error, Result};
 #[cfg(feature = "verified-sources")]
@@ -75,7 +75,7 @@ impl<'a> Eval<'a> {
                 Arithmetic::Add,
                 x @ (Head::String(_) | Head::ContextString(..) | Head::Set(_)),
                 y @ (Head::String(_) | Head::ContextString(..) | Head::Set(_) | Head::Path(_)),
-            ) if self.archive_source().is_some() => {
+            ) if self.archive_mode() => {
                 let mut output = StringBuffer::default();
                 // In Nix 2.36 only a string on the left requests a store
                 // copy. A set starts concatenation with lexical paths,
@@ -99,13 +99,7 @@ impl<'a> Eval<'a> {
                 self.raw_path(tree, &suffix)?
             }
             #[cfg(feature = "verified-sources")]
-            (Arithmetic::Add, Head::Path(base), Head::String(suffix))
-                if self
-                    .imports
-                    .as_ref()
-                    .and_then(Imports::archive_root)
-                    .is_some() =>
-            {
+            (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.archive_mode() => {
                 self.charge(128 + base.target_len() + suffix.len())?;
                 Head::Path(Rc::new(base.append_archive_path(&suffix)?))
             }

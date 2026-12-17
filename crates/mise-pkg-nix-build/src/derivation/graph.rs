@@ -266,14 +266,37 @@ impl BuildGraph {
         self.run(cache, Some(fetcher), StorePlan::execute_trusted)
     }
 
+    /// Like [Self::execute_trusted], but return every node's output in
+    /// [Self::order], each with its .drv key.
+    pub(crate) fn execute_each_trusted(
+        &self,
+        cache: &mut BuildCache,
+    ) -> Result<Vec<(&str, StoreOutput)>, BuildError> {
+        let outputs = self.run_each(cache, None, StorePlan::execute_trusted)?;
+        Ok(self.order().zip(outputs).collect())
+    }
+
     fn run(
+        &self,
+        cache: &mut BuildCache,
+        fetcher: Option<&mut Fetcher<'_>>,
+        execute: impl FnMut(StorePlan) -> Result<StoreOutput, BuildError>,
+    ) -> Result<StoreOutput, BuildError> {
+        let mut outputs = self.run_each(cache, fetcher, execute)?;
+        Ok(outputs
+            .pop()
+            .expect("a validated graph always contains its root"))
+    }
+
+    fn run_each(
         &self,
         cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
         mut execute: impl FnMut(StorePlan) -> Result<StoreOutput, BuildError>,
-    ) -> Result<StoreOutput, BuildError> {
+    ) -> Result<Vec<StoreOutput>, BuildError> {
         let mut pool = self.pool.clone();
         let mut built = BTreeMap::new();
+        let mut outputs = Vec::with_capacity(self.nodes.len());
         for (index, node) in self.nodes.iter().enumerate() {
             let bindings = node
                 .edges
@@ -292,11 +315,11 @@ impl BuildGraph {
                         fetcher.as_deref_mut(),
                         &mut cache.fixed,
                     )?;
-                    if index + 1 == self.nodes.len() {
-                        return Ok(output);
+                    if index + 1 < self.nodes.len() {
+                        pool.insert(output.object.clone())?;
+                        built.insert(edge(&node.name), output.object.store_path.clone());
                     }
-                    pool.insert(output.object.clone())?;
-                    built.insert(edge(&node.name), output.object.store_path);
+                    outputs.push(output);
                     continue;
                 }
             };
@@ -325,13 +348,13 @@ impl BuildGraph {
                     .insert(directory, output.object.nar_hash.clone());
                 output
             };
-            if index + 1 == self.nodes.len() {
-                return Ok(output);
+            if index + 1 < self.nodes.len() {
+                pool.insert(output.object.clone())?;
+                built.insert(edge(&node.name), output.object.store_path.clone());
             }
-            pool.insert(output.object.clone())?;
-            built.insert(edge(&node.name), output.object.store_path);
+            outputs.push(output);
         }
-        unreachable!("a validated graph always contains its root")
+        Ok(outputs)
     }
 }
 

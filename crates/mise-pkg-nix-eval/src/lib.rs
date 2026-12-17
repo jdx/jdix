@@ -12,7 +12,8 @@
 //!
 //! Arithmetic uses checked signed 64-bit integers. Multiplication and division
 //! bind more tightly than addition and subtraction. Integer division truncates
-//! toward zero. Use spaces around `/` to distinguish it from a path literal.
+//! toward zero. `builtins.div` is the curried form of `/`. Use spaces around
+//! `/` to distinguish it from a path literal.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
@@ -50,6 +51,9 @@
 //! metacharacters, or a single ASCII bracket set repeated with `+`. Either
 //! delimiter can be enclosed in a capture.
 //!
+//! `builtins.parseDrvName` splits a context-free string into `name` and `version`
+//! at the first hyphen followed by a byte other than an ASCII letter.
+//! Without such a hyphen the version is empty.
 //! `builtins.splitVersion` splits a string at dots, hyphens and transitions
 //! between ASCII digits and other characters. It preserves leading zeros
 //! and omits empty components. [`builtins.compareVersions`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-compareVersions)
@@ -199,6 +203,26 @@ pub enum Error {
     AssertionFailed,
     Recursion,
     Limit,
+    /// A `builtins` attribute this evaluator does not implement, by name.
+    UnsupportedBuiltin(String),
+    /// An error raised while evaluating the binding defined at a source
+    /// position. `file` is the module's logical store path.
+    At {
+        file: String,
+        line: u32,
+        column: u32,
+        error: Box<Error>,
+    },
+}
+
+impl Error {
+    /// The underlying error, without any source position.
+    pub fn root(&self) -> &Error {
+        match self {
+            Self::At { error, .. } => error.root(),
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -232,6 +256,16 @@ impl fmt::Display for Error {
             Self::AssertionFailed => f.write_str("assertion failed"),
             Self::Recursion => f.write_str("infinite recursion"),
             Self::Limit => f.write_str("Nix expression exceeds evaluator limits"),
+            Self::UnsupportedBuiltin(name) => write!(f, "unsupported Nix built-in builtins.{name}"),
+            Self::At {
+                file,
+                line,
+                column,
+                error,
+            } => write!(
+                f,
+                "{error}\n  while evaluating the binding at {file}:{line}:{column}"
+            ),
         }
     }
 }
@@ -240,6 +274,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Inputs(error) => Some(error.as_ref()),
+            Self::At { error, .. } => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -299,11 +334,16 @@ impl CompatibilityTarget {
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"`.
-    /// Only archive path values grant access to `import`, `builtins.readFile`,
-    /// `builtins.readDir` and `builtins.pathExists`. Strings and sets are
-    /// rejected, except that `pathExists` returns false for a plain absolute
-    /// string outside the store, as pure evaluation does, without checking
-    /// the host. Strings for the store, its parents or the archive fail.
+    /// `import`, `builtins.readFile`, `builtins.readDir` and
+    /// `builtins.pathExists` accept archive paths. They also accept a string,
+    /// or a set's `outPath`, made from the verified root's interpolation
+    /// `"${./.}"` and an optional canonical suffix, such as
+    /// `import nixpkgs { … }` or `"${./.}/sub"`. Sets with custom
+    /// `__toString` hooks are unsupported. Plain strings, reconstructed
+    /// contexts and copies of subpaths grant no access, except that
+    /// `pathExists` returns false for a plain absolute string outside the
+    /// store, as pure evaluation does, without checking the host. Other
+    /// strings for the store, its parents or the archive fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// Static absolute path literals can occur in unused expressions. Forcing

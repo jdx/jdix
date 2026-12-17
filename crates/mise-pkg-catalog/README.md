@@ -23,6 +23,31 @@ target/debug/mise-pkg lookup --index "$out/catalog" --key "$out/public.key" \
 
 The last command prints `/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin`.
 
+## Prepare reviewed rows for immutable storage
+
+`bundle-rows` prepares a new local directory from a JSON array of approved
+resolutions. It writes one object to `rows/<sha256>.json` and a small
+`review.json` descriptor containing `schema` (`mise-pkg-approved-rows-v1`),
+`sha256` and `row_count`. Keep the descriptor with the approval in Git. The
+object key is the SHA-256 of its exact compact JSON bytes. Rows are sorted by
+tool, system, attribute, version and output using byte order. The sort keeps
+the object deterministic even when the input array is reordered.
+
+```sh
+work=$(mktemp -d)
+cli=$(python3 -B -m catalog.build)
+python3 -B -m catalog.rows fetch "$cli" >"$work/approved.json"
+"$cli" catalog bundle-rows "$work/bundle" "$work/approved.json"
+"$cli" catalog verify-rows "$work/bundle/review.json" \
+  "$work/bundle/rows/"*.json > "$work/verified-rows.json"
+```
+
+Supply `verify-rows` with the descriptor from an independently trusted review.
+It checks the digest, schema, row count, resolution validity and canonical
+encoding before writing the exact verified array to stdout. The commands read
+local files and require neither a signing seed nor network access. Approval
+arrays and row objects are limited to 16 MiB and descriptors to 4 KiB.
+
 ## Installer metadata
 
 Use `stage-install DEST SEQUENCE ISSUED EXPIRES CACHE ROW.json...` to build
@@ -30,6 +55,12 @@ a v2 index. Supply a local directory of raw `<hash>.narinfo` files. The store
 client checks the pinned path and cache.nixos.org-1 signatures for every
 reachable object before signing. Missing or invalid metadata aborts staging.
 No archives or network access are needed.
+
+To designate the result for `latest`, wrap that input file's resolution in
+`{"preferred": <resolution>}`. Each tool and system may have one marked
+resolution. Other input files keep the plain resolution form. Use the same
+marks for `verify-install` and `promote-install` as for `stage-install`. The
+signature covers the preference through the shard digest.
 
 The catalog pins the exact root narinfo bytes, including transport fields
 outside the cache signature. A transport change requires a new catalog.

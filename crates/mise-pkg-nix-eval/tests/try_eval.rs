@@ -106,7 +106,10 @@ fn unsupported_features_are_never_reported_as_failures() {
         "builtins.tryEval (<a//b>)",
     ] {
         assert!(
-            matches!(evaluate(expr), Err(Error::Unsupported(_))),
+            matches!(
+                evaluate(expr),
+                Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
+            ),
             "{expr}: {:?}",
             evaluate(expr)
         );

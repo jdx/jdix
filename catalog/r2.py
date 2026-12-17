@@ -1,5 +1,7 @@
 """Publish the exact objects of a locally verified catalog mirror."""
 
+from __future__ import annotations
+
 from collections.abc import Iterator
 from contextlib import closing
 from hashlib import sha256
@@ -162,7 +164,7 @@ def _objects(
         yield f"{name}.sig", signature
 
 
-def _verify_public(key: str, expected: bytes) -> None:
+def _public(key: str, limit: int) -> bytes:
     with closing(HTTPSConnection(ORIGIN, timeout=15)) as connection:
         connection.request(
             "GET", f"/{key}", headers={"User-Agent": "mise-pkg", "Cache-Control": "no-cache"}
@@ -170,8 +172,45 @@ def _verify_public(key: str, expected: bytes) -> None:
         with connection.getresponse() as response:
             if response.status != 200:
                 raise RuntimeError(f"public read of {key} returned HTTP {response.status}")
-            if response.read(len(expected) + 1) != expected:
-                raise RuntimeError(f"public bytes differ for {key}")
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise RuntimeError(f"public bytes differ for {key}: oversized object")
+            return data
+
+
+def _verify_public(key: str, expected: bytes) -> None:
+    if _public(key, len(expected)) != expected:
+        raise RuntimeError(f"public bytes differ for {key}")
+
+
+def _immutable(r2: _R2, key: str, data: bytes) -> None:
+    try:
+        r2.put(key, data)
+    except _AwsError:
+        stored = r2.get(key, len(data))
+        if stored is None:
+            raise
+        if stored[0] != data:
+            raise RuntimeError(f"immutable R2 object differs: {key}") from None
+    _verify_public(key, data)
+
+
+def review_digest(path: Path) -> str:
+    return _hex(json.loads(_read(path, 4096))["sha256"])
+
+
+def fetch_rows(digest: str) -> bytes:
+    data = _public(f"rows/{_hex(digest)}.json", LIMIT)
+    if sha256(data).hexdigest() != digest:
+        raise ValueError("catalog rows do not match the reviewed digest")
+    return data
+
+
+def upload_rows(data: bytes) -> None:
+    """Stage a public object for review. This never updates the signed feed."""
+    if not 0 < len(data) <= LIMIT:
+        raise ValueError("invalid row object size")
+    _immutable(_R2(), f"rows/{sha256(data).hexdigest()}.json", data)
 
 
 def get_pointer(key_id: str) -> bytes | None:
@@ -200,16 +239,7 @@ def publish(mirror: Path, key_id: str, previous: bytes | None, expires: int) -> 
         raise RuntimeError("R2 stable pointer differs from the trusted previous pointer")
 
     for name, data in _objects(feed, sequence, snapshot_id, expires):
-        key = f"{prefix}/{name}"
-        try:
-            r2.put(key, data)
-        except _AwsError:
-            stored = r2.get(key, len(data))
-            if stored is None:
-                raise
-            if stored[0] != data:
-                raise RuntimeError(f"immutable R2 object differs: {key}") from None
-        _verify_public(key, data)
+        _immutable(r2, f"{prefix}/{name}", data)
 
     if time.time() >= expires:
         raise RuntimeError("catalog candidate expired before the channel write")

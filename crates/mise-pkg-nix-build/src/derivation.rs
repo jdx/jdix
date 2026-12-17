@@ -9,7 +9,7 @@ mod fixed;
 mod graph;
 mod native;
 mod relocated;
-mod store;
+pub(crate) mod store;
 pub use fixed::Fetcher;
 pub use graph::{BuildCache, BuildGraph};
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};

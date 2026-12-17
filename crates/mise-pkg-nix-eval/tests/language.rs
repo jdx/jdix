@@ -150,7 +150,10 @@ fn unsupported_features_do_not_consult_the_host() {
         "builtins.readFile \"/tmp/example\"",
     ] {
         assert!(
-            matches!(evaluate(source), Err(Error::Unsupported(_))),
+            matches!(
+                evaluate(source),
+                Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
+            ),
             "{source}"
         );
     }
@@ -232,7 +235,10 @@ fn first_set_definition_determines_recursive_scope() {
 
 #[test]
 fn distinguish_strings_from_functions_and_interpolation() {
-    assert!(matches!(evaluate("(x:x) 0"), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        evaluate("(x:x) 0"),
+        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
+    ));
     assert_eq!(evaluate("(x: x) 0"), Ok(Value::Int(0)));
     assert_eq!(evaluate("(_x:_x) 0"), Ok(Value::Int(0)));
     assert_eq!(

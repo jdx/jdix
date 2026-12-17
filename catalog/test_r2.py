@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from catalog import r2
+from catalog import build, r2, rows
 
 
 KEY_ID = "a" * 64
@@ -251,3 +251,76 @@ class PublisherTest(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
                     r2.parse_pointer(invalid)
+
+
+class RowsTest(unittest.TestCase):
+    def test_cargo_paths_follow_the_actual_build(self):
+        def artifact(kind, name, path):
+            return {"reason": "compiler-artifact", "target": {"kind": [kind], "name": name},
+                    "executable": path}
+
+        cli = "/alternate path/triple/debug/mise-pkg"
+        checker = "/alternate path/triple/debug/examples/check_platform"
+        messages = [
+            {"reason": "build-finished"},
+            artifact("lib", "mise-pkg", None),
+            artifact("bin", "mise-pkg", cli),
+            artifact("example", "check_platform", checker),
+        ]
+        self.assertEqual(build.executable(messages, "bin", "mise-pkg"), Path(cli))
+        self.assertEqual(build.executable(messages, "example", "check_platform"), Path(checker))
+        for invalid in ([], messages + [artifact("bin", "mise-pkg", "/other")],
+                        [artifact("bin", "mise-pkg", "/malformed\nVAR=value")]):
+            with self.assertRaises(ValueError):
+                build.executable(invalid, "bin", "mise-pkg")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.bundle = Path(tmp.name)
+        self.review = self.bundle / "review.json"
+        self.data = b'[{"tool":"jq"}]'
+        self.digest = hashlib.sha256(self.data).hexdigest()
+        self.review.write_bytes(compact({"sha256": self.digest}))
+        self.key = f"rows/{self.digest}.json"
+        self.cli = Path("/bin/fixture")
+
+    def test_public_rows_must_match_before_verification(self):
+        with patch.object(rows, "REVIEW", self.review), patch.object(
+            r2, "_public", return_value=b"wrong"
+        ) as fetch, patch.object(rows, "verify") as verify:
+            with self.assertRaisesRegex(ValueError, "reviewed digest"):
+                rows.approved(self.cli)
+            fetch.assert_called_once_with(self.key, r2.LIMIT)
+            verify.assert_not_called()
+            fetch.reset_mock()
+            self.review.write_bytes(compact({"sha256": "../stable"}))
+            with self.assertRaises(ValueError):
+                rows.approved(self.cli)
+            fetch.assert_not_called()
+
+    def test_fetch_requires_the_rust_verifier(self):
+        def reject(cli, descriptor, path):
+            self.assertEqual((cli, descriptor), (self.cli, self.review))
+            self.assertEqual(path.read_bytes(), self.data)
+            raise subprocess.CalledProcessError(1, "verify-rows")
+
+        with patch.object(rows, "REVIEW", self.review), patch.object(
+            r2, "_public", return_value=self.data
+        ), patch.object(rows, "verify", side_effect=reject):
+            with self.assertRaises(subprocess.CalledProcessError):
+                rows.approved(self.cli)
+
+    def test_stage_only_writes_verified_object_and_confirms_public_bytes(self):
+        with patch.object(rows, "verify") as verify, patch.object(
+            r2, "_R2"
+        ) as client, patch.object(r2, "_verify_public") as confirm:
+            verify.return_value = b"changed"
+            with self.assertRaisesRegex(ValueError, "unexpected digest"):
+                rows.stage(self.cli, self.bundle)
+            client.assert_not_called()
+            verify.return_value = self.data
+            rows.stage(self.cli, self.bundle)
+            verify.assert_called_with(self.cli, self.review, self.bundle / self.key)
+            client.return_value.put.assert_called_once_with(self.key, self.data)
+            confirm.assert_called_once_with(self.key, self.data)

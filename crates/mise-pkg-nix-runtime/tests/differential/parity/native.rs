@@ -1,9 +1,10 @@
-//! The native side: the locked-graph planner as shipped, and the verified
+//! The native side: the locked flake closure as shipped, and the verified
 //! archive evaluator with the flake call emulated in an expression.
 use crate::SYSTEM;
-use mise_pkg_nix_eval::{ArchiveProfile, CompatibilityTarget, PackagePlan, Value, verified};
-use mise_pkg_nix_runtime::DerivationPlan;
-use mise_pkg_store::source::{LargeSource, VerifiedSource};
+use mise_pkg_nix_eval::verified::{self, FlakeClosure};
+use mise_pkg_nix_eval::{ArchiveProfile, CompatibilityTarget, Value};
+use mise_pkg_nix_runtime::DerivationClosure;
+use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -42,7 +43,6 @@ pub struct Info {
 }
 
 pub struct Native<'a> {
-    nar: &'a [u8],
     source: LargeSource<'a>,
     nar_hash: String,
     flake: &'a str,
@@ -234,7 +234,6 @@ fn info(value: Json) -> Result<Info, Json> {
 impl<'a> Native<'a> {
     pub fn new(nar: &'a [u8], nar_hash: &str, flake: &'a str, lock: &'a str) -> io::Result<Self> {
         Ok(Self {
-            nar,
             source: LargeSource::verify(nar, nar_hash)?,
             nar_hash: nar_hash.to_owned(),
             flake,
@@ -308,17 +307,22 @@ in
         info(self.evaluate(&self.emulation(substitute, package, &body))?)
     }
 
-    /// The locked-graph planner exactly as a caller would use it, with the
-    /// GitHub-locked fixture and the same verified nixpkgs archive.
-    pub fn locked_graph(&self, package: &str) -> Result<PackagePlan, Json> {
-        let source = VerifiedSource::verify(self.nar, &self.nar_hash).map_err(
-            |e| json!({ "stage": "VerifiedSource::verify(nixpkgs)", "message": e.to_string() }),
-        )?;
-        let root = BTreeMap::from([("flake.nix".to_owned(), self.flake.to_owned())]);
-        let archives = BTreeMap::from([("nixpkgs".to_owned(), &source)]);
-        verified::plan_package(&root, self.lock, &archives, SYSTEM, package).map_err(|e| {
+    /// The production API exactly as a caller would use it: the unchanged,
+    /// GitHub-locked fixture as the root archive and the verified nixpkgs
+    /// archive as its only input.
+    pub fn flake_closure(&self, package: &str) -> Result<FlakeClosure, Json> {
+        let files = [
+            ("flake.lock", self.lock.as_bytes(), false),
+            ("flake.nix", self.flake.as_bytes(), false),
+        ];
+        let stage = |stage: &str, message: String| json!({ "stage": stage, "message": message });
+        let nar = nar_from_files(files).map_err(|e| stage("nar_from_files", e.to_string()))?;
+        let root = LargeSource::verify(&nar, &nar_hash(&nar))
+            .map_err(|e| stage("LargeSource::verify(root)", e.to_string()))?;
+        let inputs = BTreeMap::from([("nixpkgs".to_owned(), &self.source)]);
+        verified::flake_closure(self.lock, &root, &inputs, SYSTEM, package).map_err(|e| {
             let mut error = error_json(&e);
-            error["stage"] = "verified::plan_package".into();
+            error["stage"] = "verified::flake_closure".into();
             error
         })
     }
@@ -387,7 +391,7 @@ in
             .collect()
     }
 
-    /// Native errors carry no source position. For a probe that names a
+    /// Archive errors carry no source position. For a probe that names a
     /// file, list the constructs in it the evaluator rejects on their own:
     /// lookup paths (`<name>`) and each `builtins.NAME` that is unsupported.
     fn scan(&self, file: &str) -> Json {
@@ -436,18 +440,64 @@ in
     }
 }
 
-/// The locked-graph planner reports only name, system, builder and args.
-pub fn graph_verdict(result: Result<PackagePlan, Json>, nix: &DerivationPlan) -> Json {
-    match result {
-        Err(error) => json!({ "status": "native-rejected", "error": error }),
-        Ok(plan) => {
-            let native = json!([plan.name, plan.system, plan.builder, plan.args]);
-            let d = &nix.derivation;
-            let official = json!([d["name"], d["system"], d["builder"], d["args"]]);
-            json!({
-                "status": if native == official { "match" } else { "mismatch" },
-                "native": native, "nix": official,
-            })
+/// Compare the complete closure: the same `.drv` paths, and for each one
+/// the same version 4 JSON, field for field.
+pub fn closure_verdict(result: Result<FlakeClosure, Json>, nix: &DerivationClosure) -> Json {
+    let native = match result {
+        Err(error) => return json!({ "status": "native-rejected", "error": error }),
+        Ok(native) => native,
+    };
+    let official: BTreeSet<&String> = nix.derivations.keys().collect();
+    let ours: BTreeSet<&String> = native.derivations.keys().collect();
+    let mut differing = Vec::new();
+    for path in official.intersection(&ours) {
+        let (a, b) = (&nix.derivations[*path], &native.derivations[*path].json);
+        if a == b {
+            continue;
         }
+        let empty = serde_json::Map::new();
+        let (a, b) = (a.as_object().unwrap_or(&empty), b.as_object().unwrap_or(&empty));
+        let mut fields = Vec::new();
+        for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+            let (x, y) = (a.get(key), b.get(key));
+            if x == y {
+                continue;
+            }
+            match (x, y) {
+                (Some(Json::Object(x)), Some(Json::Object(y))) => {
+                    for inner in x.keys().chain(y.keys()).collect::<BTreeSet<_>>() {
+                        if x.get(inner) != y.get(inner) {
+                            fields.push(json!({
+                                "field": format!("{key}.{inner}"),
+                                "nix": x.get(inner), "native": y.get(inner),
+                            }));
+                        }
+                    }
+                }
+                _ => fields.push(json!({ "field": key, "nix": x, "native": y })),
+            }
+        }
+        differing.push(json!({ "drv": path, "fields": fields }));
     }
+    let missing: Vec<&&String> = official.difference(&ours).collect();
+    let extra: Vec<&&String> = ours.difference(&official).collect();
+    let status = if missing.is_empty()
+        && extra.is_empty()
+        && differing.is_empty()
+        && native.drv_path == nix.root.drv_path
+    {
+        "match"
+    } else {
+        "mismatch"
+    };
+    json!({
+        "status": status,
+        "attribute": native.attribute,
+        "drv_path": native.drv_path,
+        "derivations": native.derivations.len(),
+        "sources": native.sources.len(),
+        "missing_from_native": missing,
+        "extra_in_native": extra,
+        "differing": differing,
+    })
 }

@@ -1,4 +1,6 @@
-use mise_pkg_catalog::{PromoteInstall, Stage, StageInstall, Verify, VerifyInstall};
+use mise_pkg_catalog::{
+    BundleRows, PromoteInstall, Stage, StageInstall, Verify, VerifyInstall, VerifyRows,
+};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,8 @@ pub(super) struct Catalog {
 #[derive(Subcommands)]
 #[usage(run)]
 pub(super) enum CatalogCommand {
+    BundleRows(BundleRows),
+    VerifyRows(VerifyRows),
     Stage(Stage),
     StageInstall(StageInstall),
     Verify(Verify),

@@ -8,7 +8,9 @@ pub(super) enum Primitive {
     FromJson,
     FromToml,
     GetEnv,
+    ParseDrvName,
     SplitVersion,
+    Div(Option<Id>),
     Match(Option<Id>),
     Split(Option<Id>),
     Substring(Option<Id>),
@@ -143,7 +145,14 @@ impl<'a> Eval<'a> {
                 Ok(Head::String("".into()))
             }
             Primitive::FromToml => self.decode_toml(arg, depth),
+            Primitive::ParseDrvName => self.parse_drv_name(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
+            Primitive::Div(None) => Ok(Head::Primitive(Primitive::Div(Some(arg)))),
+            Primitive::Div(Some(left)) => {
+                let lhs = self.force(left, depth)?;
+                let rhs = self.force(arg, depth)?;
+                self.arithmetic(lhs, &crate::parse::Arithmetic::Divide, rhs, depth)
+            }
             Primitive::Substring(None) => Ok(Head::Primitive(Primitive::Substring(Some(arg)))),
             Primitive::Substring(Some(start)) => {
                 Ok(Head::Primitive(Primitive::Slice { start, length: arg }))
@@ -259,15 +268,7 @@ impl<'a> Eval<'a> {
             #[cfg(feature = "verified-sources")]
             Primitive::FetchDefault(field) => self.fetch_default(field, arg, depth),
             #[cfg(feature = "verified-sources")]
-            Primitive::Derivation
-                if self
-                    .imports
-                    .as_ref()
-                    .and_then(|i| i.archive_root())
-                    .is_some() =>
-            {
-                self.derivation_metadata(arg, depth)
-            }
+            Primitive::Derivation if self.archive_mode() => self.derivation_metadata(arg, depth),
             Primitive::Derivation => Ok(Head::Recipe(arg)),
             Primitive::Map(None) => Ok(Head::Primitive(Primitive::Map(Some(arg)))),
             Primitive::Map(Some(function)) => self.map(function, arg, depth),
@@ -346,7 +347,7 @@ impl<'a> Eval<'a> {
                 let value = self.force(arg, depth)?;
                 #[cfg(feature = "verified-sources")]
                 if matches!(op, Primitive::DirOf)
-                    && self.archive_source().is_some()
+                    && self.archive_mode()
                     && let Head::Path(path) = &value
                 {
                     self.charge(128 + path.target_len())?;
@@ -433,6 +434,7 @@ impl<'a> Eval<'a> {
                 // same way under pure evaluation. Everything else, including
                 // abort, limits and unsupported features, still propagates.
                 let start = self.unwind.len();
+                let located = self.error_at;
                 self.catching += 1;
                 let result = self.force(arg, depth);
                 self.catching -= 1;
@@ -446,6 +448,7 @@ impl<'a> Eval<'a> {
                 let (success, value) = match result {
                     Ok(_) => (true, arg),
                     Err(Error::Throw(_) | Error::AssertionFailed | Error::LookupPath(_)) => {
+                        self.error_at = located;
                         (false, self.push(super::Thunk::Done(Head::Bool(false))))
                     }
                     Err(other) => return Err(other),

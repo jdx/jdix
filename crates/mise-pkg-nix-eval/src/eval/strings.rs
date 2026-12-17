@@ -173,12 +173,10 @@ impl<'a> Eval<'a> {
                 // toString preserves the lexical suffix, even for a symlink
                 // or missing file. The string grants no import authority.
                 self.charge(literal.target_len() + 128)?;
-                let root = self
-                    .imports
-                    .as_ref()
-                    .and_then(|i| i.archive_root())
-                    .ok_or(Error::Unsupported("path string coercion"))?;
-                let (_, path) = literal.target();
+                let (tree, path) = literal.target();
+                let (_, root) = self
+                    .archive(tree)
+                    .map_err(|_| Error::Unsupported("path string coercion"))?;
                 output.text.push_str(root);
                 if !path.is_empty() {
                     output.text.push('/');
@@ -186,14 +184,12 @@ impl<'a> Eval<'a> {
                 }
             }
             #[cfg(feature = "verified-sources")]
-            Head::Path(literal) if self.archive_source().is_some() => {
+            Head::Path(literal) if self.archive_mode() => {
                 use std::io::ErrorKind;
                 self.charge(512 + literal.target_len())?;
                 let (tree, path) = literal.target();
-                if tree != crate::bundle::ROOT_TREE {
-                    return Err(Error::InvalidSourcePath);
-                }
-                let source = self.archive_source().ok_or(Error::InvalidSourcePath)?;
+                let (source, _) = self.archive(tree)?;
+                let root_copy = path.is_empty();
                 let copied = source
                     .copied_path_metered(&path, |bytes| {
                         self.charge(bytes + 32)
@@ -205,7 +201,9 @@ impl<'a> Eval<'a> {
                         _ => Error::InvalidSourcePath,
                     })?;
                 output.text.push_str(&copied);
-                output.context.entry(copied.into()).or_default().path = true;
+                let deps = output.context.entry(copied.into()).or_default();
+                deps.path = true;
+                deps.archive_root_copy |= root_copy;
             }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),

@@ -118,6 +118,6 @@ fn dynamic_lookup_in_defaults_and_inheritance_respects_static_names() {
     );
     assert!(matches!(
         evaluate(r#"with builtins; readFile "data""#),
-        Err(Error::Unsupported(_))
+        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
     ));
 }

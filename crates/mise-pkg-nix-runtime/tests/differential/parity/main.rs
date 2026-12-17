@@ -16,7 +16,7 @@ use std::time::Instant;
 const FLAKE: &str = include_str!("fixture/flake.nix");
 const LOCK: &str = include_str!("fixture/flake.lock");
 const SYSTEM: &str = "x86_64-linux";
-const PACKAGES: [&str; 2] = ["default", "script"];
+const PACKAGES: [&str; 3] = ["default", "script", "imported"];
 // The runtime mounts the flake source read-only at this path on Linux.
 const SANDBOX_NIXPKGS: &str = "/source/nixpkgs";
 
@@ -493,10 +493,11 @@ fn main() -> io::Result<()> {
             eprintln!("wrote the official closure to {}", file.display());
         }
         let mut strategies = Map::new();
-        let (graph, graph_ms) = timed(|| native.locked_graph(package));
+        eprintln!("evaluating {package} natively (flake-closure)");
+        let (result, closure_ms) = timed(|| native.flake_closure(package));
         strategies.insert(
-            "locked-graph".into(),
-            json!({ "ms": graph_ms, "result": native::graph_verdict(graph, &closure.root) }),
+            "flake-closure".into(),
+            json!({ "ms": closure_ms, "result": native::closure_verdict(result, &closure) }),
         );
         for (name, substitute) in [("archive", false), ("archive-substituted", true)] {
             eprintln!("evaluating {package} natively ({name})");
@@ -541,6 +542,16 @@ fn summary(report: &Json) -> String {
             let status = result["status"].as_str().unwrap_or("?");
             let detail = match status {
                 "native-rejected" => result["error"].to_string(),
+                "mismatch" if result.get("differing").is_some() => format!(
+                    "{} missing, {} extra, {} differing",
+                    result["missing_from_native"].as_array().map_or(0, Vec::len),
+                    result["extra_in_native"].as_array().map_or(0, Vec::len),
+                    result["differing"].as_array().map_or(0, Vec::len),
+                ),
+                "match" if result.get("derivations").is_some() => format!(
+                    "({} derivations, {} sources)",
+                    result["derivations"], result["sources"]
+                ),
                 "mismatch" => result["divergence"]["chain"]
                     .as_array()
                     .and_then(|c| c.last())

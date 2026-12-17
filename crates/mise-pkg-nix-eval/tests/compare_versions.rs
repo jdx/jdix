@@ -75,7 +75,10 @@ fn version_gates_are_explicit_and_report_unmet_requirements() {
         in if missing == [] then map (x: x.key) check.right
            else abort (builtins.concatStringsSep "," missing)
     "#;
-    assert!(matches!(evaluate(gate), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        evaluate(gate),
+        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
+    ));
     let target = CompatibilityTarget::Nix2_36;
     for requirement in ["2.18", "2.36.0pre", "2.36.0"] {
         assert_eq!(
@@ -98,11 +101,11 @@ fn version_gates_are_explicit_and_report_unmet_requirements() {
     );
     assert!(matches!(
         target.evaluate(r#"builtins.readFile "manifest""#),
-        Err(Error::Unsupported(_))
+        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
     ));
     assert!(matches!(
         evaluate("builtins.nixVersion"),
-        Err(Error::Unsupported(_))
+        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
     ));
 }
 

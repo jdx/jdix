@@ -72,13 +72,19 @@ fn pure_configuration_skips_the_unreachable_filesystem_probe() {
         "builtins ? getEnv",
         r#"builtins.getEnv "HOME""#,
     ] {
-        assert!(matches!(evaluate(source), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            evaluate(source),
+            Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
+        ));
     }
     for source in [
         "builtins ? pathExists",
         "builtins.readFile or null",
         "with { unknown = true; }; with builtins; unknown",
     ] {
-        assert!(matches!(PURE.evaluate(source), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            PURE.evaluate(source),
+            Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
+        ));
     }
 }

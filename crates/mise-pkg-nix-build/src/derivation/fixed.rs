@@ -436,7 +436,7 @@ impl Fixed {
             if !matches!(resolved.as_slice(), [root] if root.references.is_empty()) {
                 return Err(self.failed("cached output has references"));
             }
-            let installed = client.install(&store_path, directory, &mut root_only)?;
+            let installed = client.install_verbatim(&store_path, directory, &mut root_only)?;
             let [item] = installed.as_slice() else {
                 return Err(self.failed("cached output has references"));
             };

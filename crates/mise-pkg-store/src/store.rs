@@ -40,7 +40,33 @@ impl Client {
         &self,
         root: &str,
         store: &Path,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Vec<Installed>, Error> {
+        self.install_with(root, store, fetch, false)
+    }
+
+    /// Like [Self::install], but keep every symlink target exactly as
+    /// signed, absolute `/nix/store` targets and links between objects
+    /// included. Links are neither checked nor followed, so the objects are
+    /// only meaningful at their original store paths, such as build inputs
+    /// mounted read-only at `/nix/store` in a sandbox. The store layouts
+    /// differ, so never share a directory with [Self::install]. An object in
+    /// the other layout fails verification.
+    pub fn install_verbatim<R: Read>(
+        &self,
+        root: &str,
+        store: &Path,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Vec<Installed>, Error> {
+        self.install_with(root, store, fetch, true)
+    }
+
+    fn install_with<R: Read>(
+        &self,
+        root: &str,
+        store: &Path,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
+        verbatim: bool,
     ) -> Result<Vec<Installed>, Error> {
         // Anchor before any callback can change the working directory. Trim
         // trailing slashes and /. without resolving the final symlink.
@@ -80,6 +106,7 @@ impl Client {
                     .filter(|r| verified.contains(r.as_str()))
                     .map(|r| &r[PREFIX.len()..])
                     .collect(),
+                verbatim,
             };
             install_one(object, &path, &links, &mut fetch).map_err(|source| Error::Store {
                 path: object.store_path.clone(),

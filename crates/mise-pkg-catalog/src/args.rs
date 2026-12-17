@@ -1,7 +1,48 @@
-use crate::{Result, Verified, promote, raw, stage, verify, verify_install};
+use crate::{Result, Verified, promote, raw, rows, stage, verify, verify_install};
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use usage_rs::{Args, Run};
+
+/// Prepare a content-addressed object and review descriptor from approved resolutions
+#[derive(Args)]
+#[usage(effect = "write")]
+pub struct BundleRows {
+    /// New bundle directory
+    dest: PathBuf,
+    /// JSON array of approved resolutions
+    approved: PathBuf,
+}
+
+impl Run for BundleRows {
+    type Output = Result<()>;
+
+    fn run(self) -> Self::Output {
+        rows::bundle(&self.dest, &self.approved)
+    }
+}
+
+/// Verify an approved row object against a review descriptor and print the canonical JSON array
+#[derive(Args)]
+#[usage(effect = "read")]
+pub struct VerifyRows {
+    /// Trusted review descriptor
+    review: PathBuf,
+    /// Local file containing the immutable row object
+    object: PathBuf,
+}
+
+impl Run for VerifyRows {
+    type Output = Result<()>;
+
+    fn run(self) -> Self::Output {
+        let bytes = rows::verify(&self.review, &self.object)?;
+        let mut output = io::stdout().lock();
+        output.write_all(&bytes)?;
+        output.flush()?;
+        Ok(())
+    }
+}
 
 #[derive(Args)]
 struct SnapshotArgs {

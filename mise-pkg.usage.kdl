@@ -27,6 +27,16 @@ cmd lookup help="Print the Nix store path for an exact output after verifying it
 }
 cmd catalog help="Stage, verify and publish signed package catalogs" subcommand_required=#true {
     flag "-h --help" help="Print help" action=help builtin=#true
+    cmd bundle-rows help="Prepare a content-addressed object and review descriptor from approved resolutions" effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <DEST> help="New bundle directory"
+        arg <APPROVED> help="JSON array of approved resolutions"
+    }
+    cmd verify-rows help="Verify an approved row object against a review descriptor and print the canonical JSON array" effect=read {
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <REVIEW> help="Trusted review descriptor"
+        arg <OBJECT> help="Local file containing the immutable row object"
+    }
     cmd stage help="Stage and sign a catalog from resolution rows, with a raw 32-byte seed on stdin" effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <DEST> help="New staging directory"
