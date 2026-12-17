@@ -1,0 +1,171 @@
+//! Shared canonical [Nix Archive](https://nix.dev/manual/nix/latest/protocols/nix-archive)
+//! decoder. Paths are relative, slash-separated bytes. Only the root is empty.
+use std::io::{self, Read};
+
+pub(crate) fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+pub(crate) const MAGIC: &[u8] = b"nix-archive-1";
+pub(crate) const MAX_NODES: usize = 100_000;
+pub(crate) const MAX_DEPTH: usize = 64;
+
+pub(crate) fn padding(len: u64) -> &'static [u8] {
+    &[0; 8][..(len.wrapping_neg() % 8) as usize]
+}
+
+pub(crate) trait Sink<R> {
+    fn directory(&mut self, path: &[u8]) -> io::Result<()>;
+    fn end_directory(&mut self, _path: &[u8]) {}
+    // Consume exactly len bytes. Padding belongs to the decoder.
+    fn file(&mut self, path: &[u8], executable: bool, input: &mut R, len: u64) -> io::Result<()>;
+    fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize) -> io::Result<()>;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Root {
+    Directory,
+    File,
+}
+
+struct Archive<R> {
+    input: R,
+    remaining: usize,
+}
+
+pub(crate) fn decode<R: Read, S: Sink<R>>(
+    input: R,
+    start: impl FnOnce(Root) -> io::Result<S>,
+) -> io::Result<S> {
+    let mut archive = Archive {
+        input,
+        remaining: MAX_NODES,
+    };
+    archive.expect(MAGIC)?;
+    let kind = archive.kind()?;
+    let mut sink = start(match kind.as_slice() {
+        b"regular" => Root::File,
+        b"directory" => Root::Directory,
+        _ => return Err(invalid("unsupported NAR root")),
+    })?;
+    archive.node(&kind, &mut Vec::new(), 0, &mut sink)?;
+    if archive.input.read(&mut [0])? != 0 {
+        return Err(invalid("trailing NAR data"));
+    }
+    Ok(sink)
+}
+
+impl<R: Read> Archive<R> {
+    fn length(&mut self) -> io::Result<u64> {
+        let mut bytes = [0; 8];
+        self.input.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn pad(&mut self, len: u64) -> io::Result<()> {
+        let expected = padding(len);
+        let mut bytes = [0; 8];
+        self.input.read_exact(&mut bytes[..expected.len()])?;
+        if bytes != [0; 8] {
+            return Err(invalid("nonzero NAR padding"));
+        }
+        Ok(())
+    }
+
+    fn string(&mut self, max: u64) -> io::Result<Vec<u8>> {
+        let len = self.length()?;
+        if len > max {
+            return Err(invalid("oversized NAR string"));
+        }
+        let mut bytes = vec![0; len as usize];
+        self.input.read_exact(&mut bytes)?;
+        self.pad(len)?;
+        Ok(bytes)
+    }
+
+    fn expect(&mut self, token: &[u8]) -> io::Result<()> {
+        if self.string(16)? != token {
+            return Err(invalid("unexpected NAR token"));
+        }
+        Ok(())
+    }
+
+    fn kind(&mut self) -> io::Result<Vec<u8>> {
+        self.expect(b"(")?;
+        self.expect(b"type")?;
+        self.string(16)
+    }
+
+    fn node(
+        &mut self,
+        kind: &[u8],
+        path: &mut Vec<u8>,
+        depth: usize,
+        sink: &mut impl Sink<R>,
+    ) -> io::Result<()> {
+        if depth > MAX_DEPTH || self.remaining == 0 {
+            return Err(invalid("NAR tree exceeds limits"));
+        }
+        self.remaining -= 1;
+        match kind {
+            b"directory" => {
+                sink.directory(path)?;
+                let mut previous = Vec::new();
+                loop {
+                    match self.string(16)?.as_slice() {
+                        b")" => break,
+                        b"entry" => {}
+                        _ => return Err(invalid("expected NAR directory entry")),
+                    }
+                    self.expect(b"(")?;
+                    self.expect(b"name")?;
+                    let name = self.string(255)?;
+                    if name <= previous
+                        || matches!(name.as_slice(), b"." | b"..")
+                        || name.contains(&b'/')
+                        || name.contains(&0)
+                    {
+                        return Err(invalid("unsafe or unordered NAR entry"));
+                    }
+                    self.expect(b"node")?;
+                    let kind = self.kind()?;
+                    let parent = path.len();
+                    if parent != 0 {
+                        path.push(b'/');
+                    }
+                    path.extend_from_slice(&name);
+                    self.node(&kind, path, depth + 1, sink)?;
+                    path.truncate(parent);
+                    self.expect(b")")?;
+                    previous = name;
+                }
+                sink.end_directory(path);
+                return Ok(());
+            }
+            b"regular" => {
+                let executable = match self.string(16)?.as_slice() {
+                    b"executable" => {
+                        self.expect(b"")?;
+                        self.expect(b"contents")?;
+                        true
+                    }
+                    b"contents" => false,
+                    _ => return Err(invalid("invalid NAR regular file")),
+                };
+                let len = self.length()?;
+                sink.file(path, executable, &mut self.input, len)?;
+                self.pad(len)?;
+            }
+            b"symlink" => {
+                self.expect(b"target")?;
+                let target = self.string(4096)?;
+                if target.is_empty() || target.contains(&0) {
+                    return Err(invalid("invalid symlink target"));
+                }
+                sink.symlink(path, target, depth)?;
+            }
+            _ => return Err(invalid("unknown NAR node type")),
+        }
+        self.expect(b")")
+    }
+}
