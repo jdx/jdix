@@ -169,15 +169,19 @@ pub(super) fn is_fixed(json: &str) -> bool {
         .is_ok_and(|probe| probe.outputs.values().any(|o| o.hash.is_some()))
 }
 
-/// Check that the fixed-output derivation `drv` (a bare `.drv` name) can be
-/// realized natively, before anything runs. A derivation [BuildGraph] cannot
+/// Check that the fixed-output derivation `drv` (a bare `.drv` name), whose
+/// `out` was declared as `declared`, can be realized natively, before anything runs. A derivation [BuildGraph] cannot
 /// parse fails here. Otherwise return its download, or why its fetcher is
 /// unsupported, naming the derivation. A cache hit, or a sibling with the
 /// same output path, can still realize that one.
 ///
 /// [BuildGraph]: super::BuildGraph
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn fetch_input(drv: &str, json: &str) -> Result<Result<Download, String>, BuildError> {
+pub(crate) fn fetch_input(
+    drv: &str,
+    json: &str,
+    declared: &str,
+) -> Result<Result<Download, String>, BuildError> {
     let fixed = Fixed::parse(drv, json).map_err(|e| match e {
         BuildError::Json(source) => BuildError::DerivationJson {
             drv: drv.to_owned(),
@@ -185,6 +189,14 @@ pub(crate) fn fetch_input(drv: &str, json: &str) -> Result<Result<Download, Stri
         },
         e => e,
     })?;
+    // The caller probed the cache for `declared`, so it must be the path the
+    // pinned hash produces, or a download would realize a different one.
+    let pinned = fixed.store_path();
+    if pinned != declared {
+        return Err(Invalid(format!(
+            "{drv}: declared output {declared} is not the pinned {pinned}"
+        )));
+    }
     Ok(match fixed.recipe {
         Ok(recipe) => Ok(Download {
             drv: drv.to_owned(),
@@ -689,8 +701,10 @@ fn valid_authority(authority: &str) -> bool {
             )
         }
     };
+    // An empty port after the colon means the default, as in RFC 3986.
     let port = match port.strip_prefix(':') {
         None => port.is_empty(),
+        Some("") => true,
         Some(digits) => {
             digits.bytes().all(|b| b.is_ascii_digit())
                 && digits.parse::<u16>().is_ok_and(|port| port > 0)

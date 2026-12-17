@@ -50,7 +50,10 @@ pub struct CachedOutput {
 /// execution or an earlier one that shared the [BuildCache].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FetchedOutput {
-    /// The full `.drv` store path.
+    /// The full `.drv` store path of the derivation this plan realized the
+    /// output for. When the bytes come from an earlier execution's download,
+    /// that may have been a sibling with the same output path and other URLs.
+    /// The output itself is the same, as it is pinned by its hash.
     pub drv: String,
     pub store_path: String,
     /// The NAR hash of the checked output.
@@ -226,7 +229,7 @@ impl ClosurePlan {
                 // BuildGraph parses every fixed derivation, so one it cannot
                 // parse fails now. Only an unsupported fetcher can be left to
                 // a sibling with the same output path.
-                let mirrors = fetch_input(base(drv), &json)
+                let mirrors = fetch_input(base(drv), &json, derivations.output(drv, "out")?)
                     .map_err(|e| match e {
                         Unsupported(reason) => {
                             Unsupported(format!("{drv} is not in the binary cache: {reason}"))
@@ -318,7 +321,7 @@ impl ClosurePlan {
                         continue;
                     }
                     Err(Invalid(e)) => {
-                        reason.get_or_insert(e);
+                        reason.get_or_insert_with(|| format!("{drv}: {e}"));
                         continue;
                     }
                     Err(e) => return Err(e),

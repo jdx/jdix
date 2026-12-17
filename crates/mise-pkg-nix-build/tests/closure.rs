@@ -652,6 +652,16 @@ fn mirror_urls_need_the_mirrors_list_from_the_cache() {
         "{error}"
     );
 
+    // An unreadable list names the derivation that needs it.
+    let mut bad = FakeCache::new();
+    populate(&mut bad, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    bad.add(MIRRORS, Node::File(b"\xff\n".to_vec(), false), &[]);
+    let error = Dirs::new().plan_closure(&closure, &bad).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(MIRRORS) && m.contains(SRC_DRV)),
+        "{error}"
+    );
+
     let list = b"declare -a _mirror_demo=(https://mirror.invalid/pub/)\n";
     cache.add(MIRRORS, Node::File(list.to_vec(), false), &[]);
     let plan = dirs.plan_closure(&closure, &cache).unwrap();
@@ -697,6 +707,47 @@ fn unparsable_fixed_output_fields_name_the_derivation() {
     // The parser's error stays the cause.
     let source = std::error::Error::source(&error).unwrap();
     assert!(source.is::<serde_json::Error>(), "{source}");
+}
+
+#[test]
+fn fixed_outputs_must_declare_their_pinned_path() {
+    let mut closure = with_source(|_| {});
+    let declared = "/nix/store/gggggggggggggggggggggggggggggggg-src.txt";
+    closure
+        .derivations
+        .get_mut(SRC_DRV)
+        .unwrap()
+        .outputs
+        .insert("out".into(), declared.into());
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.contains(base(SRC_DRV)) && m.contains(declared)),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_empty_url_port_means_the_default() {
+    let url = "https://example.invalid:/src.txt";
+    let closure = with_source(|drv| drv["structuredAttrs"]["urls"] = json!([url]));
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan_closure(&closure, &cache).unwrap();
+    let upstream = Upstream::new(url, b"tampered\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(upstream.requested(), [url]);
 }
 
 #[test]
