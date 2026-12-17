@@ -89,9 +89,8 @@ impl<'a> Eval<'a> {
         let len = usize::try_from(count).map_err(|_| Error::Limit)?;
         self.charge(len.checked_mul(2 * 128).ok_or(Error::Limit)?)?;
         let mut items = Vec::with_capacity(len);
-        for i in 0..count {
-            let argument = self.push(Thunk::Done(Head::Int(i)));
-            items.push(self.push(Thunk::Mapped { function, argument }));
+        for index in 0..count {
+            items.push(self.push(Thunk::Generated { function, index }));
         }
         Ok(Head::List(Rc::new(items)))
     }
@@ -173,4 +172,27 @@ impl<'a> Eval<'a> {
         }
         Ok(Head::List(Rc::new(kept)))
     }
+}
+
+#[test]
+fn generated_indices_allocate_once_on_demand_even_after_a_caught_error() {
+    let (expr, order) = crate::parse::parse("i: assert i == 0; i").unwrap();
+    let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+    let callback = eval.evaluate(&expr, &env, 0).unwrap();
+    let function = eval.push(Thunk::Done(callback));
+    let length = eval.push(Thunk::Done(Head::Int(8)));
+    let start = eval.heap.len();
+    let Head::List(items) = eval.gen_list(function, length, 0).unwrap() else {
+        panic!("expected a list");
+    };
+    assert_eq!(eval.heap.len() - start, items.len());
+
+    let item = items[7];
+    eval.apply_primitive(super::Primitive::TryEval, item, 0)
+        .unwrap();
+    let Thunk::Mapped { argument, .. } = eval.heap[item] else {
+        panic!("retry must reuse the index");
+    };
+    assert!(matches!(eval.heap[argument], Thunk::Done(Head::Int(7))));
+    assert!(matches!(eval.force(item, 0), Err(Error::AssertionFailed)));
 }
