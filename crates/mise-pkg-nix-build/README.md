@@ -390,6 +390,29 @@ if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
 
 `SubstitutionReceipt` supports Serde for storage between runs. Keep raw narinfos private, bound the serialized input size and supply the trusted selection and signing key independently. Replay verifies the signatures and rehashes the original trees before relocating again. Missing or damaged data stops the install. A receipt does not keep objects alive for garbage collection or cache the flake inputs needed to repeat evaluation.
 
+### Reuse a trusted local build on Linux
+
+Use this for an ordinary single-output `out` package with at least one local build. The snapshot and evaluated closure must be independently authenticated. Every fixed output must already be available from the signed cache. Use the substitution receipt above for a fully cached package.
+
+```rust,ignore
+let recorded = root.plan_recorded(&closure, &client, &store, &builds, cache_get)?;
+// Inspect recorded.plan().builds(), the recipes and all their inputs.
+// Continue only after the caller explicitly authorizes this build.
+let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
+let pin = receipt.publish(&receipt_path)?;
+// Save pin independently in trusted host state, bound to this selection.
+
+// In another process, recover pin from that trusted state.
+let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
+let replayed = saved.replay(
+    &root, &closure, &client, &store, &builds, (&next_stage, &next_prefix),
+)?;
+```
+
+Keep the receipt in a private directory outside the project, store and build trees. Publication creates a new file atomically, refuses replacement and caps the complete receipt at 16 MiB. A local digest beside the receipt provides no independent authentication. Ignore unpinned files left by an interrupted publication. Hold the original store and build directories exclusively and keep the inputs and outputs immutable and protected from collection. Publication does not make these trees durable.
+
+Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success.
+
 ### Replay a development shell on Linux or macOS
 
 For a shell selected with `Installable::DevShell`, record its inputs once. Later, supply the same authenticated snapshot, evaluated closure and trusted cache client.

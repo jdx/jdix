@@ -16,11 +16,15 @@ mod develop;
 #[cfg(target_os = "linux")]
 mod program;
 mod receipt;
+#[cfg(target_os = "linux")]
+mod replay;
 pub use develop::dev_shell_inputs;
 #[cfg(target_os = "linux")]
 pub use program::{CachedProgram, CachedProgramReceipt};
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
+#[cfg(target_os = "linux")]
+pub use replay::{LocalBuildReceipt, RecordedPlan};
 
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.
@@ -65,6 +69,11 @@ pub struct FetchedOutput {
 
 /// A derivation built locally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(
+    target_os = "linux",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct LocalBuild {
     /// The full `.drv` store path.
     pub drv: String,
@@ -491,7 +500,19 @@ impl ClosurePlan {
             }
             None => self.runtime_closure()?,
         };
-        let relocation = relocate_objects(&closure, output, prefix)?;
+        self.relocate(&closure, cached, fetched, built, output, prefix)
+    }
+
+    fn relocate(
+        &self,
+        closure: &[LocalObject],
+        cached: Vec<CachedOutput>,
+        fetched: Vec<FetchedOutput>,
+        built: Vec<LocalBuild>,
+        output: &Path,
+        prefix: &Path,
+    ) -> Result<ClosureReport, BuildError> {
+        let relocation = relocate_objects(closure, output, prefix)?;
         let origins = closure
             .iter()
             .map(|object| {
