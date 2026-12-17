@@ -43,6 +43,8 @@ fn contexts_survive_coercion_and_follow_used_strings() {
         r#""${c}""#,
         r#""${{outPath=c;}}""#,
         r#""prefix" + c + c"#,
+        r#"c + { outPath = "y"; }"#,
+        r#""prefix" + { __toString = _: c; }"#,
         "toString [c c]",
         "toString { __toString = _: c; }",
         "builtins.substring 100 0 c",

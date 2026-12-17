@@ -672,6 +672,23 @@ impl<'a> Eval<'a> {
                             self.append_string(&mut output, y)?;
                             output.finish()
                         }
+                        #[cfg(feature = "verified-sources")]
+                        (
+                            Arithmetic::Add,
+                            x @ (Head::String(_) | Head::ContextString(..)),
+                            y @ Head::Set(_),
+                        ) if self.archive_source().is_some() => {
+                            let mut output = StringBuffer::default();
+                            self.append_string(&mut output, x)?;
+                            self.stringify(
+                                y,
+                                &mut output,
+                                &mut Vec::new(),
+                                depth + 1,
+                                builtins::Coercion::StringOnly,
+                            )?;
+                            output.finish()
+                        }
                         (Arithmetic::Add, Head::Raw(tree, _), Head::String(suffix)) => {
                             self.raw_path(tree, &suffix)?
                         }
