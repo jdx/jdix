@@ -852,6 +852,74 @@ fn fixed_outputs_with_one_path_are_fetched_once() {
 }
 
 #[test]
+fn a_usable_sibling_fetches_a_shared_fixed_output() {
+    let with_first = |edit: fn(&mut Value)| {
+        let mut closure = with_second_source();
+        edit(&mut closure.derivations.get_mut(SRC_DRV).unwrap().json);
+        closure
+    };
+    let unsupported: fn(&mut Value) = |drv| {
+        drv.as_object_mut().unwrap().remove("structuredAttrs");
+    };
+    let uncached_mirrors: fn(&mut Value) = |drv| {
+        drv["inputs"]["srcs"] = json!([base(MIRRORS)]);
+        drv["structuredAttrs"]["urls"] = json!(["mirror://demo/src.txt"]);
+        drv["structuredAttrs"]["mirrorsListFile"] = json!(MIRRORS);
+    };
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+
+    // An unsupported fetcher, or a mirrors list missing from the cache, does
+    // not stop a sibling with the same output from fetching it.
+    for edit in [unsupported, uncached_mirrors] {
+        let dirs = Dirs::new();
+        let plan = dirs.plan_closure(&with_first(edit), &cache).unwrap();
+        assert_eq!(plan.fetches(), [SRC2_DRV]);
+        assert!(!plan.objects().any(|o| o.store_path == MIRRORS));
+        let upstream = Upstream::new(SRC2_URL, b"tampered source\n");
+        let error = plan
+            .execute_trusted(
+                &mut BuildCache::default(),
+                |url| upstream.get(url),
+                &dirs.prefix,
+                &dirs.prefix,
+            )
+            .err()
+            .unwrap();
+        assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+        assert_eq!(upstream.requested(), [SRC2_URL]);
+    }
+
+    // BuildGraph makes the same choice when the first sibling's list is unbound.
+    let dirs = Dirs::new();
+    let closure = with_first(uncached_mirrors);
+    let document = json!({
+        "version": 4,
+        "derivations": {
+            base(SRC_DRV): closure.derivations[SRC_DRV].json,
+            base(SRC2_DRV): closure.derivations[SRC2_DRV].json,
+        },
+    });
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
+
+    // With no usable sibling, the first reason is reported.
+    let mut closure = with_first(unsupported);
+    unsupported(&mut closure.derivations.get_mut(SRC2_DRV).unwrap().json);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("fixed-output") && m.contains(SRC_DRV)),
+        "{error}"
+    );
+}
+
+#[test]
 fn dynamic_outputs_matter_only_for_local_builds() {
     let with_dynamic = || {
         let mut closure = closure();

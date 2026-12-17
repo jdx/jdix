@@ -107,8 +107,9 @@ impl BuildGraph {
             return Err(Invalid(format!("unknown graph root {root}")));
         }
         // Fixed outputs with the same name and hash have the same store path,
-        // whatever their URLs. Realize each path once, preferring a supported
-        // fetcher, and let the other derivations alias that node.
+        // whatever their URLs. Realize each path once and let the other
+        // derivations alias that node. Prefer a supported fetcher whose
+        // mirrors list, if any, is bound, then any supported fetcher.
         let mut by_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, recipe) in &drvs {
             if let Recipe::Fixed(fixed) = recipe {
@@ -123,9 +124,14 @@ impl BuildGraph {
         for names in by_out.into_values().filter(|names| names.len() > 1) {
             let fetchable =
                 |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.fetchable());
+            let ready = |name: &String| {
+                matches!(&drvs[name], Recipe::Fixed(f) if f.fetchable()
+                    && f.mirrors().is_none_or(|m| inputs.bindings.contains_key(&m)))
+            };
             let canonical = names
                 .iter()
-                .find(|n| fetchable(n))
+                .find(|n| ready(n))
+                .or_else(|| names.iter().find(|n| fetchable(n)))
                 .unwrap_or(&names[0])
                 .clone();
             for name in names.into_iter().filter(|n| *n != canonical) {

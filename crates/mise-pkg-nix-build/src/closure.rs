@@ -116,8 +116,9 @@ impl ClosurePlan {
     /// failure, a missing reference of a cached object, or a failed
     /// verification stops planning.
     ///
-    /// An uncached fixed output whose fetcher is not nixpkgs' `fetchurl` or
-    /// `fetchzip`, uncached sources, multiple outputs and the other limits of
+    /// An uncached fixed output that no derivation with its output path can
+    /// fetch, because none has a supported `fetchurl` or `fetchzip` (with any
+    /// mirrors list cached), uncached sources, multiple outputs and the other limits of
     /// [BuildGraph] fail with [BuildError::Unsupported] before any builder
     /// runs.
     pub fn new<R: Read>(
@@ -181,8 +182,10 @@ impl ClosurePlan {
         let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::from([(root, [output].into())]);
         let mut cached = Vec::new();
         let mut local: Vec<&str> = Vec::new();
-        // Uncached fixed outputs, with the mirrors list each one reads.
-        let mut fixed: BTreeMap<&str, Option<String>> = BTreeMap::new();
+        // Uncached fixed outputs, with the mirrors list each one reads, or
+        // why its fetcher is unsupported. A sibling with the same output may
+        // still be fetchable, so that is decided per output path below.
+        let mut fixed: BTreeMap<&str, Result<Option<String>, String>> = BTreeMap::new();
         for &drv in derivations.order.iter().rev() {
             let Some(outputs) = wanted.remove(drv) else {
                 continue;
@@ -213,12 +216,13 @@ impl ClosurePlan {
             // instead of running its builder, so its inputs are not needed.
             if derivations.is_fixed(drv) {
                 let json = serde_json::to_string(&closure.derivations[drv].json)?;
-                let mirrors = fetch_input(base(drv), &json).map_err(|e| match e {
-                    Unsupported(reason) => {
-                        Unsupported(format!("{drv} is not in the binary cache: {reason}"))
+                let mirrors = match fetch_input(base(drv), &json) {
+                    Ok(mirrors) => Ok(mirrors),
+                    Err(Unsupported(reason)) => {
+                        Err(format!("{drv} is not in the binary cache: {reason}"))
                     }
-                    e => e,
-                })?;
+                    Err(e) => return Err(e),
+                };
                 fixed.insert(drv, mirrors);
                 local.push(drv);
                 continue;
@@ -250,19 +254,51 @@ impl ClosurePlan {
         let mut required_sources = BTreeSet::new();
         let mut bindings = BTreeMap::new();
         let mut document = serde_json::Map::new();
-        for &drv in &local {
-            document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
-            if let Some(mirrors) = fixed.get(drv) {
+        // Derivations with the same fixed output path are fetched once. Pick
+        // the first, by .drv path, with a supported fetcher and, for mirror://
+        // URLs, a cached mirrors list. BuildGraph makes the same choice, as
+        // only the chosen list is bound. Fail with the first reason if none.
+        let mut by_out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for &drv in fixed.keys() {
+            by_out
+                .entry(derivations.output(drv, "out")?)
+                .or_default()
+                .push(drv);
+        }
+        for siblings in by_out.into_values() {
+            let mut reason = None;
+            let mut chosen = false;
+            for drv in siblings {
+                let mirrors = match &fixed[drv] {
+                    Ok(mirrors) => mirrors,
+                    Err(e) => {
+                        reason.get_or_insert_with(|| e.clone());
+                        continue;
+                    }
+                };
                 if let Some(src) = mirrors {
                     let path = format!("{STORE}{src}");
                     if !cache.probe(&path)? {
-                        return Err(Unsupported(format!(
-                            "mirrors list {path} of {drv} is not in the binary cache"
-                        )));
+                        reason.get_or_insert_with(|| {
+                            format!("mirrors list {path} of {drv} is not in the binary cache")
+                        });
+                        continue;
                     }
                     cache.install(&path)?;
                     bindings.insert(Input::Source(src.clone()), path);
                 }
+                chosen = true;
+                break;
+            }
+            if !chosen {
+                return Err(Unsupported(
+                    reason.expect("a fixed output has a derivation"),
+                ));
+            }
+        }
+        for &drv in &local {
+            document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
+            if fixed.contains_key(drv) {
                 continue;
             }
             let edges = &derivations.edges[drv];
