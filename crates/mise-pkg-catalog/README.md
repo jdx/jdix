@@ -91,3 +91,75 @@ A lower sequence or a different snapshot at the same sequence fails. Advance
 the sequence for every renewal, including a deliberate return to older rows.
 Key rotation requires independent trust provisioning. This tool leaves
 checkpoint storage, clock trust and promotion to the caller.
+
+## Rehearse installer promotion
+
+`promote-install DEST CATALOG PUBLIC.key NOW CHECKPOINT STAGING_CACHE SERVING_CACHE ROW.json...`
+prepares a local mirror for one signing key. It never uploads objects or reads
+a signing seed. Use a private, stable workspace on a filesystem with file locks
+and atomic rename. Use the approved rows and an independently pinned public
+key. Keep both captures unchanged from collection through verification.
+
+1. Run `stage-install` with the staging capture. Independently check the
+   approved tool, version, system and output against their pinned source.
+2. Recapture the serving narinfos in a separate directory. Run
+   `verify-install` with that capture and the approved rows.
+3. Run `promote-install` with the **previous** trusted checkpoint. It repeats
+   verification, compares the two captures byte for byte for every reachable
+   narinfo (including unsigned dependency transport fields), and emits the
+   independently rebuilt bundle with the verified signatures. Distinct paths
+   alone cannot prove independent collection. The two captures are publisher
+   evidence, not part of the public feed.
+
+For example, after the offline jq example above, simulate a second capture:
+
+```sh
+cp -R tests/fixtures/jq-1.8.2/cache "$out/serving"
+target/debug/mise-pkg-catalog promote-install "$out/mirror" "$out/catalog" \
+  "$out/public.key" 150 new tests/fixtures/jq-1.8.2/cache "$out/serving" \
+  tests/fixtures/jq-1.8.2/resolution.json
+```
+
+Under `DEST/v1/<sha256-of-raw-public-key>/` the only mutable object is
+`stable.json`. All hashes are full lowercase SHA-256 hex over exact bytes.
+The wire path version is independent of the snapshot and index format versions.
+
+```text
+shards/<shard-hash>
+manifests/<manifest-hash>/manifest.json
+manifests/<manifest-hash>/manifest.sig
+snapshots/<snapshot-hash>/snapshot.json
+snapshots/<snapshot-hash>/snapshot.sig
+stable.json    {"sequence":42,"snapshot_sha256":"<snapshot-hash>"}
+```
+
+The pointer is an untrusted locator. Validate its shape and digest before
+constructing paths. Require the signed snapshot to match both fields. Check
+freshness and the trusted checkpoint, then the covered manifest digest,
+manifest signature and selected shard. Do not use the pointer to choose a
+key or bootstrap trust. Pin the new key and minimum checkpoint independently
+for a rotation. Never silently fall back to an older feed on failure.
+
+### R2 publication contract
+
+- Preserve the mirror between runs. A local writer holds `DEST/.publish.lock`.
+  Upload only the named objects under `v1/`. Leave existing preview URLs alone.
+  Create the immutable objects first, conditionally on absence. Reuse an
+  existing object only after comparing its exact bytes. On any conflict stop.
+  Long-lived immutable caching is appropriate for these objects.
+- Verify the immutable tree from its serving origin before advancing the
+  channel. Recheck the clock. Use one conditional write for `stable.json`
+  against the previously read object ETag, or create only if absent at
+  bootstrap. Require that previous pointer to match the trusted checkpoint.
+  Revalidate this small object on every refresh. Avoid caching missing objects.
+- On a lost response, re-read the channel. An identical intended pointer and
+  verified objects mean success. A different competing update requires a new
+  preflight. The local command likewise checks the pointer under lock,
+  refuses missing state after bootstrap and can resume partial immutable writes.
+  Atomic visibility does not guarantee crash durability. Recheck the mirror
+  after interruption.
+- The printed checkpoint describes **local** success. Commit the publisher's
+  trusted checkpoint only after confirming the remote update. Retain immutable
+  history. Renew before expiry even if the manifest is unchanged, and use a
+  higher sequence for rollbacks. The operator supplies trusted time and must
+  bound the validity period and monitor renewal.
