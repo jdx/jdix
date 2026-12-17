@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// owners and registry lookups are unsupported. A GitHub root can instead
 /// spell a full revision as `?rev=FULL_REV` or a named ref as `?ref=REF`
 /// with no other URL options.
+/// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
+/// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
 /// The unstable channels `nixos-unstable` and `nixpkgs-unstable` may also
 /// pin an official nixexprs release tarball. A literal channels.nixos.org
 /// URL must match the locked channel and compression. An indirect
@@ -169,6 +171,9 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         return Ok(false);
     }
     let url = literal(declaration, "url")?;
+    if let Some(locator) = url.strip_prefix("git+") {
+        return Ok(super::git::replaced_url(locator));
+    }
     if let Some(locator) = url.strip_prefix("https://") {
         return Ok(url.len() <= 4096 && archive_locator(locator));
     }
@@ -367,8 +372,7 @@ pub(super) fn direct_urls<'a>(
                     return Err(Error::SharedNode(id.clone()));
                 }
                 let source = graph.nodes[id].source.as_ref().ok_or(Error::InvalidLock)?;
-                let original = raw.nodes[id].original.as_ref().ok_or(Error::InvalidLock)?;
-                urls.insert(id.as_str(), canonical_url(id, source, original)?);
+                urls.insert(id.as_str(), canonical_url(id, source, &raw.nodes[id])?);
             }
         }
     }
@@ -389,10 +393,12 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
 
 // Construct the canonical spelling from validated components. Never
 // decode, normalize, follow a redirect or interpret arbitrary URL options.
-fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<String, Error> {
+fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String, Error> {
+    let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
     let forge = match source.forge {
         Forge::Github => "github",
         Forge::Gitlab => "gitlab",
+        Forge::GithubGit => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
     };
     // Recognize a pinned shorthand without resolving a registry entry.
@@ -451,7 +457,7 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
 
 // Keep a narrow subset of Git names. A lowercase initial excludes symbolic
 // names like HEAD. Reject even abbreviated hexadecimal revision spellings.
-fn github_ref(name: &str) -> bool {
+pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && component(name)

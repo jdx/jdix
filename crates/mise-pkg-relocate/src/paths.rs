@@ -15,6 +15,26 @@ const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 const HASH_ALIAS_VERSION: u32 = 1;
 const MIN_HASH_LEN: usize = 26;
 
+/// Shared boundaries for validating a container before rewriting its bytes.
+pub(super) fn next_reference(bytes: &[u8], mut offset: usize) -> Option<std::ops::Range<usize>> {
+    while let Some(pos) = memmem::find(&bytes[offset..], STORE.as_bytes()) {
+        let start = offset + pos;
+        let tail = &bytes[start + STORE.len()..];
+        let n = tail.iter().take_while(|&&b| name_byte(b)).count();
+        // Ignore mentions of the store directory and scrubbed build
+        // references (nixpkgs replaces their hash with 32 'e' bytes).
+        if n <= 33 || tail[32] != b'-' || !tail[..32].iter().all(|b| NIX32.contains(b)) {
+            // Resume at the directory's final slash, which can also begin
+            // the next reference, as in `/nix/store/nix/store/<hash>-x`.
+            // Name bytes never include a slash, so nothing earlier can.
+            offset = start + STORE.len() - 1;
+            continue;
+        }
+        return Some(start..start + STORE.len() + n);
+    }
+    None
+}
+
 fn hash_alias(path: &str, nar_hash: &str, len: usize) -> String {
     let digest = Sha256::new()
         .chain_update(HASH_ALIAS_VERSION.to_be_bytes())
@@ -135,20 +155,9 @@ impl Paths {
     pub fn rewrite(&self, bytes: &mut [u8]) -> io::Result<bool> {
         let mut changed = false;
         let mut offset = 0;
-        while let Some(pos) = memmem::find(&bytes[offset..], STORE.as_bytes()) {
-            let start = offset + pos;
-            let tail = &bytes[start + STORE.len()..];
-            let n = tail.iter().take_while(|&&b| name_byte(b)).count();
-            // Ignore mentions of the store directory and scrubbed build
-            // references (nixpkgs replaces their hash with 32 'e' bytes).
-            if n <= 33 || tail[32] != b'-' || !tail[..32].iter().all(|b| NIX32.contains(b)) {
-                // Resume at the directory's final slash, which can also begin
-                // the next reference, as in `/nix/store/nix/store/<hash>-x`.
-                // Name bytes never include a slash, so nothing earlier can.
-                offset = start + STORE.len() - 1;
-                continue;
-            }
-            offset = start + STORE.len() + n;
+        while let Some(range) = next_reference(bytes, offset) {
+            let start = range.start;
+            offset = range.end;
             let key = std::str::from_utf8(&bytes[start..offset]).unwrap();
             let target = self
                 .by_source

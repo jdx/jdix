@@ -1,3 +1,4 @@
+mod archive;
 mod compact;
 #[cfg(target_os = "linux")]
 mod existing;

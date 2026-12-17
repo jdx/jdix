@@ -6,6 +6,8 @@
 mod develop;
 #[path = "closure/fixed_nars.rs"]
 mod fixed_nars;
+#[path = "closure/go_proxy.rs"]
+mod go_proxy;
 #[path = "closure/program.rs"]
 mod program;
 #[path = "closure/replay.rs"]

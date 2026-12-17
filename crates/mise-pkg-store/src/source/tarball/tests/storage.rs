@@ -56,3 +56,21 @@ fn file_storage_checks_overflow_and_budget_before_growing() {
     assert_eq!(data.len(), 8);
     assert!(data.capacity() >= 9);
 }
+
+#[test]
+fn implied_directories_count_toward_the_nar_entry_limit() {
+    let suffix = "d/".repeat(MAX_DEPTH - 2);
+    let paths: Vec<_> = (0..=nar::MAX_NODES / MAX_DEPTH)
+        .map(|prefix| format!("{prefix}/{suffix}file"))
+        .collect();
+    let err = nar_from_files(
+        paths
+            .iter()
+            .map(|path| (path.as_str(), b"".as_slice(), false)),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "source files exceed the archive entry limit"
+    );
+}
