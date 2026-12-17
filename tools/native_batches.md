@@ -46,9 +46,13 @@ full `resolution` object and the expected `program` string. Review upstream
 identity and the exact pin before recording the digest of the array. A name
 match alone can identify a different project. Pass `--reviewed "$rows"
 "$rows_sha256"` alongside `--size` to schedule checks for only those rows.
+The reviewed JSON is limited to 16 MiB.
 
 Once the checks pass, collect the serving cache's raw `<hash>.narinfo` files
-independently in a fresh directory. Use `--export-reviewed` as the action.
+independently in a fresh directory. The export reads regular narinfo files up
+to 64 KiB each. Use paths without symlinks for the reviewed JSON and serving
+cache. `pwd -P` prints the physical path of the current directory.
+Use a fresh output filename for each run.
 
 ```sh
 python3 -B tools/native_batches.py "$tree" "$manifest_sha256" x86_64-linux \
@@ -58,9 +62,30 @@ python3 -B tools/native_batches.py "$tree" "$manifest_sha256" x86_64-linux \
 ```
 
 The command emits the exact resolution array only if every reviewed pin and
-program matches a complete candidate, its native pass is current, and every
-file in its closure matches the captured metadata bytes bound by the receipt.
+program matches a complete candidate, every file in its closure matches the
+captured metadata bytes bound by the receipt, and its native pass is still
+current at the export decision.
 An absent pass, missing object, or changed metadata stops the whole export
-with a nonzero exit status and no JSON. Keep the input digests,
-receipts and export together for review. Use these additions with the stock
-catalog verifier and retain the existing pins needed by locks.
+with a nonzero exit status and no JSON. Keep the input digests, receipts and
+export together for review.
+
+Split a successful export into one JSON object per file for the stock catalog
+commands.
+
+```sh
+python3 -B - "$private/reviewed-resolutions.json" "$private/rows" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source, output = map(Path, sys.argv[1:])
+rows = json.loads(source.read_bytes())
+output.mkdir()
+for i, row in enumerate(rows):
+    (output / f"row-{i}.json").write_text(json.dumps(row) + "\n", encoding="utf-8")
+PY
+```
+
+Pass `"$private/rows/"*.json` in place of `ROW.json...` to `stage-install`
+and `verify-install`. Include the existing pins needed by locks when staging
+and verifying the full snapshot. [Stock catalog commands](../crates/mise-pkg-catalog/README.md)
