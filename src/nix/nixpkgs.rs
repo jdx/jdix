@@ -1,4 +1,4 @@
-//! Select a named output from a trusted nixpkgs source NAR, without a
+//! Select named outputs from a trusted nixpkgs source NAR, without a
 //! catalog, system Nix or a builder. Available with feature `nix-eval`.
 //!
 //! The caller must authenticate the source pin independently of both the
@@ -22,6 +22,7 @@
 //! ```
 
 use super::{Client, InstallError, Object, Report};
+use crate::group;
 use mise_pkg_nix_eval::{ArchiveProfile, CompatibilityTarget, Value};
 pub use mise_pkg_store::source::LargeSource;
 use serde::{Deserialize, Serialize};
@@ -177,4 +178,48 @@ impl Output {
     ) -> Result<Report, InstallError> {
         super::install(client, &self.0.store_path, store, prefix, fetch)
     }
+}
+
+/// Install a native package group from evaluated outputs without a catalog.
+///
+/// Pass [select] or [select_locked] results from one source and system in
+/// discovery order, e.g. the `dev` and `out` outputs of a library. Each store
+/// path must be distinct. The caller chooses the attributes and output names
+/// and checks the evaluated versions against the requests. A serialized
+/// [Record] alone cannot authorize an install.
+///
+/// Use the private store and empty root required by [super::install]. As in
+/// [group::install], each output gets its own numbered prefix under the root.
+/// A dependency shared between outputs can have multiple relocated copies.
+/// Discard the entire root on failure. Only the selected outputs contribute
+/// search paths. Their verified dependencies can satisfy directory links.
+/// Pass the returned environment to `mise_pkg_env::activation` for scoped
+/// pkg-config and CMake discovery. This never runs setup hooks or builders.
+pub fn install_group<R: Read>(
+    outputs: &[Output],
+    client: &Client,
+    store: &Path,
+    root: &Path,
+    mut fetch: impl FnMut(&str) -> io::Result<R>,
+) -> Result<group::Installed, group::Error> {
+    let first = outputs.first().ok_or(group::Error::EmptyGroup)?.record();
+    let mut seen = std::collections::HashSet::new();
+    for record in outputs.iter().map(Output::record) {
+        if record.system != first.system || record.source_nar_hash != first.source_nar_hash {
+            return Err(group::Error::Local(super::invalid(
+                "expected one nixpkgs source and system for the group",
+            )));
+        }
+        if !seen.insert(&record.store_path) {
+            return Err(group::Error::Local(super::invalid(
+                "duplicate nixpkgs output",
+            )));
+        }
+    }
+    // Validate the whole root before creating numbered children. Checking
+    // only those children would allow a sibling store inside the group.
+    super::paths::validate_paths(store, root).map_err(group::Error::Local)?;
+    group::install_nix_outputs(outputs, root, |output, prefix| {
+        output.install(client, store, prefix, &mut fetch)
+    })
 }
