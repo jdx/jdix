@@ -1,4 +1,4 @@
-//! Canonical UTF-8 ATerm for ordinary input-addressed derivations.
+//! Canonical UTF-8 ATerm for input-addressed and fixed-output derivations.
 //! See <https://nix.dev/manual/nix/2.36/protocols/derivation-aterm>.
 //! Callers supply already lowered fields and trusted dependency identities.
 //! No evaluation, store access, or builder execution occurs here.
@@ -16,7 +16,7 @@ pub struct Input<'a> {
     pub outputs: BTreeSet<&'a str>,
 }
 
-/// Stable, non-dynamic Derive fields with no fixed or deferred outputs.
+/// Stable, non-dynamic Derive fields with no deferred outputs.
 pub struct Derivation<'a> {
     pub name: &'a str,
     pub outputs: BTreeSet<&'a str>,
@@ -26,7 +26,7 @@ pub struct Derivation<'a> {
     pub system: &'a str,
     pub builder: &'a str,
     pub args: Vec<&'a str>,
-    /// Exact environment excluding output variables, which compute inserts.
+    /// Exact environment excluding output variables, which the serializer inserts.
     /// Include name, system, builder, outputs, or verbatim __json as applicable.
     pub env: BTreeMap<&'a str, &'a str>,
 }
@@ -41,6 +41,23 @@ pub struct Computed {
     pub masked_hash: [u8; 32],
     /// SHA-256 to substitute for this node's .drv path in a parent.
     pub input_hash: [u8; 32],
+}
+
+/// SHA-256 of a fixed output with no references.
+#[derive(Clone, Copy, Debug)]
+pub enum FixedHash {
+    /// Hash the file bytes directly.
+    Flat([u8; 32]),
+    /// Hash the uncompressed NAR.
+    Nar([u8; 32]),
+}
+
+#[derive(Debug)]
+pub struct ComputedFixed {
+    pub aterm: String,
+    pub drv_path: String,
+    /// Only this identity is used when hashing a dependent derivation.
+    pub output: identity::FixedOutput,
 }
 
 fn invalid(reason: &'static str) -> Error {
@@ -75,10 +92,16 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
 }
 
+fn edge(key: &str, outputs: &BTreeSet<&str>) -> String {
+    format!(
+        "({},{})",
+        quote(key),
+        list(outputs.iter().map(|id| quote(id)))
+    )
+}
+
 impl Derivation<'_> {
-    /// Compute the node bottom-up. The dependency hashes and references must
-    /// come from the same graph as the paths embedded in arguments and env.
-    pub fn compute(&self) -> Result<Computed> {
+    fn validate(&self) -> Result<()> {
         if self.outputs.is_empty()
             || self
                 .outputs
@@ -104,9 +127,6 @@ impl Derivation<'_> {
         if self.sources.iter().any(|path| path_hash(path).is_none()) {
             return Err(invalid("invalid source path"));
         }
-        // Substitution can change sort order. Keep file and masked inputs
-        // separately ordered and never silently drop a colliding selection.
-        let mut hashes = BTreeMap::new();
         for (path, input) in &self.inputs {
             if path_hash(path).is_none()
                 || !path.ends_with(".drv")
@@ -118,6 +138,91 @@ impl Derivation<'_> {
             {
                 return Err(invalid("invalid input derivation"));
             }
+        }
+        Ok(())
+    }
+
+    fn drv_path(&self, aterm: &str) -> Result<String> {
+        let refs = self
+            .inputs
+            .keys()
+            .chain(&self.sources)
+            .copied()
+            .collect::<Vec<_>>();
+        identity::text(&format!("{}.drv", self.name), aterm.as_bytes(), &refs)
+            .map_err(|_| invalid("invalid derivation store path"))
+    }
+
+    fn file_inputs(&self) -> String {
+        list(
+            self.inputs
+                .iter()
+                .map(|(path, input)| edge(path, &input.outputs)),
+        )
+    }
+
+    fn fields(&self) -> String {
+        format!(
+            "{},\"{}\",{},{}",
+            list(self.sources.iter().map(|s| quote(s))),
+            self.system,
+            quote(self.builder),
+            list(self.args.iter().map(|s| quote(s)))
+        )
+    }
+
+    fn encode(
+        &self,
+        fields: &str,
+        inputs: &str,
+        paths: &BTreeMap<String, String>,
+        method: &str,
+        digest: &str,
+    ) -> String {
+        let mut env = self.env.clone();
+        let outputs = list(self.outputs.iter().map(|id| {
+            let path = paths.get(*id).map_or("", String::as_str);
+            env.insert(id, path);
+            format!("({},{},\"{method}\",\"{digest}\")", quote(id), quote(path))
+        }));
+        let vars = list(
+            env.into_iter()
+                .map(|(k, v)| format!("({},{})", quote(k), quote(v))),
+        );
+        format!("Derive({outputs},{inputs},{fields},{vars})")
+    }
+
+    /// Serialize a single fixed `out`. Preserve the supplied environment
+    /// verbatim apart from inserting `out`: hash attributes may have been
+    /// lowered into structured attributes or use a different hash encoding.
+    pub fn compute_fixed(&self, hash: FixedHash) -> Result<ComputedFixed> {
+        self.validate()?;
+        if self.outputs.len() != 1 || !self.outputs.contains("out") {
+            return Err(invalid("fixed derivation requires only out"));
+        }
+        let (method, digest, output) = match hash {
+            FixedHash::Flat(h) => ("sha256", h, identity::FixedOutput::flat(self.name, h)),
+            FixedHash::Nar(h) => ("r:sha256", h, identity::FixedOutput::nar(self.name, h)),
+        };
+        let output = output.map_err(|_| invalid("invalid fixed output path"))?;
+        let paths = BTreeMap::from([("out".to_owned(), output.path.clone())]);
+        let digest = format!("{:x}", sha2::digest::Output::<Sha256>::from(digest));
+        let aterm = self.encode(&self.fields(), &self.file_inputs(), &paths, method, &digest);
+        Ok(ComputedFixed {
+            drv_path: self.drv_path(&aterm)?,
+            aterm,
+            output,
+        })
+    }
+
+    /// Compute the node bottom-up. The dependency hashes and references must
+    /// come from the same graph as the paths embedded in arguments and env.
+    pub fn compute(&self) -> Result<Computed> {
+        self.validate()?;
+        // Substitution can change sort order. Keep file and masked inputs
+        // separately ordered and never silently drop a colliding selection.
+        let mut hashes = BTreeMap::new();
+        for input in self.inputs.values() {
             let hash = format!(
                 "{:x}",
                 sha2::digest::Output::<Sha256>::from(input.input_hash)
@@ -129,38 +234,10 @@ impl Derivation<'_> {
                 .or_insert_with(BTreeSet::new)
                 .extend(input.outputs.iter().copied());
         }
-        let edge = |key: &str, outputs: &BTreeSet<&str>| {
-            format!(
-                "({},{})",
-                quote(key),
-                list(outputs.iter().map(|id| quote(id)))
-            )
-        };
         let masked_inputs = list(hashes.iter().map(|(key, ids)| edge(key, ids)));
-        let file_inputs = list(
-            self.inputs
-                .iter()
-                .map(|(path, input)| edge(path, &input.outputs)),
-        );
-        let fields = format!(
-            "{},\"{}\",{},{}",
-            list(self.sources.iter().map(|s| quote(s))),
-            self.system,
-            quote(self.builder),
-            list(self.args.iter().map(|s| quote(s)))
-        );
+        let fields = self.fields();
         let encode = |inputs: &str, paths: &BTreeMap<String, String>| {
-            let mut env = self.env.clone();
-            let outputs = list(self.outputs.iter().map(|id| {
-                let path = paths.get(*id).map_or("", String::as_str);
-                env.insert(id, path);
-                format!("({},{},\"\",\"\")", quote(id), quote(path))
-            }));
-            let vars = list(
-                env.into_iter()
-                    .map(|(k, v)| format!("({},{})", quote(k), quote(v))),
-            );
-            format!("Derive({outputs},{inputs},{fields},{vars})")
+            self.encode(&fields, inputs, paths, "", "")
         };
         let masked_hash = Sha256::digest(encode(&masked_inputs, &BTreeMap::new())).into();
         let mut outputs = BTreeMap::new();
@@ -170,15 +247,8 @@ impl Derivation<'_> {
             outputs.insert(id.to_owned(), path);
         }
         let input_hash = Sha256::digest(encode(&masked_inputs, &outputs)).into();
-        let aterm = encode(&file_inputs, &outputs);
-        let refs = self
-            .inputs
-            .keys()
-            .chain(&self.sources)
-            .copied()
-            .collect::<Vec<_>>();
-        let drv_path = identity::text(&format!("{}.drv", self.name), aterm.as_bytes(), &refs)
-            .map_err(|_| invalid("invalid derivation store path"))?;
+        let aterm = encode(&self.file_inputs(), &outputs);
+        let drv_path = self.drv_path(&aterm)?;
         Ok(Computed {
             aterm,
             drv_path,
@@ -215,6 +285,67 @@ mod tests {
             input_hash: drv.input_hash,
             outputs: BTreeSet::from([id]),
         }
+    }
+
+    #[test]
+    fn fixed_file_and_nar() {
+        let mut drv = sample("fetch");
+        let source = identity::text("source", b"fixture", &[]).unwrap();
+        drv.sources.insert(&source);
+        let dep = sample("dep").compute().unwrap();
+        drv.inputs.insert(&dep.drv_path, select(&dep, "out"));
+        let digest = [0xab; 32];
+        for (hash, method, output) in [
+            (
+                FixedHash::Flat(digest),
+                "sha256",
+                identity::FixedOutput::flat("fetch", digest).unwrap(),
+            ),
+            (
+                FixedHash::Nar(digest),
+                "r:sha256",
+                identity::FixedOutput::nar("fetch", digest).unwrap(),
+            ),
+        ] {
+            let result = drv.compute_fixed(hash).unwrap();
+            let expected = format!(
+                r#"Derive([("out","{path}","{method}","{hex}")],[("{input}",["out"])],["{source}"],"x86_64-linux","/dummy",[],[("builder","/dummy"),("name","fetch"),("out","{path}"),("system","x86_64-linux")])"#,
+                path = output.path,
+                hex = "ab".repeat(32),
+                input = dep.drv_path,
+            );
+            assert_eq!(result.aterm, expected);
+            assert_eq!(
+                result.drv_path,
+                identity::text("fetch.drv", expected.as_bytes(), &[&dep.drv_path, &source])
+                    .unwrap()
+            );
+            assert_eq!(result.output, output);
+        }
+    }
+
+    #[test]
+    fn fixed_changes_to_recipe_preserve_dependency_identity() {
+        let mut drv = sample("fetch");
+        let hash = FixedHash::Flat([0; 32]);
+        let before = drv.compute_fixed(hash).unwrap();
+        drv.env.insert("__json", r#"{"url":"file:///mirror"}"#);
+        let after = drv.compute_fixed(hash).unwrap();
+        assert_ne!(before.drv_path, after.drv_path);
+        assert_eq!(before.output, after.output);
+    }
+
+    #[test]
+    fn fixed_requires_exactly_one_unshadowed_out() {
+        let mut drv = sample("fetch");
+        let hash = FixedHash::Nar([0; 32]);
+        drv.env.insert("out", "wrong");
+        assert!(drv.compute_fixed(hash).is_err());
+        drv.env.remove("out");
+        drv.outputs.insert("dev");
+        assert!(drv.compute_fixed(hash).is_err());
+        drv.outputs.remove("out");
+        assert!(drv.compute_fixed(hash).is_err());
     }
 
     // Synthetic derivations evaluated in a network-isolated Nix 2.36.0
