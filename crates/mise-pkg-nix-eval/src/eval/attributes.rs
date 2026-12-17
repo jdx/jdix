@@ -110,6 +110,7 @@ impl<'a> Eval<'a> {
                 "concatLists" => Primitive::ConcatLists,
                 "concatStringsSep" => Primitive::ConcatStringsSep(None),
                 "fromJSON" => Primitive::FromJson,
+                "splitVersion" => Primitive::SplitVersion,
                 "floor" => Primitive::Floor,
                 "ceil" => Primitive::Ceil,
                 "functionArgs" => Primitive::FunctionArgs,

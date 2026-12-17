@@ -6,6 +6,7 @@ use std::rc::Rc;
 pub(super) enum Primitive {
     FunctionArgs,
     FromJson,
+    SplitVersion,
     Floor,
     Ceil,
     IntersectAttrs(Option<Id>),
@@ -57,6 +58,7 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         match op {
             Primitive::FromJson => self.decode_json(arg, depth),
+            Primitive::SplitVersion => self.split_version(arg, depth),
             Primitive::Floor | Primitive::Ceil => {
                 let rounded = match self.force(arg, depth)? {
                     // Nix 2.36 rejects integers that would lose precision in

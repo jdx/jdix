@@ -6,6 +6,28 @@ use crate::{Error, Result};
 use std::rc::Rc;
 
 impl<'a> Eval<'a> {
+    pub(super) fn split_version(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::String(text) = self.force(arg, depth)? else {
+            return Err(Error::Type("string argument to splitVersion"));
+        };
+        self.charge(text.len())?;
+        let mut ids = Vec::new();
+        for mut part in text.split(['.', '-']) {
+            while let Some(first) = part.as_bytes().first() {
+                // ASCII digit transitions are always UTF-8 character boundaries.
+                let end = part
+                    .bytes()
+                    .position(|b| b.is_ascii_digit() != first.is_ascii_digit())
+                    .unwrap_or(part.len());
+                self.charge(128 + end)?;
+                let (item, rest) = part.split_at(end);
+                ids.push(self.push(Thunk::Done(Head::String(item.into()))));
+                part = rest;
+            }
+        }
+        Ok(Head::List(Rc::new(ids)))
+    }
+
     // All concatenation operations preserve the identities of the element thunks.
     // Charge for every copy, including repeated references to the same list.
     fn append_list(&mut self, ids: &mut Vec<Id>, items: &[Id]) -> Result<()> {

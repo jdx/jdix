@@ -34,17 +34,23 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn read_file(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let Head::RawPath(tree, path) = self.force(arg, depth)? else {
-            return Err(Error::Unsupported(
-                "readFile requires a source-only input path",
-            ));
-        };
+        match self.force(arg, depth)? {
+            Head::Path(literal) => {
+                let (tree, path) = literal.target();
+                self.read_text(tree, &path)
+            }
+            Head::RawPath(tree, path) => self.read_text(tree, &path),
+            _ => Err(Error::Unsupported("readFile requires a source path")),
+        }
+    }
+
+    fn read_text(&mut self, tree: TreeId, path: &str) -> Result<Head<'a>> {
         self.charge(128 + path.len())?;
         let imports = self
             .imports
             .as_ref()
             .ok_or(Error::Unsupported("readFile"))?;
-        let text = imports.bundle.read(tree, &path)?;
+        let text = imports.bundle.read(tree, path)?;
         self.charge(text.len())?;
         if text.contains('\0') {
             return Err(Error::Unsupported("NUL in readFile"));
