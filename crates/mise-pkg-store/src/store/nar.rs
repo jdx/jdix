@@ -1,5 +1,5 @@
 //! [Nix Archive format](https://nix.dev/manual/nix/latest/protocols/nix-archive)
-use super::{Stage, invalid};
+use super::{HashSet, PREFIX, Stage, invalid};
 use crate::nar::{self, MAGIC, MAX_DEPTH, MAX_NODES, Sink, padding};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -26,12 +26,65 @@ fn check_link(target: &Path, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) struct Links<'a> {
+    pub store: &'a Path,
+    pub dependencies: HashSet<&'a str>,
+}
+
+impl Links<'_> {
+    fn check_dependency(&self, path: &str) -> io::Result<()> {
+        let (name, suffix) = path
+            .split_once('/')
+            .ok_or_else(|| invalid("missing dependency file"))?;
+        if !self.dependencies.contains(name) {
+            return Err(invalid("unverified symlink dependency"));
+        }
+        let mut local = self.store.join(name);
+        for component in suffix.split('/') {
+            if matches!(component, "" | "." | "..") || !local.symlink_metadata()?.is_dir() {
+                return Err(invalid("invalid dependency directory"));
+            }
+            local.push(component);
+        }
+        if !local.symlink_metadata()?.is_file() {
+            return Err(invalid("expected regular dependency file"));
+        }
+        Ok(())
+    }
+
+    fn local(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
+        if depth > 0
+            && let Some(path) = target.to_str().and_then(|s| s.strip_prefix(PREFIX))
+        {
+            self.check_dependency(path)?;
+            return Ok(format!("{}{path}", "../".repeat(depth)).into());
+        }
+        check_link(target, depth)?;
+        Ok(target.to_owned())
+    }
+
+    // Exactly depth parents reaches the private store. Ordinary relative
+    // links permit at most depth - 1, so these representations are disjoint.
+    fn upstream(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
+        if depth > 0
+            && let Some(path) = target
+                .to_str()
+                .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
+        {
+            self.check_dependency(path)?;
+            return Ok(format!("{PREFIX}{path}").into());
+        }
+        check_link(target, depth)?;
+        Ok(target.to_owned())
+    }
+}
+
 const FILE_ROOT: &str = "file";
 pub(super) const FILE_SUFFIX_LEN: usize = 1 + FILE_ROOT.len();
 
 pub(super) fn extract(
     input: impl Read,
-    store: &Path,
+    links: &Links,
     basename_len: usize,
     directories: &mut Vec<PathBuf>,
 ) -> io::Result<(Stage, PathBuf)> {
@@ -42,7 +95,7 @@ pub(super) fn extract(
             nar::Root::File => FILE_SUFFIX_LEN,
             nar::Root::Directory => 0,
         };
-        let stage = Stage::new(store, basename_len - suffix)?;
+        let stage = Stage::new(links.store, basename_len - suffix)?;
         let tree = match root {
             nar::Root::File => stage.dir.path().join(FILE_ROOT),
             nar::Root::Directory => stage.dir.path().to_owned(),
@@ -51,12 +104,14 @@ pub(super) fn extract(
             stage,
             tree,
             directories,
+            links,
         })
     })?;
     Ok((extracted.stage, extracted.tree))
 }
 
 struct Extraction<'a> {
+    links: &'a Links<'a>,
     stage: Stage,
     tree: PathBuf,
     directories: &'a mut Vec<PathBuf>,
@@ -96,17 +151,16 @@ impl<R: Read> Sink<R> for Extraction<'_> {
 
     fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize) -> io::Result<()> {
         let target = Path::new(OsStr::from_bytes(&target));
-        check_link(target, depth)?;
-        symlink(target, self.path(path))
+        symlink(self.links.local(target, depth)?, self.path(path))
     }
 }
 
 // Reproduce the canonical NAR stream for an existing object. A path, marker,
 // or matching file size alone does not authenticate the cached contents.
-pub(super) fn encode(path: &Path, out: &mut impl Write) -> io::Result<()> {
+pub(super) fn encode(path: &Path, out: &mut impl Write, links: &Links) -> io::Result<()> {
     string(out, MAGIC)?;
     let mut remaining = MAX_NODES - 1;
-    encode_node(path, out, 0, &mut remaining)
+    encode_node(path, out, 0, &mut remaining, links)
 }
 
 fn string(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
@@ -121,6 +175,7 @@ fn encode_node(
     out: &mut impl Write,
     depth: usize,
     remaining: &mut usize,
+    links: &Links,
 ) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(invalid("stored tree exceeds depth limit"));
@@ -145,7 +200,7 @@ fn encode_node(
             string(out, b"name")?;
             string(out, name.as_bytes())?;
             string(out, b"node")?;
-            encode_node(&path.join(name), out, depth + 1, remaining)?;
+            encode_node(&path.join(name), out, depth + 1, remaining, links)?;
             string(out, b")")?;
         }
     } else if meta.is_file() && matches!(mode, 0o444 | 0o555) && meta.nlink() == 1 {
@@ -159,8 +214,7 @@ fn encode_node(
         io::copy(&mut File::open(path)?, out)?;
         out.write_all(padding(meta.len()))?;
     } else if meta.is_symlink() {
-        let target = fs::read_link(path)?;
-        check_link(&target, depth)?;
+        let target = links.upstream(&fs::read_link(path)?, depth)?;
         string(out, b"symlink")?;
         string(out, b"target")?;
         string(out, target.as_os_str().as_bytes())?;

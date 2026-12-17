@@ -33,7 +33,7 @@ pub mod source;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod store;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use store::Installed;
+pub use store::{Installed, STORE_FORMAT_VERSION};
 
 use ed25519_dalek::VerifyingKey;
 use std::collections::{HashSet, VecDeque};

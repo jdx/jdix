@@ -157,6 +157,19 @@ impl Paths {
     }
 
     pub fn link(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
+        // The private cache encodes absolute dependency links with exactly
+        // enough parents to reach the store. Map the original object name
+        // through this closure just like an absolute Nix link.
+        if depth > 0
+            && let Some(path) = target
+                .to_str()
+                .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
+        {
+            if !path.contains('/') || path.split('/').any(|c| matches!(c, "" | "." | "..")) {
+                return Err(unsupported("invalid dependency symlink"));
+            }
+            return self.link(Path::new(&format!("{STORE}{path}")), depth);
+        }
         if target.is_absolute() {
             if target.components().any(|c| c == Component::ParentDir) {
                 return Err(unsupported("parent traversal in absolute symlink"));

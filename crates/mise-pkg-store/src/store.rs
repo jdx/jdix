@@ -2,6 +2,7 @@ use crate::metadata::{ALPHABET, PREFIX};
 use crate::{Client, Compression, Error, Object};
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -11,7 +12,13 @@ mod nar;
 
 const STAGE_PREFIX: &str = ".mise-pkg-stage-";
 
-/// The authenticated upstream object and the path to its unmodified local tree.
+/// Version of the extracted cache layout. Version 2 additionally represents
+/// absolute dependency links as relative links to sibling objects. Readers
+/// of version 1 can still reuse all objects they could originally extract,
+/// but reject objects containing these links even on a cold install.
+pub const STORE_FORMAT_VERSION: u32 = 2;
+
+/// The authenticated upstream object and the path to its verified local tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub object: Object,
@@ -30,7 +37,9 @@ impl Client {
     /// No relocation or execution takes place.
     ///
     /// Each object may contain up to 100,000 nodes, nested at most 64 levels.
-    /// Symlinks must be relative and stay inside the object. Root symlinks and
+    /// Relative links must stay inside their object. Canonical absolute Nix links
+    /// to regular files in verified direct dependencies are stored relatively.
+    /// Root symlinks, links through symlinked dependency directories and
     /// targets containing `..` after a named component are unsupported.
     pub fn install<R: Read>(
         &self,
@@ -50,16 +59,46 @@ impl Client {
             path: store.display().to_string(),
             source,
         })?;
-        let mut installed = Vec::with_capacity(objects.len());
-        for object in objects.into_iter().rev() {
+        // Reverse breadth-first order can visit a shared dependency too late.
+        // Walk references in postorder, skipping back edges. Absolute links
+        // across a back edge fail closed even with a populated local cache.
+        let by_path: HashMap<_, _> = objects.iter().map(|o| (o.store_path.as_str(), o)).collect();
+        let mut seen = HashSet::new();
+        let mut verified = HashSet::new();
+        let mut pending = vec![(&objects[0], false)];
+        while let Some((object, expanded)) = pending.pop() {
+            if !expanded {
+                if seen.insert(&object.store_path) {
+                    pending.push((object, true));
+                    for reference in &object.references {
+                        pending.push((by_path[reference.as_str()], false));
+                    }
+                }
+                continue;
+            }
             let path = store.join(&object.store_path[PREFIX.len()..]);
-            install_one(&object, &path, &store, &mut fetch).map_err(|source| Error::Store {
+            let links = nar::Links {
+                store: &store,
+                dependencies: object
+                    .references
+                    .iter()
+                    .filter(|r| verified.contains(r.as_str()))
+                    .map(|r| &r[PREFIX.len()..])
+                    .collect(),
+            };
+            install_one(object, &path, &links, &mut fetch).map_err(|source| Error::Store {
                 path: object.store_path.clone(),
                 source,
             })?;
-            installed.push(Installed { object, path });
+            verified.insert(object.store_path.as_str());
         }
-        installed.reverse();
+        let installed = objects
+            .into_iter()
+            .map(|object| Installed {
+                path: store.join(&object.store_path[PREFIX.len()..]),
+                object,
+            })
+            .collect();
         Ok(installed)
     }
 }
@@ -172,11 +211,12 @@ impl Stage {
 fn install_one<R: Read>(
     object: &Object,
     path: &Path,
-    store: &Path,
+    links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
 ) -> io::Result<()> {
+    let store = links.store;
     match path.symlink_metadata() {
-        Ok(_) => return verify_existing(object, path),
+        Ok(_) => return verify_existing(object, path, links),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -204,7 +244,7 @@ fn install_one<R: Read>(
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(
         BufReader::new(archive),
-        store,
+        links,
         basename.len(),
         &mut directories,
     )?;
@@ -218,7 +258,7 @@ fn install_one<R: Read>(
         })
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
-        .and_then(|()| verify_existing(object, &tree))
+        .and_then(|()| verify_existing(object, &tree, links))
         .and_then(|()| {
             renameat_with(CWD, &tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
         });
@@ -229,7 +269,7 @@ fn install_one<R: Read>(
         }
         if error.kind() == io::ErrorKind::AlreadyExists {
             // A concurrent installer won publication. Verify its tree too.
-            return verify_existing(object, path);
+            return verify_existing(object, path, links);
         }
         return Err(error);
     }
@@ -243,9 +283,9 @@ fn install_one<R: Read>(
     Ok(())
 }
 
-fn verify_existing(object: &Object, path: &Path) -> io::Result<()> {
+fn verify_existing(object: &Object, path: &Path, links: &nar::Links) -> io::Result<()> {
     let mut hash = CheckedWriter::new(io::sink(), object.nar_size);
-    nar::encode(path, &mut hash)?;
+    nar::encode(path, &mut hash, links)?;
     hash.finish(&object.nar_hash)
 }
 
