@@ -436,6 +436,71 @@ fn follows_and_source_only_inputs() {
 }
 
 #[test]
+fn empty_follows_uses_the_root_and_rejects_demanded_recursion() {
+    let child = archive(&[(
+        "flake.nix",
+        r#"{
+          inputs.dep = { url = "github:rust-lang/rust-analyzer/nightly"; flake = false; };
+          outputs = { self, dep }: {
+            value = dep.marker;
+            cyclic = dep.cyclic;
+          };
+        }"#,
+    )]);
+    let mut node = github("child", &child.hash);
+    node["inputs"] = json!({ "dep": [] });
+    let lock = lock(
+        json!({ "child": node }),
+        json!({
+            "child": "child", "alias": ["child", "dep"]
+        }),
+    );
+    let flake = r#"{
+      inputs.child.url = "github:example/child";
+      inputs.child.inputs.dep.follows = "";
+      inputs.alias.follows = "child/dep";
+      outputs = { self, child, alias }: {
+        marker = "root marker";
+        cyclic = child.cyclic;
+        packages.x86_64-linux.default = derivation {
+          name = "follows-root";
+          system = "x86_64-linux";
+          builder = "/ignore";
+          args = [ child.value alias.marker ];
+        };
+        packages.x86_64-linux.loop = derivation {
+          name = "loop";
+          system = "x86_64-linux";
+          builder = "/ignore";
+          args = [ self.cyclic ];
+        };
+      };
+    }"#;
+    let inputs = [("child", &child)];
+    let result = closure(flake, &lock, &inputs, "default").unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/am60haik4zjh962xdc8nmj627va63x64-follows-root.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/0gnd74as6nvgkg6bqvg58ci84rrlyasq-follows-root"
+    );
+    assert_eq!(
+        result.derivations[&result.drv_path].json["args"],
+        json!(["root marker", "root marker"])
+    );
+
+    let error = closure(flake, &lock, &inputs, "loop").unwrap_err();
+    assert!(error.to_string().contains("infinite recursion"), "{error}");
+    let mismatch = flake.replace("follows = \"\"", "follows = \"/\"");
+    assert!(matches!(
+        closure(&mismatch, &lock, &inputs, "default"),
+        Err(Error::Inputs(_))
+    ));
+}
+
+#[test]
 fn rejects_mismatched_archives_locks_and_declarations() {
     let pkgs = nixpkgs();
     let other = archive(&[("flake.nix", PKGS_FLAKE)]);
