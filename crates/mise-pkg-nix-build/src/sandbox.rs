@@ -17,6 +17,12 @@ use backend::{LAUNCH_ADVICE, LAUNCHER, NAME};
 #[cfg(target_os = "linux")]
 pub(crate) use bwrap::program_command;
 
+#[cfg(target_os = "linux")]
+pub(crate) enum Workspace<'a> {
+    ReadOnly(std::os::fd::OwnedFd),
+    Snapshot(&'a mise_pkg_store::source::LargeSource<'a>),
+}
+
 /// The host sandbox could not provide the isolation an executable build
 /// requires: Bubblewrap on Linux, `sandbox-exec` (Seatbelt) on macOS.
 #[derive(Debug, thiserror::Error)]
