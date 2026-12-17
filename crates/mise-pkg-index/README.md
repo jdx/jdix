@@ -45,11 +45,21 @@ and ordering match v1. Each shard row wraps a full v1 `resolution` with
 The catalog's `stage-install` command verifies cache metadata before calling
 `generate_install`. The encoder itself only checks structure and ordering.
 
+A publisher can call `generate_install_with_preference` to mark one installer
+record per tool and system. The shard encodes the marked row as
+`{"preferred": <installer record>}`. The manifest's shard digest authenticates
+the preference and the record together. Two marked rows invalidate the shard.
+
 After checking freshness, verifying the manifest and opening the tool/system
 shard, call `shard.select_install("jq", ["1.8.2"], "bin")?`. Supply concrete
 versions in provider preference order. A missing match yields `None`. A v1
 shard returns `Error::MissingInstallMetadata`. Existing path lookups work
 with either version.
+
+For a request that follows the publisher's preference, call
+`shard.preferred_install()?` and check the requested attribute and output
+against the returned record. A shard with one installer record selects that
+record. A shard with several records needs a marked row to return a preference.
 
 Use the returned record's `resolution.store_path` as the pinned root. Compare
 the absolute prefix byte length with `max_prefix_bytes` before installation.

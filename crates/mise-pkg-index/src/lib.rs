@@ -1,5 +1,6 @@
 //! Immutable Nix package resolutions. See the crate README for the wire format.
-//! Only verified manifests can open shards. Providers decide version preference.
+//! Only verified manifests can open shards. Providers can supply a version order
+//! or follow the publisher's preferred installer record.
 
 pub mod feed;
 
@@ -150,14 +151,37 @@ impl InstallRecord {
 #[serde(untagged)]
 enum Row {
     Path(Resolution),
-    Install(InstallRecord),
+    Install(InstallRow),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum InstallRow {
+    Preferred { preferred: InstallRecord },
+    Plain(InstallRecord),
+}
+
+impl InstallRow {
+    fn record(&self) -> &InstallRecord {
+        match self {
+            Self::Preferred { preferred } => preferred,
+            Self::Plain(record) => record,
+        }
+    }
 }
 
 impl Row {
     fn resolution(&self) -> &Resolution {
         match self {
             Self::Path(row) => row,
-            Self::Install(record) => &record.resolution,
+            Self::Install(row) => &row.record().resolution,
+        }
+    }
+
+    fn signed_preference(&self) -> Option<&InstallRecord> {
+        match self {
+            Self::Install(InstallRow::Preferred { preferred }) => Some(preferred),
+            _ => None,
         }
     }
 
@@ -165,7 +189,8 @@ impl Row {
         self.resolution().valid()
             && match self {
                 Self::Path(_) => true,
-                Self::Install(record) => {
+                Self::Install(row) => {
+                    let record = row.record();
                     valid_digest(&record.narinfo_sha256)
                         && (2..=record.resolution.store_path.len() - 2)
                             .contains(&record.max_prefix_bytes)
@@ -189,7 +214,25 @@ pub fn generate(rows: Vec<Resolution>) -> Result<Bundle, Error> {
 
 /// Generate installer shards from publisher-verified closure metadata.
 pub fn generate_install(rows: Vec<InstallRecord>) -> Result<Bundle, Error> {
-    encode(INSTALL_FORMAT, rows.into_iter().map(Row::Install))
+    generate_install_with_preference(rows, |_| false)
+}
+
+/// Generate installer shards with at most one marked record per tool and
+/// system. The publisher supplies the preference for each record.
+pub fn generate_install_with_preference(
+    rows: Vec<InstallRecord>,
+    mut preferred: impl FnMut(&InstallRecord) -> bool,
+) -> Result<Bundle, Error> {
+    encode(
+        INSTALL_FORMAT,
+        rows.into_iter().map(|record| {
+            Row::Install(if preferred(&record) {
+                InstallRow::Preferred { preferred: record }
+            } else {
+                InstallRow::Plain(record)
+            })
+        }),
+    )
 }
 
 fn encode(format: &str, rows: impl Iterator<Item = Row>) -> Result<Bundle, Error> {
@@ -226,6 +269,11 @@ fn encode(format: &str, rows: impl Iterator<Item = Row>) -> Result<Bundle, Error
 
 fn validate(tool: &str, system: &str, rows: &[Row]) -> Result<(), Error> {
     if rows.is_empty()
+        || rows
+            .iter()
+            .filter_map(Row::signed_preference)
+            .nth(1)
+            .is_some()
         || rows
             .iter()
             .any(|r| r.resolution().tool != tool || r.resolution().system != system || !r.valid())
@@ -286,7 +334,7 @@ impl Manifest {
             return Err(Error::Digest);
         }
         let rows: Vec<Row> = if self.0.format == INSTALL_FORMAT {
-            serde_json::from_slice::<Vec<InstallRecord>>(bytes)?
+            serde_json::from_slice::<Vec<InstallRow>>(bytes)?
                 .into_iter()
                 .map(Row::Install)
                 .collect()
@@ -342,9 +390,19 @@ impl Shard {
         Ok(versions
             .into_iter()
             .find_map(|version| match self.row(attr, version, output) {
-                Some(Row::Install(record)) => Some(record),
+                Some(Row::Install(row)) => Some(row.record()),
                 _ => None,
             }))
+    }
+
+    /// Return the publisher's preferred installer record or the sole record.
+    /// A multi-record shard without a preference returns None.
+    pub fn preferred_install(&self) -> Result<Option<&InstallRecord>, Error> {
+        match self.0.as_slice() {
+            [Row::Install(row)] => Ok(Some(row.record())),
+            [Row::Path(_), ..] => Err(Error::MissingInstallMetadata),
+            rows => Ok(rows.iter().find_map(Row::signed_preference)),
+        }
     }
 
     /// Try concrete versions in provider order. All requested outputs must be
