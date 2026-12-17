@@ -5,6 +5,10 @@ use std::rc::Rc;
 #[derive(Clone, Copy)]
 pub(super) enum Primitive {
     FunctionArgs,
+    FromJson,
+    SplitVersion,
+    Floor,
+    Ceil,
     IntersectAttrs(Option<Id>),
     TypeOf,
     Is(Kind),
@@ -53,6 +57,24 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            Primitive::FromJson => self.decode_json(arg, depth),
+            Primitive::SplitVersion => self.split_version(arg, depth),
+            Primitive::Floor | Primitive::Ceil => {
+                let rounded = match self.force(arg, depth)? {
+                    // Nix 2.36 rejects integers that would lose precision in
+                    // binary64. Cast back through i128 so 2^63 cannot
+                    // saturate to i64::MAX and pass the check.
+                    Head::Int(n) if n as f64 as i128 == i128::from(n) => return Ok(Head::Int(n)),
+                    Head::Int(_) => return Err(Error::Unsupported("inexact integer rounding")),
+                    Head::Float(n) if matches!(op, Primitive::Floor) => n.floor(),
+                    Head::Float(n) => n.ceil(),
+                    _ => return Err(Error::Type("number for floor or ceil")),
+                };
+                // Finite values beyond i128 saturate outside the i64 range.
+                Ok(Head::Int(
+                    i64::try_from(rounded as i128).map_err(|_| Error::Overflow)?,
+                ))
+            }
             Primitive::FunctionArgs => self.function_args(arg, depth),
             Primitive::IntersectAttrs(None) => {
                 Ok(Head::Primitive(Primitive::IntersectAttrs(Some(arg))))
@@ -194,6 +216,12 @@ impl<'a> Eval<'a> {
     }
 
     // Explicit toString permits more conversions than string interpolation.
+    pub(super) fn float_text(&mut self, n: f64) -> Result<String> {
+        // Sign, at most 309 whole digits, decimal point and six places.
+        self.charge(317)?;
+        Ok(format!("{n:.6}"))
+    }
+
     // Append directly into one bounded buffer, even for deeply nested lists.
     fn stringify(
         &mut self,
@@ -209,7 +237,7 @@ impl<'a> Eval<'a> {
         // Covers a scalar (including any decimal i64), separators and new thunks.
         self.charge(128)?;
         match value {
-            Head::Null | Head::Bool(_) | Head::Int(_) | Head::List(_)
+            Head::Null | Head::Bool(_) | Head::Int(_) | Head::Float(_) | Head::List(_)
                 if mode == Coercion::StringOnly =>
             {
                 return Err(Error::Type("string element in concatStringsSep"));
@@ -217,6 +245,7 @@ impl<'a> Eval<'a> {
             Head::Null | Head::Bool(false) => {}
             Head::Bool(true) => output.push('1'),
             Head::Int(n) => output.push_str(&n.to_string()),
+            Head::Float(n) => output.push_str(&self.float_text(n)?),
             Head::String(text) => {
                 self.charge(text.len())?;
                 output.push_str(&text);

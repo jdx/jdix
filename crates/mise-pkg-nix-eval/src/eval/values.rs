@@ -1,7 +1,14 @@
-use super::{Eval, Fields, Head, Thunk};
+use super::{Eval, Fields, Head, MAX_DATA_DEPTH, Thunk};
 use crate::{Error, Result, Value};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Target {
+    Data,
+    Recipe,
+    Arguments,
+}
 
 impl<'a> Eval<'a> {
     pub(super) fn input_set(
@@ -9,7 +16,7 @@ impl<'a> Eval<'a> {
         input: &'a BTreeMap<String, Value>,
         depth: usize,
     ) -> Result<Head<'a>> {
-        if depth >= 64 {
+        if depth >= MAX_DATA_DEPTH {
             return Err(Error::Limit);
         }
         let mut fields = Fields::new();
@@ -22,7 +29,7 @@ impl<'a> Eval<'a> {
     }
 
     fn input(&mut self, value: &'a Value, depth: usize) -> Result<Head<'a>> {
-        if depth >= 64 {
+        if depth >= MAX_DATA_DEPTH {
             return Err(Error::Limit);
         }
         Ok(match value {
@@ -51,14 +58,25 @@ impl<'a> Eval<'a> {
         head: Head<'a>,
         ancestors: &mut Vec<Head<'a>>,
     ) -> Result<Value> {
+        self.materialize_as(head, ancestors, Target::Data)
+    }
+
+    pub(super) fn materialize_as(
+        &mut self,
+        head: Head<'a>,
+        ancestors: &mut Vec<Head<'a>>,
+        target: Target,
+    ) -> Result<Value> {
         let depth = ancestors.len();
-        if depth >= 64 {
+        if depth >= MAX_DATA_DEPTH {
             return Err(Error::Limit);
         }
         match head {
             Head::Null => Ok(Value::Null),
             Head::Bool(b) => Ok(Value::Bool(b)),
             Head::Int(n) => Ok(Value::Int(n)),
+            Head::Float(n) if target == Target::Arguments => Ok(Value::String(self.float_text(n)?)),
+            Head::Float(_) => Err(Error::Unsupported("float in plain data")),
             Head::String(s) => {
                 self.charge(s.len())?;
                 Ok(Value::String(s.to_string()))
@@ -75,7 +93,7 @@ impl<'a> Eval<'a> {
                 for &id in items.iter() {
                     self.charge(128)?;
                     let value = self.force(id, depth)?;
-                    result.push(self.materialize(value, ancestors)?);
+                    result.push(self.materialize_as(value, ancestors, target)?);
                 }
                 ancestors.pop();
                 Ok(Value::List(result))
@@ -94,7 +112,21 @@ impl<'a> Eval<'a> {
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
                     let value = self.force(*id, depth)?;
-                    result.insert(name.to_string(), self.materialize(value, ancestors)?);
+                    // Only members of the selected derivation's args list
+                    // permit numeric coercion. Keep all other fields strict.
+                    let child = if target == Target::Recipe
+                        && depth == 0
+                        && name == "args"
+                        && matches!(value, Head::List(_))
+                    {
+                        Target::Arguments
+                    } else {
+                        Target::Data
+                    };
+                    result.insert(
+                        name.to_string(),
+                        self.materialize_as(value, ancestors, child)?,
+                    );
                 }
                 ancestors.pop();
                 Ok(Value::Attrs(result))

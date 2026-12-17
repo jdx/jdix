@@ -373,10 +373,11 @@ fn raw_paths_cannot_be_forged_exported_or_used_to_leave_the_tree() {
     let files = super::Files::from([
         ("lib/default.nix".into(), "import ../../private".into()),
         ("nul".into(), "a\0b".into()),
+        ("path.nix".into(), "./private".into()),
     ]);
     for expr in [
         r#"builtins.readFile "/etc/passwd""#,
-        r#"builtins.readFile ./private"#,
+        r#"builtins.readFile (import (inputs.data + "/path.nix"))"#,
         r#"builtins.readFile (inputs.data + "/private")"#,
         r#"builtins.readFile (inputs.data + "/lib")"#,
         r#"builtins.readFile (inputs.data + "/nul")"#,
@@ -432,18 +433,29 @@ fn unused_parent_imports_do_not_block_local_outputs_in_a_selected_directory() {
             outside = import ../../outside.nix;
             reentry = import ./temp/../../sub/name.nix;
             path = ../name.nix;
+            text = ./version;
+            escaped = builtins.readFile ../version;
         };
     }"#,
     );
     files.insert("name.nix".into(), r#""sub""#.into());
+    files.insert("version".into(), "child".into());
     inputs.get_mut("node_2").unwrap().files = files;
     let check = |expr: &str| {
         let mut app = root(&APP.replace("value = inputs.direct.value;", &recipe(expr)));
+        app.insert("version".into(), "root".into());
         app.insert("name.nix".into(), r#""root""#.into());
         plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default")
     };
     assert_eq!(check("inputs.direct.value").unwrap().args, ["sub"]);
+    assert_eq!(
+        check("(builtins.readFile inputs.direct.text) (builtins.readFile ./version)")
+            .unwrap()
+            .args,
+        ["child", "root"]
+    );
     for expr in [
+        "inputs.direct.escaped",
         "inputs.direct.parent",
         "inputs.direct.outside",
         "inputs.direct.reentry",

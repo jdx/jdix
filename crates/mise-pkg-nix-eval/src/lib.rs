@@ -4,12 +4,26 @@
 //! and computed paths, both forms of `inherit`, updates (`//`), fallbacks (`or`),
 //! attribute tests (`?`), functions with name or set parameters (including
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
-//! boolean operators (`!`, `&&`, `||`, `->`), integer/string addition,
+//! boolean operators (`!`, `&&`, `||`, `->`), numeric/string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
 //! and `builtins.functionArgs` requires an actual function.
+//!
+//! `builtins.fromJSON` decodes a complete string into plain data. It accepts
+//! null, booleans, signed 64-bit integers, strings, lists and objects. Later
+//! duplicate keys win after all values are checked. Finite binary64 values
+//! can be used internally for comparisons, addition, explicit `toString` and
+//! derivation argument lists. `builtins.floor` and `builtins.ceil` round to
+//! signed 64-bit integers and reject integer inputs inexact in binary64.
+//! Returning floats as plain data, embedded NULs, the reserved key
+//! `$serde_json::private::Number` and non-finite values are unsupported. Input text is
+//! limited to 1 MiB and decoded values to 64 levels including the root.
+//!
+//! `builtins.splitVersion` splits a string at dots, hyphens and transitions
+//! between ASCII digits and other characters. It preserves leading zeros
+//! and omits empty components. It does not compare or order versions.
 //!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
 //! `map`, `filter`, `foldl'`, `genList`, `concatMap`, `concatLists`, `concatStringsSep`,
@@ -33,7 +47,7 @@
 //! `builtins.functionArgs` reports named parameters and whether each has a
 //! default, without evaluating the defaults. `builtins.typeOf` and the `isAttrs`, `isBool`,
 //! `isFloat`, `isFunction`, `isInt`, `isList`, `isNull`, `isPath` and `isString`
-//! predicates inspect only the outer type. Float values remain unsupported.
+//! predicates inspect only the outer type. Float literals remain unsupported.
 //! `map`, `isNull`, `removeAttrs` and `toString` are available without
 //! the `builtins.` prefix. These globals take precedence over helpers from
 //! `with helpers;`. Select `helpers.removeAttrs` or `helpers.isNull` explicitly
@@ -55,7 +69,7 @@
 //! can give forward references distinct identities during recursive binding.
 //!
 //! [plan_locked_package_bundle] and [plan_locked_package_graph] support
-//! imports using relative literals and caller-supplied sources. The graph
+//! imports and `builtins.readFile` using relative literals and caller-supplied sources. The graph
 //! planner also supports imports and `builtins.readFile` using opaque paths
 //! from `flake = false` inputs. Single-source
 //! evaluation and [plan_locked_package] reject paths. No API consults host

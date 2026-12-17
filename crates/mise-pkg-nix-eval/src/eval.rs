@@ -5,6 +5,7 @@ mod equality;
 mod flakes;
 mod imports;
 mod inspect;
+mod json;
 mod lists;
 mod sets;
 mod validate;
@@ -28,6 +29,7 @@ use validate::validate;
 // thunk arena. Even mutually recursive closures are released with the arena.
 type Id = usize;
 const MAX_EVAL_DEPTH: usize = 96;
+const MAX_DATA_DEPTH: usize = 64;
 // Sorted for metered binary search. Only computed names need owned storage.
 type Fields<'a> = Vec<(Cow<'a, str>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;
@@ -68,6 +70,7 @@ enum Head<'a> {
     Null,
     Bool(bool),
     Int(i64),
+    Float(f64),
     String(Rc<str>),
     Path(&'a SourcePath),
     Set(Rc<Fields<'a>>),
@@ -88,6 +91,15 @@ struct Eval<'a> {
     budget: usize,
     planning: bool,
     imports: Option<Imports<'a>>,
+}
+
+// Nix starts a floating sum with positive zero, even for two negative zeros.
+fn float_sum<'a>(x: f64, y: f64) -> Result<Head<'a>> {
+    let sum = 0.0 + x + y;
+    if !sum.is_finite() {
+        return Err(Error::Unsupported("non-finite sum"));
+    }
+    Ok(Head::Float(sum))
 }
 
 pub(crate) fn run(
@@ -439,6 +451,10 @@ impl<'a> Eval<'a> {
                         (Head::Int(x), Head::Int(y)) => {
                             Head::Int(x.checked_add(y).ok_or(Error::Overflow)?)
                         }
+                        (Head::Float(x), Head::Float(y)) => float_sum(x, y)?,
+                        (Head::Int(x), Head::Float(y)) | (Head::Float(y), Head::Int(x)) => {
+                            float_sum(x as f64, y)?
+                        }
                         (Head::String(x), Head::String(y)) => {
                             self.charge(x.len() + y.len())?;
                             Head::String(format!("{x}{y}").into())
@@ -450,7 +466,7 @@ impl<'a> Eval<'a> {
                         (Head::Path(_), _) | (_, Head::Path(_)) => {
                             return Err(Error::Unsupported("path addition"));
                         }
-                        _ => return Err(Error::Type("two integers or two strings")),
+                        _ => return Err(Error::Type("two numbers or two strings")),
                     };
                 }
                 Ok(sum)

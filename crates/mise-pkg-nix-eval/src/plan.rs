@@ -44,9 +44,10 @@ pub fn plan_locked_package(
 /// Plan a package from an in-memory bundle rooted at `flake.nix`.
 ///
 /// The [single-source planner](plan_locked_package) restrictions still apply
-/// except that `import ./package.nix` and `builtins.import ./dir` can read
-/// sources from the supplied map. A directory resolves to its `default.nix`.
-/// Imports resolve relative to the containing file. Each `.` or `..`
+/// except that imports and `builtins.readFile` can read from the supplied
+/// map. Importing a directory resolves to its `default.nix`. Reading text
+/// requires an exact file and rejects embedded NULs.
+/// Paths resolve relative to the containing file. Each `.` or `..`
 /// component is normalized before lookup, staying inside the virtual root
 /// at every step. Relative literals such as `lib/pkg.nix` can pass through
 /// variables, functions and lists to `import`. Their origin stays fixed.

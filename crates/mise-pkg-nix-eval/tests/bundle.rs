@@ -234,7 +234,9 @@ fn refuse_external_paths_and_path_coercion() {
         r#"if ./a == ./a then "yes" else "no""#,
         r#"let p = ./a; in if [ p ] == [ p ] then "yes" else "no""#,
         "toString ./a",
-        "builtins.readFile ./a",
+        r#"builtins.readFile "./a""#,
+        "builtins.readFile ../a",
+        "builtins.readFile ./dir/../../a",
     ] {
         let mut files = named(source);
         files.insert("a".into(), r#""bad""#.into());
@@ -402,4 +404,49 @@ fn equality_respects_first_identifier_use_across_demanded_files() {
         files.insert("two".into(), "{ alpha = 0; zulu = 2; }".into());
         assert_eq!(plan(&files).map(|plan| plan.name), expected, "{expr}");
     }
+}
+
+#[test]
+fn read_file_uses_exact_supplied_text_in_the_defining_directory() {
+    let mut files = named("builtins.readFile (import ./lib/file.nix)");
+    files.insert("lib/file.nix".into(), "./version".into());
+    files.insert("version".into(), "wrong".into());
+    files.insert("lib/version".into(), "tiny-2".into());
+    assert_eq!(plan(&files).unwrap().name, "tiny-2");
+    files.insert("lib/version".into(), "a\0b".into());
+    assert_eq!(plan(&files), Err(Error::Unsupported("NUL in readFile")));
+    files.remove("lib/version");
+    files.insert("lib/version/default.nix".into(), "wrong".into());
+    assert_eq!(
+        plan(&files),
+        Err(Error::MissingSource("lib/version".into()))
+    );
+    assert_eq!(
+        plan(&named("builtins.readFile ./Cargo.toml")),
+        Err(Error::MissingSource("Cargo.toml".into()))
+    );
+}
+
+#[test]
+fn version_manifest_filters_packages_by_major_component() {
+    let files = [
+        (
+            "flake.nix".into(),
+            include_str!("fixtures/versions/flake.nix").into(),
+        ),
+        (
+            "versions.json".into(),
+            include_str!("fixtures/versions/versions.json").into(),
+        ),
+    ]
+    .into();
+    let package = |key| plan_locked_package_bundle(&files, LOCK, SYSTEM, key);
+    let search = package("search").unwrap();
+    assert_eq!(search.name, "search-2.03.4-pre1");
+    assert_eq!(
+        search.args,
+        ["--major", "2", "--components", "2", "03", "4", "pre", "1"]
+    );
+    assert_eq!(package("index").unwrap().name, "index-2.1.0");
+    assert_eq!(package("disabled"), Err(Error::Missing("disabled".into())));
 }

@@ -113,6 +113,6 @@ impl<'a> Eval<'a> {
             return Err(Error::Type("derivation package"));
         };
         let attrs = self.force(id, 0)?;
-        self.materialize(attrs, &mut Vec::new())
+        self.materialize_as(attrs, &mut Vec::new(), super::values::Target::Recipe)
     }
 }
