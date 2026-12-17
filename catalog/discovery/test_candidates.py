@@ -256,6 +256,13 @@ class Replay(unittest.TestCase):
         self.assertTrue(fourth["complete"])
         self.assertEqual(fourth["held"], 2)
 
+    def test_recreated_capture_gets_its_own_daily_progress(self):
+        generation = daily_scan.capture_generation(self.capture)
+        self.assertEqual(daily_scan.capture_generation(self.capture), generation)
+        fresh = self.root / "recreated"
+        fresh.mkdir(mode=0o700)
+        self.assertNotEqual(daily_scan.capture_generation(fresh), generation)
+
     def test_acquires_update_evidence_with_a_resumable_budget(self):
         old = "0" * 40
         pair = f"{old}...{self.revision}"

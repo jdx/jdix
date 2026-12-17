@@ -4,7 +4,9 @@ import argparse
 from contextlib import redirect_stdout
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -44,9 +46,20 @@ def reviewed_baseline(cli, workspace):
             require(sha256(approved).hexdigest() == expected, "approval changed during discovery")
             replace_bytes(path, approved)
             sync_directory(parent)
+        require(digest(read(path, STATE_LIMIT)) == expected, "cached approval digest mismatch")
         verified = rows.verify(cli, rows.REVIEW, path)
         require(digest(verified) == expected, "approval digest changed during discovery")
     return path, expected
+
+
+def capture_generation(capture):
+    marker = capture / ".generation"
+    if not marker.exists():
+        replace_bytes(marker, os.urandom(16).hex().encode())
+        sync_directory(capture)
+    value = read(marker, 32).decode("ascii")
+    require(re.fullmatch(r"[a-f0-9]{32}", value), "invalid capture generation")
+    return value
 
 
 def snapshot(capture, output, approval, sha256):
@@ -160,7 +173,8 @@ def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, recei
                         initialize(capture, release)
                 source, _, _, _ = release_inputs(capture / "inputs")
                 require(source["release"] == BASE + release, "stored capture belongs to another release")
-                progress = release_root / f"scan-{approval_sha256}-{shard or 'all'}"
+                generation = capture_generation(capture)
+                progress = release_root / f"scan-{approval_sha256}-{shard or 'all'}-{generation}"
                 with private_capture(progress):
                     return advance(
                         capture, progress, output, approval, approval_sha256,
