@@ -142,30 +142,41 @@ fn excerpt(nix: &str, native: &str) -> Json {
     })
 }
 
+/// Output paths as Nix's JSON reports them. Fixed outputs keep theirs in env.
+fn nix_outputs(nix: &Json) -> BTreeMap<String, Option<String>> {
+    let mut outputs = BTreeMap::new();
+    for (name, output) in nix["outputs"].as_object().into_iter().flatten() {
+        let path = output["path"]
+            .as_str()
+            .map(full)
+            .or_else(|| nix["env"][name].as_str().map(str::to_owned));
+        outputs.insert(name.clone(), path);
+    }
+    outputs
+}
+
 /// Compare the derivation fields the native side can observe, in the order
 /// a `.drv` file lists them. Inputs are compared as sets of store paths.
 fn compare(info: &Info, nix: &Json) -> Vec<Json> {
     let mut diffs = Vec::new();
-    let mut field = |name: &str, nix: Json, native: Json| {
+    // A missing field stays distinct from an explicit null.
+    let mut present = |name: &str, nix: Option<Json>, native: Option<Json>| {
         if nix != native {
             let detail = match (&nix, &native) {
-                (Json::String(a), Json::String(b)) => excerpt(a, b),
-                _ => json!({ "nix": nix, "native": native }),
+                (Some(Json::String(a)), Some(Json::String(b))) => excerpt(a, b),
+                (Some(a), Some(b)) => json!({ "nix": a, "native": b }),
+                (None, b) => json!({ "absent": "nix", "native": b }),
+                (a, None) => json!({ "absent": "native", "nix": a }),
             };
             diffs.push(json!({ "field": name, "difference": detail }));
         }
     };
-    let mut nix_outputs = BTreeMap::new();
-    if let Some(outputs) = nix["outputs"].as_object() {
-        for (name, output) in outputs {
-            let path = output["path"]
-                .as_str()
-                .map(full)
-                .or_else(|| nix["env"][name].as_str().map(str::to_owned));
-            nix_outputs.insert(name.clone(), path);
-        }
-    }
-    field("outputs", json!(nix_outputs), json!(info.outputs));
+    present(
+        "outputs",
+        Some(json!(nix_outputs(nix))),
+        Some(json!(info.outputs)),
+    );
+    let mut field = |name: &str, nix: Json, native: Json| present(name, Some(nix), Some(native));
     let mut nix_drvs = BTreeSet::new();
     if let Some(drvs) = nix["inputs"]["drvs"].as_object() {
         nix_drvs.extend(drvs.keys().map(|d| full(d)));
@@ -194,25 +205,29 @@ fn compare(info: &Info, nix: &Json) -> Vec<Json> {
     let nix_env = nix["env"].as_object().unwrap_or(&empty);
     let keys: BTreeSet<&String> = nix_env.keys().chain(info.env.keys()).collect();
     for key in keys {
-        field(
+        present(
             &format!("env.{key}"),
-            nix_env.get(key).cloned().unwrap_or(Json::Null),
-            info.env.get(key).map_or(Json::Null, |v| json!(v)),
+            nix_env.get(key).cloned(),
+            info.env.get(key).map(|v| json!(v)),
         );
     }
-    if let Some(native) = &info.json {
-        let official = &nix["structuredAttrs"];
-        let (a, b) = (
-            official.as_object().unwrap_or(&empty),
-            native.as_object().unwrap_or(&empty),
-        );
-        for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
-            field(
-                &format!("structuredAttrs.{key}"),
-                a.get(key).cloned().unwrap_or(Json::Null),
-                b.get(key).cloned().unwrap_or(Json::Null),
+    let official = nix.get("structuredAttrs").filter(|v| !v.is_null());
+    match (official, &info.json) {
+        (Some(a), Some(b)) => {
+            let (a, b) = (
+                a.as_object().unwrap_or(&empty),
+                b.as_object().unwrap_or(&empty),
             );
+            for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+                present(
+                    &format!("structuredAttrs.{key}"),
+                    a.get(key).cloned(),
+                    b.get(key).cloned(),
+                );
+            }
         }
+        (None, None) => {}
+        (a, b) => present("structuredAttrs", a.cloned(), b.clone()),
     }
     diffs
 }
@@ -253,11 +268,12 @@ impl Walk<'_> {
                 })));
             }
         };
-        if info.drv_path == node.nix_drv {
+        let nix = &self.closure.derivations[&node.nix_drv];
+        // The same .drv with different outputs is still reported here.
+        if info.drv_path == node.nix_drv && info.outputs == nix_outputs(nix) {
             chain.pop();
             return Ok(None);
         }
-        let nix = &self.closure.derivations[&node.nix_drv];
         let diffs = compare(&info, nix);
         let mut unpaired = Vec::new();
         let mut children = Vec::new();
@@ -382,12 +398,12 @@ fn verdict(
         Err(error) => return Ok(json!({ "status": "native-rejected", "error": error })),
     };
     let root = &closure.root;
-    let outputs_match = root.outputs.iter().all(|(name, path)| {
-        info.outputs
-            .get(name)
-            .is_some_and(|p| p.as_deref() == Some(path))
-    });
-    if info.drv_path == root.drv_path && outputs_match {
+    let official: BTreeMap<String, Option<String>> = root
+        .outputs
+        .iter()
+        .map(|(name, path)| (name.clone(), Some(path.clone())))
+        .collect();
+    if info.drv_path == root.drv_path && info.outputs == official {
         return Ok(json!({
             "status": "match", "drv_path": info.drv_path, "outputs": info.outputs,
         }));
@@ -660,5 +676,20 @@ mod tests {
             BTreeMap::from([("out".into(), same.outputs["out"].clone().unwrap())]);
         let report = verdict(&native, &agreeing, "default", false, Ok(same)).unwrap();
         assert_eq!(report["status"], "match");
+
+        // The same .drv with another output path is a mismatch reported at
+        // the root, not a match or an empty divergence.
+        let same = native.package("default", false).unwrap();
+        let other = fake("root-other");
+        let mut moved = agreeing;
+        moved.root.outputs = BTreeMap::from([("out".into(), other.clone())]);
+        moved.derivations.insert(
+            same.drv_path.clone(),
+            drv("root", &[], json!({ "name": "root" }), &other),
+        );
+        let report = verdict(&native, &moved, "default", false, Ok(same)).unwrap();
+        assert_eq!(report["status"], "mismatch");
+        assert_eq!(report["divergence"]["chain"].as_array().unwrap().len(), 1);
+        assert_eq!(report["divergence"]["differences"][0]["field"], "outputs");
     }
 }

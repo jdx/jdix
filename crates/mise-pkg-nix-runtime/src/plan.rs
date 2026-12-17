@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Error, ErrorKind};
 
 /// A single top-level derivation with concrete, canonical output paths.
@@ -65,13 +65,21 @@ impl DerivationClosure {
         for (key, value) in entries {
             derivations.insert(store_path(&key)?, value);
         }
-        // The root is the only derivation that no other one depends on.
-        let mut roots = derivations.keys().filter(|path| {
-            let object = path.strip_prefix("/nix/store/").unwrap_or(path);
-            !derivations
-                .values()
-                .any(|drv| drv["inputs"]["drvs"].get(object).is_some())
-        });
+        // The root is the only derivation no other one references, as an
+        // input derivation or as a plain source (a discarded output dependency).
+        let bare = |path: &str| path.strip_prefix("/nix/store/").unwrap_or(path).to_owned();
+        let mut referenced = BTreeSet::new();
+        for drv in derivations.values() {
+            if let Some(drvs) = drv["inputs"]["drvs"].as_object() {
+                referenced.extend(drvs.keys().map(|d| bare(d)));
+            }
+            if let Some(srcs) = drv["inputs"]["srcs"].as_array() {
+                referenced.extend(srcs.iter().filter_map(Value::as_str).map(bare));
+            }
+        }
+        let mut roots = derivations
+            .keys()
+            .filter(|path| !referenced.contains(&bare(path)));
         let (Some(root), None) = (roots.next(), roots.next()) else {
             return Err(invalid("expected exactly one root derivation"));
         };

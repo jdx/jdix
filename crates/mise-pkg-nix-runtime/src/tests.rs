@@ -128,6 +128,12 @@ fn closure_requests_recursive_output_and_finds_the_unique_root() {
     let mut cycle = doc.clone();
     cycle["derivations"][DEP]["inputs"]["drvs"] = json!({(DRV): {"outputs": ["bin"]}});
     assert!(DerivationClosure::parse(cycle.to_string().as_bytes(), SYSTEM).is_err());
+    // A dependency named only as a plain source still has a referencing root.
+    let mut source = doc.clone();
+    source["derivations"][DRV]["inputs"]["drvs"] = json!({});
+    source["derivations"][DRV]["inputs"]["srcs"] = json!([DEP]);
+    let closure = DerivationClosure::parse(source.to_string().as_bytes(), SYSTEM).unwrap();
+    assert_eq!(closure.root.drv_path, format!("/nix/store/{DRV}"));
     // The root is still checked like a single plan.
     assert!(DerivationClosure::parse(doc.to_string().as_bytes(), "aarch64-darwin").is_err());
 }
