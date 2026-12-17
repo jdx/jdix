@@ -9,7 +9,7 @@
 //! across at most 64 MiB of NAR data, 100,000 entries and 8 MiB of indexed
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
-use crate::archive::{ArchiveProfile, on_worker};
+use crate::archive::{Limits, on_worker};
 use crate::bundle::{Bundle, TreeId};
 use crate::eval::closure::{self, LockedNode, Meta};
 use crate::locked_inputs::{self, FlakeInput, Prepared};
@@ -123,8 +123,11 @@ impl FlakeClosure {
 /// modification time. `import`, `builtins.readFile`, `pathExists` and
 /// `readDir` accept an input, its `outPath` or a string below it.
 ///
-/// Evaluation uses the [ArchiveProfile::Nixpkgs] limits across all trees
-/// and runs on one scoped worker. Unsupported built-ins and features fail
+/// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
+/// except for work. Planning the entire closure allows 288 times the usual
+/// work budget, shared across all trees on one scoped worker. Large closures
+/// can require over 1 GiB of memory. Bound concurrent calls independently.
+/// Unsupported built-ins and features fail
 /// with an error naming them, wrapped in [Error::At] with the position of
 /// the innermost failing binding when one is known.
 pub fn flake_closure(
@@ -177,7 +180,7 @@ pub fn installable_closure(
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
     }
-    let limits = ArchiveProfile::Nixpkgs.limits();
+    let limits = Limits::verified_closure();
     let found = on_worker(&limits, || {
         let (bundle, expr) = Bundle::from_archives("null", &sources, &limits)?;
         locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
