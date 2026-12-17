@@ -45,13 +45,17 @@ pub struct Computed {
     pub input_hash: [u8; 32],
 }
 
-/// SHA-256 of a fixed output with no references.
+/// Digest of a fixed output with no references.
 #[derive(Clone, Copy, Debug)]
 pub enum FixedHash {
-    /// Hash the file bytes directly.
+    /// SHA-256 of the file bytes.
     Flat([u8; 32]),
-    /// Hash the uncompressed NAR.
+    /// SHA-256 of the uncompressed NAR.
     Nar([u8; 32]),
+    /// SHA-512 of the file bytes.
+    FlatSha512([u8; 64]),
+    /// SHA-512 of the uncompressed NAR.
+    NarSha512([u8; 64]),
 }
 
 #[derive(Debug)]
@@ -202,13 +206,19 @@ impl Derivation<'_> {
         if self.outputs.len() != 1 || !self.outputs.contains("out") {
             return Err(invalid("fixed derivation requires only out"));
         }
-        let (method, digest, output) = match hash {
-            FixedHash::Flat(h) => ("sha256", h, identity::FixedOutput::flat(self.name, h)),
-            FixedHash::Nar(h) => ("r:sha256", h, identity::FixedOutput::nar(self.name, h)),
+        let (method, bytes): (&str, &[u8]) = match &hash {
+            FixedHash::Flat(h) => ("sha256", h),
+            FixedHash::Nar(h) => ("r:sha256", h),
+            FixedHash::FlatSha512(h) => ("sha512", h),
+            FixedHash::NarSha512(h) => ("r:sha512", h),
+        };
+        let digest = identity::hex(bytes);
+        let output = match hash {
+            FixedHash::Nar(h) => identity::FixedOutput::nar(self.name, h),
+            _ => identity::FixedOutput::from_output_fingerprint(self.name, method, &digest),
         };
         let output = output.map_err(|_| invalid("invalid fixed output path"))?;
         let paths = BTreeMap::from([("out".to_owned(), output.path.clone())]);
-        let digest = format!("{:x}", sha2::digest::Output::<Sha256>::from(digest));
         let aterm = self.encode(&self.fields(), &self.file_inputs(), &paths, method, &digest);
         Ok(ComputedFixed {
             drv_path: self.drv_path(&aterm)?,
