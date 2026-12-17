@@ -1213,6 +1213,7 @@ dependencies = [
  "mise-pkg-core",
  "mise-pkg-env",
  "mise-pkg-index",
+ "mise-pkg-nix-eval",
  "mise-pkg-relocate",
  "mise-pkg-store",
  "rattler_conda_types",

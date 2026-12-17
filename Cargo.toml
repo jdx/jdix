@@ -26,6 +26,9 @@ license.workspace = true
 repository.workspace = true
 include = ["src/**", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
 
+[features]
+nix-eval = ["dep:mise-pkg-nix-eval"]
+
 [dependencies]
 mise-pkg-core.workspace = true
 mise-pkg-index = { version = "=0.0.2", path = "crates/mise-pkg-index" }
@@ -44,6 +47,7 @@ getrandom = "0.4"
 mise-pkg-brew = { version = "=0.0.2", path = "crates/mise-pkg-brew" }
 mise-pkg-conda = { version = "=0.0.2", path = "crates/mise-pkg-conda" }
 mise-pkg-env = { version = "=0.0.2", path = "crates/mise-pkg-env" }
+mise-pkg-nix-eval = { version = "=0.0.2", path = "crates/mise-pkg-nix-eval", optional = true, features = ["verified-sources"] }
 mise-pkg-store = { version = "=0.0.2", path = "crates/mise-pkg-store" }
 mise-pkg-relocate = { version = "=0.0.2", path = "crates/mise-pkg-relocate" }
 rattler_conda_types = "0.58"
