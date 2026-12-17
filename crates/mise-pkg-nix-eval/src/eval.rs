@@ -569,7 +569,13 @@ impl<'a> Eval<'a> {
         self.charge(128)?;
         match expr {
             Expr::Path(path) => Ok(Head::Path(path.clone())),
-            Expr::BlockedPath | Expr::FetchUrlPath => Err(Error::InvalidSourcePath),
+            #[cfg(feature = "verified-sources")]
+            Expr::InterpolatedPath(parts) if self.archive_mode() => {
+                self.interpolated_path(parts, env, depth + 1)
+            }
+            Expr::BlockedPath | Expr::InterpolatedPath(_) | Expr::FetchUrlPath => {
+                Err(Error::InvalidSourcePath)
+            }
             // Nix serves <nix/...> from files built into the evaluator, so
             // those names would resolve. Every other name fails catchably,
             // because pure evaluation has no search path.

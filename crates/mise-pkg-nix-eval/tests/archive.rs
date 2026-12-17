@@ -19,6 +19,8 @@ mod interpolation;
 mod lexical;
 #[path = "archive/path.rs"]
 mod path;
+#[path = "archive/path_interpolation.rs"]
+mod path_interpolation;
 #[path = "archive/positions.rs"]
 mod positions;
 #[path = "archive/toml.rs"]
@@ -267,7 +269,7 @@ fn absolute_literals_are_inert_until_demanded() {
 }
 
 #[test]
-fn absolute_path_tokens_are_static_and_distinct_from_division_and_updates() {
+fn absolute_path_tokens_are_distinct_from_division_and_updates() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
     let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
@@ -276,8 +278,8 @@ fn absolute_path_tokens_are_static_and_distinct_from_division_and_updates() {
         "/foo/",
         "/x//y",
         "/foo/*comment*/",
-        r#"/x${"y"}"#,
-        r#"/${"y"}"#,
+        r#"/${"y"}/"#,
+        r#"/${"y"}$bad"#,
     ] {
         assert!(
             eval(&format!("if true then 42 else {path}")).is_err(),

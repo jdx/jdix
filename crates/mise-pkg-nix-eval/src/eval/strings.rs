@@ -5,6 +5,37 @@ use crate::{Error, Result};
 use std::rc::Rc;
 
 impl<'a> Eval<'a> {
+    // A spelling like /${base}/patches/${name} can only extend a
+    // verified path value. A string cannot name or switch archives.
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn interpolated_path(
+        &mut self,
+        parts: &'a [crate::parse::Expr],
+        env: &super::Env<'a>,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        let (first, rest) = parts.split_first().ok_or(Error::InvalidSourcePath)?;
+        let Head::Path(base) = self.evaluate(first, env, depth)? else {
+            return Err(Error::InvalidSourcePath);
+        };
+        let mut suffix = String::new();
+        for part in rest {
+            let Head::String(piece) = self.evaluate(part, env, depth)? else {
+                return Err(Error::InvalidSourcePath);
+            };
+            if suffix.len() + piece.len() > crate::bundle::MAX_PATH {
+                return Err(Error::InvalidSourcePath);
+            }
+            self.charge(piece.len())?;
+            suffix.push_str(&piece);
+        }
+        if suffix.is_empty() {
+            return Ok(Head::Path(base));
+        }
+        self.charge(128 + base.target_len() + suffix.len())?;
+        Ok(Head::Path(Rc::new(base.append_archive_path(&suffix)?)))
+    }
+
     pub(super) fn append_string(
         &mut self,
         output: &mut StringBuffer,

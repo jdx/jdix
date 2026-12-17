@@ -100,6 +100,7 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
         | Expr::Update(terms)
         | Expr::List(terms)
         | Expr::Concat(terms)
+        | Expr::InterpolatedPath(terms)
         | Expr::Interpolate(terms) => {
             if let Expr::Call(func, _) = expr {
                 validate(func, scopes)?;
