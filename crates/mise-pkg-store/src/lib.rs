@@ -6,7 +6,7 @@
 //! pin the package-to-path mapping. A transport may change compression or mirrors
 //! without changing any of the signed fields.
 //!
-//! This client accepts zstd and uncompressed archives with SHA-256 hashes. The
+//! This client accepts zstd, xz and uncompressed archives with SHA-256 hashes. The
 //! Linux and macOS installer stages unmodified files under the private store and
 //! leaves all embedded Nix paths intact.
 //!
@@ -39,6 +39,9 @@ pub use store::{Installed, InstalledSource, install_source};
 use ed25519_dalek::VerifyingKey;
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read};
+
+// Per-block decoder memory, including the 64 MiB dictionary of `xz -9`.
+const XZ_MEMORY_KIB: u32 = 96 << 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -74,6 +77,7 @@ pub struct Object {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
     Zstd,
+    Xz,
     None,
 }
 

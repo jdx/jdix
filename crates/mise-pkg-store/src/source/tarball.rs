@@ -196,15 +196,13 @@ pub fn nar_from_files<'a>(
     Ok(out.bytes)
 }
 
-const XZ_MEMORY_KIB: u32 = 96 << 10;
-
 fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
     Ok(match archive {
         [0x1f, 0x8b, ..] => Box::new(MultiGzDecoder::new(archive)),
         // Check each block's dictionary before allocating it. 96 MiB covers
         // the 64 MiB dictionary of `xz -9`.
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => {
-            Box::new(XzReader::new_mem_limit(archive, true, XZ_MEMORY_KIB))
+            Box::new(XzReader::new_mem_limit(archive, true, crate::XZ_MEMORY_KIB))
         }
         _ if plain_tar(archive) => Box::new(archive),
         _ => {
