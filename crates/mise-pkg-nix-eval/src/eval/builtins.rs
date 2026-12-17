@@ -468,29 +468,10 @@ impl<'a> Eval<'a> {
                 self.force(*id, depth)
             }
             Primitive::TryEval => {
-                // Evaluate only to the outer value. Nix documents that tryEval
-                // catches throw and failed assertions. A lookup path fails the
-                // same way under pure evaluation. Everything else, including
-                // abort, limits and unsupported features, still propagates.
-                let start = self.unwind.len();
-                let located = self.error_at;
-                self.catching += 1;
-                let result = self.force(arg, depth);
-                self.catching -= 1;
-                // After success no thunk forced here is still Busy. After an
-                // error, put each one back, latest first.
-                for (id, previous) in self.unwind.drain(start..).rev() {
-                    if matches!(self.heap[id], super::Thunk::Busy) {
-                        self.heap[id] = previous;
-                    }
-                }
-                let (success, value) = match result {
-                    Ok(_) => (true, arg),
-                    Err(Error::Throw(_) | Error::AssertionFailed | Error::LookupPath(_)) => {
-                        self.error_at = located;
-                        (false, self.push(super::Thunk::Done(Head::Bool(false))))
-                    }
-                    Err(other) => return Err(other),
+                // Evaluate only to the outer value.
+                let (success, value) = match self.recover(|eval| eval.force(arg, depth))? {
+                    Some(_) => (true, arg),
+                    None => (false, self.push(super::Thunk::Done(Head::Bool(false)))),
                 };
                 let success = self.push(super::Thunk::Done(Head::Bool(success)));
                 Ok(Head::Set(std::rc::Rc::new(vec![

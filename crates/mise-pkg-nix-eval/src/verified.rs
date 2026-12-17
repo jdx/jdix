@@ -149,8 +149,9 @@ pub struct FlakeClosure {
     pub drv_path: String,
     /// The output `nix build` selects: the package's `outputName`, `out`
     /// when it has none, or for an app the output that holds its program.
-    /// `None` when `outputName` is not a string, so only a caller that names
-    /// the output itself can use the package, as with Nix's `^out`.
+    /// `None` when `outputName` is not a string or throws, so only a caller
+    /// that names the output itself can use the package, as with Nix's
+    /// `^out`. Also `None` for a development shell, which never reads it.
     pub output_name: Option<String>,
     /// Every derivation in the closure, including the package, by full
     /// `.drv` store path.

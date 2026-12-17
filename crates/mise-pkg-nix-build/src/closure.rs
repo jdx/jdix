@@ -137,7 +137,7 @@ impl ClosurePlan {
     ///
     /// `output` names the package output to relocate later, by default the
     /// closure's [FlakeClosure::output_name], which a package whose
-    /// `outputName` is not a string lacks. `store` and `builds` must be existing, canonical,
+    /// `outputName` is not a string or throws lacks. `store` and `builds` must be existing, canonical,
     /// private directories. Dedicate `store` to verbatim objects. `fetch`
     /// gets cache keys as for [Client::install]. It must return [io::ErrorKind::NotFound] only for
     /// a key the cache definitely does not have, such as an HTTP 404. A
