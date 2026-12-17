@@ -1,5 +1,8 @@
 use super::{Error, Graph, Inventory, Object, Plan, Root, RootKind, decide, validate};
-use crate::{metadata, store};
+use crate::{
+    metadata,
+    store::{self, StoreLock},
+};
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, fsync, open, renameat_with};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
@@ -35,7 +38,7 @@ pub struct Registry {
 pub struct Lease<'a> {
     registry: &'a Registry,
     object: &'a Object,
-    _guard: File,
+    _guard: StoreLock,
 }
 
 impl Lease<'_> {
@@ -53,12 +56,11 @@ impl Registry {
     /// on restart so a missing registry never looks like an empty one.
     pub fn initialize(store: &Path) -> io::Result<Self> {
         let store = std::path::absolute(store.components().as_path())?;
-        let dir = store::create_private(&store)?;
-        dir.lock_shared()?;
+        let dir = StoreLock::shared(store::create_private(&store)?)?;
         fs::DirBuilder::new()
             .mode(0o700)
             .create(store.join(DIRECTORY))?;
-        fsync(&dir)?;
+        fsync(&dir.0)?;
         Ok(Self { store })
     }
 
@@ -86,9 +88,8 @@ impl Registry {
         Ok(())
     }
 
-    fn register(&self, object: &Object, kind: RootKind) -> io::Result<File> {
-        let activity = store::open_private(&self.store)?;
-        activity.lock_shared()?;
+    fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
+        let _activity = StoreLock::shared(store::open_private(&self.store)?)?;
         let directory = self.store.join(DIRECTORY);
         let dir = store::open_private(&directory)?;
         let (name, record) = encode(kind, object)?;
@@ -134,9 +135,9 @@ impl Registry {
             }
             Err(e) => return Err(e.into()),
         };
-        file.lock_shared()?;
+        let guard = StoreLock::shared(file)?;
         fsync(&dir)?;
-        Ok(file)
+        Ok(guard)
     }
 
     /// Dry run against caller-authenticated entries and all external roots.
@@ -156,8 +157,7 @@ impl Registry {
         }
         // New leases cannot start under this lock. Concurrent drops can
         // only over-retain objects until the next snapshot.
-        let activity = store::open_private(&self.store)?;
-        activity.try_lock()?;
+        let _activity = StoreLock::snapshot(store::open_private(&self.store)?)?;
         let graph = validate(inventory.entries, now).map_err(invalid)?;
         let mut missing: BTreeSet<_> = graph.keys().copied().collect();
         for entry in fs::read_dir(&self.store)? {

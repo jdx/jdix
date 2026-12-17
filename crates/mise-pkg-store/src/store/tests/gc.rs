@@ -323,3 +323,21 @@ fn conflicting_pin_and_receipt_have_exactly_one_durable_winner() {
         assert_eq!(entry.metadata().unwrap().nlink(), 1);
     }
 }
+
+#[test]
+fn a_duplicated_descriptor_does_not_extend_store_activity() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let activity = private_dir(&store).unwrap();
+    // Model a concurrent process spawn between fork and close-on-exec.
+    let inherited = activity.0.try_clone().unwrap();
+    let empty = inventory(&[]);
+    assert_eq!(
+        registry.plan(&empty, 1, 0).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(activity);
+    registry.plan(&empty, 1, 0).unwrap();
+    drop(inherited);
+}

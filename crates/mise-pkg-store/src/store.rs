@@ -213,9 +213,31 @@ pub(crate) fn open_private(path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
-fn private_dir(path: &Path) -> io::Result<File> {
-    let activity = create_private(path)?;
-    activity.lock_shared()?;
+// Closing a descriptor alone leaves its lock live if a concurrent spawn
+// duplicated the open file description before exec. Unlock at the end of
+// each operation. Each holder opens its own independent description.
+pub(crate) struct StoreLock(pub(crate) File);
+
+impl StoreLock {
+    pub(crate) fn shared(file: File) -> io::Result<Self> {
+        file.lock_shared()?;
+        Ok(Self(file))
+    }
+
+    pub(crate) fn snapshot(file: File) -> io::Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn private_dir(path: &Path) -> io::Result<StoreLock> {
+    let activity = StoreLock::shared(create_private(path)?)?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let name = entry.file_name();
