@@ -186,14 +186,18 @@ pub fn nar_from_files<'a>(
 fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
     Ok(match archive {
         [0x1f, 0x8b, ..] => Box::new(MultiGzDecoder::new(archive)),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        [0x28, 0xb5, 0x2f, 0xfd, ..] => {
-            let mut decoder = zstd::Decoder::with_buffer(archive)?;
-            decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
-            Box::new(decoder)
+        // A zstd stream can start with one or more skippable frames.
+        // Let the same bounded decoder consume their lengths and payloads.
+        [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let mut decoder = zstd::Decoder::with_buffer(archive)?;
+                decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
+                Box::new(decoder)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            return Err(io::ErrorKind::Unsupported.into());
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        [0x28, 0xb5, 0x2f, 0xfd, ..] => return Err(io::ErrorKind::Unsupported.into()),
         // Check each block's dictionary before allocating it. 96 MiB covers
         // the 64 MiB dictionary of `xz -9`.
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => {
