@@ -44,8 +44,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// replace a source-only dependency with a literal `flake = false` flag.
 ///
 /// Literal string lists under `nixConfig.extra-substituters` and
-/// `nixConfig.extra-trusted-public-keys` are ignored. A flake cannot change
-/// the caller's cache configuration or grant trust to a signing key.
+/// `nixConfig.extra-trusted-public-keys` are ignored, as are a literal
+/// `commit-lock-file-summary` string and `allow-import-from-derivation = false`.
+/// Flakes cannot enable imports from derivations, change the caller's cache
+/// configuration or grant trust to a signing key.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. Relative literals in the outputs body are parsed in a virtual root.
@@ -211,19 +213,26 @@ fn archive_locator(locator: &str) -> bool {
         .any(|extension| path.ends_with(extension))
 }
 
+fn string_list(items: &[Expr]) -> bool {
+    items.iter().all(|item| matches!(item, Expr::String(_)))
+}
+
 // Do not evaluate, store or relay any of these values. Only the static
 // names are safe to expose in diagnostics, even for a verified source.
-fn ignore_cache_hints(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
+fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
     for (name, binding) in nested_fields(config)? {
-        let setting = match name.as_str() {
-            "extra-substituters" => "extra-substituters",
-            "extra-trusted-public-keys" => "extra-trusted-public-keys",
+        let setting = match (name.as_str(), value(binding)?) {
+            ("extra-substituters", Expr::List(items)) if string_list(items) => "extra-substituters",
+            ("extra-trusted-public-keys", Expr::List(items)) if string_list(items) => {
+                "extra-trusted-public-keys"
+            }
+            ("commit-lock-file-summary", Expr::String(_)) => "commit-lock-file-summary",
+            // Native evaluation never builds a derivation to import it.
+            ("allow-import-from-derivation", Expr::Var(flag, _)) if flag == "false" => {
+                "allow-import-from-derivation"
+            }
             _ => return Err(unsupported("nixConfig setting")),
         };
-        if !matches!(value(binding)?, Expr::List(items) if items.iter().all(|item| matches!(item, Expr::String(_))))
-        {
-            return Err(unsupported("non-literal nixConfig string list"));
-        }
         ignored.insert(setting);
     }
     Ok(())
@@ -238,7 +247,7 @@ fn declared_inputs<'a>(
     for (key, binding) in root {
         match (key.as_str(), value(binding)?) {
             ("description", Expr::String(_)) => {}
-            ("nixConfig", config) => ignore_cache_hints(config, ignored)?,
+            ("nixConfig", config) => ignore_nix_config(config, ignored)?,
             ("inputs", expr) => inputs = Some(nested_fields(expr)?),
             ("outputs", Expr::Lambda(lambda)) => check_params(&lambda.param, edges)?,
             _ => return Err(unsupported("flake metadata or outputs")),

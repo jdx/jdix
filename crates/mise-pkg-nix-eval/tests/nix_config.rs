@@ -4,13 +4,15 @@ use mise_pkg_nix_eval::locked_inputs::{Error, reconcile, resolve};
 const LOCK: &str = r#"{"nodes":{"root":{}},"root":"root","version":7}"#;
 const HINTS: &str = r#"
     nixConfig = {
+        commit-lock-file-summary = "update lock";
+        allow-import-from-derivation = false;
         extra-trusted-public-keys = [ "example.invalid:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ];
         extra-substituters = [ "https://example.invalid" ];
     };
 "#;
 
 #[test]
-fn literal_cache_hints_leave_lock_checks_intact() {
+fn literal_settings_leave_lock_checks_intact() {
     let graph = resolve(LOCK).unwrap();
     for settings in [HINTS, "nixConfig.extra-substituters = [];"] {
         let flake = format!("{{ {settings} outputs = {{ self }}: {{}}; }}");
@@ -29,6 +31,12 @@ fn literal_cache_hints_leave_lock_checks_intact() {
 #[test]
 fn config_cannot_evaluate_values_or_set_other_options() {
     for value in [
+        r#"{ commit-lock-file-summary = ["text"]; }"#,
+        r#"{ commit-lock-file-summary = "${throw "do not evaluate"}"; }"#,
+        r#"{ allow-import-from-derivation = true; }"#,
+        r#"{ allow-import-from-derivation = "false"; }"#,
+        r#"{ allow-import-from-derivation = !true; }"#,
+        r#"{ allow-import-from-derivation = throw "do not evaluate"; }"#,
         r#"{ substituters = [ "https://example.invalid" ]; }"#,
         r#"{ trusted-public-keys = []; }"#,
         r#"{ extra-substituters = []; builders = []; }"#,
@@ -77,7 +85,12 @@ fn ignored_names_are_safe_to_report_and_shell_matches_nix_2_36() {
     let result = resolve(&flake.replacen('{', &format!("{{{HINTS}"), 1));
     assert_eq!(
         result.ignored_nix_config,
-        ["extra-substituters", "extra-trusted-public-keys"]
+        [
+            "allow-import-from-derivation",
+            "commit-lock-file-summary",
+            "extra-substituters",
+            "extra-trusted-public-keys"
+        ]
     );
     assert_eq!(result.closure, original.closure);
     assert_eq!(
