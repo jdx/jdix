@@ -342,6 +342,11 @@ fn compatible(
     requests: &[PackageRequest],
     lock: &GroupLock,
 ) -> Result<bool, Error> {
+    // Changed requests make any saved lock obsolete, so decide that before
+    // requiring its provider's source or checking its records.
+    if lock.requests != requests {
+        return Ok(false);
+    }
     let same_target = match &lock.pins {
         Pins::Nix(records) => {
             let source = sources
@@ -377,7 +382,7 @@ fn compatible(
             pins.platform == source.platform && locked == wanted
         }
     };
-    Ok(same_target && lock.requests == requests)
+    Ok(same_target)
 }
 
 enum Verified<'a> {
@@ -389,6 +394,10 @@ enum Verified<'a> {
 /// Check every pin against the current sources. A missing or changed pin is
 /// an error, never a reason to select something else.
 fn verify<'a>(sources: &Sources<'a>, lock: &GroupLock) -> Result<Verified<'a>, Error> {
+    // A loaded lock can skip `lock`'s check. Never install an empty group.
+    if lock.requests.is_empty() {
+        return Err(Error::EmptyGroup);
+    }
     match &lock.pins {
         Pins::Nix(records) => {
             let source = sources

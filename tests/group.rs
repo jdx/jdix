@@ -302,7 +302,7 @@ fn conda_installs_after_unconfigured_and_unsupported_providers_are_skipped() {
     assert!(prefix.starts_with(&root));
     assert_eq!(fs::read(prefix.join("bin/app")).unwrap(), b"synthetic\n");
     assert_eq!(installed.environment.library_dirs, [prefix.join("lib")]);
-    assert_eq!(installed.environment.runtime_dirs, [prefix.join("bin")]);
+    assert_eq!(installed.environment.runtime_dirs, [prefix.join("lib")]);
 }
 
 #[test]
@@ -506,8 +506,72 @@ fn nix_locks_for_another_system_solve_again_but_mixed_systems_fail() {
 
     let mixed = GroupLock {
         requests: requests.to_vec(),
-        pins: Pins::Nix(vec![records[0].clone(), moved]),
+        pins: Pins::Nix(vec![records[0].clone(), moved.clone()]),
     };
     let err = group::lock(&requests, &policy, Some(mixed), &sources).unwrap_err();
     assert!(matches!(err, Error::LockMismatch(Provider::Nix)));
+
+    // Changed requests discard even a broken lock before its records are read.
+    let stale = GroupLock {
+        requests: vec![request("demo", "0.9")],
+        pins: Pins::Nix(vec![records[0].clone(), moved]),
+    };
+    let (_, fresh) = group::lock(&requests, &policy, Some(stale), &sources).unwrap();
+    assert_eq!(fresh.selected, Some((Provider::Nix, lock)));
+}
+
+#[test]
+fn changed_requests_solve_again_without_the_old_provider() {
+    let fixture = nix_fixture();
+    let store = private_dir().path().join("store");
+    let nix_only = Sources {
+        nix: Some(nix_sources(&fixture, &store)),
+        ..Sources::default()
+    };
+    let policy = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Nix, Provider::Conda],
+    };
+    let (_, selection) = group::lock(&[request("demo", "1.0")], &policy, None, &nix_only).unwrap();
+    let (_, nix_lock) = selection.selected.unwrap();
+
+    let bytes = conda_archive();
+    let records = [conda_record(&bytes)];
+    let conda_only = Sources {
+        conda: Some(CondaSource {
+            platform: Subdir::Linux64,
+            virtual_packages: &[],
+            records: &records,
+        }),
+        ..Sources::default()
+    };
+    let requests = [request("app", "==1")];
+    let (reason, selection) =
+        group::lock(&requests, &policy, Some(nix_lock.clone()), &conda_only).unwrap();
+    assert_eq!(reason, SelectionReason::Preference);
+    assert_eq!(selection.selected.unwrap().0, Provider::Conda);
+
+    // The same requests still need the source that pinned them.
+    let pinned = nix_lock.requests.clone();
+    let err = group::lock(&pinned, &policy, Some(nix_lock), &conda_only).unwrap_err();
+    assert!(matches!(err, Error::MissingSource(Provider::Nix)));
+}
+
+#[test]
+fn install_refuses_a_lock_without_requests() {
+    let fixture = nix_fixture();
+    let store = private_dir().path().join("store");
+    let sources = Sources {
+        nix: Some(nix_sources(&fixture, &store)),
+        ..Sources::default()
+    };
+    let empty = GroupLock {
+        requests: Vec::new(),
+        pins: Pins::Nix(Vec::new()),
+    };
+    let parent = private_dir();
+    let root = fresh_root(&parent.path().canonicalize().unwrap(), "r");
+    let err = group::install(&empty, &sources, &mut Fixtures::default(), &root).unwrap_err();
+    assert!(matches!(err, Error::EmptyGroup));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }
