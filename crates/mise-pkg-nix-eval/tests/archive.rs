@@ -13,6 +13,8 @@ mod directory;
 mod fetch_url;
 #[path = "archive/interpolation.rs"]
 mod interpolation;
+#[path = "archive/path.rs"]
+mod path;
 #[path = "archive/positions.rs"]
 mod positions;
 

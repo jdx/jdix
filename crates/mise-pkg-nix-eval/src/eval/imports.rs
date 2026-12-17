@@ -105,6 +105,8 @@ impl<'a> Eval<'a> {
 
 #[cfg(feature = "verified-sources")]
 mod directory;
+#[cfg(feature = "verified-sources")]
+mod path;
 
 #[cfg(test)]
 mod tests;

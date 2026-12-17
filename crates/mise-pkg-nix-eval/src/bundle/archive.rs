@@ -34,7 +34,7 @@ impl<'a> Bundle<'a> {
             .bytes
             .checked_sub(expression.len())
             .ok_or(Error::Limit)?;
-        let state = parse::ParseState::archive(limits.tokens);
+        let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);
         let expr = parse::parse_file(expression, Some(Origin::root()), &state)?;
         Ok((
             Self {

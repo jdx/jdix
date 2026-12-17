@@ -312,6 +312,7 @@ impl<'a> Eval<'a> {
                     Thunk::Done(Head::Primitive(Primitive::Warn(None))),
                 );
                 for (name, op) in [
+                    ("__path", Primitive::Path),
                     ("__getContext", Primitive::GetContext),
                     ("__hasContext", Primitive::HasContext),
                     ("__appendContext", Primitive::AppendContext(None)),
