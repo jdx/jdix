@@ -29,7 +29,7 @@ fn document() -> Value {
     serde_json::from_str(
         &std::str::from_utf8(GRAPH)
             .unwrap()
-            .replace("x86_64-linux", &format!("{}-linux", std::env::consts::ARCH)),
+            .replace("x86_64-linux", &crate::derivation::host_system()),
     )
     .unwrap()
 }
@@ -76,16 +76,27 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
     assert_eq!(store.read_dir().unwrap().count(), 1);
 }
 
+/// macOS runs a signed copy of the host's `dash` under `sandbox-exec`. Linux
+/// needs a static shell, which the host rarely provides.
+fn trusted_shell() -> Vec<u8> {
+    #[cfg(target_os = "macos")]
+    return crate::sandbox::test_shell();
+    #[cfg(not(target_os = "macos"))]
+    fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap()
+}
+
 #[test]
-#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"
+)]
 fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
     let tmp = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
     let store = tmp.path().canonicalize().unwrap();
-    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
-    let staged = [tool(&store, &shell)];
+    let staged = [tool(&store, &trusted_shell())];
     let plan = |doc: &Value| {
         BuildGraph::from_json(&serde_json::to_vec(doc).unwrap(), ROOT, &store, &staged).unwrap()
     };
@@ -121,7 +132,7 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
 }
 
 // CI can exercise scheduling, receipts and tree audits without user namespaces.
-// Only the opt-in sandbox test above launches a builder.
+// On Linux, only the opt-in sandbox test above launches a builder.
 #[test]
 fn reuse_requires_verified_dependencies_and_propagates_receipt_changes() {
     let tmp = tempfile::tempdir().unwrap();

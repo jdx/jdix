@@ -3,14 +3,15 @@
 //! The caller owns evaluation, verification, relocation (including scripts and
 //! symlinks) and publication for pre-evaluated plans. [BuildPlan::from_locked_flake]
 //! and [BuildPlan::from_locked_flake_bundle] evaluate pinned inputs in memory.
-//! These constructors and [BuildPlan::from_runtime] require Linux Bubblewrap.
-//! [check_sandbox] reports whether it works on this host and why not.
+//! These constructors and [BuildPlan::from_runtime] require the host sandbox:
+//! Bubblewrap on Linux, `sandbox-exec` (Seatbelt) on macOS. [check_sandbox]
+//! reports whether it works on this host and why not.
 //! [BuildPlan::from_json] relies on caller-provided isolation.
 //! [FlakeSources::plan_package] inspects a package from pinned input archives
 //! offline. Its result cannot be passed to a [BuildPlan].
 //! Only execute trusted code. The caller owns resource limits.
 //!
-//! [BuildGraph] schedules a v4 graph directly on Linux. Supply staged inputs from
+//! [BuildGraph] schedules a v4 graph directly on Linux or macOS. Supply staged inputs from
 //! the same verified graph. Keep their entire closures immutable and live for
 //! the lifetime of the output. Return values describe local builds only.
 //!

@@ -372,7 +372,7 @@ fn runtime_plan_checks_metadata_and_keeps_isolation_distinct() {
     let prepare = |plan: &mise_pkg_nix_runtime::DerivationPlan| {
         BuildPlan::from_runtime(plan, &f.store, &f.inputs)
     };
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(matches!(prepare(&runtime), Err(BuildError::Unsupported(_))));
         return;
     }
