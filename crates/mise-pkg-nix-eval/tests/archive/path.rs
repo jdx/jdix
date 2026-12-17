@@ -303,13 +303,14 @@ fn closure_hashes_lexical_patch_names_without_authorizing_new_reads() {
             "(toString ./flake.nix)",
             "(builtins.path { path = toString ./flake.nix; })",
         ] {
-            // Only the issued lexical string permits readFile. Hashing a
+            // Only an issued lexical string permits file access. Hashing a
             // patch never extends that permission to the resulting path.
             let input = flake.replace(
                 "dir + \"/\" + file",
                 &format!("builtins.seq ({op} {value}) ./flake.nix"),
             );
-            let lexical_read = op == "builtins.readFile" && value == "(toString ./flake.nix)";
+            let lexical_read =
+                matches!(op, "builtins.readFile" | "import") && value == "(toString ./flake.nix)";
             assert_eq!(plan(&input).is_ok(), lexical_read, "{op} {value}");
         }
     }

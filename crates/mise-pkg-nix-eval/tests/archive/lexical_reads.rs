@@ -35,10 +35,21 @@ const FLAKE: &str = r#"{
 fn evaluate(flake: &str) -> Result<FlakeClosure, Error> {
     let mut nar = Vec::new();
     tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    entry(&mut nar, "absolute", b"directory");
+    link(&mut nar, "default.nix", b"/etc/passwd");
+    tokens(&mut nar, &[b")", b")"]);
     link(&mut nar, "alias", b"sub/n");
+    entry(&mut nar, "bad", b"directory");
+    link(&mut nar, "default.nix", b"../../ok/number.nix");
+    tokens(&mut nar, &[b")", b")"]);
     file(&mut nar, "flake.lock", LOCK.as_bytes());
     file(&mut nar, "flake.nix", flake.as_bytes());
-    link(&mut nar, "outside", b"../escape");
+    entry(&mut nar, "ok", b"directory");
+    file(&mut nar, "body.nix", b"import ./number.nix");
+    link(&mut nar, "default.nix", b"body.nix");
+    file(&mut nar, "number.nix", b"42");
+    tokens(&mut nar, &[b")", b")"]);
+    link(&mut nar, "outside", b"../outside");
     file(&mut nar, "plain.nix", b"42");
     entry(&mut nar, "sub", b"directory");
     file(&mut nar, "n", b"proof\n");
@@ -77,11 +88,59 @@ fn lexical_reads_require_an_issued_prefix_and_confined_child() {
         r#"builtins.readFile (root + "-other/plain.nix")"#,
         r#"builtins.readFile (toString ./su + "b/n")"#,
         r#"builtins.readDir root"#,
-        r#"import (root + "/plain.nix")"#,
+        r#"import (builtins.unsafeDiscardStringContext root + "/plain.nix")"#,
         r#"builtins.pathExists text"#,
         r#"builtins.pathExists (root + "/../sub")"#,
     ] {
         let flake = FLAKE.replace("(builtins.readFile file)", &format!("({expr})"));
         assert!(evaluate(&flake).is_err(), "{expr}");
+    }
+}
+
+const IMPORTS: &str = r#"{
+  outputs = { self }:
+    let root = toString ./.;
+        dir = "${root}/ok";
+    in {
+      packages.x86_64-linux.default = derivation {
+        name = "lexical-import";
+        system = "x86_64-linux";
+        builder = "/nonexistent";
+        value = builtins.toJSON [
+          (import dir)
+          (import (toString ./ok))
+          (import "${dir}/body.nix")
+          (import (dir + "/number.nix"))
+        ];
+      };
+    };
+}
+"#;
+
+#[test]
+fn lexical_imports_confine_default_modules_and_relative_imports() {
+    // Stock Nix 2.36.0 resolves a confined default.nix symlink and a
+    // relative import in the target module.
+    let result = evaluate(IMPORTS).unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/83slb8y5qdij5sshr749kfxcapq8y9l0-lexical-import.drv"
+    );
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["value"], "[42,42,42,42]");
+    for path in [
+        r#"(root + "/absolute")"#,
+        r#"(root + "/bad")"#,
+        r#"(root + "/outside")"#,
+        r#"(dir + "/../ok")"#,
+        r#"(dir + "/./number.nix")"#,
+        r#"(root + "-other/ok")"#,
+        r#"(builtins.unsafeDiscardStringContext dir)"#,
+        r#"(builtins.fromJSON (builtins.toJSON dir))"#,
+        r#"(builtins.appendContext (builtins.unsafeDiscardStringContext dir) (builtins.getContext dir))"#,
+        r#""/etc/passwd""#,
+    ] {
+        let flake = IMPORTS.replace("(import dir)", &format!("(import {path})"));
+        assert!(evaluate(&flake).is_err(), "{path}");
     }
 }
