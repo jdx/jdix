@@ -14,6 +14,7 @@ pub enum ArchiveProfile {
 }
 
 pub(crate) struct Limits {
+    pub(crate) toml_bytes: usize,
     stack_bytes: usize,
     pub(crate) depth: usize,
     pub(crate) files: usize,
@@ -52,6 +53,7 @@ impl ArchiveProfile {
     pub(crate) fn limits(self) -> Limits {
         match self {
             ArchiveProfile::Standard => Limits {
+                toml_bytes: eval::DEFAULT_TOML_BYTES,
                 stack_bytes: 16 << 20,
                 depth: 192,
                 files: bundle::MAX_FILES,
@@ -61,6 +63,7 @@ impl ArchiveProfile {
                 work: eval::WORK_BUDGET,
             },
             ArchiveProfile::Nixpkgs => Limits {
+                toml_bytes: 512 * 1024,
                 stack_bytes: 64 << 20,
                 depth: 512,
                 files: 4 * bundle::MAX_FILES,

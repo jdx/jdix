@@ -46,6 +46,7 @@ use validate::validate;
 // thunk arena. Even mutually recursive closures are released with the arena.
 type Id = usize;
 const MAX_DATA_DEPTH: usize = 64;
+pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 // Sorted for metered binary search. Only computed names need owned storage.
 type Fields<'a> = Vec<(Cow<'a, str>, Id)>;
@@ -141,6 +142,7 @@ struct Eval<'a> {
     order: &'a IdentifierOrder,
     budget: usize,
     depth_limit: usize,
+    toml_bytes: usize,
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
     derivations: bool,
@@ -186,11 +188,7 @@ pub(crate) fn archive(
     target: crate::CompatibilityTarget,
     limits: &crate::archive::Limits,
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, bundle.order(), true, Some(bundle))?;
-    eval.target = Some(target);
-    // The archive entry point supplies a dedicated stack for deeper imports.
-    eval.depth_limit = limits.depth;
-    eval.budget = limits.work;
+    let (mut eval, globals) = Eval::new_archive(expr, bundle, target, limits)?;
     let head = eval.evaluate(expr, &globals, 0)?;
     eval.materialize(head, &mut Vec::new())
 }
@@ -225,6 +223,22 @@ pub(crate) fn package(
 }
 
 impl<'a> Eval<'a> {
+    // Both archive entry points supply a dedicated stack for deeper imports.
+    #[cfg(feature = "verified-sources")]
+    fn new_archive(
+        expr: &Expr,
+        bundle: &'a Bundle<'a>,
+        target: crate::CompatibilityTarget,
+        limits: &crate::archive::Limits,
+    ) -> Result<(Self, Env<'a>)> {
+        let (mut eval, globals) = Self::new(expr, bundle.order(), true, Some(bundle))?;
+        eval.target = Some(target);
+        eval.depth_limit = limits.depth;
+        eval.budget = limits.work;
+        eval.toml_bytes = limits.toml_bytes;
+        Ok((eval, globals))
+    }
+
     fn new(
         expr: &Expr,
         order: &'a IdentifierOrder,
@@ -238,6 +252,7 @@ impl<'a> Eval<'a> {
             order,
             budget: WORK_BUDGET,
             depth_limit: 96,
+            toml_bytes: DEFAULT_TOML_BYTES,
             #[cfg(feature = "verified-sources")]
             identities: Default::default(),
             derivations,
@@ -264,6 +279,7 @@ impl<'a> Eval<'a> {
                 "__addErrorContext",
                 Thunk::Done(Head::Primitive(Primitive::AddErrorContext)),
             ),
+            ("__toJSON", Thunk::Done(Head::Primitive(Primitive::ToJson))),
             ("__div", Thunk::Done(Head::Primitive(Primitive::Div(None)))),
             (
                 "__parseDrvName",

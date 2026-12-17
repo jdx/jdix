@@ -260,6 +260,8 @@ fn follows_and_source_only_inputs() {
         ("hello world.txt", "spaced\n"),
         ("message.txt", "from data\n"),
         ("sub/name.nix", r#""sub""#),
+        ("sub/a b.txt", "path addition\n"),
+        ("sub/spaced.nix", r#"builtins.readFile (./. + "/a b.txt")"#),
     ]);
     let mut nodes = json!({
         "nixpkgs": github("pkgs", &pkgs.hash),
@@ -289,6 +291,7 @@ fn follows_and_source_only_inputs() {
             (if builtins.pathExists "${data}/missing" then "yes" else "no")
             (builtins.concatStringsSep "," (builtins.attrNames (builtins.readDir data)))
             (builtins.readFile "${data}/hello world.txt")
+            (import "${data}/sub/spaced.nix")
           ];
           tool = tool.packages.x86_64-linux.default;
           hello = nixpkgs.legacyPackages.x86_64-linux.hello;
@@ -306,7 +309,8 @@ fn follows_and_source_only_inputs() {
             "from data\n",
             "no",
             "hello world.txt,message.txt,sub",
-            "spaced\n"
+            "spaced\n",
+            "path addition\n"
         ])
     );
     // Through follows, the tool's nixpkgs is the same value as the root's.

@@ -14,12 +14,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod native {
     use mise_pkg::nix::{Client, install};
     use mise_pkg_index::Resolution;
+    use std::collections::VecDeque;
     use std::env;
     use std::fs::{self, File};
     use std::io::{self, Read};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use tempfile::{NamedTempFile, TempPath};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -36,8 +38,8 @@ mod native {
 
     // The store client constructs narinfo keys and validates archive keys.
     // Ignore curl configuration, never follow redirects, and require HTTP 200.
-    fn download(root: &Path, key: &str) -> io::Result<File> {
-        let file = tempfile::NamedTempFile::new_in(root)?;
+    fn download(root: &Path, key: &str) -> io::Result<NamedTempFile> {
+        let file = NamedTempFile::new_in(root)?;
         let limit = if key.ends_with(".narinfo") {
             64 << 10
         } else {
@@ -73,7 +75,75 @@ mod native {
                 String::from_utf8_lossy(&response.stderr).trim()
             )));
         }
-        Ok(file.into_file())
+        Ok(file)
+    }
+
+    // Reuse only transport bytes, never a verification result. install still
+    // authenticates the closure and checks every native output independently.
+    // Keep paths in the private workspace instead of holding hundreds of FDs.
+    struct Response {
+        key: String,
+        path: TempPath,
+        metadata: fs::Metadata,
+    }
+
+    #[derive(Default)]
+    struct Downloads {
+        entries: VecDeque<Response>,
+        bytes: u64,
+    }
+
+    impl Downloads {
+        const MAX_BYTES: u64 = 256 << 20;
+        const MAX_ENTRIES: usize = 512;
+        // Avoid flushing common dependencies for a single large tool.
+        const MAX_ENTRY: u64 = 16 << 20;
+
+        fn fetch(
+            &mut self,
+            key: &str,
+            get: impl FnOnce() -> io::Result<NamedTempFile>,
+        ) -> io::Result<File> {
+            use rustix::fs::{Mode, OFlags, open};
+
+            if let Some(i) = self.entries.iter().position(|entry| entry.key == key) {
+                let entry = &self.entries[i];
+                let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+                let file = File::from(open(&*entry.path, flags, Mode::empty())?);
+                let meta = file.metadata()?;
+                if !meta.is_file()
+                    || meta.dev() != entry.metadata.dev()
+                    || meta.ino() != entry.metadata.ino()
+                    || meta.len() != entry.metadata.len()
+                {
+                    return Err(io::Error::other("download changed during catalog check"));
+                }
+                let entry = self.entries.remove(i).unwrap();
+                self.entries.push_back(entry);
+                return Ok(file);
+            }
+
+            let (file, path) = get()?.into_parts();
+            let metadata = file.metadata()?;
+            if metadata.len() > Self::MAX_ENTRY {
+                path.close()?;
+                return Ok(file);
+            }
+            while self.entries.len() >= Self::MAX_ENTRIES
+                || self.bytes + metadata.len() > Self::MAX_BYTES
+            {
+                let oldest = self.entries.pop_front().unwrap();
+                self.bytes -= oldest.metadata.len();
+                oldest.path.close()?;
+            }
+            self.bytes += metadata.len();
+            self.entries.push_back(Response {
+                key: key.to_owned(),
+                path,
+                metadata,
+            });
+            Ok(file)
+        }
     }
 
     fn executable(system: &str, header: &[u8; 20]) -> bool {
@@ -210,6 +280,7 @@ mod native {
         let cache = args.next().map(PathBuf::from);
         let rows = approvals(io::stdin().lock(), system)?;
         let client = Client::default();
+        let mut downloads = Downloads::default();
         check_rows(&work, &rows, |row, store, prefix| {
             println!(
                 "Checking {system} {}@{} ({})",
@@ -222,7 +293,7 @@ mod native {
                 prefix,
                 |key| match &cache {
                     Some(dir) => File::open(dir.join(key)),
-                    None => download(&work, key),
+                    None => downloads.fetch(key, || download(&work, key)),
                 },
             )?;
             let root = report.objects.first().ok_or("missing installed output")?;
@@ -271,6 +342,95 @@ mod native {
         fn fixture() -> Resolution {
             serde_json::from_str(include_str!("../tests/fixtures/jq-1.8.2/resolution.json"))
                 .unwrap()
+        }
+
+        #[test]
+        fn verifies_cached_metadata_again_for_each_output() -> Result<()> {
+            let work = tempfile::tempdir()?;
+            let client = Client::default();
+            let mut downloads = Downloads::default();
+            let root = fixture().store_path;
+            let first = client.resolve(&root, |key| {
+                downloads.fetch(key, || {
+                    let file = NamedTempFile::new_in(work.path())?;
+                    fs::copy(
+                        Path::new("tests/fixtures/jq-1.8.2/cache").join(key),
+                        file.path(),
+                    )?;
+                    Ok(file)
+                })
+            })?;
+            assert_eq!(first.len(), 7);
+            let again = client.resolve(&root, |key| {
+                downloads.fetch(key, || panic!("duplicate request"))
+            })?;
+            assert_eq!(again, first);
+
+            // An in-place, same-size edit passes the file identity checks.
+            // The client still has to verify the signature on a cache hit.
+            let path = &downloads.entries[0].path;
+            let data = fs::read_to_string(path)?;
+            fs::write(path, data.replace("NarSize: 35680", "NarSize: 35681"))?;
+            let err = client
+                .resolve(&root, |key| downloads.fetch(key, || panic!()))
+                .unwrap_err();
+            assert!(err.to_string().contains("no valid trusted signature"));
+            drop(downloads);
+            assert!(work.path().read_dir()?.next().is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn bounds_downloads_and_retains_recent_entries() -> Result<()> {
+            let work = tempfile::tempdir()?;
+            let mut downloads = Downloads::default();
+            let response = |size| {
+                let file = NamedTempFile::new_in(work.path())?;
+                file.as_file().set_len(size)?;
+                Ok(file)
+            };
+            let slots = Downloads::MAX_BYTES / Downloads::MAX_ENTRY;
+            for i in 0..slots {
+                downloads.fetch(&i.to_string(), || response(Downloads::MAX_ENTRY))?;
+            }
+            downloads.fetch("0", || panic!())?;
+            downloads.fetch("extra", || response(1))?;
+            assert!(!downloads.entries.iter().any(|e| e.key == "1"));
+            assert_eq!(
+                downloads.bytes,
+                Downloads::MAX_BYTES - Downloads::MAX_ENTRY + 1
+            );
+            for _ in 0..2 {
+                let large = downloads.fetch("large", || response(Downloads::MAX_ENTRY + 1))?;
+                assert_eq!(large.metadata()?.len(), Downloads::MAX_ENTRY + 1);
+                downloads.fetch("0", || panic!())?;
+            }
+            for i in 0..Downloads::MAX_ENTRIES {
+                downloads.fetch(&format!("tiny-{i}"), || response(1))?;
+            }
+            assert_eq!(work.path().read_dir()?.count(), Downloads::MAX_ENTRIES);
+            assert_eq!(downloads.bytes, Downloads::MAX_ENTRIES as u64);
+            Ok(())
+        }
+
+        #[test]
+        fn never_reuses_failed_downloads_or_follows_replaced_paths() -> Result<()> {
+            let work = tempfile::tempdir()?;
+            let mut downloads = Downloads::default();
+            assert!(
+                downloads
+                    .fetch("key", || Err(io::Error::other("failed")))
+                    .is_err()
+            );
+            downloads.fetch("key", || NamedTempFile::new_in(work.path()))?;
+            let path = &downloads.entries[0].path;
+            let target = work.path().join("target");
+            fs::rename(path, &target)?;
+            std::os::unix::fs::symlink(&target, path)?;
+            assert!(downloads.fetch("key", || panic!()).is_err());
+            drop(downloads);
+            assert!(target.is_file());
+            Ok(())
         }
 
         #[test]

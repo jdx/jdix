@@ -531,3 +531,70 @@ fn dependency_alias_must_name_a_regular_sibling_directly() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_source_requires_the_exact_recursive_identity_and_a_confined_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let identity =
+        |nar: &[u8]| crate::identity::nar("demo-src", Sha256::digest(nar).into(), &[]).unwrap();
+    let bytes = tree("bin", "bin");
+    let path = identity(&bytes);
+    for wrong in [
+        ROOT.to_owned(),
+        path.replace("demo-src", "demo-alt"),
+        format!("{path}/../escape"),
+        crate::identity::nar("demo-src", Sha256::digest(&bytes).into(), &[ROOT]).unwrap(),
+        crate::identity::flat("demo-src", Sha256::digest(&bytes).into()).unwrap(),
+    ] {
+        assert!(install_source(&store, &wrong, &bytes).is_err(), "{wrong}");
+    }
+    for bad in [
+        tree("../escape", "bin"),
+        tree("bin", "../escape"),
+        tree("bin", "/absolute"),
+        [bytes.as_slice(), b"extra"].concat(),
+    ] {
+        assert!(install_source(&store, &identity(&bad), &bad).is_err());
+    }
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+
+    let object = install_source(&store, &path, &bytes).unwrap();
+    assert_eq!(object.path, store.join(&path[PREFIX.len()..]));
+    assert_eq!(object.nar_hash, nix_hash(&Sha256::digest(&bytes).into()));
+    assert_eq!(
+        fs::read_link(object.path.join("link")).unwrap(),
+        Path::new("bin")
+    );
+    assert_eq!(
+        object.path.join("bin").metadata().unwrap().mode() & 0o777,
+        0o555
+    );
+    fs::set_permissions(object.path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_file_rejects_symlink_store_and_preexisting_symlink_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let store = parent.join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let path = crate::identity::nar("data", Sha256::digest(&bytes).into(), &[]).unwrap();
+    let alias = parent.join("alias");
+    symlink(&store, &alias).unwrap();
+    assert!(install_source(&alias, &path, &bytes).is_err());
+    let target = parent.join("target");
+    fs::write(&target, b"data").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
+    let file = store.join(&path[PREFIX.len()..]);
+    symlink(&target, &file).unwrap();
+    assert!(install_source(&store, &path, &bytes).is_err());
+    assert_eq!(fs::read_link(&file).unwrap(), target);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(install_source(&store, &path, &bytes).unwrap().path, file);
+    assert_eq!(fs::read(file).unwrap(), b"data");
+}

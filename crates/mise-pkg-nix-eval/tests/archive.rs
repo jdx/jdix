@@ -19,6 +19,8 @@ mod interpolation;
 mod path;
 #[path = "archive/positions.rs"]
 mod positions;
+#[path = "archive/toml.rs"]
+mod toml;
 
 // Independent SHA-256 SRI for the synthetic tree below.
 const PIN: &str = "sha256-XEk3l2ApwdtTQ5NVBUvnBTwOjgtKS5efhDm6SJ/JVRs=";

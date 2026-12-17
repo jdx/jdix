@@ -5,6 +5,11 @@ use std::rc::Rc;
 use toml::de::{DeTable, DeValue};
 use toml_parser::{Source, lexer::TokenKind};
 
+// DeTable buffers tokens and parse events before building its tree. A large
+// Cargo.lock has long strings, while an array like [0,0,...] can produce
+// one token per byte. Cap the buffered input separately, including trivia.
+const MAX_TOML_TOKENS: usize = 96 * 1024;
+
 const INVALID: Error = Error::Type("valid TOML document");
 
 impl<'a> Eval<'a> {
@@ -22,7 +27,7 @@ impl<'a> Eval<'a> {
     // both explicit containers and the implicit tables created by dotted keys.
     fn check_toml(&mut self, text: &str) -> Result<()> {
         use TokenKind::*;
-        if text.len() > 64 * 1024 {
+        if text.len() > self.toml_bytes {
             return Err(Error::Limit);
         }
         self.charge(16 * text.len())?;
@@ -30,9 +35,12 @@ impl<'a> Eval<'a> {
         let mut dots = 0;
         let mut last = None;
         let source = Source::new(text);
-        for token in source.lex() {
+        for (index, token) in source.lex().enumerate() {
             self.charge(128)?;
             let kind = token.kind();
+            if index >= MAX_TOML_TOKENS && kind != Eof {
+                return Err(Error::Limit);
+            }
             match kind {
                 LeftSquareBracket => stack.push((RightSquareBracket, dots)),
                 LeftCurlyBracket => stack.push((RightCurlyBracket, dots)),
