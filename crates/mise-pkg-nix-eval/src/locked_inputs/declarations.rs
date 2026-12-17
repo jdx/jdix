@@ -29,9 +29,19 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     let urls = direct_urls(&raw, &graph)?;
     let expr = parse::parse_file(source, Some(Origin::root()), &ParseState::new())
         .map_err(Error::Flake)?;
-    let edges = &raw.nodes[&raw.root].inputs;
+    check_inputs(&expr, &raw, &urls, &raw.nodes[&raw.root].inputs, &[])?;
+    Ok(graph)
+}
+
+pub(super) fn check_inputs(
+    expr: &Expr,
+    raw: &Lock,
+    urls: &BTreeMap<&str, String>,
+    edges: &BTreeMap<String, Input>,
+    prefix: &[&str],
+) -> Result<(), Error> {
     let empty = BTreeMap::new();
-    let inputs = root_inputs(&expr, edges)?.unwrap_or(&empty);
+    let inputs = declared_inputs(expr, edges)?.unwrap_or(&empty);
     for name in inputs.keys() {
         if !edges.contains_key(name) {
             return Err(Error::DeclarationMismatch(name.clone()));
@@ -48,8 +58,10 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
             Input::Follows(path) => {
                 declaration.len() == 1
                     && declaration.contains_key("follows")
-                    && literal(declaration, "follows")?
-                        .split('/')
+                    && prefix
+                        .iter()
+                        .copied()
+                        .chain(literal(declaration, "follows")?.split('/'))
                         .eq(path.iter().map(String::as_str))
             }
         };
@@ -57,10 +69,10 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
             return Err(mismatch());
         }
     }
-    Ok(graph)
+    Ok(())
 }
 
-fn root_inputs<'a>(
+fn declared_inputs<'a>(
     expr: &'a Expr,
     edges: &BTreeMap<String, Input>,
 ) -> Result<Option<&'a Fields>, Error> {
@@ -145,7 +157,10 @@ fn check_params(param: &Param, edges: &BTreeMap<String, Input>) -> Result<(), Er
 
 // Work with the original edges. Resolving follows loses both the spelling
 // of an alias and the distinction between an alias and a shared direct node.
-fn direct_urls<'a>(raw: &'a Lock, graph: &Graph) -> Result<BTreeMap<&'a str, String>, Error> {
+pub(super) fn direct_urls<'a>(
+    raw: &'a Lock,
+    graph: &Graph,
+) -> Result<BTreeMap<&'a str, String>, Error> {
     let mut urls = BTreeMap::new();
     for node in raw.nodes.values() {
         for (name, edge) in &node.inputs {

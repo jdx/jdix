@@ -60,6 +60,7 @@ pub mod locked_inputs;
 mod parse;
 mod plan;
 
+pub use locked_inputs::FlakeInput;
 pub use plan::{PackagePlan, plan_locked_package, plan_locked_package_bundle};
 
 use std::collections::BTreeMap;
