@@ -81,6 +81,58 @@ fn rejects_tampered_transitive_signature_and_signed_fields() {
 }
 
 #[test]
+fn accepts_cachix_transfer_fields_without_changing_signed_metadata() {
+    const ROOT_KEY: &str = "m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo";
+    const UUID: &str = "8fa37ce1-6d66-4f69-b2bf-7005260ea0ab";
+    const ORIGINAL: &str = "nar/1r821bamgkk0zcd0f2p4r2zh3qwrk7xxq49k5gg1lfvss8crmam6.nar.zst";
+    const FILE_NIX32: &str = "0q2kxvymsp8fr2ij71isnyvympcy7vbvyh3kksy9alrbli4pxzmj";
+    const FILE_HEX: &str = "b2fe7e49a42b5395bc9e7340bfd73e9eddeab7b73a8623a3c80e5d5dfdee5360";
+    let resolve_url = |url: &str, tampered: bool| {
+        resolve(|key, text| {
+            if key == ROOT_KEY {
+                *text = text.replace(ORIGINAL, url).replace(FILE_NIX32, FILE_HEX);
+                if tampered {
+                    *text = text.replace("NarSize: 35680", "NarSize: 35681");
+                }
+            }
+            Ok(())
+        })
+    };
+    let archive = format!("nar/{UUID}.nar.zst");
+    let objects = resolve_url(&archive, false).unwrap();
+    assert_eq!(objects.len(), 7);
+    assert_eq!(objects[0].url, archive);
+    assert_eq!(objects[0].file_hash, format!("sha256:{FILE_NIX32}"));
+    assert_eq!(objects[0].nar_size, 35680);
+    assert!(matches!(
+        resolve_url(&archive, true),
+        Err(Error::Metadata {
+            reason: "no valid trusted signature",
+            ..
+        })
+    ));
+    for invalid in [
+        format!("https://example.invalid/{archive}"),
+        format!("nar/../{UUID}.nar.zst"),
+        format!("nar/%2e%2e/{UUID}.nar.zst"),
+        format!("{archive}?redirect=elsewhere"),
+        format!("nar/{}.nar.zst", UUID.replace('-', "")),
+        format!("nar/{UUID}.nar"),
+    ] {
+        assert!(
+            matches!(
+                resolve_url(&invalid, false),
+                Err(Error::Metadata {
+                    reason: "invalid archive URL",
+                    ..
+                })
+            ),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn rejects_unsafe_transport_and_ambiguous_metadata() {
     for (before, after) in [
         ("URL: nar/", "URL: https://example.invalid/"),
