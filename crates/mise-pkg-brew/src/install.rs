@@ -1,4 +1,4 @@
-use crate::{Bottle, invalid};
+use crate::{Bottle, Target, invalid};
 use mise_pkg_core::PackageEnvironment;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::fs;
@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 mod archive;
 mod elf;
 mod lock;
+mod macho;
 mod manifest;
 mod pair;
 mod receipt;
 pub use lock::PinnedManifest;
 pub use manifest::MAX_ARCHIVE;
-pub use pair::{BottleInput, InstalledPair, install_pair_linux_x86_64};
+pub use pair::{BottleInput, InstalledPair, install_pair};
 pub use receipt::check_prefix;
 
 const LOCK: &str = ".mise-pkg-brew.lock";
@@ -180,18 +181,23 @@ pub struct Installed {
     /// Candidate discovery paths. Before using these paths for a build, the
     /// caller must verify that its scoped pkg-config resolves the expected
     /// module and version and selects headers and libraries from this prefix.
+    /// Shared libraries carry no search path: on Linux they are found by
+    /// SONAME and on macOS by an `@rpath/` install name. A consumer must add
+    /// `runtime_dirs` to its own search path, such as with `-Wl,-rpath,<dir>`.
     pub environment: PackageEnvironment,
 }
 
 impl Bottle {
-    /// Install a dependency-free x86-64 Linux development library from a trusted
-    /// plan. Supply the raw OCI image index, its independently trusted SHA-256
-    /// from the lock, and the gzipped tarball. Both digests must match before extraction.
+    /// Install a dependency-free development library from a trusted plan.
+    /// Supply the raw OCI image index, its independently trusted SHA-256 from
+    /// the lock, and the gzipped tarball. Both digests must match before extraction.
     ///
-    /// The caller specifies the target's glibc (major, minor) and guarantees a
-    /// Core 2 or newer CPU. Cross-staging does not inspect the build host.
-    /// Only unrevisioned, unrebuilt bottles with no binary patch list,
-    /// simple sibling links and supported pkg-config/ELF edits are accepted.
+    /// The caller specifies the target. For x86-64 Linux it guarantees a Core 2
+    /// or newer CPU, and Linux bottles can be staged on either supported host.
+    /// Apple silicon bottles can be staged only on macOS, which re-signs each
+    /// rewritten library ad hoc. Only unrevisioned, unrebuilt bottles with no
+    /// binary patch list, simple sibling links and supported pkg-config, ELF
+    /// or Mach-O edits are accepted.
     ///
     /// Supply a new absolute prefix under a trusted, private user-owned directory.
     /// The parent reserves the `.mise-pkg-brew` namespace for locks and stages.
@@ -204,20 +210,21 @@ impl Bottle {
     /// Check discovery separately as described on [Installed::environment]
     /// before activating the package. In particular, a pinned .pc file can
     /// contain absolute paths outside this prefix.
-    pub fn install_linux_x86_64(
+    pub fn install(
         &self,
         manifest_sha256: &str,
         manifest: &[u8],
         archive: &[u8],
-        glibc: (u32, u32),
+        target: Target,
         prefix: &Path,
     ) -> io::Result<Installed> {
+        supported_host(target)?;
         let tab = manifest::verify(
             self,
             manifest_sha256,
             manifest,
             archive,
-            glibc,
+            target,
             manifest::Role::Single,
         )?;
         publish(prefix, |payload| {
@@ -273,6 +280,15 @@ fn prefix_parent(prefix: &Path) -> io::Result<&Path> {
         return Err(invalid("reserved staging name"));
     }
     Ok(parent)
+}
+
+/// Refuse a target this host cannot stage before anything is written. Locking
+/// stays host-independent.
+fn supported_host(target: Target) -> io::Result<()> {
+    if matches!(target, Target::MacOsArm64 { .. }) && !cfg!(target_os = "macos") {
+        return Err(macho::unsupported_host());
+    }
+    Ok(())
 }
 
 fn publish<T>(prefix: &Path, stage_contents: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {

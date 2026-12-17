@@ -1,4 +1,4 @@
-use mise_pkg_brew::{Bottle, Index};
+use mise_pkg_brew::{Bottle, Index, Target};
 use mise_pkg_core::{Availability, PackageRequest};
 use serde_json::{Value, json};
 use std::io;
@@ -174,6 +174,48 @@ fn macos_provides_dependencies_only_since_the_declared_release() {
         index.plan("arm64_tahoe", &requests),
         Ok(Availability::Available(_))
     ));
+}
+
+#[test]
+fn macos_targets_fall_back_to_the_newest_older_release_bottle() {
+    let mut root = formula("root", &[]);
+    let file = root["bottle"]["stable"]["files"][PLATFORM].clone();
+    for tag in [
+        "arm64_sonoma",
+        "arm64_sequoia",
+        "arm64_golden_gate",
+        "sequoia",
+    ] {
+        root["bottle"]["stable"]["files"][tag] = file.clone();
+    }
+    let index = Index::from_reader(json!([root]).to_string().as_bytes()).unwrap();
+    let requests = [PackageRequest {
+        name: "root".into(),
+        version: "1.0".into(),
+        outputs: vec![],
+    }];
+    let tag = |target| match index.plan_for(target, &requests).unwrap() {
+        Availability::Available(plan) => Some(plan[0].tag.clone()),
+        Availability::Unsupported(_) => None,
+    };
+    let macos = |major| tag(Target::MacOsArm64 { major });
+    assert_eq!(macos(14).as_deref(), Some("arm64_sonoma"));
+    assert_eq!(macos(15).as_deref(), Some("arm64_sequoia"));
+    assert_eq!(macos(26).as_deref(), Some("arm64_sequoia"));
+    assert_eq!(macos(27).as_deref(), Some("arm64_golden_gate"));
+    // Never a newer release, an Intel bottle or an unknown release.
+    assert_eq!(macos(13), None);
+    assert_eq!(macos(16), None);
+    assert_eq!(
+        tag(Target::LinuxX86_64 { glibc: (2, 39) }).as_deref(),
+        Some(PLATFORM)
+    );
+    // Planning by tag stays exact.
+    assert!(unsupported(index.plan("arm64_tahoe", &requests)).contains("no bottle"));
+    assert_eq!(
+        Target::MacOsArm64 { major: 26 }.tag().as_deref(),
+        Some("arm64_tahoe")
+    );
 }
 
 #[test]

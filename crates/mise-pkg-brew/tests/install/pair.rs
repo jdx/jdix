@@ -1,5 +1,5 @@
 use super::*;
-use mise_pkg_brew::{BottleInput, install_pair_linux_x86_64};
+use mise_pkg_brew::{BottleInput, install_pair};
 use object::elf;
 use serde_json::{Value, json};
 
@@ -161,19 +161,16 @@ fn locks_and_replays_only_a_linked_pair_with_the_exact_runtime_dependency() {
             bytes: &fixture.index,
         })
     };
-    let Availability::Available(lock) = linked
-        .lock_linux_x86_64(&requests, (2, 39), manifest)
-        .unwrap()
-    else {
+    let Availability::Available(lock) = linked.lock(&requests, linux(39), manifest).unwrap() else {
         panic!("expected a linked plan");
     };
     let replay = lock
-        .verify_linux_x86_64(&linked, &requests, (2, 39), manifest)
+        .verify(&linked, &requests, linux(39), manifest)
         .unwrap();
     assert_eq!((&replay[0], &replay[1]), (&dep.bottle, &app.bottle));
     // An older target is the only problem: the pair is unsupported.
     let older = |app: &Fixture| {
-        linked.lock_linux_x86_64(&requests, (2, 38), |b| {
+        linked.lock(&requests, linux(38), |b| {
             let fixture = if b.name == "dep" { &dep } else { app };
             Ok(PinnedManifest {
                 sha256: &fixture.pin,
@@ -188,7 +185,7 @@ fn locks_and_replays_only_a_linked_pair_with_the_exact_runtime_dependency() {
     assert!(older(&app).is_err());
     assert!(
         linked
-            .lock_linux_x86_64(&requests, (2, 39), |b| {
+            .lock(&requests, linux(39), |b| {
                 let fixture = if b.name == "dep" { &dep } else { &app };
                 Ok(PinnedManifest {
                     sha256: &fixture.pin,
@@ -201,7 +198,7 @@ fn locks_and_replays_only_a_linked_pair_with_the_exact_runtime_dependency() {
     let unrelated = index(&app.bottle);
     assert!(matches!(
         unrelated
-            .lock_linux_x86_64(&[request("app"), request("dep")], (2, 39), |_| panic!(
+            .lock(&[request("app"), request("dep")], linux(39), |_| panic!(
                 "unexpected lookup"
             ))
             .unwrap(),
@@ -220,7 +217,7 @@ fn publishes_both_libraries_once_with_scoped_compiler_arguments() {
         &shared_library("libapp.so.1", "libdep.so.1"),
         record(),
     );
-    let install = || install_pair_linux_x86_64(dep.input(), app.input(), (2, 39), &prefix);
+    let install = || install_pair(dep.input(), app.input(), linux(39), &prefix);
     let pair = install().unwrap();
     assert!(install().is_err());
     assert_eq!(pair.prefix, prefix);
@@ -268,13 +265,10 @@ fn validates_unlisted_pair_objects_without_rewriting_them() {
     let mut placeholder = good.clone();
     placeholder.extend_from_slice(b"@@HOMEBREW_PREFIX@@");
     for bad in [placeholder, shared_library("libapp.so.1", "libdep.so.2")] {
-        assert!(
-            install_pair_linux_x86_64(dep.input(), unlisted(&bad).input(), (2, 39), &prefix)
-                .is_err()
-        );
+        assert!(install_pair(dep.input(), unlisted(&bad).input(), linux(39), &prefix).is_err());
         assert!(!prefix.exists());
     }
-    install_pair_linux_x86_64(dep.input(), unlisted(&good).input(), (2, 39), &prefix).unwrap();
+    install_pair(dep.input(), unlisted(&good).input(), linux(39), &prefix).unwrap();
     assert_eq!(fs::read(prefix.join("lib/libapp.so.1")).unwrap(), good);
 }
 
@@ -296,7 +290,7 @@ fn checks_dependency_metadata_and_both_pins_before_staging() {
         bad[0][field] = value;
         let app = Fixture::new("app", "app.h", &elf, bad);
         assert!(
-            install_pair_linux_x86_64(dep.input(), app.input(), (2, 39), &prefix).is_err(),
+            install_pair(dep.input(), app.input(), linux(39), &prefix).is_err(),
             "{field}"
         );
     }
@@ -318,7 +312,7 @@ fn checks_dependency_metadata_and_both_pins_before_staging() {
             },
         ),
     ] {
-        assert!(install_pair_linux_x86_64(a, b, (2, 39), &prefix).is_err());
+        assert!(install_pair(a, b, linux(39), &prefix).is_err());
     }
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
@@ -335,7 +329,7 @@ fn header_aliases_follow_target_filesystem_lookup() {
         &shared_library("libapp.so.1", "libdep.so.1"),
         record(),
     );
-    let result = install_pair_linux_x86_64(dependency().input(), app.input(), (2, 39), &prefix);
+    let result = install_pair(dependency().input(), app.input(), linux(39), &prefix);
     assert_eq!(result.is_err(), aliases);
     assert_eq!(prefix.exists(), !aliases);
 }
@@ -359,7 +353,7 @@ fn second_bottle_failure_leaves_no_partial_prefix() {
         ("app.h", shared_library("lib../bad.so", "libdep.so.1")),
     ] {
         let app = Fixture::new("app", header, &elf, record());
-        assert!(install_pair_linux_x86_64(dep.input(), app.input(), (2, 39), &prefix).is_err());
+        assert!(install_pair(dep.input(), app.input(), linux(39), &prefix).is_err());
         assert!(!prefix.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -381,9 +375,9 @@ fn missing_legacy_inventories_require_a_skip_relocation_leaf_and_valid_elf() {
             tab.as_object_mut().unwrap().remove(field);
         }
     });
-    assert!(install_pair_linux_x86_64(leaf.input(), app.input(), (2, 39), &prefix).is_err());
+    assert!(install_pair(leaf.input(), app.input(), linux(39), &prefix).is_err());
     leaf.bottle.cellar = Cellar::AnySkipRelocation;
-    install_pair_linux_x86_64(leaf.input(), app.input(), (2, 39), &prefix).unwrap();
+    install_pair(leaf.input(), app.input(), linux(39), &prefix).unwrap();
 }
 
 #[test]
@@ -407,9 +401,8 @@ fn locked_pair_requires_both_archives_and_intact_runtime_links() {
             bytes: &fixture(b).index,
         })
     };
-    let glibc = (2, 39);
-    let Availability::Available(lock) = index.lock_linux_x86_64(&requests, glibc, pin).unwrap()
-    else {
+    let target = Target::LinuxX86_64 { glibc: (2, 39) };
+    let Availability::Available(lock) = index.lock(&requests, target, pin).unwrap() else {
         panic!()
     };
     let dir = tempdir().unwrap();
@@ -418,10 +411,10 @@ fn locked_pair_requires_both_archives_and_intact_runtime_links() {
     wrong.bottles.remove(0);
     assert!(
         wrong
-            .install_linux_x86_64(
+            .install(
                 &index,
                 &requests,
-                glibc,
+                target,
                 pin,
                 |_| panic!("unexpected archive request"),
                 &prefix
@@ -429,10 +422,10 @@ fn locked_pair_requires_both_archives_and_intact_runtime_links() {
             .is_err()
     );
     assert!(
-        lock.install_linux_x86_64(
+        lock.install(
             &index,
             &requests,
-            glibc,
+            target,
             pin,
             |b| {
                 assert_eq!(b.name, "dep");
@@ -443,21 +436,28 @@ fn locked_pair_requires_both_archives_and_intact_runtime_links() {
         .is_err()
     );
     assert!(
-        lock.install_linux_x86_64(&index, &requests, glibc, pin, |_| Ok(&dep.archive), &prefix)
-            .is_err()
+        lock.install(
+            &index,
+            &requests,
+            target,
+            pin,
+            |_| Ok(&dep.archive),
+            &prefix
+        )
+        .is_err()
     );
     assert!(!prefix.exists());
     let digest = lock
-        .install_linux_x86_64(
+        .install(
             &index,
             &requests,
-            glibc,
+            target,
             pin,
             |b| Ok(&fixture(b).archive),
             &prefix,
         )
         .unwrap();
-    let validate = || lock.validate_linux_x86_64(glibc, &prefix, &digest);
+    let validate = || lock.validate(target, &prefix, &digest);
     validate().unwrap();
     let path = prefix.join("lib/libdep.so.1");
     let bytes = fs::read(&path).unwrap();

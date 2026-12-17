@@ -1,5 +1,5 @@
-use super::{elf, manifest::Tab};
-use crate::invalid;
+use super::{elf, macho, manifest::Tab};
+use crate::{Target, invalid};
 use flate2::bufread::GzDecoder;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
@@ -30,6 +30,7 @@ pub(super) fn extract(
     mut tab: Tab,
     mut pair: Option<&mut super::pair::Library<'_>>,
 ) -> io::Result<()> {
+    super::supported_host(tab.target)?;
     // Consume the gzip trailer (including CRC) and reject extra gzip members.
     let mut decoder = GzDecoder::new(archive);
     let mut bytes = Vec::new();
@@ -46,11 +47,16 @@ pub(super) fn extract(
     let mut files = HashSet::new();
     let mut links = HashMap::new();
     let mut end = 0;
-    let formula = keg
+    let (formula, version) = keg
         .parent()
         .and_then(Path::to_str)
+        .zip(keg.file_name().and_then(|v| v.to_str()))
         .ok_or_else(|| invalid("invalid formula"))?;
-    let expected_prefix = format!("prefix=@@HOMEBREW_PREFIX@@/opt/{formula}");
+    // Both spellings name the keg, which relocation resolves from the file.
+    let expected_prefixes = [
+        format!("prefix=@@HOMEBREW_PREFIX@@/opt/{formula}"),
+        format!("prefix=@@HOMEBREW_CELLAR@@/{formula}/{version}"),
+    ];
     let mut has_header = false;
     let mut has_library = false;
     let mut has_pc = false;
@@ -112,8 +118,12 @@ pub(super) fn extract(
                 let name = relative
                     .to_str()
                     .ok_or_else(|| invalid("non-UTF8 bottle path"))?;
+                let shared = match tab.target {
+                    Target::LinuxX86_64 { .. } => data.starts_with(b"\x7fELF"),
+                    Target::MacOsArm64 { .. } => macho::is_macho(data),
+                };
                 if let Some(library) = pair.as_deref_mut()
-                    && data.starts_with(b"\x7fELF")
+                    && shared
                 {
                     if !library.object.as_os_str().is_empty()
                         || relative.parent() != Some(Path::new("lib"))
@@ -122,16 +132,25 @@ pub(super) fn extract(
                     }
                     library.object = output.clone();
                 }
-                let content =
-                    relocate(name, data, &mut tab, &expected_prefix, pair.as_deref_mut())?;
+                let (content, sign) = relocate(
+                    name,
+                    data,
+                    &mut tab,
+                    &expected_prefixes,
+                    keg,
+                    pair.as_deref_mut(),
+                )?;
                 has_header |= name.starts_with("include/") && !data.is_empty();
                 has_library |= relative.parent() == Some(Path::new("lib"))
-                    && (name.ends_with(".a") || data.starts_with(b"\x7fELF"))
+                    && (name.ends_with(".a") || shared)
                     && !data.is_empty();
                 has_pc |= relative.parent() == Some(Path::new("lib/pkgconfig"))
                     && name.ends_with(".pc")
                     && !data.is_empty();
                 super::write_private(&output, &content)?;
+                if sign {
+                    macho::sign(&output)?;
+                }
                 files.insert(output);
             }
             EntryType::Symlink if size == 0 && !relative.as_os_str().is_empty() => {
@@ -191,13 +210,15 @@ pub(super) fn extract(
     Ok(())
 }
 
+/// Returns the relocated contents and whether they need a new signature.
 fn relocate(
     name: &str,
     bytes: &[u8],
     tab: &mut Tab,
-    expected_prefix: &str,
+    expected_prefixes: &[String],
+    keg: &Path,
     pair: Option<&mut super::pair::Library<'_>>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, bool)> {
     let mut data = bytes.to_vec();
     if tab.changed_files.remove(name) {
         if Path::new(name).parent() != Some(Path::new("lib/pkgconfig")) || !name.ends_with(".pc") {
@@ -207,14 +228,37 @@ fn relocate(
         let (prefix, rest) = text
             .split_once('\n')
             .ok_or_else(|| invalid("missing pkg-config prefix"))?;
-        if prefix != expected_prefix {
+        if !expected_prefixes.iter().any(|p| p == prefix) {
             return Err(invalid("unsupported pkg-config prefix"));
         }
         data = format!("prefix=${{pcfiledir}}/../..\n{rest}").into_bytes();
     }
+    if let Target::MacOsArm64 { major } = tab.target {
+        let linked = tab.linkage_files.remove(name);
+        if linked || (tab.scan_linkage && macho::is_macho(&data)) {
+            let needed = pair
+                .as_ref()
+                .and_then(|library| library.dependency.as_ref());
+            let leaf = macho::relocate(&mut data, name, keg, major, needed)?;
+            if let Some(library) = pair {
+                library.soname = leaf;
+            }
+            return Ok((data, true));
+        }
+        if data
+            .windows(b"@@HOMEBREW".len())
+            .any(|s| s == b"@@HOMEBREW")
+        {
+            return Err(invalid("unresolved Homebrew placeholder"));
+        }
+        if macho::is_macho(&data) {
+            return Err(invalid("unlisted Mach-O file"));
+        }
+        return Ok((data, false));
+    }
     if tab.linkage_files.remove(name) || (tab.scan_linkage && data.starts_with(b"\x7fELF")) {
         elf::relocate(&mut data, pair)?;
-        return Ok(data);
+        return Ok((data, false));
     }
     if data
         .windows(b"@@HOMEBREW".len())
@@ -230,5 +274,5 @@ fn relocate(
         // validate the pair's architecture, SONAME and dependency edge.
         elf::relocate(&mut data, pair)?;
     }
-    Ok(data)
+    Ok((data, false))
 }

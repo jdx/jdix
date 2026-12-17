@@ -1,4 +1,4 @@
-use crate::{Bottle, Cellar, invalid};
+use crate::{Bottle, Cellar, Target, invalid};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -32,6 +32,7 @@ struct RuntimeDependency {
 }
 
 pub(super) struct Tab {
+    pub target: Target,
     pub changed_files: HashSet<String>,
     pub linkage_files: HashSet<String>,
     pub scan_linkage: bool,
@@ -60,10 +61,10 @@ pub(super) fn verify(
     manifest_sha256: &str,
     manifest: &[u8],
     archive: &[u8],
-    glibc: (u32, u32),
+    target: Target,
     role: Role,
 ) -> io::Result<Tab> {
-    let (tab, size) = verify_metadata(bottle, manifest_sha256, manifest, glibc, role)?;
+    let (tab, size) = verify_metadata(bottle, manifest_sha256, manifest, target, role)?;
     if archive.len() != size || bottle.sha256 != hex::encode(Sha256::digest(archive)) {
         return Err(invalid("bottle size or digest mismatch"));
     }
@@ -95,10 +96,10 @@ pub(super) fn verify_metadata(
     bottle: &Bottle,
     manifest_sha256: &str,
     manifest: &[u8],
-    glibc: (u32, u32),
+    target: Target,
     role: Role,
 ) -> io::Result<(Tab, usize)> {
-    if bottle.tag != "x86_64_linux"
+    if !target.bottle_tags().contains(&bottle.tag)
         || match role {
             Role::Consumer(dep) => {
                 bottle.dependencies.as_slice() != std::slice::from_ref(&dep.name)
@@ -109,7 +110,7 @@ pub(super) fn verify_metadata(
         || bottle.rebuild != 0
         || !valid_version(&bottle.version)
     {
-        return Err(invalid("unexpected x86_64_linux bottle or dependency list"));
+        return Err(invalid("unexpected bottle tag or dependency list"));
     }
     if manifest.len() > 4 << 20 {
         return Err(invalid("oversized bottle input"));
@@ -142,22 +143,47 @@ pub(super) fn verify_metadata(
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|size| (1..=MAX_ARCHIVE).contains(size))
         .ok_or_else(|| invalid("invalid or oversized OCI bottle"))?;
+    let platform = &entry["platform"];
+    let (os, architecture, arch) = match target {
+        Target::LinuxX86_64 { .. } => ("linux", "amd64", "x86_64"),
+        Target::MacOsArm64 { .. } => ("darwin", "arm64", "arm64"),
+    };
+    let compatible = match target {
+        Target::LinuxX86_64 { .. } => a["sh.brew.bottle.cpu.variant"] == "core2",
+        // The tag names the release the bottle was built on. Older bottles
+        // are acceptable only through the target's tag fallback above.
+        Target::MacOsArm64 { .. } => {
+            platform["os.version"]
+                .as_str()
+                .and_then(|v| v.strip_prefix("macOS "))
+                .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+                == crate::arm64_macos_major(&bottle.tag)
+        }
+    };
     if matches.next().is_some()
-        || entry["platform"]["os"] != "linux"
-        || entry["platform"]["architecture"] != "amd64"
-        || a["sh.brew.bottle.cpu.variant"] != "core2"
+        || platform["os"] != os
+        || platform["architecture"] != architecture
+        || !compatible
         || a["sh.brew.bottle.digest"] != bottle.sha256
     {
         return Err(invalid("incompatible or ambiguous OCI bottle"));
     }
-    let required = a["sh.brew.bottle.glibc.version"]
-        .as_str()
-        .and_then(|s| s.split_once('.'))
-        .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
-        .ok_or_else(|| invalid("invalid bottle glibc requirement"))?;
+    let required = match target {
+        Target::LinuxX86_64 { glibc } => Some((
+            glibc,
+            a["sh.brew.bottle.glibc.version"]
+                .as_str()
+                .and_then(|s| s.split_once('.'))
+                .and_then(|(major, minor)| {
+                    Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+                })
+                .ok_or_else(|| invalid("invalid bottle glibc requirement"))?,
+        )),
+        Target::MacOsArm64 { .. } => None,
+    };
     // Report a newer glibc only after every other check passes, so a target
     // mismatch never hides invalid metadata.
-    let newer_glibc = glibc < required;
+    let newer_glibc = required.filter(|(glibc, required)| glibc < required);
     let raw: RawTab = serde_json::from_str(
         a["sh.brew.tab"]
             .as_str()
@@ -175,7 +201,7 @@ pub(super) fn verify_metadata(
         }
         _ => false,
     };
-    if raw.arch != "x86_64" || !matches_plan {
+    if raw.arch != arch || !matches_plan {
         return Err(invalid(
             "bottle architecture or runtime dependency mismatch",
         ));
@@ -191,11 +217,12 @@ pub(super) fn verify_metadata(
         }
         _ => return Err(invalid("unsupported bottle relocation inventory")),
     };
-    if newer_glibc {
+    if let Some((_, required)) = newer_glibc {
         return Err(self::newer_glibc(required));
     }
     Ok((
         Tab {
+            target,
             changed_files: raw.changed_files,
             linkage_files,
             scan_linkage,

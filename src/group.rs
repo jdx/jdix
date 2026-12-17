@@ -16,7 +16,8 @@
 //!   tool and the package attribute. Without named outputs it installs `bin`
 //!   when the catalog has one and `out` otherwise, like Nix's default.
 //! - Homebrew accepts `*`, `latest` or the exact stable version and currently
-//!   locks one x86-64 Linux library or a library with its direct dependency.
+//!   locks one library or a library with its direct dependency.
+//!   Apple silicon groups install only on macOS.
 //! - Conda accepts Conda version expressions such as `>=1,<2`.
 
 use crate::nix::{self, catalog};
@@ -91,9 +92,8 @@ pub struct BrewSource<'a> {
     /// A trusted formula snapshot. Keep the snapshot used to lock a group
     /// for later replays: newer stable versions make the old lock unavailable.
     pub index: &'a brew::Index,
-    /// The target's glibc (major, minor). The target must be x86-64 Linux
-    /// with a Core 2 or newer CPU.
-    pub glibc: (u32, u32),
+    /// The platform to lock and install for. No host detection occurs.
+    pub target: brew::Target,
     /// The raw OCI image index for a bottle and its independently trusted
     /// SHA-256. Never derive the digest from the bytes or a project lock.
     pub manifest: &'a dyn Fn(&brew::Bottle) -> io::Result<brew::PinnedManifest<'a>>,
@@ -154,7 +154,7 @@ pub enum Local {
     /// object in each report is the requested output.
     Nix(Vec<nix::Report>),
     /// Keep the receipt digest separately from the prefix and pass both to
-    /// [brew::GroupLock::validate_linux_x86_64] to check the installation later.
+    /// [brew::GroupLock::validate] to check the installation later.
     Brew {
         prefix: PathBuf,
         receipt_sha256: String,
@@ -282,10 +282,10 @@ pub fn install(
                 .collect::<io::Result<HashMap<_, _>>>()
                 .map_err(Error::Brew)?;
             let receipt_sha256 = pins
-                .install_linux_x86_64(
+                .install(
                     source.index,
                     &lock.requests,
-                    source.glibc,
+                    source.target,
                     // The installer verifies the same plan again, in order,
                     // from the manifests verification already obtained.
                     {
@@ -406,12 +406,24 @@ fn compatible(
             }
             first.is_none_or(|system| system == source.system)
         }
-        Pins::Brew(_) => {
-            sources
+        Pins::Brew(pins) => {
+            let source = sources
                 .brew
                 .as_ref()
                 .ok_or(Error::MissingSource(Provider::Brew))?;
-            true
+            // Pins for this tag must verify exactly. A lock for another tag
+            // is a different target only if its bottles are the ones the
+            // index lists for that tag; otherwise it is a broken lock.
+            if source.target.tag().as_deref() == Some(pins.tag.as_str()) {
+                true
+            } else if pins
+                .agrees_with_index(source.index, requests)
+                .map_err(Error::Brew)?
+            {
+                false
+            } else {
+                return Err(Error::LockMismatch(Provider::Brew));
+            }
         }
         Pins::Conda(pins) => {
             let source = sources
@@ -479,7 +491,7 @@ fn verify<'a>(sources: &Sources<'a>, lock: &GroupLock) -> Result<Verified<'a>, E
             // Keep the manifests, so installation never needs a second lookup.
             let mut manifests = Vec::new();
             let plan = pins
-                .verify_linux_x86_64(source.index, &lock.requests, source.glibc, |bottle| {
+                .verify(source.index, &lock.requests, source.target, |bottle| {
                     let manifest = (source.manifest)(bottle)?;
                     manifests.push(manifest);
                     Ok(manifest)
@@ -517,7 +529,7 @@ fn solve(
                 .ok_or(Error::MissingSource(Provider::Brew))?;
             source
                 .index
-                .lock_linux_x86_64(requests, source.glibc, source.manifest)
+                .lock(requests, source.target, source.manifest)
                 .map_err(Error::Brew)?
                 .map(Pins::Brew)
         }

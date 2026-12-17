@@ -323,7 +323,7 @@ fn conda_installs_after_unconfigured_and_unsupported_providers_are_skipped() {
     let sources = Sources {
         brew: Some(BrewSource {
             index: &index,
-            glibc: (2, 35),
+            target: mise_pkg_brew::Target::LinuxX86_64 { glibc: (2, 35) },
             manifest: &manifest,
         }),
         conda: Some(CondaSource {
@@ -848,7 +848,7 @@ fn brew_install_reuses_the_manifests_it_verified() {
     let sources = Sources {
         brew: Some(BrewSource {
             index: &index,
-            glibc: (2, 39),
+            target: mise_pkg_brew::Target::LinuxX86_64 { glibc: (2, 39) },
             manifest: &lookup,
         }),
         ..Sources::default()
@@ -875,4 +875,47 @@ fn brew_install_reuses_the_manifests_it_verified() {
     ));
     // One lookup per bottle, during verification. The installer reuses it.
     assert_eq!(lookups.get(), 1);
+
+    // On another bottle tag the saved lock is a different target, so the
+    // group solves again instead of failing to verify. This index has no
+    // Apple silicon bottle, so Homebrew is skipped.
+    let sequoia = Sources {
+        brew: Some(BrewSource {
+            index: &index,
+            target: mise_pkg_brew::Target::MacOsArm64 { major: 15 },
+            manifest: &lookup,
+        }),
+        ..Sources::default()
+    };
+    let replay = |lock| group::lock(&[request("zlib", "*")], &policy, Some(lock), &sequoia);
+    let (reason, selection) = replay(lock.clone()).unwrap();
+    assert_eq!(reason, SelectionReason::Preference);
+    assert!(selection.selected.is_none());
+    assert_eq!(selection.skipped[0].0, Provider::Brew);
+
+    // An unknown tag, or Linux pins labelled with another real macOS tag, is a
+    // broken lock, never a reason to solve again.
+    for tag in ["arm64_unknown", "arm64_tahoe"] {
+        let mut text = serde_json::to_value(&lock).unwrap();
+        let mut retagged = false;
+        replace_tag(&mut text, tag, &mut retagged);
+        assert!(retagged);
+        let broken: GroupLock = serde_json::from_value(text).unwrap();
+        assert!(
+            matches!(replay(broken), Err(Error::LockMismatch(Provider::Brew))),
+            "{tag}"
+        );
+    }
+}
+
+fn replace_tag(value: &mut serde_json::Value, tag: &str, done: &mut bool) {
+    match value {
+        serde_json::Value::String(s) if s == "x86_64_linux" => {
+            *s = tag.into();
+            *done = true;
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| replace_tag(v, tag, done)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|v| replace_tag(v, tag, done)),
+        _ => {}
+    }
 }
