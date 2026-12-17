@@ -44,7 +44,7 @@ impl<'a> Eval<'a> {
         Ok(Head::List(Rc::new(ids)))
     }
 
-    fn list_function(
+    pub(super) fn list_function(
         &mut self,
         function: Id,
         depth: usize,
