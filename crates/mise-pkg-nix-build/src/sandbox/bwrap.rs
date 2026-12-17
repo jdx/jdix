@@ -277,7 +277,7 @@ mod tests {
             builder: format!("/nix/store/{name}/bin/sh"),
             args: vec!["-c".into(), "two words".into()],
             env: [("LD_PRELOAD".to_owned(), "inside".to_owned())].into(),
-            attrs: None,
+            build_files: Vec::new(),
             checks: None,
             closure: [(
                 name.to_owned(),

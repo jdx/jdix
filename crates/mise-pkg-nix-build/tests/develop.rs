@@ -96,6 +96,18 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
 }
 
 #[test]
+fn development_commands_reject_pass_as_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["passAsFile"] =
+        json!("MESSAGE");
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(BuildError::Unsupported(key)) if key == "passAsFile"
+    ));
+}
+
+#[test]
 fn structured_shells_cannot_bypass_hook_and_startup_checks() {
     let temp = tempfile::tempdir().unwrap();
     let (mut closure, objects) = fixture(temp.path());

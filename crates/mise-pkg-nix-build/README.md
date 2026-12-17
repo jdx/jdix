@@ -50,6 +50,8 @@ No host directories, host shell or system Nix are mounted. After a successful bu
 
 `StoreOutput::relocate(output, prefix)` passes that runtime closure to `mise_pkg_relocate::relocate_trees`, with the same rules as cached installs. The first object in the report is the build output. Inputs that the output does not reference, such as the builder script, are not copied.
 
+Ordinary Linux store-path builds support `passAsFile`. For example, nixpkgs' `runCommand` passes its script in `buildCommandPath`. The builder reads the script from a temporary file in `/build` and receives no `buildCommand` variable. The file name is derived from the attribute name's SHA-256, and output placeholders in the file resolve as they do in environment variables. Pre-relocated builds and development commands reject non-empty `passAsFile`.
+
 ### Structured attributes
 
 A derivation with `__structuredAttrs = true` is built as Nix 2.36 builds it. Its attributes are not passed as environment variables, not even `out` or the `env` attribute; nixpkgs' stdenv exports those itself. Instead the builder finds two files in `/build`, both mode 0644:

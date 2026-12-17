@@ -147,7 +147,6 @@ impl Derivation {
                 | "__sandboxProfile"
                 | "__propagatedSandboxProfile"
                 | "__propagatedImpureHostDeps"
-                | "passAsFile"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
                 // Ordinary Darwin stdenv declares these system files even for
@@ -165,8 +164,7 @@ impl Derivation {
                                     | "/dev/urandom"
                             )
                         }) => {}
-                "passAsFile"
-                | "requiredSystemFeatures"
+                "requiredSystemFeatures"
                 | "exportReferencesGraph"
                 | "allowedReferences"
                 | "allowedRequisites"
@@ -200,10 +198,12 @@ impl Derivation {
         Ok(&out.path)
     }
 
-    /// Relocated builds rewrite store paths in arguments and environment
-    /// variables only.
-    fn validate_relocated(&self, name: &str) -> Result<&str, BuildError> {
+    /// Relocated builds and development commands do not stage attribute files.
+    fn validate_without_build_files(&self, name: &str) -> Result<&str, BuildError> {
         let out = self.validate(name)?;
+        if self.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
+            return Err(Unsupported("passAsFile".into()));
+        }
         if self.structured_attrs.is_some() {
             return Err(Unsupported(
                 "structured attributes need original store paths; use BuildGraph".into(),
@@ -384,7 +384,7 @@ impl BuildPlan {
             return Err(Unsupported("expected one v4 derivation".into()));
         }
         let (name, drv) = doc.derivations.into_iter().next().unwrap();
-        drv.validate_relocated(&name)?;
+        drv.validate_without_build_files(&name)?;
         Self::prepare_one(&drv, json, store, staged.iter().collect(), isolated)
     }
 
