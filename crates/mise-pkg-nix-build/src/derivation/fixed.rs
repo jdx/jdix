@@ -179,7 +179,10 @@ pub(super) fn is_fixed(json: &str) -> bool {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn fetch_input(drv: &str, json: &str) -> Result<Result<Download, String>, BuildError> {
     let fixed = Fixed::parse(drv, json).map_err(|e| match e {
-        BuildError::Json(e) => Invalid(format!("{drv}: {e}")),
+        BuildError::Json(source) => BuildError::DerivationJson {
+            drv: drv.to_owned(),
+            source,
+        },
         e => e,
     })?;
     Ok(match fixed.recipe {
@@ -667,18 +670,12 @@ fn downloadable(url: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
-/// A host name or bracketed IP address, then an optional decimal port. User
+/// A host name or bracketed IPv6 address, then an optional decimal port. User
 /// information (credentials) is not allowed.
 fn valid_authority(authority: &str) -> bool {
     let (host, port) = match authority.strip_prefix('[') {
         Some(rest) => match rest.split_once(']') {
-            Some((ip, port)) => (
-                !ip.is_empty()
-                    && ip
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || b":.".contains(&b)),
-                port,
-            ),
+            Some((ip, port)) => (ip.parse::<std::net::Ipv6Addr>().is_ok(), port),
             None => return false,
         },
         None => {

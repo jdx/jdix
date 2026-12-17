@@ -84,6 +84,12 @@ use std::process::{Command, ExitStatus, Stdio};
 pub enum BuildError {
     #[error("invalid or unsupported derivation JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid or unsupported derivation JSON in {drv}: {source}")]
+    DerivationJson {
+        drv: String,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("unsupported derivation: {0}")]
     Unsupported(String),
     #[error("invalid build input: {0}")]

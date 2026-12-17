@@ -691,9 +691,12 @@ fn unparsable_fixed_output_fields_name_the_derivation() {
     populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
     let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
     assert!(
-        matches!(&error, BuildError::Invalid(m) if m.contains(base(SRC_DRV))),
+        matches!(&error, BuildError::DerivationJson { drv, .. } if drv == base(SRC_DRV)),
         "{error}"
     );
+    // The parser's error stays the cause.
+    let source = std::error::Error::source(&error).unwrap();
+    assert!(source.is::<serde_json::Error>(), "{source}");
 }
 
 #[test]
@@ -905,7 +908,11 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
     let bad_port: fn(&mut Value) = |drv| {
         drv["structuredAttrs"]["urls"] = json!(["https://example.invalid:abc/src.txt"]);
     };
-    for edit in [unsupported, uncached_mirrors, http_only, bad_port] {
+    // A bracketed host must be an IPv6 address.
+    let bad_ip: fn(&mut Value) = |drv| {
+        drv["structuredAttrs"]["urls"] = json!(["https://[::::]/src.txt"]);
+    };
+    for edit in [unsupported, uncached_mirrors, http_only, bad_port, bad_ip] {
         let dirs = Dirs::new();
         let plan = dirs.plan_closure(&with_first(edit), &cache).unwrap();
         assert_eq!(plan.fetches(), [SRC2_DRV]);
