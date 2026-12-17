@@ -96,6 +96,10 @@ fn document(checks: Value) -> Value {
                     "hardening": { "format": true, "pie": false },
                     "count": 3,
                     "prefix": format!("{PLACEHOLDER}/bin"),
+                    // Nix sorts keys before resolving the placeholder, so
+                    // this one stays ahead of "/a".
+                    PLACEHOLDER: "ph",
+                    "/a": "a",
                     "nested": { "a": { "b": 1 } },
                     "outputChecks": { "out": checks },
                 }
@@ -153,7 +157,7 @@ fn builds_with_structured_attributes_like_nix() {
     assert_eq!(
         read("attrs.json"),
         format!(
-            r#"{{"DATA_REF":"{DATA}","builder":"{BUSYBOX}/bin/sh","count":3,"env":{{"DATA_REF":"{DATA}"}},"flags":["-O2","it's"],"hardening":{{"format":true,"pie":false}},"name":"structured","nested":{{"a":{{"b":1}}}},"outputChecks":{{"out":{{"allowedReferences":["{BUSYBOX}","{DATA}","out"]}}}},"outputs":{{"out":"{OUT}"}},"prefix":"{OUT}/bin","system":"{system}"}}"#
+            r#"{{"{OUT}":"ph","/a":"a","DATA_REF":"{DATA}","builder":"{BUSYBOX}/bin/sh","count":3,"env":{{"DATA_REF":"{DATA}"}},"flags":["-O2","it's"],"hardening":{{"format":true,"pie":false}},"name":"structured","nested":{{"a":{{"b":1}}}},"outputChecks":{{"out":{{"allowedReferences":["{BUSYBOX}","{DATA}","out"]}}}},"outputs":{{"out":"{OUT}"}},"prefix":"{OUT}/bin","system":"{system}"}}"#
         )
     );
     assert_eq!(

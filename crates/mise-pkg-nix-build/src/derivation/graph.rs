@@ -1,8 +1,10 @@
+use super::fixed::{Fetcher, Fixed, is_fixed};
 use super::store::{Context, Pool, StoreInputs, StoreOutput, StorePlan, check_references};
-use super::store::{check_sandbox_paths, private_dir};
-use super::{Derivation, Document, STORE};
+use super::store::{LocalObject, check_sandbox_paths, private_dir};
+use super::{Derivation, STORE};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -13,6 +15,30 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct BuildCache {
     nar_hashes: BTreeMap<PathBuf, String>,
+    fixed: BTreeMap<PathBuf, LocalObject>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    version: u32,
+    // Raw text, so typed parsing still rejects duplicate fields.
+    derivations: BTreeMap<String, Box<serde_json::value::RawValue>>,
+}
+
+/// A local node: a sandboxed build, or a fixed output realized natively.
+enum Recipe {
+    Build(Derivation),
+    Fixed(Fixed),
+}
+
+impl Recipe {
+    fn out(&self) -> &str {
+        match self {
+            Recipe::Build(drv) => &drv.outputs["out"].path,
+            Recipe::Fixed(fixed) => &fixed.out,
+        }
+    }
 }
 
 /// A dependency-ordered Linux build. Only the selected root's uncached
@@ -28,7 +54,7 @@ pub struct BuildGraph {
 
 struct Node {
     name: String,
-    drv: Derivation,
+    recipe: Recipe,
     edges: BTreeSet<Input>,
 }
 
@@ -61,7 +87,17 @@ impl BuildGraph {
         if doc.version != 4 {
             return Err(Unsupported("expected a v4 graph".into()));
         }
-        let drvs = doc.derivations;
+        let mut drvs = BTreeMap::new();
+        for (name, value) in doc.derivations {
+            let recipe = if is_fixed(value.get()) {
+                Recipe::Fixed(Fixed::parse(&name, value.get())?)
+            } else {
+                let drv: Derivation = serde_json::from_str(value.get())?;
+                drv.validate(&name)?;
+                Recipe::Build(drv)
+            };
+            drvs.insert(name, recipe);
+        }
         if !drvs.contains_key(root) {
             return Err(Invalid(format!("unknown graph root {root}")));
         }
@@ -86,8 +122,8 @@ impl BuildGraph {
             .filter_map(|s| s.strip_prefix(STORE)?.split('/').next());
         let shared = pool.closure(sandbox_roots)?;
         let mut names = BTreeSet::new();
-        for (name, drv) in &drvs {
-            let out = drv.validate(name)?;
+        for recipe in drvs.values() {
+            let out = recipe.out();
             if pool.contains(out) || !names.insert(out) {
                 return Err(Invalid(format!("ambiguous output {out}")));
             }
@@ -113,7 +149,28 @@ impl BuildGraph {
             if !visiting.insert(name.clone()) {
                 return Err(Invalid(format!("cycle at {name}")));
             }
-            let drv = &drvs[&name];
+            let drv = match &drvs[&name] {
+                Recipe::Build(drv) => drv,
+                Recipe::Fixed(fixed) => {
+                    // A fixed output never runs its builder, so none of its
+                    // inputs are mounted or built. Bound ones count as used.
+                    // Only a mirrors list is read, and it must be bound.
+                    used.extend(
+                        fixed
+                            .inputs
+                            .iter()
+                            .filter(|input| leaf_names.contains_key(input))
+                            .cloned(),
+                    );
+                    if let Some(input) = fixed.mirrors()
+                        && !leaf_names.contains_key(&input)
+                    {
+                        return Err(Invalid(format!("missing graph input {input:?}")));
+                    }
+                    pending.push((name, true));
+                    continue;
+                }
+            };
             pending.push((name, true));
             let edges = drv.inputs.required()?;
             let mut direct = BTreeSet::new();
@@ -129,7 +186,7 @@ impl BuildGraph {
                     && output == "out"
                 {
                     pending.push((drv.clone(), false));
-                    direct.insert(child.outputs["out"].path.as_str());
+                    direct.insert(child.out());
                     local = true;
                 } else {
                     return Err(Invalid(format!("missing graph input {input:?}")));
@@ -155,12 +212,18 @@ impl BuildGraph {
                 "unreachable derivations or unused staged inputs".into(),
             ));
         }
-        let mut drvs = drvs;
         let mut nodes = Vec::new();
         for name in order {
-            let drv = drvs.remove(&name).unwrap();
-            let edges = drv.inputs.required()?;
-            nodes.push(Node { name, drv, edges });
+            let recipe = drvs.remove(&name).unwrap();
+            let edges = match &recipe {
+                Recipe::Build(drv) => drv.inputs.required()?,
+                Recipe::Fixed(fixed) => fixed.mirrors().into_iter().collect(),
+            };
+            nodes.push(Node {
+                name,
+                recipe,
+                edges,
+            });
         }
         Ok(Self {
             builds: builds.into(),
@@ -181,8 +244,26 @@ impl BuildGraph {
     /// throughout. Revalidate cached outputs before any consumer sees them. A
     /// failed node stops execution and successful dependencies remain available
     /// for retry.
+    ///
+    /// A graph with a fixed-output node needs network access: use
+    /// [Self::execute_trusted_with_fetcher]. Here, a fixed output without a
+    /// receipt in `cache` fails with [BuildError::Unsupported].
     pub fn execute_trusted(&self, cache: &mut BuildCache) -> Result<StoreOutput, BuildError> {
-        self.run(cache, StorePlan::execute_trusted)
+        self.run(cache, None, StorePlan::execute_trusted)
+    }
+
+    /// Like [Self::execute_trusted], realizing fixed-output nodes through
+    /// `fetcher` first. Their builders never run and no sandbox gets network
+    /// access. Each fixed output is installed from the binary cache if it has
+    /// one, or else downloaded by a supported fetcher and checked against the
+    /// pinned hash. An unsupported fetcher fails with
+    /// [BuildError::Unsupported] naming the derivation.
+    pub fn execute_trusted_with_fetcher(
+        &self,
+        cache: &mut BuildCache,
+        fetcher: &mut Fetcher<'_>,
+    ) -> Result<StoreOutput, BuildError> {
+        self.run(cache, Some(fetcher), StorePlan::execute_trusted)
     }
 
     /// Like [Self::execute_trusted], but return every node's output in
@@ -191,16 +272,17 @@ impl BuildGraph {
         &self,
         cache: &mut BuildCache,
     ) -> Result<Vec<(&str, StoreOutput)>, BuildError> {
-        let outputs = self.run_each(cache, StorePlan::execute_trusted)?;
+        let outputs = self.run_each(cache, None, StorePlan::execute_trusted)?;
         Ok(self.order().zip(outputs).collect())
     }
 
     fn run(
         &self,
         cache: &mut BuildCache,
+        fetcher: Option<&mut Fetcher<'_>>,
         execute: impl FnMut(StorePlan) -> Result<StoreOutput, BuildError>,
     ) -> Result<StoreOutput, BuildError> {
-        let mut outputs = self.run_each(cache, execute)?;
+        let mut outputs = self.run_each(cache, fetcher, execute)?;
         Ok(outputs
             .pop()
             .expect("a validated graph always contains its root"))
@@ -209,6 +291,7 @@ impl BuildGraph {
     fn run_each(
         &self,
         cache: &mut BuildCache,
+        mut fetcher: Option<&mut Fetcher<'_>>,
         mut execute: impl FnMut(StorePlan) -> Result<StoreOutput, BuildError>,
     ) -> Result<Vec<StoreOutput>, BuildError> {
         let mut pool = self.pool.clone();
@@ -223,6 +306,23 @@ impl BuildGraph {
                     (key.clone(), path.clone())
                 })
                 .collect();
+            let drv = match &node.recipe {
+                Recipe::Build(drv) => drv,
+                Recipe::Fixed(fixed) => {
+                    let output = fixed.realize(
+                        &self.builds,
+                        &pool,
+                        fetcher.as_deref_mut(),
+                        &mut cache.fixed,
+                    )?;
+                    if index + 1 < self.nodes.len() {
+                        pool.insert(output.object.clone())?;
+                        built.insert(edge(&node.name), output.object.store_path.clone());
+                    }
+                    outputs.push(output);
+                    continue;
+                }
+            };
             let context = Context {
                 builds: &self.builds,
                 pool: &pool,
@@ -230,8 +330,8 @@ impl BuildGraph {
             };
             // Only this recipe and its own closure affect its key, never
             // unrelated siblings or the input document's map ordering.
-            let identity = serde_json::to_vec(&("graph-v2", &node.name, &node.drv))?;
-            let plan = StorePlan::prepare(&node.drv, &identity, &context, &bindings)?;
+            let identity = serde_json::to_vec(&("graph-v2", &node.name, drv))?;
+            let plan = StorePlan::prepare(drv, &identity, &context, &bindings)?;
             let output = if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
                 let path = plan.output_path();
                 match plan.audit() {

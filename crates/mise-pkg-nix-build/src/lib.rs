@@ -34,14 +34,17 @@
 //! pre-relocated inputs of the same verified graph. Return values describe
 //! local builds only.
 //!
-//! This subset excludes dynamic inputs, multiple outputs, fixed and
-//! content-addressed outputs, custom sandbox requests and the reference
-//! constraints of ordinary derivations such as `allowedReferences`. Store-path
-//! builds support structured attributes as Nix 2.36 does: the builder gets
-//! `.attrs.json` and `.attrs.sh` instead of environment variables, and
-//! `outputChecks.out` is enforced. Pre-relocated builds reject them. Outputs
-//! must be a regular file or directory. The byte scans cannot discover computed
-//! runtime references.
+//! [BuildGraph::execute_trusted_with_fetcher] realizes fixed-output
+//! derivations without running their builders: from a binary cache, or by
+//! downloading nixpkgs' `fetchurl` and `fetchzip` sources through a [Fetcher]
+//! and checking the pinned hash. Builds otherwise exclude dynamic inputs,
+//! multiple outputs, fixed and content-addressed outputs, custom sandbox
+//! requests and the reference constraints of ordinary derivations such as
+//! `allowedReferences`. Store-path builds support structured attributes as Nix
+//! 2.36 does: the builder gets `.attrs.json` and `.attrs.sh` instead of
+//! environment variables, and `outputChecks.out` is enforced. Pre-relocated
+//! builds reject them. Outputs must be a regular file or directory. The byte
+//! scans cannot discover computed runtime references.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
@@ -55,8 +58,8 @@ mod sources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
 pub use derivation::{
-    BuildCache, BuildGraph, LocalObject, LockedFlake, LockedFlakeBundle, RelocatedBuildCache,
-    RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
+    BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
+    RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
 };
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FetchedSources, FlakeSources};
@@ -95,6 +98,8 @@ pub enum BuildError {
     Sandbox(#[from] SandboxError),
     #[error("private build I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("fixed-output derivation {drv}: {reason}")]
+    Fixed { drv: String, reason: String },
     #[error("binary cache: {0}")]
     Cache(#[from] mise_pkg_store::Error),
     #[error("fetching {url}: {source}")]

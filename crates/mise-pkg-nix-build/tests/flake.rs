@@ -38,24 +38,28 @@ fn mirror(cache: &Path, key: &str) -> io::Result<fs::File> {
     if !path.exists()
         && let Some(upstream) = std::env::var_os("MISE_PKG_TEST_CACHE_FILL")
     {
-        fs::create_dir_all(path.parent().unwrap())?;
-        let partial = path.with_extension("partial");
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        // Each download gets its own file, so tests filling the same key at
+        // once never share one. It is removed unless published.
+        let partial = tempfile::Builder::new()
+            .suffix(".partial")
+            .tempfile_in(dir)?;
         let status = Command::new("curl")
             .args(["-sS", "--proto", "=https", "-o"])
-            .arg(&partial)
+            .arg(partial.path())
             .args(["-w", "%{http_code}"])
             .arg(format!("{}/{key}", upstream.to_str().unwrap()))
             .output()?;
         // curl prints the status code even when the transfer fails.
         if !status.status.success() {
-            let _ = fs::remove_file(&partial);
             return Err(io::Error::other(format!("{key}: curl {}", status.status)));
         }
         match String::from_utf8_lossy(&status.stdout).as_ref() {
-            "200" => fs::rename(&partial, &path)?,
-            "404" => {
-                let _ = fs::remove_file(&partial);
+            "200" => {
+                partial.persist(&path).map_err(|e| e.error)?;
             }
+            "404" => {}
             code => return Err(io::Error::other(format!("{key}: HTTP {code}"))),
         }
     }

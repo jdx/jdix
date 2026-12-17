@@ -213,11 +213,8 @@ impl Derivation<'_> {
             FixedHash::NarSha512(h) => ("r:sha512", h),
         };
         let digest = identity::hex(bytes);
-        let output = match hash {
-            FixedHash::Nar(h) => identity::FixedOutput::nar(self.name, h),
-            _ => identity::FixedOutput::from_output_fingerprint(self.name, method, &digest),
-        };
-        let output = output.map_err(|_| invalid("invalid fixed output path"))?;
+        let output = identity::FixedOutput::from_hash(self.name, hash)
+            .map_err(|_| invalid("invalid fixed output path"))?;
         let paths = BTreeMap::from([("out".to_owned(), output.path.clone())]);
         let aterm = self.encode(&self.fields(), &self.file_inputs(), &paths, method, &digest);
         Ok(ComputedFixed {
