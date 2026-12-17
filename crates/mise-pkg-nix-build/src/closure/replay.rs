@@ -26,6 +26,18 @@ struct Inputs {
     narinfos: BTreeMap<String, Option<String>>,
 }
 
+/// The receipt format. Version 2 records each build's output name. A
+/// receipt of another version is refused before its fields are read, so
+/// each release rejects the other's receipts as unknown rather than
+/// malformed. Replay never rebuilds, so such a build must be redone.
+const VERSION: u32 = 2;
+
+/// Only the version, read before the rest of a receipt.
+#[derive(Deserialize)]
+struct Version {
+    version: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -61,7 +73,7 @@ impl LocalFlake {
     ) -> Result<RecordedPlan, BuildError> {
         let mut transport = Transport::new(fetch);
         let mut remaining = LIMIT;
-        let plan = self.plan(closure, "out", client, store, builds, |key| {
+        let plan = self.plan(closure, Some("out"), client, store, builds, |key| {
             let body = transport.get(key);
             let size = match &body {
                 Ok(Body::Live(_)) => return body,
@@ -109,13 +121,14 @@ impl LocalFlake {
             }
             built.push(LocalBuild {
                 drv: drv.clone(),
+                output: name.clone(),
                 store_path: path.clone(),
                 recipe_id: hex::encode([0; 32]),
                 nar_hash: crate::derivation::store::nix32(&[0; 32]),
             });
         }
         let preview = Record {
-            version: 1,
+            version: VERSION,
             inputs,
             built,
         };
@@ -148,7 +161,7 @@ impl RecordedPlan {
             prefix,
         )?;
         let receipt = LocalBuildReceipt(Record {
-            version: 1,
+            version: VERSION,
             inputs: self.inputs,
             built: report.built.clone(),
         });
@@ -188,11 +201,13 @@ impl LocalBuildReceipt {
         if bytes.len() > LIMIT || Sha256::digest(&bytes)[..] != pin {
             return Err(Invalid("local build receipt digest mismatch".into()));
         }
-        let record: Record = serde_json::from_slice(&bytes)?;
-        if record.version != 1 {
-            return Err(Unsupported("unknown local build receipt version".into()));
+        let Version { version } = serde_json::from_slice(&bytes)?;
+        if version != VERSION {
+            return Err(Unsupported(format!(
+                "unknown local build receipt version {version}"
+            )));
         }
-        Ok(Self(record))
+        Ok(Self(serde_json::from_slice(&bytes)?))
     }
 
     /// Re-plan offline with the independently authenticated snapshot, closure
@@ -237,7 +252,10 @@ impl LocalBuildReceipt {
             .graph
             .as_ref()
             .ok_or_else(|| Invalid("missing local graph".into()))?;
-        let root = graph.replay(&self.0.built)?;
+        let mut root = graph.replay(&self.0.built)?;
+        let root = root
+            .remove("out")
+            .ok_or_else(|| Invalid("missing local root output".into()))?;
         plan.relocate(
             &root.runtime_closure,
             plan.cached.clone(),
@@ -306,7 +324,7 @@ mod tests {
 
     fn receipt(snapshot: String) -> LocalBuildReceipt {
         LocalBuildReceipt(Record {
-            version: 1,
+            version: VERSION,
             inputs: Inputs {
                 snapshot,
                 attribute: String::new(),
@@ -352,7 +370,16 @@ mod tests {
         fs::write(&path, b"{").unwrap();
         assert!(LocalBuildReceipt::open(&path, pin).is_err());
         assert!(loaded.publish(&path).is_err());
-        assert_eq!(fs::read(path).unwrap(), b"{");
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        // A receipt of another version is unknown, not malformed, even
+        // though its records lack fields this version requires.
+        let old = br#"{"version":1,"inputs":{},"built":[{"drv":"x"}]}"#;
+        fs::write(&path, old).unwrap();
+        let pin = Sha256::digest(old).into();
+        assert!(matches!(
+            LocalBuildReceipt::open(&path, pin),
+            Err(BuildError::Unsupported(m)) if m.contains("version 1")
+        ));
     }
 
     #[test]

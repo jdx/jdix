@@ -221,6 +221,8 @@ fn flat_fetchurl_resolves_mirrors_and_tries_each_https_url() {
     let mut cache = BuildCache::default();
     let output = graph
         .execute_trusted_with_fetcher(&mut cache, &mut fetcher)
+        .unwrap()
+        .remove("out")
         .unwrap();
     // Plain HTTP is never requested. A failed mirror falls through to the next.
     assert_eq!(
@@ -247,9 +249,19 @@ fn flat_fetchurl_resolves_mirrors_and_tries_each_https_url() {
                 panic!("downloaded twice")
             }),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     assert_eq!(again.object, *object);
-    assert_eq!(graph.execute_trusted(&mut cache).unwrap().object, *object);
+    assert_eq!(
+        graph
+            .execute_trusted(&mut cache)
+            .unwrap()
+            .remove("out")
+            .unwrap()
+            .object,
+        *object
+    );
 
     // The mirrors list is the only input read, so it must be bound.
     let unbound = StoreInputs {
@@ -290,6 +302,8 @@ fn recursive_hashes_cover_single_files_and_unpacked_archives() {
             &mut BuildCache::default(),
             &mut Fetcher::new(|url: &str| server.get(url)),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     assert_eq!(output.object.store_path, path);
     assert_eq!(mode(&output.object.path), 0o555);
@@ -366,6 +380,8 @@ fn recursive_hashes_cover_single_files_and_unpacked_archives() {
             &mut BuildCache::default(),
             &mut Fetcher::new(|url: &str| server.get(url)),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     assert_eq!(server.requests(), [url]);
     let root = &output.object.path;
@@ -432,6 +448,8 @@ fn unpacked_names_keep_their_raw_bytes() {
             &mut BuildCache::default(),
             &mut Fetcher::new(|url: &str| server.get(url)),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     let file = output.object.path.join(std::ffi::OsStr::from_bytes(name));
     assert_eq!(fs::read(file).unwrap(), b"x");
@@ -610,6 +628,8 @@ fn a_hash_mismatch_fails_closed_before_any_consumer() {
                 &mut BuildCache::default(),
                 &mut Fetcher::new(|url: &str| server.get(url)),
             )
+            .unwrap()
+            .remove("out")
             .unwrap();
         assert_eq!(server.requests(), [public]);
     }
@@ -846,6 +866,8 @@ fn the_binary_cache_is_consulted_before_any_download() {
             &mut Fetcher::new(|url: &str| upstream.get(url))
                 .with_binary_cache(&cache.client, |key: &str| cache.get(key)),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     assert!(upstream.requests().is_empty());
     assert_eq!(
@@ -870,6 +892,8 @@ fn the_binary_cache_is_consulted_before_any_download() {
                     Err(io::ErrorKind::NotFound.into())
                 }),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     assert_eq!(
         upstream.requests(),
@@ -945,6 +969,8 @@ fn the_binary_cache_is_consulted_before_any_download() {
                 },
             ),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     assert_eq!(*narinfos.borrow(), 1);
     assert!(output.object.references.is_empty());
@@ -986,6 +1012,8 @@ fn a_build_reads_a_fetched_source_at_its_store_path() {
             &mut BuildCache::default(),
             &mut Fetcher::new(|url: &str| server.get(url)),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     assert_eq!(fs::read(&output.object.path).unwrap(), data);
     assert!(output.object.references.is_empty());
@@ -1055,6 +1083,8 @@ fn realizes_the_pinned_hello_source_natively() {
                 curl(url)
             }),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     eprintln!("downloaded from {:?}", requested.borrow());
     assert!(requested.borrow()[0].starts_with("https://ftpmirror.gnu.org/"));
@@ -1073,6 +1103,8 @@ fn realizes_the_pinned_hello_source_natively() {
             })
             .with_binary_cache(&client, cache),
         )
+        .unwrap()
+        .remove("out")
         .unwrap();
     assert_eq!(output.object.store_path, PATH);
     assert_eq!(output.object.nar_hash, NAR_HASH);

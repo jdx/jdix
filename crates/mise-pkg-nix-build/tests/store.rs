@@ -11,6 +11,9 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
+#[path = "store/multi.rs"]
+mod multi;
+
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
 const DATA: &str = "/nix/store/33333333333333333333333333333333-data";
@@ -135,7 +138,9 @@ fn build(
     extra: Option<&str>,
 ) -> Result<StoreOutput, BuildError> {
     let json = serde_json::to_vec(&document(extra)).unwrap();
-    BuildGraph::from_json(&json, DRV, builds, inputs)?.execute_trusted(&mut BuildCache::default())
+    let mut outputs = BuildGraph::from_json(&json, DRV, builds, inputs)?
+        .execute_trusted(&mut BuildCache::default())?;
+    Ok(outputs.remove("out").unwrap())
 }
 
 #[test]
@@ -244,8 +249,11 @@ fn runtime_plans_do_not_depend_on_private_locations() {
             derivation,
         };
         let plan = StorePlan::from_runtime(&runtime, &root, &inputs).unwrap();
-        assert_eq!(plan.store_path(), OUT);
-        let output = plan.output_path();
+        assert_eq!(
+            plan.store_paths(),
+            BTreeMap::from([("out".into(), OUT.into())])
+        );
+        let output = plan.output_paths().remove("out").unwrap();
         assert!(output.starts_with(&root) && output.ends_with(&OUT[11..]));
         // Planning reserves nothing.
         assert_eq!(root.read_dir().unwrap().count(), 1);

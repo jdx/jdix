@@ -27,7 +27,7 @@ impl LocalFlake {
     pub fn plan<R: Read>(
         &self,
         closure: &FlakeClosure,
-        output: &str,
+        output: Option<&str>,
         client: &Client,
         store: &Path,
         builds: &Path,
@@ -44,7 +44,7 @@ impl LocalFlake {
     pub fn plan_with_fixed_nars<R: Read>(
         &self,
         closure: &FlakeClosure,
-        output: &str,
+        output: Option<&str>,
         client: &Client,
         directories: (&Path, &Path),
         fixed_nars: &FixedOutputNars<'_>,
@@ -68,7 +68,7 @@ impl LocalFlake {
     pub fn plan_with_public_go_proxy<R: Read>(
         &self,
         closure: &FlakeClosure,
-        output: &str,
+        output: Option<&str>,
         client: &Client,
         directories: (&Path, &Path),
         proxy: &PublicGoProxy,

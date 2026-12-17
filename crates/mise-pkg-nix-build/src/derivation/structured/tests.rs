@@ -6,6 +6,10 @@ const OUT: &str = "cccccccccccccccccccccccccccccccc-out";
 const DEP: &str = "/nix/store/dddddddddddddddddddddddddddddddd-dep";
 const DEP2: &str = "/nix/store/ffffffffffffffffffffffffffffffff-dep2";
 
+fn outs() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([("out", OUT)])
+}
+
 fn map(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
@@ -27,11 +31,29 @@ fn files_match_nix() {
             include_str!("floats.attrs.json"),
             include_str!("floats.attrs.sh"),
         ),
+        // `outputs = [ "out" "dev" ]` with `outputChecks` for both.
+        (
+            include_str!("multi.attrs.json"),
+            include_str!("multi.attrs.sh"),
+        ),
     ] {
         let mut attrs = map(serde_json::from_str(json).unwrap());
-        let out = attrs["outputs"]["out"].as_str().unwrap()[STORE.len()..].to_owned();
-        attrs.insert("outputs".into(), json!(["out"]));
-        let (written_json, written_sh) = files(&attrs, &out);
+        let outputs: BTreeMap<String, String> = attrs["outputs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, path)| {
+                (
+                    name.clone(),
+                    path.as_str().unwrap()[STORE.len()..].to_owned(),
+                )
+            })
+            .collect();
+        // The evaluator's list order, which the files do not keep.
+        let mut names: Vec<_> = outputs.keys().cloned().collect();
+        names.reverse();
+        attrs.insert("outputs".into(), json!(names));
+        let (written_json, written_sh) = files(&attrs, &outputs);
         assert_eq!(written_json, json);
         assert_eq!(written_sh, sh);
     }
@@ -102,7 +124,7 @@ const FIELDS: [(&str, &str); 3] = [
 
 #[test]
 fn validation_rejects_attributes_with_unsupported_effects() {
-    let check = |attrs: Value| validate(&map(attrs), &env(), FIELDS, OUT);
+    let check = |attrs: Value| validate(&map(attrs), &env(), FIELDS, &outs());
     for falsy in [
         json!({"requiredSystemFeatures": [], "passAsFile": null, "__darwinAllowLocalNetworking": false}),
         json!({"exportReferencesGraph": {}, "unsafeDiscardReferences": {}, "impureEnvVars": []}),
@@ -125,7 +147,10 @@ fn validation_rejects_attributes_with_unsupported_effects() {
         (json!({"outputHash": "sha256-x"}), true),
         (json!({"__noChroot": true}), true),
         (json!({"__impureHostDeps": ["/bin/sh"]}), true),
-        (json!({"outputs": ["out", "dev"]}), true),
+        // The declared outputs must be the derivation's.
+        (json!({"outputs": ["out", "dev"]}), false),
+        (json!({"outputs": ["out", "out"]}), false),
+        (json!({"outputs": "out"}), false),
         (
             json!({"outputChecks": {"out": {"maxClosureSize": 1}}}),
             true,
@@ -178,8 +203,67 @@ fn validation_rejects_attributes_with_unsupported_effects() {
     // Nix passes no environment variables but the output paths.
     let mut extra = env();
     extra.insert("FOO".into(), "bar".into());
-    assert!(validate(&Map::new(), &extra, FIELDS, OUT).is_err());
-    assert!(validate(&Map::new(), &BTreeMap::new(), FIELDS, OUT).is_err());
+    assert!(validate(&Map::new(), &extra, FIELDS, &outs()).is_err());
+    assert!(validate(&Map::new(), &BTreeMap::new(), FIELDS, &outs()).is_err());
+}
+
+const DEV: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-out-dev";
+
+#[test]
+fn several_outputs_are_declared_once_and_checked_by_name() {
+    let outputs = BTreeMap::from([("out", OUT), ("dev", DEV)]);
+    let mut env = env();
+    env.insert("dev".into(), format!("{STORE}{DEV}"));
+    let check = |attrs: Value| validate(&map(attrs), &env, FIELDS, &outputs);
+    check(json!({"outputs": ["out", "dev"]})).unwrap();
+    check(json!({"outputs": ["dev", "out"]})).unwrap();
+    for bad in [
+        json!({}),
+        json!({"outputs": ["out"]}),
+        json!({"outputs": ["out", "dev", "dev"]}),
+        json!({"outputs": ["out", "lib"]}),
+    ] {
+        assert!(matches!(check(bad.clone()), Err(Invalid(_))), "{bad}");
+    }
+    // Every output path, and nothing else, is in the environment.
+    let mut missing = env.clone();
+    missing.remove("dev");
+    assert!(
+        validate(
+            &map(json!({"outputs": ["out", "dev"]})),
+            &missing,
+            FIELDS,
+            &outputs
+        )
+        .is_err()
+    );
+
+    // An output name in a check stands for that output's path.
+    let attrs = map(json!({
+        "outputs": ["out", "dev"],
+        "outputChecks": {
+            "out": {"allowedReferences": []},
+            "dev": {"allowedReferences": ["out", "dev", DEP], "disallowedRequisites": ["dev"]},
+        },
+    }));
+    check(Value::Object(attrs.clone())).unwrap();
+    let checks = OutputChecks::parse(&attrs, &outputs).unwrap();
+    assert_eq!(checks.len(), 2);
+    let dev = &checks["dev"];
+    let paths = [OUT, DEV].map(|name| format!("{STORE}{name}"));
+    assert_eq!(
+        dev.allowed_references,
+        Some(BTreeSet::from([
+            paths[0].clone(),
+            paths[1].clone(),
+            DEP.to_owned()
+        ]))
+    );
+    assert_eq!(
+        dev.disallowed_requisites,
+        BTreeSet::from([paths[1].clone()])
+    );
+    assert_eq!(checks["out"].allowed_references, Some(BTreeSet::new()));
 }
 
 fn object(path: &str, references: &[&str]) -> LocalObject {
@@ -246,7 +330,10 @@ fn output_checks_match_nix() {
         (json!({"foo": 1}), vec![DEP], vec![]),
     ] {
         let attrs = map(json!({"outputChecks": {"out": checks}}));
-        let parsed = OutputChecks::parse(&attrs, OUT).unwrap().unwrap();
+        let parsed = OutputChecks::parse(&attrs, &outs())
+            .unwrap()
+            .remove("out")
+            .unwrap();
         let result = parsed.check(&output(&references), 0);
         match result {
             Ok(()) => assert!(rejected.is_empty(), "{checks} accepted"),
@@ -258,7 +345,10 @@ fn output_checks_match_nix() {
         }
     }
     let attrs = map(json!({"outputChecks": {"out": {"maxSize": 100}}}));
-    let parsed = OutputChecks::parse(&attrs, OUT).unwrap().unwrap();
+    let parsed = OutputChecks::parse(&attrs, &outs())
+        .unwrap()
+        .remove("out")
+        .unwrap();
     parsed.check(&output(&[]), 100).unwrap();
     assert!(matches!(
         parsed.check(&output(&[]), 101),
@@ -270,6 +360,10 @@ fn output_checks_match_nix() {
     ));
     // A Nix float with no fraction is the same limit.
     let float = map(json!({"outputChecks": {"out": {"maxSize": 100.0}}}));
-    assert_eq!(OutputChecks::parse(&float, OUT).unwrap().unwrap(), parsed);
-    assert_eq!(OutputChecks::parse(&Map::new(), OUT).unwrap(), None);
+    assert_eq!(OutputChecks::parse(&float, &outs()).unwrap()["out"], parsed);
+    assert!(
+        OutputChecks::parse(&Map::new(), &outs())
+            .unwrap()
+            .is_empty()
+    );
 }

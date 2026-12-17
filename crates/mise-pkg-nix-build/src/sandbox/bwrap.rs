@@ -352,12 +352,12 @@ mod tests {
         StorePlan {
             id: "fixture".into(),
             directory: "/private/builds/fixture".into(),
-            output: "cccccccccccccccccccccccccccccccc-out".into(),
+            outputs: [("out".into(), "cccccccccccccccccccccccccccccccc-out".into())].into(),
             builder: format!("/nix/store/{name}/bin/sh"),
             args: vec!["-c".into(), "two words".into()],
             env: [("LD_PRELOAD".to_owned(), "inside".to_owned())].into(),
             build_files: Vec::new(),
-            checks: None,
+            checks: Default::default(),
             closure: [(
                 name.to_owned(),
                 crate::LocalObject {
@@ -369,6 +369,8 @@ mod tests {
             )]
             .into(),
             sandbox_paths: vec![("/bin/sh".into(), "/private/objects/tool/bin/sh".into())],
+            kept: Default::default(),
+            kept_closure: Default::default(),
         }
     }
 
