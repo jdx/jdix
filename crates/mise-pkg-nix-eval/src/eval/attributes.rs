@@ -126,6 +126,8 @@ impl<'a> Eval<'a> {
                 "concatMap" => Primitive::ConcatMap(None),
                 "mapAttrs" => Primitive::MapAttrs(None),
                 "removeAttrs" => Primitive::RemoveAttrs(None),
+                "baseNameOf" => Primitive::BaseNameOf,
+                "dirOf" => Primitive::DirOf,
                 "toString" => Primitive::ToString,
                 "foldl'" => Primitive::Fold,
                 "any" => Primitive::Any(None),

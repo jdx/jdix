@@ -26,6 +26,8 @@ pub(super) enum Primitive {
     ConcatMap(Option<Id>),
     MapAttrs(Option<Id>),
     RemoveAttrs(Option<Id>),
+    BaseNameOf,
+    DirOf,
     ToString,
     Derivation,
     Import,
@@ -188,6 +190,31 @@ impl<'a> Eval<'a> {
             }
             Primitive::ZipAttrsWith(Some(function)) => self.zip_attrs_with(function, arg, depth),
             Primitive::ListToAttrs => self.list_to_attrs(arg, depth),
+            Primitive::BaseNameOf | Primitive::DirOf => {
+                let value = self.force(arg, depth)?;
+                let mut text = String::new();
+                self.stringify(
+                    value,
+                    &mut text,
+                    &mut Vec::new(),
+                    depth + 1,
+                    Coercion::StringOnly,
+                )?;
+                // Nix splits on literal slashes on every host. Only baseNameOf
+                // drops one trailing slash. Neither operation normalizes paths.
+                self.charge(text.len() + 1)?;
+                let part = if matches!(op, Primitive::BaseNameOf) {
+                    let trimmed = text.strip_suffix('/').unwrap_or(&text);
+                    trimmed.rsplit_once('/').map_or(trimmed, |(_, name)| name)
+                } else {
+                    match text.rsplit_once('/') {
+                        None => ".",
+                        Some(("", _)) => "/",
+                        Some((parent, _)) => parent,
+                    }
+                };
+                Ok(Head::String(part.into()))
+            }
             Primitive::ToString => {
                 let value = self.force(arg, depth)?;
                 let mut output = String::new();

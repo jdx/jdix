@@ -230,6 +230,10 @@ impl<'a> Eval<'a> {
         };
         let globals = BTreeMap::from([
             ("abort", Thunk::Done(Head::Primitive(Primitive::Abort))),
+            (
+                "baseNameOf",
+                Thunk::Done(Head::Primitive(Primitive::BaseNameOf)),
+            ),
             ("builtins", Thunk::Done(Head::Builtins)),
             (
                 "derivation",
@@ -239,6 +243,7 @@ impl<'a> Eval<'a> {
                     Thunk::Unsupported("built-in")
                 },
             ),
+            ("dirOf", Thunk::Done(Head::Primitive(Primitive::DirOf))),
             ("false", Thunk::Done(Head::Bool(false))),
             (
                 "fromTOML",
