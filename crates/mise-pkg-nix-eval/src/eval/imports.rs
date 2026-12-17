@@ -31,7 +31,7 @@ impl<'a> Eval<'a> {
         self.force(id, depth + 1)
     }
 
-    fn module(&mut self, tree: TreeId, path: &str) -> Result<Id> {
+    pub(super) fn module(&mut self, tree: TreeId, path: &str) -> Result<Id> {
         self.charge(128 + path.len())?;
         let imports = self.imports.as_mut().ok_or(Error::Unsupported("import"))?;
         let (name, expr) = imports.bundle.load(tree, path)?;

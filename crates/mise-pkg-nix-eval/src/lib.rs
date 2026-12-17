@@ -39,14 +39,16 @@
 //! Nested comparisons treat lexical variable aliases as shared values. Nix
 //! can give forward references distinct identities during recursive binding.
 //!
-//! Only [plan_locked_package_bundle] supports imports, using relative literals
-//! and caller-supplied sources. Single-source evaluation and [plan_locked_package]
-//! reject paths. No API consults host state or performs store operations.
+//! [plan_locked_package_bundle] and [plan_locked_package_graph] support
+//! imports using relative literals and caller-supplied sources. Single-source
+//! evaluation and [plan_locked_package] reject paths. No API consults host
+//! state or performs store operations.
 //!
 //! Sources are limited to 1 MiB and 131,072 tokens. Parsing, evaluation and
 //! conversion enforce nesting limits. Evaluation charges work per invocation,
-//! including list expansion and string copies. Exceeding a limit returns
-//! [Error::Limit]. These checks do not enforce a deadline or process isolation.
+//! including list expansion and string copies. Evaluation limits return
+//! [Error::Limit]. The graph planner wraps declaration and admission failures
+//! in [Error::Inputs]. These checks do not enforce a deadline or isolation.
 //!
 //! Semantics follow the published Nix language reference on
 //! [syntax](https://nix.dev/manual/nix/2.35/language/syntax.html),
@@ -61,7 +63,9 @@ mod parse;
 mod plan;
 
 pub use locked_inputs::FlakeInput;
-pub use plan::{PackagePlan, plan_locked_package, plan_locked_package_bundle};
+pub use plan::{
+    PackagePlan, plan_locked_package, plan_locked_package_bundle, plan_locked_package_graph,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -92,6 +96,7 @@ pub enum Error {
     Type(&'static str),
     Index(i64),
     InvalidLock,
+    Inputs(Box<locked_inputs::Error>),
     InvalidSourcePath,
     MissingSource(String),
     InvalidPackage(&'static str),
@@ -115,6 +120,7 @@ impl fmt::Display for Error {
             Self::Index(n) => write!(f, "list index {n} out of bounds"),
             Self::InvalidSourcePath => f.write_str("invalid virtual source path"),
             Self::MissingSource(path) => write!(f, "missing source file {path:?}"),
+            Self::Inputs(error) => write!(f, "checking flake inputs: {error}"),
             Self::InvalidLock => {
                 f.write_str("expected a version 7 flake lock with only the root node")
             }
@@ -128,7 +134,14 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inputs(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 type Result<T> = std::result::Result<T, Error>;
 
