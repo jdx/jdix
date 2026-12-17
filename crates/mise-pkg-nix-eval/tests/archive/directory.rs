@@ -53,6 +53,58 @@ fn list_direct_children_without_reading_contents_or_following_child_links() {
 }
 
 #[test]
+fn file_types_inspect_the_final_entry_in_verified_archives() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    // Nix 2.36.0, pure path flake. Even a dangling or looping link
+    // has a type, while a link to an ancestor directory is rejected.
+    let expr = r#"
+        let inspect = builtins.readFileType;
+            root = "${./.}";
+        in inspect ./. == "directory"
+          && inspect { outPath = root; } == "directory"
+          && inspect "${root}/lib/version" == "regular"
+          && inspect ./bad == "regular"
+          && __readFileType ./empty == "directory"
+          && inspect ./alias == "symlink"
+          && inspect ./escape == "symlink"
+          && inspect ./loop == "symlink"
+          && inspect ./dangling == "symlink"
+          && !builtins.hasContext (inspect "${root}/lib")
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::Bool(true))
+    );
+    for path in [
+        "./modules/version",
+        "./loop/x",
+        "./bad/x",
+        "./escape/x",
+        "./absent",
+    ] {
+        let expr = format!("builtins.readFileType {path}");
+        assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn file_types_never_consult_the_host_or_reconstructed_contexts() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    for value in [
+        r#""/etc/passwd""#,
+        "builtins.unsafeDiscardStringContext root",
+        "builtins.appendContext (toString ./.) (builtins.getContext root)",
+        r#""${root}/../other""#,
+        r#"{ outPath = root; __toString = _: root; }"#,
+    ] {
+        let expr = format!(r#"let root = "${{./.}}"; in builtins.readFileType ({value})"#);
+        assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{value}");
+    }
+}
+
+#[test]
 fn existence_checks_only_follow_confined_intermediate_links() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
@@ -96,6 +148,8 @@ fn queries_do_not_upgrade_strings_or_absolute_paths_to_file_authority() {
     let source = LargeSource::verify(&nar, PIN).unwrap();
     for op in [
         "builtins.readDir",
+        "builtins.readFileType",
+        "__readFileType",
         "builtins.pathExists",
         "__readDir",
         "__pathExists",

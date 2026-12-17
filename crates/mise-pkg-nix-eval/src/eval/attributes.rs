@@ -201,6 +201,8 @@ impl<'a> Eval<'a> {
                 "unsafeGetAttrPos" if self.archive_mode() => Primitive::UnsafeGetAttrPos(None),
                 #[cfg(feature = "verified-sources")]
                 "readDir" if self.archive_mode() => Primitive::ReadDir,
+                #[cfg(feature = "verified-sources")]
+                "readFileType" if self.archive_mode() => Primitive::ReadFileType,
                 "readFile" if self.imports.is_some() => Primitive::ReadFile,
                 "import" if self.imports.is_some() => Primitive::Import,
                 "derivation" if self.derivations => Primitive::Derivation,
