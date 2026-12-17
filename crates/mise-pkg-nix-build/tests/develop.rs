@@ -29,6 +29,8 @@ fn fixture(dir: &Path) -> (FlakeClosure, Vec<LocalObject>) {
             args = [ "-c" "exit 99" ];
             nativeBuildInputs = [ tool ];
             shellHook = "echo should-not-run; exit 42";
+            INSTALL_PREFIX = builtins.placeholder "out";
+            BIN_DIR = "${builtins.placeholder "out"}/bin";
             MESSAGE = "literal $(exit 77)";
           };
         };
@@ -172,6 +174,8 @@ fn runs_only_setup_and_the_explicit_command_in_a_fresh_sandbox() {
         &setup,
         r#"
 test -z "${shellHook+x}"
+test "$INSTALL_PREFIX" = "$out"
+test "$BIN_DIR" = "$out/bin"
 test -z "${MISE_PKG_TEST_STATIC_SH+x}"
 test ! -e "$HOME"
 test ! -e /usr/bin

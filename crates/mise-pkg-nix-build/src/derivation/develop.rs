@@ -113,9 +113,15 @@ impl DevShellPlan {
             SETUP.into(),
             "mise-develop".into(),
         ];
-        for (key, value) in [("IN_NIX_SHELL", "pure"), ("out", "/build/out")] {
-            plan.env.insert(key.into(), value.into());
+        // StorePlan already resolved output placeholders. Redirect those
+        // references along with out to the command's private build tree.
+        let output = format!("{STORE}{out}");
+        for value in plan.env.values_mut() {
+            if value.contains(&output) {
+                *value = value.replace(&output, "/build/out");
+            }
         }
+        plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
         Ok(Self { plan, hook })
     }
 
