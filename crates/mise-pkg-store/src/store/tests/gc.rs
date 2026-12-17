@@ -244,3 +244,82 @@ fn corrupt_or_redirected_receipts_fail_closed() {
     assert!(Registry::open(&store).is_err());
     assert!(registry.plan(&evidence, 1, 0).is_err());
 }
+
+#[test]
+fn a_durable_root_binds_the_signed_edges_even_when_nar_bytes_match() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let original = fixture().install(&store).unwrap().remove(0).object;
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let changed = identity(&Cache::signed(ROOT, ROOT, &bytes, &bytes));
+    assert_eq!(changed.nar_hash, original.nar_hash);
+    assert_ne!(changed.references, original.references);
+    registry.pin(&original).unwrap();
+    assert!(registry.pin(&changed).is_err());
+    let entries = [Entry {
+        object: &changed,
+        unreferenced_since: None,
+    }];
+    assert!(registry.plan(&inventory(&entries), 0, 0).is_err());
+    let entries = [Entry {
+        object: &original,
+        unreferenced_since: None,
+    }];
+    let lease = registry.lease(&changed).unwrap();
+    assert!(registry.plan(&inventory(&entries), 0, 0).is_err());
+    assert!(lease.record_receipt().is_err());
+    drop(lease);
+    assert!(!registry.plan(&inventory(&entries), 0, 0).unwrap().objects[0].is_candidate());
+}
+
+#[test]
+fn conflicting_pin_and_receipt_have_exactly_one_durable_winner() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let pin = fixture();
+    let bytes = nar(&["(", "type", "regular", "contents", "edit", ")"]);
+    let receipt = Cache::new(&bytes, &bytes);
+    let first = identity(&pin);
+    let second = identity(&receipt);
+    assert_ne!(first.nar_hash, second.nar_hash);
+    let lease = registry.lease(&second).unwrap();
+    let barrier = Barrier::new(2);
+    let (pinned, recorded) = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            barrier.wait();
+            registry.pin(&first)
+        });
+        barrier.wait();
+        let recorded = lease.record_receipt();
+        (writer.join().unwrap(), recorded)
+    });
+    drop(lease);
+    let (winner, loser) = match (pinned, recorded) {
+        (Ok(()), Err(error)) => (pin, error),
+        (Err(error), Ok(())) => (receipt, error),
+        result => panic!("unexpected registration results: {result:?}"),
+    };
+    assert_eq!(loser.kind(), io::ErrorKind::InvalidData);
+    let object = winner.install(&store).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let plan = Registry::open(&store)
+        .unwrap()
+        .plan(&inventory(&entries), 1, 0)
+        .unwrap();
+    assert_eq!(plan.objects[0].reasons.len(), 1);
+    for entry in fs::read_dir(store.join(".mise-pkg-roots-v1")).unwrap() {
+        let entry = entry.unwrap();
+        assert!(
+            !entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".pending-")
+        );
+        assert_eq!(entry.metadata().unwrap().nlink(), 1);
+    }
+}

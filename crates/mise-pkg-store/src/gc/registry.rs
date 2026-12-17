@@ -1,6 +1,7 @@
 use super::{Error, Graph, Inventory, Object, Plan, Root, RootKind, decide, validate};
 use crate::{metadata, store};
-use rustix::fs::{Mode, OFlags, fsync, open};
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, fsync, open, renameat_with};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -21,6 +22,8 @@ fn invalid(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::E
 /// store. Use a stable path under trusted parents and cooperating writers.
 /// There is no root retirement or object removal. The registry does not
 /// discover old installations or track use after a cache install returns.
+/// A durable root commits to the signed metadata of the root object. Callers
+/// still authenticate the full transitive inventory for every snapshot.
 pub struct Registry {
     store: PathBuf,
 }
@@ -88,8 +91,26 @@ impl Registry {
         activity.lock_shared()?;
         let directory = self.store.join(DIRECTORY);
         let dir = store::open_private(&directory)?;
-        let record = encode(kind, &object.store_path, &object.nar_hash)?;
-        let path = directory.join(key(&record));
+        let (name, record) = encode(kind, object)?;
+        let path = directory.join(name);
+        // Durable roles share a cache key. Serialize the check of the other
+        // role and publication so conflicting concurrent writers cannot both
+        // commit. A lease, in contrast, may expire without a durable root.
+        let other = match kind {
+            RootKind::Receipt => Some(RootKind::Pin),
+            RootKind::Pin => Some(RootKind::Receipt),
+            RootKind::Lease => None,
+        };
+        if let Some(other) = other {
+            dir.lock()?;
+            let (name, expected) = encode(other, object)?;
+            match read_record(&directory.join(name)) {
+                Ok((_, text)) if text == expected => {}
+                Ok(_) => return Err(invalid("conflicting durable root")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         let mut pending = tempfile::Builder::new()
             .prefix(PENDING)
             .rand_bytes(RANDOM_LEN)
@@ -97,16 +118,21 @@ impl Registry {
         pending.write_all(record.as_bytes())?;
         pending.as_file().sync_all()?;
         // Never replace a record. Other processes may hold leases on its inode.
-        let file = match pending.persist_noclobber(&path) {
-            Ok(file) => file,
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+        // A link/unlink fallback could leave two names after a crash, which
+        // would violate the single-link check on every subsequent read.
+        let file = match renameat_with(CWD, pending.path(), CWD, &path, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+                pending.disable_cleanup(true);
+                pending.into_file()
+            }
+            Err(Errno::EXIST) => {
                 let (file, existing) = read_record(&path)?;
                 if existing != record {
                     return Err(invalid("conflicting root record"));
                 }
                 file
             }
-            Err(e) => return Err(e.error),
+            Err(e) => return Err(e.into()),
         };
         file.lock_shared()?;
         fsync(&dir)?;
@@ -167,7 +193,7 @@ impl Registry {
                 .is_some_and(|suffix| {
                     suffix.len() == RANDOM_LEN && suffix.iter().all(u8::is_ascii_alphanumeric)
                 });
-            if !pending && (bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit)) {
+            if !entry.file_type()?.is_file() {
                 return Err(invalid("unexpected root registry entry"));
             }
             let (file, record) = read_record(&entry.path())?;
@@ -184,11 +210,10 @@ impl Registry {
                 _ => return Err(invalid("unknown root kind")),
             };
             let path = fields.next().unwrap_or_default();
-            let hash = fields.next().unwrap_or_default();
-            if encode(kind, path, hash)? != record || name != key(&record).as_str() {
-                return Err(invalid("invalid root record"));
-            }
             if kind == RootKind::Lease {
+                if name != lease_name(&record).as_str() {
+                    return Err(invalid("invalid lease record"));
+                }
                 match file.try_lock() {
                     Ok(()) => continue,
                     Err(fs::TryLockError::WouldBlock) => {}
@@ -199,8 +224,9 @@ impl Registry {
                 .get(path)
                 .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
                 .object;
-            if object.nar_hash != hash {
-                return Err(invalid(Error::RootMismatch(path.to_owned())));
+            let (expected_name, expected) = encode(kind, object)?;
+            if name != expected_name.as_str() || record != expected {
+                return Err(invalid("registered root disagrees with signed metadata"));
             }
             roots.push(Root {
                 kind,
@@ -212,22 +238,43 @@ impl Registry {
     }
 }
 
-fn encode(kind: RootKind, path: &str, hash: &str) -> io::Result<String> {
-    if metadata::path_hash(path).is_none()
-        || !hash.strip_prefix("sha256:").is_some_and(metadata::digest)
+fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
+    let path = &object.store_path;
+    let hash = &object.nar_hash;
+    let key = metadata::path_hash(path).ok_or_else(|| invalid("invalid root path"))?;
+    if !hash.strip_prefix("sha256:").is_some_and(metadata::digest)
+        || !(1..=1 << 30).contains(&object.nar_size)
+        || object.references.windows(2).any(|pair| pair[0] >= pair[1])
     {
-        return Err(invalid("invalid root identity"));
+        return Err(invalid("invalid root metadata"));
+    }
+
+    // NAR bytes alone do not commit to declared references. Bind the signed
+    // size and ordered reference list too, without storing unbounded lists.
+    let mut digest = Sha256::new_with_prefix(object.nar_size.to_be_bytes());
+    for reference in &object.references {
+        if metadata::path_hash(reference).is_none() {
+            return Err(invalid("invalid root reference"));
+        }
+        digest.update(reference.as_bytes());
+        digest.update([0]);
     }
     let tag = match kind {
         RootKind::Receipt => "receipt",
         RootKind::Pin => "pin",
         RootKind::Lease => "lease",
     };
-    Ok(format!("{tag}\n{path}\n{hash}\n"))
+    let record = format!("{tag}\n{path}\n{hash}\n{:x}\n", digest.finalize());
+    let name = if kind == RootKind::Lease {
+        lease_name(&record)
+    } else {
+        format!("{tag}-{key}")
+    };
+    Ok((name, record))
 }
 
-fn key(record: &str) -> String {
-    format!("{:x}", Sha256::digest(record.as_bytes()))
+fn lease_name(record: &str) -> String {
+    format!("lease-{:x}", Sha256::digest(record.as_bytes()))
 }
 
 fn read_record(path: &Path) -> io::Result<(File, String)> {
