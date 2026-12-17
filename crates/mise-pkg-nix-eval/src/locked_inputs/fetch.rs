@@ -19,6 +19,22 @@ pub enum Location {
     },
     /// An HTTPS tarball URL, exactly as locked.
     Tarball { url: String },
+    /// A full commit of a Git repository served over smart HTTP(S).
+    Git {
+        /// The repository URL exactly as locked: HTTPS with a host, and no
+        /// credentials, query or fragment.
+        url: String,
+        rev: String,
+        /// Whether the lock was made from a shallow clone. Nix then records
+        /// no `revCount`.
+        shallow: bool,
+        /// The commit's committer time, if locked. Check it against the
+        /// fetched commit.
+        last_modified: Option<u64>,
+        /// The number of commits reachable from `rev`, including itself, if
+        /// locked. Never present for a shallow input.
+        rev_count: Option<u64>,
+    },
 }
 
 /// The download location and expected NAR hash of one locked node.
@@ -32,12 +48,16 @@ pub struct FetchPin {
 
 /// List the fetchable pin of every non-root node in a v7 lock, keyed by node
 /// label. Unlike [super::resolve], this accepts `github` and `gitlab` nodes on
-/// any host and `tarball` nodes with an HTTPS URL. Every other input type,
-/// such as `git`, `path`, `indirect` or `mercurial`, fails with
-/// [Error::UnsupportedType]. It does not resolve or check edges.
+/// any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
+/// URL. Every other input type, such as `path`, `indirect` or `mercurial`,
+/// fails with [Error::UnsupportedType]. It does not resolve or check edges.
 ///
 /// The same size and label limits apply as for [super::resolve]. Fetcher
-/// attributes that could change the unpacked tree are rejected.
+/// attributes that could change the unpacked tree are rejected. A `git` node
+/// needs a full `rev`. Its `ref` and `allRefs` are descriptive. Enabled
+/// `submodules`, `lfs` or `exportIgnore`, commit signature checks and
+/// non-HTTPS or credential-bearing URLs fail with
+/// [Error::UnsupportedFeature].
 ///
 /// ```
 /// use mise_pkg_nix_eval::locked_inputs::{fetch_pins, Location};
@@ -68,6 +88,7 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     let allowed: &[&str] = match kind {
         "github" | "gitlab" => &["host", "owner", "repo", "rev"],
         "tarball" => &["url", "rev"],
+        "git" => return parse_git(id, attrs),
         _ => return Err(at_node(id, Error::UnsupportedType(kind.into()))),
     };
     // Descriptive fields never change the downloaded tree. Anything else,
@@ -148,6 +169,80 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     };
     Ok(FetchPin {
         location,
+        nar_hash: nar_hash.into(),
+    })
+}
+
+fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error> {
+    let invalid = || Error::InvalidSource(id.into());
+    let unsupported = |feature| Error::UnsupportedFeature {
+        node: id.into(),
+        feature,
+    };
+    let flag = |key: &str| match attrs.get(key) {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(invalid),
+    };
+    for key in attrs.keys() {
+        match key.as_str() {
+            "type" | "url" | "rev" | "ref" | "narHash" | "dir" | "lastModified" | "revCount"
+            | "shallow" | "allRefs" | "submodules" | "lfs" | "exportIgnore" => {}
+            "verifyCommit" | "keytype" | "publicKey" | "publicKeys" => {
+                return Err(unsupported("git commit signature verification"));
+            }
+            _ => return Err(Error::UnsupportedSource(id.into())),
+        }
+    }
+    if !attrs.contains_key("rev") || !attrs.contains_key("narHash") {
+        return Err(Error::Unlocked(id.into()));
+    }
+    let text = |key| attrs.get(key).and_then(|v| v.as_str()).ok_or_else(invalid);
+    let number = |key| {
+        attrs
+            .get(key)
+            .map(|v| v.as_u64().ok_or_else(invalid))
+            .transpose()
+    };
+    let url = text("url")?;
+    let rev = text("rev")?;
+    let nar_hash = text("narHash")?;
+    let shallow = flag("shallow")?;
+    let last_modified = number("lastModified")?;
+    let rev_count = number("revCount")?;
+    flag("allRefs")?;
+    if !super::source::revision(rev)
+        || !sha256_sri(nar_hash)
+        || attrs.get("ref").is_some_and(|r| !r.is_string())
+        || attrs
+            .get("dir")
+            .is_some_and(|dir| !dir.as_str().is_some_and(|d| d.split('/').all(component)))
+        // Nix rejects a shallow fetch whose result lacks a locked revCount.
+        || (shallow && rev_count.is_some())
+    {
+        return Err(invalid());
+    }
+    if flag("submodules")? {
+        return Err(unsupported("git submodules"));
+    }
+    if flag("lfs")? {
+        return Err(unsupported("git LFS"));
+    }
+    if flag("exportIgnore")? {
+        return Err(unsupported("git export-ignore filtering"));
+    }
+    if !https_url(url) || url.contains('?') {
+        return Err(unsupported(
+            "git URL must be HTTPS without credentials, query or fragment",
+        ));
+    }
+    Ok(FetchPin {
+        location: Location::Git {
+            url: url.into(),
+            rev: rev.into(),
+            shallow,
+            last_modified,
+            rev_count,
+        },
         nar_hash: nar_hash.into(),
     })
 }

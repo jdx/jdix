@@ -63,7 +63,13 @@ pub enum Error {
     },
     Unlocked(String),
     UnsupportedSource(String),
-    /// A node type that cannot be fetched, such as `git` or `path`.
+    /// A locked option or URL that would change the fetched tree in a way
+    /// this crate cannot reproduce, such as git `submodules = true`.
+    UnsupportedFeature {
+        node: String,
+        feature: &'static str,
+    },
+    /// A node type that cannot be fetched, such as `path` or `mercurial`.
     UnsupportedType(String),
     InvalidSource(String),
     Cycle,
@@ -96,6 +102,9 @@ impl fmt::Display for Error {
             }
             Self::Unlocked(id) => write!(f, "missing source pin on node {id:?}"),
             Self::UnsupportedSource(id) => write!(f, "unsupported locked source on node {id:?}"),
+            Self::UnsupportedFeature { node, feature } => {
+                write!(f, "unsupported locked source on node {node:?}: {feature}")
+            }
             Self::UnsupportedType(kind) => write!(f, "unsupported input type {kind:?}"),
             Self::InvalidSource(id) => write!(f, "invalid locked source on node {id:?}"),
             Self::Cycle => f.write_str("cyclic flake inputs or follows"),
