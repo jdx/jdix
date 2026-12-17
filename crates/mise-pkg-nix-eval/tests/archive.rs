@@ -17,6 +17,8 @@ mod input;
 mod interpolation;
 #[path = "archive/lexical.rs"]
 mod lexical;
+#[path = "archive/lexical_reads.rs"]
+mod lexical_reads;
 #[path = "archive/path.rs"]
 mod path;
 #[path = "archive/path_interpolation.rs"]

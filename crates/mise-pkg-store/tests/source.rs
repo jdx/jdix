@@ -1,3 +1,6 @@
+#[path = "source/copied_directory.rs"]
+mod copied_directory;
+
 use base64::prelude::*;
 use mise_pkg_store::source::{Entry, LargeSource, VerifiedSource};
 use sha2::{Digest, Sha256};

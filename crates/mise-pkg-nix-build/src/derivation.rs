@@ -262,8 +262,8 @@ impl Derivation {
             .ok_or_else(|| Unsupported("expected one output named out".into()))
     }
 
-    /// Relocated builds and development commands do not stage attribute
-    /// files, and build only the single output `out`.
+    /// Relocated builds and macOS development commands do not stage
+    /// attribute files, and build only the single output `out`.
     fn validate_without_build_files(&self, name: &str) -> Result<&str, BuildError> {
         self.validate(name)?;
         let out = self.single_out()?;

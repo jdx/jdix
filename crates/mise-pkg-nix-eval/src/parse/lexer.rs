@@ -147,13 +147,7 @@ pub(super) fn tokenize<'a>(
                 }
                 len
             }
-            b'0'..=b'9' => {
-                let n = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-                if matches!(bytes.get(n), Some(b'.' | b'e' | b'E')) {
-                    return Err(Error::Unsupported("floating-point numbers"));
-                }
-                n
-            }
+            _ if super::number::starts(bytes) => super::number::token_len(bytes),
             b'$' if !rest.starts_with("${") => return Err(Error::Unsupported("bare dollar")),
             b'{' | b'$' => {
                 if let Some((_, level)) = interpolations.last_mut() {

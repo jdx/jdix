@@ -148,6 +148,7 @@ fn visit<'a>(
         }
         Expr::CurrentPosition(_)
         | Expr::Int(_)
+        | Expr::Float(_)
         | Expr::String(_)
         | Expr::Path(_)
         | Expr::FilesystemRoot

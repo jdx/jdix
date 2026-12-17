@@ -472,6 +472,45 @@ impl BuildGraph {
             .collect())
     }
 
+    // Only the authenticated receipt reader can reach this path. Recompute
+    // each recipe with the same graph walk, with no executor or fetcher.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replay(&self, records: &[crate::LocalBuild]) -> Result<StoreOutputs, BuildError> {
+        if self.nodes.len() != records.len()
+            || self.nodes.iter().zip(records).any(|(node, record)| {
+                !matches!(node.recipe, Recipe::Build(_))
+                    || record.drv.strip_prefix(STORE) != Some(node.name.as_str())
+            })
+        {
+            return Err(Invalid("unexpected local build graph".into()));
+        }
+        let mut records = records.iter();
+        self.run(&mut BuildCache::default(), None, |plan| {
+            let record = records
+                .next()
+                .ok_or_else(|| Invalid("missing local build".into()))?;
+            // Each recorded build has exactly the one output it recorded.
+            if plan.recipe_id() != record.recipe_id
+                || plan.store_paths()
+                    != BTreeMap::from([(record.output.clone(), record.store_path.clone())])
+            {
+                return Err(Invalid("changed local recipe or output".into()));
+            }
+            private_dir(&plan.directory)?;
+            let built = plan.audit()?;
+            if built
+                .outputs
+                .get(&record.output)
+                .is_none_or(|output| output.object.nar_hash != record.nar_hash)
+            {
+                return Err(BuildError::Output(
+                    plan.output_paths()[&record.output].clone(),
+                ));
+            }
+            Ok(built)
+        })
+    }
+
     fn run(
         &self,
         cache: &mut BuildCache,

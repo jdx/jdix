@@ -157,7 +157,8 @@ impl<'a> Eval<'a> {
         for key in ["hash", "sha512", "sha1", "md5"] {
             if let Some(id) = self.lookup(&args, key)? {
                 let value = self.force(id, depth)?;
-                if !matches!(&value, Head::String(s) | Head::ContextString(s,_) if s.is_empty()) {
+                if !matches!(&value, Head::String(super::Plain { text: s, .. }) | Head::ContextString(s,_) if s.is_empty())
+                {
                     return Ok(if algorithm {
                         Head::String(if key == "hash" { "" } else { key }.into())
                     } else {

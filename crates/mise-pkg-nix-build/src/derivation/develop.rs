@@ -87,8 +87,10 @@ pub struct DevShellPlan {
 impl DevShellPlan {
     /// Plan without running anything. Supply the selected flake closure and
     /// authenticated, immutable store objects for its direct inputs and their
-    /// transitive references, including the stdenv shell. Extra objects are
-    /// not mounted. No shell output, package build or host Nix is needed.
+    /// transitive references, including the stdenv shell. On Linux ordinary
+    /// passAsFile values are staged in the command's private /build. The
+    /// shell hook and shell control variables cannot use file transport.
+    /// Extra objects are not mounted. No shell output, package build or host Nix is needed.
     pub fn new(closure: &FlakeClosure, objects: &[LocalObject]) -> Result<Self, BuildError> {
         let shell = crate::closure::dev_shell(closure)?;
         let name = closure
@@ -104,7 +106,13 @@ impl DevShellPlan {
                 "structured development shell attributes".into(),
             ));
         }
+        #[cfg(target_os = "macos")]
         let out = drv.validate_without_build_files(name)?;
+        #[cfg(target_os = "linux")]
+        let out = {
+            drv.validate(name)?;
+            drv.single_out()?
+        };
         if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
             return Err(Invalid(format!("inconsistent shell output {out}")));
         }
@@ -144,6 +152,13 @@ impl DevShellPlan {
             sandbox_paths: &sandbox_paths,
         };
         let mut plan = StorePlan::prepare(&drv, b"dev-shell", &context, &bindings)?;
+        // Never let passAsFile turn the withheld hook into a readable
+        // shellHookPath, or replace a required setup binding by a file.
+        for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
+            if drv.env.contains_key(key) && !plan.env.contains_key(key) {
+                return Err(Unsupported(format!("passAsFile for {key}")));
+            }
+        }
         if !bindings
             .values()
             .any(|path| Some(path) == plan.env.get("stdenv"))
@@ -161,7 +176,11 @@ impl DevShellPlan {
         #[cfg(target_os = "linux")]
         {
             let output = format!("{STORE}{out}");
-            for value in plan.env.values_mut() {
+            for value in plan
+                .env
+                .values_mut()
+                .chain(plan.build_files.iter_mut().map(|(_, text)| text))
+            {
                 if value.contains(&output) {
                     *value = value.replace(&output, "/build/out");
                 }

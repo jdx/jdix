@@ -8,6 +8,8 @@ mod develop;
 mod multi;
 #[path = "closure/program.rs"]
 mod program;
+#[path = "closure/replay.rs"]
+mod replay;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};

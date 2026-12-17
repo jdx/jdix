@@ -151,10 +151,12 @@ def package_hint(attr, package, paths):
     systems = [s for s in sorted(SYSTEMS) if s in meta.get("platforms", []) and s not in meta.get("badPlatforms", [])]
     require(systems, "no_target_platform")
     homepage = meta.get("homepage")
+    changelog = meta.get("changelog")
     position = meta.get("position")
     return dict(
         attr=attr, version=version, output=output, name=name, program=program,
         systems=systems, paths=sorted(matches),
         homepage=homepage if isinstance(homepage, str) and len(homepage) <= 2048 else None,
+        changelog=changelog if isinstance(changelog, str) and len(changelog) <= 2048 else None,
         position=position if isinstance(position, str) and len(position) <= 512 else None,
     )

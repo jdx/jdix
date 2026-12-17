@@ -11,6 +11,8 @@ use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[path = "flake_closure/copies.rs"]
+mod copies;
 #[path = "flake_closure/metadata.rs"]
 mod metadata;
 #[path = "flake_closure/tails.rs"]

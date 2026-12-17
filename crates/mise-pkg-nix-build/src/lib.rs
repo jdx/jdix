@@ -62,6 +62,8 @@ mod sandbox;
 mod sources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::SubstitutionReceipt;
+#[cfg(target_os = "linux")]
+pub use closure::{LocalBuildReceipt, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
 

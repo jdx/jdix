@@ -47,7 +47,13 @@ impl<'a> Eval<'a> {
         value: Head<'a>,
     ) -> Result<()> {
         let text = match value {
-            Head::String(text) => text,
+            Head::String(text) => {
+                #[cfg(feature = "verified-sources")]
+                if output.text.is_empty() {
+                    output.origin = text.origin;
+                }
+                text.text
+            }
             Head::ContextString(text, context) => {
                 self.merge_context(&mut output.context, &context)?;
                 text
@@ -62,7 +68,7 @@ impl<'a> Eval<'a> {
     pub(super) fn join(&mut self, separator: Id, list: Id, depth: usize) -> Result<Head<'a>> {
         let mut output = StringBuffer::default();
         let sep = match self.force(separator, depth)? {
-            Head::String(s) => s,
+            Head::String(s) => s.text,
             Head::ContextString(s, context) => {
                 self.merge_context(&mut output.context, &context)?;
                 s
@@ -122,7 +128,7 @@ impl<'a> Eval<'a> {
             depth + 1,
             Coercion::StringOnly,
         )?;
-        let StringBuffer { text, context } = text;
+        let StringBuffer { text, context, .. } = text;
         // Offsets count bytes. Negative lengths take the rest of the string.
         let start = usize::try_from(start).unwrap_or(usize::MAX).min(text.len());
         let count = usize::try_from(length)
@@ -214,7 +220,7 @@ impl<'a> Eval<'a> {
             #[cfg(feature = "verified-sources")]
             Head::Path(literal) if matches!(mode, Coercion::Explicit | Coercion::PathName) => {
                 // toString preserves the lexical suffix, even for a symlink
-                // or missing file. The string grants no import authority.
+                // or missing file. Plain text alone grants no import authority.
                 self.charge(literal.target_len() + 128)?;
                 let (tree, path) = literal.target();
                 let (_, root) = self
@@ -267,7 +273,11 @@ impl<'a> Eval<'a> {
                 output.text.push_str(&copied);
                 let deps = output.context.entry(copied.into()).or_default();
                 deps.path = true;
-                deps.archive_root_copy |= path.is_empty();
+                if path.is_empty() {
+                    deps.archive_copy = Some(super::context::ArchiveCopy::Root(tree));
+                } else if self.identities.records.is_some() {
+                    deps.archive_copy = Some(super::context::ArchiveCopy::Subpath(literal));
+                }
             }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),

@@ -652,7 +652,9 @@ impl Fixed {
                 if unpacked.top_level != 1 {
                     return Err(self.failed("fetchzip requires exactly one top-level entry"));
                 }
-                let tree = LargeSource::verify(&unpacked.nar, &sri)
+                let tree = unpacked
+                    .archive
+                    .index()
                     .map_err(|err| self.failed(&err.to_string()))?;
                 materialize(&tree, &path)?;
                 // Check what landed on disk, not only the archive.

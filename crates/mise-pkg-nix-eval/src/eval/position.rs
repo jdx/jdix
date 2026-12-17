@@ -66,7 +66,10 @@ impl<'a> Eval<'a> {
                 "column".into(),
                 self.push(Thunk::Done(Head::Int(pos.column.into()))),
             ),
-            ("file".into(), self.push(Thunk::Done(Head::String(file)))),
+            (
+                "file".into(),
+                self.push(Thunk::Done(Head::String(file.into()))),
+            ),
             (
                 "line".into(),
                 self.push(Thunk::Done(Head::Int(pos.line.into()))),

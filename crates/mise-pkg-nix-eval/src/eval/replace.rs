@@ -76,7 +76,7 @@ impl<'a> Eval<'a> {
         context: Option<&mut Context>,
     ) -> Result<Rc<str>> {
         match self.force(id, depth)? {
-            Head::String(text) => Ok(text),
+            Head::String(text) => Ok(text.text),
             Head::ContextString(text, deps) => {
                 if let Some(context) = context {
                     self.merge_context(context, &deps)?;
