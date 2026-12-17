@@ -35,7 +35,8 @@ python3 -B -m catalog.discovery.collect batch "$capture" \
 
 Initialization can make up to six requests for the release page, the three
 files it checksums, the Hydra evaluation and the nixpkgs commit. The seed is
-recorded together after all six observations agree. `batch`
+recorded together after all six observations agree and the linked metadata
+decodes successfully. Node.js is required to decode the package metadata. `batch`
 accepts up to 20 distinct jobs and makes at most two Hydra requests per job.
 The job lookup is scoped to the release's exact Hydra evaluation.
 `--narinfos` limits new cache requests and defaults to 64, with an allowed
@@ -48,11 +49,12 @@ requests to that origin for the run.
 Each batch prints a result per requested job. `signed_closure` means the
 batch checked a complete signed cache closure. Budget exhaustion can leave
 partial evidence. Rerun with the same capture to reuse the verified
-observations and continue with a fresh request budget. Unfinished builds,
-invalid metadata and 404s remain available to retry. Ledger updates are atomic,
-so an interrupted write preserves prior entries.
+observations and continue with a fresh request budget. Newly fetched unfinished
+builds, invalid metadata and 404s remain available to retry. Ledger updates are
+atomic, so an interrupted write preserves prior entries.
 When collection reuses a capture with a saved 404, only a verified successful
-response replaces that entry.
+response replaces that entry. If a saved positive response fails verification,
+keep the archive and run `init` and `batch` in a fresh private capture directory.
 
 ## Capture layout
 

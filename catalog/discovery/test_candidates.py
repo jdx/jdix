@@ -157,6 +157,32 @@ class Replay(unittest.TestCase):
             collect.initialize(target, self.release)
         fetch.assert_not_called()
 
+    def test_collector_validates_release_payloads_before_recording(self):
+        original = candidates.Capture(self.capture / "inputs", required=True)
+        assets = {entry["url"]: (original.root / name).read_bytes() for name, entry in original.records.items()}
+        target = self.root / "new-capture"
+        target.mkdir()
+        ledger = target / "inputs" / "sources.jsonl"
+
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: assets[url]), patch(
+            "catalog.discovery.release.subprocess.check_output", return_value=encode(dict(version="unsupported"))
+        ):
+            with self.assertRaisesRegex(ValueError, "unsupported package metadata"):
+                collect.initialize(target, self.release)
+        self.assertFalse(ledger.exists())
+
+        paths = self.url + "/store-paths.xz"
+        bad = {**assets, paths: b"not an XZ file"}
+        bad[self.url] = assets[self.url].replace(digest(assets[paths]).encode(), digest(bad[paths]).encode())
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: bad[url]):
+            with self.assertRaisesRegex(ValueError, "invalid release store list"):
+                collect.initialize(target, self.release)
+        self.assertFalse(ledger.exists())
+
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: assets[url]):
+            collect.initialize(target, self.release)
+        self.assertEqual(len(candidates.Capture(target / "inputs", required=True).records), 6)
+
     def test_replays_signed_candidates_and_separates_approved_rows(self):
         self.narinfo(self.new, [self.dependency])
         dest = self.run_tree()

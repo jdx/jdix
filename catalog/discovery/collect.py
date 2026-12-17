@@ -231,6 +231,8 @@ def initialize(root, name):
             "commit.json", f"https://{GITHUB}/repos/NixOS/nixpkgs/git/commits/{revision}", 128 << 10,
             parse=lambda raw: commit_tree(decode(raw), revision),
         )
+        packages(blobs["packages.json.br"])
+        store_paths(blobs["store-paths.xz"])
     source = dict(release=url, evaluation=evaluation, revision=revision, tree=tree)
     print(json.dumps(source, sort_keys=True))
 

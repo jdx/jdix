@@ -107,12 +107,16 @@ def packages(blob):
     )
     document = decode(raw)
     require(document["version"] == "2", "unsupported package metadata")
+    require(isinstance(document["packages"], dict), "invalid release package map")
     return document["packages"]
 
 
 def store_paths(blob):
     decoder = lzma.LZMADecompressor(memlimit=128 << 20)
-    raw = decoder.decompress(blob, max_length=128 << 20)
+    try:
+        raw = decoder.decompress(blob, max_length=128 << 20)
+    except lzma.LZMAError as error:
+        raise ValueError("invalid release store list") from error
     require(decoder.eof and not decoder.unused_data, "invalid release store list")
     paths = defaultdict(set)
     for path in raw.decode("ascii").splitlines():
