@@ -180,3 +180,6 @@ fn limits_apply_before_hashing_and_across_repeated_bindings() {
 
 #[path = "sources/declarations.rs"]
 mod declarations;
+
+#[path = "sources/multisource.rs"]
+mod multisource;
