@@ -1,0 +1,204 @@
+//! Inspect a version 7 [flake lock](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake#lock-files)
+//! in memory. This accepts a bounded, acyclic subset. It never opens a file,
+//! contacts a forge, evaluates a flake or authenticates source bytes.
+//!
+//! A caller must independently authenticate the lock, match its inputs to the
+//! flake declarations and verify each source tree before using it. The existing
+//! package planners still require root-only locks.
+
+mod source;
+mod wire;
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+pub use source::{Forge, Source};
+
+/// Labels are local to this lock. Two edges to one label share a single node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Graph {
+    pub root: String,
+    pub nodes: BTreeMap<String, Node>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    /// Input name to node label, with all root-relative follows resolved.
+    pub inputs: BTreeMap<String, String>,
+    /// Only the root has no pinned source.
+    pub source: Option<Source>,
+    /// False for source-only inputs, which cannot have their own inputs.
+    pub flake: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    InvalidLock,
+    UnsupportedVersion(u64),
+    MissingNode(String),
+    MissingInput { node: String, input: String },
+    Unlocked(String),
+    UnsupportedSource(String),
+    InvalidSource(String),
+    Cycle,
+    Unreachable,
+    Limit,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLock => f.write_str("invalid flake lock structure"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported flake lock version {v}"),
+            Self::MissingNode(id) => write!(f, "missing flake lock node {id:?}"),
+            Self::MissingInput { node, input } => {
+                write!(f, "missing input {input:?} on node {node:?}")
+            }
+            Self::Unlocked(id) => write!(f, "missing source pin on node {id:?}"),
+            Self::UnsupportedSource(id) => write!(f, "unsupported locked source on node {id:?}"),
+            Self::InvalidSource(id) => write!(f, "invalid locked source on node {id:?}"),
+            Self::Cycle => f.write_str("cyclic flake inputs or follows"),
+            Self::Unreachable => f.write_str("unreachable flake lock nodes"),
+            Self::Limit => f.write_str("flake lock exceeds graph limits"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Resolve input names from the declared root of a v7 lock.
+///
+/// Accepts up to 256 KiB, 512 nodes, 4096 edges, 256 bytes per label or
+/// input name and 64 components per follows path. Only default-host GitHub
+/// and GitLab sources with a full revision and SHA-256 NAR pin are supported.
+/// The `original` reference is descriptive and never used for resolution.
+///
+/// ```
+/// use mise_pkg_nix_eval::locked_inputs::resolve;
+/// let graph = resolve(r#"{"version":7,"root":"top","nodes":{"top":{}}}"#).unwrap();
+/// assert!(graph.nodes[&graph.root].inputs.is_empty());
+/// ```
+pub fn resolve(lock: &str) -> Result<Graph, Error> {
+    let raw = wire::parse(lock)?;
+    let mut nodes = BTreeMap::new();
+    let mut resolved = BTreeMap::new();
+    for (id, node) in &raw.nodes {
+        let source = if id == &raw.root {
+            if node.locked.is_some() || node.original.is_some() || !node.flake {
+                return Err(Error::InvalidLock);
+            }
+            None
+        } else {
+            Some(Source::parse(id, node)?)
+        };
+        let mut inputs = BTreeMap::new();
+        for name in node.inputs.keys() {
+            let target = resolve_edge(&raw, (id, name), &mut resolved)?;
+            inputs.insert(name.clone(), target.to_owned());
+        }
+        nodes.insert(
+            id.clone(),
+            Node {
+                inputs,
+                source,
+                flake: node.flake,
+            },
+        );
+    }
+    let graph = Graph {
+        root: raw.root,
+        nodes,
+    };
+    graph.check_connected()?;
+    Ok(graph)
+}
+
+type Edge<'a> = (&'a str, &'a str);
+
+// A follows path restarts at the root, including when another path references
+// it. Keep suspended iterators on the heap. Each edge and each path component
+// is processed once, even for deeply chained or repeatedly shared paths.
+fn resolve_edge<'a>(
+    lock: &'a wire::Lock,
+    mut edge: Edge<'a>,
+    resolved: &mut BTreeMap<Edge<'a>, Option<&'a str>>,
+) -> Result<&'a str, Error> {
+    let mut pending = Vec::new();
+    loop {
+        let target = match resolved.get(&edge) {
+            Some(Some(id)) => *id,
+            Some(None) => return Err(Error::Cycle),
+            None => {
+                let (node, input) = edge;
+                let link =
+                    lock.nodes[node]
+                        .inputs
+                        .get(input)
+                        .ok_or_else(|| Error::MissingInput {
+                            node: node.into(),
+                            input: input.into(),
+                        })?;
+                match link {
+                    wire::Input::Direct(id) => {
+                        if !lock.nodes.contains_key(id) {
+                            return Err(Error::MissingNode(id.clone()));
+                        }
+                        resolved.insert(edge, Some(id));
+                        id.as_str()
+                    }
+                    wire::Input::Follows(path) => {
+                        resolved.insert(edge, None);
+                        pending.push((edge, path.iter()));
+                        &lock.root
+                    }
+                }
+            }
+        };
+        loop {
+            let Some((owner, mut path)) = pending.pop() else {
+                return Ok(target);
+            };
+            if let Some(next) = path.next() {
+                edge = (target, next);
+                pending.push((owner, path));
+                break;
+            }
+            resolved.insert(owner, Some(target));
+        }
+    }
+}
+
+impl Graph {
+    // Alias loops above are distinct from cycles in the resulting graph.
+    fn check_connected(&self) -> Result<(), Error> {
+        let mut incoming: BTreeMap<_, usize> = self.nodes.keys().map(|id| (id, 0)).collect();
+        for edge in self.nodes.values().flat_map(|node| node.inputs.values()) {
+            *incoming.get_mut(edge).unwrap() += 1;
+        }
+        let mut pending = Vec::new();
+        for (&id, &count) in &incoming {
+            if count == 0 {
+                if id != &self.root {
+                    return Err(Error::Unreachable);
+                }
+                pending.push(id);
+            }
+        }
+        let mut count = 0;
+        while let Some(id) = pending.pop() {
+            count += 1;
+            for target in self.nodes[id].inputs.values() {
+                let n = incoming.get_mut(target).unwrap();
+                *n -= 1;
+                if *n == 0 {
+                    pending.push(target);
+                }
+            }
+        }
+        if count != self.nodes.len() {
+            return Err(Error::Cycle);
+        }
+        Ok(())
+    }
+}

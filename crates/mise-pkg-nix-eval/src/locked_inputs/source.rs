@@ -1,0 +1,122 @@
+use super::{Error, wire};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Forge {
+    Github,
+    Gitlab,
+}
+
+/// A declared pin on the default forge host, never proof of source contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub forge: Forge,
+    /// GitLab subgroup separators stay percent-encoded as supplied by the lock.
+    pub owner: String,
+    pub repo: String,
+    pub rev: String,
+    /// Canonical SHA-256 SRI of the entire expected NAR, including when
+    /// `dir` selects a flake below the repository root.
+    pub nar_hash: String,
+    pub dir: Option<String>,
+    pub last_modified: Option<u64>,
+    pub rev_count: Option<u64>,
+}
+
+impl Source {
+    pub(super) fn parse(id: &str, node: &wire::Node) -> Result<Self, Error> {
+        let invalid = || Error::InvalidSource(id.into());
+        let unlocked = || Error::Unlocked(id.into());
+        let unsupported = || Error::UnsupportedSource(id.into());
+        let attrs = node.locked.as_ref().ok_or_else(unlocked)?;
+        let text = |key| attrs.get(key).and_then(|v| v.as_str()).ok_or_else(invalid);
+        let number = |key| {
+            attrs
+                .get(key)
+                .map(|v| v.as_u64().ok_or_else(invalid))
+                .transpose()
+        };
+        let forge = match text("type")? {
+            "github" => Forge::Github,
+            "gitlab" => Forge::Gitlab,
+            _ => return Err(unsupported()),
+        };
+        // Do not discard fetcher options that can change the source tree.
+        if attrs.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "type" | "owner" | "repo" | "rev" | "narHash" | "dir" | "lastModified" | "revCount"
+            )
+        }) {
+            return Err(unsupported());
+        }
+        if !attrs.contains_key("rev") || !attrs.contains_key("narHash") {
+            return Err(unlocked());
+        }
+        let owner = text("owner")?;
+        let repo = text("repo")?;
+        let rev = text("rev")?;
+        let nar_hash = text("narHash")?;
+        let dir = attrs.get("dir").map(|_| text("dir")).transpose()?;
+        let valid_owner = match forge {
+            Forge::Github => component(owner),
+            Forge::Gitlab => owner
+                .split("%2F")
+                .flat_map(|s| s.split("%2f"))
+                .all(component),
+        };
+        if !valid_owner
+            || !component(repo)
+            || rev.len() != 40
+            || !rev
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !sha256_sri(nar_hash)
+            || dir.is_some_and(|path| !path.split('/').all(component))
+        {
+            return Err(invalid());
+        }
+        // Original declarations may be indirect and never supply pin fields.
+        if node
+            .original
+            .as_ref()
+            .and_then(|a| a.get("type"))
+            .and_then(|v| v.as_str())
+            .is_none_or(str::is_empty)
+        {
+            return Err(Error::InvalidLock);
+        }
+        Ok(Self {
+            forge,
+            owner: owner.into(),
+            repo: repo.into(),
+            rev: rev.into(),
+            nar_hash: nar_hash.into(),
+            dir: dir.map(String::from),
+            last_modified: number("lastModified")?,
+            rev_count: number("revCount")?,
+        })
+    }
+}
+
+fn component(part: &str) -> bool {
+    !matches!(part, "" | "." | "..")
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
+fn sha256_sri(hash: &str) -> bool {
+    let Some(digest) = hash.strip_prefix("sha256-") else {
+        return false;
+    };
+    // 32 bytes encode as 42 full sextets, four bits and one padding byte.
+    // The final sextet must have its low two bits clear.
+    let bytes = digest.as_bytes();
+    bytes.len() == 44
+        && bytes[43] == b'='
+        && b"AEIMQUYcgkosw048".contains(&bytes[42])
+        && bytes[..42]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/".contains(b))
+}

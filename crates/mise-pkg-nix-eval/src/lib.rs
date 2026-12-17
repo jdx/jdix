@@ -56,6 +56,7 @@
 
 mod bundle;
 mod eval;
+pub mod locked_inputs;
 mod parse;
 mod plan;
 
