@@ -44,13 +44,6 @@ impl Target {
         }
     }
 
-    /// Whether `tag` is the exact bottle tag of some supported target, as a
-    /// saved [GroupLock] must name. Use it to tell a lock for another target
-    /// from a corrupt one.
-    pub fn is_supported_tag(tag: &str) -> bool {
-        tag == "x86_64_linux" || arm64_macos_major(tag).is_some()
-    }
-
     /// Acceptable bottle tags, most preferred first. Like Homebrew, macOS
     /// falls back to the newest bottle built for an older release. A target
     /// without a tag of its own accepts none, so installation agrees with
@@ -128,6 +121,15 @@ pub struct Index {
 
 /// The macOS major version an Apple silicon bottle tag was built for.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+/// The bottle tags a target with this exact tag accepts, or none for a tag
+/// no supported target has. Planning by tag needs no glibc version.
+fn tag_bottle_tags(tag: &str) -> Option<Vec<String>> {
+    if tag == "x86_64_linux" {
+        return Some(vec![tag.into()]);
+    }
+    arm64_macos_major(tag).map(|major| Target::MacOsArm64 { major }.bottle_tags())
+}
+
 fn arm64_macos_major(tag: &str) -> Option<u32> {
     let name = tag.strip_prefix("arm64_")?;
     metadata::MACOS_ARM64

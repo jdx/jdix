@@ -411,13 +411,19 @@ fn compatible(
                 .brew
                 .as_ref()
                 .ok_or(Error::MissingSource(Provider::Brew))?;
-            // A lock for another supported bottle tag is a different target.
-            // An unknown tag is a broken lock, and pins for this tag must
-            // still verify exactly.
-            if !brew::Target::is_supported_tag(&pins.tag) {
+            // Pins for this tag must verify exactly. A lock for another tag
+            // is a different target only if its bottles are the ones the
+            // index lists for that tag; otherwise it is a broken lock.
+            if source.target.tag().as_deref() == Some(pins.tag.as_str()) {
+                true
+            } else if pins
+                .agrees_with_index(source.index, requests)
+                .map_err(Error::Brew)?
+            {
+                false
+            } else {
                 return Err(Error::LockMismatch(Provider::Brew));
             }
-            source.target.tag().as_deref() == Some(pins.tag.as_str())
         }
         Pins::Conda(pins) => {
             let source = sources

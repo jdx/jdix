@@ -63,6 +63,32 @@ impl GroupLock {
         }
         Ok(plan)
     }
+
+    /// Whether this lock's bottles are exactly those the trusted index plans
+    /// for the requests on the lock's own tag, without fetching manifests.
+    /// Use it to tell a lock made for another target from a corrupt one.
+    /// False for an unknown tag, and also when the index has moved on since
+    /// locking. Matching here is no substitute for [GroupLock::verify].
+    pub fn agrees_with_index(
+        &self,
+        index: &Index,
+        requests: &[PackageRequest],
+    ) -> io::Result<bool> {
+        let Some(tags) = crate::tag_bottle_tags(&self.tag) else {
+            return Ok(false);
+        };
+        let Availability::Available(plan) = index.plan_tags(&self.tag, &tags, requests)? else {
+            return Ok(false);
+        };
+        Ok(supported(&plan)
+            && plan.len() == self.bottles.len()
+            && plan.iter().zip(&self.bottles).all(|(bottle, locked)| {
+                bottle.name == locked.name
+                    && bottle.version == locked.version
+                    && bottle.cellar == locked.cellar
+                    && bottle.sha256 == locked.sha256
+            }))
+    }
 }
 
 fn supported(plan: &[Bottle]) -> bool {

@@ -893,26 +893,29 @@ fn brew_install_reuses_the_manifests_it_verified() {
     assert!(selection.selected.is_none());
     assert_eq!(selection.skipped[0].0, Provider::Brew);
 
-    // An unknown tag is a broken lock, never a reason to solve again.
-    let mut text = serde_json::to_value(&lock).unwrap();
-    let mut retagged = false;
-    replace_tag(&mut text, &mut retagged);
-    assert!(retagged);
-    let broken: GroupLock = serde_json::from_value(text).unwrap();
-    assert!(matches!(
-        replay(broken),
-        Err(Error::LockMismatch(Provider::Brew))
-    ));
+    // An unknown tag, or Linux pins labelled with another real macOS tag, is a
+    // broken lock, never a reason to solve again.
+    for tag in ["arm64_unknown", "arm64_tahoe"] {
+        let mut text = serde_json::to_value(&lock).unwrap();
+        let mut retagged = false;
+        replace_tag(&mut text, tag, &mut retagged);
+        assert!(retagged);
+        let broken: GroupLock = serde_json::from_value(text).unwrap();
+        assert!(
+            matches!(replay(broken), Err(Error::LockMismatch(Provider::Brew))),
+            "{tag}"
+        );
+    }
 }
 
-fn replace_tag(value: &mut serde_json::Value, done: &mut bool) {
+fn replace_tag(value: &mut serde_json::Value, tag: &str, done: &mut bool) {
     match value {
         serde_json::Value::String(s) if s == "x86_64_linux" => {
-            *s = "arm64_unknown".into();
+            *s = tag.into();
             *done = true;
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| replace_tag(v, done)),
-        serde_json::Value::Object(map) => map.values_mut().for_each(|v| replace_tag(v, done)),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| replace_tag(v, tag, done)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|v| replace_tag(v, tag, done)),
         _ => {}
     }
 }
