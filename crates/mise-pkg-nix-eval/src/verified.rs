@@ -9,6 +9,9 @@
 //! across at most 64 MiB of NAR data, 100,000 entries and 8 MiB of indexed
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
+mod fetch_tree;
+pub use fetch_tree::{GitHubTree, SourceOptions};
+
 use crate::archive::{Limits, on_worker};
 use crate::bundle::{Bundle, TreeId};
 use crate::eval::closure::{self, LockedNode, Meta};
@@ -298,6 +301,35 @@ pub fn resolve_installable_at_with_git(
     installable: Installable<'_>,
     git: Option<&LocalGitRevision>,
 ) -> Result<ResolvedInstallable> {
+    resolve_installable_at_with_sources(
+        lock,
+        root,
+        root_dir,
+        inputs,
+        system,
+        installable,
+        SourceOptions {
+            git,
+            ..Default::default()
+        },
+    )
+}
+
+/// Like [resolve_installable_at_with_git], with opt-in non-flake GitHub
+/// archives. The caller must authenticate every [GitHubTree] independently.
+/// An exact `fetchTree` request can read its entire archive, including from
+/// transitive code. Extra trees cannot replace lock inputs, overlap an
+/// existing GitHub pin, or be selected by a plain store path. The root,
+/// locked nodes and additional trees together may number at most 512.
+pub fn resolve_installable_at_with_sources(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+    options: SourceOptions<'_>,
+) -> Result<ResolvedInstallable> {
     let (resolved, _) = root
         .resolve(root_dir)
         .map_err(|_| Error::InvalidSourcePath)?;
@@ -326,6 +358,7 @@ pub fn resolve_installable_at_with_git(
                 && graph.nodes.len() == 1 => {}
         _ => return Err(Error::InvalidPackage("root flake.lock must equal the lock")),
     }
+    options.check(&graph)?;
     // The root is the first tree. Inputs follow in label order.
     let mut sources = vec![root];
     let mut trees = BTreeMap::from([(
@@ -349,7 +382,12 @@ pub fn resolve_installable_at_with_git(
     }
     let limits = Limits::verified_closure();
     let (found, ignored_nix_config) = on_worker(&limits, || {
-        let (bundle, expr) = Bundle::from_archives("null", &sources, &limits)?;
+        let (bundle, expr) = Bundle::from_archives_with_extras(
+            "null",
+            &sources,
+            options.fetch_trees.iter().map(|tree| tree.archive),
+            &limits,
+        )?;
         let ignored = locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
@@ -358,7 +396,7 @@ pub fn resolve_installable_at_with_git(
                 Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
                 None => {
                     let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
-                    if let Some(git) = git {
+                    if let Some(git) = options.git {
                         info.extend(git.source_fields());
                     }
                     (root_dir, info)
@@ -379,8 +417,11 @@ pub fn resolve_installable_at_with_git(
         let result = closure::evaluate(
             &bundle,
             &expr,
-            &nodes,
-            &graph.root,
+            closure::Inputs {
+                nodes: &nodes,
+                root: &graph.root,
+                extras: options.fetch_trees,
+            },
             system,
             installable,
             &limits,
@@ -406,7 +447,7 @@ pub fn resolve_installable_at_with_git(
 }
 
 // Revision metadata for a locked input.
-fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
+pub(crate) fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
     let mut info = vec![
         ("narHash", Meta::Text(pin.nar_hash.clone())),
         ("rev", Meta::Text(pin.rev.clone())),

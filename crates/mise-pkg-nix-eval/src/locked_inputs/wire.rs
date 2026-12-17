@@ -120,7 +120,7 @@ pub(super) fn parse(text: &str) -> Result<Lock, Error> {
     if lock.version != 7 {
         return Err(Error::UnsupportedVersion(lock.version));
     }
-    if lock.nodes.len() > 512 {
+    if lock.nodes.len() > super::MAX_NODES {
         return Err(Error::Limit);
     }
     check_name(&lock.root)?;

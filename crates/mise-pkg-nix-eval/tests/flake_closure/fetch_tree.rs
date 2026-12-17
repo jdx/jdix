@@ -1,4 +1,7 @@
 //! No fetcher is involved. Every fixture supplies the entire pinned tree.
+#[path = "fetch_tree/external.rs"]
+mod external;
+
 use super::{Archive, Error, FlakeClosure, Value, archive, closure, github, json, lock};
 
 const REV: &str = "86d69d58eb7b2ebb43f9bf98e972d91ca5b6d0a3";

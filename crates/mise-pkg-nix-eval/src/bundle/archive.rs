@@ -14,6 +14,8 @@ use std::rc::Rc;
 // and tree, just as for a separately allocated module.
 pub(super) struct Archives<'a> {
     trees: Vec<OnceCell<Archive<'a>>>,
+    // Plain path lookup must never reveal extra fetchTree inputs or their copies.
+    visible_sources: usize,
     copy_index: Cell<usize>,
     slots: Vec<OnceCell<(Rc<str>, Source<'a>)>>,
     // Symlinks to one canonical path share a slot. A copied root has
@@ -91,6 +93,9 @@ impl<'a> Bundle<'a> {
             .map_while(OnceCell::get)
             .enumerate()
             .find_map(|(i, archive)| {
+                if archive.source >= archives.visible_sources {
+                    return None;
+                }
                 let rest = text.strip_prefix(archive.root.as_str())?;
                 let rest = match rest.strip_prefix('/') {
                     Some(rest) => rest,
@@ -116,6 +121,15 @@ impl<'a> Bundle<'a> {
         sources: &[&'a LargeSource<'a>],
         limits: &crate::archive::Limits,
     ) -> Result<(Self, parse::Expr)> {
+        Self::from_archives_with_extras(expression, sources, std::iter::empty(), limits)
+    }
+
+    pub(crate) fn from_archives_with_extras(
+        expression: &str,
+        sources: &[&'a LargeSource<'a>],
+        extras: impl Iterator<Item = &'a LargeSource<'a>>,
+        limits: &crate::archive::Limits,
+    ) -> Result<(Self, parse::Expr)> {
         let bytes = limits
             .bytes
             .checked_sub(expression.len())
@@ -124,7 +138,7 @@ impl<'a> Bundle<'a> {
         state.large_set = limits.large_set;
         let expr = parse::parse_file(expression, Some(Origin::root()), &state)?;
         let mut trees = Vec::new();
-        for source in sources {
+        for source in sources.iter().copied().chain(extras) {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
                 source: trees.len(),
@@ -138,7 +152,7 @@ impl<'a> Bundle<'a> {
         // Additional file slots do not increase the number of copied
         // roots or distinct lookups that an evaluation can request.
         let roots = limits.files.min(1024);
-        trees.resize_with(sources.len() + roots, OnceCell::new);
+        trees.resize_with(trees.len() + roots, OnceCell::new);
         Ok((
             Self {
                 trees: Vec::new(),
@@ -150,6 +164,7 @@ impl<'a> Bundle<'a> {
                     // from the original source set and the shared work limit.
                     copy_index: Cell::new(16 << 20),
                     trees,
+                    visible_sources: sources.len(),
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),

@@ -50,11 +50,16 @@ pub(crate) struct Evaluated {
     pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
+pub(crate) struct Inputs<'s> {
+    pub nodes: &'s BTreeMap<String, LockedNode<'s>>,
+    pub root: &'s str,
+    pub extras: &'s [crate::verified::GitHubTree<'s>],
+}
+
 pub(crate) fn evaluate<'a>(
     bundle: &'a Bundle<'a>,
     expr: &crate::parse::Expr,
-    nodes: &BTreeMap<String, LockedNode<'_>>,
-    root: &str,
+    inputs: Inputs<'_>,
     system: &str,
     installable: Installable<'_>,
     limits: &crate::archive::Limits,
@@ -62,7 +67,18 @@ pub(crate) fn evaluate<'a>(
     let (mut eval, _) =
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
-    match eval.locked_package(nodes, root, system, installable) {
+    // Extras follow the graph archives in the bundle. Register only their
+    // sourceInfo, without adding names, inputs or callable flakes.
+    for (offset, extra) in inputs.extras.iter().enumerate() {
+        let tree = TreeId::archive(inputs.nodes.len() + offset);
+        eval.source_overlay(
+            tree,
+            "",
+            Some(extra.pin),
+            &crate::verified::source_info(extra.pin),
+        )?;
+    }
+    match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
         Ok(found) => Ok(found),
         Err(error) => Err(eval.located(error)),
     }
@@ -110,22 +126,21 @@ impl<'a> Eval<'a> {
         }
     }
 
-    // Nix's call-flake gives each flake `outputs // sourceInfo // { outPath;
-    // inputs; outputs; sourceInfo; _type = "flake"; }`. A source-only input
-    // is `sourceInfo // { outPath; sourceInfo; }`.
-    fn locked_node(
+    fn source_overlay(
         &mut self,
-        node: &LockedNode<'_>,
-        ids: &BTreeMap<&str, Id>,
-    ) -> Result<Thunk<'a>> {
-        let (_, store_path) = self.archive(node.tree)?;
-        self.charge(1024 + 2 * store_path.len() + node.dir.len())?;
+        tree: TreeId,
+        dir: &str,
+        pin: Option<&crate::locked_inputs::Source>,
+        metadata: &[(&'static str, Meta)],
+    ) -> Result<BTreeMap<FieldName<'a>, Id>> {
+        let (_, store_path) = self.archive(tree)?;
+        self.charge(1024 + 2 * store_path.len() + dir.len())?;
         let context = |path: &str| {
             Context::from([(
                 Rc::from(path),
                 Dependencies {
                     path: true,
-                    archive_copy: Some(super::context::ArchiveCopy::Root(node.tree)),
+                    archive_copy: Some(super::context::ArchiveCopy::Root(tree)),
                     ..Default::default()
                 },
             )])
@@ -134,14 +149,14 @@ impl<'a> Eval<'a> {
             store_path.into(),
             context(store_path),
         )));
-        let out_path = if node.dir.is_empty() {
+        let out_path = if dir.is_empty() {
             source_path
         } else {
-            let path = format!("{store_path}/{}", node.dir);
+            let path = format!("{store_path}/{}", dir);
             self.push(Thunk::Done(contextual(path.into(), context(store_path))))
         };
         let mut info = BTreeMap::from([(FieldName::from("outPath"), source_path)]);
-        for (key, value) in &node.info {
+        for (key, value) in metadata {
             let value = match value {
                 Meta::Bool(b) => Head::Bool(*b),
                 Meta::Int(n) => Head::Int(*n),
@@ -154,12 +169,24 @@ impl<'a> Eval<'a> {
         }
         let source_info: Fields<'a> = info.clone().into_iter().collect();
         let source_info = self.push(Thunk::Done(Head::Set(Rc::new(source_info))));
-        if let Some(pin) = node.pin {
+        if let Some(pin) = pin {
             self.register_tree(pin, source_info)?;
         }
         let mut overlay = info;
         overlay.insert(FieldName::from("outPath"), out_path);
         overlay.insert(FieldName::from("sourceInfo"), source_info);
+        Ok(overlay)
+    }
+
+    // Nix's call-flake gives each flake `outputs // sourceInfo // { outPath;
+    // inputs; outputs; sourceInfo; _type = "flake"; }`. A source-only input
+    // is `sourceInfo // { outPath; sourceInfo; }`.
+    fn locked_node(
+        &mut self,
+        node: &LockedNode<'_>,
+        ids: &BTreeMap<&str, Id>,
+    ) -> Result<Thunk<'a>> {
+        let mut overlay = self.source_overlay(node.tree, node.dir, node.pin, &node.info)?;
         if !node.flake {
             return Ok(Thunk::Done(Head::Set(Rc::new(
                 overlay.into_iter().collect(),

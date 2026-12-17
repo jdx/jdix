@@ -20,18 +20,20 @@ impl Forge {
                 .split("%2F")
                 .flat_map(|s| s.split("%2f"))
                 .all(component),
-            Self::GithubGit => {
-                !owner.is_empty()
-                    && owner.len() <= 39
-                    && !owner.starts_with('-')
-                    && !owner.ends_with('-')
-                    && owner
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            }
+            Self::GithubGit => github_owner(owner),
             Self::NixosReleases => false, // Release paths have their own grammar.
         }
     }
+}
+
+fn github_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= 39
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// A declared source pin, never proof of source contents.
@@ -53,6 +55,19 @@ pub struct Source {
 }
 
 impl Source {
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn is_github_tree(&self) -> bool {
+        self.forge == Forge::Github
+            && github_owner(&self.owner)
+            && self.repo.len() <= 100
+            && component(&self.repo)
+            && revision(&self.rev)
+            && !self.rev.bytes().all(|b| b == b'0')
+            && self.last_modified.is_some_and(|t| i64::try_from(t).is_ok())
+            && self.dir.is_none()
+            && self.rev_count.is_none()
+    }
+
     pub(super) fn parse(id: &str, node: &wire::Node) -> Result<Self, Error> {
         let invalid = || Error::InvalidSource(id.into());
         let unlocked = || Error::Unlocked(id.into());
