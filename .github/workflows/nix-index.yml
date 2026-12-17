@@ -26,6 +26,7 @@ jobs:
     environment: nix-index
     permissions:
       contents: read
+      checks: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +44,11 @@ jobs:
           jq -S . "$RUNNER_TEMP/approved.json" >"$RUNNER_TEMP/before"
           jq -S . "$RUNNER_TEMP/proposed.json" >"$RUNNER_TEMP/after"
           diff -u "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" || test "$?" = 1
+      - name: Require green main before exposing the bucket credential
+        if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B -c 'from catalog.refresh import check_build; check_build()'
       - name: Stage immutable candidate rows for review
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
         env:

@@ -31,6 +31,22 @@ class JournalTests(unittest.TestCase):
             "content": base64.b64encode(json.dumps(self.state).encode()),
         }
 
+    def test_recover_committed_pointer_before_fetching_unavailable_rows(self):
+        from hashlib import sha256
+
+        key = bytes.fromhex((refresh.ROOT / "catalog/signing-key.hex").read_text())
+        self.state.update(key=sha256(key).hexdigest(), pending=[pointer(1).decode()], reserved=1)
+        with (
+            patch.object(refresh, "check_build"),
+            patch.object(refresh.r2, "get_pointer", return_value=pointer(1)),
+            patch.object(refresh, "approved", side_effect=RuntimeError("rows unavailable")),
+            self.assertRaisesRegex(RuntimeError, "rows unavailable"),
+        ):
+            refresh.refresh(None, True, None)
+        self.assertEqual(self.state["confirmed"], pointer(1).decode())
+        self.assertIsNone(self.state["pending"])
+        self.assertEqual(self.state["reserved"], 1)
+
     def test_failed_write_does_not_reuse_sequence(self):
         j = journal.Journal("key", None)
         j.reserve()

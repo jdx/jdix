@@ -59,6 +59,14 @@ before uploading, checks immutable objects through HTTPS, then conditionally
 replaces the channel pointer and confirms the write. The journal stores only
 public checkpoints.
 
+If public delivery of the reviewed object fails, restore the exact bytes at
+its digest before renewing. A missing or corrupt object blocks native checks
+and renewal. The current pointer remains valid only until its signed expiry.
+If rehearsal is blocked, an operator in a trusted main checkout can run
+`python3 -B -c 'from catalog.refresh import reconcile; reconcile()'` with the
+journal and R2 credentials to confirm a completed write independently. This
+requires no signing seed and neither uploads data nor reserves a sequence.
+
 If an upload stopped, rerun with `publish`. A pointer matching any outstanding
 candidate completes the interrupted transition. A different pointer or
 missing journal stops publication. Restore independent journal evidence

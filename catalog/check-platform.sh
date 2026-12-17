@@ -21,8 +21,9 @@ cleanup() {
 trap cleanup EXIT
 
 # Use the same verified bytes as the publisher, without any R2 credentials.
-python3 -B -m catalog.rows fetch >"$work/approved.json"
+bin="${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}debug"
+python3 -B -m catalog.rows fetch "$bin/mise-pkg" >"$work/approved.json"
 
 # Keep the job environment out of the installer.
 env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin \
-    "${CARGO_TARGET_DIR:-target}/debug/examples/check_platform" "$work" <"$work/approved.json"
+    "$bin/examples/check_platform" "$work" <"$work/approved.json"

@@ -91,7 +91,17 @@ def check_build():
         raise RuntimeError("main must pass Buildkite final before publishing")
 
 
+def reconcile():
+    """Confirm an interrupted pointer write without fetching rows or reserving a sequence."""
+    key = bytes.fromhex((ROOT / "catalog/signing-key.hex").read_text())
+    key_id = sha256(key).hexdigest()
+    return key, Journal(key_id, r2.get_pointer(key_id))
+
+
 def refresh(work, live, executable):
+    if live:
+        check_build()
+        public, journal = reconcile()
     rows = json.loads(approved(executable))
     files = []
     for i, row in enumerate(rows):
@@ -108,13 +118,11 @@ def refresh(work, live, executable):
     previous = None
     sequence = 1
     if live:
-        check_build()
-        key.write_bytes(bytes.fromhex((ROOT / "catalog/signing-key.hex").read_text()))
+        key.write_bytes(public)
         key_id = sha256(key.read_bytes()).hexdigest()
         seed = base64.b64decode(os.environ.pop("INDEX_SIGNING_SEED"), validate=True)
         if len(seed) != 32:
             raise ValueError("invalid signing seed")
-        journal = Journal(key_id, r2.get_pointer(key_id))
         previous, sequence = journal.previous, journal.reserve()
 
     def catalog(*args, stdin=None):
