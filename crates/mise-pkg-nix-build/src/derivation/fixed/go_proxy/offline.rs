@@ -1,0 +1,264 @@
+//! Snapshot exact Go proxy inputs for an offline Go toolchain.
+use super::{BuildError, GoModule, PROXY, PublicGoProxy, invalid, open_zip};
+use crate::output::DigestWriter;
+use base64::prelude::*;
+use mise_pkg_store::source::{TarballLimits, nar_from_files};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use zip::CompressionMethod;
+
+#[cfg(test)]
+mod tests;
+
+const MAX_SUM_BYTES: usize = 1 << 20;
+const MAX_ZIP_CONTENTS: usize = 256 << 20;
+const MAX_MOD_BYTES: usize = 16 << 20;
+
+/// Resource bounds for preparing an offline public Go module proxy.
+#[derive(Clone, Copy, Debug)]
+pub struct GoProxyLimits {
+    /// Maximum bytes in the canonical proxy directory NAR, up to 64 MiB.
+    pub nar_bytes: usize,
+    /// Maximum aggregate uncompressed ZIP file bytes to checksum, up to 256 MiB.
+    pub zip_contents_bytes: usize,
+}
+
+impl Default for GoProxyLimits {
+    fn default() -> Self {
+        Self {
+            nar_bytes: TarballLimits::default().nar_bytes,
+            zip_contents_bytes: MAX_ZIP_CONTENTS,
+        }
+    }
+}
+
+/// A canonical NAR of a proxy directory containing verified Go module inputs.
+#[derive(Debug)]
+pub struct GoProxyInput {
+    nar: Vec<u8>,
+}
+
+impl GoProxyInput {
+    /// Stage these bytes as a read-only directory before pointing an isolated
+    /// Go tool at it through a `file://` GOPROXY URL.
+    pub fn nar(&self) -> &[u8] {
+        &self.nar
+    }
+}
+
+#[derive(Default)]
+struct Pins {
+    module: Option<[u8; 32]>,
+    zip: Option<[u8; 32]>,
+}
+
+impl PublicGoProxy {
+    /// Prepare a proxy snapshot for exact versions in an authenticated
+    /// `go.sum`. The host must explicitly approve every module/version pair.
+    /// Each pinned module file and ZIP is verified using Go's h1 checksum.
+    /// Version-only `.info` responses are synthesized from the approved
+    /// versions. This snapshot serves exact versions for offline use.
+    ///
+    /// The transport controls redirects and timeouts. The result contains proxy
+    /// inputs. A caller realizing a fixed vendor derivation must still verify
+    /// the complete vendor output against its own pin.
+    pub fn prepare_offline<R: Read>(
+        &self,
+        go_sum: &str,
+        limits: GoProxyLimits,
+        mut fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<GoProxyInput, BuildError> {
+        let archive_limits = TarballLimits::default();
+        if limits.nar_bytes > archive_limits.nar_bytes
+            || limits.zip_contents_bytes > MAX_ZIP_CONTENTS
+        {
+            return Err(BuildError::Invalid("invalid Go proxy limits".into()));
+        }
+        let entries = self.offline_pins(go_sum)?;
+        let mut remaining = limits.nar_bytes;
+        let mut expanded = limits.zip_contents_bytes;
+        let mut files = Vec::new();
+        for (module, pins) in entries {
+            let path = module.proxy_path();
+            let info = serde_json::to_vec(&serde_json::json!({"Version": module.version}))?;
+            remaining = charge(remaining, info.len())?;
+            files.push((format!("{path}.info"), info));
+
+            let mod_path = format!("{path}.mod");
+            let contents = download(&mut fetch, &mod_path, remaining.min(MAX_MOD_BYTES))?;
+            let mut hash = Sha256::new();
+            summary_line(&mut hash, "go.mod", &Sha256::digest(&contents));
+            if hash.finalize()[..] != pins.module.expect("validated module pin") {
+                return Err(checksum_error(&mod_path));
+            }
+            remaining = charge(remaining, contents.len())?;
+            files.push((mod_path, contents));
+
+            if let Some(pin) = pins.zip {
+                let zip_path = format!("{path}.zip");
+                let bytes = download(&mut fetch, &zip_path, remaining)?;
+                let actual = zip_hash(&module, &bytes, archive_limits, &mut expanded)?;
+                if actual != pin {
+                    return Err(checksum_error(&zip_path));
+                }
+                remaining = charge(remaining, bytes.len())?;
+                files.push((zip_path, bytes));
+            }
+        }
+        let nar = nar_from_files(
+            files
+                .iter()
+                .map(|(path, bytes)| (path.as_str(), bytes.as_slice(), false)),
+        )?;
+        charge(limits.nar_bytes, nar.len())?;
+        Ok(GoProxyInput { nar })
+    }
+
+    fn offline_pins(&self, go_sum: &str) -> Result<BTreeMap<GoModule, Pins>, BuildError> {
+        if go_sum.len() > MAX_SUM_BYTES {
+            return Err(BuildError::Invalid("go.sum exceeds size limit".into()));
+        }
+        let mut pins = BTreeMap::<GoModule, Pins>::new();
+        for (index, line) in go_sum.lines().enumerate() {
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            let invalid_line = || BuildError::Invalid(format!("invalid go.sum line {}", index + 1));
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(path), Some(version), Some(hash), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(invalid_line());
+            };
+            let module_file = version.ends_with("/go.mod");
+            let version = version.strip_suffix("/go.mod").unwrap_or(version);
+            let module = GoModule::new(path, version).ok_or_else(invalid_line)?;
+            if !self.allows(&module) {
+                return Err(BuildError::Unsupported(
+                    "go.sum contains a module version without host approval".into(),
+                ));
+            }
+            let digest = hash
+                .strip_prefix("h1:")
+                .filter(|hash| hash.len() == 44)
+                .and_then(|hash| BASE64_STANDARD.decode(hash).ok())
+                .and_then(|digest| digest.try_into().ok())
+                .ok_or_else(invalid_line)?;
+            let entry = pins.entry(module).or_default();
+            let slot = if module_file {
+                &mut entry.module
+            } else {
+                &mut entry.zip
+            };
+            if slot.replace(digest).is_some_and(|old| old != digest) {
+                return Err(invalid_line());
+            }
+        }
+        if pins.values().any(|entry| entry.module.is_none()) {
+            return Err(BuildError::Invalid(
+                "go.sum is missing a go.mod checksum".into(),
+            ));
+        }
+        Ok(pins)
+    }
+}
+
+fn charge(remaining: usize, bytes: usize) -> Result<usize, BuildError> {
+    remaining
+        .checked_sub(bytes)
+        .ok_or_else(|| BuildError::Invalid("Go proxy snapshot exceeds byte limit".into()))
+}
+
+fn download<R: Read>(
+    fetch: &mut impl FnMut(&str) -> io::Result<R>,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>, BuildError> {
+    let url = format!("{PROXY}{path}");
+    let mut bytes = Vec::new();
+    fetch(&url)
+        .and_then(|body| body.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|source| BuildError::Fetch { url, source })?;
+    charge(limit, bytes.len())?;
+    Ok(bytes)
+}
+
+fn checksum_error(path: &str) -> BuildError {
+    BuildError::Invalid(format!("Go module checksum mismatch for {path}"))
+}
+
+// Go's h1 sorts full ZIP names and hashes each name beside its content digest.
+// https://pkg.go.dev/golang.org/x/mod/sumdb/dirhash#Hash1
+fn zip_hash(
+    module: &GoModule,
+    bytes: &[u8],
+    limits: TarballLimits,
+    remaining: &mut usize,
+) -> io::Result<[u8; 32]> {
+    let mut archive = open_zip(bytes, limits)?;
+    let prefix = format!("{}@{}/", module.path, module.version);
+    let mut hashes = BTreeMap::new();
+    let mut left = limits.nar_bytes;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        let name = std::str::from_utf8(entry.name_raw())
+            .map_err(|_| invalid("invalid Go module ZIP path"))?;
+        let path = name
+            .strip_prefix(&prefix)
+            .ok_or_else(|| invalid("incorrect Go module ZIP prefix"))?;
+        let directory = entry.is_dir();
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if !(directory && path.is_empty())
+            && path.split('/').any(|part| {
+                matches!(part, "" | "." | "..")
+                    || part.contains('\\')
+                    || part.chars().any(char::is_control)
+            })
+        {
+            return Err(invalid("invalid Go module ZIP path"));
+        }
+        let kind = entry.unix_mode().unwrap_or(0) & 0o170000;
+        if (directory && !matches!(kind, 0 | 0o040000))
+            || (!directory && !matches!(kind, 0 | 0o100000))
+            || !matches!(
+                entry.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            )
+        {
+            return Err(invalid("unsupported Go module ZIP entry"));
+        }
+        let size = usize::try_from(entry.size())
+            .map_err(|_| invalid("Go module ZIP exceeds size limit"))?;
+        left = left
+            .checked_sub(size)
+            .ok_or_else(|| invalid("Go module ZIP exceeds size limit"))?;
+        *remaining = remaining
+            .checked_sub(size)
+            .ok_or_else(|| invalid("Go module ZIPs exceed aggregate checksum byte limit"))?;
+        let name = name.to_owned();
+        let mut hash = Sha256::new();
+        let read = io::copy(
+            &mut entry.take(size as u64 + 1),
+            &mut DigestWriter(&mut hash),
+        )?;
+        if read != size as u64 || (directory && size != 0) {
+            return Err(invalid("incorrect Go module ZIP entry size"));
+        }
+        if hashes.insert(name, hash.finalize()).is_some() {
+            return Err(invalid("duplicate Go module ZIP entry"));
+        }
+    }
+    let mut summary = Sha256::new();
+    for (name, hash) in hashes {
+        summary_line(&mut summary, &name, &hash);
+    }
+    Ok(summary.finalize().into())
+}
+
+fn summary_line(summary: &mut Sha256, name: &str, hash: &[u8]) {
+    summary.update(hex::encode(hash));
+    summary.update(b"  ");
+    summary.update(name.as_bytes());
+    summary.update(b"\n");
+}

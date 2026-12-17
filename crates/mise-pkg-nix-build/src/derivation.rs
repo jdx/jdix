@@ -19,6 +19,8 @@ mod structured;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{Download, FixedSource, fetch_input, supplied_nar_hash};
 pub use fixed::{Fetcher, PublicGoProxy};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use fixed::{GoProxyInput, GoProxyLimits};
 pub use graph::{BuildCache, BuildGraph};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::AppProgram;

@@ -81,6 +81,8 @@ pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use derivation::{GoProxyInput, GoProxyLimits};
 pub use mise_pkg_nix_eval::verified::{Installable, ResolvedInstallable};
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FetchedSources, FlakeSources, GitSourceInfo, Request, SourceCache};
