@@ -14,8 +14,24 @@ mod tree;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+/// Internal entry points for the cargo-fuzz targets in fuzz/. Not a stable API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::{Report, StoreObject, binary, paths::Paths};
+    use std::io;
+    use std::path::Path;
+
+    /// Rewrite store references in one file's bytes in place, as relocation
+    /// does, including the ELF and Mach-O checks. Returns whether to sign.
+    pub fn rewrite(prefix: &Path, closure: &[StoreObject], bytes: &mut [u8]) -> io::Result<bool> {
+        let paths = Paths::new(prefix, closure)?;
+        binary::rewrite(bytes, &paths, &mut Report::default())
+    }
+}
+
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 5;
+pub const TRANSFORM_VERSION: u32 = 6;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]

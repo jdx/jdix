@@ -58,7 +58,7 @@ advisories_needed() {
   # The checkout may not have the base branch. If it cannot be fetched or
   # compared, check advisories anyway.
   git fetch --quiet --no-tags origin "+refs/heads/${base}:refs/remotes/origin/${base}" || return 0
-  ! git diff --quiet "origin/$base...HEAD" -- Cargo.lock ':(glob)**/Cargo.toml' deny.toml
+  ! git diff --quiet "origin/$base...HEAD" -- ':(glob)**/Cargo.lock' ':(glob)**/Cargo.toml' deny.toml
 }
 
 # The publisher trusts final on the exact main commit. Always validate that

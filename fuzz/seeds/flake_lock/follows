@@ -1,0 +1,71 @@
+{
+  "version": 7,
+  "root": "entry",
+  "nodes": {
+    "entry": {
+      "inputs": {
+        "anchor": "base",
+        "alias": [
+          "anchor"
+        ],
+        "nested": "branch",
+        "selected": [
+          "nested",
+          "relay"
+        ],
+        "shared": "payload"
+      }
+    },
+    "base": {
+      "original": {
+        "type": "indirect",
+        "id": "demo"
+      },
+      "locked": {
+        "type": "github",
+        "owner": "demo",
+        "repo": "project",
+        "rev": "0123456789abcdef0123456789abcdef01234567",
+        "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "inputs": {
+        "raw": "payload"
+      }
+    },
+    "branch": {
+      "original": {
+        "type": "indirect",
+        "id": "demo"
+      },
+      "locked": {
+        "type": "github",
+        "owner": "demo",
+        "repo": "project",
+        "rev": "0123456789abcdef0123456789abcdef01234567",
+        "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "inputs": {
+        "relay": [
+          "alias",
+          "raw"
+        ]
+      }
+    },
+    "payload": {
+      "original": {
+        "type": "indirect",
+        "id": "demo"
+      },
+      "locked": {
+        "type": "gitlab",
+        "owner": "demo",
+        "repo": "project",
+        "rev": "0123456789abcdef0123456789abcdef01234567",
+        "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "lastModified": 1234567890
+      },
+      "inputs": {},
+      "flake": false
+    }
+  }
+}

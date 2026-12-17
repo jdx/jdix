@@ -1,0 +1,1 @@
+let f = { a ? 1, ... }@args: args // { b = a; }; in f { c = [ ./p ]; }

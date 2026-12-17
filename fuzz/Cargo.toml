@@ -1,0 +1,77 @@
+# cargo-fuzz targets for the parsers that read third-party bytes. This is a
+# separate workspace so libFuzzer and nightly-only flags stay out of normal
+# builds. Run one with `mise run fuzz:run <target>`.
+[package]
+name = "mise-pkg-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+base64 = "0.22"
+libfuzzer-sys = "0.4"
+mise-pkg-conda = { path = "../crates/mise-pkg-conda", features = ["fuzzing"] }
+mise-pkg-index = { path = "../crates/mise-pkg-index" }
+mise-pkg-nix-eval = { path = "../crates/mise-pkg-nix-eval" }
+mise-pkg-relocate = { path = "../crates/mise-pkg-relocate", features = ["fuzzing"] }
+mise-pkg-store = { path = "../crates/mise-pkg-store" }
+sha2 = "0.10"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "source_nar"
+path = "fuzz_targets/source_nar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "narinfo"
+path = "fuzz_targets/narinfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nix_eval"
+path = "fuzz_targets/nix_eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flake_lock"
+path = "fuzz_targets/flake_lock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "feed_pointer"
+path = "fuzz_targets/feed_pointer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "conda_archive"
+path = "fuzz_targets/conda_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relocate_rewrite"
+path = "fuzz_targets/relocate_rewrite.rs"
+test = false
+doc = false
+bench = false

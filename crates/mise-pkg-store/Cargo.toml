@@ -17,5 +17,8 @@ rustix = { version = "1", features = ["fs", "process"] }
 tempfile = "3"
 zstd = { version = "0.14", default-features = false }
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

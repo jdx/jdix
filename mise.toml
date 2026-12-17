@@ -3,6 +3,8 @@ min_version = "2026.12.0"
 [tools]
 bats = "1.14.0"
 cargo-deny = { version = "latest", lazy = true }
+# Built from crates.io: the GitHub releases have no arm64 builds.
+"cargo:cargo-fuzz" = { version = "0.13.2", lazy = true, lazy_bins = ["cargo-fuzz"] }
 communique = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 jactionlint = "latest"
@@ -36,12 +38,39 @@ run = [
 description = "Run the Rust workspace tests"
 run = "cargo test --workspace --all-features --locked"
 
+[tasks.fuzz]
+description = "Run the parser property tests with many more cases"
+env = { PROPTEST_CASES = "100000" }
+run = "cargo test --workspace --all-features --locked --release fuzz_"
+
+[tasks."fuzz:run"]
+description = "Run one cargo-fuzz target with libFuzzer on nightly Rust"
+tools = { "cargo:cargo-fuzz" = "0.13.2" }
+usage = '''
+arg "<target>" help="A [[bin]] name from fuzz/Cargo.toml, such as source_nar"
+flag "--seconds <seconds>" default="60" help="Stop after this many seconds"
+'''
+# fuzz/corpus collects new inputs locally. fuzz/seeds holds the checked-in starts.
+# Pass the host triple, so a musl-built cargo-fuzz never picks musl.
+run = """
+set -euo pipefail
+host=$(rustc +nightly -vV | sed -n 's/^host: //p')
+mkdir -p "fuzz/corpus/$usage_target"
+cargo +nightly fuzz run --target "$host" "$usage_target" \
+  "fuzz/corpus/$usage_target" "fuzz/seeds/$usage_target" \
+  -- -max_total_time="$usage_seconds"
+"""
+
 [tasks.lint]
 run = [
   "bash scripts/check-workspace-lints.sh",
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
   "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings bans licenses sources",
+  # fuzz/ is a separate workspace. Check it builds against the current APIs.
+  "cargo fmt --manifest-path fuzz/Cargo.toml --check",
+  "cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings",
+  "mise x cargo-deny -- cargo-deny --manifest-path fuzz/Cargo.toml --config deny.toml --workspace --locked check -D warnings bans licenses sources",
   "jactionlint",
 ]
 
@@ -49,8 +78,17 @@ run = [
 run = "cargo fmt --all"
 
 [tasks.advisories]
-description = "Check the locked workspace against RustSec"
-run = "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings advisories"
+description = "Check the locked workspaces against RustSec"
+# Audit both workspaces even when the first fails, so each reports a result.
+run = """
+status=0
+echo "--- RustSec: workspace"
+mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings advisories || status=1
+echo "--- RustSec: fuzz/"
+mise x cargo-deny -- cargo-deny --manifest-path fuzz/Cargo.toml --config deny.toml \
+  --workspace --locked check -D warnings advisories || status=1
+exit "$status"
+"""
 
 [tasks.ci]
 depends = ["lint", "test"]
