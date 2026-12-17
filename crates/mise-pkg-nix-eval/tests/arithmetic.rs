@@ -1,0 +1,130 @@
+use mise_pkg_nix_eval::{Error, Value, evaluate};
+
+#[test]
+fn arithmetic_obeys_precedence_and_left_association() {
+    for (source, result) in [
+        ("2+3*4+5", 19),
+        ("(2+3)*4", 20),
+        ("1-2", -1),
+        ("2 - -4", 6),
+        ("-7 / 2", -3),
+        ("7 / -2", -3),
+        ("10 * 3 / 4 * 2", 14),
+        ("7/ (1+2)", 2),
+        ("1 /* comment */ * 2", 2),
+        ("let f = n: n + 2; in 2 * f 3", 10),
+        ("let x = 8; in x - 2 * 3", 2),
+        ("let a = 23; b = 7; in a - b * (a / b)", 2),
+        ("if 3 * 2 - 1 < 6 then 1 else 0", 1),
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Int(result)), "{source}");
+    }
+    assert_eq!(evaluate("let x-2 = 9; in x-2"), Ok(Value::Int(9)));
+    for path in ["7/2", "7/-2", "7 /2", "(7)/2", "7 /etc/passwd"] {
+        assert!(
+            matches!(evaluate(path), Err(Error::Unsupported(_))),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn arithmetic_checks_types_overflow_and_force_order() {
+    for expr in [
+        "9223372036854775807 * 2",
+        "-9223372036854775807 - 2",
+        r#"(builtins.fromJSON "-9223372036854775808") / -1"#,
+    ] {
+        assert_eq!(evaluate(expr), Err(Error::Overflow), "{expr}");
+    }
+    for expr in ["1 / 0", "false / 0", r#"1 / (builtins.fromJSON "-0.0")"#] {
+        assert_eq!(evaluate(expr), Err(Error::DivisionByZero), "{expr}");
+    }
+    for op in ["-", "*", "/"] {
+        assert!(matches!(
+            evaluate(&format!("true {op} 1")),
+            Err(Error::Type(_))
+        ));
+        assert_eq!(
+            evaluate(&format!(r#"(throw "left") {op} (throw "right")"#)),
+            Err(Error::Throw("left".into()))
+        );
+        assert_eq!(
+            evaluate(&format!("if true then 1 else 0 {op} missing")),
+            Err(Error::Undefined("missing".into()))
+        );
+    }
+    assert_eq!(evaluate("if true then 1 else 1 / 0"), Ok(Value::Int(1)));
+}
+
+#[test]
+fn arithmetic_promotes_mixed_operands_and_rejects_non_finite_results() {
+    for expr in [
+        r#"(builtins.fromJSON "1.25") * 4 == 5"#,
+        r#"((builtins.fromJSON "1.25") - 0) / 2 == builtins.fromJSON "0.625""#,
+        r#"builtins.floor (2 * (builtins.fromJSON "1.75")) == 3"#,
+        r#"builtins.toString (0 * (builtins.fromJSON "-1.25")) == "-0.000000""#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    assert!(matches!(
+        evaluate(r#"builtins.fromJSON "1e308" * 2"#),
+        Err(Error::Unsupported("non-finite arithmetic result"))
+    ));
+}
+
+#[test]
+fn long_mixed_chains_stay_flat() {
+    assert_eq!(
+        evaluate(&format!("1{}", " * 2 / 2".repeat(4096))),
+        Ok(Value::Int(1))
+    );
+    assert_eq!(
+        evaluate(&format!("1{}", " - 1 + 1".repeat(4096))),
+        Ok(Value::Int(1))
+    );
+}
+
+#[test]
+fn unary_minus_binds_to_applications_and_selections() {
+    for (source, result) in [
+        ("--2", 2),
+        ("- - (3+4)", 7),
+        ("let f = n: n+1; in -f 3 * 2 + 1", -7),
+        ("let s = { x = 3; }; in -s.x", -3),
+        ("-{}.missing or 4", -4),
+        ("let n = 4; in 2 - -n", 6),
+        (r#"if true then 1 else -throw "unused""#, 1),
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Int(result)), "{source}");
+    }
+    for source in ["-{} ? x", "-!false", "-3 4"] {
+        assert!(matches!(evaluate(source), Err(Error::Type(_))), "{source}");
+    }
+    assert_eq!(
+        evaluate(r#"-throw "fail""#),
+        Err(Error::Throw("fail".into()))
+    );
+}
+
+#[test]
+fn unary_minus_uses_bounded_checked_subtraction() {
+    for source in [
+        "-9223372036854775808",
+        r#"-(builtins.fromJSON "-9223372036854775808")"#,
+    ] {
+        assert_eq!(evaluate(source), Err(Error::Overflow), "{source}");
+    }
+    for (number, result) in [
+        ("0.0", "0.000000"),
+        ("-0.0", "0.000000"),
+        ("1.25", "-1.250000"),
+    ] {
+        let source = format!(r#"builtins.toString (- (builtins.fromJSON "{number}"))"#);
+        assert_eq!(evaluate(&source), Ok(Value::String(result.into())));
+    }
+    assert_eq!(
+        evaluate(&format!("{}1", "-".repeat(4096))),
+        Err(Error::Limit)
+    );
+}

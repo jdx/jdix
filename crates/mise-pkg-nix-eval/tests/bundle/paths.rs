@@ -164,3 +164,21 @@ fn inspection_distinguishes_the_derivation_function_from_its_result() {
         Err(Error::Type(_))
     ));
 }
+
+#[test]
+fn path_name_builtins_keep_source_paths_opaque() {
+    for op in [
+        "baseNameOf",
+        "dirOf",
+        "builtins.baseNameOf",
+        "builtins.dirOf",
+    ] {
+        for arg in ["./package.nix", "{ outPath = ./package.nix; }"] {
+            let expr = format!("{op} {arg}");
+            assert!(
+                matches!(plan(&named(&expr)), Err(Error::Unsupported(_))),
+                "{expr}"
+            );
+        }
+    }
+}

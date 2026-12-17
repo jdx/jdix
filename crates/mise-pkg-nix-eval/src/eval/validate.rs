@@ -14,7 +14,7 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
         // itself is checked in the enclosing environment.
         Expr::With(source, _) => validate(source, scopes)?,
         Expr::Not(value) => validate(value, scopes)?,
-        Expr::Assert(left, right) | Expr::Equal { left, right, .. } => {
+        Expr::Assert(left, right) | Expr::Compare { left, right, .. } => {
             validate(left, scopes)?;
             validate(right, scopes)?;
         }
@@ -98,7 +98,6 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
         | Expr::Or(terms)
         | Expr::Imply(terms)
         | Expr::Update(terms)
-        | Expr::Add(terms)
         | Expr::List(terms)
         | Expr::Concat(terms)
         | Expr::Interpolate(terms) => {
@@ -106,6 +105,12 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
                 validate(func, scopes)?;
             }
             for term in terms {
+                validate(term, scopes)?;
+            }
+        }
+        Expr::Arithmetic(first, rest) => {
+            validate(first, scopes)?;
+            for (_, term) in rest {
                 validate(term, scopes)?;
             }
         }

@@ -112,3 +112,55 @@ fn plan_explicitly_converted_arguments_without_coercing_derivations() {
     let unsupported = source.replace("42 true", "(builtins.derivation {}) true");
     assert!(matches!(plan(&unsupported), Err(Error::Unsupported(_))));
 }
+
+#[test]
+fn path_names_split_strings_without_normalizing_them() {
+    for (text, base, parent) in [
+        ("", "", "."),
+        ("/", "", "/"),
+        ("///", "", "//"),
+        ("leaf", "leaf", "."),
+        ("/leaf", "leaf", "/"),
+        ("a/β/", "β", "a/β"),
+        ("a/b//", "", "a/b/"),
+        ("a///b", "b", "a//"),
+        (".././x", "x", "../."),
+        ("a\\b", "a\\b", "."),
+    ] {
+        for (op, expected) in [("baseNameOf", base), ("dirOf", parent)] {
+            for prefix in ["", "builtins."] {
+                let expr = format!("{prefix}{op} {text:?}");
+                assert_eq!(
+                    evaluate(&expr),
+                    Ok(Value::String(expected.into())),
+                    "{expr}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn path_names_use_string_coercion_and_share_the_work_limit() {
+    assert_eq!(
+        evaluate(r#"baseNameOf { __toString = _: "a/b"; outPath = throw "unused"; }"#),
+        Ok(Value::String("b".into()))
+    );
+    assert_eq!(
+        evaluate(r#"dirOf { outPath = "a/b"; }"#),
+        Ok(Value::String("a".into()))
+    );
+    for op in ["dirOf", "baseNameOf"] {
+        for arg in ["1", "null", "true", "[]", "{}", "{ outPath = 0; }"] {
+            assert!(matches!(
+                evaluate(&format!("{op} {arg}")),
+                Err(Error::Type(_))
+            ));
+        }
+        let expr = format!(
+            r#"let x = "{}/a"; in map {op} (builtins.genList (_: x) 2048)"#,
+            "x".repeat(8192)
+        );
+        assert_eq!(evaluate(&expr), Err(Error::Limit));
+    }
+}

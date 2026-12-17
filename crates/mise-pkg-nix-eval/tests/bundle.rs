@@ -449,3 +449,18 @@ fn version_manifest_filters_packages_by_major_component() {
     assert_eq!(package("index").unwrap().name, "index-2.1.0");
     assert_eq!(package("disabled"), Err(Error::Missing("disabled".into())));
 }
+
+#[test]
+fn less_than_uses_shared_identifier_order_and_rejects_path_ordering() {
+    let mut files = named(r#"let alpha = 0; in if import ./compare then "yes" else "no""#);
+    files.insert(
+        "compare".into(),
+        r#"builtins.lessThan [{ zulu = 1; alpha = throw "early"; }] [{ zulu = 2; alpha = 0; }]"#
+            .into(),
+    );
+    assert_eq!(plan(&files), Err(Error::Throw("early".into())));
+    for test in ["builtins.lessThan ./a ./b", "./a < ./b"] {
+        let files = named(&format!(r#"if {test} then "yes" else "no""#));
+        assert!(matches!(plan(&files), Err(Error::Type(_))));
+    }
+}

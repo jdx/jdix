@@ -4,8 +4,15 @@
 //! and computed paths, both forms of `inherit`, updates (`//`), fallbacks (`or`),
 //! attribute tests (`?`), functions with name or set parameters (including
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
-//! boolean operators (`!`, `&&`, `||`, `->`), numeric/string addition,
+//! boolean operators (`!`, `&&`, `||`, `->`), arithmetic, string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
+//! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings and lists.
+//! `builtins.lessThan` is the curried form of `<`.
+//! Paths remain opaque to ordering. List comparison stops at the first unequal pair.
+//!
+//! Arithmetic uses checked signed 64-bit integers. Multiplication and division
+//! bind more tightly than addition and subtraction. Integer division truncates
+//! toward zero. Use spaces around `/` to distinguish it from a path literal.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
@@ -14,7 +21,7 @@
 //! `builtins.fromJSON` decodes a complete string into plain data. It accepts
 //! null, booleans, signed 64-bit integers, strings, lists and objects. Later
 //! duplicate keys win after all values are checked. Finite binary64 values
-//! can be used internally for comparisons, addition, explicit `toString` and
+//! can be used internally for comparisons, arithmetic, explicit `toString` and
 //! derivation argument lists. `builtins.floor` and `builtins.ceil` round to
 //! signed 64-bit integers and reject integer inputs inexact in binary64.
 //! Returning floats as plain data, embedded NULs, the reserved key
@@ -33,7 +40,7 @@
 //! between ASCII digits and other characters. It preserves leading zeros
 //! and omits empty components. [`builtins.compareVersions`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-compareVersions)
 //! returns -1, 0 or 1 using Nix component order. The optional [CompatibilityTarget]
-//! only affects version queries. Unsupported built-ins still fail closed.
+//! enables version and pure environment queries. Other unsupported built-ins still fail closed.
 //! `abort` and `builtins.abort` return [Error::Abort] when demanded.
 //!
 //! `builtins.head` forces only the first element. `builtins.tail` returns the
@@ -71,7 +78,7 @@
 //! definition. A pattern alias retains the original set without filling in defaults.
 //! Only static names introduce variables in a recursive set.
 //! A `with` expression consults sets lazily after lexical lookup. Opening
-//! `builtins` as a scope only exposes supported names. For any other name
+//! `builtins` as a scope only exposes supported names. For an unsupported name
 //! the evaluator reports an unsupported built-in before probing outer sets.
 //!
 //! Set equality visits ordinary identifiers in order of first use across
@@ -150,6 +157,7 @@ pub enum Error {
     MissingSource(String),
     InvalidPackage(&'static str),
     Overflow,
+    DivisionByZero,
     Throw(String),
     Abort(String),
     AssertionFailed,
@@ -175,6 +183,7 @@ impl fmt::Display for Error {
                 f.write_str("expected a version 7 flake lock with only the root node")
             }
             Self::InvalidPackage(reason) => write!(f, "invalid package: {reason}"),
+            Self::DivisionByZero => f.write_str("division by zero"),
             Self::Overflow => f.write_str("integer overflow"),
             Self::Throw(message) => f.write_str(message),
             Self::Abort(message) => write!(f, "evaluation aborted: {message}"),
@@ -203,16 +212,17 @@ type Result<T> = std::result::Result<T, Error>;
 /// assert_eq!(evaluate("let id = x: x; in id { n = 42; }.n"), Ok(Value::Int(42)));
 /// ```
 pub fn evaluate(source: &str) -> Result<Value> {
-    let expr = parse::parse(source)?;
-    eval::run(&expr, None, &[], None)
+    eval::run(source, None, &[], None)
 }
 
-/// A version reported to expressions that gate behavior on `builtins.nixVersion`.
+/// An explicit target for pure expressions that probe the evaluator.
 /// Selecting a target does not provide all of that Nix version's features.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CompatibilityTarget {
-    /// Report the version of the Nix 2.36.0 reference used in differential tests.
+    /// Report Nix 2.36.0. `builtins.getEnv` returns an empty string, and
+    /// `builtins.currentTime` and `builtins.currentSystem` are absent.
+    /// No host environment, clock or platform information is read.
     Nix2_36,
 }
 
@@ -234,10 +244,9 @@ impl CompatibilityTarget {
     }
 
     /// Evaluate plain data with an explicit language target. [evaluate] and
-    /// package planning leave `builtins.nixVersion` unsupported by default.
+    /// package planning leave these target-specific queries unsupported.
     pub fn evaluate(self, source: &str) -> Result<Value> {
-        let expr = parse::parse(source)?;
-        eval::run(&expr, None, &[], Some(self))
+        eval::run(source, None, &[], Some(self))
     }
 }
 
@@ -263,6 +272,5 @@ pub fn evaluate_output(
     inputs: &BTreeMap<String, Value>,
     path: &[&str],
 ) -> Result<Value> {
-    let expr = parse::parse(source)?;
-    eval::run(&expr, Some(inputs), path, None)
+    eval::run(source, Some(inputs), path, None)
 }

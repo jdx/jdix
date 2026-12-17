@@ -1,15 +1,8 @@
 use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH};
-use crate::parse::IdentifierOrder;
 use crate::{Error, Result};
 
 impl<'a> Eval<'a> {
-    fn equal_item(
-        &mut self,
-        left: Id,
-        right: Id,
-        depth: usize,
-        order: &IdentifierOrder,
-    ) -> Result<bool> {
+    fn equal_item(&mut self, left: Id, right: Id, depth: usize) -> Result<bool> {
         self.charge(32)?;
         let lhs = self.force(left, depth)?;
         let rhs = self.force(right, depth)?;
@@ -22,16 +15,39 @@ impl<'a> Eval<'a> {
         {
             return Ok(true);
         }
-        self.equal(lhs, rhs, depth, order)
+        self.equal(lhs, rhs, depth)
     }
 
-    pub(super) fn equal(
-        &mut self,
-        left: Head<'a>,
-        right: Head<'a>,
-        depth: usize,
-        order: &IdentifierOrder,
-    ) -> Result<bool> {
+    pub(super) fn less(&mut self, left: Head<'a>, right: Head<'a>, depth: usize) -> Result<bool> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::Limit);
+        }
+        match (left, right) {
+            (Head::Int(a), Head::Int(b)) => Ok(a < b),
+            (Head::Float(a), Head::Float(b)) => Ok(a < b),
+            (Head::Int(a), Head::Float(b)) => Ok((a as f64) < b),
+            (Head::Float(a), Head::Int(b)) => Ok(a < b as f64),
+            (Head::String(a), Head::String(b)) => {
+                self.charge(a.len().min(b.len()))?;
+                Ok(a < b)
+            }
+            (Head::List(a), Head::List(b)) => {
+                // Equal prefixes need not themselves be orderable. Only
+                // force elements through the first difference.
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    if !self.equal_item(x, y, depth + 1)? {
+                        let left = self.force(x, depth + 1)?;
+                        let right = self.force(y, depth + 1)?;
+                        return self.less(left, right, depth + 1);
+                    }
+                }
+                Ok(a.len() < b.len())
+            }
+            _ => Err(Error::Type("orderable operands of compatible types")),
+        }
+    }
+
+    pub(super) fn equal(&mut self, left: Head<'a>, right: Head<'a>, depth: usize) -> Result<bool> {
         if depth >= MAX_EVAL_DEPTH {
             return Err(Error::Limit);
         }
@@ -52,7 +68,7 @@ impl<'a> Eval<'a> {
                     return Ok(false);
                 }
                 for (&x, &y) in a.iter().zip(b.iter()) {
-                    if !self.equal_item(x, y, depth + 1, order)? {
+                    if !self.equal_item(x, y, depth + 1)? {
                         return Ok(false);
                     }
                 }
@@ -66,16 +82,16 @@ impl<'a> Eval<'a> {
                     && let (Some(x), Some(y)) =
                         (self.lookup(&a, "outPath")?, self.lookup(&b, "outPath")?)
                 {
-                    return self.equal_item(x, y, depth + 1, order);
+                    return self.equal_item(x, y, depth + 1);
                 }
                 if a.len() != b.len() {
                     return Ok(false);
                 }
-                let left = self.comparison_order(&a, order)?;
-                let right = self.comparison_order(&b, order)?;
+                let left = self.comparison_order(&a)?;
+                let right = self.comparison_order(&b)?;
                 for ((ka, x), (kb, y)) in left.into_iter().zip(right) {
                     self.charge(1 + ka.len().min(kb.len()))?;
-                    if ka != kb || !self.equal_item(x, y, depth + 1, order)? {
+                    if ka != kb || !self.equal_item(x, y, depth + 1)? {
                         return Ok(false);
                     }
                 }
@@ -149,17 +165,13 @@ impl<'a> Eval<'a> {
         }
     }
 
-    fn comparison_order<'s>(
-        &mut self,
-        fields: &'s Fields<'a>,
-        order: &IdentifierOrder,
-    ) -> Result<Vec<(&'s str, Id)>> {
+    fn comparison_order<'s>(&mut self, fields: &'s Fields<'a>) -> Result<Vec<(&'s str, Id)>> {
         let mut sorted = Vec::new();
         for (name, id) in fields {
             self.charge(64 + name.len())?;
             sorted.push((name.as_ref(), *id));
         }
-        sorted.sort_by_cached_key(|(name, _)| order.rank(name));
+        sorted.sort_by_cached_key(|(name, _)| self.order.rank(name));
         Ok(sorted)
     }
 

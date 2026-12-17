@@ -7,8 +7,10 @@ pub(super) enum Primitive {
     FunctionArgs,
     FromJson,
     FromToml,
+    GetEnv,
     SplitVersion,
     CompareVersions(Option<Id>),
+    LessThan(Option<Id>),
     Abort,
     Floor,
     Ceil,
@@ -24,6 +26,8 @@ pub(super) enum Primitive {
     ConcatMap(Option<Id>),
     MapAttrs(Option<Id>),
     RemoveAttrs(Option<Id>),
+    BaseNameOf,
+    DirOf,
     ToString,
     Derivation,
     Import,
@@ -63,8 +67,22 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         match op {
             Primitive::FromJson => self.decode_json(arg, depth),
+            Primitive::GetEnv => {
+                // Pure Nix still forces and type-checks the name. Never
+                // consult the process environment, even for an empty name.
+                let Head::String(_) = self.force(arg, depth)? else {
+                    return Err(Error::Type("string argument to getEnv"));
+                };
+                Ok(Head::String("".into()))
+            }
             Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
+            Primitive::LessThan(None) => Ok(Head::Primitive(Primitive::LessThan(Some(arg)))),
+            Primitive::LessThan(Some(left)) => {
+                let lhs = self.force(left, depth)?;
+                let rhs = self.force(arg, depth)?;
+                Ok(Head::Bool(self.less(lhs, rhs, depth)?))
+            }
             Primitive::CompareVersions(None) => {
                 Ok(Head::Primitive(Primitive::CompareVersions(Some(arg))))
             }
@@ -172,6 +190,31 @@ impl<'a> Eval<'a> {
             }
             Primitive::ZipAttrsWith(Some(function)) => self.zip_attrs_with(function, arg, depth),
             Primitive::ListToAttrs => self.list_to_attrs(arg, depth),
+            Primitive::BaseNameOf | Primitive::DirOf => {
+                let value = self.force(arg, depth)?;
+                let mut text = String::new();
+                self.stringify(
+                    value,
+                    &mut text,
+                    &mut Vec::new(),
+                    depth + 1,
+                    Coercion::StringOnly,
+                )?;
+                // Nix splits on literal slashes on every host. Only baseNameOf
+                // drops one trailing slash. Neither operation normalizes paths.
+                self.charge(text.len() + 1)?;
+                let part = if matches!(op, Primitive::BaseNameOf) {
+                    let trimmed = text.strip_suffix('/').unwrap_or(&text);
+                    trimmed.rsplit_once('/').map_or(trimmed, |(_, name)| name)
+                } else {
+                    match text.rsplit_once('/') {
+                        None => ".",
+                        Some(("", _)) => "/",
+                        Some((parent, _)) => parent,
+                    }
+                };
+                Ok(Head::String(part.into()))
+            }
             Primitive::ToString => {
                 let value = self.force(arg, depth)?;
                 let mut output = String::new();

@@ -14,7 +14,7 @@ mod values;
 mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
-use crate::parse::{Expr, Param};
+use crate::parse::{Arithmetic, Comparison, Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
@@ -97,6 +97,7 @@ enum Head<'a> {
 
 struct Eval<'a> {
     heap: Vec<Thunk<'a>>,
+    order: &'a IdentifierOrder,
     budget: usize,
     planning: bool,
     target: Option<crate::CompatibilityTarget>,
@@ -112,15 +113,52 @@ fn float_sum<'a>(x: f64, y: f64) -> Result<Head<'a>> {
     Ok(Head::Float(sum))
 }
 
+fn numeric<'a>(left: Head<'a>, op: &Arithmetic, right: Head<'a>) -> Result<Head<'a>> {
+    // Nix forces both operands, then checks the denominator before
+    // converting the numerator. This also rejects negative floating zero.
+    if matches!(op, Arithmetic::Divide) && matches!(right, Head::Int(0) | Head::Float(0.0)) {
+        return Err(Error::DivisionByZero);
+    }
+    let (x, y) = match (left, right) {
+        (Head::Int(x), Head::Int(y)) => {
+            let value = match op {
+                Arithmetic::Add => x.checked_add(y),
+                Arithmetic::Subtract => x.checked_sub(y),
+                Arithmetic::Multiply => x.checked_mul(y),
+                Arithmetic::Divide => x.checked_div(y),
+            };
+            return value.map(Head::Int).ok_or(Error::Overflow);
+        }
+        (Head::Float(x), Head::Float(y)) => (x, y),
+        (Head::Int(x), Head::Float(y)) => (x as f64, y),
+        (Head::Float(x), Head::Int(y)) => (x, y as f64),
+        _ if matches!(op, Arithmetic::Add) => {
+            return Err(Error::Type("two numbers or two strings"));
+        }
+        _ => return Err(Error::Type("two numbers")),
+    };
+    let value = match op {
+        Arithmetic::Add => return float_sum(x, y),
+        Arithmetic::Subtract => x - y,
+        Arithmetic::Multiply => x * y,
+        Arithmetic::Divide => x / y,
+    };
+    if !value.is_finite() {
+        return Err(Error::Unsupported("non-finite arithmetic result"));
+    }
+    Ok(Head::Float(value))
+}
+
 pub(crate) fn run(
-    expr: &Expr,
+    source: &str,
     inputs: Option<&BTreeMap<String, Value>>,
     path: &[&str],
     target: Option<crate::CompatibilityTarget>,
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, false, None)?;
+    let (expr, order) = crate::parse::parse(source)?;
+    let (mut eval, globals) = Eval::new(&expr, &order, false, None)?;
     eval.target = target;
-    let mut head = eval.evaluate(expr, &globals, 0)?;
+    let mut head = eval.evaluate(&expr, &globals, 0)?;
     if let Some(inputs) = inputs {
         let outputs = eval.select(head, "outputs", 0)?;
         let args = eval.input_set(inputs, 0)?;
@@ -139,7 +177,7 @@ pub(crate) fn archive(
     bundle: &Bundle<'_>,
     target: crate::CompatibilityTarget,
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, false, Some(bundle))?;
+    let (mut eval, globals) = Eval::new(expr, bundle.order(), false, Some(bundle))?;
     eval.target = Some(target);
     let head = eval.evaluate(expr, &globals, 0)?;
     eval.materialize(head, &mut Vec::new())
@@ -147,11 +185,12 @@ pub(crate) fn archive(
 
 pub(crate) fn package(
     expr: &Expr,
+    order: &IdentifierOrder,
     bundle: Option<&Bundle<'_>>,
     system: &str,
     name: &str,
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, true, bundle)?;
+    let (mut eval, globals) = Eval::new(expr, order, true, bundle)?;
     let root = eval.evaluate(expr, &globals, 0)?;
     let outputs = eval.select(root, "outputs", 0)?;
     // The outputs function receives its own result lazily. Demanding self
@@ -174,10 +213,16 @@ pub(crate) fn package(
 }
 
 impl<'a> Eval<'a> {
-    fn new(expr: &Expr, planning: bool, bundle: Option<&'a Bundle<'a>>) -> Result<(Self, Env<'a>)> {
+    fn new(
+        expr: &Expr,
+        order: &'a IdentifierOrder,
+        planning: bool,
+        bundle: Option<&'a Bundle<'a>>,
+    ) -> Result<(Self, Env<'a>)> {
         // Globals are lexical bindings too. They take precedence over with.
         let mut eval = Self {
             heap: Vec::new(),
+            order,
             budget: 8 * 1024 * 1024,
             planning,
             target: None,
@@ -185,6 +230,10 @@ impl<'a> Eval<'a> {
         };
         let globals = BTreeMap::from([
             ("abort", Thunk::Done(Head::Primitive(Primitive::Abort))),
+            (
+                "baseNameOf",
+                Thunk::Done(Head::Primitive(Primitive::BaseNameOf)),
+            ),
             ("builtins", Thunk::Done(Head::Builtins)),
             (
                 "derivation",
@@ -194,6 +243,7 @@ impl<'a> Eval<'a> {
                     Thunk::Unsupported("built-in")
                 },
             ),
+            ("dirOf", Thunk::Done(Head::Primitive(Primitive::DirOf))),
             ("false", Thunk::Done(Head::Bool(false))),
             (
                 "fromTOML",
@@ -297,7 +347,11 @@ impl<'a> Eval<'a> {
                         return self.force(id, depth);
                     }
                 }
-                Head::Builtins => return self.select(set, name, depth),
+                Head::Builtins => {
+                    if let Some(value) = self.try_select(&set, name, depth)? {
+                        return Ok(value);
+                    }
+                }
                 Head::Recipe(_) => {
                     return Err(Error::Unsupported("derivation attribute selection"));
                 }
@@ -406,15 +460,20 @@ impl<'a> Eval<'a> {
                 });
                 self.evaluate(body, &scope, depth + 1)
             }
-            Expr::Equal {
+            Expr::Compare {
                 left,
                 right,
-                negate,
-                order,
+                comparison,
             } => {
                 let lhs = self.evaluate(left, env, depth + 1)?;
                 let rhs = self.evaluate(right, env, depth + 1)?;
-                Ok(Head::Bool(self.equal(lhs, rhs, depth, order)? != *negate))
+                let result = match comparison {
+                    Comparison::Equal | Comparison::NotEqual => self.equal(lhs, rhs, depth)?,
+                    Comparison::Less | Comparison::NotLess => self.less(lhs, rhs, depth)?,
+                };
+                Ok(Head::Bool(
+                    result != matches!(comparison, Comparison::NotEqual | Comparison::NotLess),
+                ))
             }
             Expr::Let(fields, body) => {
                 let bindings = self.bind(fields, env, true, depth)?;
@@ -480,34 +539,31 @@ impl<'a> Eval<'a> {
                 }
                 Ok(Head::String(output.into()))
             }
-            Expr::Add(terms) => {
-                let mut sum = self.evaluate(&terms[0], env, depth + 1)?;
-                for term in &terms[1..] {
-                    sum = match (sum, self.evaluate(term, env, depth + 1)?) {
-                        (Head::Int(x), Head::Int(y)) => {
-                            Head::Int(x.checked_add(y).ok_or(Error::Overflow)?)
-                        }
-                        (Head::Float(x), Head::Float(y)) => float_sum(x, y)?,
-                        (Head::Int(x), Head::Float(y)) | (Head::Float(y), Head::Int(x)) => {
-                            float_sum(x as f64, y)?
-                        }
-                        (Head::String(x), Head::String(y)) => {
+            Expr::Arithmetic(first, rest) => {
+                let mut value = self.evaluate(first, env, depth + 1)?;
+                for (op, term) in rest {
+                    let right = self.evaluate(term, env, depth + 1)?;
+                    value = match (op, value, right) {
+                        (Arithmetic::Add, Head::String(x), Head::String(y)) => {
                             self.charge(x.len() + y.len())?;
                             Head::String(format!("{x}{y}").into())
                         }
-                        (Head::Raw(tree, _), Head::String(suffix)) => {
+                        (Arithmetic::Add, Head::Raw(tree, _), Head::String(suffix)) => {
                             self.raw_path(tree, &suffix)?
                         }
-                        (Head::RawPath(tree, path), Head::String(suffix)) if path.is_empty() => {
+                        (Arithmetic::Add, Head::RawPath(tree, path), Head::String(suffix))
+                            if path.is_empty() =>
+                        {
                             self.raw_path(tree, &suffix)?
                         }
-                        (Head::Path(_), _) | (_, Head::Path(_)) => {
+                        (Arithmetic::Add, Head::Path(_), _)
+                        | (Arithmetic::Add, _, Head::Path(_)) => {
                             return Err(Error::Unsupported("path addition"));
                         }
-                        _ => return Err(Error::Type("two numbers or two strings")),
+                        (_, left, right) => numeric(left, op, right)?,
                     };
                 }
-                Ok(sum)
+                Ok(value)
             }
             Expr::Not(value) => Ok(Head::Bool(!self.condition(value, env, depth)?)),
             Expr::And(terms) | Expr::Or(terms) | Expr::Imply(terms) => {

@@ -37,6 +37,20 @@ pub(crate) enum Param {
     },
 }
 
+pub(crate) enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    NotLess,
+}
+
+pub(crate) enum Arithmetic {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
 pub(crate) enum Expr {
     Int(i64),
     String(String),
@@ -59,15 +73,14 @@ pub(crate) enum Expr {
     Update(Vec<Expr>),
     HasAttr(Box<Expr>, Vec<Vec<Name>>),
     With(Box<Expr>, Box<Expr>),
-    Equal {
+    Compare {
         left: Box<Expr>,
         right: Box<Expr>,
-        negate: bool,
-        order: Rc<IdentifierOrder>,
+        comparison: Comparison,
     },
     Lambda(Param, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
-    Add(Vec<Expr>),
+    Arithmetic(Box<Expr>, Vec<(Arithmetic, Expr)>),
     Not(Box<Expr>),
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -100,20 +113,21 @@ impl IdentifierOrder {
 
 pub(crate) struct ParseState {
     remaining: Cell<usize>,
-    order: Rc<IdentifierOrder>,
+    pub(crate) order: IdentifierOrder,
 }
 
 impl ParseState {
     pub(crate) fn new() -> Self {
         Self {
             remaining: Cell::new(MAX_TOKENS),
-            order: Rc::default(),
+            order: IdentifierOrder::default(),
         }
     }
 }
 
-pub(crate) fn parse(source: &str) -> Result<Expr> {
-    parse_file(source, None, &ParseState::new())
+pub(crate) fn parse(source: &str) -> Result<(Expr, IdentifierOrder)> {
+    let state = ParseState::new();
+    Ok((parse_file(source, None, &state)?, state.order))
 }
 
 pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseState) -> Result<Expr> {
@@ -125,16 +139,13 @@ pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseStat
     state
         .remaining
         .set(state.remaining.get() - (tokens.len() - 1));
-    // A set comparison may stop before forcing later fields. Even a file
-    // without comparisons can establish identifier order for another file.
-    // Record names in parse order, never in the order of the source map.
-    if origin.is_some() || tokens.iter().any(|t| matches!(t.text, "==" | "!=")) {
-        state.order.record(&tokens);
-    }
+    // Set equality can be reached through a dynamically selected
+    // lessThan even without an operator in the source. Record identifier
+    // order across all demanded files, never in source map order.
+    state.order.record(&tokens);
     let mut parser = Parser {
         tokens: &tokens,
         origin: origin.map(Rc::new),
-        order: state.order.clone(),
     };
     let expr = parser.expression(0)?;
     parser.expect("", "end of expression")?;
@@ -143,7 +154,6 @@ pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseStat
 
 struct Parser<'a> {
     origin: Option<Rc<Origin>>,
-    order: Rc<IdentifierOrder>,
     tokens: &'a [Token<'a>],
 }
 
@@ -267,19 +277,42 @@ impl<'a> Parser<'a> {
     }
 
     fn equality(&mut self, depth: usize) -> Result<Expr> {
-        // Equality is non-associative and has lower precedence than //.
+        // Both levels are non-associative. Ordering binds more tightly.
+        let left = self.ordering(depth)?;
+        let comparison = match self.peek(0) {
+            "==" => Comparison::Equal,
+            "!=" => Comparison::NotEqual,
+            _ => return Ok(left),
+        };
+        self.take();
+        let right = self.ordering(depth)?;
+        Ok(Self::compare(left, right, comparison))
+    }
+
+    fn ordering(&mut self, depth: usize) -> Result<Expr> {
         let left = self.update(depth)?;
-        if !matches!(self.peek(0), "==" | "!=") {
-            return Ok(left);
-        }
-        let negate = self.take() == "!=";
+        let op = self.peek(0);
+        let comparison = match op {
+            "<" | ">" => Comparison::Less,
+            "<=" | ">=" => Comparison::NotLess,
+            _ => return Ok(left),
+        };
+        self.take();
         let right = self.update(depth)?;
-        Ok(Expr::Equal {
+        // The reversal also determines which operand Nix forces first.
+        Ok(if matches!(op, ">" | "<=") {
+            Self::compare(right, left, comparison)
+        } else {
+            Self::compare(left, right, comparison)
+        })
+    }
+
+    fn compare(left: Expr, right: Expr, comparison: Comparison) -> Expr {
+        Expr::Compare {
             left: Box::new(left),
             right: Box::new(right),
-            negate,
-            order: self.order.clone(),
-        })
+            comparison,
+        }
     }
 
     fn update(&mut self, depth: usize) -> Result<Expr> {
@@ -287,7 +320,39 @@ impl<'a> Parser<'a> {
     }
 
     fn add(&mut self, depth: usize) -> Result<Expr> {
-        self.chain(depth, "+", Self::concat, Expr::Add)
+        self.arithmetic(depth, Self::product, |op| match op {
+            "+" => Some(Arithmetic::Add),
+            "-" => Some(Arithmetic::Subtract),
+            _ => None,
+        })
+    }
+
+    fn product(&mut self, depth: usize) -> Result<Expr> {
+        self.arithmetic(depth, Self::concat, |op| match op {
+            "*" => Some(Arithmetic::Multiply),
+            "/" => Some(Arithmetic::Divide),
+            _ => None,
+        })
+    }
+
+    // Mixed runs associate to the left. Keep them flat like other infix chains.
+    fn arithmetic(
+        &mut self,
+        depth: usize,
+        operand: fn(&mut Self, usize) -> Result<Expr>,
+        operator: fn(&str) -> Option<Arithmetic>,
+    ) -> Result<Expr> {
+        let first = operand(self, depth)?;
+        let mut rest = Vec::new();
+        while let Some(op) = operator(self.peek(0)) {
+            self.take();
+            rest.push((op, operand(self, depth)?));
+        }
+        if rest.is_empty() {
+            Ok(first)
+        } else {
+            Ok(Expr::Arithmetic(Box::new(first), rest))
+        }
     }
 
     fn pattern(&mut self, depth: usize, prefix: bool) -> Result<Param> {
@@ -362,11 +427,16 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Not(Box::new(self.add(depth + 1)?)));
         }
         if self.eat("-") {
-            if !self.peek(0).starts_with(|c: char| c.is_ascii_digit()) {
-                return Err(Error::Unsupported("non-literal negation"));
+            if depth + 1 >= 64 {
+                return Err(Error::Limit);
             }
-            let n: i64 = self.take().parse().map_err(|_| Error::Overflow)?;
-            return Ok(Expr::Int(-n));
+            // Bind through application and selection, but stop before ?.
+            // Nix subtracts from integer zero, including for floating zero.
+            let value = self.operand(depth + 1)?;
+            return Ok(Expr::Arithmetic(
+                Box::new(Expr::Int(0)),
+                vec![(Arithmetic::Subtract, value)],
+            ));
         }
         self.application(depth)
     }

@@ -97,7 +97,7 @@ fn version_gates_are_explicit_and_report_unmet_requirements() {
         Ok(Value::String("2.36.0".into()))
     );
     assert!(matches!(
-        target.evaluate(r#"builtins.getEnv "HOME""#),
+        target.evaluate(r#"builtins.readFile "manifest""#),
         Err(Error::Unsupported(_))
     ));
     assert!(matches!(

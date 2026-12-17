@@ -43,8 +43,8 @@ pub fn plan_locked_package(
     package: &str,
 ) -> Result<PackagePlan> {
     check_lock(lock)?;
-    let expr = parse::parse(source)?;
-    plan(&expr, None, system, package)
+    let (expr, order) = parse::parse(source)?;
+    plan(&expr, &order, None, system, package)
 }
 
 /// Plan a package from an in-memory bundle rooted at `flake.nix`.
@@ -79,7 +79,13 @@ pub fn plan_locked_package_bundle(
 ) -> Result<PackagePlan> {
     check_lock(lock)?;
     let bundle = Bundle::new(sources)?;
-    plan(bundle.root()?, Some(&bundle), system, package)
+    plan(
+        bundle.root()?,
+        bundle.order(),
+        Some(&bundle),
+        system,
+        package,
+    )
 }
 
 /// Plan a package from a caller-authenticated root and locked input graph.
@@ -117,12 +123,13 @@ pub fn plan_locked_package_graph(
 
 fn plan(
     expr: &Expr,
+    order: &parse::IdentifierOrder,
     bundle: Option<&Bundle<'_>>,
     system: &str,
     package: &str,
 ) -> Result<PackagePlan> {
     check_flake(expr)?;
-    recipe(eval::package(expr, bundle, system, package)?, system)
+    recipe(eval::package(expr, order, bundle, system, package)?, system)
 }
 
 pub(crate) fn recipe(value: Value, system: &str) -> Result<PackagePlan> {

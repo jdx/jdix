@@ -15,7 +15,12 @@ pub(super) struct Flake<'a> {
 }
 
 pub(crate) fn graph_package(sources: &Prepared<'_>, system: &str, name: &str) -> Result<Value> {
-    let (mut eval, _) = Eval::new(sources.bundle.root()?, true, Some(&sources.bundle))?;
+    let (mut eval, _) = Eval::new(
+        sources.bundle.root()?,
+        sources.bundle.order(),
+        true,
+        Some(&sources.bundle),
+    )?;
     let graph = &sources.graph;
     // Reserve one thunk per label before linking any edges. Following
     // aliases reuses that thunk even if the declaration paths differ.
