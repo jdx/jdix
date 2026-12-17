@@ -229,3 +229,87 @@ fn filter_source_forces_the_path_first_and_keeps_archive_authority() {
             .is_err()
     );
 }
+
+#[test]
+fn closure_hashes_lexical_patch_names_without_granting_read_authority() {
+    use mise_pkg_nix_eval::verified::flake_closure;
+    use mise_pkg_store::source::nar_hash;
+    use std::collections::BTreeMap;
+
+    // The same names and derivation were measured with offline Nix 2.36.0.
+    let flake = r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = let
+      dir = toString ./patches;
+      file = "example.patch";
+    in derivation {
+      name = "patch";
+      system = "x86_64-linux";
+      builder = "/never";
+      src = builtins.path { name = baseNameOf file; path = "${dir}/${file}"; };
+      renamed = builtins.path { name = "renamed"; path = dir + "/" + file; };
+    };
+  };
+}
+"#;
+    let plan = |text: &str| {
+        let mut nar = Vec::new();
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        link(&mut nar, "alias", b"patches");
+        file(&mut nar, "flake.nix", text.as_bytes());
+        link(&mut nar, "link", b"patches/example.patch");
+        entry(&mut nar, "patches", b"directory");
+        file(&mut nar, "example.patch", b"example");
+        tokens(&mut nar, &[b")", b")", b")"]);
+        let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+        let lock = r#"{"version":7,"root":"root","nodes":{"root":{}}}"#;
+        flake_closure(lock, &root, &BTreeMap::new(), "x86_64-linux", "default")
+    };
+    let closure = plan(flake).unwrap();
+    assert_eq!(
+        closure.drv_path,
+        "/nix/store/a6hjzialp9dphmgqz9ay9xbgnv6551bx-patch.drv"
+    );
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    assert_eq!(
+        env["src"],
+        "/nix/store/jlxqpznn87pbs20bm26gz7pg11lm8mhn-example.patch"
+    );
+    assert_eq!(
+        env["renamed"],
+        "/nix/store/4q4ck4rhz7p7fhn6wq99g8bqj0b2wij1-renamed"
+    );
+    assert!(closure.generated_sources.is_empty());
+
+    for expr in [
+        "dir",
+        "toString ./link",
+        "toString ./alias/example.patch",
+        r#"dir + "/../flake.nix""#,
+        r#""/etc/passwd""#,
+        r#"toString ./flake.nix; filter = _: _: true"#,
+    ] {
+        assert!(
+            plan(&flake.replace(r#""${dir}/${file}""#, expr)).is_err(),
+            "{expr}"
+        );
+    }
+    for op in [
+        "import",
+        "builtins.readFile",
+        "builtins.filterSource (_: _: true)",
+    ] {
+        for value in [
+            "(toString ./flake.nix)",
+            "(builtins.path { path = toString ./flake.nix; })",
+        ] {
+            // Both operations would succeed on the typed file. Force the
+            // operation without depending on its return type.
+            let input = flake.replace(
+                "dir + \"/\" + file",
+                &format!("builtins.seq ({op} {value}) ./flake.nix"),
+            );
+            assert!(plan(&input).is_err(), "{op} {value}");
+        }
+    }
+}
