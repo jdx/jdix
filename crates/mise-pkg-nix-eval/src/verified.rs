@@ -211,6 +211,11 @@ impl FlakeClosure {
 /// from its exact logical path in a verified archive. Such plain strings
 /// support no filters, links, directory copies, reads or imports.
 ///
+/// `builtins.fetchTree` can reuse a verified GitHub input by exact `owner`,
+/// `repo` and full `rev` with `type = "github"`. An optional `narHash` must
+/// match. The locked archive must have a timestamp and no revision count.
+/// Missing or conflicting inputs and other fetch options fail without I/O.
+///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
 /// with larger shared budgets of 1,408 files, 2,048 lookup paths, 8.25 MiB
 /// of source, 786,432 tokens and 384 times the usual work budget across
@@ -363,6 +368,7 @@ pub fn resolve_installable_at_with_git(
                 label.clone(),
                 LockedNode {
                     tree,
+                    pin: node.source.as_ref(),
                     flake: node.flake,
                     dir,
                     inputs: &node.inputs,
@@ -406,6 +412,9 @@ fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
         ("rev", Meta::Text(pin.rev.clone())),
         ("shortRev", Meta::Text(pin.rev.chars().take(7).collect())),
     ];
+    if pin.forge == locked_inputs::Forge::GithubGit {
+        info.push(("submodules", Meta::Bool(false)));
+    }
     if let Some(time) = pin.last_modified {
         info.extend(modified_fields(time));
     }

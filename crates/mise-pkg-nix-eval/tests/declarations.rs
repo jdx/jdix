@@ -524,3 +524,72 @@ fn github_revision_query_cannot_use_the_repository_name_as_a_revision() {
         .is_ok()
     );
 }
+
+fn git_lock(url: &str) -> Value {
+    let mut graph = lock();
+    let node = &mut graph["nodes"]["helpers_2"];
+    node["original"] = json!({"type":"git","url":url});
+    node["locked"] = json!({"type":"git","url":url,"rev":REV,"narHash":node["locked"]["narHash"]});
+    graph
+}
+
+#[test]
+fn git_declarations_bind_the_transport_and_explicit_options() {
+    let url = "https://github.com/tools/helpers.git";
+    let root = ROOT.replace("github:tools/helpers", &format!("git+{url}"));
+    let graph = git_lock(url);
+    reconcile(&root, &graph.to_string()).unwrap();
+    assert!(reconcile(ROOT, &graph.to_string()).is_err());
+    assert!(reconcile(&root, &lock().to_string()).is_err());
+    assert!(reconcile(&root.replace(".git\"", "\""), &graph.to_string()).is_err());
+    for (key, value, query) in [
+        ("rev", json!(REV), REV),
+        ("ref", json!("main"), "main"),
+        ("shallow", json!(true), "1"),
+    ] {
+        let source = root.replace(url, &format!("{url}?{key}={query}"));
+        let mut graph = graph.clone();
+        graph["nodes"]["helpers_2"]["original"][key] = value.clone();
+        if key == "rev" {
+            graph["nodes"]["helpers_2"]["locked"][key] = json!("1".repeat(40));
+        }
+        assert!(reconcile(&source, &graph.to_string()).is_err());
+        graph["nodes"]["helpers_2"]["locked"][key] = value;
+        reconcile(&source, &graph.to_string()).unwrap();
+        assert!(reconcile(&root, &graph.to_string()).is_err());
+    }
+}
+
+#[test]
+fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
+    for path in [
+        "example.org/tools/helpers",
+        "user@github.com/tools/helpers",
+        "github.com:443/tools/helpers",
+        "github.com/tools/..",
+        "github.com/tools/a/b",
+        "github.com/tools/a%2fb",
+        "github.com/tools/repo?ref=main",
+    ] {
+        let url = format!("https://{path}");
+        let root = ROOT.replace("github:tools/helpers", &format!("git+{url}"));
+        assert!(
+            reconcile(&root, &git_lock(&url).to_string()).is_err(),
+            "{path}"
+        );
+    }
+    let url = "https://github.com/tools/helpers";
+    let root = ROOT.replace("github:tools/helpers", &format!("git+{url}"));
+    for (key, value) in [
+        ("url", json!("https://github.com/tools/other")),
+        ("rev", json!("0".repeat(40))),
+        ("dir", json!("sub")),
+        ("submodules", json!(true)),
+        ("shallow", json!(true)),
+        ("allRefs", json!(true)),
+    ] {
+        let mut graph = git_lock(url);
+        graph["nodes"]["helpers_2"]["locked"][key] = value;
+        assert!(reconcile(&root, &graph.to_string()).is_err(), "{key}");
+    }
+}

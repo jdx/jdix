@@ -1,0 +1,262 @@
+//! The public Go module proxy delivers ZIPs. Build their canonical NARs
+//! from file data without unpacking into a filesystem or invoking Go.
+
+use super::{Json, Kind, Recipe, STORE, check_name};
+use crate::{BuildError, Input};
+use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {
+    mise_pkg_store::source::{TarballLimits, nar_from_files},
+    std::io::{self, Cursor, Read},
+    zip::{
+        CompressionMethod, ZipArchive,
+        read::{ArchiveOffset, Config},
+    },
+};
+
+// Verified copied store identity of the gomod2nix Go module fetch script
+// at 6df2d275f3b204b528f41ae9679b30e08e183a70. The script is never run.
+const FETCH_SCRIPT: &str = "q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh";
+
+/// Explicit host approval to request exact, publicly available Go modules
+/// from proxy.golang.org. Supply only module and version pairs the host
+/// allows sharing with that service.
+#[derive(Clone, Debug, Default)]
+pub struct PublicGoProxy(BTreeSet<GoModule>);
+
+impl PublicGoProxy {
+    pub fn new<'a>(
+        versions: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, BuildError> {
+        versions
+            .into_iter()
+            .map(|(path, version)| {
+                GoModule::new(path, version).ok_or_else(|| {
+                    BuildError::Invalid("invalid public Go module or version".into())
+                })
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    pub(super) fn allows(&self, module: &GoModule) -> bool {
+        self.0.contains(module)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct GoModule {
+    path: String,
+    version: String,
+}
+
+impl GoModule {
+    fn new(path: &str, version: &str) -> Option<Self> {
+        let (domain, _) = path.split_once('/')?;
+        let valid_domain = domain.contains('.')
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            });
+        let valid_path = path.len() <= 4096
+            && path.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with('.')
+                    && !part.ends_with('.')
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+            });
+        let core = version.strip_prefix('v')?.split(['-', '+']).next()?;
+        let valid_version = version.len() <= 255
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+            && core.split('.').count() == 3
+            && core
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        (valid_domain && valid_path && valid_version).then(|| Self {
+            path: path.into(),
+            version: version.into(),
+        })
+    }
+
+    fn url(&self) -> String {
+        format!(
+            "https://proxy.golang.org/{}/@v/{}.zip",
+            escaped(&self.path),
+            escaped(&self.version),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn nar(&self, archive: impl Read) -> io::Result<Vec<u8>> {
+        let limits = TarballLimits::default();
+        let mut zip = Vec::new();
+        archive
+            .take(limits.nar_bytes as u64 + 1)
+            .read_to_end(&mut zip)?;
+        if zip.len() > limits.nar_bytes {
+            return Err(invalid("Go module ZIP exceeds size limit"));
+        }
+        let (entries, directory_start) = zip_directory(&zip, limits.entries)?;
+        let mut archive = ZipArchive::with_config(
+            Config {
+                archive_offset: ArchiveOffset::Known(0),
+            },
+            Cursor::new(&zip),
+        )?;
+        if archive.len() != entries || archive.central_directory_start() != directory_start as u64 {
+            return Err(invalid("inconsistent Go module ZIP directory"));
+        }
+        archive.validate_header_consistency()?;
+        let prefix = format!("{}@{}/", self.path, self.version);
+        let mut files = Vec::new();
+        let mut remaining = limits.nar_bytes;
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index)?;
+            let name = std::str::from_utf8(entry.name_raw())
+                .map_err(|_| invalid("invalid Go module ZIP path"))?;
+            let path = name
+                .strip_prefix(&prefix)
+                .map(|path| path.strip_suffix('/').unwrap_or(path))
+                .ok_or_else(|| invalid("incorrect Go module ZIP prefix"))?;
+            if entry.is_dir() && path.is_empty() {
+                continue;
+            }
+            if path
+                .split('/')
+                .any(|part| matches!(part, "" | "." | "..") || part.contains(['\\', '\0']))
+            {
+                return Err(invalid("invalid Go module ZIP path"));
+            }
+            let size = usize::try_from(entry.size())
+                .map_err(|_| invalid("Go module ZIP exceeds size limit"))?;
+            remaining = remaining
+                .checked_sub(size)
+                .and_then(|bytes| bytes.checked_sub(path.len()))
+                .ok_or_else(|| invalid("Go module ZIP exceeds size limit"))?;
+            if entry.is_dir() {
+                continue;
+            }
+            if entry.is_symlink()
+                || !matches!(entry.unix_mode().unwrap_or(0) & 0o170000, 0 | 0o100000)
+                || !matches!(
+                    entry.compression(),
+                    CompressionMethod::Stored | CompressionMethod::Deflated
+                )
+            {
+                return Err(invalid("unsupported Go module ZIP entry"));
+            }
+            if path
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".DS_Store"))
+            {
+                continue;
+            }
+            let path = path.to_owned();
+            let mut contents = Vec::new();
+            entry.take(size as u64 + 1).read_to_end(&mut contents)?;
+            if contents.len() != size {
+                return Err(invalid("incorrect Go module ZIP entry size"));
+            }
+            files.push((path, contents));
+        }
+        let nar = nar_from_files(
+            files
+                .iter()
+                .map(|(path, bytes)| (path.as_str(), bytes.as_slice(), false)),
+        )?;
+        if nar.len() > limits.nar_bytes {
+            return Err(invalid("Go module NAR exceeds size limit"));
+        }
+        Ok(nar)
+    }
+}
+
+// Go proxy module archives use the ordinary end-of-central-directory
+// record. Bound the entry count before the ZIP reader allocates its index.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn zip_directory(bytes: &[u8], max_entries: usize) -> io::Result<(usize, usize)> {
+    let footer = bytes
+        .len()
+        .checked_sub(22)
+        .ok_or_else(|| invalid("incomplete Go module ZIP"))?;
+    let end = &bytes[footer..];
+    let word = |at| u16::from_le_bytes([end[at], end[at + 1]]);
+    let long = |at| u32::from_le_bytes([end[at], end[at + 1], end[at + 2], end[at + 3]]) as usize;
+    let entries = usize::from(word(10));
+    let size = long(12);
+    let start = long(16);
+    if !end.starts_with(b"PK\x05\x06")
+        || end[4..8] != [0; 4]
+        || word(8) != word(10)
+        || word(20) != 0
+        || entries == usize::from(u16::MAX)
+        || entries > max_entries
+        || entries > size / 46
+        || start.checked_add(size) != Some(footer)
+        || footer
+            .checked_sub(20)
+            .is_some_and(|at| bytes[at..].starts_with(b"PK\x06\x07"))
+    {
+        return Err(invalid("unsupported Go module ZIP directory"));
+    }
+    Ok((entries, start))
+}
+
+pub(super) fn recipe(json: &Json, inputs: &BTreeSet<Input>) -> Option<Recipe> {
+    let [flag, wrapper, script] = json.args.as_slice() else {
+        return None;
+    };
+    let wrapper = wrapper.strip_prefix(STORE)?;
+    let script = script.strip_prefix(STORE)?;
+    let shell = json
+        .builder
+        .strip_prefix(STORE)?
+        .strip_suffix("/bin/bash")?;
+    if flag != "-e"
+        || script != FETCH_SCRIPT
+        || !wrapper.ends_with("-source-stdenv.sh")
+        || check_name(wrapper).is_err()
+        || check_name(shell).is_err()
+        || ![wrapper, script]
+            .into_iter()
+            .all(|name| inputs.contains(&Input::Source(name.to_owned())))
+    {
+        return None;
+    }
+    let module = GoModule::new(json.env.get("goPackagePath")?, json.env.get("version")?)?;
+    let name = module.path.rsplit('/').next()?;
+    if json.name != format!("{name}_{}", module.version) {
+        return None;
+    }
+    Some(Recipe {
+        urls: vec![module.url()],
+        mirrors: None,
+        kind: Kind::GoModule(module),
+    })
+}
+
+fn escaped(part: &str) -> String {
+    let mut text = String::new();
+    for ch in part.chars() {
+        if ch.is_ascii_uppercase() {
+            text.push('!');
+            text.push(ch.to_ascii_lowercase());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}

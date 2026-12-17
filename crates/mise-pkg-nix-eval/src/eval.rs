@@ -13,6 +13,8 @@ mod derivation;
 mod equality;
 mod expression;
 #[cfg(feature = "verified-sources")]
+mod fetch_tree;
+#[cfg(feature = "verified-sources")]
 mod fetch_url;
 mod field_name;
 mod flakes;
@@ -101,6 +103,10 @@ enum Thunk<'a> {
         key: FieldName<'a>,
         argument: u32,
     },
+    Generated {
+        function: Id,
+        index: i64,
+    },
     Mapped {
         function: Id,
         argument: Id,
@@ -148,6 +154,8 @@ struct Eval<'a> {
     toml_bytes: usize,
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
+    #[cfg(feature = "verified-sources")]
+    github_trees: Vec<(crate::locked_inputs::Source, Id)>,
     #[cfg(feature = "verified-sources")]
     builtin_fields: Option<Rc<Fields<'a>>>,
     derivations: bool,
@@ -261,6 +269,8 @@ impl<'a> Eval<'a> {
             toml_bytes: DEFAULT_TOML_BYTES,
             #[cfg(feature = "verified-sources")]
             identities: Default::default(),
+            #[cfg(feature = "verified-sources")]
+            github_trees: Vec::new(),
             #[cfg(feature = "verified-sources")]
             builtin_fields: None,
             derivations,
@@ -474,6 +484,21 @@ impl<'a> Eval<'a> {
         }
     }
 
+    fn force_mapped(
+        &mut self,
+        id: Id,
+        function: Id,
+        argument: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        if depth >= self.depth_limit {
+            return Err(Error::Limit);
+        }
+        self.busy(id);
+        let func = self.force(function, depth + 1)?;
+        self.apply(func, argument, depth + 1)
+    }
+
     fn force_thunk(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
         let thunk = self.heap[id].clone();
         // A compact field may be a bare variable. Expand it before dispatch
@@ -539,13 +564,15 @@ impl<'a> Eval<'a> {
                 let partial = self.apply(func, key, depth + 2)?;
                 self.apply(partial, argument as usize, depth + 1)?
             }
+            Thunk::Generated { function, index } => {
+                // genList already paid for this argument. Publish the mapping
+                // before busy() logs it so tryEval retries reuse the same slot.
+                let argument = self.push(Thunk::Done(Head::Int(index)));
+                self.heap[id] = Thunk::Mapped { function, argument };
+                self.force_mapped(id, function, argument, depth)?
+            }
             Thunk::Mapped { function, argument } => {
-                if depth >= self.depth_limit {
-                    return Err(Error::Limit);
-                }
-                self.busy(id);
-                let func = self.force(function, depth + 1)?;
-                self.apply(func, argument, depth + 1)?
+                self.force_mapped(id, function, argument, depth)?
             }
             Thunk::Flake(node) => {
                 self.busy(id);
