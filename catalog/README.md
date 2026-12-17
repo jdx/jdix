@@ -1,7 +1,8 @@
 # Refresh the Nix index
 
 The index maps a tool, release and system to a pinned Nix output. R2 serves
-signed metadata only. The client downloads archives from the Nix cache.
+unsigned review objects and the signed client feed. Clients download package
+archives from the Nix cache.
 
 Build the internal CLI in this checkout. The online commands use the checkout's
 publisher scripts at the build-time checkout path and system Python 3 on Ubuntu.
@@ -37,6 +38,25 @@ checks the relocated binaries and removes the prefixes. It never runs them.
 Review the source revision, version, output and store path before merging.
 The signing job verifies the rows against the digest on green `main`. Failed
 discovery leaves those approvals in place and does not prevent renewal.
+
+## Stage a manual pin change
+
+For a same-version rebuild, prepare the full proposed array and compare it
+with the approved rows above. A maintainer with bucket write access checks
+the proposed revision and output, then stages the bytes from a trusted main
+checkout before opening the digest PR. Build the CLI before supplying any
+storage credentials. Keep credentials out of PR jobs and unreviewed code.
+
+```sh
+"$cli" catalog bundle-rows "$work/bundle" "$work/proposed.json"
+# Use the bucket credentials only for this upload. No signing seed is needed.
+python3 -B -m catalog.rows stage "$cli" "$work/bundle"
+```
+
+After staging verifies public delivery, copy `$work/bundle/review.json` to
+`catalog/review.json` for review. Include the row diff and both digest URLs
+in the PR. Buildkite fetches the proposed object without credentials. Only
+the publisher on green main can turn reviewed pins into a signed snapshot.
 
 ## Publish or pause
 
