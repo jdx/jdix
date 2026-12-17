@@ -135,6 +135,7 @@ enum Head<'a> {
 }
 
 struct Eval<'a> {
+    names: field_name::Names<'a>,
     heap: Vec<Thunk<'a>>,
     positions: Vec<(Id, Option<&'a crate::parse::Position>)>,
     order: &'a IdentifierOrder,
@@ -246,6 +247,7 @@ impl<'a> Eval<'a> {
         // Globals are lexical bindings too. They take precedence over with.
         let mut eval = Self {
             heap: Vec::new(),
+            names: Default::default(),
             positions: Vec::new(),
             order,
             budget: WORK_BUDGET,
