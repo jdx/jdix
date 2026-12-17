@@ -1,3 +1,6 @@
+#[cfg(feature = "verified-sources")]
+pub(super) mod output;
+
 use super::{Eval, Head};
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};

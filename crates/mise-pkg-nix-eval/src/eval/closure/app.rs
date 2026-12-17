@@ -1,4 +1,5 @@
 use super::{Error, Eval, Head, Result};
+use crate::eval::context::output::valid_segment;
 use crate::eval::versions::split_drv_name;
 use std::rc::Rc;
 
@@ -69,34 +70,17 @@ impl<'a> Eval<'a> {
         };
         const INVALID: Error =
             Error::Unsupported("app program must belong to one known derivation output");
-        let Some((drv, deps)) = context.first_key_value() else {
-            return Err(INVALID);
-        };
-        if context.len() != 1 || deps.path || deps.all_outputs || deps.outputs.len() != 1 {
-            return Err(INVALID);
-        }
-        self.charge(text.len() * 2 + drv.len())?;
-        let output = deps.outputs.first().ok_or(INVALID)?;
-        if expected.is_some_and(|pair| pair != (drv.as_ref(), output.as_ref())) {
-            return Err(INVALID);
-        }
-        let root = self
-            .identities
-            .records
-            .as_ref()
-            .and_then(|records| records.get(drv.as_ref()))
-            .and_then(|record| record.outputs.get(output.as_ref()))
-            .ok_or(INVALID)?;
-        if text.as_ref() != root
-            && (expected.is_some()
-                || !text
-                    .strip_prefix(root)
-                    .and_then(|suffix| suffix.strip_prefix('/'))
-                    .is_some_and(|suffix| suffix.split('/').all(valid_segment)))
+        let reference = self.known_output(&text, &context)?.ok_or(INVALID)?;
+        if expected
+            .is_some_and(|pair| !reference.at_root || pair != (reference.drv, reference.output))
         {
             return Err(INVALID);
         }
-        Ok((drv.to_string(), text.to_string(), output.to_string()))
+        Ok((
+            reference.drv.to_string(),
+            text.to_string(),
+            reference.output.to_string(),
+        ))
     }
 }
 
@@ -107,8 +91,4 @@ fn program_string(value: Head<'_>) -> Result<Rc<str>> {
         Head::String(name) => Ok(name.text),
         _ => Err(Error::Type("program name string")),
     }
-}
-
-fn valid_segment(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
 }
