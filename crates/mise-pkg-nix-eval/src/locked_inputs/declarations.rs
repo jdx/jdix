@@ -10,7 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// or `gitlab:OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
 /// and an optional boolean `flake`. Every lock pin must match its original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
-/// owners, refs, implicit inputs and registry lookups are unsupported.
+/// owners, implicit inputs and registry lookups are unsupported.
+/// GitHub also accepts a single named component in place of FULL_REV when it
+/// exactly matches `original.ref`. Names must begin with a lowercase ASCII
+/// letter and contain only ASCII letters, digits, dots, underscores or hyphens.
+/// Pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
+/// 255 bytes are unsupported. This only compares declarations. The caller
+/// must authenticate the lock, including the full revision and archive hash.
+/// No branch or tag is resolved or checked for current membership.
 /// A direct flake may override an immediate dependency with
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
 /// [super::reconcile_all] also checks the replaced declaration in the child.
@@ -240,9 +247,12 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
         Forge::Gitlab => "gitlab",
     };
     if source.owner.contains('%')
-        || original
-            .keys()
-            .any(|k| !matches!(k.as_str(), "type" | "owner" | "repo" | "dir" | "rev"))
+        || original.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "type" | "owner" | "repo" | "dir" | "rev" | "ref"
+            )
+        })
     {
         return Err(Error::UnsupportedSource(id.into()));
     }
@@ -257,7 +267,20 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
         return Err(Error::InvalidSource(id.into()));
     }
     let mut url = format!("{forge}:{}/{}", source.owner, source.repo);
-    if original.contains_key("rev") {
+    if original.contains_key("ref") {
+        if source.forge != Forge::Github || original.contains_key("rev") {
+            return Err(Error::UnsupportedSource(id.into()));
+        }
+        // Git's null object ID cannot pin a named ref.
+        if source.rev.bytes().all(|b| b == b'0') {
+            return Err(Error::InvalidSource(id.into()));
+        }
+        let name = text("ref")
+            .filter(|name| github_ref(name))
+            .ok_or_else(|| Error::UnsupportedSource(id.into()))?;
+        url.push('/');
+        url.push_str(name);
+    } else if original.contains_key("rev") {
         url.push('/');
         url.push_str(&source.rev);
     }
@@ -266,4 +289,16 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
         url.push_str(dir);
     }
     Ok(url)
+}
+
+// Keep a narrow subset of Git names. A lowercase initial excludes symbolic
+// names like HEAD. Reject even abbreviated hexadecimal revision spellings.
+fn github_ref(name: &str) -> bool {
+    name.len() <= 255
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && super::source::component(name)
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
+        && !name.bytes().all(|b| b.is_ascii_hexdigit())
 }
