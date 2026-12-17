@@ -20,6 +20,9 @@ pub(super) enum Primitive {
     Import,
     ReadFile,
     Throw,
+    Fold,
+    FoldWith(Id),
+    FoldFrom { function: Id, initial: Id },
     Filter(Option<Id>),
     ConcatLists,
     ConcatStringsSep(Option<Id>),
@@ -63,6 +66,14 @@ impl<'a> Eval<'a> {
             Primitive::MapAttrs(Some(function)) => self.map_attrs(function, arg, depth),
             Primitive::RemoveAttrs(None) => Ok(Head::Primitive(Primitive::RemoveAttrs(Some(arg)))),
             Primitive::RemoveAttrs(Some(set)) => self.remove_attrs(set, arg, depth),
+            Primitive::Fold => Ok(Head::Primitive(Primitive::FoldWith(arg))),
+            Primitive::FoldWith(function) => Ok(Head::Primitive(Primitive::FoldFrom {
+                function,
+                initial: arg,
+            })),
+            Primitive::FoldFrom { function, initial } => {
+                self.fold_left(function, initial, arg, depth)
+            }
             Primitive::Filter(None) => Ok(Head::Primitive(Primitive::Filter(Some(arg)))),
             Primitive::Filter(Some(predicate)) => self.filter(predicate, arg, depth),
             Primitive::ConcatLists => self.concat_lists(arg, depth),

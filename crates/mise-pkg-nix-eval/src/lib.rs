@@ -8,9 +8,11 @@
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
 //!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
-//! `map`, `filter`, `genList`, `concatMap`, `concatLists`, `concatStringsSep`,
+//! `map`, `filter`, `foldl'`, `genList`, `concatMap`, `concatLists`, `concatStringsSep`,
 //! `attrNames`, `hasAttr`, `getAttr`, `listToAttrs`, `intersectAttrs`, `mapAttrs`
 //! and `removeAttrs`. `genList` delays each application to a zero-based index.
+//! `foldl'` applies a curried function from left to right, forcing each step's
+//! result only to its outer value. The initial value and items stay lazy.
 //! `concatMap` evaluates each returned list but leaves its elements lazy.
 //! `mapAttrs` delays the callback until a field is demanded. `removeAttrs`
 //! checks every name and keeps the remaining values lazy. These transforms

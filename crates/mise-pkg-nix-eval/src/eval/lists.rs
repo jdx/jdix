@@ -115,6 +115,28 @@ impl<'a> Eval<'a> {
         Ok(Head::List(Rc::new(mapped)))
     }
 
+    pub(super) fn fold_left(
+        &mut self,
+        function: Id,
+        mut accumulator: Id,
+        list: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        let func = self.list_function(function, depth, "function argument to foldl'")?;
+        let Head::List(items) = self.force(list, depth)? else {
+            return Err(Error::Type("list argument to foldl'"));
+        };
+        // Only step results are strict. Pass the initial value and each
+        // element as thunks, and keep fields of returned sets lazy.
+        for &item in items.iter() {
+            self.charge(128)?;
+            let step = self.apply(func.clone(), accumulator, depth + 1)?;
+            let result = self.apply(step, item, depth + 1)?;
+            accumulator = self.push(Thunk::Done(result));
+        }
+        self.force(accumulator, depth)
+    }
+
     pub(super) fn filter(&mut self, predicate: Id, list: Id, depth: usize) -> Result<Head<'a>> {
         let Head::List(items) = self.force(list, depth)? else {
             return Err(Error::Type("list argument to filter"));
