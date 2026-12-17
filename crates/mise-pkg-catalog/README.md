@@ -158,6 +158,15 @@ for a rotation. Never silently fall back to an older feed on failure.
   refuses missing state after bootstrap and can resume partial immutable writes.
   Atomic visibility does not guarantee crash durability. Recheck the mirror
   after interruption.
+- If a locally prepared snapshot expires before R2 advances, or a competing
+  publisher wins, leave the divergent mirror alone. Confirm the remote state
+  against the durable checkpoint (verify any advance before accepting it).
+  Use a fresh DEST and that confirmed checkpoint to prepare a replacement
+  above every previously issued sequence, including abandoned candidates.
+  A fresh mirror needs only the replacement objects. Keep remote history
+  intact. Never reset the checkpoint to `new` to recover an existing channel.
+  If initial preparation of a fresh mirror stops before its first pointer,
+  another fresh DEST is safe with the same confirmed checkpoint.
 - The printed checkpoint describes **local** success. Commit the publisher's
   trusted checkpoint only after confirming the remote update. Retain immutable
   history. Renew before expiry even if the manifest is unchanged, and use a

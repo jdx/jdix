@@ -146,3 +146,28 @@ fn reject_unverified_inputs_before_creating_the_feed() {
     rejected(promote(root, &staged, "150", "new"));
     assert!(!root.join("out").exists());
 }
+
+#[test]
+fn recover_a_divergent_mirror_from_the_confirmed_remote_checkpoint() {
+    let tmp = serving();
+    let root = tmp.path();
+    let first = stage(root, "1", "100");
+    let remote = success(promote(root, &first, "150", "new"));
+    let rejected_upload = stage(root, "2", "101");
+    success(promote(root, &rejected_upload, "150", &remote));
+    let replacement = stage(root, "3", "102");
+    rejected(promote(root, &replacement, "150", &remote));
+
+    let fresh = serving();
+    let next = success(promote(fresh.path(), &replacement, "150", &remote));
+    assert!(next.starts_with("3:"));
+    rejected(promote(serving().path(), &first, "150", &next));
+
+    let channel = fresh
+        .path()
+        .join("out/v1")
+        .join(sha(&first.join("public.key")))
+        .join("stable.json");
+    fs::remove_file(channel).unwrap();
+    rejected(promote(fresh.path(), &replacement, "150", &remote));
+}

@@ -61,6 +61,9 @@ pub(super) fn publish(
     let version = dest.join("v1");
     directory(&version)?;
     let feed = version.join(digest(key));
+    // A fresh mirror can start at the trusted remote checkpoint even if a
+    // different local mirror got ahead of it. Never reset an existing feed.
+    let fresh = !feed.try_exists()?;
     directory(&feed)?;
     let channel = feed.join("stable.json");
     let next = Pointer {
@@ -80,7 +83,7 @@ pub(super) fn publish(
                 return Err("channel changed since the supplied checkpoint".into());
             }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound && previous == "new" => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && (fresh || previous == "new") => false,
         Err(e) => return Err(e.into()),
     };
 
