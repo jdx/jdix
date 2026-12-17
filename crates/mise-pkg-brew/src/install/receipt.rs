@@ -114,7 +114,7 @@ impl GroupLock {
             group: self,
             glibc,
             prefix,
-            tree_sha256: tree_hash(payload)?,
+            tree_sha256: tree_hash(payload, 64 << 20)?,
         })?)
     }
 }
@@ -145,7 +145,7 @@ fn field(hash: &mut Sha256, bytes: &[u8]) {
 
 // Deterministic traversal, length-framed raw names and link targets. Bind
 // hard links by first relative name, never by machine-specific inode numbers.
-fn tree_hash(root: &Path) -> io::Result<String> {
+fn tree_hash(root: &Path, mut paths_left: usize) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut pending = vec![root.to_owned()];
     let mut links = HashMap::new();
@@ -153,7 +153,6 @@ fn tree_hash(root: &Path) -> io::Result<String> {
     // runtime files twice, once for each hard link.
     let mut budget = 512_u64 << 20;
     let mut entries_left = 100_000;
-    let mut paths_left = 64_usize << 20;
     while let Some(path) = pending.pop() {
         let relative = path.strip_prefix(root).unwrap();
         let meta = path.symlink_metadata()?;
@@ -173,14 +172,15 @@ fn tree_hash(root: &Path) -> io::Result<String> {
                     return Err(invalid("too many Homebrew entries"));
                 }
                 entries_left -= 1;
-                let child = entry.path();
+                // The staging and published roots can have different lengths.
+                let child = relative.join(entry.file_name());
                 paths_left = paths_left
                     .checked_sub(child.as_os_str().len())
                     .ok_or_else(|| invalid("oversized Homebrew paths"))?;
                 entries.push(child);
             }
             entries.sort_unstable();
-            pending.extend(entries);
+            pending.extend(entries.into_iter().map(|child| root.join(child)));
         } else if path == root {
             return Err(invalid("expected Homebrew prefix directory"));
         } else if meta.is_symlink() {
@@ -206,4 +206,23 @@ fn tree_hash(root: &Path) -> io::Result<String> {
         }
     }
     Ok(hex::encode(hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_budget_counts_only_relative_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let prefix = dir.path().join("a-much-longer-published-prefix");
+        fs::create_dir_all(stage.join("lib")).unwrap();
+        fs::write(stage.join("lib/x"), b"x").unwrap();
+        let budget = "lib".len() + "lib/x".len();
+        let digest = tree_hash(&stage, budget).unwrap();
+        fs::rename(stage, &prefix).unwrap();
+        assert_eq!(tree_hash(&prefix, budget).unwrap(), digest);
+        assert!(tree_hash(&prefix, budget - 1).is_err());
+    }
 }
