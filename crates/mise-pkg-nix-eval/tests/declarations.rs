@@ -1,0 +1,225 @@
+use mise_pkg_nix_eval::locked_inputs::{Error, reconcile, resolve};
+use mise_pkg_nix_eval::{Error as EvalError, plan_locked_package};
+use serde_json::{Value, json};
+
+const REV: &str = "a0324d87021b9dc57f400fd569995f67d90212fc";
+const ROOT: &str = r#"{
+  description = "Local tool";
+  inputs.lib.url = "github:tools/helpers";
+  outputs = { self, lib }: {
+    packages.x86_64-linux.default = import ./package.nix { inherit lib; };
+  };
+}"#;
+
+fn pin() -> Value {
+    json!({
+        "original": {"type":"github","owner":"tools","repo":"helpers"},
+        "locked": {"type":"github","owner":"tools","repo":"helpers","rev":REV,
+                   "narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+    })
+}
+
+fn lock() -> Value {
+    json!({"version":7,"root":"app","nodes":{
+        "app":{"inputs":{"lib":"helpers_2"}}, "helpers_2":pin()
+    }})
+}
+
+fn flake(inputs: &str) -> String {
+    format!(r#"{{ inputs = {{ {inputs} }}; outputs = args: throw "not evaluated"; }}"#)
+}
+
+#[test]
+fn checks_the_root_without_opening_imports_or_enabling_external_plans() {
+    let lock = lock().to_string();
+    let graph = reconcile(ROOT, &lock).unwrap();
+    assert_eq!(graph, resolve(&lock).unwrap());
+    assert_eq!(graph.nodes["app"].inputs["lib"], "helpers_2");
+    assert_eq!(
+        plan_locked_package(ROOT, &lock, "x86_64-linux", "default"),
+        Err(EvalError::InvalidLock)
+    );
+    let empty = r#"{"version":7,"root":"app","nodes":{"app":{}}}"#;
+    assert!(reconcile("{ outputs = { self }: {}; }", empty).is_ok());
+    assert!(reconcile(&flake(""), &lock).is_err());
+    assert!(reconcile(&flake(r#"lib.url = "github:tools/helpers";"#), empty).is_err());
+}
+
+#[test]
+fn matches_a_full_revision_directory_and_source_only_flag() {
+    let mut lock = lock();
+    let node = &mut lock["nodes"]["helpers_2"];
+    node["flake"] = json!(false);
+    for key in ["original", "locked"] {
+        node[key]["type"] = json!("gitlab");
+        node[key]["rev"] = json!(REV);
+        node[key]["dir"] = json!("pkgs/tools");
+    }
+    let source = flake(&format!(
+        r#"lib = {{ url = "gitlab:tools/helpers/{REV}?dir=pkgs/tools"; flake = false; }};"#
+    ));
+    let graph = reconcile(&source, &lock.to_string()).unwrap();
+    assert!(!graph.nodes["helpers_2"].flake);
+    for wrong in [
+        source.replace("gitlab:", "github:"),
+        source.replace(REV, &REV[..8]),
+        source.replace(REV, &"0".repeat(40)),
+        source.replace("pkgs/tools", "pkgs/../tools"),
+        source.replace("pkgs/tools", "pkgs%2Ftools"),
+        source.replace("false", "true"),
+        source.replace("flake = false;", ""),
+    ] {
+        assert_eq!(
+            reconcile(&wrong, &lock.to_string()),
+            Err(Error::DeclarationMismatch("lib".into()))
+        );
+    }
+}
+
+#[test]
+fn rejects_redirects_and_original_fetch_options_even_when_graph_resolution_succeeds() {
+    for (kind, key, value) in [
+        ("original", "type", json!("indirect")),
+        ("original", "owner", json!("other")),
+        ("original", "repo", json!("other")),
+        ("original", "dir", json!(false)),
+        ("original", "rev", json!("0".repeat(40))),
+        ("original", "ref", json!("main")),
+        ("original", "host", json!("other.example")),
+        ("locked", "repo", json!("other")),
+        ("locked", "dir", json!("hidden")),
+    ] {
+        let mut lock = lock();
+        lock["nodes"]["helpers_2"][kind][key] = value;
+        let text = lock.to_string();
+        assert!(resolve(&text).is_ok());
+        assert!(matches!(
+            reconcile(ROOT, &text),
+            Err(Error::InvalidSource(_) | Error::UnsupportedSource(_))
+        ));
+    }
+}
+
+#[test]
+fn follows_must_match_the_exact_path_even_through_an_alias() {
+    let mut lock = lock();
+    let nodes = &mut lock["nodes"];
+    nodes["helpers_2"]["inputs"] = json!({"child":"leaf"});
+    nodes["leaf"] = pin();
+    nodes["app"]["inputs"]["alias"] = json!(["lib"]);
+    nodes["app"]["inputs"]["chosen"] = json!(["alias", "child"]);
+    let source = flake(
+        r#"
+        lib.url = "github:tools/helpers";
+        alias.follows = "lib";
+        chosen.follows = "alias/child";
+    "#,
+    );
+    let graph = reconcile(&source, &lock.to_string()).unwrap();
+    assert_eq!(graph.nodes["app"].inputs["chosen"], "leaf");
+    for path in ["lib/child", "alias", "alias//child", "", "/alias/child"] {
+        assert_eq!(
+            reconcile(&source.replace("alias/child", path), &lock.to_string()),
+            Err(Error::DeclarationMismatch("chosen".into()))
+        );
+    }
+    lock["nodes"]["app"]["inputs"]["chosen"] = json!(["lib", "child"]);
+    assert_eq!(resolve(&lock.to_string()).unwrap(), graph);
+    assert!(reconcile(&source, &lock.to_string()).is_err());
+}
+
+#[test]
+fn a_url_and_a_follows_declaration_are_not_interchangeable() {
+    let mut lock = lock();
+    lock["nodes"]["app"]["inputs"]["alias"] = json!(["lib"]);
+    let lock = lock.to_string();
+    let source = flake(r#"lib.url = "github:tools/helpers"; alias.follows = "lib";"#);
+    assert!(reconcile(&source, &lock).is_ok());
+    for wrong in [
+        source.replace(
+            r#"alias.follows = "lib""#,
+            r#"alias.url = "github:tools/helpers""#,
+        ),
+        source.replace("alias.follows", "alias.flake = false; alias.follows"),
+        source.replace("lib.url", "lib.follows"),
+    ] {
+        assert!(matches!(
+            reconcile(&wrong, &lock),
+            Err(Error::DeclarationMismatch(_))
+        ));
+    }
+}
+
+#[test]
+fn distinct_names_may_share_pins_but_only_follows_may_share_nodes() {
+    let mut lock = lock();
+    let nodes = &mut lock["nodes"];
+    nodes["app"]["inputs"]["other"] = json!("second");
+    nodes["second"] = pin();
+    let source = flake(r#"lib.url = "github:tools/helpers"; other.url = "github:tools/helpers";"#);
+    assert!(reconcile(&source, &lock.to_string()).is_ok());
+
+    let mut shared = lock.clone();
+    shared["nodes"]["app"]["inputs"]["other"] = json!("helpers_2");
+    shared["nodes"].as_object_mut().unwrap().remove("second");
+    assert_eq!(
+        reconcile(&source, &shared.to_string()),
+        Err(Error::SharedNode("helpers_2".into()))
+    );
+
+    lock["nodes"]["helpers_2"]["inputs"] = json!({"left":"shared"});
+    lock["nodes"]["second"]["inputs"] = json!({"right":"shared"});
+    lock["nodes"]["shared"] = pin();
+    assert_eq!(
+        reconcile(&source, &lock.to_string()),
+        Err(Error::SharedNode("shared".into()))
+    );
+}
+
+#[test]
+fn rejects_implicit_inputs_overrides_and_computed_declarations_without_forcing_them() {
+    let lock = lock().to_string();
+    for source in [
+        ROOT.replace("self, lib", "self, lib, extra ? null"),
+        ROOT.replace("self, lib", "self"),
+        ROOT.replace("inputs.lib.url", r#"inputs."${throw "key"}".url"#),
+        ROOT.replace("github:tools/helpers", "path:./helpers"),
+        ROOT.replace(
+            "github:tools/helpers",
+            "github:tools/helpers?host=elsewhere",
+        ),
+        ROOT.replace("github:tools/helpers", r#"github:tools/${throw "value"}"#),
+        ROOT.replace(
+            "outputs =",
+            "inputs.lib.flake = (throw \"flag\"); outputs =",
+        ),
+        ROOT.replace(
+            "outputs =",
+            r#"inputs.lib.inputs.x.follows = "lib"; outputs ="#,
+        ),
+        ROOT.replace("outputs =", r#"inputs.lib.follows = "lib"; outputs ="#),
+        ROOT.replace("inputs.lib.url", "inputs.lib"),
+        flake("inherit lib;"),
+        flake("lib = rec { url = \"github:tools/helpers\"; };"),
+    ] {
+        assert!(
+            matches!(
+                reconcile(&source, &lock),
+                Err(Error::Flake(EvalError::Unsupported(_)) | Error::DeclarationMismatch(_))
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn enforces_source_and_graph_limits_before_matching_inputs() {
+    assert_eq!(
+        reconcile(&" ".repeat(1024 * 1024 + 1), &lock().to_string()),
+        Err(Error::Flake(EvalError::Limit))
+    );
+    assert_eq!(
+        reconcile(ROOT, &" ".repeat(256 * 1024 + 1)),
+        Err(Error::Limit)
+    );
+}

@@ -1,0 +1,205 @@
+use super::wire::{Input, Lock};
+use super::{Error, Forge, Graph, Source, resolve_lock, wire};
+use crate::bundle::ROOT;
+use crate::parse::{self, Binding, Expr, Param, ParseState};
+use std::collections::BTreeMap;
+
+/// Resolve a v7 lock and check its root inputs against a literal flake in memory.
+///
+/// Accepts static `inputs.NAME.url` strings of the form `github:OWNER/REPO`
+/// or `gitlab:OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
+/// and an optional boolean `flake`. Every lock pin must match its original
+/// forge, owner, repository, subdirectory and any explicit revision. Encoded
+/// owners, refs, overrides, implicit inputs and registry lookups are unsupported.
+/// Input names start with an ASCII letter followed by ASCII letters, digits,
+/// underscores or hyphens. Direct edges require distinct nodes.
+/// An explicit `inputs.NAME.follows`
+/// must reproduce the exact root-relative input path in the lock.
+///
+/// Uses the [graph limits](super::resolve) and the crate's source and parser
+/// limits. Relative literals in the outputs body are parsed in a virtual root.
+/// No expression is evaluated, source opened or bytes authenticated. Only
+/// the root's declarations are available here. Verify the lock and sources
+/// independently and check child declarations before binding any inputs.
+/// The resulting graph contains resolved edges, so retain the original
+/// lock for child checks and replay.
+pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
+    let raw = wire::parse(lock)?;
+    let graph = resolve_lock(&raw)?;
+    let urls = direct_urls(&raw, &graph)?;
+    let expr = parse::parse_file(source, Some(ROOT), &ParseState::new()).map_err(Error::Flake)?;
+    let edges = &raw.nodes[&raw.root].inputs;
+    let empty = BTreeMap::new();
+    let inputs = root_inputs(&expr, edges)?.unwrap_or(&empty);
+    for name in inputs.keys() {
+        if !edges.contains_key(name) {
+            return Err(Error::DeclarationMismatch(name.clone()));
+        }
+    }
+    for (name, edge) in edges {
+        let mismatch = || Error::DeclarationMismatch(name.clone());
+        let binding = inputs.get(name).ok_or_else(mismatch)?;
+        let declaration = fields(value(binding)?)?;
+        let matches = match edge {
+            Input::Direct(id) => {
+                direct_matches(declaration, &urls[id.as_str()], raw.nodes[id].flake)?
+            }
+            Input::Follows(path) => {
+                declaration.len() == 1
+                    && declaration.contains_key("follows")
+                    && literal(declaration, "follows")?
+                        .split('/')
+                        .eq(path.iter().map(String::as_str))
+            }
+        };
+        if !matches {
+            return Err(mismatch());
+        }
+    }
+    Ok(graph)
+}
+
+fn root_inputs<'a>(
+    expr: &'a Expr,
+    edges: &BTreeMap<String, Input>,
+) -> Result<Option<&'a Fields>, Error> {
+    let root = fields(expr)?;
+    let mut inputs = None;
+    for (key, binding) in root {
+        match (key.as_str(), value(binding)?) {
+            ("description", Expr::String(_)) => {}
+            ("inputs", expr) => inputs = Some(fields(expr)?),
+            ("outputs", Expr::Lambda(param, _)) => check_params(param, edges)?,
+            _ => return Err(unsupported("flake metadata or outputs")),
+        }
+    }
+    if !root.contains_key("outputs") {
+        return Err(Error::Flake(crate::Error::Missing("outputs".into())));
+    }
+    Ok(inputs)
+}
+
+fn direct_matches(declaration: &Fields, url: &str, flake: bool) -> Result<bool, Error> {
+    if declaration.contains_key("follows") {
+        return Ok(false);
+    }
+    if declaration
+        .keys()
+        .any(|k| !matches!(k.as_str(), "url" | "flake"))
+    {
+        return Err(unsupported("input override or non-URL declaration"));
+    }
+    let declared_flake = match declaration.get("flake").map(value).transpose()? {
+        None => true,
+        Some(Expr::Var(v)) if v == "true" || v == "false" => v == "true",
+        _ => return Err(unsupported("non-boolean input flake flag")),
+    };
+    Ok(declared_flake == flake && literal(declaration, "url")? == url)
+}
+
+fn unsupported(feature: &'static str) -> Error {
+    Error::Flake(crate::Error::Unsupported(feature))
+}
+
+type Fields = BTreeMap<String, Binding>;
+
+fn fields(expr: &Expr) -> Result<&Fields, Error> {
+    if let Expr::Set {
+        recursive: false,
+        fields,
+    } = expr
+        && fields.sources.is_empty()
+        && fields.dynamic.is_empty()
+    {
+        return Ok(&fields.named);
+    }
+    Err(unsupported("non-literal flake declaration"))
+}
+
+fn value(binding: &Binding) -> Result<&Expr, Error> {
+    match binding {
+        Binding::Value(expr) => Ok(expr),
+        _ => Err(unsupported("inherited flake declaration")),
+    }
+}
+
+fn literal<'a>(fields: &'a Fields, key: &str) -> Result<&'a str, Error> {
+    match fields.get(key).map(value).transpose()? {
+        Some(Expr::String(s)) => Ok(s),
+        _ => Err(unsupported("expected literal input URL or follows path")),
+    }
+}
+
+fn check_params(param: &Param, edges: &BTreeMap<String, Input>) -> Result<(), Error> {
+    if let Param::Fields { names, open, .. } = param {
+        if names.keys().any(|k| k != "self" && !edges.contains_key(k)) {
+            return Err(unsupported("implicit flake inputs"));
+        }
+        if !open && names.len() != edges.len() + 1 {
+            return Err(unsupported("incomplete outputs argument pattern"));
+        }
+    }
+    Ok(())
+}
+
+// Work with the original edges. Resolving follows loses both the spelling
+// of an alias and the distinction between an alias and a shared direct node.
+fn direct_urls<'a>(raw: &'a Lock, graph: &Graph) -> Result<BTreeMap<&'a str, String>, Error> {
+    let mut urls = BTreeMap::new();
+    for node in raw.nodes.values() {
+        for (name, edge) in &node.inputs {
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            {
+                return Err(unsupported("input name"));
+            }
+            if let Input::Direct(id) = edge {
+                if urls.contains_key(id.as_str()) {
+                    return Err(Error::SharedNode(id.clone()));
+                }
+                let source = graph.nodes[id].source.as_ref().ok_or(Error::InvalidLock)?;
+                let original = raw.nodes[id].original.as_ref().ok_or(Error::InvalidLock)?;
+                urls.insert(id.as_str(), canonical_url(id, source, original)?);
+            }
+        }
+    }
+    Ok(urls)
+}
+
+// Construct the only accepted spelling from validated components. Never
+// decode, normalize, follow a redirect or interpret arbitrary URL options.
+fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<String, Error> {
+    let forge = match source.forge {
+        Forge::Github => "github",
+        Forge::Gitlab => "gitlab",
+    };
+    if source.owner.contains('%')
+        || original
+            .keys()
+            .any(|k| !matches!(k.as_str(), "type" | "owner" | "repo" | "dir" | "rev"))
+    {
+        return Err(Error::UnsupportedSource(id.into()));
+    }
+    let text = |key| original.get(key).and_then(|v| v.as_str());
+    if text("type") != Some(forge)
+        || text("owner") != Some(&source.owner)
+        || text("repo") != Some(&source.repo)
+        || original.contains_key("dir") != source.dir.is_some()
+        || text("dir") != source.dir.as_deref()
+        || (original.contains_key("rev") && text("rev") != Some(&source.rev))
+    {
+        return Err(Error::InvalidSource(id.into()));
+    }
+    let mut url = format!("{forge}:{}/{}", source.owner, source.repo);
+    if original.contains_key("rev") {
+        url.push('/');
+        url.push_str(&source.rev);
+    }
+    if let Some(dir) = &source.dir {
+        url.push_str("?dir=");
+        url.push_str(dir);
+    }
+    Ok(url)
+}
