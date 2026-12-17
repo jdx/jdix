@@ -211,7 +211,7 @@ impl<'a> Eval<'a> {
             }
             Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
             #[cfg(feature = "verified-sources")]
-            Head::ArchiveAncestor(path)
+            Head::ArchiveAncestor(path, _)
                 if matches!(mode, Coercion::Explicit | Coercion::PathName) =>
             {
                 self.charge(path.len())?;
