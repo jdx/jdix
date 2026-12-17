@@ -179,11 +179,7 @@ pub(crate) mod tests {
         signed_copy("/bin/dash")
     }
 
-    pub(crate) fn bash() -> Vec<u8> {
-        signed_copy("/bin/bash")
-    }
-
-    fn signed_copy(source: &str) -> Vec<u8> {
+    pub(crate) fn signed_copy(source: &str) -> Vec<u8> {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sh");
         fs::copy(source, &path).unwrap();

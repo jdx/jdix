@@ -191,7 +191,7 @@ impl crate::StorePlan {
 #[cfg(target_os = "macos")]
 pub(crate) use seatbelt::isolate_command;
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) use seatbelt::tests::{bash as test_bash, shell as test_shell};
+pub(crate) use seatbelt::tests::{shell as test_shell, signed_copy};
 
 #[cfg(test)]
 mod tests {

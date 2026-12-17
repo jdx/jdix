@@ -2,7 +2,7 @@
 //! before launching its shell, keeping the writable directory separate.
 
 use super::DevShellPlan;
-use crate::derivation::store::{private_dir, relocate_objects, store_name};
+use crate::derivation::store::{private_dir, relocate_objects, remove_tree, store_name};
 use crate::derivation::{physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
 use std::collections::BTreeMap;
@@ -84,9 +84,10 @@ impl DevShellPlan {
         }
         let output = sandbox::isolate_command(&inputs, &build, &command)?
             .stdin(Stdio::null())
-            .output()
-            .map_err(SandboxError::Launch)?;
-        temp.close()?;
-        Ok(output)
+            .output();
+        // Setup and the command can leave populated read-only directories.
+        // Use the build cleaner even when collecting the output failed.
+        remove_tree(&temp.keep())?;
+        Ok(output.map_err(SandboxError::Launch)?)
     }
 }

@@ -43,12 +43,17 @@ fn stage(setup: &str) -> (Fixture, DevShellPlan) {
             .unwrap()
             .outputs["out"]
     };
-    let bash = crate::sandbox::test_bash();
+    let bash = crate::sandbox::signed_copy("/bin/bash");
+    let chmod = crate::sandbox::signed_copy("/bin/chmod");
     let boot = output("boot-");
     fixture.add_nar(
         boot,
         "",
-        nar_from_files([("bash", bash.as_slice(), true)]).unwrap(),
+        nar_from_files([
+            ("bash", bash.as_slice(), true),
+            ("chmod", chmod.as_slice(), true),
+        ])
+        .unwrap(),
     );
     let script = format!(
         "#!{boot}/bash\nset -eu\n[[ $HOME == \"$PWD\" && $1 == '$(exit 98)' ]]\n[[ ! -r /etc/hosts && ! -x /bin/sh ]]\necho $((answer + 2))\n"
@@ -93,6 +98,8 @@ if (echo changed > "$stdenv/setup") 2>/dev/null; then exit 91; fi
 if (echo escaped > "$NIX_STORE/escape") 2>/dev/null; then exit 92; fi
 [[ ! -e marker ]]
 echo private > marker
+# Cleanup must handle a populated read-only command directory.
+@bash@/chmod 0555 "$PWD"
 set -- ignored
 cd "$stdenv"
 export answer=40 PATH="$nativeBuildInputs"
