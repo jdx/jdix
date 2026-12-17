@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder},
@@ -23,11 +25,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        #[cfg(not(unix))]
-        let builder = DirBuilder::new();
-        #[cfg(unix)]
         let mut builder = DirBuilder::new();
-        #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         loop {
             let stamp = NEXT.fetch_add(1, Ordering::Relaxed);

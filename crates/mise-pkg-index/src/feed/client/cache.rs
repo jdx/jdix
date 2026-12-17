@@ -113,13 +113,10 @@ impl Cache {
     }
 
     pub(super) fn sync(&self) -> Result<()> {
-        #[cfg(unix)]
-        {
-            File::open(&self.0)?.sync_all()?;
-            // Initialization may have exposed the namespace before syncing
-            // its parent. Confirm that entry on retries as well.
-            File::open(self.0.parent().unwrap())?.sync_all()?;
-        }
+        File::open(&self.0)?.sync_all()?;
+        // Initialization may have exposed the namespace before syncing
+        // its parent. Confirm that entry on retries as well.
+        File::open(self.0.parent().unwrap())?.sync_all()?;
         Ok(())
     }
 

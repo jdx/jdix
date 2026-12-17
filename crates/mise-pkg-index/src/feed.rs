@@ -2,7 +2,11 @@
 //! The caller supplies the trusted key, clock and durable per-feed checkpoint.
 //! Bound downloads before buffering them. A channel pointer is untrusted.
 
+// The on-disk client requires directory sync after atomic replacement.
+// The in-memory verifier remains available to hosts with other state stores.
+#[cfg(unix)]
 mod client;
+#[cfg(unix)]
 pub use client::{Client, ClientError};
 
 use super::{Manifest, digest, valid_digest};

@@ -88,12 +88,14 @@ Missing or corrupt state after initialization must fail closed. Keep a
 separate checkpoint for each trusted feed, including during key rotation.
 The library leaves clock trust, HTTP policy and state storage to the caller.
 
-## Selective installer client
+## Selective installer client on Unix
 
 `mise_pkg::nix::catalog::feed::Client` implements the refresh protocol above
 for v2 installer catalogs. Provide a trusted public key and minimum checkpoint
 out of band. Use a persistent absolute directory under private trusted parents
-on a filesystem with exclusive file locking and atomic replacement. Protect
+on a filesystem with exclusive file locking, atomic replacement and directory
+sync. Other platforms can use the portable verifier above with their own
+durable checkpoint store. Protect
 the state against local replacement and rollback. Never put it in a project
 or in a directory that cache cleanup can remove.
 
