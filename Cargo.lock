@@ -184,6 +184,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "command-fds"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f7cac61f94c3dde1a995a8819fa609572d309118648f02d166c21ed1bdfd977"
+dependencies = [
+ "nix",
+ "thiserror",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1334,6 +1344,7 @@ name = "mise-pkg-nix-build"
 version = "0.0.2"
 dependencies = [
  "base64",
+ "command-fds",
  "ed25519-dalek",
  "flate2",
  "hex",
@@ -1342,6 +1353,7 @@ dependencies = [
  "mise-pkg-nix-runtime",
  "mise-pkg-relocate",
  "mise-pkg-store",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
