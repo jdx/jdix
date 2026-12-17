@@ -13,7 +13,7 @@ import time
 
 from catalog.journal import Journal, checkpoint, github
 from catalog import r2
-from catalog.rows import approved
+from catalog.rows import approved, resolution
 
 ROOT = Path(__file__).resolve().parents[1]
 TTL = 7 * 86400
@@ -100,6 +100,7 @@ def reconcile():
 
 def refresh(work, live, executable):
     rows = json.loads(approved(executable))
+    resolutions = [resolution(row) for row in rows]
     files = []
     for i, row in enumerate(rows):
         path = work / f"row-{i}.json"
@@ -108,7 +109,7 @@ def refresh(work, live, executable):
     if not files:
         raise ValueError("empty catalog")
     staging, serving = work / "staging", work / "serving"
-    capture(rows, staging)
+    capture(resolutions, staging)
     key = work / "trusted.pub"
     stage, mirror = work / "stage", work / "mirror"
     seed = os.urandom(32)
@@ -147,7 +148,7 @@ def refresh(work, live, executable):
     if not live:
         key.write_bytes((stage / "public.key").read_bytes())
         key_id = sha256(key.read_bytes()).hexdigest()
-    capture(rows, serving)
+    capture(resolutions, serving)
     old = checkpoint(previous)
     verified = catalog(
         "verify-install", stage / "catalog", key, int(time.time()), old, serving, *files

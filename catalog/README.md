@@ -28,6 +28,10 @@ needs manual review. [The review descriptor](review.json) pins the exact canonic
 array of approved rows by SHA-256 and count. A fetch reads that immutable
 object from `https://nix.jdx.dev/rows/<sha256>.json` and checks its digest,
 schema, count and contents before returning any rows.
+For a tool and system with several approved resolutions, wrap exactly one
+as `{"preferred": <resolution>}`. The publisher signs the reviewed choice as
+the default while exact historical versions stay available. Native checks
+still verify every resolution in the group.
 Adding a tool requires review of its upstream identity and a native executable
 check. Enroll it in daily release proposals by adding a release mapping to
 `catalog/discovery/discover.py`.

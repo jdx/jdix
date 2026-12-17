@@ -33,14 +33,15 @@ def build(*extra):
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--check":
-        from catalog.rows import approved
+        from catalog.rows import approved, resolution
 
         # Resolve both targets together so mbx never has to overwrite a
         # read-only artifact from a different feature set in a second build.
         artifacts = build("-p", "mise-pkg", "--example", "check_platform")
         checker = executable(artifacts, "example", "check_platform")
         cli = executable(artifacts, "bin", "mise-pkg")
-        Path(sys.argv[2]).write_bytes(approved(cli))
+        rows = [resolution(row) for row in json.loads(approved(cli))]
+        Path(sys.argv[2]).write_text(json.dumps(rows) + "\n")
         print(checker)
     elif len(sys.argv) == 1:
         print(executable(build(), "bin", "mise-pkg"))

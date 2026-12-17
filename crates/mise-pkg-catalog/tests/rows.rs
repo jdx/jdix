@@ -204,7 +204,7 @@ fn rejects_malformed_noncanonical_and_invalid_index_rows() {
         (
             serde_json::to_vec(&[unknown_field]).unwrap(),
             1,
-            "unknown field",
+            "a resolution or a preferred resolution marker",
         ),
         (
             serde_json::to_vec(&[jq.clone(), jq]).unwrap(),
@@ -216,6 +216,50 @@ fn rejects_malformed_noncanonical_and_invalid_index_rows() {
         write_json(&review, &descriptor(&rows, count));
         reject(run("verify-rows", &[&review, &object]), message);
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn requires_one_reviewed_preference_for_multiple_outputs_or_versions() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let approved = root.join("approved.json");
+    let dest = root.join("bundle");
+    let jq = fixture();
+    let mut history = jq.clone();
+    history["version"] = json!("previous-release");
+    let preferred = json!({"preferred": jq});
+    for rows in [
+        json!([jq, history]),
+        json!([preferred, {"preferred": history}]),
+    ] {
+        write_json(&approved, &rows);
+        reject(
+            run("bundle-rows", &[&dest, &approved]),
+            "expected one preferred row",
+        );
+        assert!(!dest.exists());
+    }
+    write_json(&approved, &json!([history, preferred]));
+    success(run("bundle-rows", &[&dest, &approved]));
+    let review_path = dest.join("review.json");
+    let review: Value = serde_json::from_slice(&fs::read(&review_path).unwrap()).unwrap();
+    let object_path = dest
+        .join("rows")
+        .join(format!("{}.json", review["sha256"].as_str().unwrap()));
+    let bytes = success(run("verify-rows", &[&review_path, &object_path]));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!([preferred, history])
+    );
+
+    let invalid = serde_json::to_vec(&json!([jq, history])).unwrap();
+    fs::write(&object_path, &invalid).unwrap();
+    write_json(&review_path, &descriptor(&invalid, 2));
+    reject(
+        run("verify-rows", &[&review_path, &object_path]),
+        "expected one preferred row",
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
