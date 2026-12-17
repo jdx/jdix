@@ -438,3 +438,24 @@ fn github_revision_query_requires_the_exact_original_pin() {
         .is_err()
     );
 }
+
+#[test]
+fn github_revision_query_cannot_use_the_repository_name_as_a_revision() {
+    let mut pin = lock();
+    let repo = "1".repeat(40);
+    for key in ["locked", "original"] {
+        pin["nodes"]["helpers_2"][key]["repo"] = json!(repo);
+    }
+    let locked = pin.to_string();
+    let source = |suffix: &str| ROOT.replace("tools/helpers", suffix);
+    assert!(reconcile(&source(&format!("tools/{repo}")), &locked).is_ok());
+    assert!(reconcile(&source(&format!("tools?rev={repo}")), &locked).is_err());
+    pin["nodes"]["helpers_2"]["original"]["rev"] = json!(REV);
+    assert!(
+        reconcile(
+            &source(&format!("tools/{repo}?rev={REV}")),
+            &pin.to_string()
+        )
+        .is_ok()
+    );
+}

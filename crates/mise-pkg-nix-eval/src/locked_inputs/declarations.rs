@@ -268,7 +268,15 @@ fn github_revision_query(declared: &str, canonical: &str) -> bool {
     let Some((base, rev)) = declared.split_once("?rev=") else {
         return false;
     };
-    base.starts_with("github:")
+    // A canonical URL without a revision may itself end in a
+    // 40-character hexadecimal repository name. Require OWNER/REPO
+    // before comparing the third component.
+    let Some((owner, repo)) = base.strip_prefix("github:").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    !owner.is_empty()
+        && !repo.is_empty()
+        && !repo.contains('/')
         && !base.contains('?')
         && revision(rev)
         && canonical.rsplit_once('/') == Some((base, rev))
