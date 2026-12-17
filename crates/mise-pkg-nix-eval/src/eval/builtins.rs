@@ -6,12 +6,15 @@ use std::rc::Rc;
 pub(super) enum Primitive {
     FunctionArgs,
     FromJson,
+    FromToml,
     SplitVersion,
     Floor,
     Ceil,
     IntersectAttrs(Option<Id>),
     TypeOf,
     Is(Kind),
+    Head,
+    Tail,
     Length,
     ElemAt(Option<Id>),
     Map(Option<Id>),
@@ -58,6 +61,7 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         match op {
             Primitive::FromJson => self.decode_json(arg, depth),
+            Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
             Primitive::Floor | Primitive::Ceil => {
                 let rounded = match self.force(arg, depth)? {
@@ -162,6 +166,16 @@ impl<'a> Eval<'a> {
                 )?;
                 Ok(Head::String(output.into()))
             }
+            Primitive::Head => {
+                let Head::List(items) = self.force(arg, depth)? else {
+                    return Err(Error::Type("list argument to head"));
+                };
+                let id = items
+                    .first()
+                    .ok_or(Error::Type("non-empty list for head"))?;
+                self.force(*id, depth)
+            }
+            Primitive::Tail => self.tail(arg, depth),
             Primitive::Length => {
                 let Head::List(items) = self.force(arg, depth)? else {
                     return Err(Error::Type("list argument to length"));

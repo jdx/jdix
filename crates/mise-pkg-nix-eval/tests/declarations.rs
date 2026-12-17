@@ -93,7 +93,6 @@ fn rejects_redirects_and_original_fetch_options_even_when_graph_resolution_succe
         ("original", "repo", json!("other")),
         ("original", "dir", json!(false)),
         ("original", "rev", json!("0".repeat(40))),
-        ("original", "ref", json!("main")),
         ("original", "host", json!("other.example")),
         ("locked", "repo", json!("other")),
         ("locked", "dir", json!("hidden")),
@@ -230,5 +229,99 @@ fn enforces_source_and_graph_limits_before_matching_inputs() {
     assert_eq!(
         reconcile(ROOT, &" ".repeat(256 * 1024 + 1)),
         Err(Error::Limit)
+    );
+}
+
+#[test]
+fn github_names_match_exactly_without_changing_the_pin() {
+    let graph = resolve(&lock().to_string()).unwrap();
+    for name in ["nixpkgs-unstable", "nixos-unstable", "nixos-26.05"] {
+        let mut named = lock();
+        named["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        let raw = named.to_string();
+        let source = ROOT.replace("helpers", &format!("helpers/{name}"));
+        assert_eq!(reconcile(&source, &raw).unwrap(), graph);
+        assert!(reconcile(&source, &lock().to_string()).is_err());
+        for wrong in ["", "/other", "/nixOS-unstable", "?ref=nixos-unstable"] {
+            let source = ROOT.replace("helpers", &format!("helpers{wrong}"));
+            assert_eq!(
+                reconcile(&source, &raw),
+                Err(Error::DeclarationMismatch("lib".into()))
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
+    for name in [
+        "",
+        "HEAD",
+        "deadbeef",
+        REV,
+        ".hidden",
+        "-flag",
+        "a..b",
+        "a.",
+        "a.lock",
+        "a/b",
+        "a%2Fb",
+        "a?dir=sub",
+        "a#b",
+        "a b",
+        &"x".repeat(256),
+    ] {
+        let mut named = lock();
+        named["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        let source = ROOT.replace("helpers", &format!("helpers/{name}"));
+        assert!(
+            matches!(
+                reconcile(&source, &named.to_string()),
+                Err(Error::UnsupportedSource(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn github_names_never_replace_lock_pins() {
+    let source = ROOT.replace("helpers", "helpers/main");
+    let mut named = lock();
+    named["nodes"]["helpers_2"]["original"]["ref"] = json!("main");
+    for key in ["rev", "narHash"] {
+        let mut missing = named.clone();
+        missing["nodes"]["helpers_2"]["locked"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(reconcile(&source, &missing.to_string()).is_err());
+    }
+    for (section, key, value) in [
+        ("original", "rev", json!(REV)),
+        ("original", "ref", json!(true)),
+        ("locked", "ref", json!("main")),
+        ("locked", "rev", json!("0".repeat(40))),
+        ("locked", "rev", json!("main")),
+        ("locked", "narHash", json!("sha256-invalid")),
+    ] {
+        let mut invalid = named.clone();
+        invalid["nodes"]["helpers_2"][section][key] = value;
+        assert!(reconcile(&source, &invalid.to_string()).is_err());
+    }
+    let raw = named.to_string();
+    assert!(
+        reconcile(
+            &source.replace("github", "gitlab"),
+            &raw.replace("github", "gitlab")
+        )
+        .is_err()
+    );
+    assert!(
+        reconcile(
+            &source,
+            &raw.replace(r#""ref":"main""#, r#""ref":"other","ref":"main""#)
+        )
+        .is_err()
     );
 }

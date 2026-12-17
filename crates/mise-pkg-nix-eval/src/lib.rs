@@ -21,10 +21,20 @@
 //! `$serde_json::private::Number` and non-finite values are unsupported. Input text is
 //! limited to 1 MiB and decoded values to 64 levels including the root.
 //!
+//! `builtins.fromTOML` parses a supplied manifest string. Tables, arrays,
+//! strings, booleans and signed 64-bit integers become plain values. Finite
+//! floats have the same restrictions as JSON numbers. Dates, times, embedded
+//! NULs, non-finite numbers, TOML 1.1 escapes, multiline inline tables and
+//! trailing commas in inline tables are unsupported. Limits include 64 KiB,
+//! 24 nested delimiters, 32 unquoted dots along one nested path (including
+//! decimal points), 64 decoded levels including the root and the shared work budget.
+//!
 //! `builtins.splitVersion` splits a string at dots, hyphens and transitions
 //! between ASCII digits and other characters. It preserves leading zeros
 //! and omits empty components. It does not compare or order versions.
 //!
+//! `builtins.head` forces only the first element. `builtins.tail` returns the
+//! remaining elements without forcing any of them. Both require nonempty lists.
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
 //! `map`, `filter`, `foldl'`, `genList`, `concatMap`, `concatLists`, `concatStringsSep`,
 //! `attrNames`, `attrValues`, `catAttrs`, `zipAttrsWith`, `hasAttr`, `getAttr`,

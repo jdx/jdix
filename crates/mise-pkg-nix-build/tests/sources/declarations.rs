@@ -303,3 +303,28 @@ fn raw_imports_and_reads_share_the_verified_selected_directory() {
 
 #[path = "declarations/hashes.rs"]
 mod hashes;
+
+#[test]
+fn github_ref_is_bound_to_the_exact_lock_and_selected_subdirectory() {
+    let mut root = package_root();
+    let flake = root.get_mut("flake.nix").unwrap();
+    *flake = flake.replace("team/lib?", "team/lib/release-1?");
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    let mut lock = lock(PIN);
+    lock["nodes"]["child"]["original"]["ref"] = json!("release-1");
+    let raw = lock.to_string();
+    let nar = archive(&library());
+    let plan = bind(&raw, &nar)
+        .plan_package(&root, pin, "x86_64-linux", "default")
+        .unwrap();
+    assert_eq!(plan.args, ["root", "via-library"]);
+
+    let changed = raw.replace("release-1", "release-2");
+    let archives = BTreeMap::from([("child".into(), nar.as_slice())]);
+    assert!(FlakeSources::verify(&changed, digest(&raw), &archives).is_err());
+    assert!(
+        bind(&changed, &nar)
+            .plan_package(&root, pin, "x86_64-linux", "default")
+            .is_err()
+    );
+}
