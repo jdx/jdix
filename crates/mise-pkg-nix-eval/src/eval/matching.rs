@@ -109,7 +109,8 @@ impl<'a> Eval<'a> {
         }
         self.charge(64 * pattern.len())?;
         let pattern = Pattern::parse(&pattern)?;
-        let Head::String(text) = self.force(arg, depth)? else {
+        // Nix allows context on the subject only. Captures are plain strings.
+        let Head::String(text) = self.force(arg, depth)?.without_context() else {
             return Err(Error::Type("string argument to match"));
         };
         let width = text.len() + 1;

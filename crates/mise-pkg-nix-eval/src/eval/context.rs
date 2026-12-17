@@ -35,7 +35,7 @@ pub(super) fn contextual<'a>(text: Rc<str>, context: Context) -> Head<'a> {
 }
 
 impl<'a> Head<'a> {
-    // Equality and ordering compare string bytes alone.
+    // Use only where Nix consumes the text independently of its dependencies.
     pub(super) fn without_context(self) -> Self {
         match self {
             Self::ContextString(text, _) => Self::String(text),

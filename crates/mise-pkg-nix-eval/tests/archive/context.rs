@@ -1,4 +1,4 @@
-use super::{LargeSource, Nix2_36, PIN, Value, fixture};
+use super::{Error, LargeSource, Nix2_36, PIN, Value, fixture};
 
 const PRELUDE: &str = r#"
   let p = toString ./.;
@@ -96,6 +96,41 @@ fn context_never_authenticates_a_path_or_derivation() {
             Nix2_36
                 .evaluate_archive(&format!("{PRELUDE} {term}"), &source)
                 .is_err(),
+            "{term}"
+        );
+    }
+}
+
+#[test]
+fn messages_and_match_subjects_use_the_text_of_contextual_strings() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let run = |term| Nix2_36.evaluate_archive(&format!("{PRELUDE} {term}"), &source);
+    assert_eq!(run("throw c"), Err(Error::Throw("x".into())));
+    assert_eq!(run("builtins.warn c 42"), Ok(Value::Int(42)));
+    assert_eq!(run("has (builtins.warn c c)"), Ok(Value::Bool(true)));
+    assert_eq!(run(r#"builtins.match "y" c"#), Ok(Value::Null));
+    assert_eq!(
+        run(r#"let part = builtins.head (builtins.match "(x)" c); in part == "x" && !has part"#),
+        Ok(Value::Bool(true))
+    );
+}
+
+#[test]
+fn match_patterns_and_version_inputs_require_context_free_strings() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    for term in [
+        r#"builtins.match c "x""#,
+        r#"builtins.compareVersions c "x""#,
+        r#"builtins.compareVersions "x" c"#,
+        "builtins.splitVersion c",
+    ] {
+        assert!(
+            matches!(
+                Nix2_36.evaluate_archive(&format!("{PRELUDE} {term}"), &source),
+                Err(Error::Type(_))
+            ),
             "{term}"
         );
     }

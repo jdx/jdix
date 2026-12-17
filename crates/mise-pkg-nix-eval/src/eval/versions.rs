@@ -61,10 +61,14 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         let Head::String(left) = self.force(left, depth)? else {
-            return Err(Error::Type("string argument to compareVersions"));
+            return Err(Error::Type(
+                "context-free string argument to compareVersions",
+            ));
         };
         let Head::String(right) = self.force(right, depth)? else {
-            return Err(Error::Type("string argument to compareVersions"));
+            return Err(Error::Type(
+                "context-free string argument to compareVersions",
+            ));
         };
         self.charge(left.len())?;
         self.charge(right.len())?;
@@ -73,7 +77,7 @@ impl<'a> Eval<'a> {
 
     pub(super) fn split_version(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
         let Head::String(text) = self.force(arg, depth)? else {
-            return Err(Error::Type("string argument to splitVersion"));
+            return Err(Error::Type("context-free string argument to splitVersion"));
         };
         self.charge(text.len())?;
         let mut ids = Vec::new();

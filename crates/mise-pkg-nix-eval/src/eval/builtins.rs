@@ -202,7 +202,10 @@ impl<'a> Eval<'a> {
             Primitive::Warn(Some(message)) => {
                 // Evaluate the message first, without writing untrusted archive
                 // text to the embedding application's stderr.
-                if !matches!(self.force(message, depth)?, Head::String(_)) {
+                if !matches!(
+                    self.force(message, depth)?.without_context(),
+                    Head::String(_)
+                ) {
                     return Err(Error::Type("string warning message"));
                 }
                 self.force(arg, depth)
@@ -390,7 +393,7 @@ impl<'a> Eval<'a> {
                     .ok_or(Error::Index(index))?;
                 self.force(*id, depth)
             }
-            Primitive::Throw => match self.force(arg, depth)? {
+            Primitive::Throw => match self.force(arg, depth)?.without_context() {
                 Head::String(message) => Err(Error::Throw(message.to_string())),
                 _ => Err(Error::Type("string argument to throw")),
             },
