@@ -13,6 +13,7 @@ from catalog.discovery.discover import HYDRA, STORE, SYSTEMS, require
 BASE = "https://releases.nixos.org/nixpkgs/"
 RELEASE = re.compile(r"nixpkgs-[0-9.]+pre[0-9]+\.[a-f0-9]{12}")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.-]{0,127}")
+RELEASE_FILES = {"git-revision": 40, "packages.json.br": 32 << 20, "store-paths.xz": 32 << 20}
 
 
 def commit_tree(commit, revision):
@@ -34,28 +35,40 @@ def commit_tree(commit, revision):
     raise ValueError("wrong nixpkgs commit identity")
 
 
+def release_page(html, name):
+    require(f"<title>nixpkgs-unstable release {name}</title>" in html, "wrong release title")
+    evaluations = re.findall(r"https://hydra\.nixos\.org/eval/([1-9][0-9]{0,10})'", html)
+    require(len(evaluations) == 1, "expected one channel evaluation")
+    expected = {}
+    for file in RELEASE_FILES:
+        link = re.escape(f"href='/nixpkgs/{name}/{file}'>{file}</a>")
+        hashes = re.findall(link + r"[^\n]*?<tt>([0-9a-f]{64})</tt>", html)
+        require(len(hashes) == 1, f"missing release digest for {file}")
+        expected[file] = hashes[0]
+    return int(evaluations[0]), expected
+
+
+def release_revision(raw, name):
+    revision = raw.decode("ascii")
+    require(
+        re.fullmatch("[0-9a-f]{40}", revision) and name.endswith("." + revision[:12]),
+        "wrong release revision",
+    )
+    return revision
+
+
 def release_inputs(root):
     capture = Capture(root, required=True)
     url = capture.records["release.html"]["url"]
     name = url.removeprefix(BASE)
     require(RELEASE.fullmatch(name), "unexpected release URL")
     html = capture.get("release.html", BASE + name, 128 << 10).decode()
-    require(f"<title>nixpkgs-unstable release {name}</title>" in html, "wrong release title")
-    evaluations = re.findall(r"https://hydra\.nixos\.org/eval/([1-9][0-9]{0,10})'", html)
-    require(len(evaluations) == 1, "expected one channel evaluation")
-    eid = int(evaluations[0])
+    eid, expected = release_page(html, name)
     blobs = {}
-    for file, limit in (("git-revision", 40), ("packages.json.br", 32 << 20), ("store-paths.xz", 32 << 20)):
-        link = re.escape(f"href='/nixpkgs/{name}/{file}'>{file}</a>")
-        hashes = re.findall(link + r"[^\n]*?<tt>([0-9a-f]{64})</tt>", html)
-        require(len(hashes) == 1, f"missing release digest for {file}")
+    for file, limit in RELEASE_FILES.items():
         blobs[file] = capture.get(file, f"{url}/{file}", limit)
-        require(digest(blobs[file]) == hashes[0], f"bad release digest for {file}")
-    revision = blobs["git-revision"].decode("ascii")
-    require(
-        re.fullmatch("[0-9a-f]{40}", revision) and name.endswith("." + revision[:12]),
-        "wrong release revision",
-    )
+        require(digest(blobs[file]) == expected[file], f"bad release digest for {file}")
+    revision = release_revision(blobs["git-revision"], name)
     evaluation = decode(capture.get(f"eval-{eid}", f"https://{HYDRA}/eval/{eid}", 4 << 20))
     source = evaluation["jobsetevalinputs"]["nixpkgs"]
     require(

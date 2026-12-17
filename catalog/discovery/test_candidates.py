@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import candidates, discover
+from catalog.discovery import candidates, collect, discover
 from catalog.discovery.capture import digest
 from tools import native_batches
 
@@ -200,6 +200,28 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "changed observation"):
             self.run_tree()
         self.assertFalse((self.root / "tree").exists())
+
+    def test_collector_capture_replays_and_reuses_cached_observations(self):
+        upstream = {}
+        for group in ("inputs", "hydra", "evidence"):
+            capture = self.capture / group
+            for line in (capture / "sources.jsonl").read_bytes().splitlines():
+                item = json.loads(line)
+                upstream[item["url"]] = (capture / item["file"]).read_bytes()
+        destination = self.root / "collected"
+        with collect.private_capture(destination), patch.object(
+            collect.Transport, "get", side_effect=lambda url, _limit: upstream[url]
+        ) as request:
+            collect.initialize(destination, self.release)
+            self.assertEqual(request.call_count, 6)
+            collect.collect(destination, ["demo.x86_64-linux"], 2)
+            self.assertEqual(request.call_count, 10)
+            collect.initialize(destination, self.release)
+            collect.collect(destination, ["demo.x86_64-linux"], 0)
+            self.assertEqual(request.call_count, 10)
+        output = self.root / "collected-candidates"
+        candidates.run(destination, output, self.approved, self.approved_hash)
+        self.assertEqual(json.loads((output / "metrics.json").read_bytes())["signed_rows"], 1)
 
 
 if __name__ == "__main__":

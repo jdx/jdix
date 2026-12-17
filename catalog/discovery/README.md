@@ -20,6 +20,35 @@ Obtain the approved bytes with `python3 -B -m catalog.rows fetch "$cli"` or
 from a previously verified capture. Use the digest from the reviewed Git
 descriptor. The replay checks that digest before comparing the approvals.
 
+## Collect metadata for a release
+
+Choose an immutable `nixpkgs-<version>pre<sequence>.<revision-prefix>` release
+name and a private capture directory. Initialize the release, then collect
+specific `attribute.system` jobs from its package metadata.
+
+```sh
+umask 077
+python3 -B -m catalog.discovery.collect init "$release" "$capture"
+python3 -B -m catalog.discovery.collect batch "$capture" \
+  --job gofumpt.x86_64-linux --job gofumpt.aarch64-darwin --narinfos 16
+```
+
+Initialization can make up to six requests for the release page, the three
+files it checksums, the Hydra evaluation and the nixpkgs commit. `batch`
+accepts up to 20 distinct jobs and makes at most two Hydra requests per job.
+The job lookup is scoped to the release's exact Hydra evaluation.
+`--narinfos` limits new cache requests and defaults to 64, with an allowed
+range of 0 to 128. Zero reuses only previously collected cache observations.
+The collector uses public metadata endpoints, makes no archive requests and
+opens a cache closure only after verifying the build against the release.
+It stops requesting an origin for the run if the origin throttles or fails.
+
+Each batch prints a result per requested job. `signed_closure` means the
+batch checked a complete signed cache closure. Budget exhaustion can leave
+partial evidence. Rerun with the same capture to reuse the verified
+observations and continue with a fresh request budget. A 404 is recorded as
+an observation. Start a fresh capture if you need to check it again.
+
 ## Capture layout
 
 Each of the three capture directories can contain `sources.jsonl`. Each line
@@ -72,6 +101,6 @@ attributes, one per line, and changes inventory order only.
 The manifest digest authenticates the generated report when pinned
 independently. The candidate tree sets `approved` to false and fits the
 existing native batch planner. Keep the capture and generated reports in a
-private workspace. The tool never connects to Hydra, the Nix cache or R2.
+private workspace. The replay itself runs offline.
 
 Run the offline fixtures with `python3 -B -m unittest discover -s catalog/discovery`.
