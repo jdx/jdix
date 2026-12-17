@@ -3,12 +3,24 @@ use mise_pkg_index::{InstallRecord, Resolution};
 use mise_pkg_store::Client;
 use std::{collections::BTreeMap, io, path::Path};
 
-pub(crate) fn record(cache: &Path, resolution: Resolution) -> Result<InstallRecord> {
+pub(crate) fn record(
+    cache: &Path,
+    compare: Option<&Path>,
+    resolution: Resolution,
+) -> Result<InstallRecord> {
     // Client::resolve visits the exact requested root first. Hash the same
     // bounded bytes it verifies, including unsigned transport fields and LF.
     let mut root_hash = None;
     let closure = Client::default().resolve(&resolution.store_path, |key| {
         let bytes = crate::read(&cache.join(key), 64 * 1024)?;
+        if let Some(other) = compare
+            && crate::read(&other.join(key), 64 * 1024)? != bytes
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "serving cache metadata differs from staging",
+            ));
+        }
         root_hash.get_or_insert_with(|| digest(&bytes));
         Ok(io::Cursor::new(bytes))
     })?;

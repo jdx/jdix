@@ -91,3 +91,112 @@ A lower sequence or a different snapshot at the same sequence fails. Advance
 the sequence for every renewal, including a deliberate return to older rows.
 Key rotation requires independent trust provisioning. This tool leaves
 checkpoint storage, clock trust and promotion to the caller.
+
+## Rehearse installer promotion
+
+`promote-install DEST CATALOG PUBLIC.key NOW CHECKPOINT STAGING_CACHE SERVING_CACHE ROW.json...`
+prepares a local mirror for one signing key. It never uploads objects or reads
+a signing seed. Use a private, stable workspace on a filesystem with file locks
+and atomic rename. Use the approved rows and an independently pinned public
+key. Keep both captures unchanged from collection through verification.
+
+1. Run `stage-install` with the staging capture. Independently check the
+   approved tool, version, system and output against their pinned source.
+2. Recapture the serving narinfos in a separate directory. Run
+   `verify-install` with that capture and the approved rows.
+3. Run `promote-install` with the **previous** trusted checkpoint. It repeats
+   verification, compares the two captures byte for byte for every reachable
+   narinfo (including unsigned dependency transport fields), and emits the
+   independently rebuilt bundle with the verified signatures. Distinct paths
+   alone cannot prove independent collection. The two captures are publisher
+   evidence, not part of the public feed.
+
+For example, after the offline jq example above, simulate a second capture:
+
+```sh
+cp -R tests/fixtures/jq-1.8.2/cache "$out/serving"
+target/debug/mise-pkg-catalog promote-install "$out/mirror" "$out/catalog" \
+  "$out/public.key" 150 new tests/fixtures/jq-1.8.2/cache "$out/serving" \
+  tests/fixtures/jq-1.8.2/resolution.json
+```
+
+Under `DEST/v1/<sha256-of-raw-public-key>/` the only mutable object is
+`stable.json`. All hashes are full lowercase SHA-256 hex over exact bytes.
+The wire path version is independent of the snapshot and index format versions.
+
+```text
+shards/<shard-hash>
+manifests/<manifest-hash>/manifest.json
+manifests/<manifest-hash>/manifest.sig
+snapshots/<snapshot-hash>/snapshot.json
+snapshots/<snapshot-hash>/snapshot.sig
+stable.json    {"sequence":42,"snapshot_sha256":"<snapshot-hash>"}
+```
+
+The pointer is an untrusted locator. Validate its shape and digest before
+constructing paths. Require the signed snapshot to match both fields. Check
+freshness and the trusted checkpoint, then the covered manifest digest,
+manifest signature and selected shard. Do not use the pointer to choose a
+key or bootstrap trust. Pin the new key and minimum checkpoint independently
+for a rotation. Never silently fall back to an older feed on failure.
+
+### R2 publication contract
+
+Use one trusted publication journal shared by all publishers, independent of
+the public bucket. Serialize sequence allocation and record each issued
+sequence against its signing key before signing. Never reuse a reservation.
+Before attempting the channel write, durably record the exact candidate
+pointer and verified checkpoint in that journal. Keep pending attempts
+distinct from confirmed commits. Without this independent evidence an
+unobserved advance can expire before another writer can verify it.
+
+- Preserve the mirror between runs. A local writer holds `DEST/.publish.lock`.
+  Upload only the named objects under `v1/`. Leave existing preview URLs alone.
+  Create the immutable objects first, conditionally on absence. Reuse an
+  existing object only after comparing its exact bytes. On any conflict stop.
+  Long-lived immutable caching is appropriate for these objects.
+- Verify the immutable tree from its serving origin before advancing the
+  channel. Recheck the clock. Use one conditional write for `stable.json`
+  against the previously read object ETag, or create only if absent at
+  bootstrap. Require that previous pointer to match the trusted checkpoint.
+  Revalidate this small object on every refresh. Avoid caching missing objects.
+- On a lost response, re-read the channel. An identical intended pointer and
+  verified objects mean success. A different competing update requires a new
+  preflight. The local command likewise checks the pointer under lock,
+  refuses missing state after bootstrap and can resume partial immutable writes.
+  Atomic visibility does not guarantee crash durability. Recheck the mirror
+  after interruption.
+- If a locally prepared snapshot expires before R2 advances, or a competing
+  publisher wins, leave the divergent mirror alone. Confirm the remote state
+  against the durable checkpoint (verify any advance before accepting it).
+  Use a fresh DEST and that confirmed checkpoint to prepare a replacement
+  above every previously issued sequence, including abandoned candidates.
+  A fresh mirror needs only the replacement objects. Keep remote history
+  intact. Never reset the checkpoint to `new` to recover an existing channel.
+  If initial preparation of a fresh mirror stops before its first pointer,
+  another fresh DEST is safe with the same confirmed checkpoint.
+
+#### Recovery after an unconfirmed remote advance expires
+
+Read the current pointer and ETag directly from the authenticated origin.
+If it differs from the durable confirmed checkpoint, match its exact bytes
+to a previously verified attempt for this key in the trusted journal.
+Reject a lower sequence or a different hash at the same sequence. With an
+exact match, record that observed remote write as confirmed under the
+publisher lock, even if its validity period has since ended. This supplies
+only a publisher rollback floor. It never authorizes installation, resets
+client state or changes the verification clock. From a fresh DEST, prepare
+a currently valid higher sequence against this floor, then condition the
+replacement on that observed ETag. Restart reconciliation on a lost race.
+
+If the journal is missing or the pointer cannot be matched, stop automated
+promotion. Restore the independent journal or obtain the exact checkpoint
+and highest reserved sequence through the signing authority's trusted
+recovery process. If that evidence is irrecoverable, provision a new key
+and bootstrap floor through the independent rotation channel. Never infer
+trust from the public pointer or use a backdated clock.
+- The printed checkpoint describes **local** success. Commit the publisher's
+  trusted checkpoint only after confirming the remote update. Retain immutable
+  history. Renew before expiry even if the manifest is unchanged, and use a
+  higher sequence for rollbacks. The operator supplies trusted time and must
+  bound the validity period and monitor renewal.
