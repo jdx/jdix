@@ -323,7 +323,7 @@ fn conda_installs_after_unconfigured_and_unsupported_providers_are_skipped() {
     let sources = Sources {
         brew: Some(BrewSource {
             index: &index,
-            glibc: (2, 35),
+            target: mise_pkg_brew::Target::LinuxX86_64 { glibc: (2, 35) },
             manifest: &manifest,
         }),
         conda: Some(CondaSource {
@@ -848,7 +848,7 @@ fn brew_install_reuses_the_manifests_it_verified() {
     let sources = Sources {
         brew: Some(BrewSource {
             index: &index,
-            glibc: (2, 39),
+            target: mise_pkg_brew::Target::LinuxX86_64 { glibc: (2, 39) },
             manifest: &lookup,
         }),
         ..Sources::default()

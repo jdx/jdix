@@ -4,7 +4,7 @@
 //! Supply formula.json and the raw OCI indexes and archives under BREW_FIXTURES.
 //! The fixtures stay local; this test does not execute package code.
 
-use mise_pkg_brew::{BottleInput, Index, install_pair_linux_x86_64};
+use mise_pkg_brew::{BottleInput, Index, Target, install_pair};
 use mise_pkg_core::{Availability, PackageRequest};
 use std::{fs, path::PathBuf};
 
@@ -64,8 +64,13 @@ fn installs_pinned_netcode_and_libsodium_pair_offline() {
         .tempdir()
         .unwrap();
     let prefix = parent.path().join("private");
-    let installed =
-        install_pair_linux_x86_64(dependency_input, root_input, (2, 39), &prefix).unwrap();
+    let installed = install_pair(
+        dependency_input,
+        root_input,
+        Target::LinuxX86_64 { glibc: (2, 39) },
+        &prefix,
+    )
+    .unwrap();
 
     assert_eq!(installed.prefix, prefix);
     assert!(installed.cc_args.iter().any(|arg| !arg.is_empty()));

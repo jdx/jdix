@@ -2,7 +2,7 @@ use super::{
     BottleInput, PinnedManifest, archive, manifest, pair, prefix_parent, prepare_keg, publish,
     write_private,
 };
-use crate::{Bottle, GroupLock, Index, invalid};
+use crate::{Bottle, GroupLock, Index, Target, invalid};
 use mise_pkg_core::PackageRequest;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -18,32 +18,51 @@ const RECEIPT: &str = ".mise-pkg-brew-receipt.json";
 struct Receipt<'a> {
     format: u32,
     group: &'a GroupLock,
-    glibc: (u32, u32),
+    #[serde(flatten)]
+    target: ReceiptTarget,
     prefix: &'a Path,
     tree_sha256: String,
+}
+
+// Linux receipts keep their original `glibc` field and bytes.
+#[derive(Serialize)]
+enum ReceiptTarget {
+    #[serde(rename = "glibc")]
+    Linux((u32, u32)),
+    #[serde(rename = "macos")]
+    MacOs(u32),
+}
+
+impl From<Target> for ReceiptTarget {
+    fn from(target: Target) -> Self {
+        match target {
+            Target::LinuxX86_64 { glibc } => Self::Linux(glibc),
+            Target::MacOsArm64 { major } => Self::MacOs(major),
+        }
+    }
 }
 
 impl GroupLock {
     /// Pour a locked library or linked pair from caller-supplied local inputs.
     /// The trusted index, requests and all pinned manifests are checked before
     /// requesting any archives. The same target and private parent requirements
-    /// as [Bottle::install_linux_x86_64] apply. Use a canonical UTF-8 prefix.
+    /// as [Bottle::install] apply. Use a canonical UTF-8 prefix.
     ///
     /// Keep the returned receipt SHA-256 in trusted local state separately from
     /// the prefix. The receipt and payload appear together or neither appears.
     /// This does not activate the libraries or run package code.
-    pub fn install_linux_x86_64<'a, 'b>(
+    pub fn install<'a, 'b>(
         &self,
         index: &Index,
         requests: &[PackageRequest],
-        glibc: (u32, u32),
+        target: Target,
         mut manifest: impl FnMut(&Bottle) -> io::Result<PinnedManifest<'a>>,
         mut archive: impl FnMut(&Bottle) -> io::Result<&'b [u8]>,
         prefix: &Path,
     ) -> io::Result<String> {
         check_prefix(prefix)?;
         let mut pins = Vec::new();
-        let plan = self.verify_linux_x86_64(index, requests, glibc, |b| {
+        let plan = self.verify(index, requests, target, |b| {
             let pin = manifest(b)?;
             pins.push(pin);
             Ok(pin)
@@ -63,34 +82,29 @@ impl GroupLock {
         publish(prefix, |payload| {
             match inputs.as_slice() {
                 [single] => {
-                    let tab = single.verify(glibc, manifest::Role::Single)?;
+                    let tab = single.verify(target, manifest::Role::Single)?;
                     let keg = prepare_keg(payload, single.bottle)?;
                     archive::extract(&payload.join("Cellar"), &keg, single.archive, tab, None)?;
                 }
                 [dep, root] => {
-                    let dep_tab = dep.verify(glibc, manifest::Role::Dependency)?;
-                    let root_tab = root.verify(glibc, manifest::Role::Consumer(dep.bottle))?;
+                    let dep_tab = dep.verify(target, manifest::Role::Dependency)?;
+                    let root_tab = root.verify(target, manifest::Role::Consumer(dep.bottle))?;
                     pair::stage_pair(payload, prefix, *dep, dep_tab, *root, root_tab)?;
                 }
                 _ => return Err(invalid("unsupported Homebrew group")),
             }
-            let bytes = self.receipt(glibc, prefix, payload)?;
+            let bytes = self.receipt(target, prefix, payload)?;
             write_private(&payload.join(RECEIPT), &bytes)?;
             Ok(hex::encode(Sha256::digest(bytes)))
         })
     }
 
     /// Validate the complete, quiescent installation offline against a trusted
-    /// group and the digest returned by [GroupLock::install_linux_x86_64].
+    /// group and the digest returned by [GroupLock::install].
     /// Never obtain the expected digest from the prefix being checked.
-    pub fn validate_linux_x86_64(
-        &self,
-        glibc: (u32, u32),
-        prefix: &Path,
-        receipt_sha256: &str,
-    ) -> io::Result<()> {
+    pub fn validate(&self, target: Target, prefix: &Path, receipt_sha256: &str) -> io::Result<()> {
         check_prefix(prefix)?;
-        let bytes = self.receipt(glibc, prefix, prefix)?;
+        let bytes = self.receipt(target, prefix, prefix)?;
         if hex::encode(Sha256::digest(&bytes)) != receipt_sha256 {
             return Err(invalid("Homebrew installation mismatch"));
         }
@@ -108,18 +122,18 @@ impl GroupLock {
         Ok(())
     }
 
-    fn receipt(&self, glibc: (u32, u32), prefix: &Path, payload: &Path) -> io::Result<Vec<u8>> {
+    fn receipt(&self, target: Target, prefix: &Path, payload: &Path) -> io::Result<Vec<u8>> {
         Ok(serde_json::to_vec(&Receipt {
             format: 1,
             group: self,
-            glibc,
+            target: target.into(),
             prefix,
             tree_sha256: tree_hash(payload, 64 << 20)?,
         })?)
     }
 }
 
-/// Check a group prefix as [`GroupLock::install_linux_x86_64`] does first,
+/// Check a group prefix as [`GroupLock::install`] does first,
 /// so callers can refuse it before fetching any archive.
 pub fn check_prefix(prefix: &Path) -> io::Result<()> {
     let parent = prefix_parent(prefix)?;
@@ -213,6 +227,41 @@ fn tree_hash(root: &Path, mut paths_left: usize) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_receipts_keep_their_original_bytes() {
+        #[derive(Serialize)]
+        struct Original<'a> {
+            format: u32,
+            group: &'a GroupLock,
+            glibc: (u32, u32),
+            prefix: &'a Path,
+            tree_sha256: String,
+        }
+        let group = GroupLock {
+            tag: "x86_64_linux".into(),
+            bottles: vec![],
+        };
+        let prefix = Path::new("/private/brew");
+        let receipt = Receipt {
+            format: 1,
+            group: &group,
+            target: Target::LinuxX86_64 { glibc: (2, 39) }.into(),
+            prefix,
+            tree_sha256: "t".into(),
+        };
+        let original = Original {
+            format: 1,
+            group: &group,
+            glibc: (2, 39),
+            prefix,
+            tree_sha256: "t".into(),
+        };
+        assert_eq!(
+            serde_json::to_vec(&receipt).unwrap(),
+            serde_json::to_vec(&original).unwrap()
+        );
+    }
 
     #[test]
     fn path_budget_counts_only_relative_names() {

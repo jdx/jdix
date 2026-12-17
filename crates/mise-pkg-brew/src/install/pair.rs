@@ -1,5 +1,5 @@
 use super::{archive, manifest, prepare_keg, private_dir, publish};
-use crate::{Bottle, invalid};
+use crate::{Bottle, Target, invalid};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ pub struct BottleInput<'a> {
 impl BottleInput<'_> {
     pub(super) fn verify(
         self,
-        glibc: (u32, u32),
+        target: Target,
         role: manifest::Role<'_>,
     ) -> io::Result<manifest::Tab> {
         manifest::verify(
@@ -25,7 +25,7 @@ impl BottleInput<'_> {
             self.manifest_sha256,
             self.manifest,
             self.archive,
-            glibc,
+            target,
             role,
         )
     }
@@ -42,8 +42,9 @@ pub struct InstalledPair {
 }
 
 /// Install exactly two single-DSO development libraries under one new private
-/// prefix, dependency first. The same parent, CPU, glibc, revision and trust
-/// requirements apply as for [Bottle::install_linux_x86_64].
+/// prefix, dependency first. Only x86-64 Linux targets are supported. The
+/// same parent, CPU, glibc, revision and trust requirements apply as for
+/// [Bottle::install].
 ///
 /// The consumer must declare the precise pinned dependency in its tab and
 /// actually require its ELF SONAME. Use the returned arguments for a fresh
@@ -51,19 +52,25 @@ pub struct InstalledPair {
 /// makes the executable's search path sufficient without editing shared ELF
 /// strings or setting process-wide library paths. This API does not support
 /// dlopen, moving the prefix or discovery via pkg-config or CMake.
-pub fn install_pair_linux_x86_64(
+pub fn install_pair(
     dependency: BottleInput<'_>,
     consumer: BottleInput<'_>,
-    glibc: (u32, u32),
+    target: Target,
     prefix: &Path,
 ) -> io::Result<InstalledPair> {
+    if !matches!(target, Target::LinuxX86_64 { .. }) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "bottle pairs require an x86-64 Linux target",
+        ));
+    }
     if dependency.bottle.name == consumer.bottle.name
         || prefix.as_os_str().as_encoded_bytes().contains(&b'$')
     {
         return Err(invalid("duplicate formula or loader token in prefix"));
     }
-    let dep_tab = dependency.verify(glibc, manifest::Role::Dependency)?;
-    let root_tab = consumer.verify(glibc, manifest::Role::Consumer(dependency.bottle))?;
+    let dep_tab = dependency.verify(target, manifest::Role::Dependency)?;
+    let root_tab = consumer.verify(target, manifest::Role::Consumer(dependency.bottle))?;
     publish(prefix, |payload| {
         stage_pair(payload, prefix, dependency, dep_tab, consumer, root_tab)
     })

@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use flate2::{Compression, write::GzEncoder};
-use mise_pkg_brew::{Bottle, Cellar};
+use mise_pkg_brew::{Bottle, Cellar, Target};
 use mise_pkg_core::PackageEnvironment;
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path};
@@ -9,6 +9,12 @@ use tar::{Builder, EntryType, Header};
 use tempfile::tempdir;
 
 const TAG: &str = "x86_64_linux";
+
+fn linux(glibc_minor: u32) -> Target {
+    Target::LinuxX86_64 {
+        glibc: (2, glibc_minor),
+    }
+}
 const PC_BODY: &str = "Name: zlib
 Description: Synthetic compression library
 Version: 1.4
@@ -132,7 +138,7 @@ fn installs_verified_bottle_into_private_prefix_and_reports_environment() {
     let bottle = bottle(&archive);
 
     let installed = bottle
-        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+        .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
         .unwrap();
     assert_eq!(installed.prefix, prefix);
     let opt = prefix.join("opt/zlib");
@@ -150,11 +156,11 @@ fn installs_verified_bottle_into_private_prefix_and_reports_environment() {
     }
     // A second call must be able to reopen the lock.
     bottle
-        .install_linux_x86_64(
+        .install(
             &sha256(&manifest),
             &manifest,
             &archive,
-            (2, 39),
+            linux(39),
             &dir.path().join("other"),
         )
         .unwrap();
@@ -195,7 +201,7 @@ fn refuses_an_existing_empty_prefix() {
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
     let err = bottle(&archive)
-        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+        .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read_dir(&prefix).unwrap().count(), 0);
@@ -212,7 +218,7 @@ fn refuses_existing_prefix_without_touching_it() {
     let bottle = bottle(&archive);
     assert!(
         bottle
-            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+            .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
             .is_err()
     );
     assert_eq!(fs::read(prefix.join("keep")).unwrap(), b"existing");
@@ -230,11 +236,11 @@ fn rejects_tampered_manifest_and_archive() {
     tampered_manifest.push(b' ');
     assert!(
         bottle
-            .install_linux_x86_64(
+            .install(
                 &sha256(&manifest),
                 &tampered_manifest,
                 &archive,
-                (2, 39),
+                linux(39),
                 &prefix
             )
             .is_err()
@@ -245,11 +251,11 @@ fn rejects_tampered_manifest_and_archive() {
     tampered_archive[4] ^= 1;
     assert!(
         bottle
-            .install_linux_x86_64(
+            .install(
                 &sha256(&manifest),
                 &manifest,
                 &tampered_archive,
-                (2, 39),
+                linux(39),
                 &prefix
             )
             .is_err()
@@ -273,7 +279,7 @@ fn rejects_untrusted_symlink_target() {
         let bottle = bottle(&archive);
         assert!(
             bottle
-                .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+                .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
                 .is_err()
         );
         assert!(!prefix.exists());
@@ -289,7 +295,7 @@ fn rejects_bottle_for_newer_glibc() {
     let bottle = bottle(&archive);
     assert!(
         bottle
-            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 38), &prefix)
+            .install(&sha256(&manifest), &manifest, &archive, linux(38), &prefix)
             .is_err()
     );
     assert!(!prefix.exists());
@@ -304,7 +310,7 @@ fn rejects_unplanned_runtime_dependencies() {
     let bottle = bottle(&archive);
     assert!(
         bottle
-            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+            .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
             .is_err()
     );
     assert!(!prefix.exists());
@@ -321,7 +327,7 @@ fn verifies_oci_binding_even_when_both_inputs_match_their_pins() {
     let manifest = serde_json::to_vec(&index).unwrap();
     let bottle = bottle(&archive);
     let err = bottle
-        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+        .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
         .unwrap_err();
     assert!(err.to_string().contains("OCI bottle"));
     assert!(!prefix.exists());
@@ -341,7 +347,7 @@ fn rejects_wrong_keg_and_trailing_gzip_data_without_leaving_a_stage() {
         let bottle = bottle(&archive);
         assert!(
             bottle
-                .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+                .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
                 .is_err()
         );
         let remaining: Vec<_> = fs::read_dir(dir.path())
@@ -363,7 +369,7 @@ fn rejects_ambiguous_discovery_paths_before_publication() {
         let path = prefix.with_file_name(name);
         assert!(
             bottle
-                .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &path)
+                .install(&sha256(&manifest), &manifest, &archive, linux(39), &path)
                 .is_err()
         );
         assert!(!path.exists());
@@ -378,13 +384,8 @@ fn case_distinct_directories_are_preserved_or_rejected() {
     let insensitive = dir.path().join("PROBE").exists();
     let archive = archive_with_extra("zlib", "libz.a", Some("zlib/1.4/Include/other.h"));
     let manifest = manifest(&archive, &[], "2.39");
-    let result = bottle(&archive).install_linux_x86_64(
-        &sha256(&manifest),
-        &manifest,
-        &archive,
-        (2, 39),
-        &prefix,
-    );
+    let result =
+        bottle(&archive).install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix);
     if insensitive {
         assert!(result.is_err());
         assert!(!prefix.exists());
@@ -414,7 +415,7 @@ fn retry_reclaims_empty_and_marked_stages() {
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
     bottle(&archive)
-        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+        .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
         .unwrap();
     assert!(!empty.exists());
     assert!(!interrupted.exists());
@@ -434,7 +435,7 @@ fn refuses_a_symlink_in_place_of_the_lock() {
     let manifest = manifest(&archive, &[], "2.39");
     assert!(
         bottle(&archive)
-            .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+            .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
             .is_err()
     );
     assert!(!prefix.exists());
@@ -482,7 +483,7 @@ fn planner_identity_and_ghcr_path_survive_private_install() {
     let dir = tempdir().unwrap();
     let prefix = secure_prefix(dir.path());
     plan[0]
-        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+        .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
         .unwrap();
     assert_eq!(
         fs::read_link(prefix.join("opt/example+@1")).unwrap(),
@@ -513,7 +514,7 @@ fn retry_recovers_unreadable_payload_directories_without_following_links() {
     let archive = archive("libz.a");
     let manifest = manifest(&archive, &[], "2.39");
     bottle(&archive)
-        .install_linux_x86_64(&sha256(&manifest), &manifest, &archive, (2, 39), &prefix)
+        .install(&sha256(&manifest), &manifest, &archive, linux(39), &prefix)
         .unwrap();
     assert!(!stage.exists());
     assert_eq!(
@@ -579,24 +580,22 @@ fn replays_metadata_before_install_and_rejects_drift() {
             .as_slice(),
     )
     .unwrap();
-    let Availability::Available(lock) =
-        index.lock_linux_x86_64(&requests, (2, 39), pinned).unwrap()
-    else {
+    let Availability::Available(lock) = index.lock(&requests, linux(39), pinned).unwrap() else {
         panic!("expected a metadata lock")
     };
     let json = serde_json::to_string(&lock).unwrap();
     assert!(!json.contains("https://"));
     let lock: GroupLock = serde_json::from_str(&json).unwrap();
-    let verify = |lock: &GroupLock| lock.verify_linux_x86_64(&index, &requests, (2, 39), pinned);
+    let verify = |lock: &GroupLock| lock.verify(&index, &requests, linux(39), pinned);
     let plan = verify(&lock).unwrap();
     assert_eq!(plan, [expected]);
     let dir = tempdir().unwrap();
     plan[0]
-        .install_linux_x86_64(
+        .install(
             &lock.bottles[0].manifest_sha256,
             &bytes,
             &archive,
-            (2, 39),
+            linux(39),
             &secure_prefix(dir.path()),
         )
         .unwrap();
@@ -610,24 +609,17 @@ fn replays_metadata_before_install_and_rejects_drift() {
         );
     }
     // An older target makes a fresh lock unsupported, but a pinned group fails.
-    let Availability::Unsupported(reason) =
-        index.lock_linux_x86_64(&requests, (2, 38), pinned).unwrap()
+    let Availability::Unsupported(reason) = index.lock(&requests, linux(38), pinned).unwrap()
     else {
         panic!("expected an unsupported target")
     };
     assert_eq!(reason, "bottle requires glibc 2.39");
-    assert!(
-        lock.verify_linux_x86_64(&index, &requests, (2, 38), pinned)
-            .is_err()
-    );
+    assert!(lock.verify(&index, &requests, linux(38), pinned).is_err());
     let mut changed = requests.clone();
     changed[0].version = "1.5".into();
+    assert!(lock.verify(&index, &changed, linux(39), pinned).is_err());
     assert!(
-        lock.verify_linux_x86_64(&index, &changed, (2, 39), pinned)
-            .is_err()
-    );
-    assert!(
-        lock.verify_linux_x86_64(&index, &requests, (2, 39), |_| Err(io::Error::other(
+        lock.verify(&index, &requests, linux(39), |_| Err(io::Error::other(
             "unavailable"
         )))
         .is_err()
@@ -643,7 +635,7 @@ fn metadata_lock_requires_a_trusted_manifest_and_bounded_archive() {
     let index =
         Index::from_reader(serde_json::to_vec(&[formula(&bottle)]).unwrap().as_slice()).unwrap();
     let lock = |sha256: &str, bytes: &[u8]| {
-        index.lock_linux_x86_64(&[request("zlib")], (2, 39), |_| {
+        index.lock(&[request("zlib")], linux(39), |_| {
             Ok(PinnedManifest { sha256, bytes })
         })
     };
@@ -663,7 +655,7 @@ fn metadata_lock_requires_a_trusted_manifest_and_bounded_archive() {
     // Errors from the caller's lookup never become unsupported.
     assert!(
         index
-            .lock_linux_x86_64(&[request("zlib")], (2, 39), |_| Err(io::Error::new(
+            .lock(&[request("zlib")], linux(39), |_| Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "bottle requires glibc 2.40"
             )))
@@ -674,7 +666,7 @@ fn metadata_lock_requires_a_trusted_manifest_and_bounded_archive() {
     let invalid = Index::from_reader(serde_json::to_vec(&[invalid]).unwrap().as_slice()).unwrap();
     assert!(
         invalid
-            .lock_linux_x86_64(&[request("zlib")], (2, 39), |_| panic!(
+            .lock(&[request("zlib")], linux(39), |_| panic!(
                 "unsafe version in lookup"
             ))
             .is_err()
@@ -707,17 +699,15 @@ fn receipt_checks_the_locked_tree_offline_after_interrupted_publication() {
             .as_slice(),
     )
     .unwrap();
-    let glibc = (2, 39);
-    let Availability::Available(lock) = index.lock_linux_x86_64(&requests, glibc, pin).unwrap()
-    else {
+    let target = Target::LinuxX86_64 { glibc: (2, 39) };
+    let Availability::Available(lock) = index.lock(&requests, target, pin).unwrap() else {
         panic!()
     };
     let dir = tempdir().unwrap();
     let parent = dir.path().canonicalize().unwrap();
     let prefix = secure_prefix(&parent);
-    let install = |prefix: &Path| {
-        lock.install_linux_x86_64(&index, &requests, glibc, pin, |_| Ok(&archive), prefix)
-    };
+    let install =
+        |prefix: &Path| lock.install(&index, &requests, target, pin, |_| Ok(&archive), prefix);
     for bad in [
         "./alias",
         "private/",
@@ -735,20 +725,13 @@ fn receipt_checks_the_locked_tree_offline_after_interrupted_publication() {
     let digest = install(&prefix).unwrap();
     assert!(!stage.exists());
     assert!(install(&prefix).is_err());
-    let validate = || lock.validate_linux_x86_64(glibc, &prefix, &digest);
+    let validate = || lock.validate(target, &prefix, &digest);
     validate().unwrap();
-    assert!(
-        lock.validate_linux_x86_64((2, 38), &prefix, &digest)
-            .is_err()
-    );
-    assert!(lock.validate_linux_x86_64(glibc, &prefix, "wrong").is_err());
+    assert!(lock.validate(linux(38), &prefix, &digest).is_err());
+    assert!(lock.validate(target, &prefix, "wrong").is_err());
     let mut wrong = lock.clone();
     wrong.bottles[0].version = "2".into();
-    assert!(
-        wrong
-            .validate_linux_x86_64(glibc, &prefix, &digest)
-            .is_err()
-    );
+    assert!(wrong.validate(target, &prefix, &digest).is_err());
     let library = prefix.join("Cellar/zlib/1.4/lib/libz.a");
     let original = fs::read(&library).unwrap();
     fs::write(&library, vec![0; original.len()]).unwrap();

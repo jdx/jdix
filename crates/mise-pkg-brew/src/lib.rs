@@ -5,22 +5,59 @@
 //! host. A bottle can record a different dependency version than the current
 //! formula index and require a newer glibc than the host provides.
 //!
-//! On Linux and macOS, individual x86-64 Linux libraries or a linked pair can be staged
-//! from pinned OCI index and bottle bytes. Use `Index::lock_linux_x86_64`
-//! to validate the group against trusted OCI metadata before downloading
-//! archives. Use `GroupLock::install_linux_x86_64` to publish a complete
+//! On Linux and macOS, individual libraries for a [Target] can be staged from
+//! pinned OCI index and bottle bytes. x86-64 Linux also supports a linked pair.
+//! Use `Index::lock` to validate the group against trusted OCI metadata before
+//! downloading archives. Use `GroupLock::install` to publish a complete
 //! private prefix and retain the returned digest separately for offline
-//! validation with `GroupLock::validate_linux_x86_64`. No downloads or
-//! formula execution.
+//! validation with `GroupLock::validate`. Apple silicon bottles can only be
+//! installed on macOS, which signs each rewritten library ad hoc. No downloads
+//! or formula execution.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;
 mod metadata;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use install::{
-    BottleInput, Installed, InstalledPair, MAX_ARCHIVE, PinnedManifest, check_prefix,
-    install_pair_linux_x86_64,
+    BottleInput, Installed, InstalledPair, MAX_ARCHIVE, PinnedManifest, check_prefix, install_pair,
 };
+
+/// The platform to lock and install a group for. No host detection occurs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// x86-64 Linux with a Core 2 or newer CPU and this glibc (major, minor).
+    LinuxX86_64 { glibc: (u32, u32) },
+    /// Apple silicon running this macOS major version, such as 15 or 26.
+    /// A release without a bottle tag of its own is unsupported.
+    MacOsArm64 { major: u32 },
+}
+
+impl Target {
+    /// This exact platform's bottle tag, such as `x86_64_linux` or `arm64_tahoe`.
+    pub fn tag(self) -> Option<String> {
+        match self {
+            Self::LinuxX86_64 { .. } => Some("x86_64_linux".into()),
+            Self::MacOsArm64 { major } => metadata::MACOS_ARM64
+                .iter()
+                .find(|(_, m)| *m == major)
+                .map(|(name, _)| format!("arm64_{name}")),
+        }
+    }
+
+    /// Acceptable bottle tags, most preferred first. Like Homebrew, macOS
+    /// falls back to the newest bottle built for an older release.
+    fn bottle_tags(self) -> Vec<String> {
+        match self {
+            Self::LinuxX86_64 { .. } => self.tag().into_iter().collect(),
+            Self::MacOsArm64 { major } => metadata::MACOS_ARM64
+                .iter()
+                .rev()
+                .filter(|(_, m)| *m <= major)
+                .map(|(name, _)| format!("arm64_{name}"))
+                .collect(),
+        }
+    }
+}
 
 use Failure::{Invalid, Unsupported};
 use metadata::{Entry, Formula, Variants};
@@ -77,6 +114,16 @@ pub struct Index {
     names: HashMap<String, String>,
 }
 
+/// The macOS major version an Apple silicon bottle tag was built for.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn arm64_macos_major(tag: &str) -> Option<u32> {
+    let name = tag.strip_prefix("arm64_")?;
+    metadata::MACOS_ARM64
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, major)| *major)
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -116,6 +163,31 @@ impl Index {
         tag: &str,
         requests: &[PackageRequest],
     ) -> io::Result<Availability<Vec<Bottle>>> {
+        self.plan_tags(tag, &[tag.into()], requests)
+    }
+
+    /// Plan for a target, falling back to older macOS bottles as Homebrew
+    /// does. Formula variations and macOS-provided dependencies still follow
+    /// the target's own release. A target without a bottle tag is unsupported.
+    pub fn plan_for(
+        &self,
+        target: Target,
+        requests: &[PackageRequest],
+    ) -> io::Result<Availability<Vec<Bottle>>> {
+        let Some(tag) = target.tag() else {
+            return Ok(Availability::Unsupported(format!(
+                "no Homebrew bottle tag for {target:?}"
+            )));
+        };
+        self.plan_tags(&tag, &target.bottle_tags(), requests)
+    }
+
+    fn plan_tags(
+        &self,
+        tag: &str,
+        bottle_tags: &[String],
+        requests: &[PackageRequest],
+    ) -> io::Result<Availability<Vec<Bottle>>> {
         if tag == "all" || tag.is_empty() {
             return Ok(Availability::Unsupported(
                 "expected a concrete bottle tag".into(),
@@ -124,6 +196,7 @@ impl Index {
         let mut solver = Solver {
             index: self,
             tag,
+            bottle_tags,
             path: vec![],
             done: HashSet::new(),
             bottles: vec![],
@@ -157,6 +230,7 @@ enum Failure {
 struct Solver<'a> {
     index: &'a Index,
     tag: &'a str,
+    bottle_tags: &'a [String],
     path: Vec<String>,
     done: HashSet<String>,
     bottles: Vec<Bottle>,
@@ -184,7 +258,7 @@ impl Solver<'_> {
             if self.path.len() > 256 {
                 return Err(Invalid("dependency depth exceeded".into()));
             }
-            let mut bottle = formula.bottle_for(name, self.tag)?;
+            let mut bottle = formula.bottle_for(name, self.tag, self.bottle_tags)?;
             for dep in formula.runtime_dependencies(self.tag).map_err(Invalid)? {
                 let canonical = self.visit(dep, "latest")?;
                 if !bottle.dependencies.contains(&canonical) {
@@ -200,7 +274,7 @@ impl Solver<'_> {
 }
 
 impl Formula {
-    fn bottle_for(&self, name: &str, tag: &str) -> Result<Bottle, Failure> {
+    fn bottle_for(&self, name: &str, tag: &str, bottle_tags: &[String]) -> Result<Bottle, Failure> {
         if self.disabled {
             return Err(Unsupported("disabled formula".into()));
         }
@@ -215,9 +289,9 @@ impl Formula {
             .stable
             .as_ref()
             .ok_or_else(|| Unsupported("no stable bottle".into()))?;
-        let file = stable
-            .files
-            .get(tag)
+        let (bottle_tag, file) = bottle_tags
+            .iter()
+            .find_map(|t| stable.files.get(t).map(|file| (t, file)))
             .ok_or_else(|| Unsupported(format!("no bottle for {tag}")))?;
         let cellar = match file.cellar.as_str() {
             ":any" => Cellar::Any,
@@ -233,7 +307,7 @@ impl Formula {
             version: self.versions.stable.clone(),
             revision: self.revision,
             rebuild: stable.rebuild,
-            tag: tag.into(),
+            tag: bottle_tag.clone(),
             url: file.url.clone(),
             sha256: digest.clone(),
             cellar,

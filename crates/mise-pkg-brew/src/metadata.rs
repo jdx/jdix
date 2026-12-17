@@ -130,6 +130,17 @@ struct Bound {
     since: Option<String>,
 }
 
+/// Apple silicon bottle releases and their macOS major versions, oldest first.
+pub(super) const MACOS_ARM64: [(&str, u32); 7] = [
+    ("big_sur", 11),
+    ("monterey", 12),
+    ("ventura", 13),
+    ("sonoma", 14),
+    ("sequoia", 15),
+    ("tahoe", 26),
+    ("golden_gate", 27),
+];
+
 fn macos_release(name: &str) -> Option<usize> {
     [
         "tiger",
