@@ -1,0 +1,100 @@
+use super::*;
+
+#[test]
+fn simultaneous_installs_keep_a_shared_root_live_through_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    let object = identity(&cache);
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let snapshot = || registry.plan(&inventory(&entries), 1, 0).unwrap();
+    let barrier = Barrier::new(2);
+    let install = || {
+        registry
+            .install(&cache.client, ROOT, |key| {
+                if key.starts_with("nar/") {
+                    assert_eq!(
+                        registry.plan(&inventory(&[]), 1, 0).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                    barrier.wait();
+                }
+                Ok(cache.fetch(key))
+            })
+            .unwrap()
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let other = scope.spawn(install);
+        (install(), other.join().unwrap())
+    });
+    assert_eq!(first.objects(), second.objects());
+    drop(first); // One caller abandons relocation.
+    assert_eq!(
+        snapshot().objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Lease)])
+    );
+    second
+        .publish(|| {
+            assert_eq!(
+                snapshot().objects[0].reasons,
+                BTreeSet::from([
+                    reason(&object, RootKind::Lease),
+                    reason(&object, RootKind::Receipt)
+                ])
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        snapshot().objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Receipt)])
+    );
+}
+
+#[test]
+fn failures_on_either_side_of_receipt_commit_are_conservative() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    let install = || {
+        registry
+            .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+            .unwrap()
+    };
+    let object = identity(&cache);
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let snapshot = || {
+        Registry::open(&store)
+            .unwrap()
+            .plan(&inventory(&entries), 1, 0)
+            .unwrap()
+    };
+
+    let pending = install();
+    // An interrupted or conflicting receipt cannot publish the prefix.
+    let directory = store.join(".mise-pkg-roots-v1");
+    let displaced = temp.path().join("displaced");
+    fs::rename(&directory, &displaced).unwrap();
+    assert!(
+        pending
+            .publish::<()>(|| panic!("published without a receipt"))
+            .is_err()
+    );
+    fs::rename(displaced, directory).unwrap();
+    assert!(snapshot().objects[0].is_candidate());
+
+    let result = install().publish::<()>(|| Err(io::Error::other("prefix rename failed")));
+    assert!(result.is_err());
+    assert_eq!(
+        snapshot().objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Receipt)])
+    );
+}

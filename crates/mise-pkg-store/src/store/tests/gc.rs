@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::io::BufRead;
 use std::process::{Command, Stdio};
 
+mod install;
+
 fn fixture() -> Cache {
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
     Cache::new(&bytes, &bytes)

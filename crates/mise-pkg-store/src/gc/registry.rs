@@ -12,6 +12,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+mod install;
+pub use install::LeasedInstall;
+
 const DIRECTORY: &str = ".mise-pkg-roots-v1";
 const PENDING: &str = ".pending-";
 const RANDOM_LEN: usize = 16;
