@@ -78,9 +78,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       issues: write
     env:
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Open or update the tracking issue
         env:
@@ -88,7 +89,12 @@ jobs:
         run: |
           set -euo pipefail
           title="cargo-fuzz: nightly run found a failure on main"
-          body="The [nightly fuzz run]($RUN_URL) failed or was interrupted at $GITHUB_SHA. Download the crashing inputs from that attempt's artifacts, named \`fuzz-artifacts-<target>-$GITHUB_SHA-attempt-$GITHUB_RUN_ATTEMPT\`, check out that commit, and reproduce one with \`cargo +nightly fuzz run --target <host triple> <target> <file>\`."
+          # Name the artifacts this run actually uploaded, across attempts. A
+          # rerun of this job alone uploads none.
+          artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate \
+            --jq '.artifacts[].name | select(startswith("fuzz-artifacts-"))' |
+            paste -sd, - | sed 's/,/, /g') || artifacts="see the run's artifacts"
+          body="The [nightly fuzz run]($RUN_URL) failed or was interrupted at $GITHUB_SHA. Crashing inputs: ${artifacts:-none uploaded}. Download one, check out that commit, and reproduce it with \`cargo +nightly fuzz run --target <host triple> <target> <file>\`."
           number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --author 'app/github-actions' \
             --search "\"$title\" in:title" --json number,title \
             --jq "map(select(.title == \"$title\")) | .[0].number // empty")
