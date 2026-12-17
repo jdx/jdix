@@ -1,10 +1,15 @@
-"""Schedule private candidate checks offline. Never grants approval."""
+"""Plan private native checks and export reviewed rows with passing receipts."""
 
 import argparse
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
+
+STORE_PATH = re.compile(
+    r"/nix/store/([0123456789abcdfghijklmnpqrsvwxyz]{32})-[a-zA-Z0-9+._?=-]{1,211}"
+)
 
 
 def sha(data):
@@ -87,24 +92,80 @@ def passes(receipts, now):
     return passed
 
 
-def plan(records, policy, installer, passed, limit):
-    if limit < 1:
-        raise ValueError("batch size must be positive")
-    context = dict(
+def reviewed_records(records, reviews):
+    if not isinstance(reviews, list) or not reviews:
+        raise ValueError("expected a nonempty list of reviewed rows")
+    candidates_by_attr = {record["resolution"]["attr"]: record for record in records}
+    selected = {}
+    for review in reviews:
+        if not isinstance(review, dict) or set(review) != {"resolution", "program"}:
+            raise ValueError("expected a reviewed resolution and program")
+        pin = review["resolution"]
+        if not isinstance(pin, dict) or not isinstance(pin.get("attr"), str):
+            raise ValueError("expected a reviewed resolution with an attribute")
+        attr = pin["attr"]
+        if attr in selected:
+            raise ValueError(f"duplicate reviewed attribute: {attr}")
+        candidate = candidates_by_attr.get(attr)
+        if (
+            candidate is None
+            or pin != candidate["resolution"]
+            or review["program"] != candidate["program"]
+        ):
+            raise ValueError(f"reviewed row does not match a complete candidate: {attr}")
+        selected[attr] = candidate
+    return [selected[attr] for attr in sorted(selected)]
+
+
+def test_context(policy, installer):
+    return dict(
         format="native-check-v1",
         policy_sha256=digest(policy),
         installer_sha256=digest(installer),
     )
+
+
+def test_key(context, record):
+    identity = json.dumps(dict(context, **record), sort_keys=True, allow_nan=False)
+    return sha(identity.encode())
+
+
+def plan(records, policy, installer, passed, limit):
+    if limit < 1:
+        raise ValueError("batch size must be positive")
+    context = test_context(policy, installer)
     pending = []
     for record in records:
-        identity = json.dumps(dict(context, **record), sort_keys=True, allow_nan=False)
-        key = sha(identity.encode())
+        key = test_key(context, record)
         if key not in passed:
             pending.append(dict(test_sha256=key, **record))
     pending.sort(key=lambda item: item["resolution"]["attr"])
     return dict(
         context, batches=[pending[i : i + limit] for i in range(0, len(pending), limit)]
     )
+
+
+def export_reviewed(records, policy, installer, passed, cache):
+    context = test_context(policy, installer)
+    missing = [
+        record["resolution"]["attr"]
+        for record in records
+        if test_key(context, record) not in passed
+    ]
+    if missing:
+        raise ValueError(f"missing current native pass: {', '.join(missing)}")
+    captured = {}
+    for record in records:
+        for path, obj in record["closure"].items():
+            store_path = STORE_PATH.fullmatch(path)
+            if store_path is None:
+                raise ValueError(f"invalid closure path: {path}")
+            key = store_path[1]
+            if key not in captured:
+                captured[key] = sha((cache / f"{key}.narinfo").read_bytes())
+            if captured[key] != obj["sha256"]:
+                raise ValueError(f"serving cache metadata changed: {path}")
+    return [record["resolution"] for record in records]
 
 
 def main():
@@ -114,19 +175,45 @@ def main():
     parser.add_argument("system", choices=["x86_64-linux", "aarch64-darwin"])
     parser.add_argument("policy_sha256")
     parser.add_argument("installer_sha256")
-    parser.add_argument("--size", type=int, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--size", type=int, help="maximum checks per batch")
+    action.add_argument(
+        "--export-reviewed", action="store_true", help="emit reviewed resolutions"
+    )
+    parser.add_argument("--reviewed", nargs=2, metavar=("ROWS", "SHA256"))
     parser.add_argument("--trusted", nargs=2, metavar=("RECEIPTS", "SHA256"))
+    parser.add_argument("--serving-cache", type=Path, help="independent serving-cache capture")
     args = parser.parse_args()
+    if args.export_reviewed and not (
+        args.reviewed and args.trusted and args.serving_cache
+    ):
+        parser.error("--export-reviewed requires --reviewed, --trusted and --serving-cache")
+    if args.serving_cache and not args.export_reviewed:
+        parser.error("--serving-cache requires --export-reviewed")
+
+    try:
+        result = run(args)
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+    print(json.dumps(result, sort_keys=True))
+
+
+def run(args):
+    records = candidates(args.tree, args.manifest_sha256, args.system)
+    if args.reviewed:
+        path, expected = args.reviewed
+        records = reviewed_records(records, checked(Path(path), expected))
     passed = set()
     if args.trusted:
-        import time
-
         path, expected = args.trusted
         passed = passes(checked(Path(path), expected), int(time.time()))
-    records = candidates(args.tree, args.manifest_sha256, args.system)
+    if args.export_reviewed:
+        return export_reviewed(
+            records, args.policy_sha256, args.installer_sha256, passed, args.serving_cache
+        )
     result = plan(records, args.policy_sha256, args.installer_sha256, passed, args.size)
     result.update(system=args.system, manifest_sha256=args.manifest_sha256)
-    print(json.dumps(result, sort_keys=True))
+    return result
 
 
 if __name__ == "__main__":

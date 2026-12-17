@@ -38,3 +38,29 @@ This offline tool checks the manifest and consumed file digests. It assumes
 the generator and input tree are trusted and does no signature verification,
 installation, approval or publication. Run synthetic tests with
 `python3 -B -m unittest discover -s tools -p test_native_batches.py`.
+
+## Export reviewed rows
+
+Keep one independently reviewed JSON array per system. Each entry has the
+full `resolution` object and the expected `program` string. Review upstream
+identity and the exact pin before recording the digest of the array. A name
+match alone can identify a different project. Pass `--reviewed "$rows"
+"$rows_sha256"` alongside `--size` to schedule checks for only those rows.
+
+Once the checks pass, collect the serving cache's raw `<hash>.narinfo` files
+independently in a fresh directory. Use `--export-reviewed` as the action.
+
+```sh
+python3 -B tools/native_batches.py "$tree" "$manifest_sha256" x86_64-linux \
+  "$policy_sha256" "$installer_sha256" --export-reviewed \
+  --reviewed "$rows" "$rows_sha256" --trusted "$receipts" "$receipts_sha256" \
+  --serving-cache "$serving" > "$private/reviewed-resolutions.json"
+```
+
+The command emits the exact resolution array only if every reviewed pin and
+program matches a complete candidate, its native pass is current, and every
+file in its closure matches the captured metadata bytes bound by the receipt.
+An absent pass, missing object, or changed metadata stops the whole export
+with a nonzero exit status and no JSON. Keep the input digests,
+receipts and export together for review. Use these additions with the stock
+catalog verifier and retain the existing pins needed by locks.

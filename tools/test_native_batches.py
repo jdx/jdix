@@ -3,7 +3,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from native_batches import candidates, checked, passes, plan, sha
+from native_batches import (
+    candidates,
+    checked,
+    export_reviewed,
+    passes,
+    plan,
+    reviewed_records,
+    sha,
+)
 
 POLICY = "a" * 64
 INSTALLER = "b" * 64
@@ -57,6 +65,64 @@ class BatchTests(unittest.TestCase):
             )
         row["closure"]["dep"]["sha256"] = POLICY
         self.assertTrue(jobs(row, good))
+
+    def test_review_requires_exact_pin_and_program(self):
+        a, b, c = records = [record(attr) for attr in "abc"]
+        left, right = [
+            dict(resolution=row["resolution"], program=row["program"]) for row in (a, c)
+        ]
+        self.assertEqual(reviewed_records(reversed(records), [right, left]), [a, c])
+        for reviews in (
+            [],
+            [left, left],
+            [left, dict(right, program=b["program"])],
+            [left, dict(right, resolution=dict(c["resolution"], store_path="old"))],
+            [left, dict(right, resolution=dict(c["resolution"], system="aarch64-darwin"))],
+            [dict(left, resolution=dict(a["resolution"], attr="missing"))],
+        ):
+            with self.subTest(reviews=reviews), self.assertRaises(ValueError):
+                reviewed_records(records, reviews)
+
+    def test_export_requires_every_current_pass(self):
+        records = [record(attr) for attr in "ab"]
+        batch = plan(records, POLICY, INSTALLER, set(), 2)["batches"][0]
+        receipts = [
+            dict(test_sha256=job["test_sha256"], passed=True, expires_at=10)
+            for job in batch
+        ]
+        with self.assertRaisesRegex(ValueError, "missing current native pass: b$"):
+            export_reviewed(records, POLICY, INSTALLER, passes(receipts[:1], 9), None)
+        with self.assertRaisesRegex(ValueError, "missing current native pass: a, b$"):
+            export_reviewed(records, POLICY, INSTALLER, passes(receipts, 10), None)
+        with self.assertRaisesRegex(ValueError, "missing current native pass: a, b$"):
+            export_reviewed(records, POLICY, POLICY, passes(receipts, 9), None)
+
+    def test_export_checks_serving_cache_for_every_dependency(self):
+        keys = [digit * 32 for digit in "01"]
+        root, dep = [f"/nix/store/{key}-name" for key in keys]
+        row = record("tool")
+        row["resolution"]["store_path"] = root
+        row["closure"] = {
+            root: dict(sha256=sha(b"root"), references=[dep]),
+            dep: dict(sha256=sha(b"dep"), references=[]),
+        }
+        job = plan([row], POLICY, INSTALLER, set(), 1)["batches"][0][0]
+        trusted = {job["test_sha256"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            for key, data in zip(keys, (b"root", b"dep")):
+                (cache / f"{key}.narinfo").write_bytes(data)
+            self.assertEqual(
+                export_reviewed([row], POLICY, INSTALLER, trusted, cache),
+                [row["resolution"]],
+            )
+            dep_info = cache / f"{keys[1]}.narinfo"
+            dep_info.write_bytes(b"changed dependency")
+            with self.assertRaisesRegex(ValueError, "serving cache metadata changed"):
+                export_reviewed([row], POLICY, INSTALLER, trusted, cache)
+            dep_info.unlink()
+            with self.assertRaises(FileNotFoundError):
+                export_reviewed([row], POLICY, INSTALLER, trusted, cache)
 
     def test_pinned_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
