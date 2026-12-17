@@ -1,8 +1,10 @@
-//! Opt-in test: build the parity fixture's `default` package from its
-//! `flake.nix` with dependencies from a local mirror of cache.nixos.org.
+//! Opt-in tests: build the parity fixture's `default` package from its
+//! `flake.nix` with dependencies from a local mirror of cache.nixos.org,
+//! and once more with its source tarball fetched from the GNU mirrors.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use mise_pkg_nix_build::{BuildCache, ClosurePlan, FetchedSources, Origin};
+use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::Client;
 use mise_pkg_store::source::{nar_from_files, nar_hash};
 use sha2::{Digest, Sha256};
@@ -23,6 +25,9 @@ const DRV: &str = "/nix/store/gfif54n164q3hawavr44skyyqgs7ib8f-hello-parity-1.dr
 const OUT: &str = "/nix/store/61jcw0gsahpvgxbwnhii756siqy261bp-hello-parity-1";
 const STDENV: &str = "/nix/store/b3yx80389pp7i2f7qpl0yiqgxhj8saj3-stdenv-linux";
 const SOURCE: &str = "/nix/store/wj7phsmi7ncidl8k00p489krqss7n9sd-hello-2.12.3.tar.gz";
+const SOURCE_DRV: &str = "/nix/store/qslzqxg2ylsz9qpv3r65qzw85v1sz7jr-hello-2.12.3.tar.gz.drv";
+// NarHash of SOURCE on cache.nixos.org.
+const SOURCE_NAR_HASH: &str = "sha256:0fsxp2bgcinx2wmqw6w5x82j2bmsvl87ls3szxvffn4f5za9ipyi";
 
 fn setting(key: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(key).unwrap_or_else(|| panic!("missing {key}")))
@@ -32,9 +37,24 @@ fn setting(key: &str) -> PathBuf {
 /// `MISE_PKG_TEST_CACHE_FILL` set to a cache URL, download missing keys
 /// into the mirror first; an HTTP 404 stays a miss.
 fn mirror(cache: &Path, key: &str) -> io::Result<fs::File> {
-    let path = cache.join(key);
+    let fill = std::env::var_os("MISE_PKG_TEST_CACHE_FILL")
+        .map(|upstream| format!("{}/{key}", upstream.to_str().unwrap()));
+    download(&cache.join(key), fill)
+}
+
+/// Read an upstream download kept under `upstream/` in the mirror. With
+/// `MISE_PKG_TEST_CACHE_FILL` set, download it with `curl` first.
+fn upstream(cache: &Path, url: &str) -> io::Result<fs::File> {
+    assert!(url.starts_with("https://"), "{url}");
+    let name = url.rsplit('/').next().unwrap();
+    let fill = std::env::var_os("MISE_PKG_TEST_CACHE_FILL").map(|_| url.to_owned());
+    download(&cache.join("upstream").join(name), fill)
+}
+
+fn download(path: &Path, fill: Option<String>) -> io::Result<fs::File> {
+    let key = path.display();
     if !path.exists()
-        && let Some(upstream) = std::env::var_os("MISE_PKG_TEST_CACHE_FILL")
+        && let Some(url) = fill
     {
         fs::create_dir_all(path.parent().unwrap())?;
         let partial = path.with_extension("partial");
@@ -42,7 +62,7 @@ fn mirror(cache: &Path, key: &str) -> io::Result<fs::File> {
             .args(["-sS", "--proto", "=https", "-o"])
             .arg(&partial)
             .args(["-w", "%{http_code}"])
-            .arg(format!("{}/{key}", upstream.to_str().unwrap()))
+            .arg(url)
             .output()?;
         // curl prints the status code even when the transfer fails.
         if !status.status.success() {
@@ -50,7 +70,7 @@ fn mirror(cache: &Path, key: &str) -> io::Result<fs::File> {
             return Err(io::Error::other(format!("{key}: curl {}", status.status)));
         }
         match String::from_utf8_lossy(&status.stdout).as_ref() {
-            "200" => fs::rename(&partial, &path)?,
+            "200" => fs::rename(&partial, path)?,
             "404" => {
                 let _ = fs::remove_file(&partial);
             }
@@ -80,9 +100,8 @@ impl Drop for Scratch {
     }
 }
 
-#[test]
-#[ignore = "requires Bubblewrap, the pinned nixpkgs tarball and a cache.nixos.org mirror (see README)"]
-fn builds_the_parity_package_with_cached_dependencies() {
+/// Evaluate the parity fixture's `default` package from its `flake.nix`.
+fn parity_closure() -> FlakeClosure {
     let fixture = Path::new(FIXTURE);
     let flake = fs::read(fixture.join("flake.nix")).unwrap();
     let lock = fs::read_to_string(fixture.join("flake.lock")).unwrap();
@@ -102,7 +121,14 @@ fn builds_the_parity_package_with_cached_dependencies() {
         .unwrap();
     assert_eq!(closure.drv_path, DRV);
     assert_eq!(closure.outputs()["out"], OUT);
+    closure
+}
 
+/// Plan and build the package, then check the relocated output. With
+/// `fetch_source`, the mirror hides the source tarball's narinfo, so the
+/// source goes through the fixed-output fetcher instead of the cache.
+fn build_parity_package(fetch_source: bool) {
+    let closure = parity_closure();
     let scratch = Scratch(
         tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -116,13 +142,17 @@ fn builds_the_parity_package_with_cached_dependencies() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let cache = setting("MISE_PKG_TEST_CACHE");
+    let hidden = format!("{}.narinfo", &SOURCE["/nix/store/".len()..][..32]);
     let plan = ClosurePlan::new(
         &closure,
         "out",
         &Client::default(),
         &store,
         &builds,
-        |key| mirror(&cache, key),
+        |key| match fetch_source && key == hidden {
+            true => Err(io::ErrorKind::NotFound.into()),
+            false => mirror(&cache, key),
+        },
     )
     .unwrap();
     // Decided before anything runs: only the package is built locally.
@@ -132,8 +162,16 @@ fn builds_the_parity_package_with_cached_dependencies() {
         .iter()
         .map(|c| c.store_path.as_str())
         .collect();
-    for path in [STDENV, SOURCE] {
-        assert!(cached.contains(&path), "{path} should come from the cache");
+    assert!(
+        cached.contains(&STDENV),
+        "stdenv should come from the cache"
+    );
+    if fetch_source {
+        assert_eq!(plan.fetches(), [SOURCE_DRV]);
+        assert!(!cached.contains(&SOURCE));
+    } else {
+        assert!(plan.fetches().is_empty());
+        assert!(cached.contains(&SOURCE), "the source should be cached");
     }
     eprintln!(
         "{} cached outputs, {} objects installed",
@@ -141,9 +179,33 @@ fn builds_the_parity_package_with_cached_dependencies() {
         plan.objects().count()
     );
 
+    let mut downloads = Vec::new();
     let report = plan
-        .execute_trusted(&mut BuildCache::default(), &prefix, &prefix)
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| {
+                downloads.push(url.to_owned());
+                upstream(&cache, url)
+            },
+            &prefix,
+            &prefix,
+        )
         .unwrap();
+    if fetch_source {
+        eprintln!("downloaded {SOURCE} from {downloads:?}");
+        assert!(!downloads.is_empty());
+        assert_eq!(report.fetched.len(), 1);
+        let fetched = &report.fetched[0];
+        assert_eq!(
+            (fetched.drv.as_str(), fetched.store_path.as_str()),
+            (SOURCE_DRV, SOURCE)
+        );
+        // The same object the cache would have installed.
+        assert_eq!(fetched.nar_hash, SOURCE_NAR_HASH);
+    } else {
+        assert!(downloads.is_empty(), "{downloads:?}");
+        assert!(report.fetched.is_empty());
+    }
     assert_eq!(report.built.len(), 1);
     let built = &report.built[0];
     assert_eq!((built.drv.as_str(), built.store_path.as_str()), (DRV, OUT));
@@ -161,7 +223,7 @@ fn builds_the_parity_package_with_cached_dependencies() {
         fs::read_to_string(share.join("greeting")).unwrap(),
         "hello from hello-parity\n"
     );
-    // The README comes from the cached fixed-output source tarball.
+    // The README comes from the fixed-output source tarball.
     let readme = fs::read_to_string(share.join("README")).unwrap();
     assert!(readme.contains("GNU Hello"), "{readme}");
     eprintln!(
@@ -170,4 +232,16 @@ fn builds_the_parity_package_with_cached_dependencies() {
         built.recipe_id,
         output.path.display()
     );
+}
+
+#[test]
+#[ignore = "requires Bubblewrap, the pinned nixpkgs tarball and a cache.nixos.org mirror (see README)"]
+fn builds_the_parity_package_with_cached_dependencies() {
+    build_parity_package(false);
+}
+
+#[test]
+#[ignore = "requires Bubblewrap, the pinned nixpkgs tarball, a cache.nixos.org mirror and hello's source (see README)"]
+fn builds_the_parity_package_with_a_fetched_source() {
+    build_parity_package(true);
 }

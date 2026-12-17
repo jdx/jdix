@@ -159,6 +159,21 @@ pub(super) fn is_fixed(json: &str) -> bool {
         .is_ok_and(|probe| probe.outputs.values().any(|o| o.hash.is_some()))
 }
 
+/// Check that the fixed-output derivation `drv` (a bare `.drv` name) can be
+/// realized natively, before anything runs. Return the source it reads, a
+/// mirrors list, if any. An unsupported fetcher fails with
+/// [BuildError::Unsupported] naming the derivation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn fetch_input(drv: &str, json: &str) -> Result<Option<String>, BuildError> {
+    let fixed = Fixed::parse(drv, json)?;
+    match fixed.recipe {
+        Ok(recipe) => Ok(recipe.mirrors),
+        Err(reason) => Err(Unsupported(format!(
+            "fixed-output derivation {drv}: {reason}"
+        ))),
+    }
+}
+
 /// Structured attributes with each key at most once. A JSON object with a
 /// repeated key would otherwise keep only its last value.
 struct Attrs(Map<String, Value>);

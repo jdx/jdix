@@ -11,6 +11,8 @@ mod native;
 mod relocated;
 pub(crate) mod store;
 pub use fixed::Fetcher;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use fixed::fetch_input;
 pub use graph::{BuildCache, BuildGraph};
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};

@@ -26,7 +26,8 @@
 //! offline into the complete derivation closure that [BuildGraph] schedules.
 //! [FlakeSources] checks the declarations of smaller input sets.
 //! [ClosurePlan] installs what a binary cache has from such a closure,
-//! builds the rest as a [BuildGraph] and relocates the package.
+//! fetches uncached fixed outputs, builds the rest as a [BuildGraph] and
+//! relocates the package.
 //! Only execute trusted code. The caller owns resource limits. Keep input
 //! objects immutable and live for the lifetime of the output.
 //!
@@ -53,7 +54,7 @@ mod sandbox;
 mod sources;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
+pub use closure::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, Origin};
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,

@@ -266,13 +266,14 @@ impl BuildGraph {
         self.run(cache, Some(fetcher), StorePlan::execute_trusted)
     }
 
-    /// Like [Self::execute_trusted], but return every node's output in
-    /// [Self::order], each with its .drv key.
+    /// Like [Self::execute_trusted_with_fetcher], but return every node's
+    /// output in [Self::order], each with its .drv key.
     pub(crate) fn execute_each_trusted(
         &self,
         cache: &mut BuildCache,
+        fetcher: Option<&mut Fetcher<'_>>,
     ) -> Result<Vec<(&str, StoreOutput)>, BuildError> {
-        let outputs = self.run_each(cache, None, StorePlan::execute_trusted)?;
+        let outputs = self.run_each(cache, fetcher, StorePlan::execute_trusted)?;
         Ok(self.order().zip(outputs).collect())
     }
 
