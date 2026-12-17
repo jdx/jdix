@@ -13,9 +13,9 @@ import time
 
 from catalog.journal import Journal, checkpoint, github
 from catalog import r2
+from catalog.rows import approved
 
 ROOT = Path(__file__).resolve().parents[1]
-APPROVED = ROOT / "catalog/approved.json"
 TTL = 7 * 86400
 OBJECT = re.compile(
     r"([0123456789abcdfghijklmnpqrsvwxyz]{32})-[a-zA-Z0-9+._?=-]{1,211}"
@@ -91,8 +91,15 @@ def check_build():
         raise RuntimeError("main must pass Buildkite final before publishing")
 
 
+def reconcile():
+    """Confirm an interrupted pointer write without fetching rows or reserving a sequence."""
+    key = bytes.fromhex((ROOT / "catalog/signing-key.hex").read_text())
+    key_id = sha256(key).hexdigest()
+    return key, Journal(key_id, r2.get_pointer(key_id))
+
+
 def refresh(work, live, executable):
-    rows = json.loads(APPROVED.read_bytes())
+    rows = json.loads(approved(executable))
     files = []
     for i, row in enumerate(rows):
         path = work / f"row-{i}.json"
@@ -108,13 +115,15 @@ def refresh(work, live, executable):
     previous = None
     sequence = 1
     if live:
+        # Read after the slow public fetches, immediately before reservation.
+        # A prior publisher's delayed write may have committed during capture.
         check_build()
-        key.write_bytes(bytes.fromhex((ROOT / "catalog/signing-key.hex").read_text()))
+        public, journal = reconcile()
+        key.write_bytes(public)
         key_id = sha256(key.read_bytes()).hexdigest()
         seed = base64.b64decode(os.environ.pop("INDEX_SIGNING_SEED"), validate=True)
         if len(seed) != 32:
             raise ValueError("invalid signing seed")
-        journal = Journal(key_id, r2.get_pointer(key_id))
         previous, sequence = journal.previous, journal.reserve()
 
     def catalog(*args, stdin=None):

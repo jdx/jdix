@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Open one review at a time from an immutable proposal branch.
 set -euo pipefail
-file=catalog/approved.json
-candidate="$RUNNER_TEMP/proposed.json"
+file=catalog/review.json
+candidate="$RUNNER_TEMP/candidate/review.json"
 test -s "$candidate"
 if cmp -s "$file" "$candidate"; then
   echo "No new releases."
   exit 0
 fi
+before=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$file")
+after=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$candidate")
 repository=jdx/mise-pkg
 repo="repos/$repository"
-prefix=codex/nix-index-update
+prefix=codex/nix-index-rows
 title="chore: refresh Nix catalog candidates"
 open=$(gh api --method GET "$repo/pulls" --paginate -f state=open -f base=main -f per_page=100 \
-  --jq ".[] | select(.head.repo.full_name == \"$repository\" and (.head.ref | test(\"^$prefix(-[0-9a-f]{40}-[0-9a-f]{40})?$\"))) | .number")
+  --jq ".[] | select(.head.repo.full_name == \"$repository\" and (.head.ref | test(\"^$prefix-[0-9a-f]{40}-[0-9a-f]{40}$\"))) | .number")
 if [[ -n "$open" ]]; then
   echo "An index refresh is already open."
   exit 0
@@ -41,8 +43,8 @@ elif [[ $(gh api "$repo/git/commits/$head" --jq '[.tree.sha, .parents[].sha] | @
   exit 1
 fi
 
-gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file - <<'BODY'
-New upstream versions are available for tools in the Nix index. The diff shows each proposed source revision, version and store path. Both native Buildkite jobs must install their outputs before approval. The daily publisher uses only approved pins on main.
+gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file - <<BODY
+Review the [current rows](https://nix.jdx.dev/rows/$before.json) and [proposed rows](https://nix.jdx.dev/rows/$after.json) in the [discovery diff](https://github.com/$repository/actions/runs/$GITHUB_RUN_ID). Both native Buildkite jobs must verify and install the proposed outputs before approval. The daily publisher uses only the reviewed digest on main.
 
 *AI-assisted — Tool: Codex; model: OpenAI/GPT-6; version: unavailable.*
 BODY

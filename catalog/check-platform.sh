@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo test --locked -p mise-pkg --example check_platform
+cargo test --locked -p mise-pkg -p mise-pkg-cli --example check_platform
 
 # macOS TMPDIR can exceed the relocation budget. Both supported hosts have
 # a sticky /tmp, and the installer checks the canonical parents and ownership.
@@ -16,7 +16,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Let Cargo locate its binary but keep the job environment out of the installer.
-cargo run --locked -p mise-pkg --example check_platform \
-    --config "target.'cfg(unix)'.runner = ['/usr/bin/env', '-i', 'HOME=$work', 'TMPDIR=$work', 'PATH=/usr/bin:/bin']" \
-    -- "$work" <catalog/approved.json
+# Use the same verified bytes as the publisher, without any R2 credentials.
+checker=$(python3 -B -m catalog.build --check "$work/approved.json")
+
+# Keep the job environment out of the installer.
+env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin \
+    "$checker" "$work" <"$work/approved.json"
