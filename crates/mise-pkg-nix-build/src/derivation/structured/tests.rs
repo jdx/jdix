@@ -80,16 +80,6 @@ fn shell_declarations_skip_what_bash_cannot_hold() {
 }
 
 #[test]
-fn replacement_reaches_keys_and_nested_strings() {
-    let attrs = map(json!({"/p": ["/p/bin", {"/p": "x/p", "n": 1}], "k": "-/p-"}));
-    let replaced = replace(&attrs, "/p", "/out");
-    assert_eq!(
-        Value::Object(replaced),
-        json!({"/out": ["/out/bin", {"/out": "x/out", "n": 1}], "k": "-/out-"})
-    );
-}
-
-#[test]
 fn reference_strings_include_keys_and_nested_values() {
     let attrs = map(json!({"a": [{"b": DEP}], "c": 1, DEP2: null}));
     let mut found = strings(&attrs);
@@ -121,6 +111,8 @@ fn validation_rejects_attributes_with_unsupported_effects() {
         json!({"allowedReferences": [], "maxSize": 1, "env": {"FOO": "bar"}}),
         json!({"outputChecks": {"dev": {"maxClosureSize": 1}}}),
         json!({"outputChecks": {"dev": {"allowedReferences": []}}}),
+        // Nix 2.36 accepts these for an output the derivation lacks.
+        json!({"outputChecks": {"dev": {"allowedReferences": ["bogus"], "maxClosureSize": -1, "ignoreSelfRefs": "x"}}}),
     ] {
         check(falsy.clone()).unwrap_or_else(|e| panic!("{falsy}: {e}"));
     }
@@ -143,6 +135,15 @@ fn validation_rejects_attributes_with_unsupported_effects() {
         (json!({"outputChecks": []}), false),
         (json!({"outputChecks": {"out": null}}), false),
         (json!({"outputChecks": {"out": {}, "dev": null}}), false),
+        (
+            json!({"outputChecks": {"dev": {"allowedReferences": null}}}),
+            false,
+        ),
+        (
+            json!({"outputChecks": {"dev": {"disallowedRequisites": [1]}}}),
+            false,
+        ),
+        (json!({"outputChecks": {"dev": {"maxSize": "x"}}}), false),
         (
             json!({"outputChecks": {"out": {"allowedReferences": null}}}),
             false,

@@ -541,10 +541,12 @@ impl StorePlan {
                     env.insert(name.into(), format!("/build/{file}"));
                 }
                 (
-                    Some(structured::files(
-                        &structured::replace(attrs, &placeholder, &path),
-                        out,
-                    )),
+                    // Like Nix, render first and rewrite the text, so keys
+                    // keep the order of the attributes as written.
+                    Some({
+                        let (json, sh) = structured::files(attrs, out);
+                        (resolve(&json), resolve(&sh))
+                    }),
                     OutputChecks::parse(attrs, out)?,
                 )
             }
