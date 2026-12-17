@@ -47,11 +47,15 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
 mod derivation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod local;
 mod output;
 mod paths;
 mod runtime;
 mod sandbox;
 mod sources;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use local::LocalFlake;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, Origin};
@@ -59,6 +63,7 @@ pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
 };
+pub use mise_pkg_nix_eval::verified::Installable;
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FetchedSources, FlakeSources};
 

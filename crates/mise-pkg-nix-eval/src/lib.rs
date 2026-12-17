@@ -29,12 +29,22 @@
 //! `$serde_json::private::Number` and non-finite values are unsupported. Input text is
 //! limited to 1 MiB and decoded values to 64 levels including the root.
 //!
+//! `builtins.toJSON` and `__toJSON` encode nulls, booleans, integers, strings,
+//! lists and sets as compact JSON in attribute name order. A set's
+//! `__toString` hook takes precedence over its `outPath` value. Verified archive
+//! paths use their copied store identities unless returned from a hook,
+//! where they keep their lexical path. The resulting string retains
+//! dependencies from nested values. Floats are unsupported because their
+//! JSON spelling can affect derivation identities.
+//!
 //! `builtins.fromTOML` parses a supplied manifest string. Tables, arrays,
 //! strings, booleans and signed 64-bit integers become plain values. Finite
 //! floats have the same restrictions as JSON numbers. Dates, times, embedded
 //! NULs, non-finite numbers, TOML 1.1 escapes, multiline inline tables and
-//! trailing commas in inline tables are unsupported. Limits include 64 KiB,
-//! 24 nested delimiters, 32 unquoted dots along one nested path (including
+//! trailing commas in inline tables are unsupported. Each document is limited
+//! to 64 KiB (512 KiB in the Nixpkgs archive profile) and 98,304 TOML tokens
+//! including whitespace and comments. Other limits include 24 nested
+//! delimiters, 32 unquoted dots along one nested path (including
 //! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
 //! `builtins.match` and `__match` match a whole string using ASCII literal
@@ -42,7 +52,9 @@
 //! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
 //! on individual atoms. An optional final `$` and captures containing
 //! nonempty, unescaped literal alternatives such as `(tar|gz)` are supported.
-//! Captures cannot be nested or repeated. Patterns are limited to 1024 bytes.
+//! A final capture without alternatives that requires at least one byte
+//! may repeat with `*` or `+`. It returns its last match or null for zero
+//! iterations. Nested captures are unsupported. Patterns are limited to 1024 bytes.
 //! The matching table and candidate comparisons share the work budget.
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths

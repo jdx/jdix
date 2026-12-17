@@ -2,13 +2,13 @@
 //! locked `github`, `gitlab` or `tarball` input. Extraction happens in memory.
 //! No host path is created, read or followed.
 
-use super::{MAX_PATH, VerifiedSource, invalid};
+use super::{Limited, MAX_PATH, VerifiedSource, invalid};
 use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
 use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 /// Per-archive budgets. Both are capped at the store's own limits: 256 MiB
 /// of NAR bytes and 100,000 entries.
@@ -142,11 +142,20 @@ pub fn nar_from_files<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a [u8], bool)>,
 ) -> io::Result<Vec<u8>> {
     let mut root = BTreeMap::new();
+    // Bound copies before making them. The NAR holds each file's own name
+    // and contents once, so their sum is a lower bound on its size.
+    // Encoding checks the full size, including shared directory names.
+    let mut size = 0usize;
     for (path, contents, executable) in files {
         let parts = components(path.as_bytes())?;
         let (name, parents) = parts
             .split_last()
             .ok_or_else(|| invalid("invalid source file path"))?;
+        size = size
+            .checked_add(name.len())
+            .and_then(|size| size.checked_add(contents.len()))
+            .filter(|size| *size <= super::LargeSource::MAX_NAR)
+            .ok_or_else(|| invalid("source files exceed the archive size limit"))?;
         let mut dir = &mut root;
         for part in parents {
             let node = dir
@@ -327,25 +336,6 @@ impl<R: Read> Read for Bounded<R> {
         let read = self.inner.read(&mut buf[..len])?;
         self.remaining -= read;
         Ok(read)
-    }
-}
-
-struct Limited {
-    bytes: Vec<u8>,
-    max: usize,
-}
-
-impl Write for Limited {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.bytes.len() + buf.len() > self.max {
-            return Err(invalid("source NAR exceeds size limit"));
-        }
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 

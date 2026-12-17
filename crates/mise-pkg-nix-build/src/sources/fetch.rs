@@ -1,4 +1,4 @@
-use crate::BuildError;
+use crate::{BuildError, Installable};
 use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use mise_pkg_nix_eval::verified::{self, FlakeClosure};
 use mise_pkg_store::source::{LargeSource, TarballLimits, nar_from_tarball};
@@ -126,13 +126,21 @@ impl FetchedSources {
     /// `legacyPackages.<system>.<package>` as `nix build` falls back to,
     /// and return every derivation needed to build it with its `.drv`
     /// path, output paths and version 4 JSON, plus every source path.
-    /// [FlakeClosure::to_json] is the document [crate::BuildGraph::from_json]
-    /// takes.
+    /// [FlakeClosure::to_json] uses the format [crate::BuildGraph::from_json]
+    /// reads, but the whole closure is not a valid build graph: that graph
+    /// holds only derivations to build locally and rejects fixed-output and
+    /// structured-attribute derivations. Substitute or fetch those, and bind
+    /// their outputs as external inputs.
     ///
     /// `root_nar` is the root flake directory as an uncompressed NAR, and
-    /// `root_nar_hash` an independently trusted SHA-256 SRI of it. A
-    /// `flake.lock` in the root must equal the fetched lock. Each fetched
-    /// archive is hashed again here. Only GitHub and GitLab inputs on their
+    /// `root_nar_hash` an independently trusted SHA-256 SRI of it. The
+    /// root's `flake.lock` must equal the fetched lock; only a lock without
+    /// inputs may be absent. `dir` only selects an entrypoint, as in Nix:
+    /// evaluated code can read any file of each verified archive. Each fetched
+    /// archive is verified again here as a [mise_pkg_store::source::LargeSource],
+    /// whose limits can reject an archive that [Self::fetch] accepted: in
+    /// particular, symlink targets across the whole archive may total at
+    /// most 8 MiB, even outside the selected `dir`. Only GitHub and GitLab inputs on their
     /// default hosts can be evaluated. See [verified::flake_closure] for
     /// the evaluation, its limits and errors. The closure is an untrusted
     /// description: it grants no permission to run its builders.
@@ -142,6 +150,25 @@ impl FetchedSources {
         root_nar_hash: &str,
         system: &str,
         package: &str,
+    ) -> Result<FlakeClosure, BuildError> {
+        self.installable_closure(
+            root_nar,
+            root_nar_hash,
+            system,
+            Installable::Package(package),
+        )
+    }
+
+    /// Evaluate a package or development shell offline. Supply the same
+    /// independently verified root hash as for [Self::closure]. See
+    /// [verified::installable_closure] for selection and verification.
+    /// This never runs builders or shell hooks.
+    pub fn installable_closure(
+        &self,
+        root_nar: &[u8],
+        root_nar_hash: &str,
+        system: &str,
+        installable: Installable<'_>,
     ) -> Result<FlakeClosure, BuildError> {
         let invalid = |what: &str, err: io::Error| BuildError::Invalid(format!("{what}: {err}"));
         let root = LargeSource::verify(root_nar, root_nar_hash)
@@ -155,8 +182,13 @@ impl FetchedSources {
         for (label, &index) in &self.labels {
             sources.insert(label.clone(), &verified[index]);
         }
-        verified::flake_closure(&self.lock, &root, &sources, system, package)
-            .map_err(|err| BuildError::Invalid(format!("flake package: {err}")))
+        let kind = match installable {
+            Installable::Package(_) => "package",
+            Installable::DevShell(_) => "dev shell",
+            _ => "installable",
+        };
+        verified::installable_closure(&self.lock, &root, &sources, system, installable)
+            .map_err(|err| BuildError::Invalid(format!("flake {kind}: {err}")))
     }
 
     /// One borrowed NAR per non-root node label, as expected by

@@ -19,6 +19,51 @@ pub struct Installed {
     pub path: PathBuf,
 }
 
+/// An immutable local source verified against its recursive Nix store path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledSource {
+    pub path: PathBuf,
+    /// Full SHA-256 of the uncompressed NAR in Nix base32 with a sha256: prefix.
+    pub nar_hash: String,
+}
+
+/// Materialize one reference-free, recursive SHA-256 source in a private store.
+/// The caller authenticates the exact logical `store_path` and supplies the
+/// complete uncompressed NAR (at most [crate::source::LargeSource::MAX_NAR]).
+/// A path alone never authorizes reading from the host. Recompute the Nix
+/// identity even on reuse and verify the sealed tree before returning it.
+///
+/// Use an existing canonical private directory under a trusted parent, outside
+/// `/nix`. The archive may contain a directory or regular file at its root.
+/// Links must stay within the object under [Client::install]'s rules.
+/// This grants no cache signature, build permission or reference bindings.
+pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<InstalledSource> {
+    let bad_path = || invalid("invalid recursive source store path");
+    crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
+    if nar.len() > crate::source::LargeSource::MAX_NAR {
+        return Err(invalid("source NAR exceeds size limit"));
+    }
+    let basename = &store_path[PREFIX.len()..];
+    let (_, name) = basename.split_once('-').ok_or_else(bad_path)?;
+    let digest = Sha256::digest(nar).into();
+    if crate::identity::nar(name, digest, &[]).map_err(|_| bad_path())? != store_path {
+        return Err(invalid("source NAR does not match its store path"));
+    }
+    if store.starts_with("/nix") || store.canonicalize()?.as_os_str() != store.as_os_str() {
+        return Err(invalid("expected a canonical private store outside /nix"));
+    }
+    private_dir(store)?;
+    let path = store.join(basename);
+    let nar_hash = nix_hash(&digest);
+    let links = nar::Links {
+        store,
+        dependencies: HashSet::new(),
+        verbatim: false,
+    };
+    install_archive(&path, &links, nar.len() as u64, &nar_hash, || Ok(nar))?;
+    Ok(InstalledSource { path, nar_hash })
+}
+
 impl Client {
     /// Resolve the complete closure, then verify and publish immutable objects
     /// one by one. Returns the root first. An error may leave complete verified
@@ -236,40 +281,54 @@ fn install_one<R: Read>(
     links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
 ) -> io::Result<()> {
-    let store = links.store;
+    install_archive(path, links, object.nar_size, &object.nar_hash, || {
+        let store = links.store;
+        let transfer = verified_file(
+            store,
+            fetch(&object.url)?,
+            object.file_size,
+            &object.file_hash,
+        )?;
+        let archive = match object.compression {
+            Compression::Zstd => {
+                let mut decoder = zstd::Decoder::new(transfer)?;
+                decoder.window_log_max(26)?; // 64 MiB maximum decoder window.
+                verified_file(store, decoder, object.nar_size, &object.nar_hash)?
+            }
+            Compression::None => {
+                if object.file_hash != object.nar_hash || object.file_size != object.nar_size {
+                    return Err(invalid("uncompressed NAR mismatch"));
+                }
+                transfer
+            }
+        };
+        Ok(BufReader::new(archive))
+    })
+}
+
+fn install_archive<R: Read>(
+    path: &Path,
+    links: &nar::Links,
+    nar_size: u64,
+    nar_hash: &str,
+    open: impl FnOnce() -> io::Result<R>,
+) -> io::Result<()> {
+    let verify = |tree: &Path| {
+        let mut hash = CheckedWriter::new(io::sink(), nar_size);
+        nar::encode(tree, &mut hash, links)?;
+        hash.finish(nar_hash)
+    };
     match path.symlink_metadata() {
-        Ok(_) => return verify_existing(object, path, links),
+        Ok(_) => return verify(path),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let transfer = verified_file(
-        store,
-        fetch(&object.url)?,
-        object.file_size,
-        &object.file_hash,
-    )?;
-    let archive = match object.compression {
-        Compression::Zstd => {
-            let mut decoder = zstd::Decoder::new(transfer)?;
-            decoder.window_log_max(26)?; // 64 MiB maximum decoder window.
-            verified_file(store, decoder, object.nar_size, &object.nar_hash)?
-        }
-        Compression::None => {
-            if object.file_hash != object.nar_hash || object.file_size != object.nar_size {
-                return Err(invalid("uncompressed NAR mismatch"));
-            }
-            transfer
-        }
-    };
-    let store_dir = File::open(store)?;
-    let basename = &object.store_path[PREFIX.len()..];
+    let store_dir = File::open(links.store)?;
+    let basename = path
+        .file_name()
+        .ok_or_else(|| invalid("missing store name"))?;
     let mut directories = Vec::new();
-    let (stage, tree) = nar::extract(
-        BufReader::new(archive),
-        links,
-        basename.len(),
-        &mut directories,
-    )?;
+    let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories)?;
     let published = directories
         .iter()
         // Extraction records directories in postorder. Flush their entries
@@ -280,7 +339,7 @@ fn install_one<R: Read>(
         })
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
-        .and_then(|()| verify_existing(object, &tree, links))
+        .and_then(|()| verify(&tree))
         .and_then(|()| {
             renameat_with(CWD, &tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
         });
@@ -291,7 +350,7 @@ fn install_one<R: Read>(
         }
         if error.kind() == io::ErrorKind::AlreadyExists {
             // A concurrent installer won publication. Verify its tree too.
-            return verify_existing(object, path, links);
+            return verify(path);
         }
         return Err(error);
     }
@@ -303,12 +362,6 @@ fn install_one<R: Read>(
     }
     fsync(&store_dir)?;
     Ok(())
-}
-
-fn verify_existing(object: &Object, path: &Path, links: &nar::Links) -> io::Result<()> {
-    let mut hash = CheckedWriter::new(io::sink(), object.nar_size);
-    nar::encode(path, &mut hash, links)?;
-    hash.finish(&object.nar_hash)
 }
 
 // Spool bounded inputs to anonymous files so neither compressed bytes nor a

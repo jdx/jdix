@@ -1,5 +1,4 @@
 mod lower;
-mod structured;
 use super::{Eval, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
 pub(super) use lower::Identities;

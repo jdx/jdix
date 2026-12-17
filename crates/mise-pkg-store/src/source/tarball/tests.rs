@@ -2,6 +2,7 @@ use super::*;
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use tar::EntryType;
 
 const ANY_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";

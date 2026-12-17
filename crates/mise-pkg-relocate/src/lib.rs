@@ -153,22 +153,20 @@ fn copy_all(
     paths: &paths::Paths,
     output: &Path,
 ) -> io::Result<Report> {
-    let mut report = Report {
-        transform_version: TRANSFORM_VERSION,
-        ..Report::default()
-    };
+    let mut state = tree::CopyState::default();
+    state.report.transform_version = TRANSFORM_VERSION;
     for (source, input) in sources {
         let path = &paths.by_source[&source.store_path];
         let target = output.join(path.file_name().unwrap());
-        let tree_sha256 = tree::copy(input, &target, paths, &source.store_path, &mut report, 0)
+        let tree_sha256 = tree::copy(input, &target, paths, &source.store_path, &mut state, 0)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
-        report.objects.push(RelocatedObject {
+        state.report.objects.push(RelocatedObject {
             source: (*source).clone(),
             path: path.clone(),
             tree_sha256,
         });
     }
-    Ok(report)
+    state.finish()
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

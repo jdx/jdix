@@ -185,7 +185,7 @@ is a control. Times are for evaluation only, on one machine.
 ### Direct nixpkgs matrix
 
 On the same pin and system, official Nix produced all 20 closures. The
-production evaluator matched 13 exactly. The other seven hit evaluator limits.
+production evaluator matched 19 exactly. Only `yq-go` hit a source size limit.
 These results measure evaluation only. No package was built or run.
 
 | Package | Official derivations | Production closure | Archive and substituted root |
@@ -196,24 +196,28 @@ These results measure evaluation only. No package was built or run.
 | `openssl` | 622 | match | match |
 | `sqlite` | 659 | match | match |
 | `curl` | 889 | match | match |
-| `git` | 1227 | native-rejected | native-rejected |
+| `git` | 1227 | match | match |
 | `bash` | 660 | match | match |
 | `coreutils` | 444 | match | match |
 | `gnumake` | 645 | match | match |
-| `ripgrep` | 1061 | native-rejected | native-rejected |
-| `fd` | 1060 | native-rejected | native-rejected |
-| `bat` | 1064 | native-rejected | native-rejected |
-| `fzf` | 1038 | native-rejected | native-rejected |
-| `shfmt` | 1027 | native-rejected | native-rejected |
+| `ripgrep` | 1061 | match | match |
+| `fd` | 1060 | match | match |
+| `bat` | 1064 | match | match |
+| `fzf` | 1038 | match | match |
+| `shfmt` | 1027 | match | match |
 | `yq-go` | 2082 | native-rejected | native-rejected |
 | `python3` | 716 | match | match |
 | `nodejs` | 912 | match | mismatch |
 | `go` | 661 | match | match |
 | `rustc` | 960 | match | match |
 
-The six rejections other than `yq-go` reported `lib/customisation.nix:314:7`.
-`yq-go` reported `lib/fixed-points.nix:331:9`. These locations identify the
-binding being evaluated when the limit was reached. The Node.js archive
+Git, ripgrep, fd, bat, fzf and shfmt needed 541,205 to 547,421 tokens across
+their imported modules. The `Nixpkgs` profile allows 589,824 tokens.
+`yq-go` reached `lib/fixed-points.nix:331:9` while loading
+`pkgs/development/haskell-modules/hackage-packages.nix`. That file alone
+exceeds both the 2 MiB module limit and the 6 MiB aggregate limit.
+
+The Node.js archive
 probes reported the same `.drv` but listed the outputs of `nodejs-slim`
 through `d.all`. The production comparison agreed on all 912 derivations.
 
