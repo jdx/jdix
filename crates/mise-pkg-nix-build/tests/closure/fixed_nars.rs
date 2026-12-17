@@ -137,9 +137,22 @@ fn a_supplied_nar_never_bypasses_cache_authentication() {
     let from_cache = plan(&dirs, &closure, &cache, &fixed_nars).unwrap();
     assert_eq!(from_cache.cached()[0].store_path, path);
     let key = narinfo_key(&path);
-    cache.files.get_mut(&key).unwrap().push(0);
-    assert!(matches!(
-        plan(&dirs, &closure, &cache, &fixed_nars),
-        Err(BuildError::Cache(_))
-    ));
+    let mut malformed = cache.files[&key].clone();
+    malformed.push(0);
+    let valid = str::from_utf8(&cache.files[&key]).unwrap();
+    let signature = valid
+        .lines()
+        .find_map(|line| line.strip_prefix("Sig: test:"))
+        .unwrap();
+    let forged = valid.replace(signature, &BASE64_STANDARD.encode([0; 64]));
+    for (metadata, expected) in [
+        (malformed, "malformed narinfo"),
+        (forged.into_bytes(), "no valid trusted signature"),
+    ] {
+        cache.files.insert(key.clone(), metadata);
+        assert!(matches!(
+            plan(&dirs, &closure, &cache, &fixed_nars),
+            Err(BuildError::Cache(mise_pkg_store::Error::Metadata { reason, .. })) if reason == expected
+        ));
+    }
 }
