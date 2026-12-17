@@ -162,7 +162,9 @@ impl<'a> Writer<'a> {
                 if depth > MAX_DEPTH {
                     return Err(invalid("git tree is too deep"));
                 }
-                let mut children = entries(self.object(id, Kind::Tree)?)?;
+                // Stop parsing once the tree exceeds the remaining entries.
+                let remaining = self.limits.entries - self.entries;
+                let mut children = entries(self.object(id, Kind::Tree)?, remaining)?;
                 children.sort_by(|a, b| a.0.cmp(b.0));
                 if children.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                     return Err(invalid("duplicate git tree entry"));
@@ -180,10 +182,13 @@ impl<'a> Writer<'a> {
 }
 
 // Parse "<octal mode> <name>\0<20-byte id>" entries.
-fn entries(mut data: &[u8]) -> io::Result<Vec<(&[u8], Node)>> {
+fn entries(mut data: &[u8], max: usize) -> io::Result<Vec<(&[u8], Node)>> {
     let bad = || invalid("invalid git tree");
     let mut out = Vec::new();
     while !data.is_empty() {
+        if out.len() == max {
+            return Err(invalid("source archive exceeds entry limit"));
+        }
         let space = data.iter().position(|&b| b == b' ').ok_or_else(bad)?;
         let digits = &data[..space];
         if digits.is_empty()
@@ -214,4 +219,21 @@ fn entries(mut data: &[u8]) -> io::Result<Vec<(&[u8], Node)>> {
         data = rest;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_parsing_at_the_entry_budget() {
+        let mut data = Vec::new();
+        for name in ["a", "b", "c"] {
+            data.extend_from_slice(format!("100644 {name}\0").as_bytes());
+            data.extend_from_slice(&[0; 20]);
+        }
+        assert_eq!(entries(&data, 3).unwrap().len(), 3);
+        let err = entries(&data, 2).err().unwrap();
+        assert_eq!(err.to_string(), "source archive exceeds entry limit");
+    }
 }

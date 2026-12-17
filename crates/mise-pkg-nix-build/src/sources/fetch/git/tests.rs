@@ -346,6 +346,10 @@ pub(crate) enum Mode {
     Plain,
     // Answer with a version 0 ref advertisement.
     Version0,
+    // Announce protocol version 1.
+    Version1,
+    // Advertise filter but reject tree filters.
+    RefuseTreeFilter,
     CorruptPack,
     OmitRev,
     SideBandError,
@@ -377,7 +381,10 @@ impl Server {
             self.log.borrow_mut().push("info/refs".into());
             pkt::write_line(&mut response, "# service=git-upload-pack");
             pkt::write_flush(&mut response);
-            if let Mode::Version0 = self.mode {
+            if let Mode::Version1 = self.mode {
+                pkt::write_line(&mut response, "version 1");
+            }
+            if let Mode::Version0 | Mode::Version1 = self.mode {
                 let rev = "0".repeat(40);
                 pkt::write_line(&mut response, &format!("{rev} HEAD\0multi_ack"));
                 pkt::write_flush(&mut response);
@@ -418,6 +425,10 @@ impl Server {
         let filter = args.iter().any(|arg| arg == "filter tree:0");
         let summary = args[2..args.len() - 1].join(",");
         self.log.borrow_mut().push(format!("upload-pack {summary}"));
+        if filter && matches!(self.mode, Mode::RefuseTreeFilter) {
+            pkt::write_line(&mut response, "ERR filter 'tree' not supported");
+            return Ok(io::Cursor::new(response));
+        }
         let commits = if deepen {
             vec![want]
         } else {
@@ -524,19 +535,32 @@ fn checks_rev_count_against_history() {
         "{err}"
     );
 
-    // Without shallow or filter support, both fetches take everything.
+    // Without shallow support, the one full fetch also gives the history.
     locked["revCount"] = json!(4);
     server.mode = Mode::Plain;
     server.log.borrow_mut().clear();
-    let fetched = fetch(&server, &lock(locked)).unwrap();
+    let fetched = fetch(&server, &lock(locked.clone())).unwrap();
     assert_eq!(fetched.nar("src").unwrap(), expected_nar());
-    let log = server.log.borrow();
-    assert_eq!(log.len(), 3);
     assert_eq!(
-        log[1],
-        format!("upload-pack no-progress,ofs-delta,want {rev}")
+        *server.log.borrow(),
+        [
+            "info/refs".to_owned(),
+            format!("upload-pack no-progress,ofs-delta,want {rev}"),
+        ]
     );
-    assert_eq!(log[1], log[2]);
+
+    // A server can advertise filter and still refuse tree filters.
+    server.mode = Mode::RefuseTreeFilter;
+    server.log.borrow_mut().clear();
+    let fetched = fetch(&server, &lock(locked)).unwrap();
+    assert_eq!(fetched.git_source_info("src").unwrap().rev_count, Some(4));
+    assert_eq!(
+        server.log.borrow()[2..],
+        [
+            format!("upload-pack no-progress,ofs-delta,filter tree:0,want {rev}"),
+            format!("upload-pack no-progress,ofs-delta,want {rev}"),
+        ]
+    );
 }
 
 #[test]
@@ -620,6 +644,7 @@ fn fails_closed_on_server_problems() {
     let lock = lock(shallow(&fixture()));
     for (mode, expected) in [
         (Mode::Version0, "protocol version 2"),
+        (Mode::Version1, "protocol version 2"),
         (Mode::CorruptPack, "checksum mismatch"),
         (Mode::OmitRev, "does not contain the locked rev"),
         (
@@ -689,4 +714,63 @@ fn checks_every_label_sharing_a_commit() {
     wrong["lastModified"] = json!(1);
     let err = fetch(&server, &two(wrong)).err().unwrap();
     assert!(err.to_string().contains("lastModified mismatch"), "{err}");
+}
+
+#[derive(Default)]
+struct MemoryCache(RefCell<BTreeMap<String, Vec<u8>>>);
+
+impl crate::SourceCache for MemoryCache {
+    fn open(&self, nar_hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        Ok(self
+            .0
+            .borrow()
+            .get(nar_hash)
+            .map(|nar| Box::new(io::Cursor::new(nar.clone())) as Box<dyn io::Read>))
+    }
+
+    fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.0.borrow_mut().insert(nar_hash.into(), nar.to_vec());
+        Ok(())
+    }
+}
+
+#[test]
+fn a_sibling_download_never_stands_in_for_git_checks() {
+    let fixture = fixture();
+    let base = deep(&fixture);
+    let mut unchecked = base.clone();
+    unchecked.as_object_mut().unwrap().remove("revCount");
+    let two = |second: Value| {
+        json!({"version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {"a": "a", "b": "b"}},
+            "a": {"locked": unchecked, "original": {"type": "git", "url": URL}},
+            "b": {"locked": second, "original": {"type": "git", "url": URL}},
+        }})
+        .to_string()
+    };
+    let server = Server::new(fixture.repo);
+    let with_cache = |lock: &str, cache: &MemoryCache| {
+        FetchedSources::fetch_with(lock, digest(lock), cache, |request| server.respond(request))
+    };
+
+    // On a cold cache, b's wrong revCount is still checked.
+    let mut wrong = base.clone();
+    wrong["revCount"] = json!(9);
+    let err = with_cache(&two(wrong), &MemoryCache::default())
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("revCount mismatch"), "{err}");
+
+    let cache = MemoryCache::default();
+    let fetched = with_cache(&two(base.clone()), &cache).unwrap();
+    assert_eq!(fetched.downloads(), 2);
+
+    // An entry cached before the fetch is trusted, as Nix trusts a store path.
+    let lock = two(base);
+    let fetched =
+        FetchedSources::fetch_with(&lock, digest(&lock), &cache, |_| -> io::Result<&[u8]> {
+            panic!("unexpected request")
+        })
+        .unwrap();
+    assert_eq!(fetched.downloads(), 0);
 }

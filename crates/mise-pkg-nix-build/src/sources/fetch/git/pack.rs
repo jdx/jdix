@@ -67,12 +67,12 @@ enum Raw {
     // The index of an earlier entry.
     Offset(usize, Vec<u8>),
     Reference(Oid, Vec<u8>),
-    Done,
 }
 
-// Packs written by Git place each delta base before its deltas, so one pass
-// usually resolves everything. Allow a few more for unusual orderings.
-const MAX_PASSES: usize = 8;
+enum Base {
+    Entry(usize),
+    Id(Oid),
+}
 
 /// Decode and authenticate a pack, then resolve every delta. The trailing
 /// SHA-1 must match and nothing may follow it. Thin packs are rejected:
@@ -135,54 +135,73 @@ pub(super) fn parse(pack: &[u8], limits: Limits) -> io::Result<Objects> {
     resolve(raw, &mut budget)
 }
 
-fn resolve(mut raw: Vec<Raw>, budget: &mut Budget) -> io::Result<Objects> {
+// Resolve each delta once its base is known, in any order. Whole objects
+// are added first. Each resolved entry wakes the deltas waiting on its
+// entry index or object ID.
+fn resolve(raw: Vec<Raw>, budget: &mut Budget) -> io::Result<Objects> {
     let mut objects = Objects::default();
-    // Entry index to object index.
-    let mut resolved: Vec<Option<usize>> = vec![None; raw.len()];
     let add = |objects: &mut Objects, kind: Kind, data: Vec<u8>| {
         let id = object_id(kind, &data);
         // A repeated object keeps its first copy.
-        *objects.by_id.entry(id).or_insert_with(|| {
+        let index = *objects.by_id.entry(id).or_insert_with(|| {
             objects.objects.push((kind, data));
             objects.objects.len() - 1
-        })
+        });
+        (index, id)
     };
-    for _ in 0..MAX_PASSES {
-        let mut pending = false;
-        for index in 0..raw.len() {
-            let base = match &raw[index] {
-                Raw::Done => continue,
-                Raw::Whole(..) => {
-                    let Raw::Whole(kind, data) = std::mem::replace(&mut raw[index], Raw::Done)
-                    else {
-                        unreachable!()
-                    };
-                    resolved[index] = Some(add(&mut objects, kind, data));
-                    continue;
-                }
-                Raw::Offset(base, _) => resolved[*base],
-                Raw::Reference(id, _) => objects.by_id.get(id).copied(),
-            };
-            let Some(base) = base else {
-                pending = true;
-                continue;
-            };
-            let (Raw::Offset(_, delta) | Raw::Reference(_, delta)) =
-                std::mem::replace(&mut raw[index], Raw::Done)
-            else {
-                unreachable!()
-            };
-            let (kind, data) = {
-                let (kind, source) = &objects.objects[base];
-                (*kind, apply(source, &delta, budget)?)
-            };
-            resolved[index] = Some(add(&mut objects, kind, data));
-        }
-        if !pending {
-            return Ok(objects);
-        }
+    // Entry index to object index.
+    let mut resolved: Vec<Option<usize>> = vec![None; raw.len()];
+    let mut deltas: Vec<Option<(Base, Vec<u8>)>> = Vec::with_capacity(raw.len());
+    let mut by_entry: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut by_id: HashMap<Oid, Vec<usize>> = HashMap::new();
+    let mut done = Vec::new();
+    for (index, entry) in raw.into_iter().enumerate() {
+        deltas.push(match entry {
+            Raw::Whole(kind, data) => {
+                let (object, id) = add(&mut objects, kind, data);
+                resolved[index] = Some(object);
+                done.push((index, id));
+                None
+            }
+            Raw::Offset(base, delta) => {
+                by_entry.entry(base).or_default().push(index);
+                Some((Base::Entry(base), delta))
+            }
+            Raw::Reference(id, delta) => {
+                by_id.entry(id).or_default().push(index);
+                Some((Base::Id(id), delta))
+            }
+        });
     }
-    Err(invalid("git pack delta base is missing"))
+    let mut ready = Vec::new();
+    let mut wake = |ready: &mut Vec<usize>, index: usize, id: &Oid| {
+        ready.extend(by_entry.remove(&index).unwrap_or_default());
+        ready.extend(by_id.remove(id).unwrap_or_default());
+    };
+    for (index, id) in &done {
+        wake(&mut ready, *index, id);
+    }
+    while let Some(index) = ready.pop() {
+        let Some((base, delta)) = deltas[index].take() else {
+            continue;
+        };
+        let base = match base {
+            Base::Entry(entry) => resolved[entry],
+            Base::Id(id) => objects.by_id.get(&id).copied(),
+        }
+        .expect("woken by its base");
+        let (kind, data) = {
+            let (kind, source) = &objects.objects[base];
+            (*kind, apply(source, &delta, budget)?)
+        };
+        let (object, id) = add(&mut objects, kind, data);
+        resolved[index] = Some(object);
+        wake(&mut ready, index, &id);
+    }
+    if deltas.iter().any(Option::is_some) {
+        return Err(invalid("git pack delta base is missing"));
+    }
+    Ok(objects)
 }
 
 struct Budget(usize);

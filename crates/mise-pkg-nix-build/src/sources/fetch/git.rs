@@ -93,7 +93,9 @@ pub(super) fn download<R: Read>(
     )?;
     let caps = capabilities(&advertisement).map_err(fail)?;
     let upload_url = format!("{base}/git-upload-pack");
-    let mut upload = |fetch: Fetch| -> Result<Objects, BuildError> {
+    // Transport failures and budget overruns are final. A protocol error is
+    // returned inside, so the caller can tell a server refusal apart.
+    let mut upload = |fetch: Fetch| -> Result<io::Result<Objects>, BuildError> {
         let body = request(&caps, &rev, fetch);
         let response = transfer(
             send,
@@ -105,9 +107,7 @@ pub(super) fn download<R: Read>(
             fetch.max_transfer,
             label,
         )?;
-        packfile(&response)
-            .and_then(|pack| pack::parse(&pack, fetch.limits))
-            .map_err(fail)
+        Ok(packfile(&response).and_then(|pack| pack::parse(&pack, fetch.limits)))
     };
 
     // A compressed pack can exceed the NAR through headers and
@@ -123,7 +123,7 @@ pub(super) fn download<R: Read>(
             inflated: limits.nar_bytes.saturating_mul(2).saturating_add(16 << 20),
         },
     };
-    let objects = upload(tree_fetch)?;
+    let objects = upload(tree_fetch)?.map_err(fail)?;
     let commit = match objects.get(&rev) {
         Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
         Some(_) => return Err(fail(invalid("git rev is not a commit"))),
@@ -155,19 +155,38 @@ pub(super) fn download<R: Read>(
         .verify_nar(&nar, nar_hash)
         .map_err(fail)?
         .max(entries);
+    // Without shallow support, the tree fetch already holds the history.
+    let counted = (pin.rev_count.is_some() && !tree_fetch.deepen)
+        .then(|| rev_count(&objects, rev))
+        .transpose()
+        .map_err(fail)?;
     drop(objects);
 
     if let Some(locked) = pin.rev_count {
-        let history = upload(Fetch {
-            deepen: false,
-            filter_trees: caps.filter,
-            max_transfer: MAX_HISTORY_TRANSFER,
-            limits: pack::Limits {
-                objects: MAX_HISTORY_OBJECTS,
-                inflated: MAX_HISTORY_INFLATED,
-            },
-        })?;
-        let count = rev_count(&history, rev).map_err(fail)?;
+        let count = match counted {
+            Some(count) => count,
+            None => {
+                let history = |filter_trees| Fetch {
+                    deepen: false,
+                    filter_trees,
+                    max_transfer: MAX_HISTORY_TRANSFER,
+                    limits: pack::Limits {
+                        objects: MAX_HISTORY_OBJECTS,
+                        inflated: MAX_HISTORY_INFLATED,
+                    },
+                };
+                let objects = match upload(history(caps.filter))? {
+                    Ok(objects) => objects,
+                    // A server can advertise `filter` and still refuse tree
+                    // filters. It reports that as an error packet.
+                    Err(err) if caps.filter && err.kind() == io::ErrorKind::Other => {
+                        upload(history(false))?.map_err(fail)?
+                    }
+                    Err(err) => return Err(fail(err)),
+                };
+                rev_count(&objects, rev).map_err(fail)?
+            }
+        };
         if count != locked {
             return Err(BuildError::Invalid(format!(
                 "source node {label:?}: revCount mismatch: locked {locked}, history has {count}"
@@ -211,6 +230,11 @@ fn capabilities(advertisement: &[u8]) -> io::Result<Capabilities> {
     }
     match first {
         Some(b"version 2") => {}
+        Some(b"version 1") => {
+            return Err(unsupported(
+                "git server does not support protocol version 2",
+            ));
+        }
         Some(line) if line.len() >= 40 && tree::hex_id(&line[..40]).is_some() => {
             return Err(unsupported(
                 "git server does not support protocol version 2",

@@ -41,8 +41,12 @@ fn entry_types(pack: &[u8]) -> Vec<u8> {
     while cursor.pos < cursor.bytes.len() {
         let (kind, size) = cursor.header().unwrap();
         match kind {
-            6 => drop(cursor.offset().unwrap()),
-            7 => drop(cursor.take(20).unwrap()),
+            6 => {
+                let _ = cursor.offset().unwrap();
+            }
+            7 => {
+                let _ = cursor.take(20).unwrap();
+            }
             _ => {}
         }
         cursor.inflate(size, &mut budget).unwrap();
@@ -149,4 +153,32 @@ fn applies_deltas_strictly() {
     }
     let mut budget = Budget(3);
     assert!(apply(small, &[6, 4, 0x90, 4], &mut budget).is_err());
+}
+
+#[test]
+fn resolves_a_long_reference_chain_in_reverse_order() {
+    // Each object appends one byte to the previous one. Write the deltas
+    // newest first and their whole base last.
+    let versions: Vec<Vec<u8>> = (0..20).map(|n| vec![b'a'; n + 1]).collect();
+    let mut entries = Vec::new();
+    for pair in versions.windows(2).rev() {
+        let (base, target) = (&pair[0], &pair[1]);
+        let delta = vec![
+            base.len() as u8,
+            target.len() as u8,
+            0x90,
+            base.len() as u8,
+            1,
+            b'a',
+        ];
+        entries.push((7, delta.len(), object_id(Kind::Blob, base).to_vec(), delta));
+    }
+    entries.push((3, 1, Vec::new(), versions[0].clone()));
+    let objects = parse(&raw_pack(&entries), LIMITS).unwrap();
+    for version in &versions {
+        assert_eq!(
+            objects.get(&object_id(Kind::Blob, version)),
+            Some((Kind::Blob, version.as_slice()))
+        );
+    }
 }

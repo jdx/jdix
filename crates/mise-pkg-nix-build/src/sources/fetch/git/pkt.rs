@@ -74,7 +74,8 @@ pub(super) fn text(data: &[u8]) -> io::Result<&[u8]> {
     Ok(line)
 }
 
-/// An error reported by the server, reduced to printable ASCII.
+/// An error reported by the server, reduced to printable ASCII. Its kind is
+/// [io::ErrorKind::Other], which the fetch uses to retry a refused filter.
 pub(super) fn server_error(message: &[u8]) -> io::Error {
     let message: String = message
         .iter()
