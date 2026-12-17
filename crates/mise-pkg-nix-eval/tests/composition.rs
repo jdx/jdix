@@ -175,3 +175,49 @@ fn chained_overlays_keep_the_last_thunk_and_fit_the_normal_budget() {
     "#;
     assert_eq!(evaluate(source), Ok(Value::Bool(true)));
 }
+
+#[test]
+fn sparse_updates_keep_the_rightmost_whole_field_in_both_directions() {
+    let source = r#"
+      let
+        field = i: { name = "k" + toString i; value = throw "unused"; };
+        base = builtins.listToAttrs (builtins.genList field 128);
+        large = base // { k111.old = 2; "é" = 3; };
+        small = { a = 0; k111.new = 7; "é" = 8; "ω" = 9; };
+        forward = large // small;
+        reverse = small // large;
+      in forward.k111 == { new = 7; } && reverse.k111 == { old = 2; }
+        && forward."é" == 8 && reverse."é" == 3
+        && forward.a == reverse.a && reverse."ω" == 9
+        && builtins.length (builtins.attrNames reverse) == 131
+        && builtins.attrNames forward == builtins.attrNames reverse
+    "#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+}
+
+#[test]
+fn sparse_updates_still_charge_bulk_copies_and_key_comparisons() {
+    for source in [
+        r#"
+            let
+              field = i: { name = toString i; value = i; };
+              large = builtins.listToAttrs (builtins.genList field 1024);
+              merge = _: builtins.seq (large // { key = 1; }) 1;
+            in map merge (builtins.genList (x: x) COUNT)
+        "#
+        .to_owned(),
+        r#"
+            let
+              key = "LONG";
+              field = i: { name = key + toString i; value = i; };
+              large = builtins.listToAttrs (builtins.genList field 16);
+              small = { ${key} = 0; };
+              merge = _: builtins.seq (small // large) 1;
+            in map merge (builtins.genList (x: x) COUNT)
+        "#
+        .replace("LONG", &"k".repeat(8192)),
+    ] {
+        assert!(evaluate(&source.replace("COUNT", "1")).is_ok());
+        assert_eq!(evaluate(&source.replace("COUNT", "512")), Err(Error::Limit));
+    }
+}
