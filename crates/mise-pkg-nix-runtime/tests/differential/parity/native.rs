@@ -36,7 +36,9 @@ pub struct Info {
     pub kinds: BTreeMap<String, Kind>,
     /// Output paths of each derivation held directly in an attribute or a
     /// list item, by `.drv` path, from this same evaluation.
-    pub dep_outputs: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// Every map seen for a `.drv` is kept, so an inconsistent duplicate
+    /// cannot hide behind a consistent one.
+    pub dep_outputs: BTreeMap<String, Vec<BTreeMap<String, Option<String>>>>,
 }
 
 pub struct Native<'a> {
@@ -216,7 +218,10 @@ fn info(value: Json) -> Result<Info, Json> {
                     .collect();
                 Some((dep["drv"].as_str()?.to_owned(), outputs))
             })
-            .collect(),
+            .fold(BTreeMap::<_, Vec<_>>::new(), |mut all, (drv, outputs)| {
+                all.entry(drv).or_default().push(outputs);
+                all
+            }),
         kinds: value["kinds"]
             .as_object()
             .into_iter()

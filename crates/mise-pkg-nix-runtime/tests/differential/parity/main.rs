@@ -284,8 +284,9 @@ impl Walk<'_> {
                 // map to equal Nix's too. One referenced only through text
                 // cannot be followed, so the .drv path has to do.
                 let consistent = || {
-                    info.dep_outputs.get(&child).is_none_or(|outputs| {
-                        *outputs == nix_outputs(&self.closure.derivations[&child])
+                    info.dep_outputs.get(&child).is_none_or(|maps| {
+                        let official = nix_outputs(&self.closure.derivations[&child]);
+                        maps.iter().all(|outputs| *outputs == official)
                     })
                 };
                 // Inputs already walked matched, or the walk would have
@@ -564,9 +565,14 @@ mod tests {
         mk = name: attrs: derivation ({ inherit name; system = "x86_64-linux"; builder = "/bin/sh"; } // attrs);
         a = mk "a" { };
         b = mk "b" { dep = a; };
+        # The same .drv as a with another output path, as an inconsistent
+        # evaluator could produce. It sorts before nativeBuildInputs.
+        alias = a // { all = [ (a // { outPath = "/nix/store/00000000000000000000000000000000-a-alias"; }) ]; };
       in {
         inherit a b;
-        root = mk "root" { stdenv = b; nativeBuildInputs = [ a b ]; flags = [ [ ] "x" [ ] "y" ]; };
+        root = mk "root" {
+          aaa = alias; stdenv = b; nativeBuildInputs = [ a b ]; flags = [ [ ] "x" [ ] "y" ];
+        };
       }"#;
     const NIXPKGS_FLAKE: &str =
         r#"{ outputs = { self }: { legacyPackages.x86_64-linux = import ./. { }; }; }"#;
@@ -740,5 +746,37 @@ mod tests {
             a.drv_path.as_str(),
             "{report:#}"
         );
+
+        // Two attributes share a's .drv but disagree on outputs. The walk
+        // follows the one whose outputs differ from Nix's.
+        let root = native.package("default", false).unwrap();
+        let derivations = BTreeMap::from([
+            (
+                a.drv_path.clone(),
+                drv("a", &[], json!({ "name": "a" }), &a_out),
+            ),
+            (
+                root_drv.clone(),
+                drv(
+                    "root",
+                    &[&a.drv_path],
+                    json!({ "name": "root", "aaa": a_out }),
+                    &fake("root"),
+                ),
+            ),
+        ]);
+        let closure = DerivationClosure {
+            root: DerivationPlan {
+                drv_path: root_drv.clone(),
+                outputs: BTreeMap::from([("out".into(), fake("root"))]),
+                derivation: derivations[&root_drv].clone(),
+            },
+            derivations,
+        };
+        let report = verdict(&native, &closure, "default", false, Ok(root)).unwrap();
+        let divergence = &report["divergence"];
+        assert_eq!(divergence["nix_drv"], a.drv_path.as_str(), "{report:#}");
+        let step = format!("packages.x86_64-linux.default.aaa ({})", a.drv_path);
+        assert_eq!(divergence["chain"][1], step.as_str());
     }
 }
