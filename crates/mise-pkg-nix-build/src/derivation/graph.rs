@@ -4,7 +4,6 @@ use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan, c
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
 use super::structured::OutputChecks;
 use super::{Derivation, STORE};
-use crate::StoreOutput;
 use crate::output::{nar_digest, nar_size};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
@@ -242,8 +241,11 @@ impl BuildGraph {
         }
         // A kept output is a leaf, so a consumer may mount it, directly or
         // in another object's closure, before its own derivation is built and
-        // audited. Hold the valid object to the output's checks now.
-        for (drv, names) in &kept {
+        // audited. Hold the valid object to the output's checks now. Its
+        // closure may include a local output built later, which is counted
+        // as a requisite but not followed: the audit checks the whole closure
+        // once the derivation is built.
+        for (drv, kept_names) in &kept {
             let Some(Recipe::Build(build)) = drvs.get(drv) else {
                 continue;
             };
@@ -252,19 +254,29 @@ impl BuildGraph {
             };
             let outputs = drvs[drv].outputs();
             let checks = OutputChecks::parse(attrs, &outputs)?;
-            for name in names {
+            for name in kept_names {
                 let Some(checks) = checks.get(name) else {
                     continue;
                 };
                 let path = outputs[name.as_str()];
-                let object = pool.get(path).expect("kept outputs are bound").clone();
+                let object = pool.get(path).expect("kept outputs are bound");
+                let mut requisites = BTreeSet::new();
+                let mut pending = vec![path.to_owned()];
+                while let Some(item) = pending.pop() {
+                    if !requisites.insert(format!("{STORE}{item}")) {
+                        continue;
+                    }
+                    match pool.get(&item) {
+                        Some(found) => pending
+                            .extend(found.references.iter().map(|r| r[STORE.len()..].to_owned())),
+                        None if names.contains(item.as_str()) => {}
+                        None => {
+                            return Err(Invalid(format!("missing closure object {STORE}{item}")));
+                        }
+                    }
+                }
                 let size = nar_size(&object.path)?;
-                let output = StoreOutput {
-                    runtime_closure: pool.closure([path])?.into_values().collect(),
-                    object,
-                    recipe_id: String::new(),
-                };
-                checks.check(&output, size)?;
+                checks.check_paths(&object.store_path, size, &object.references, &requisites)?;
             }
         }
 

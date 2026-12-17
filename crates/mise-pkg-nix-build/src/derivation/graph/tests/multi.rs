@@ -522,3 +522,56 @@ fn kept_outputs_pass_their_output_checks() {
         }
     }
 }
+
+/// A kept object may refer to the output of another local derivation, which
+/// a build adds to the pool later. Planning checks the rest of its closure
+/// and counts that output as a requisite without following it.
+#[test]
+fn kept_output_checks_allow_local_outputs_built_later() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (builds, inputs) = fixture(&root, b"not executed");
+    let mut doc = three();
+    let drv = &mut doc["derivations"][MULTI];
+    drv["env"] = json!({ "out": OUT, "dev": DEV, "lib": LIB });
+    drv["structuredAttrs"] = json!({
+        "builder": format!("{TOOL}/bin/sh"),
+        "name": "multi",
+        "system": system(),
+        "outputs": ["out", "dev", "lib"],
+        "outputChecks": { "lib": { "disallowedRequisites": [TOOL] } },
+    });
+    let dir = root.join("objects/cached-lib");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.so"), "cached").unwrap();
+    let plan = |references: &[&str]| {
+        let mut inputs = inputs.clone();
+        inputs.objects.push(LocalObject {
+            store_path: LIB.into(),
+            nar_hash: nix32(&[3; 32]),
+            path: dir.clone(),
+            references: references.iter().map(|r| (*r).to_owned()).collect(),
+        });
+        let edge = Input::Output {
+            drv: MULTI.into(),
+            output: "lib".into(),
+        };
+        inputs.bindings.insert(edge, LIB.into());
+        let json = serde_json::to_vec(&doc).unwrap();
+        BuildGraph::from_json(&json, USER, &builds, &inputs)
+    };
+    // `user`'s output is not in the pool yet.
+    assert!(plan(&[USER_OUT]).is_ok());
+    match plan(&[USER_OUT, TOOL]) {
+        Err(BuildError::Disallowed { output, paths }) => {
+            assert_eq!((output.as_str(), paths), (LIB, vec![TOOL.to_owned()]))
+        }
+        other => panic!("{:?}", other.err()),
+    }
+    // A missing object that no local derivation builds still fails.
+    let stray = "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-stray";
+    assert!(matches!(
+        plan(&[stray]),
+        Err(BuildError::Invalid(m)) if m.contains("missing closure object")
+    ));
+}

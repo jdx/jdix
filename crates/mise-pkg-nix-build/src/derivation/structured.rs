@@ -459,20 +459,35 @@ impl OutputChecks {
     /// Check a built output: its NAR size, its references and its runtime
     /// closure, which includes the output itself.
     pub(crate) fn check(&self, output: &StoreOutput, nar_size: u64) -> Result<(), BuildError> {
-        let store_path = &output.object.store_path;
-        if let Some(limit) = self.max_size.filter(|limit| nar_size > *limit) {
-            return Err(BuildError::TooLarge {
-                output: store_path.clone(),
-                size: nar_size,
-                limit,
-            });
-        }
-        let references = &output.object.references;
         let requisites: BTreeSet<_> = output
             .runtime_closure
             .iter()
             .map(|o| o.store_path.clone())
             .collect();
+        self.check_paths(
+            &output.object.store_path,
+            nar_size,
+            &output.object.references,
+            &requisites,
+        )
+    }
+
+    /// Like [Self::check], with the references and requisites as store
+    /// paths. Checking part of the closure never rejects a valid output.
+    pub(crate) fn check_paths(
+        &self,
+        store_path: &str,
+        nar_size: u64,
+        references: &BTreeSet<String>,
+        requisites: &BTreeSet<String>,
+    ) -> Result<(), BuildError> {
+        if let Some(limit) = self.max_size.filter(|limit| nar_size > *limit) {
+            return Err(BuildError::TooLarge {
+                output: store_path.to_owned(),
+                size: nar_size,
+                limit,
+            });
+        }
         let outside = |found: &BTreeSet<String>, allowed: &Option<BTreeSet<String>>| {
             allowed
                 .as_ref()
@@ -483,16 +498,16 @@ impl OutputChecks {
         };
         for bad in [
             outside(references, &self.allowed_references),
-            outside(&requisites, &self.allowed_requisites),
+            outside(requisites, &self.allowed_requisites),
             inside(references, &self.disallowed_references),
-            inside(&requisites, &self.disallowed_requisites),
+            inside(requisites, &self.disallowed_requisites),
         ]
         .into_iter()
         .flatten()
         {
             if !bad.is_empty() {
                 return Err(BuildError::Disallowed {
-                    output: store_path.clone(),
+                    output: store_path.to_owned(),
                     paths: bad.into_iter().collect(),
                 });
             }
