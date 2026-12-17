@@ -23,6 +23,8 @@ pub(in crate::eval) struct Identities {
     /// keyed by its `.drv` store path.
     pub(in crate::eval) records: Option<BTreeMap<String, Recorded>>,
     pub(in crate::eval) generated_sources: BTreeMap<String, Vec<u8>>,
+    #[cfg(feature = "verified-sources")]
+    pub(in crate::eval) copied_subpaths: BTreeMap<String, Rc<crate::bundle::SourcePath>>,
 }
 
 /// A lowered derivation as `nix derivation show` reports it.

@@ -257,6 +257,11 @@ impl<'a> Eval<'a> {
                         .ok_or(Error::InvalidSourcePath)?
                         .bundle
                         .register_root_copy(tree, &copied)?;
+                } else if tree == crate::bundle::ROOT_TREE && self.identities.records.is_some() {
+                    self.identities
+                        .copied_subpaths
+                        .entry(copied.clone())
+                        .or_insert(literal);
                 }
                 output.text.push_str(&copied);
                 let deps = output.context.entry(copied.into()).or_default();
