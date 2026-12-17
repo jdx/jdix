@@ -11,7 +11,7 @@ type Files = BTreeMap<String, String>;
 // unverified input through the package planners.
 fn paired(app: &Files, dep: &Files) -> Result<Value> {
     let mut bundle = Bundle::new(app)?;
-    let child = bundle.add_tree(dep)?;
+    let child = bundle.add_tree(dep, true)?;
     let root = bundle.root()?;
     let (mut eval, globals) = Eval::new(root, false, Some(&bundle))?;
 
@@ -148,9 +148,9 @@ fn invalid_tree_admission_does_not_consume_slots_or_budget() {
     let valid = files("{}", &[]);
     let mut bundle = Bundle::new(&root).unwrap();
     assert!(matches!(
-        bundle.add_tree(&incomplete), Err(Error::MissingSource(name)) if name == ROOT
+        bundle.add_tree(&incomplete, true), Err(Error::MissingSource(name)) if name == ROOT
     ));
-    let tree = bundle.add_tree(&valid).unwrap();
+    let tree = bundle.add_tree(&valid, true).unwrap();
     assert!(bundle.load(tree, ROOT).is_ok());
 }
 

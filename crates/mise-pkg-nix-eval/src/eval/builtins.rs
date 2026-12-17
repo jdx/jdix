@@ -18,6 +18,7 @@ pub(super) enum Primitive {
     ToString,
     Derivation,
     Import,
+    ReadFile,
     Throw,
     Filter(Option<Id>),
     ConcatLists,
@@ -49,6 +50,7 @@ impl<'a> Eval<'a> {
             Primitive::IntersectAttrs(Some(keys)) => self.intersect_attrs(keys, arg, depth),
             Primitive::TypeOf => Ok(Head::String(self.kind(arg, depth)?.name().into())),
             Primitive::Is(expected) => Ok(Head::Bool(self.kind(arg, depth)? == expected)),
+            Primitive::ReadFile => self.read_file(arg, depth),
             Primitive::Import => self.import(arg, depth),
             Primitive::Derivation => Ok(Head::Recipe(arg)),
             Primitive::Map(None) => Ok(Head::Primitive(Primitive::Map(Some(arg)))),
@@ -80,7 +82,11 @@ impl<'a> Eval<'a> {
                 }
                 if !matches!(
                     set,
-                    Head::Set(_) | Head::Builtins | Head::Recipe(_) | Head::FlakeSelf(_)
+                    Head::Set(_)
+                        | Head::Builtins
+                        | Head::Recipe(_)
+                        | Head::FlakeSelf(_)
+                        | Head::Raw(_)
                 ) {
                     return Err(Error::Type("attribute set"));
                 }

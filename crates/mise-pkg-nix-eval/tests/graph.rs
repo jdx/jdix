@@ -128,15 +128,16 @@ fn requires_exact_labels_and_the_full_source_descriptor() {
 }
 
 #[test]
-fn rejects_source_only_nodes_and_charges_all_entries_to_one_parser() {
+fn checks_the_source_only_flag_and_charges_all_flakes_to_one_parser() {
     let mut lock = lock();
     lock["nodes"]["node_2"]["flake"] = json!(false);
     let graph = resolve(&lock.to_string()).unwrap();
     let mut inputs = trees(&graph);
-    assert_eq!(
+    assert!(matches!(
         reconcile_all(&root(APP), &lock.to_string(), &inputs),
-        Err(Error::UnsupportedSource("node_2".into()))
-    );
+        Err(Error::AtNode { node, error }) if node == "node_1"
+            && *error == Error::DeclarationMismatch("shared".into())
+    ));
     lock["nodes"]["node_2"]
         .as_object_mut()
         .unwrap()

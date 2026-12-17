@@ -40,7 +40,9 @@
 //! can give forward references distinct identities during recursive binding.
 //!
 //! [plan_locked_package_bundle] and [plan_locked_package_graph] support
-//! imports using relative literals and caller-supplied sources. Single-source
+//! imports using relative literals and caller-supplied sources. The graph
+//! planner also supports imports and `builtins.readFile` using opaque paths
+//! from `flake = false` inputs. Single-source
 //! evaluation and [plan_locked_package] reject paths. No API consults host
 //! state or performs store operations.
 //!

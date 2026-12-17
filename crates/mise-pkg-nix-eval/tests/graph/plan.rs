@@ -314,3 +314,101 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         assert!(matches!(check(&helpers, &child), Err(Error::Inputs(_))));
     }
 }
+
+fn raw(args: &str, files: super::Files) -> Result<PackagePlan, Error> {
+    let mut data = node("data");
+    data["flake"] = json!(false);
+    let lock = json!({"version":7,"root":"top","nodes":{
+        "top":{"inputs":{"data":"raw","alias":["data"]}},
+        "raw":data
+    }})
+    .to_string();
+    let graph = resolve(&lock).unwrap();
+    let mut app = root(&format!(
+        r#"{{
+        inputs.data = {{ url = "github:sample/data"; flake = false; }};
+        inputs.alias.follows = "data";
+        outputs = inputs: {{ {} }};
+    }}"#,
+        recipe(args)
+    ));
+    app.insert("private".into(), "caller only".into());
+    let input = FlakeInput {
+        source: graph.nodes["raw"].source.as_ref().unwrap(),
+        files,
+    };
+    plan_locked_package_graph(
+        &app,
+        &lock,
+        &[("raw".into(), input)].into(),
+        SYSTEM,
+        "default",
+    )
+}
+
+#[test]
+fn raw_trees_ignore_flake_files_and_preserve_file_contents() {
+    let mut files = super::Files::from([
+        ("default.nix".into(), "import ./lib".into()),
+        ("lib/default.nix".into(), r#""raw""#.into()),
+        ("version".into(), "v1\n".into()),
+    ]);
+    let args = r#"(import inputs.data)
+        (import (inputs.alias.outPath + "/lib"))
+        (builtins.readFile (inputs.data + "/version"))
+        (inputs.data.outputs or "absent")"#;
+    assert_eq!(
+        raw(args, files.clone()).unwrap().args,
+        ["raw", "raw", "v1\n", "absent"]
+    );
+    files.insert("flake.nix".into(), "not valid Nix {".into());
+    assert_eq!(
+        raw(args, files).unwrap().args,
+        ["raw", "raw", "v1\n", "absent"]
+    );
+}
+
+#[test]
+fn raw_paths_cannot_be_forged_exported_or_used_to_leave_the_tree() {
+    let files = super::Files::from([
+        ("lib/default.nix".into(), "import ../../private".into()),
+        ("nul".into(), "a\0b".into()),
+    ]);
+    for expr in [
+        r#"builtins.readFile "/etc/passwd""#,
+        r#"builtins.readFile ./private"#,
+        r#"builtins.readFile (inputs.data + "/private")"#,
+        r#"builtins.readFile (inputs.data + "/lib")"#,
+        r#"builtins.readFile (inputs.data + "/nul")"#,
+        r#"import (inputs.data + "/lib")"#,
+        r#"inputs.data.outPath"#,
+        r#"if inputs.data.outPath == inputs.data.outPath then "yes" else "no""#,
+        r#"if [ inputs.data ] == [ inputs.data ] then "yes" else "no""#,
+        r#"inputs.data + "/lib""#,
+        r#"toString inputs.data.outPath"#,
+        r#"inputs.data.rev or "invented""#,
+        r#"inputs.data.outputs"#,
+    ] {
+        assert!(raw(&format!("({expr})"), files.clone()).is_err(), "{expr}");
+    }
+    for suffix in [
+        "/../private",
+        "//a",
+        "/./a",
+        "relative",
+        "/a/",
+        &format!("/{}", "a".repeat(513)),
+    ] {
+        let expr = format!(r#"(import (inputs.data + "{suffix}"))"#);
+        assert_eq!(raw(&expr, files.clone()), Err(Error::InvalidSourcePath));
+    }
+}
+
+#[test]
+fn raw_reads_and_unused_files_count_against_shared_limits() {
+    let oversized = super::Files::from([("big".into(), "a".repeat(1 << 20))]);
+    assert!(matches!(raw("", oversized), Err(Error::Inputs(_))));
+    let large = super::Files::from([("big".into(), "a".repeat(800_000))]);
+    let repeated = r#"(builtins.readFile (inputs.data + "/big")) "#.repeat(12);
+    assert_eq!(raw(&repeated, large), Err(Error::Limit));
+}
