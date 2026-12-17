@@ -134,9 +134,9 @@ pub enum SandboxCheck {
     /// The check was inconclusive. It found no Bubblewrap setup failure but
     /// never saw the probe run: no host `true`, it could not run with the
     /// system directories (or those binds were refused), the probe was killed
-    /// by a signal, or it could not be started for a reason other than a
-    /// missing or non-executable Bubblewrap, such as running out of file
-    /// descriptors. This is not evidence that the sandbox works.
+    /// by a signal, or it could not be started because of a temporary resource
+    /// limit, such as running out of file descriptors or memory. This is not
+    /// evidence that the sandbox works.
     Unverified,
 }
 
@@ -144,8 +144,9 @@ pub enum SandboxCheck {
 ///
 /// Runs the host's `true` with the isolation every build uses, plus
 /// read-only system directories. If that fails, a second run requests only
-/// the isolation every build uses. Only a Bubblewrap setup failure there, or
-/// a missing or non-executable Bubblewrap, is an error. Executable builds run
+/// the isolation every build uses. A Bubblewrap setup failure there, or any
+/// failure to launch Bubblewrap other than a temporary resource limit, is an
+/// error. Executable builds run
 /// this check before reserving their directory and refuse only on an error.
 /// An error means no build can run here, so a caller can go straight to a
 /// binary cache. A success is a
@@ -209,15 +210,22 @@ fn probe() -> Result<SandboxCheck, SandboxError> {
     }
 }
 
-/// A missing or non-executable Bubblewrap would stop every build as well.
-/// Other spawn failures, such as running out of file descriptors for the
-/// probe's stderr pipe, say nothing about the sandbox.
+/// Most launch failures, such as a missing, non-executable, corrupt or
+/// wrong-architecture Bubblewrap, would stop every build as well. Only a
+/// temporary resource limit, such as running out of file descriptors for the
+/// probe's stderr pipe, says nothing about the sandbox.
 fn launch_failure(error: io::Error) -> Result<SandboxCheck, SandboxError> {
-    match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
-            Err(SandboxError::Launch(error))
-        }
-        _ => Ok(SandboxCheck::Unverified),
+    // ENFILE and EMFILE have these values on both Linux and macOS.
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    let temporary = matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory | io::ErrorKind::Interrupted
+    ) || matches!(error.raw_os_error(), Some(ENFILE | EMFILE));
+    if temporary {
+        Ok(SandboxCheck::Unverified)
+    } else {
+        Err(SandboxError::Launch(error))
     }
 }
 
@@ -450,17 +458,35 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_or_unusable_bwrap_refuses_on_launch() {
-        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+    fn only_temporary_launch_failures_are_unverified() {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut fatal = vec![
+            io::Error::from(io::ErrorKind::NotFound),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        ];
+        // ENOEXEC (corrupt or wrong-architecture binary), ELOOP and ENOTDIR.
+        #[cfg(target_os = "linux")]
+        fatal.extend([8, 40, 20].map(io::Error::from_raw_os_error));
+        for error in fatal {
             assert!(matches!(
-                launch_failure(io::Error::from(kind)),
+                launch_failure(error),
                 Err(SandboxError::Launch(_))
             ));
         }
-        // EMFILE: too many open files for the probe's stderr pipe.
-        assert!(matches!(
-            launch_failure(io::Error::from_raw_os_error(24)),
-            Ok(SandboxCheck::Unverified)
-        ));
+        // ENFILE and EMFILE (same values on Linux and macOS), EAGAIN, ENOMEM
+        // and EINTR.
+        let temporary = [
+            io::Error::from_raw_os_error(23),
+            io::Error::from_raw_os_error(24),
+            io::Error::from(io::ErrorKind::WouldBlock),
+            io::Error::from(io::ErrorKind::OutOfMemory),
+            io::Error::from(io::ErrorKind::Interrupted),
+        ];
+        for error in temporary {
+            assert!(matches!(
+                launch_failure(error),
+                Ok(SandboxCheck::Unverified)
+            ));
+        }
     }
 }
