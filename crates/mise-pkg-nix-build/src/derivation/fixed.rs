@@ -329,35 +329,41 @@ impl Fixed {
             Some(name) => mirror_list(pool, name)?,
             None => BTreeMap::new(),
         };
-        let mut urls = Vec::new();
+        // Check every URL up front, then expand mirrors lazily: the first
+        // usable URL never needs the whole product of URLs and mirror bases.
+        let mut sources = Vec::with_capacity(recipe.urls.len());
         for url in &recipe.urls {
-            match url.strip_prefix("mirror://") {
+            sources.push(match url.strip_prefix("mirror://") {
                 Some(rest) => {
                     let (site, file) = rest
                         .split_once('/')
                         .filter(|(site, file)| !site.is_empty() && !file.is_empty())
                         .ok_or_else(|| Invalid(format!("{}: bad URL {url}", self.drv)))?;
                     // Like fetchurl, skip an unknown site.
-                    for base in mirrors.get(site).into_iter().flatten() {
-                        urls.push(format!("{base}{file}"));
-                    }
+                    (
+                        mirrors.get(site).map(Vec::as_slice).unwrap_or_default(),
+                        file,
+                    )
                 }
-                None => urls.push(url.clone()),
-            }
+                None => (std::slice::from_ref(url), ""),
+            });
         }
         // Only HTTPS without credentials goes to the transport, never plain
         // HTTP, FTP or a file. Like an unreachable mirror, skip the rest.
-        urls.retain(|url| {
-            let Some(rest) = url.strip_prefix("https://") else {
-                return false;
-            };
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            !authority.is_empty()
-                && !authority.contains('@')
-                && !url
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        });
+        let urls = sources
+            .into_iter()
+            .flat_map(|(bases, file)| bases.iter().map(move |base| format!("{base}{file}")))
+            .filter(|url| {
+                let Some(rest) = url.strip_prefix("https://") else {
+                    return false;
+                };
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+                !authority.is_empty()
+                    && !authority.contains('@')
+                    && !url
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            });
         let mut failure = None;
         for url in urls {
             // A transport failure tries the next URL, as fetchurl does. Once
