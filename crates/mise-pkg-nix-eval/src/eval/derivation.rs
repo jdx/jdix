@@ -1,5 +1,8 @@
+mod lower;
+mod structured;
 use super::{Eval, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
+pub(super) use lower::Identities;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -45,7 +48,10 @@ impl<'a> Eval<'a> {
         let outputs = Rc::new(outputs);
         let all = self.internal_field(Thunk::Done(Head::List(outputs.clone())))?;
         let kind = self.internal_field(Thunk::Done(Head::String("derivation".into())))?;
-        let path = self.internal_field(Thunk::Unsupported("computed derivation path"))?;
+        let path = self.internal_field(Thunk::StorePath {
+            args: arg,
+            output: None,
+        })?;
         let args = self.internal_field(Thunk::Alias(self.identity(arg)))?;
         for (name, id) in [
             ("all", all),
@@ -53,7 +59,7 @@ impl<'a> Eval<'a> {
             ("drvAttrs", args),
             ("outputName", names[0]),
             ("drvPath", path),
-            ("outPath", path),
+            ("outPath", path), // Replaced for each named output below.
         ] {
             self.charge_insert(name, fields.len())?;
             fields.insert(Cow::Borrowed(name), id);
@@ -62,7 +68,12 @@ impl<'a> Eval<'a> {
         for (&id, &name) in outputs.iter().zip(names.iter()) {
             self.charge(128)?;
             let name = self.internal_field(Thunk::Alias(self.identity(name)))?;
+            let path = self.internal_field(Thunk::StorePath {
+                args: arg,
+                output: Some(name),
+            })?;
             self.heap[id] = Thunk::Output {
+                path,
                 fields: fields.clone(),
                 name,
             };
@@ -70,11 +81,23 @@ impl<'a> Eval<'a> {
         self.force(first, depth)
     }
 
-    pub(super) fn output_metadata(&mut self, fields: &Fields<'a>, name: Id) -> Result<Head<'a>> {
+    pub(super) fn output_metadata(
+        &mut self,
+        fields: &Fields<'a>,
+        name: Id,
+        path: Id,
+    ) -> Result<Head<'a>> {
         let mut result = Fields::new();
         for (key, id) in fields {
             self.charge(64 + key.len())?;
-            result.push((key.clone(), if key == "outputName" { name } else { *id }));
+            result.push((
+                key.clone(),
+                match key.as_ref() {
+                    "outputName" => name,
+                    "outPath" => path,
+                    _ => *id,
+                },
+            ));
         }
         Ok(Head::Set(Rc::new(result)))
     }

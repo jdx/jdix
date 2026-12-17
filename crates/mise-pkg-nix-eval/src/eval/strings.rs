@@ -118,7 +118,7 @@ impl<'a> Eval<'a> {
         self.charge(128)?;
         match value {
             Head::Null | Head::Bool(_) | Head::Int(_) | Head::Float(_) | Head::List(_)
-                if mode == Coercion::StringOnly =>
+                if matches!(mode, Coercion::StringOnly | Coercion::PathName) =>
             {
                 return Err(Error::Type("string or string-coercible set"));
             }
@@ -169,7 +169,7 @@ impl<'a> Eval<'a> {
             }
             Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
             #[cfg(feature = "verified-sources")]
-            Head::Path(literal) if mode == Coercion::Explicit => {
+            Head::Path(literal) if matches!(mode, Coercion::Explicit | Coercion::PathName) => {
                 // toString preserves the lexical suffix, even for a symlink
                 // or missing file. The string grants no import authority.
                 self.charge(literal.target_len() + 128)?;
@@ -184,6 +184,28 @@ impl<'a> Eval<'a> {
                     output.text.push('/');
                     output.text.push_str(&path);
                 }
+            }
+            #[cfg(feature = "verified-sources")]
+            Head::Path(literal) if self.archive_source().is_some() => {
+                use std::io::ErrorKind;
+                self.charge(512 + literal.target_len())?;
+                let (tree, path) = literal.target();
+                if tree != crate::bundle::ROOT_TREE {
+                    return Err(Error::InvalidSourcePath);
+                }
+                let source = self.archive_source().ok_or(Error::InvalidSourcePath)?;
+                let copied = source
+                    .copied_path_metered(&path, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })
+                    .map_err(|err| match err.kind() {
+                        ErrorKind::QuotaExceeded => Error::Limit,
+                        ErrorKind::NotFound => Error::MissingSource(path),
+                        _ => Error::InvalidSourcePath,
+                    })?;
+                output.text.push_str(&copied);
+                output.context.entry(copied.into()).or_default().path = true;
             }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),

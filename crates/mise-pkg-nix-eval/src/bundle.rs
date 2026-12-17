@@ -272,6 +272,20 @@ impl SourcePath {
         })
     }
 
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn archive_parent(&self) -> Result<Self> {
+        let (tree, mut tail) = self.target();
+        if tree != ROOT_TREE || tail.is_empty() {
+            return Err(Error::InvalidSourcePath);
+        }
+        tail.truncate(tail.rfind('/').unwrap_or(0));
+        Ok(Self {
+            importer: self.importer.clone(),
+            prefix_len: 0,
+            tail,
+        })
+    }
+
     pub(crate) fn target_len(&self) -> usize {
         self.prefix_len + self.tail.len()
     }

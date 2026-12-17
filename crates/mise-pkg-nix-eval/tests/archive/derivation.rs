@@ -80,10 +80,7 @@ fn direct_derivation_equality_needs_output_paths_even_for_the_same_binding() {
     // Stock Nix 2.36 forces the builder expression in these comparisons.
     // Returning true by identity would conceal errors during path calculation.
     for body in ["d == d", "d.out == d"] {
-        assert_eq!(
-            eval(body),
-            Err(Error::Unsupported("computed derivation path"))
-        );
+        assert_eq!(eval(body), Err(Error::Throw("forced".into())));
     }
     for body in ["[ d ] == [ d ]", "builtins.elem d [ d ]"] {
         assert_eq!(eval(body), Ok(Value::Bool(true)));
@@ -165,6 +162,11 @@ fn discard_context_only_coerces_supported_archive_values() {
       let discard = builtins.unsafeDiscardStringContext;
       in discard "abc" == "abc"
         && discard { outPath = "abc"; } == "abc"
+        && discard ./lib == "/nix/store/zpf4ci4ycd95qlkzacgc5dhq5yv8p24x-lib"
+        && !builtins.hasContext (discard ./lib)
+        && ("s" + ./lib) == "s/nix/store/zpf4ci4ycd95qlkzacgc5dhq5yv8p24x-lib"
+        && ("s" + { outPath="a"; }) == "sa"
+        && ({ outPath="a"; } + "s") == "as"
         && __unsafeDiscardStringContext { __toString = _: "custom"; } == "custom"
     "#;
     assert_eq!(
@@ -172,7 +174,7 @@ fn discard_context_only_coerces_supported_archive_values() {
         Ok(Value::Bool(true))
     );
     assert!(Nix2_36.evaluate(expr).is_err());
-    for value in ["1", "true", "null", "[]", "./.", "(derivation {})"] {
+    for value in ["1", "true", "null", "[]", "(derivation {})"] {
         let e = format!("builtins.unsafeDiscardStringContext {value}");
         assert!(
             matches!(
@@ -210,4 +212,181 @@ fn archive_warnings_demand_the_message_only_on_full_application() {
         Err(Error::Type(_))
     ));
     assert!(Nix2_36.evaluate(r#"builtins.warn "message" 42"#).is_err());
+}
+
+// Synthetic expressions evaluated offline with Nix 2.36.0 and no builders.
+#[test]
+fn paths_include_all_selected_dependencies() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+      let mk = attrs: derivation ({name="tiny";system="x86_64-linux";builder="/dummy";} // attrs);
+          first = mk {};
+          named = mk {name="split";outputs=["dev" "out"];args=["foo" 3 false null];bool=true;value=[ "a" "b" ];n=null;};
+          child = mk {name="child";dep=named.dev;args=[first named.out];};
+          ignored = mk {__ignoreNulls=true;n=null;};
+      in [first.outPath first.drvPath named.outPath named.out.outPath named.drvPath
+          child.outPath child.drvPath ignored.outPath]
+    "#;
+    let expected = [
+        "q40irvak377lvcgc4n6fzcn9x0yidkqm-tiny",
+        "8lr622s99dy46f0dh1309cxymbafd6sm-tiny.drv",
+        "s2gb318a6pcxzlp0q7r525zlih5clq3s-split-dev",
+        "2xyl0ppgb40z749flncapjmvpsdflcq9-split",
+        "n5460d6c4jbjgxmf3bxmrzrks42vzbzm-split.drv",
+        "7ns3ansbs9xicbh7n7sgvli45lnia3v6-child",
+        "s1g31r6jc8c6ipzsn6z5fwcj7vwbpc4v-child.drv",
+        "q40irvak377lvcgc4n6fzcn9x0yidkqm-tiny",
+    ];
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(
+            expected
+                .into_iter()
+                .map(|s| Value::String(format!("/nix/store/{s}")))
+                .collect()
+        ))
+    );
+}
+
+#[test]
+fn references_need_context_and_never_grant_path_access() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |body: &str| {
+        Nix2_36.evaluate_archive(&format!(r#"
+       let mk = attrs: derivation ({{name="tiny";system="x86_64-linux";builder="/dummy";}} // attrs);
+           d = mk {{}}; drop = builtins.unsafeDiscardStringContext;
+       in {body}"#), &source)
+    };
+    for expr in [
+        r#"(builtins.getContext d.outPath).${drop d.drvPath}.outputs == [ "out" ]"#,
+        r#"(builtins.getContext d.drvPath).${drop d.drvPath}.allOutputs"#,
+        r#"(mk { arg = "${d}"; }).outPath != (mk { arg = drop d.outPath; }).outPath"#,
+        "d == d.out",
+    ] {
+        assert_eq!(eval(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    for expr in [
+        "builtins.readFile d.outPath",
+        "(mk { arg = d.drvPath; }).outPath",
+        "(mk { src = ./absent; }).outPath",
+        "(mk { __structuredAttrs = true; key = _: 1; }).drvPath",
+        "(mk { outputHash = \"bad\"; }).outPath",
+        "(mk { outputs = [ \"out\" \"out\" ]; }).outPath",
+        "let loop = mk { x = loop; }; in loop.outPath",
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn structured_inputs_preserve_types_and_dependency_edges() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+      let mk = attrs: derivation ({name="tiny";system="x86_64-linux";builder="/dummy";} // attrs);
+          first = mk {};
+          named = mk { __structuredAttrs=true; name="split";outputs=["dev" "out"];args=["foo" 3 false null];bool=true;value=[ "a" "b" ];n=null;};
+          child = mk {__structuredAttrs=true;name="child";dep=named.dev;args=[first named.out]; settings={k="1";example=[true false null 4 "ü"];};};
+          ignored=mk {__structuredAttrs=true;__ignoreNulls=true;n=null;};
+      in [named.drvPath child.drvPath child.outPath ignored.drvPath]
+    "#;
+    let expected = [
+        "8al5nrjfmvzlnbha3yd8pllqhr9nkmvb-split.drv",
+        "22g91vm28s7pnn0mirm8cd7hlb8s1ana-child.drv",
+        "44vrp547wrc53wb468g5ihd5ly7yi1hl-child",
+        "b89bdx7d3ymilp53wj2421iczqv3c9zg-tiny.drv",
+    ];
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(
+            expected
+                .into_iter()
+                .map(|s| Value::String(format!("/nix/store/{s}")))
+                .collect()
+        ))
+    );
+}
+
+#[test]
+fn copied_inputs_use_their_own_paths_and_references() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+      let d = derivation { name = "tiny"; system = "x86_64-linux"; builder = "/dummy"; args = [ ./lib ./lib/n ]; };
+      in [ "${./lib}" "${./lib/n}" d.drvPath d.outPath ]
+    "#;
+    let expected = [
+        "zpf4ci4ycd95qlkzacgc5dhq5yv8p24x-lib",
+        "w45i5j88w6fyhafkmdk6ga1048s6ihk2-n",
+        "bjfyih740jwn3l9by692c949sh9ln1w2-tiny.drv",
+        "ghkf8nfwj3d4cn1rcyz76fkivzch3z2i-tiny",
+    ];
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(
+            expected
+                .into_iter()
+                .map(|s| Value::String(format!("/nix/store/{s}")))
+                .collect()
+        ))
+    );
+    assert_eq!(
+        Nix2_36.evaluate_archive(r#"builtins.hasContext "${./lib}""#, &source),
+        Ok(Value::Bool(true))
+    );
+}
+
+#[test]
+fn fixed_and_recursive_outputs_contribute_their_fixed_input_hashes() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+        let mk = attrs: derivation ({name="tiny";system="x86_64-linux";builder="/dummy";} // attrs);
+            flat = mk {outputHashAlgo="sha256";outputHashMode="flat";outputHash="sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";};
+            recursive = mk { __structuredAttrs=true;outputHashMode="recursive";outputHash="sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";};
+            child = mk {dep=flat;args=[recursive];};
+        in [flat.drvPath flat.outPath recursive.drvPath recursive.outPath child.drvPath child.outPath]
+    "#;
+    let expected = [
+        "br569sjhwdc9a85xii3w6vgfcb4smzc3-tiny.drv",
+        "5gp0ajqcgpgnjkm1xy3y7v5bgp2fcjcg-tiny",
+        "10rkbk373kdgq7ylrcvq5nx6lvli9q6m-tiny.drv",
+        "1qm2jdnipnhql4zp6kp268rankgi774d-tiny",
+        "xbv6ghb6qbbvw83yhasddbap9rg8iz1c-tiny.drv",
+        "1lrxbsbg8lk7v8gpbv7azhcd44a3yw83-tiny",
+    ];
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(
+            expected
+                .into_iter()
+                .map(|s| Value::String(format!("/nix/store/{s}")))
+                .collect()
+        ))
+    );
+}
+
+#[test]
+fn outputs_replace_environment_values_after_evaluation() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |attrs: &str| {
+        Nix2_36.evaluate_archive(&format!(r#"
+        (derivation ({{ name="tiny"; system="x86_64-linux"; builder="/dummy"; }} // {{ {attrs} }})).drvPath
+    "#), &source)
+    };
+    assert_eq!(eval(r#"out="ignored";"#), eval(""));
+    assert_eq!(
+        eval(r#"outputs=["name"];"#),
+        Ok(Value::String(
+            "/nix/store/w658c6fd45cxi5nfm43j8vs2wh2f1wza-tiny.drv".into()
+        ))
+    );
+    assert_eq!(
+        eval(r#"out=throw "forced";"#),
+        Err(Error::Throw("forced".into()))
+    );
+    assert!(eval(r#"name="reserved.drv";"#).is_err());
 }

@@ -1,0 +1,258 @@
+//! Lower derivations only when a path is forced. No output is
+//! realised and no path string grants access to a host file or the store.
+use crate::eval::{
+    Context, Eval, Head, Id, StringBuffer, builtins::Coercion, context::Dependencies,
+};
+use crate::{Error, Result};
+use mise_pkg_store::derivation::{Derivation, FixedHash, Input};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+// Cache only the identities needed by dependents, never the full ATerm.
+struct Computed {
+    drv_path: String,
+    outputs: BTreeMap<String, String>,
+    input_hash: [u8; 32],
+}
+
+#[derive(Default)]
+pub(in crate::eval) struct Identities {
+    recipes: BTreeMap<Id, Rc<Computed>>,
+    hashes: BTreeMap<Rc<str>, [u8; 32]>,
+}
+
+impl<'a> Eval<'a> {
+    pub(in crate::eval) fn logical_path(
+        &mut self,
+        args: Id,
+        output: Option<Id>,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        if depth >= self.depth_limit {
+            return Err(Error::Limit);
+        }
+        self.charge(1024)?;
+        let computed = if let Some(value) = self.identities.recipes.get(&args) {
+            value.clone()
+        } else {
+            let value = Rc::new(self.lower(args, depth)?);
+            self.identities
+                .hashes
+                .insert(value.drv_path.as_str().into(), value.input_hash);
+            self.identities.recipes.insert(args, value.clone());
+            value
+        };
+        let mut deps = Dependencies::default();
+        let text = if let Some(id) = output {
+            let Head::String(name) = self.force(id, depth)? else {
+                return Err(Error::Type("derivation output name"));
+            };
+            let path = computed
+                .outputs
+                .get(name.as_ref())
+                .ok_or(Error::Type("unknown output"))?;
+            deps.outputs.insert(name);
+            path
+        } else {
+            deps.all_outputs = true;
+            &computed.drv_path
+        };
+        let context = Context::from([(computed.drv_path.as_str().into(), deps)]);
+        Ok(Head::ContextString(text.as_str().into(), Rc::new(context)))
+    }
+
+    fn lower(&mut self, id: Id, depth: usize) -> Result<Computed> {
+        let Head::Set(fields) = self.force(id, depth)? else {
+            return Err(Error::Type("derivation arguments"));
+        };
+        let skip_null = match self.lookup(&fields, "__ignoreNulls")? {
+            None => false,
+            Some(id) => match self.force(id, depth)? {
+                Head::Bool(value) => value,
+                _ => return Err(Error::Type("__ignoreNulls boolean")),
+            },
+        };
+        let structured = match self.lookup(&fields, "__structuredAttrs")? {
+            None => false,
+            Some(id) => match self.force(id, depth)? {
+                Head::Bool(value) => value,
+                _ => return Err(Error::Type("__structuredAttrs boolean")),
+            },
+        };
+        let mut json = serde_json::Map::new();
+        let mut env = BTreeMap::new();
+        let mut args = Vec::new();
+        let mut context = Context::new();
+        let mut outputs = BTreeSet::new();
+        for (key, id) in fields.iter() {
+            self.charge(256 + key.len().saturating_mul(8))?;
+            let key = key.as_ref();
+            // Nix 2.36 consumes the enabled flag and stores builder args
+            // separately. Neither appears in the structured JSON.
+            if key == "__ignoreNulls" || (structured && key == "__structuredAttrs") {
+                continue;
+            }
+            // Never silently treat special modes as environment variables.
+            if key.starts_with("__") && key != "__structuredAttrs" {
+                return Err(Error::Unsupported("special derivation attributes"));
+            }
+            let value = self.force(*id, depth)?;
+            if skip_null && matches!(value, Head::Null) {
+                continue;
+            }
+            match (key, &value) {
+                ("args", Head::List(items)) => {
+                    for &id in items.iter() {
+                        let arg = self.force(id, depth)?;
+                        args.push(self.lower_string(arg, &mut context, depth)?);
+                    }
+                    continue;
+                }
+                ("args", _) => return Err(Error::Type("derivation argument list")),
+                ("outputs", Head::List(items)) => {
+                    for &id in items.iter() {
+                        self.charge(1024)?;
+                        let Head::String(name) = self.force(id, depth)? else {
+                            return Err(Error::Type("output name"));
+                        };
+                        if name.as_ref() == "drvPath" || !outputs.insert(name) {
+                            return Err(Error::Type("invalid derivation outputs"));
+                        }
+                    }
+                }
+                (
+                    "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
+                    Head::String(_),
+                ) => {}
+                ("name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo", _) => {
+                    return Err(Error::Type("plain name, system and hash fields"));
+                }
+                _ => {}
+            }
+            if structured {
+                self.charge(key.len().saturating_mul(16))?;
+                json.insert(
+                    key.to_owned(),
+                    self.structured_value(value.clone(), &mut context, depth + 1, 0)?,
+                );
+                if !matches!(
+                    key,
+                    "name"
+                        | "system"
+                        | "builder"
+                        | "outputHash"
+                        | "outputHashMode"
+                        | "outputHashAlgo"
+                ) {
+                    continue;
+                }
+            }
+            env.insert(key, self.lower_string(value, &mut context, depth)?);
+        }
+        if outputs.is_empty() {
+            outputs.insert(Rc::from("out"));
+        }
+        let mut inputs = BTreeMap::new();
+        let mut sources = BTreeSet::new();
+        for (path, deps) in &context {
+            if deps.all_outputs {
+                return Err(Error::Unsupported("deep derivation dependency"));
+            }
+            if deps.path {
+                sources.insert(path.as_ref());
+            }
+            if !deps.outputs.is_empty() {
+                let input_hash = *self
+                    .identities
+                    .hashes
+                    .get(path)
+                    .ok_or(Error::Unsupported("unknown input derivation"))?;
+                inputs.insert(
+                    path.as_ref(),
+                    Input {
+                        input_hash,
+                        outputs: deps.outputs.iter().map(AsRef::as_ref).collect(),
+                    },
+                );
+            }
+        }
+        let field = |key: &str| {
+            env.get(key)
+                .map(String::as_str)
+                .ok_or(Error::Unsupported("incomplete derivation"))
+        };
+        let name = field("name")?;
+        if name.ends_with(".drv") {
+            return Err(Error::Type("reserved derivation name suffix"));
+        }
+        let encoded;
+        let variables = if structured {
+            encoded =
+                serde_json::to_string(&json).map_err(|_| Error::Unsupported("derivation JSON"))?;
+            BTreeMap::from([("__json", encoded.as_str())])
+        } else {
+            // Nix evaluates shadowed fields for their dependencies before
+            // replacing their values with the paths of the named outputs.
+            env.iter()
+                .filter(|(key, _)| !outputs.contains(**key))
+                .map(|(&key, value)| (key, value.as_str()))
+                .collect()
+        };
+        let recipe = Derivation {
+            name,
+            outputs: outputs.iter().map(AsRef::as_ref).collect(),
+            inputs,
+            sources,
+            system: field("system")?,
+            builder: field("builder")?,
+            args: args.iter().map(String::as_str).collect(),
+            env: variables,
+        };
+        let algo = env.get("outputHashAlgo").map(String::as_str);
+        let mode = env.get("outputHashMode").map(String::as_str);
+        if let Some(hash) = env.get("outputHash") {
+            let hash = FixedHash::parse_sha256(hash, algo, mode)
+                .map_err(|_| Error::Unsupported("invalid or unsupported output hash"))?;
+            let fixed = recipe
+                .compute_fixed(hash)
+                .map_err(|_| Error::Unsupported("invalid fixed derivation fields"))?;
+            Ok(Computed {
+                drv_path: fixed.drv_path,
+                outputs: BTreeMap::from([("out".to_owned(), fixed.output.path)]),
+                input_hash: fixed.output.input_hash,
+            })
+        } else {
+            if algo.is_some() || mode.is_some() {
+                return Err(Error::Unsupported("hash attributes without an output hash"));
+            }
+            let ordinary = recipe
+                .compute()
+                .map_err(|_| Error::Unsupported("invalid derivation fields"))?;
+            Ok(Computed {
+                drv_path: ordinary.drv_path,
+                outputs: ordinary.outputs,
+                input_hash: ordinary.input_hash,
+            })
+        }
+    }
+
+    pub(super) fn lower_string(
+        &mut self,
+        value: Head<'a>,
+        context: &mut Context,
+        depth: usize,
+    ) -> Result<String> {
+        let mut buffer = StringBuffer::default();
+        self.stringify(
+            value,
+            &mut buffer,
+            &mut Vec::new(),
+            depth + 1,
+            Coercion::Derivation,
+        )?;
+        // Bound the extra serialization copies, including escaped ATerm data.
+        self.charge(buffer.text.len().saturating_mul(8))?;
+        self.merge_context(context, &buffer.context)?;
+        Ok(buffer.text)
+    }
+}

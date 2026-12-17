@@ -94,8 +94,11 @@ pub(super) enum Primitive {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Coercion {
+    #[cfg(feature = "verified-sources")]
+    Derivation,
     Explicit,
     StringOnly,
+    PathName,
 }
 
 impl<'a> Eval<'a> {
@@ -322,13 +325,25 @@ impl<'a> Eval<'a> {
             Primitive::ReplaceWith { from, to } => self.replace_strings(from, to, arg, depth),
             Primitive::StringLength | Primitive::BaseNameOf | Primitive::DirOf => {
                 let value = self.force(arg, depth)?;
+                #[cfg(feature = "verified-sources")]
+                if matches!(op, Primitive::DirOf)
+                    && self.archive_source().is_some()
+                    && let Head::Path(path) = &value
+                {
+                    self.charge(128 + path.target_len())?;
+                    return Ok(Head::Path(path.archive_parent()?.into()));
+                }
                 let mut text = StringBuffer::default();
                 self.stringify(
                     value,
                     &mut text,
                     &mut Vec::new(),
                     depth + 1,
-                    Coercion::StringOnly,
+                    if matches!(op, Primitive::StringLength) {
+                        Coercion::StringOnly
+                    } else {
+                        Coercion::PathName
+                    },
                 )?;
                 let StringBuffer { text, context } = text;
                 if matches!(op, Primitive::StringLength) {

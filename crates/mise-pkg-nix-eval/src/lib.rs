@@ -58,7 +58,7 @@
 //! Verified archives support the value semantics of `builtins.warn` and
 //! `__warn`. They evaluate the warning string without printing it. The
 //! archive evaluator can discard context from plain strings and coercible
-//! sets, but cannot compute store dependencies or derivation output paths.
+//! sets, and tracks store dependencies for ordinary derivations.
 //!
 //! `builtins.head` forces only the first element. `builtins.tail` returns the
 //! remaining elements without forcing any of them. Both require nonempty lists.
@@ -252,10 +252,15 @@ pub enum CompatibilityTarget {
 impl CompatibilityTarget {
     /// Evaluate an expression at the root of a caller-verified archive.
     /// `derivation` and `builtins.derivation` expose lazy attributes and
-    /// named outputs. This never runs a builder or computes `drvPath` or
-    /// `outPath`. Reading metadata does not validate a build plan.
-    /// Direct derivation equality requires output paths, even for `d == d`,
-    /// so this operation also returns [Error::Unsupported].
+    /// named outputs. Asking for `drvPath`, `outPath` or direct derivation
+    /// equality computes logical paths for ordinary input-addressed recipes
+    /// and single fixed SHA-256 outputs.
+    /// This includes named dependencies and structured attributes containing
+    /// integers, strings, booleans, nulls, sets and lists. Deep derivation
+    /// dependencies are unsupported. Derivations and string
+    /// interpolation use a path's copied store identity. Explicit `toString`
+    /// keeps the original source path. Neither operation accesses the host
+    /// store or runs a builder.
     /// `placeholder` and `builtins.placeholder` return a deferred output
     /// token as plain text. This grants no access to a store or host path.
     /// `hasContext` and `getContext` inspect dependencies carried by a string.

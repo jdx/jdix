@@ -186,7 +186,7 @@ fn explicit_path_strings_use_the_complete_verified_source() {
     for expr in [
         "builtins.readFile (toString ./.version)",
         "import (toString ./lib)",
-        r#""${./lib}""#,
+        r#"import "${./lib}""#,
         "toString ../escape",
     ] {
         assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");
@@ -329,4 +329,26 @@ fn joins_remain_paths_inside_the_verified_tree() {
         Err(Error::InvalidSourcePath)
     );
     assert!(eval(r#"builtins.readFile (./. + "/escape")"#).is_err());
+}
+
+#[test]
+fn lexical_names_do_not_use_the_copied_path_hash() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+      baseNameOf ./lib == "lib"
+        && baseNameOf { outPath = ./lib; } == "lib"
+        && !(builtins.hasContext (baseNameOf ./lib))
+        && dirOf ./lib/version == ./lib
+        && builtins.typeOf (dirOf ./lib/version) == "path"
+        && builtins.stringLength ./lib == 47
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        Nix2_36.evaluate_archive("dirOf ./.", &source),
+        Err(Error::InvalidSourcePath)
+    );
 }

@@ -3,6 +3,8 @@
 //! Callers supply already lowered fields and trusted dependency identities.
 //! No evaluation, store access, or builder execution occurs here.
 
+mod fixed;
+
 use crate::{identity, metadata::path_hash};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
