@@ -29,7 +29,7 @@ mod sandbox;
 mod sources;
 
 pub use derivation::{BuildCache, BuildGraph, LockedFlake, LockedFlakeBundle, StagedBuilder};
-pub use sandbox::{SandboxError, SandboxHint, check_sandbox};
+pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FlakeSources};
 
 use serde::Serialize;

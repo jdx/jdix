@@ -10,14 +10,20 @@ Only run code you trust. The caller remains responsible for time and resource li
 
 ## Check the sandbox
 
-Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the same namespaces and mounts, and remembers a success for the rest of the process. This happens before the build directory is reserved. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: Docker, another container runtime, AppArmor's restriction on unprivileged user namespaces, or user namespaces disabled by a sysctl. A builder that fails is still reported as `BuildError::Failed`.
+Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the same namespaces and mounts, and remembers a success for the rest of the process. This happens before the build directory is reserved. Only Bubblewrap's own setup failures refuse the build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: Docker, another container runtime, AppArmor's restriction on unprivileged user namespaces, or user namespaces disabled by a sysctl. A builder that fails is still reported as `BuildError::Failed`.
 
-Call `check_sandbox()` ahead of time to choose between building and installing from a binary cache:
+Call `check_sandbox()` ahead of time to choose between building and installing from a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when Bubblewrap is installed but the probe couldn't run: the host has no `/usr/bin/true` or `/bin/true`, or it couldn't execute with only `/usr`, `/bin`, `/lib` and `/lib64` mounted. An unverified check doesn't refuse a build, and the build still fails closed if the sandbox doesn't work.
 
 ```rust
-if let Err(error) = mise_pkg_nix_build::check_sandbox() {
-    eprintln!("{error}");
-    // Install a cached output instead of building it.
+use mise_pkg_nix_build::{SandboxCheck, check_sandbox};
+
+match check_sandbox() {
+    Ok(SandboxCheck::Verified) => { /* build */ }
+    Ok(SandboxCheck::Unverified) => { /* try to build; fall back to the cache on failure */ }
+    Err(error) => {
+        eprintln!("{error}");
+        // Install a cached output instead of building it.
+    }
 }
 ```
 
@@ -27,7 +33,7 @@ Docker's default seccomp and AppArmor profiles, along with its masked `/proc` pa
 docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
 ```
 
-`--privileged` also works. Each option weakens the container's isolation from its host. The check passes with no diagnosis on a host without `/usr/bin/true` or `/bin/true`, and the build still fails closed. To check a host by hand:
+`--privileged` also works. Each option weakens the container's isolation from its host. To check a host by hand (an unverified check fails this test):
 
 ```sh
 cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture

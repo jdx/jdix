@@ -110,29 +110,69 @@ impl SandboxHint {
     }
 }
 
+/// The outcome of a [check_sandbox] that found no reason to refuse a build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxCheck {
+    /// The probe ran inside a sandbox with the same namespaces and mounts.
+    Verified,
+    /// Bubblewrap is installed, but the probe could not run: no host `true`,
+    /// or it could not execute inside the sandbox. The sandbox was not shown
+    /// to be unavailable. A build still fails closed if it is.
+    Unverified,
+}
+
 /// Check that Bubblewrap can create the build sandbox on this host.
 ///
 /// Runs the host's `true` with the same namespaces and mounts as a build,
 /// plus read-only system directories. Executable builds run this check before
-/// reserving their directory. Call it in advance to choose between building and
-/// installing from a binary cache. A success is remembered for the process.
-/// Without a host `true` the check passes and the build itself still fails
-/// closed, only without a specific diagnosis.
-pub fn check_sandbox() -> Result<(), SandboxError> {
-    static WORKS: OnceLock<()> = OnceLock::new();
-    if WORKS.get().is_none() {
-        probe()?;
-        let _ = WORKS.set(());
+/// reserving their directory and refuse only on an error. Call it in advance
+/// to choose between building and installing from a binary cache.
+/// A verified result is remembered for the process.
+pub fn check_sandbox() -> Result<SandboxCheck, SandboxError> {
+    static VERIFIED: OnceLock<()> = OnceLock::new();
+    if VERIFIED.get().is_some() {
+        return Ok(SandboxCheck::Verified);
     }
-    Ok(())
+    let check = probe()?;
+    if check == SandboxCheck::Verified {
+        let _ = VERIFIED.set(());
+    }
+    Ok(check)
 }
 
-fn probe() -> Result<(), SandboxError> {
+/// Bubblewrap exits with status 1 for its own failures, including a failed
+/// `execvp` of the command after setup. Any other status comes from the
+/// probe program itself, for example 127 from a dynamic loader.
+fn classify_probe(code: Option<i32>, stderr: &str) -> Result<SandboxCheck, String> {
+    match code {
+        Some(0) => Ok(SandboxCheck::Verified),
+        Some(1) if !stderr.contains("bwrap: execvp ") => {
+            let message: String = stderr
+                .trim()
+                .trim_end_matches('.')
+                .chars()
+                .take(1024)
+                .collect();
+            Err(if message.is_empty() {
+                "bwrap exited with status 1".into()
+            } else {
+                message
+            })
+        }
+        _ => Ok(SandboxCheck::Unverified),
+    }
+}
+
+fn probe() -> Result<SandboxCheck, SandboxError> {
     let Some(program) = ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .find(|path| Path::new(path).is_file())
     else {
-        return Ok(());
+        // Still report a missing Bubblewrap, which needs no probe program.
+        return match fs::metadata(BWRAP) {
+            Ok(_) => Ok(SandboxCheck::Unverified),
+            Err(error) => Err(SandboxError::Launch(error)),
+        };
     };
     let mut command = Command::new(BWRAP);
     command.env_clear().args(ISOLATION);
@@ -146,20 +186,8 @@ fn probe() -> Result<(), SandboxError> {
         .stderr(Stdio::piped())
         .output()
         .map_err(SandboxError::Launch)?;
-    if output.status.success() {
-        return Ok(());
-    }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut message: String = stderr
-        .trim()
-        .trim_end_matches('.')
-        .chars()
-        .take(1024)
-        .collect();
-    if message.is_empty() {
-        message = format!("bwrap exited with {}", output.status);
-    }
-    Err(SandboxError::Setup {
+    classify_probe(output.status.code(), &stderr).map_err(|message| SandboxError::Setup {
         message,
         hint: SandboxHint::detect(),
     })
@@ -319,8 +347,48 @@ mod tests {
     #[test]
     #[ignore = "depends on the host's Bubblewrap and namespace policy"]
     fn host_sandbox_works() {
-        if let Err(error) = check_sandbox() {
-            panic!("{error}");
+        match check_sandbox() {
+            Ok(SandboxCheck::Verified) => {}
+            Ok(SandboxCheck::Unverified) => {
+                panic!("not verified: the probe program could not run inside the sandbox")
+            }
+            Err(error) => panic!("{error}"),
         }
+    }
+
+    #[test]
+    fn only_bwrap_setup_failures_refuse_builds() {
+        assert_eq!(classify_probe(Some(0), ""), Ok(SandboxCheck::Verified));
+        assert_eq!(
+            classify_probe(
+                Some(1),
+                "bwrap: Can't mount proc on /newroot/proc: Operation not permitted\n"
+            ),
+            Err("bwrap: Can't mount proc on /newroot/proc: Operation not permitted".into())
+        );
+        assert_eq!(
+            classify_probe(
+                Some(1),
+                "bwrap: No permissions to create a new namespace, likely because ...."
+            ),
+            Err("bwrap: No permissions to create a new namespace, likely because ".into())
+        );
+        assert_eq!(
+            classify_probe(Some(1), ""),
+            Err("bwrap exited with status 1".into())
+        );
+        // The sandbox was set up, but the probe program could not run in it.
+        assert_eq!(
+            classify_probe(
+                Some(1),
+                "bwrap: execvp /usr/bin/true: No such file or directory\n"
+            ),
+            Ok(SandboxCheck::Unverified)
+        );
+        assert_eq!(
+            classify_probe(Some(127), "true: error while loading shared libraries\n"),
+            Ok(SandboxCheck::Unverified)
+        );
+        assert_eq!(classify_probe(None, ""), Ok(SandboxCheck::Unverified));
     }
 }
