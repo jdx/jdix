@@ -91,8 +91,18 @@ impl<'a> Eval<'a> {
                 self.evaluate(body, &scope, depth + 1)
             }
             Head::Primitive(op) => self.apply_primitive(op, arg, depth),
-            Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
-                Err(Error::Unsupported("callable attribute sets"))
+            Head::Set(fields) => {
+                let id = self
+                    .lookup(&fields, "__functor")?
+                    .ok_or(Error::Type("function"))?;
+                // Supply the actual receiver, including any updates, while
+                // preserving the field thunks and the caller's lazy argument.
+                // Both the hook and its result may themselves be callable sets.
+                self.charge(128)?;
+                let hook = self.force(id, depth + 1)?;
+                let receiver = self.push(Thunk::Done(Head::Set(fields)));
+                let step = self.apply(hook, receiver, depth + 1)?;
+                self.apply(step, arg, depth + 1)
             }
             _ => Err(Error::Type("function")),
         }

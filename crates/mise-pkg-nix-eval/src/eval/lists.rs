@@ -52,8 +52,9 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         match self.force(function, depth)? {
             func @ (Head::Closure(..) | Head::Primitive(_)) => Ok(func),
+            // Presence suffices. Only application demands the hook.
             Head::Set(fields) if self.lookup(&fields, "__functor")?.is_some() => {
-                Err(Error::Unsupported("callable attribute sets"))
+                Ok(Head::Set(fields))
             }
             _ => Err(Error::Type(expected)),
         }
