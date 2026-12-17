@@ -5,6 +5,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+mod develop;
+#[cfg(target_os = "linux")]
+pub use develop::DevShellPlan;
+
 mod fixed;
 mod graph;
 mod native;

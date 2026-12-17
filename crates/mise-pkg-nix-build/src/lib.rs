@@ -58,6 +58,8 @@ pub use local::LocalFlake;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
+#[cfg(target_os = "linux")]
+pub use derivation::DevShellPlan;
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,

@@ -158,6 +158,27 @@ impl StorePlan {
         let mut sandbox = Command::new(LAUNCHER);
         sandbox.env_clear().args(ISOLATION);
         sandbox.arg("--bind").arg(store).arg("/nix/store");
+        self.mount_inputs(&mut sandbox);
+        sandbox.arg("--bind").arg(build).arg("/build");
+        for file in ["passwd", "group", "hosts"] {
+            sandbox
+                .arg("--ro-bind")
+                .arg(etc.join(file))
+                .arg(format!("/etc/{file}"));
+        }
+        Ok(self.command(sandbox))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dev_command(&self) -> Command {
+        let mut sandbox = Command::new(LAUNCHER);
+        sandbox.env_clear().args(ISOLATION);
+        sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
+        self.mount_inputs(&mut sandbox);
+        self.command(sandbox)
+    }
+
+    fn mount_inputs(&self, sandbox: &mut Command) {
         for (name, object) in &self.closure {
             sandbox
                 .arg("--ro-bind")
@@ -167,19 +188,15 @@ impl StorePlan {
         for (target, source) in &self.sandbox_paths {
             sandbox.arg("--ro-bind").arg(source).arg(target);
         }
-        sandbox.arg("--bind").arg(build).arg("/build");
-        for file in ["passwd", "group", "hosts"] {
-            sandbox
-                .arg("--ro-bind")
-                .arg(etc.join(file))
-                .arg(format!("/etc/{file}"));
-        }
+    }
+
+    fn command(&self, mut sandbox: Command) -> Command {
         sandbox.args(["--remount-ro", "/", "--chdir", "/build"]);
         for (key, value) in &self.env {
             sandbox.arg("--setenv").arg(key).arg(value);
         }
         sandbox.arg("--").arg(&self.builder).args(&self.args);
-        Ok(sandbox)
+        sandbox
     }
 }
 

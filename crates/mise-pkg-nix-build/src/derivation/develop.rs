@@ -1,0 +1,134 @@
+//! Explicit development commands over already realised, unrelocated inputs.
+
+use super::store::{Context, LocalObject, Pool, StorePlan, check_sandbox_paths};
+use super::{Derivation, STORE};
+use crate::{BuildError, Input, SandboxError, check_sandbox};
+use BuildError::{Invalid, Unsupported};
+use mise_pkg_nix_eval::verified::FlakeClosure;
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::Output;
+
+// Source at Bash top level so declarations survive. Keep the original argv
+// even if setup uses `set --`. Never interpolate user text into shell code.
+const SETUP: &str = r#"
+set -e
+readonly -a mise_dev_argv=("$@")
+set --
+. "$stdenv/setup" >&2
+mise_setup_status=$?
+if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
+export HOME=/build
+exec -- "${mise_dev_argv[@]}"
+"#;
+
+/// A Linux development shell for a single-output stdenv derivation using Bash.
+///
+/// Like `nix develop --command`, run the tool in the environment initialized
+/// by the shell's stdenv instead of building the shell output. This is a pure,
+/// disposable environment: no host checkout, network, credentials or shell
+/// startup files. The user shell hook is returned as data and never evaluated.
+pub struct DevShellPlan {
+    plan: StorePlan,
+    hook: Option<String>,
+}
+
+impl DevShellPlan {
+    /// Plan without running anything. Supply the selected flake closure and
+    /// authenticated, immutable store objects for its direct inputs and their
+    /// transitive references, including the stdenv shell. Extra objects are
+    /// not mounted. No shell output, package build or host Nix is needed.
+    pub fn new(closure: &FlakeClosure, objects: &[LocalObject]) -> Result<Self, BuildError> {
+        let shell = crate::closure::dev_shell(closure)?;
+        let name = closure
+            .drv_path
+            .strip_prefix(STORE)
+            .ok_or_else(|| Invalid("expected a store derivation".into()))?;
+        let root = &closure.derivations[&closure.drv_path];
+        let drv: Derivation = serde_json::from_value(root.json.clone())?;
+        let out = drv.validate(name)?;
+        if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
+            return Err(Invalid(format!("inconsistent shell output {out}")));
+        }
+        for key in drv.env.keys() {
+            if matches!(key.as_str(), "BASH_ENV" | "ENV" | "SHELLOPTS" | "BASHOPTS")
+                || key.starts_with("BASH_FUNC_")
+            {
+                return Err(Unsupported(format!("shell startup variable {key}")));
+            }
+        }
+        let mut bindings = BTreeMap::new();
+        for edge in drv.inputs.required()? {
+            let path = match &edge {
+                Input::Source(src) => {
+                    let path = format!("{STORE}{src}");
+                    if !closure.sources.contains(&path) {
+                        return Err(Invalid(format!("undeclared shell source {path}")));
+                    }
+                    path
+                }
+                Input::Output { drv, output } => closure.derivations[&format!("{STORE}{drv}")]
+                    .outputs
+                    .get(output)
+                    .ok_or_else(|| Invalid(format!("missing shell input {drv}:{output}")))?
+                    .clone(),
+            };
+            bindings.insert(edge, path);
+        }
+        let pool = Pool::new(objects)?;
+        let sandbox_paths = BTreeMap::from([("/bin/sh".into(), shell.clone())]);
+        check_sandbox_paths(&sandbox_paths, &pool)?;
+        let context = Context {
+            // Only used to derive a build directory. Development commands
+            // use a private tmpfs instead of reserving an output on the host.
+            builds: Path::new("/build"),
+            pool: &pool,
+            sandbox_paths: &sandbox_paths,
+        };
+        let mut plan = StorePlan::prepare(&drv, b"dev-shell", &context, &bindings)?;
+        if !bindings
+            .values()
+            .any(|path| Some(path) == plan.env.get("stdenv"))
+        {
+            return Err(Invalid("stdenv is not a direct input".into()));
+        }
+        let hook = plan.env.remove("shellHook");
+        plan.builder = shell;
+        plan.args = vec![
+            "--noprofile".into(),
+            "--norc".into(),
+            "-c".into(),
+            SETUP.into(),
+            "mise-develop".into(),
+        ];
+        for (key, value) in [("IN_NIX_SHELL", "pure"), ("out", "/build/out")] {
+            plan.env.insert(key.into(), value.into());
+        }
+        Ok(Self { plan, hook })
+    }
+
+    /// The derivation's original hook, for inspection only.
+    pub fn shell_hook(&self) -> Option<&str> {
+        self.hook.as_deref()
+    }
+
+    /// Run one explicit argv with null stdin and captured stdout and stderr.
+    /// The caller must trust setup, all inputs and the command, keep the
+    /// objects immutable and impose resource limits. Check the returned status
+    /// for setup, sandbox and command failures. Every call gets a fresh /build.
+    pub fn run_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
+        if argv.first().is_none_or(|arg| {
+            let program = arg.as_ref().as_encoded_bytes();
+            program.is_empty() || program.starts_with(b"-")
+        }) {
+            return Err(Invalid("expected a development command".into()));
+        }
+        check_sandbox()?;
+        self.plan
+            .dev_command()
+            .args(argv)
+            .output()
+            .map_err(|err| SandboxError::Launch(err).into())
+    }
+}
