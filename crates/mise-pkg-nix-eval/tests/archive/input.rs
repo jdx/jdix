@@ -53,6 +53,9 @@ fn import_input_rejects_forged_context_and_other_paths() {
         "builtins.appendContext (builtins.unsafeDiscardStringContext p) (builtins.getContext p)",
         r#"builtins.path { path = ./.; name = "source"; }"#,
         r#""${./.}/../elsewhere""#,
+        r#""${./.}/./../elsewhere""#,
+        r#""${./.}/.//sub""#,
+        r#"builtins.unsafeDiscardStringContext "${./.}/./sub""#,
         r#""${./sub}""#,
         r#""${./.}${builtins.substring 0 0 "${./sub}"}""#,
     ] {

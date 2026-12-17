@@ -13,6 +13,8 @@ mod derivation;
 mod equality;
 mod expression;
 #[cfg(feature = "verified-sources")]
+mod fetch_tree;
+#[cfg(feature = "verified-sources")]
 mod fetch_url;
 mod field_name;
 mod flakes;
@@ -149,6 +151,8 @@ struct Eval<'a> {
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
     #[cfg(feature = "verified-sources")]
+    github_trees: Vec<(crate::locked_inputs::Source, Id)>,
+    #[cfg(feature = "verified-sources")]
     builtin_fields: Option<Rc<Fields<'a>>>,
     derivations: bool,
     target: Option<crate::CompatibilityTarget>,
@@ -261,6 +265,8 @@ impl<'a> Eval<'a> {
             toml_bytes: DEFAULT_TOML_BYTES,
             #[cfg(feature = "verified-sources")]
             identities: Default::default(),
+            #[cfg(feature = "verified-sources")]
+            github_trees: Vec::new(),
             #[cfg(feature = "verified-sources")]
             builtin_fields: None,
             derivations,

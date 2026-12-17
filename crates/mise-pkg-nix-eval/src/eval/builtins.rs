@@ -135,8 +135,11 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
-            // Resolving a function value is pure. Applying it would need an
-            // authenticated input supplied by the caller. Never fetch here.
+            // Only the verified flake evaluator can supply trees. Never fetch here.
+            #[cfg(feature = "verified-sources")]
+            Primitive::SourceFetcher("fetchTree") if self.identities.records.is_some() => {
+                self.fetch_tree(arg, depth)
+            }
             Primitive::SourceFetcher(name) => Err(Error::UnsupportedBuiltin(name.into())),
             // The public result carries only the primary error. Nix uses the
             // first argument solely for trace rendering. Even a failing
