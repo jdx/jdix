@@ -311,7 +311,9 @@ fn structured_output_checks_apply_per_output() {
             crate::derivation::store::remove_tree(&entry.unwrap().path()).unwrap();
         }
         graph.run(&mut BuildCache::default(), None, |plan| {
-            let (json, sh) = plan.attrs.clone().unwrap();
+            let [(_, json), (_, sh)] = &plan.build_files[..] else {
+                panic!("{:?}", plan.build_files)
+            };
             let outputs = format!(r#""outputs":{{"dev":"{DEV}","out":"{OUT}"}}"#);
             assert!(json.contains(&outputs), "{json}");
             assert!(sh.contains(&format!(

@@ -37,6 +37,22 @@ fn bare(path: &str) -> &str {
     path.strip_prefix("/nix/store/").unwrap_or(path)
 }
 
+// In structured mode user-defined keys starting with "__" are ordinary
+// JSON data. The builder checks separately which attributes it can honor.
+// Keep unsupported sandbox and coercion controls out of both modes.
+fn supports_metadata(key: &str, structured: bool) -> bool {
+    match key {
+        "__noChroot" | "__functor" | "__toString" => false,
+        "__structuredAttrs"
+        | "__darwinAllowLocalNetworking"
+        | "__impureHostDeps"
+        | "__propagatedImpureHostDeps"
+        | "__propagatedSandboxProfile"
+        | "__sandboxProfile" => true,
+        _ => structured,
+    }
+}
+
 impl Recorded {
     // Version 4 names store objects by their base names. Structured
     // attributes appear as an object, with only the outputs left in env.
@@ -179,24 +195,20 @@ impl<'a> Eval<'a> {
             if key == "__ignoreNulls" || (structured && key == "__structuredAttrs") {
                 continue;
             }
-            // Darwin sandbox metadata contributes to the derivation identity.
-            // The build validator separately checks which settings it can honor.
-            if key.starts_with("__")
-                && !matches!(
-                    key,
-                    "__structuredAttrs"
-                        | "__darwinAllowLocalNetworking"
-                        | "__impureHostDeps"
-                        | "__propagatedImpureHostDeps"
-                        | "__propagatedSandboxProfile"
-                        | "__sandboxProfile"
-                )
-            {
+            if key.starts_with("__") && !supports_metadata(key, structured) {
                 return Err(Error::Unsupported("special derivation attributes"));
             }
             let value = self.force(*id, depth)?;
             if skip_null && matches!(value, Head::Null) {
                 continue;
+            }
+            // These experimental flags are consumed by Nix itself. Even
+            // when false, they must not enter the serialized JSON.
+            if structured && matches!(key, "__contentAddressed" | "__impure") {
+                if matches!(value, Head::Bool(false)) {
+                    continue;
+                }
+                return Err(Error::Unsupported("special derivation attributes"));
             }
             match (key, &value) {
                 ("args", Head::List(items)) => {

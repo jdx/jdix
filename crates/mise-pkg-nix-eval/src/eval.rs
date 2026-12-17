@@ -24,12 +24,12 @@ mod sets;
 mod split;
 mod strings;
 mod toml;
-mod validate;
 mod values;
 mod variables;
 mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
+use crate::parse::validate;
 use crate::parse::{Comparison, Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
@@ -41,7 +41,6 @@ use imports::Imports;
 use inspect::Kind;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use validate::validate;
 
 // Environments and attribute sets only hold indices into the evaluation's
 // thunk arena. Even mutually recursive closures are released with the arena.
@@ -74,11 +73,9 @@ impl<'a> Scope<'a> {
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
     Inherited(Id, &'a str),
-    Flake {
-        entry: Id,
-        inputs: Rc<Fields<'a>>,
-        nar_hash: Option<Id>,
-    },
+    // A flake has a single call per lock node. Keep this uncommon payload
+    // and the corresponding flake self view out of every arena slot.
+    Flake(Rc<flakes::Call<'a>>),
     #[cfg(feature = "verified-sources")]
     Output {
         fields: Rc<Fields<'a>>,
@@ -92,16 +89,13 @@ enum Thunk<'a> {
     },
     // A locked flake from a verified archive, called on first use.
     #[cfg(feature = "verified-sources")]
-    LockedFlake {
-        tree: TreeId,
-        path: Rc<str>,
-        inputs: Rc<Fields<'a>>,
-        overlay: Rc<Fields<'a>>,
-    },
+    LockedFlake(Rc<closure::Call<'a>>),
+    // Two checked indices share one word on 64-bit targets. Even a
+    // deferred mapping should fit in the same slot as a forced value.
     MappedField {
-        function: Id,
+        function: u32,
         key: FieldName<'a>,
-        argument: Id,
+        argument: u32,
     },
     Mapped {
         function: Id,
@@ -124,9 +118,9 @@ enum Head<'a> {
     String(Rc<str>),
     ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
-    // Lexical parents above a verified source. No tree ID or file access.
+    // Lexical archive root or one of its parents. No tree ID or file access.
     #[cfg(feature = "verified-sources")]
-    ArchiveAncestor(&'static str),
+    ArchiveAncestor(&'a str),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
@@ -134,7 +128,7 @@ enum Head<'a> {
     Raw(TreeId, Option<Id>),
     RawPath(TreeId, Rc<str>),
     // A partial flake view must not masquerade as an ordinary attribute set.
-    FlakeSelf(flakes::Flake<'a>),
+    FlakeSelf(Rc<flakes::Flake<'a>>),
     Primitive(Primitive),
     Recipe(Id),
     Closure(&'a Param, &'a Expr, Env<'a>),
@@ -367,6 +361,7 @@ impl<'a> Eval<'a> {
             );
             for (name, op) in [
                 ("__path", Primitive::Path),
+                ("__readFileType", Primitive::ReadFileType),
                 ("__filterSource", Primitive::FilterSource(None)),
                 ("__getContext", Primitive::GetContext),
                 ("__hasContext", Primitive::HasContext),
@@ -470,7 +465,21 @@ impl<'a> Eval<'a> {
     }
 
     fn force_thunk(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
-        let result = match self.heap[id].clone() {
+        let thunk = self.heap[id].clone();
+        // A compact field may be a bare variable. Expand it before dispatch
+        // so forwarding an argument keeps the original thunk's identity.
+        #[cfg(feature = "verified-sources")]
+        let thunk = match thunk {
+            Thunk::Pending(Expr::Compact(part), env) => {
+                if depth + 1 >= self.depth_limit {
+                    return Err(Error::Limit);
+                }
+                self.charge(128 + part.reparse_cost())?;
+                Thunk::Pending(part.get()?, env)
+            }
+            other => other,
+        };
+        let result = match thunk {
             Thunk::Unsupported(feature) => return Err(Error::Unsupported(feature)),
             Thunk::Alias(target) => return self.force(target, depth),
             Thunk::Busy => return Err(Error::Recursion),
@@ -516,9 +525,9 @@ impl<'a> Eval<'a> {
                 // from the shared field name to a Nix string.
                 self.charge(128 + key.len())?;
                 let key = self.push(Thunk::Done(Head::String(key.as_ref().into())));
-                let func = self.force(function, depth + 2)?;
+                let func = self.force(function as usize, depth + 2)?;
                 let partial = self.apply(func, key, depth + 2)?;
-                self.apply(partial, argument, depth + 1)?
+                self.apply(partial, argument as usize, depth + 1)?
             }
             Thunk::Mapped { function, argument } => {
                 if depth >= self.depth_limit {
@@ -528,23 +537,14 @@ impl<'a> Eval<'a> {
                 let func = self.force(function, depth + 1)?;
                 self.apply(func, argument, depth + 1)?
             }
-            Thunk::Flake {
-                entry,
-                inputs,
-                nar_hash,
-            } => {
+            Thunk::Flake(node) => {
                 self.busy(id);
-                self.apply_flake(id, entry, inputs, nar_hash, depth)?
+                self.apply_flake(id, &node, depth)?
             }
             #[cfg(feature = "verified-sources")]
-            Thunk::LockedFlake {
-                tree,
-                path,
-                inputs,
-                overlay,
-            } => {
+            Thunk::LockedFlake(node) => {
                 self.busy(id);
-                self.apply_locked_flake(id, (tree, &path), &inputs, &overlay, depth)?
+                self.apply_locked_flake(id, &node, depth)?
             }
             Thunk::Inherited(source, name) => {
                 if depth >= self.depth_limit {
@@ -572,6 +572,11 @@ impl<'a> Eval<'a> {
         }
         self.charge(128)?;
         match expr {
+            #[cfg(feature = "verified-sources")]
+            Expr::Compact(part) => {
+                self.charge(part.reparse_cost())?;
+                self.evaluate(part.get()?, env, depth)
+            }
             Expr::Path(path) => Ok(Head::Path(path.clone())),
             #[cfg(feature = "verified-sources")]
             Expr::InterpolatedPath(parts) if self.archive_mode() => {

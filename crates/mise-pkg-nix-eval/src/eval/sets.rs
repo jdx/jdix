@@ -38,9 +38,9 @@ impl<'a> Eval<'a> {
         // The caller already charged for the result vector.
         self.charge(128)?;
         Ok(self.push(Thunk::MappedField {
-            function,
+            function: u32::try_from(function).map_err(|_| Error::Limit)?,
             key: name.clone(),
-            argument: value,
+            argument: u32::try_from(value).map_err(|_| Error::Limit)?,
         }))
     }
 
@@ -138,4 +138,26 @@ impl<'a> Eval<'a> {
         }
         Ok(Head::Set(Rc::new(fields)))
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn mapped_indices_round_trip_without_truncation() {
+    let (expr, order) = crate::parse::parse("1").unwrap();
+    let (mut eval, _) = Eval::new(&expr, &order, false, None).unwrap();
+    let key = FieldName::from("key");
+    let max = u32::MAX as usize;
+    let id = eval.mapped_field(max, &key, max - 1).unwrap();
+    let Thunk::MappedField {
+        function, argument, ..
+    } = &eval.heap[id]
+    else {
+        panic!("expected a deferred mapping");
+    };
+    assert_eq!((*function as usize, *argument as usize), (max, max - 1));
+    let count = eval.heap.len();
+    for (function, value) in [(max + 1, 0), (0, max + 1)] {
+        assert_eq!(eval.mapped_field(function, &key, value), Err(Error::Limit));
+    }
+    assert_eq!(eval.heap.len(), count);
 }

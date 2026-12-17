@@ -18,6 +18,8 @@ pub(crate) mod store;
 mod structured;
 pub use fixed::Fetcher;
 pub use graph::{BuildCache, BuildGraph};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
@@ -168,7 +170,6 @@ impl Derivation {
                 | "__sandboxProfile"
                 | "__propagatedSandboxProfile"
                 | "__propagatedImpureHostDeps"
-                | "passAsFile"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
                 // Ordinary Darwin stdenv declares these system files even for
@@ -186,8 +187,7 @@ impl Derivation {
                                     | "/dev/urandom"
                             )
                         }) => {}
-                "passAsFile"
-                | "requiredSystemFeatures"
+                "requiredSystemFeatures"
                 | "exportReferencesGraph"
                 | "allowedReferences"
                 | "allowedRequisites"
@@ -260,11 +260,14 @@ impl Derivation {
             .ok_or_else(|| Unsupported("expected one output named out".into()))
     }
 
-    /// Relocated builds rewrite store paths in arguments and environment
-    /// variables only.
-    fn validate_relocated(&self, name: &str) -> Result<&str, BuildError> {
+    /// Relocated builds and development commands do not stage attribute
+    /// files, and build only the single output `out`.
+    fn validate_without_build_files(&self, name: &str) -> Result<&str, BuildError> {
         self.validate(name)?;
         let out = self.single_out()?;
+        if self.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
+            return Err(Unsupported("passAsFile".into()));
+        }
         if self.structured_attrs.is_some() {
             return Err(Unsupported(
                 "structured attributes need original store paths; use BuildGraph".into(),
@@ -479,7 +482,7 @@ impl BuildPlan {
             return Err(Unsupported("expected one v4 derivation".into()));
         }
         let (name, drv) = doc.derivations.into_iter().next().unwrap();
-        drv.validate_relocated(&name)?;
+        drv.validate_without_build_files(&name)?;
         Self::prepare_one(&drv, json, store, staged.iter().collect(), isolated)
     }
 

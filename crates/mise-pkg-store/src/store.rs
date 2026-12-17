@@ -1,5 +1,5 @@
 use crate::metadata::PREFIX;
-use crate::{Client, Compression, Error, Object};
+use crate::{CacheSource, Client, Compression, Error, Object, require_root, resolve_caches};
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -52,7 +52,7 @@ pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<
     if store.starts_with("/nix") || store.canonicalize()?.as_os_str() != store.as_os_str() {
         return Err(invalid("expected a canonical private store outside /nix"));
     }
-    private_dir(store)?;
+    let _activity = private_dir(store)?;
     let path = store.join(basename);
     let nar_hash = nix_hash(&digest);
     let links = nar::Links {
@@ -60,7 +60,11 @@ pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<
         dependencies: HashSet::new(),
         verbatim: false,
     };
-    install_archive(&path, &links, nar.len() as u64, &nar_hash, || Ok(nar))?;
+    if let Publication::Reused =
+        install_archive(&path, &links, nar.len() as u64, &nar_hash, || Ok(nar))?
+    {
+        crate::gc::check_reuse(store, basename)?;
+    }
     Ok(InstalledSource { path, nar_hash })
 }
 
@@ -87,7 +91,7 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_with(root, store, fetch, false)
+        self.install_roots(&[root], store, fetch, false)
     }
 
     /// Like [Self::install], but keep every symlink target exactly as
@@ -103,16 +107,60 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_with(root, store, fetch, true)
+        self.install_verbatim_many(&[root], store, fetch)
     }
 
-    fn install_with<R: Read>(
+    /// Install the union of signed closures with [Self::install_verbatim]'s
+    /// store layout. The limits of [Self::resolve] apply to the whole union.
+    /// Returns each distinct root in first-seen order followed by dependencies
+    /// in breadth-first order. Shared objects are verified once per call,
+    /// including on reuse. Keep the store immutable while using the results.
+    pub fn install_verbatim_many<R: Read>(
         &self,
-        root: &str,
+        roots: &[&str],
+        store: &Path,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Vec<Installed>, Error> {
+        self.install_roots(roots, store, fetch, true)
+    }
+
+    fn install_roots<R: Read>(
+        &self,
+        roots: &[&str],
         store: &Path,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
         verbatim: bool,
     ) -> Result<Vec<Installed>, Error> {
+        let mut caches = [CacheSource::new(self, &mut fetch)];
+        require_root(
+            roots.first().copied().unwrap_or_default(),
+            Self::install_with(roots, store, &mut caches, verbatim)?,
+        )
+    }
+
+    /// Install verbatim using the ordered lookups of [Self::resolve_from_caches].
+    /// Each archive is fetched from the cache that authenticated its narinfo.
+    /// A root narinfo miss on every cache returns `Ok(None)`. A missing
+    /// dependency or any other metadata or archive error is fatal.
+    ///
+    /// Each cache can sign any path it is asked for. Cache order only sets
+    /// lookup precedence. If a later lookup selects a different signed NAR
+    /// for an installed path, verification fails and preserves the existing
+    /// object. Use a separate private verbatim store for the conflicting NAR.
+    pub fn install_verbatim_from_caches<R: Read>(
+        root: &str,
+        store: &Path,
+        caches: &mut [CacheSource<'_, R>],
+    ) -> Result<Option<Vec<Installed>>, Error> {
+        Self::install_with(&[root], store, caches, true)
+    }
+
+    fn install_with<R: Read>(
+        roots: &[&str],
+        store: &Path,
+        caches: &mut [CacheSource<'_, R>],
+        verbatim: bool,
+    ) -> Result<Option<Vec<Installed>>, Error> {
         // Anchor before any callback can change the working directory. Trim
         // trailing slashes and /. without resolving the final symlink.
         let store =
@@ -120,29 +168,48 @@ impl Client {
                 path: store.display().to_string(),
                 source,
             })?;
-        let objects = self.resolve(root, &mut fetch)?;
-        private_dir(&store).map_err(|source| Error::Store {
+        let Some(objects) = resolve_caches(roots, caches)? else {
+            return Ok(None);
+        };
+        // Cover stage cleanup, publication and warm verification. Concurrent
+        // installers share this lock. Only a GC snapshot needs exclusivity.
+        let _activity = private_dir(&store).map_err(|source| Error::Store {
+            path: store.display().to_string(),
+            source,
+        })?;
+        let missing = crate::gc::preflight(
+            &store,
+            objects
+                .iter()
+                .map(|record| &record.object.store_path[PREFIX.len()..]),
+        )
+        .map_err(|source| Error::Store {
             path: store.display().to_string(),
             source,
         })?;
         // Reverse breadth-first order can visit a shared dependency too late.
         // Walk references in postorder, skipping back edges. Absolute links
         // across a back edge fail closed even with a populated local cache.
-        let by_path: HashMap<_, _> = objects.iter().map(|o| (o.store_path.as_str(), o)).collect();
+        let by_path: HashMap<_, _> = objects
+            .iter()
+            .map(|record| (record.object.store_path.as_str(), record))
+            .collect();
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
-        let mut pending = vec![(&objects[0], false)];
-        while let Some((object, expanded)) = pending.pop() {
+        let mut pending: Vec<_> = objects.iter().rev().map(|record| (record, false)).collect();
+        while let Some((record, expanded)) = pending.pop() {
+            let object = &record.object;
             if !expanded {
                 if seen.insert(&object.store_path) {
-                    pending.push((object, true));
+                    pending.push((record, true));
                     for reference in &object.references {
                         pending.push((by_path[reference.as_str()], false));
                     }
                 }
                 continue;
             }
-            let path = store.join(&object.store_path[PREFIX.len()..]);
+            let name = &object.store_path[PREFIX.len()..];
+            let path = store.join(name);
             let links = nar::Links {
                 store: &store,
                 dependencies: object
@@ -153,20 +220,29 @@ impl Client {
                     .collect(),
                 verbatim,
             };
-            install_one(object, &path, &links, &mut fetch).map_err(|source| Error::Store {
+            let local = |source| Error::Store {
                 path: object.store_path.clone(),
                 source,
-            })?;
+            };
+            if let Publication::Reused =
+                install_one(object, &path, &links, &mut caches[record.cache_index].fetch)
+                    .map_err(local)?
+                && missing.contains(name)
+            {
+                // A concurrent writer won since preflight. Matching bytes
+                // alone cannot distinguish a case-folded path alias.
+                crate::gc::check_reuse(&store, name).map_err(local)?;
+            }
             verified.insert(object.store_path.as_str());
         }
         let installed = objects
             .into_iter()
-            .map(|object| Installed {
-                path: store.join(&object.store_path[PREFIX.len()..]),
-                object,
+            .map(|record| Installed {
+                path: store.join(&record.object.store_path[PREFIX.len()..]),
+                object: record.object,
             })
             .collect();
-        Ok(installed)
+        Ok(Some(installed))
     }
 }
 
@@ -174,29 +250,70 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
+fn create_private(path: &Path) -> io::Result<File> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    let meta = path.symlink_metadata()?;
+    open_private(path)
+}
+
+pub(crate) fn open_private(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = File::from(open(path, flags, Mode::empty())?);
+    let meta = dir.metadata()?;
     if !meta.is_dir()
         || meta.uid() != rustix::process::geteuid().as_raw()
         || meta.mode() & 0o077 != 0
     {
         return Err(invalid("expected a private, user-owned directory"));
     }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(random) = name
+    Ok(dir)
+}
+
+// Closing a descriptor alone leaves its lock live if a concurrent spawn
+// duplicated the open file description before exec. Unlock at the end of
+// each operation. Each holder opens its own independent description.
+pub(crate) struct StoreLock(pub(crate) File);
+
+impl StoreLock {
+    pub(crate) fn shared(file: File) -> io::Result<Self> {
+        file.lock_shared()?;
+        Ok(Self(file))
+    }
+
+    pub(crate) fn exclusive(file: File) -> io::Result<Self> {
+        file.lock()?;
+        Ok(Self(file))
+    }
+
+    pub(crate) fn try_exclusive(file: File) -> io::Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn is_stage_name(name: &std::ffi::OsStr) -> bool {
+    (34 - nar::FILE_SUFFIX_LEN..=244).contains(&name.len())
+        && name
             .as_encoded_bytes()
             .strip_prefix(STAGE_PREFIX.as_bytes())
-        else {
-            continue;
-        };
-        if (34 - nar::FILE_SUFFIX_LEN..=244).contains(&name.len())
-            && random.iter().all(u8::is_ascii_alphanumeric)
+            .is_some_and(|random| random.iter().all(u8::is_ascii_alphanumeric))
+}
+
+fn private_dir(path: &Path) -> io::Result<StoreLock> {
+    let activity = StoreLock::shared(create_private(path)?)?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if is_stage_name(&entry.file_name())
             && let Some(_lock) = try_lock_stage(&entry.path())?
         {
             let stage = entry.path();
@@ -204,7 +321,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
             fs::remove_dir_all(stage)?;
         }
     }
-    Ok(())
+    Ok(activity)
 }
 
 fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
@@ -275,12 +392,17 @@ impl Stage {
     }
 }
 
+enum Publication {
+    Reused,
+    Published,
+}
+
 fn install_one<R: Read>(
     object: &Object,
     path: &Path,
     links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
-) -> io::Result<()> {
+) -> io::Result<Publication> {
     install_archive(path, links, object.nar_size, &object.nar_hash, || {
         let store = links.store;
         let transfer = verified_file(
@@ -293,6 +415,11 @@ fn install_one<R: Read>(
             Compression::Zstd => {
                 let mut decoder = zstd::Decoder::new(transfer)?;
                 decoder.window_log_max(26)?; // 64 MiB maximum decoder window.
+                verified_file(store, decoder, object.nar_size, &object.nar_hash)?
+            }
+            Compression::Xz => {
+                let decoder =
+                    lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
                 verified_file(store, decoder, object.nar_size, &object.nar_hash)?
             }
             Compression::None => {
@@ -312,21 +439,18 @@ fn install_archive<R: Read>(
     nar_size: u64,
     nar_hash: &str,
     open: impl FnOnce() -> io::Result<R>,
-) -> io::Result<()> {
-    let verify = |tree: &Path| {
-        let mut hash = CheckedWriter::new(io::sink(), nar_size);
-        nar::encode(tree, &mut hash, links)?;
-        hash.finish(nar_hash)
-    };
+) -> io::Result<Publication> {
+    let basename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("invalid store name"))?;
+    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash);
     match path.symlink_metadata() {
-        Ok(_) => return verify(path),
+        Ok(_) => return verify(path).map(|()| Publication::Reused),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     let store_dir = File::open(links.store)?;
-    let basename = path
-        .file_name()
-        .ok_or_else(|| invalid("missing store name"))?;
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories)?;
     let published = directories
@@ -341,6 +465,7 @@ fn install_archive<R: Read>(
         // filesystems that normalize Unicode, before exposing the final path.
         .and_then(|()| verify(&tree))
         .and_then(|()| {
+            let _publication = crate::gc::lock_publication(links.store, basename)?;
             renameat_with(CWD, &tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
         });
     if let Err(error) = published {
@@ -350,7 +475,7 @@ fn install_archive<R: Read>(
         }
         if error.kind() == io::ErrorKind::AlreadyExists {
             // A concurrent installer won publication. Verify its tree too.
-            return verify(path);
+            return verify(path).map(|()| Publication::Reused);
         }
         return Err(error);
     }
@@ -361,7 +486,38 @@ fn install_archive<R: Read>(
         drop(stage);
     }
     fsync(&store_dir)?;
-    Ok(())
+    Ok(Publication::Published)
+}
+
+// The registry validates all paths and matches the exact installed name
+// before calling this. Reconstruct the normal installation layout.
+pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Result<()> {
+    let links = nar::Links {
+        store,
+        dependencies: object
+            .references
+            .iter()
+            .map(|p| &p[PREFIX.len()..])
+            .collect(),
+        verbatim: false,
+    };
+    verify_existing(
+        &store.join(&object.store_path[PREFIX.len()..]),
+        &links,
+        object.nar_size,
+        &object.nar_hash,
+    )
+}
+
+fn verify_existing(
+    path: &Path,
+    links: &nar::Links,
+    nar_size: u64,
+    nar_hash: &str,
+) -> io::Result<()> {
+    let mut hash = CheckedWriter::new(io::sink(), nar_size);
+    nar::encode(path, &mut hash, links)?;
+    hash.finish(nar_hash)
 }
 
 // Spool bounded inputs to anonymous files so neither compressed bytes nor a

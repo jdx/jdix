@@ -9,6 +9,14 @@ There are two build modes:
 
 Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. `BuildGraph` realizes [fixed-output derivations](#fixed-output-derivations) natively, without running their builders. Otherwise both modes reject dynamic inputs, fixed-output or content-addressed builds, the reference constraints of ordinary derivations such as `allowedReferences`, and custom sandbox policies. Store-path builds support several outputs and structured attributes (`__structuredAttrs`), including their `outputChecks`. Pre-relocated builds reject both. Store-path builds are Linux only: on macOS, `StorePlan::from_runtime` and `BuildGraph::from_json` return `BuildError::Unsupported`, so use `RelocatedBuildGraph` there. There is no seccomp filter yet.
 
+## Stream an explicit development command on Linux
+
+After staging verified inputs with `dev_shell_inputs` and creating a `DevShellPlan`, use `plan.status_trusted(&["cc", "--version"])` to inherit standard input, output and error. The command gets a private `/build` and no checkout. The existing `run_trusted` captures output with null stdin.
+
+To read a trusted project, pass its absolute root and a relative working directory to `plan.status_trusted_in(&["jq", ".version", "package.json"], checkout, Path::new("frontend"))`. This runs in `/workspace/frontend` after stdenv setup. Use `Path::new(".")` for the checkout root. The entire checkout is available read-only, including untracked files and Git metadata. Only expose a tree whose contents and sockets you trust the command and setup to access. Keep the tree stable throughout execution.
+
+Checkout access requires Linux `openat2` and Bubblewrap `--ro-bind-fd`. Symlink traversal and parent components in the supplied paths are rejected. Neither streaming method allocates a terminal or automatically evaluates the flake's `shellHook`. Check the returned status for sandbox, setup and command failures.
+
 ## Build with original store paths on Linux
 
 Describe the inputs with `StoreInputs`:
@@ -42,6 +50,8 @@ The builder runs in new namespaces with no network. It sees:
 No host directories, host shell or system Nix are mounted. After a successful build the executor removes `/build`, checks that the builder wrote nothing else into `/nix/store`, and moves each output to `<build directory>/<hash>-<name>`. Every declared output must exist. Like Nix, it makes regular files read-only, executable exactly when the owner could execute them (modes 0444 and 0555). It then serializes each output as a NAR on its own and scans it for the hash parts of the mounted closure and of every output of the derivation, as Nix does. These are that output's references, so `dev` can refer to `out`. A complete `/nix/store/<hash>-<name>` reference must name a mounted object or an output exactly. Any other reference, a special file, a non-canonical file mode or a link outside the outputs and the closure fails the build. Links may point into the closure absolutely, or relatively with exactly enough `..` components to reach the store, as relocation accepts. Like Nix, outputs that refer to each other in a cycle, such as `out` to `dev` and `dev` to `out`, fail with `BuildError::OutputCycle`. A self-reference is fine. The result maps each output name to a `StoreOutput`, which holds the output as a `LocalObject` with its NAR hash and references, and its runtime closure: the output first, then every object reachable from its references, including other outputs of the same build.
 
 `StoreOutput::relocate(output, prefix)` passes that runtime closure to `mise_pkg_relocate::relocate_trees`, with the same rules as cached installs. The first object in the report is the build output. Inputs and sibling outputs that the output does not reference, such as the builder script, are not copied.
+
+Ordinary Linux store-path builds support `passAsFile`. For example, nixpkgs' `runCommand` passes its script in `buildCommandPath`. The builder reads the script from a temporary file in `/build` and receives no `buildCommand` variable. The file name is derived from the attribute name's SHA-256, and output placeholders in the file resolve as they do in environment variables. Pre-relocated builds and development commands reject non-empty `passAsFile`.
 
 ### Structured attributes
 
@@ -323,6 +333,20 @@ if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
 ```
 
 `SubstitutionReceipt` supports Serde for storage between runs. Keep raw narinfos private, bound the serialized input size and supply the trusted selection and signing key independently. Replay verifies the signatures and rehashes the original trees before relocating again. Missing or damaged data stops the install. A receipt does not keep objects alive for garbage collection or cache the flake inputs needed to repeat evaluation.
+
+### Replay a development shell on Linux
+
+For a shell selected with `Installable::DevShell`, record its inputs once. Later, supply the same authenticated snapshot, evaluated closure and trusted cache client.
+
+```rust,ignore
+let (plan, receipt) = root.dev_shell_recorded(&closure, &client, &store, fetch)?;
+let bytes = serde_json::to_vec(&receipt)?;
+// In a later process, after limiting the size of the private receipt file
+let saved: DevShellReceipt = serde_json::from_slice(&bytes)?;
+let plan = saved.replay(&root, &closure, &client, &store)?;
+```
+
+Replay checks the selected `.drv`, verifies cache signatures and rehashes installed inputs offline. The snapshot and evaluator provide the local source archives, including filtered paths. Keep objects immutable and protected from collection while using the plan. Neither operation runs setup or evaluates `shellHook`.
 
 ## Build a self-contained locked flake on Linux or macOS
 

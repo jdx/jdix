@@ -16,6 +16,8 @@ mod develop;
 mod receipt;
 #[cfg(target_os = "linux")]
 pub use develop::dev_shell_inputs;
+#[cfg(target_os = "linux")]
+pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
 
 const STORE: &str = "/nix/store/";
@@ -623,7 +625,14 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
             )));
         }
         self.install(&shell_object)?;
+        self.install_sources(required_sources, sources)
+    }
 
+    fn install_sources(
+        &mut self,
+        required_sources: BTreeSet<String>,
+        sources: &BTreeMap<String, &[u8]>,
+    ) -> Result<BTreeSet<String>, BuildError> {
         // Finish every signed cache lookup first. A local source must never
         // satisfy a probe for /bin/sh, a derivation output or a cache reference.
         let mut local_sources = BTreeSet::new();
@@ -671,10 +680,13 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         if self.objects.contains_key(path) {
             return Ok(());
         }
-        let transport = &mut self.transport;
+        self.install_many(&[path])
+    }
+
+    fn install_many(&mut self, paths: &[&str]) -> Result<(), BuildError> {
         let installed = self
             .client
-            .install_verbatim(path, self.store, |key| transport.get(key))?;
+            .install_verbatim_many(paths, self.store, |key| self.transport.get(key))?;
         for entry in installed {
             let object = LocalObject {
                 store_path: entry.object.store_path.clone(),

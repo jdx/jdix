@@ -26,6 +26,7 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
         in {
           packages.SYSTEM.default = app {};
           packages.SYSTEM.both = app { root = self; };
+          devShells.SYSTEM.default = app { root = self; shellHook = "exit 42"; };
         };
     }"#
     .replace("SYSTEM", &system);
@@ -50,7 +51,11 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
     let mut cache = FakeCache::new();
     let bin = Node::Dir(vec![("sh", Node::File(b"not a program".to_vec(), true))]);
     cache.add(shell, Node::Dir(vec![("bin", bin)]), &[]);
-    cache.add(env["stdenv"].as_str().unwrap(), Node::Dir(vec![]), &[shell]);
+    cache.add(
+        env["stdenv"].as_str().unwrap(),
+        Node::Dir(vec![("setup", Node::File(b"exit 41".to_vec(), false))]),
+        &[shell],
+    );
     (snapshot, closure, cache)
 }
 
@@ -114,4 +119,82 @@ fn generated_bytes_are_reverified_without_cache_fallback() {
     assert!(matches!(plan, Err(BuildError::Invalid(m)) if m.contains(&path)));
     assert!(!cache.requested(&path));
     assert!(!dirs.store.join(super::base(&path)).exists());
+}
+
+#[test]
+fn shell_receipt_rechecks_signed_inputs_and_local_sources_offline() {
+    use mise_pkg_nix_build::{DevShellReceipt, Installable};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (snapshot, package, cache) = resolve("both");
+    let inputs = snapshot.fetch::<io::Empty>(|_| panic!()).unwrap();
+    let mut shell = snapshot
+        .installable_closure(
+            &inputs,
+            &format!("{}-linux", std::env::consts::ARCH),
+            Installable::DevShell(None),
+        )
+        .unwrap();
+    let dirs = Dirs::new();
+    let client = cache.client();
+    let (plan, receipt) = snapshot
+        .dev_shell_recorded(&shell, &client, &dirs.store, |key| cache.fetch(key))
+        .unwrap();
+    assert_eq!(plan.shell_hook(), Some("exit 42"));
+    let json = serde_json::to_value(receipt).unwrap();
+    assert_eq!(json["drv_path"], shell.drv_path);
+    assert_eq!(json["narinfos"].as_object().unwrap().len(), 2);
+    let receipt: DevShellReceipt = serde_json::from_value(json.clone()).unwrap();
+    let replay =
+        |r: &DevShellReceipt, c: &FlakeClosure| r.replay(&snapshot, c, &client, &dirs.store);
+    assert_eq!(
+        replay(&receipt, &shell).unwrap().shell_hook(),
+        Some("exit 42")
+    );
+    let env = &shell.derivations[&shell.drv_path].json["env"];
+    for key in ["root", "src"] {
+        let path = env[key].as_str().unwrap();
+        assert!(!cache.requested(path));
+        assert!(dirs.store.join(super::base(path)).exists());
+    }
+    assert!(
+        matches!(replay(&receipt, &package), Err(BuildError::Invalid(m)) if m.contains("selected development shell"))
+    );
+    assert!(
+        receipt
+            .replay(&snapshot, &shell, &client, &Dirs::new().store)
+            .is_err()
+    );
+    assert!(
+        receipt
+            .replay(&snapshot, &shell, &super::Client::default(), &dirs.store)
+            .is_err()
+    );
+    let stdenv = env["stdenv"].as_str().unwrap();
+    let key = super::narinfo_key(stdenv);
+    let mut missing = json.clone();
+    missing["narinfos"].as_object_mut().unwrap().remove(&key);
+    let mut extra = json.clone();
+    extra["narinfos"]["extra.narinfo"] = json["narinfos"][&key].clone();
+    let mut forged = json.clone();
+    forged["narinfos"][&key] = json["narinfos"][&key]
+        .as_str()
+        .unwrap()
+        .replace("Sig: test:", "Sig: forged:")
+        .into();
+    for bad in [missing, extra, forged] {
+        assert!(replay(&serde_json::from_value(bad).unwrap(), &shell).is_err());
+    }
+    let setup = dirs.store.join(super::base(stdenv)).join("setup");
+    let path = env["src"].as_str().unwrap();
+    shell.generated_sources.get_mut(path).unwrap().push(0);
+    assert!(matches!(replay(&receipt, &shell), Err(BuildError::Invalid(m)) if m.contains(path)));
+    shell.generated_sources.get_mut(path).unwrap().pop();
+    replay(&receipt, &shell).unwrap();
+
+    let mode = fs::metadata(&setup).unwrap().permissions();
+    fs::set_permissions(&setup, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&setup, b"exit 42").unwrap();
+    fs::set_permissions(&setup, mode).unwrap();
+    assert!(replay(&receipt, &shell).is_err());
 }

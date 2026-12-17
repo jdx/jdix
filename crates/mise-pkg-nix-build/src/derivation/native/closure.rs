@@ -116,6 +116,10 @@ fn output<'a>(drv: &'a ClosureDerivation, name: &str, key: &str) -> Result<&'a s
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod app;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use app::AppProgram;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod substitute;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

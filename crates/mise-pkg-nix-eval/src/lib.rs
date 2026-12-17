@@ -329,7 +329,9 @@ impl CompatibilityTarget {
     /// equality computes logical paths for ordinary input-addressed recipes
     /// and single fixed SHA-256 outputs.
     /// This includes named dependencies and structured attributes containing
-    /// integers, strings, booleans, nulls, sets and lists. Deep derivation
+    /// integers, strings, booleans, nulls, sets and lists. Structured metadata
+    /// may include user keys starting with `__`. Builder restrictions still
+    /// apply separately when planning local builds. Deep derivation
     /// dependencies are unsupported. Derivations and string
     /// interpolation use a path's copied store identity. Explicit `toString`
     /// keeps the original source path. Neither operation accesses the host
@@ -357,7 +359,7 @@ impl CompatibilityTarget {
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"` or `./patch- + version + ".diff"`. A suffix
     /// cannot rename the root of the verified archive.
-    /// `import`, `builtins.readFile`, `builtins.readDir` and
+    /// `import`, `builtins.readFile`, `builtins.readDir`, `builtins.readFileType` and
     /// `builtins.pathExists` accept archive paths. They also accept a string,
     /// or a set's `outPath`, made from the verified root's interpolation
     /// `"${./.}"` and an optional canonical suffix, such as
@@ -369,9 +371,14 @@ impl CompatibilityTarget {
     /// strings for the store, its parents or the archive fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
+    /// `readFileType` reports `regular`, `directory` or `symlink` for the final entry.
+    /// Missing entries and paths through symlink ancestors fail.
     /// `./dir/${name}` and `/${base}/${name}` can extend a verified path
     /// with plain strings. An absolute literal or string cannot supply a base,
     /// even if it spells a store path. Unused interpolations still parse.
+    /// Adding an exact verified archive name to the lexical filesystem root,
+    /// optionally with a leading `/.`, reconstructs a path for comparison only.
+    /// It grants no authority to import, read or copy archive entries.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete
     /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when

@@ -96,6 +96,18 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
 }
 
 #[test]
+fn development_commands_reject_pass_as_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["passAsFile"] =
+        json!("MESSAGE");
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(BuildError::Unsupported(key)) if key == "passAsFile"
+    ));
+}
+
+#[test]
 fn structured_shells_cannot_bypass_hook_and_startup_checks() {
     let temp = tempfile::tempdir().unwrap();
     let (mut closure, objects) = fixture(temp.path());
@@ -238,4 +250,153 @@ printf '%s\n' "$IN_NIX_SHELL" "$FROM_SETUP" "$HOME" "$PWD" "$out" "$#" "$@"
         .unwrap();
     assert_eq!(output.status.code(), Some(125));
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn rejects_ambiguous_or_escaping_checkout_paths_before_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (closure, objects) = fixture(temp.path());
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), "not a directory").unwrap();
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    std::os::unix::fs::symlink("..", root.join("outside")).unwrap();
+    for (checkout, cwd) in [
+        (Path::new("/"), "."),
+        (Path::new("relative"), "."),
+        (Path::new("/proc/self"), "."),
+        (&link, "."),
+        (&root, "outside"),
+        (&root, "../project"),
+        (&root, "/build"),
+        (&root, "missing"),
+        (&root, "file"),
+    ] {
+        assert!(
+            matches!(
+                plan.status_trusted_in(&["/bin/sh"], checkout, Path::new(cwd)),
+                Err(BuildError::Invalid(_))
+            ),
+            "{checkout:?} {cwd}"
+        );
+    }
+    assert!(matches!(
+        plan.status_trusted(&["-c"]),
+        Err(BuildError::Invalid(_))
+    ));
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn streams_checkout_command() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    // Run this test in a separate process so the parent controls all three
+    // descriptors. Require a line of stdout before sending any input.
+    if std::env::var_os("MISE_TEST_STREAM_CHILD").is_none() {
+        let mut child = Command::new("/usr/bin/timeout")
+            .arg("30")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "streams_checkout_command",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("MISE_TEST_STREAM_CHILD", "1")
+            .env(
+                "MISE_PKG_TEST_STATIC_SH",
+                std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.ends_with("ready\n") {
+            line.clear();
+            if stdout.read_line(&mut line).unwrap() == 0 {
+                panic!(
+                    "child exited before streaming: {:?}",
+                    child.wait_with_output().unwrap()
+                );
+            }
+        }
+        writeln!(child.stdin.take().unwrap(), "input value").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stderr,
+            b"input value:two words:$(exit 88):checkout data\ndevelopment checkout or working directory is inaccessible in the sandbox\n"
+        );
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let (closure, objects) = fixture(temp.path());
+    stage_bash(&objects[1]);
+    let root = temp.path().join("checkout");
+    let cwd = Path::new("sub dir/$(exit 99)");
+    fs::create_dir_all(root.join(cwd)).unwrap();
+    fs::write(root.join(cwd).join("message"), "checkout data").unwrap();
+    fs::write(root.join(".bashrc"), "exit 98").unwrap();
+    fs::write(
+        objects[0].path.join("setup"),
+        r#"
+[[ $PWD = /build ]]
+if read -r line; then exit 97; fi
+cd /
+set -- ignored
+"#,
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let status = plan
+        .status_trusted(&[
+            "/bin/sh",
+            "-ec",
+            "test ! -e /workspace; test \"$PWD\" = /build",
+        ])
+        .unwrap();
+    assert!(status.success());
+    let status = plan
+        .status_trusted_in(
+            &[
+                "/bin/sh",
+                "-ec",
+                r#"
+[[ $PWD = '/workspace/sub dir/$(exit 99)' ]]
+[[ $HOME = /build && ! -v shellHook && ! -v MISE_TEST_STREAM_CHILD ]]
+[[ ! -w . && ! -w /workspace && ! -w message ]]
+[[ $# = 3 && -z $3 ]]
+echo ready
+read -r line
+printf '%s:%s:%s:%s\n' "$line" "$1" "$2" "$(<message)" >&2
+exit 37
+"#,
+                "test",
+                "two words",
+                "$(exit 88)",
+                "",
+            ],
+            &root,
+            cwd,
+        )
+        .unwrap();
+    assert_eq!(status.code(), Some(37));
+
+    // O_PATH can open this directory, but the command must not run with
+    // an unreadable checkout. Test effective permissions inside Bubblewrap.
+    fs::set_permissions(root.join(cwd), fs::Permissions::from_mode(0o100)).unwrap();
+    let status = plan
+        .status_trusted_in(&["/bin/sh", "-c", "exit 0"], &root, cwd)
+        .unwrap();
+    fs::set_permissions(root.join(cwd), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(status.code(), Some(125));
 }

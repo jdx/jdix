@@ -123,6 +123,10 @@ pub struct ResolvedInstallable {
     /// Only present for [Installable::App]. An untrusted logical store path,
     /// with no guarantee that the file exists or is safe to run.
     pub program: Option<String>,
+    /// Untrusted cache suggestions in `nixConfig` across the locked flakes.
+    /// Only recognized setting names are reported, once each in sorted order.
+    /// The values are never applied. Callers may warn about the ignored names.
+    pub ignored_nix_config: Vec<&'static str>,
 }
 
 /// One derivation in a [FlakeClosure].
@@ -204,11 +208,20 @@ impl FlakeClosure {
 /// only `outPath` and `narHash`, like a `path:` flake without
 /// modification time. `import`, `builtins.readFile`, `pathExists` and
 /// `readDir` accept an input, its `outPath` or a string below it.
+/// `builtins.path` can also compute the store identity of a regular file
+/// from its exact logical path in a verified archive. Such plain strings
+/// support no filters, links, directory copies, reads or imports.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
-/// with larger shared budgets of 1,024 files, 2,048 lookup paths, 7 MiB
-/// of source, 688,128 tokens and 288 times the usual work budget across
-/// all trees on one scoped worker. Large closures
+/// with larger shared budgets of 1,408 files, 2,048 lookup paths, 8.25 MiB
+/// of source, 786,432 tokens and 384 times the usual work budget across
+/// all trees on one scoped worker. One imported
+/// module above 2 MiB may contain a flat set of static bindings, optionally
+/// behind function parameters. It has a separate allowance of 16 MiB and
+/// 2,097,152 tokens. Up to 32,768 fields, 8,192 tokens per field or header,
+/// 131,072 additional identifiers, 131,072 free variable references and
+/// 131,072 tokens across all forced fields are supported. Reading the file
+/// as text still spends the ordinary aggregate byte budget. Large closures
 /// can require over 1 GiB of memory. Bound concurrent calls independently.
 /// Unsupported built-ins and features fail
 /// with an error naming them, wrapped in [Error::At] with the position of
@@ -237,7 +250,8 @@ pub fn installable_closure(
     Ok(resolve_installable(lock, root, inputs, system, installable)?.closure)
 }
 
-/// Like [installable_closure], also report the program selected for an app.
+/// Like [installable_closure], also report ignored `nixConfig` settings
+/// and the program selected for an app.
 /// The program string must refer to a single known derivation output.
 /// For a package fallback, select `bin/<name>` under the primary output
 /// using `meta.mainProgram`, `pname` or the unversioned derivation name.
@@ -330,9 +344,9 @@ pub fn resolve_installable_at_with_git(
         sources.push(archive);
     }
     let limits = Limits::verified_closure();
-    let found = on_worker(&limits, || {
+    let (found, ignored_nix_config) = on_worker(&limits, || {
         let (bundle, expr) = Bundle::from_archives("null", &sources, &limits)?;
-        locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
+        let ignored = locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, _) = trees[label];
@@ -357,7 +371,7 @@ pub fn resolve_installable_at_with_git(
                 },
             );
         }
-        closure::evaluate(
+        let result = closure::evaluate(
             &bundle,
             &expr,
             &nodes,
@@ -365,7 +379,8 @@ pub fn resolve_installable_at_with_git(
             system,
             installable,
             &limits,
-        )
+        )?;
+        Ok((result, ignored))
     })?;
     let closure = FlakeClosure {
         attribute: found.attribute,
@@ -382,6 +397,7 @@ pub fn resolve_installable_at_with_git(
     Ok(ResolvedInstallable {
         closure,
         program: found.program,
+        ignored_nix_config,
     })
 }
 

@@ -3,25 +3,51 @@ use crate::{Error, Result};
 use std::collections::BTreeSet;
 
 // Check lexical scope before evaluation. Even a dead branch must bind its names.
-pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<()> {
+pub(crate) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<()> {
+    visit(expr, scopes, &mut |s| Err(Error::Undefined(s.into())))
+}
+
+#[cfg(feature = "verified-sources")]
+pub(super) fn free_names(expr: &Expr) -> Result<Vec<String>> {
+    let mut free = Vec::new();
+    visit(expr, &mut Vec::new(), &mut |s| {
+        free.push(s.into());
+        Ok(())
+    })?;
+    Ok(free)
+}
+
+fn visit<'a>(
+    expr: &'a Expr,
+    scopes: &mut Vec<BTreeSet<&'a str>>,
+    free: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<()> {
     match expr {
+        #[cfg(feature = "verified-sources")]
+        Expr::Compact(part) => {
+            for name in &part.free {
+                if !scopes.iter().rev().any(|s| s.contains(name.as_str())) {
+                    free(name)?;
+                }
+            }
+        }
         Expr::Var(name, _) => {
             if !scopes.iter().rev().any(|s| s.contains(name.as_str())) {
-                return Err(Error::Undefined(name.clone()));
+                free(name)?;
             }
         }
         // Any free variable in the body may resolve dynamically. The source
         // itself is checked in the enclosing environment.
-        Expr::With(source, _) => validate(source, scopes)?,
-        Expr::Not(value) => validate(value, scopes)?,
+        Expr::With(source, _) => visit(source, scopes, free)?,
+        Expr::Not(value) => visit(value, scopes, free)?,
         Expr::Assert(left, right) | Expr::Compare { left, right, .. } => {
-            validate(left, scopes)?;
-            validate(right, scopes)?;
+            visit(left, scopes, free)?;
+            visit(right, scopes, free)?;
         }
         Expr::Let(fields, _) | Expr::Set { fields, .. } => {
             for (field, _) in fields.named.values() {
                 if let Binding::Outer(var) = field {
-                    validate(var, scopes)?;
+                    visit(var, scopes, free)?;
                 }
             }
             let recursive = !matches!(
@@ -35,19 +61,19 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
                 scopes.push(fields.named.keys().map(String::as_str).collect());
             }
             for source in &fields.sources {
-                validate(source, scopes)?;
+                visit(source, scopes, free)?;
             }
             for (field, _) in fields.named.values() {
                 if let Binding::Value(value) = field {
-                    validate(value, scopes)?;
+                    visit(value, scopes, free)?;
                 }
             }
             for (key, value, _) in &fields.dynamic {
-                validate(key, scopes)?;
-                validate(value, scopes)?;
+                visit(key, scopes, free)?;
+                visit(value, scopes, free)?;
             }
             if let Expr::Let(_, body) = expr {
-                validate(body, scopes)?;
+                visit(body, scopes, free)?;
             }
             if recursive {
                 scopes.pop();
@@ -64,17 +90,17 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
             });
             if let Param::Fields { names, .. } = param {
                 for default in names.values().filter_map(|(expr, _)| expr.as_ref()) {
-                    validate(default, scopes)?;
+                    visit(default, scopes, free)?;
                 }
             }
-            validate(body, scopes)?;
+            visit(body, scopes, free)?;
             scopes.pop();
         }
         Expr::HasAttr(set, paths) => {
-            validate(set, scopes)?;
+            visit(set, scopes, free)?;
             for name in paths.iter().flatten() {
                 if let Name::Dynamic(key) = name {
-                    validate(key, scopes)?;
+                    visit(key, scopes, free)?;
                 }
             }
         }
@@ -83,14 +109,14 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
             path,
             fallback,
         } => {
-            validate(set, scopes)?;
+            visit(set, scopes, free)?;
             for name in path {
                 if let Name::Dynamic(key) = name {
-                    validate(key, scopes)?;
+                    visit(key, scopes, free)?;
                 }
             }
             if let Some(default) = fallback {
-                validate(default, scopes)?;
+                visit(default, scopes, free)?;
             }
         }
         Expr::Call(_, terms)
@@ -103,22 +129,22 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
         | Expr::InterpolatedPath(terms)
         | Expr::Interpolate(terms) => {
             if let Expr::Call(func, _) = expr {
-                validate(func, scopes)?;
+                visit(func, scopes, free)?;
             }
             for term in terms {
-                validate(term, scopes)?;
+                visit(term, scopes, free)?;
             }
         }
         Expr::Arithmetic(first, rest) => {
-            validate(first, scopes)?;
+            visit(first, scopes, free)?;
             for (_, term) in rest {
-                validate(term, scopes)?;
+                visit(term, scopes, free)?;
             }
         }
         Expr::If(test, yes, no) => {
-            validate(test, scopes)?;
-            validate(yes, scopes)?;
-            validate(no, scopes)?;
+            visit(test, scopes, free)?;
+            visit(yes, scopes, free)?;
+            visit(no, scopes, free)?;
         }
         Expr::CurrentPosition(_)
         | Expr::Int(_)

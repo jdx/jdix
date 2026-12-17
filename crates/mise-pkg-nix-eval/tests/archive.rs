@@ -166,6 +166,23 @@ fn only_demanded_files_share_the_expression_budget() {
 }
 
 #[test]
+fn symlink_and_canonical_imports_share_the_last_available_slot() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    // One slot for the expression and 126 distinct files leave one free.
+    let imports = (0..126)
+        .map(|i| format!("(import ./f{i:03}) "))
+        .collect::<String>();
+    for (first, second) in [("big", "alias"), ("alias", "big")] {
+        let expr = format!("[ {imports} (import ./{first}) (import ./{second}) ]");
+        assert_eq!(
+            Nix2_36.evaluate_archive(&expr, &source),
+            Ok(Value::List(vec![Value::Int(1); 128]))
+        );
+    }
+}
+
+#[test]
 fn symlink_target_is_an_archive_name_not_a_path_literal() {
     let mut nar = Vec::new();
     tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);

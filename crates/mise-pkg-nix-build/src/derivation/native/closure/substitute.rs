@@ -4,7 +4,7 @@ use crate::{BuildError, ClosurePlan};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_relocate::{Report, StoreObject, relocate};
-use mise_pkg_store::Client;
+use mise_pkg_store::{CacheSource, Client};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -36,6 +36,29 @@ impl ClosurePlan {
         prefix: &Path,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Option<Report>, BuildError> {
+        Self::substitute_from_caches(
+            closure,
+            name,
+            store,
+            destination,
+            prefix,
+            &mut [CacheSource::new(client, &mut fetch)],
+        )
+    }
+
+    /// Like [Self::substitute], using explicitly trusted cache sources in order.
+    /// Only a definite narinfo miss advances to the next cache. The archive
+    /// for each authenticated narinfo stays on that cache's transport.
+    /// A conflict with an existing store object fails verification. Use a
+    /// separate private verbatim store to substitute the conflicting object.
+    pub fn substitute_from_caches<R: Read>(
+        closure: &FlakeClosure,
+        name: &str,
+        store: &Path,
+        destination: &Path,
+        prefix: &Path,
+        caches: &mut [CacheSource<'_, R>],
+    ) -> Result<Option<Report>, BuildError> {
         let drv = closure
             .drv_path
             .strip_prefix(STORE)
@@ -59,24 +82,8 @@ impl ClosurePlan {
             }
         }
 
-        // The store reports both opening and reading a narinfo as Fetch.
-        // Only the transport itself can establish that the root is absent.
-        // The client's first request is always for the root narinfo.
-        let mut root_missing = None;
-        let installed = client.install_verbatim(&path, store, |key| {
-            let response = fetch(key);
-            root_missing.get_or_insert_with(|| {
-                response
-                    .as_ref()
-                    .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-            });
-            response
-        });
-        let installed = match installed {
-            Err(mise_pkg_store::Error::Fetch { .. }) if root_missing == Some(true) => {
-                return Ok(None);
-            }
-            other => other?,
+        let Some(installed) = Client::install_verbatim_from_caches(&path, store, caches)? else {
+            return Ok(None);
         };
         let objects = installed
             .into_iter()
