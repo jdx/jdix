@@ -151,11 +151,7 @@ impl<'a> Eval<'a> {
         self.charge(384 + root.len() + 2 * child.len())?;
         let child = std::str::from_utf8(child)
             .map_err(|_| Error::Unsupported("non-UTF-8 path filter entry"))?;
-        let kind = match entry {
-            Entry::Directory => "directory",
-            Entry::Regular { .. } => "regular",
-            Entry::Symlink { .. } => "symlink",
-        };
+        let kind = super::directory::entry_kind(entry);
         let path = self.push(Thunk::Done(Head::String(format!("{root}/{child}").into())));
         let kind = self.push(Thunk::Done(Head::String(kind.into())));
         let step = self.apply(filter.clone(), path, depth + 1)?;

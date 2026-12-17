@@ -359,7 +359,7 @@ impl CompatibilityTarget {
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"` or `./patch- + version + ".diff"`. A suffix
     /// cannot rename the root of the verified archive.
-    /// `import`, `builtins.readFile`, `builtins.readDir` and
+    /// `import`, `builtins.readFile`, `builtins.readDir`, `builtins.readFileType` and
     /// `builtins.pathExists` accept archive paths. They also accept a string,
     /// or a set's `outPath`, made from the verified root's interpolation
     /// `"${./.}"` and an optional canonical suffix, such as
@@ -371,6 +371,8 @@ impl CompatibilityTarget {
     /// strings for the store, its parents or the archive fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
+    /// `readFileType` reports `regular`, `directory` or `symlink` for the final entry.
+    /// Missing entries and paths through symlink ancestors fail.
     /// `./dir/${name}` and `/${base}/${name}` can extend a verified path
     /// with plain strings. An absolute literal or string cannot supply a base,
     /// even if it spells a store path. Unused interpolations still parse.

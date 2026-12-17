@@ -6,6 +6,14 @@ use mise_pkg_store::source::{Entry, LargeSource};
 use std::io::ErrorKind;
 use std::rc::Rc;
 
+pub(super) fn entry_kind(entry: &Entry<'_>) -> &'static str {
+    match entry {
+        Entry::Directory => "directory",
+        Entry::Regular { .. } => "regular",
+        Entry::Symlink { .. } => "symlink",
+    }
+}
+
 impl<'a> Eval<'a> {
     /// True when paths resolve inside verified archives.
     pub(in crate::eval) fn archive_mode(&self) -> bool {
@@ -103,20 +111,27 @@ impl<'a> Eval<'a> {
         self.charge(128 + literal.target_len())?;
         let (tree, path) = literal.target();
         let (source, _) = self.archive(tree)?;
-        // pathExists checks the final directory entry, including a dangling
-        // symlink. readDir follows only confined links to the directory.
-        let listing = matches!(op, Primitive::ReadDir);
-        let resolved = source.resolve_metered(&path, listing, |bytes| {
+        // Only readDir follows the final link. pathExists and readFileType
+        // inspect the entry itself, including a dangling symlink.
+        let exists = matches!(op, Primitive::PathExists);
+        let resolved = source.resolve_metered(&path, matches!(op, Primitive::ReadDir), |bytes| {
             self.charge(32 + bytes)
                 .map_err(|_| ErrorKind::QuotaExceeded.into())
         });
         let dir = match resolved {
-            Ok(_) if !listing => return Ok(Head::Bool(true)),
+            Ok(_) if exists => return Ok(Head::Bool(true)),
+            Ok((name, entry)) if matches!(op, Primitive::ReadFileType) => {
+                // Nix 2.36 rejects symlink ancestors in this query.
+                if name != path {
+                    return Err(Error::InvalidSourcePath);
+                }
+                return Ok(Head::String(entry_kind(entry).into()));
+            }
             Ok((name, Entry::Directory)) => name,
             Ok(_) => return Err(Error::Type("directory for readDir")),
             Err(err) => {
                 return match err.kind() {
-                    ErrorKind::NotFound | ErrorKind::NotADirectory if !listing => {
+                    ErrorKind::NotFound | ErrorKind::NotADirectory if exists => {
                         Ok(Head::Bool(false))
                     }
                     ErrorKind::NotFound => Err(Error::MissingSource(path)),
@@ -136,11 +151,7 @@ impl<'a> Eval<'a> {
             self.charge(192 + dir.len() + 2 * name.len())?;
             let key = std::str::from_utf8(name)
                 .map_err(|_| Error::Unsupported("non-UTF-8 directory entry"))?;
-            let kind = match child {
-                Entry::Directory => "directory",
-                Entry::Regular { .. } => "regular",
-                Entry::Symlink { .. } => "symlink",
-            };
+            let kind = entry_kind(child);
             // The store supplies unique names in byte order.
             let id = self.push(Thunk::Done(Head::String(kind.into())));
             fields.push((key.into(), id));

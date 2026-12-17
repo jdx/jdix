@@ -362,6 +362,7 @@ impl<'a> Eval<'a> {
             );
             for (name, op) in [
                 ("__path", Primitive::Path),
+                ("__readFileType", Primitive::ReadFileType),
                 ("__filterSource", Primitive::FilterSource(None)),
                 ("__getContext", Primitive::GetContext),
                 ("__hasContext", Primitive::HasContext),
