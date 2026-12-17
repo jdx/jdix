@@ -13,6 +13,13 @@ use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+pub(super) struct Call<'a> {
+    tree: TreeId,
+    path: String,
+    inputs: Rc<Fields<'a>>,
+    overlay: Fields<'a>,
+}
+
 /// Source metadata that Nix exposes on a locked input besides `outPath`.
 pub(crate) enum Meta {
     Bool(bool),
@@ -172,12 +179,12 @@ impl<'a> Eval<'a> {
         } else {
             format!("{}/flake.nix", node.dir)
         };
-        Ok(Thunk::LockedFlake {
+        Ok(Thunk::LockedFlake(Rc::new(Call {
             tree: node.tree,
-            path: path.into(),
+            path,
             inputs,
-            overlay: Rc::new(overlay.into_iter().collect()),
-        })
+            overlay: overlay.into_iter().collect(),
+        })))
     }
 
     // The node's thunk is Busy while the outputs function runs. Its fields
@@ -185,19 +192,17 @@ impl<'a> Eval<'a> {
     pub(super) fn apply_locked_flake(
         &mut self,
         this: Id,
-        (tree, path): (TreeId, &str),
-        inputs: &Fields<'a>,
-        overlay: &Fields<'a>,
+        call: &Call<'a>,
         depth: usize,
     ) -> Result<Head<'a>> {
         if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
-        self.charge(256 + 128 * (inputs.len() + overlay.len()))?;
-        let entry = self.module(tree, path)?;
+        self.charge(256 + 128 * (call.inputs.len() + call.overlay.len()))?;
+        let entry = self.module(call.tree, &call.path)?;
         let module = self.force(entry, depth + 1)?;
         let outputs = self.select(module, "outputs", depth + 1)?;
-        let mut args = inputs.to_vec();
+        let mut args = call.inputs.to_vec();
         let at = args.partition_point(|(key, _)| key.as_ref() < "self");
         if args.get(at).is_some_and(|(key, _)| key == "self") {
             return Err(Error::Duplicate("self".into()));
@@ -210,7 +215,7 @@ impl<'a> Eval<'a> {
         self.charge(128 * fields.len())?;
         let outputs = self.push(Thunk::Done(Head::Set(fields.clone())));
         let mut merged: BTreeMap<FieldName<'a>, Id> = fields.iter().cloned().collect();
-        merged.extend(overlay.iter().cloned());
+        merged.extend(call.overlay.iter().cloned());
         merged.insert(FieldName::from("outputs"), outputs);
         Ok(Head::Set(Rc::new(merged.into_iter().collect())))
     }
