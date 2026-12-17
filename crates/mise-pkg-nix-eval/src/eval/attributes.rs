@@ -177,6 +177,8 @@ impl<'a> Eval<'a> {
                 #[cfg(feature = "verified-sources")]
                 "path" if self.archive_mode() => Primitive::Path,
                 #[cfg(feature = "verified-sources")]
+                "filterSource" if self.archive_mode() => Primitive::FilterSource(None),
+                #[cfg(feature = "verified-sources")]
                 "pathExists" if self.archive_mode() => Primitive::PathExists,
                 #[cfg(feature = "verified-sources")]
                 "warn" if self.archive_mode() => Primitive::Warn(None),

@@ -622,3 +622,29 @@ fn unsupported_features_name_the_builtin_and_position() {
         "{message}"
     );
 }
+
+#[test]
+fn filter_source_captures_the_named_nar_with_executable_metadata() {
+    let flake = r#"{
+      outputs = { self }: { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = builtins.filterSource (p: t: builtins.baseNameOf p == "keep") ./data;
+      }; };
+    }"#;
+    let root = nar_from_files([
+        ("flake.nix", flake.as_bytes(), false),
+        ("data/keep", b"one", true),
+        ("data/drop", b"two", false),
+    ])
+    .unwrap();
+    let verified = LargeSource::verify(&root, &nar_hash(&root)).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    // Independently evaluated with Nix 2.36.
+    let path = "/nix/store/j78p613av05f1g4s86xq1820za66h3ir-data";
+    let nar = nar_from_files([("keep", b"one".as_slice(), true)]).unwrap();
+    assert_eq!(result.sources, [path.to_owned()].into());
+    assert_eq!(result.generated_sources, [(path.to_owned(), nar)].into());
+}

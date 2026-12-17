@@ -347,7 +347,9 @@ impl CompatibilityTarget {
     /// `builtins.path` computes a recursive source identity for an archive
     /// path, optionally with a new name or a predicate over child paths and
     /// types. Hash assertions and flat copies are unsupported. Its result
-    /// cannot be used to open a file.
+    /// cannot be used to open a file. `builtins.filterSource predicate path`
+    /// uses the same archive filter and takes its name from the input path,
+    /// including the store hash when filtering a whole archive.
     /// Direct `import <nix/fetchurl.nix>` uses a native metadata helper for
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
