@@ -122,6 +122,7 @@ impl<'a> Eval<'a> {
                 "head" => Primitive::Head,
                 "tail" => Primitive::Tail,
                 "length" => Primitive::Length,
+                "elem" => Primitive::Elem(None),
                 "elemAt" => Primitive::ElemAt(None),
                 "map" => Primitive::Map(None),
                 "genList" => Primitive::GenList(None),

@@ -107,3 +107,34 @@ fn set_equality_visits_ordinary_identifiers_in_first_use_order() {
         Err(Error::Throw("early".into()))
     );
 }
+
+#[test]
+fn elem_uses_nested_equality_and_stops_at_the_first_match() {
+    for expr in [
+        r#"builtins.elem "x86_64-linux" [ "aarch64-linux" "x86_64-linux" (throw "later") ]"#,
+        r#"let f = x: x; in builtins.elem f [ f ]"#,
+        r#"let x = { a = throw "unused"; }; in builtins.elem x [ x ]"#,
+        r#"__elem [ 1 ] [ [] [ (builtins.fromJSON "1.0") ] ]"#,
+        r#"builtins.isFunction (builtins.elem (throw "lazy"))"#,
+        r#"! (builtins.elem (throw "unused") [])"#,
+        r#"! (builtins.elem (x: x) [ (x: x) ])"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    for expr in [
+        r#"builtins.elem (throw "unused") (throw "first")"#,
+        r#"builtins.elem (throw "first") [ (throw "unused") ]"#,
+        r#"let x = throw "first"; in builtins.elem x [x]"#,
+    ] {
+        assert_eq!(evaluate(expr), Err(Error::Throw("first".into())), "{expr}");
+    }
+}
+
+#[test]
+fn elem_charges_repeated_comparisons_of_shared_strings() {
+    let expr = format!(
+        r#"let x = "{}"; in builtins.elem (x + "b") (builtins.genList (_: x) 1024)"#,
+        "a".repeat(8192)
+    );
+    assert_eq!(evaluate(&expr), Err(Error::Limit));
+}

@@ -25,6 +25,7 @@ pub(super) enum Primitive {
     Head,
     Tail,
     Length,
+    Elem(Option<Id>),
     ElemAt(Option<Id>),
     Map(Option<Id>),
     GenList(Option<Id>),
@@ -278,6 +279,8 @@ impl<'a> Eval<'a> {
                 };
                 Ok(Head::Int(items.len() as i64))
             }
+            Primitive::Elem(None) => Ok(Head::Primitive(Primitive::Elem(Some(arg)))),
+            Primitive::Elem(Some(key)) => self.elem(key, arg, depth),
             Primitive::ElemAt(None) => Ok(Head::Primitive(Primitive::ElemAt(Some(arg)))),
             Primitive::ElemAt(Some(list)) => {
                 let Head::List(items) = self.force(list, depth)? else {

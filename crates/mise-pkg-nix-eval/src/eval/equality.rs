@@ -2,6 +2,20 @@ use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH};
 use crate::{Error, Result};
 
 impl<'a> Eval<'a> {
+    pub(super) fn elem(&mut self, key: Id, list: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::List(items) = self.force(list, depth)? else {
+            return Err(Error::Type("list argument to elem"));
+        };
+        // Like nested list equality, membership observes shared thunk
+        // identity. An empty list never demands the key.
+        for &item in items.iter() {
+            if self.equal_item(key, item, depth + 1)? {
+                return Ok(Head::Bool(true));
+            }
+        }
+        Ok(Head::Bool(false))
+    }
+
     fn equal_item(&mut self, left: Id, right: Id, depth: usize) -> Result<bool> {
         self.charge(32)?;
         let lhs = self.force(left, depth)?;
