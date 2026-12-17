@@ -37,7 +37,8 @@
 //! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
 //! `builtins.match` and `__match` match a whole string using ASCII literal
-//! bytes, escaped metacharacters, single-byte dots and greedy `*`, `+`, `?`
+//! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
+//! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
 //! on individual atoms. Captures cannot be nested or repeated. Patterns
 //! are limited to 1024 bytes and the matching table shares the work budget.
 //!
