@@ -380,6 +380,64 @@ fn recursive_hashes_cover_single_files_and_unpacked_archives() {
     );
 }
 
+#[test]
+fn unpacked_names_keep_their_raw_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = scratch();
+    let name: &[u8] = b"caf\xe9";
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, kind, body) in [
+        (b"top/".to_vec(), tar::EntryType::Directory, &b""[..]),
+        (
+            [b"top/".as_slice(), name].concat(),
+            tar::EntryType::Regular,
+            b"x",
+        ),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(body.len() as u64);
+        let path = std::ffi::OsStr::from_bytes(&path);
+        builder.append_data(&mut header, path, body).unwrap();
+    }
+    let archive = builder.into_inner().unwrap();
+    let tree = nar(&[
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        name,
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"x",
+        b")",
+        b")",
+        b")",
+    ]);
+    let mut doc: Value = serde_json::from_str(GITHUB).unwrap();
+    pin(&mut doc, GITHUB_DRV, FixedHash::Nar(sha256(&tree)));
+    let server = Server::new(&[(
+        "https://github.com/jqlang/jq/archive/jq-1.7.1.tar.gz",
+        &archive,
+    )]);
+    let output = plan(&doc, GITHUB_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap();
+    let file = output.object.path.join(std::ffi::OsStr::from_bytes(name));
+    assert_eq!(fs::read(file).unwrap(), b"x");
+    assert_eq!(output.object.nar_hash, nix32(&sha256(&tree)));
+}
+
 /// `jq-1.7.1/{README, bin/run, link -> README}` as GitHub would serve it.
 fn tarball() -> Vec<u8> {
     let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(

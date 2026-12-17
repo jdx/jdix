@@ -445,8 +445,12 @@ impl Fixed {
                     nar_bytes: LargeSource::MAX_NAR,
                     ..TarballLimits::default()
                 };
-                // Archive overhead: headers, padding and incompressible data.
-                let max = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
+                // The decoder's own budget: contents, plus up to 4 KiB of
+                // headers, extension records and padding per entry. A plain
+                // tar of small files can be several times its NAR. Allow
+                // 1/64 more and 1 MiB for incompressible blocks.
+                let decoded = limits.nar_bytes + limits.entries * (4 << 10) + (64 << 10);
+                let max = decoded + decoded / 64 + (1 << 20);
                 let mut archive = Vec::new();
                 body.take(max as u64 + 1).read_to_end(&mut archive)?;
                 if archive.len() > max {
@@ -524,42 +528,43 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 
 /// Write a verified tree below `root`. Names and link targets come from the
 /// archive and are used as raw bytes. Links are created, never followed.
+/// The index only holds canonical names, never `.`, `..` or an empty name.
 fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), BuildError> {
-    let unsupported = |_| Unsupported("non-UTF-8 name in an unpacked source".into());
-    fs::create_dir(root)?;
-    let mut pending = vec![(String::new(), root.to_owned())];
-    while let Some((relative, host)) = pending.pop() {
-        for (name, entry) in tree.read_dir(&relative)? {
-            let name = std::str::from_utf8(name).map_err(unsupported)?;
-            let path = host.join(name);
-            match entry {
-                mise_pkg_store::source::Entry::Directory => {
-                    fs::create_dir(&path)?;
-                    let child = if relative.is_empty() {
-                        name.to_owned()
-                    } else {
-                        format!("{relative}/{name}")
-                    };
-                    pending.push((child, path));
-                }
-                mise_pkg_store::source::Entry::Regular {
-                    contents,
-                    executable,
-                } => {
-                    fs::File::create_new(&path)?.write_all(contents)?;
-                    set_mode(&path, if *executable { 0o555 } else { 0o444 })?;
-                }
-                mise_pkg_store::source::Entry::Symlink { target } => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::ffi::OsStrExt;
-                        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), &path)?;
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = target;
-                        return Err(Unsupported("symlinks in an unpacked source".into()));
-                    }
+    use mise_pkg_store::source::Entry;
+    #[cfg(unix)]
+    fn os(bytes: &[u8]) -> Result<&std::ffi::OsStr, BuildError> {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    fn os(bytes: &[u8]) -> Result<&std::ffi::OsStr, BuildError> {
+        std::str::from_utf8(bytes)
+            .map(std::ffi::OsStr::new)
+            .map_err(|_| Unsupported("non-UTF-8 name in an unpacked source".into()))
+    }
+    // Entries come in byte order, so every parent directory exists first.
+    for (relative, entry) in tree.entries() {
+        let path = if relative.is_empty() {
+            root.to_owned()
+        } else {
+            root.join(os(relative)?)
+        };
+        match entry {
+            Entry::Directory => fs::create_dir(&path)?,
+            Entry::Regular {
+                contents,
+                executable,
+            } => {
+                fs::File::create_new(&path)?.write_all(contents)?;
+                set_mode(&path, if *executable { 0o555 } else { 0o444 })?;
+            }
+            Entry::Symlink { target } => {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(os(target)?, &path)?;
+                #[cfg(not(unix))]
+                {
+                    let _ = target;
+                    return Err(Unsupported("symlinks in an unpacked source".into()));
                 }
             }
         }
