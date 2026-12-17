@@ -258,6 +258,13 @@ impl CompatibilityTarget {
     /// so this operation also returns [Error::Unsupported].
     /// `placeholder` and `builtins.placeholder` return a deferred output
     /// token as plain text. This grants no access to a store or host path.
+    /// `hasContext` and `getContext` inspect dependencies carried by a string.
+    /// `appendContext` accepts only the complete verified archive's logical
+    /// store identity with a path flag. This grants no file or import access.
+    /// Interpolation, addition and `toString` retain dependencies. Explicit
+    /// `unsafeDiscardStringContext` removes them. Public [Value] strings
+    /// contain only the rendered text. Unsupported consumers reject strings
+    /// with dependencies instead of treating them as plain text.
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"`.
     /// Only archive path values grant access to `import`, `builtins.readFile`,

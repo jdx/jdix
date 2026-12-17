@@ -1,3 +1,4 @@
+use super::context::{Context, contextual};
 use super::{Eval, Head, Id};
 use crate::{Error, Result};
 use std::rc::Rc;
@@ -25,11 +26,14 @@ impl<'a> Eval<'a> {
         self.charge(32 * from.len())?;
         let mut patterns = Vec::with_capacity(from.len());
         for (&pattern, &replacement) in from.iter().zip(to.iter()) {
-            patterns.push((self.replace_string(pattern, depth)?, replacement));
+            patterns.push((self.replace_string(pattern, depth, None)?, replacement));
         }
-        let text = self.replace_string(input, depth)?;
+        // Search patterns contribute no dependencies. The input and only
+        // replacements actually used in the result contribute their contexts.
+        let mut context = Context::new();
+        let text = self.replace_string(input, depth, Some(&mut context))?;
         if patterns.is_empty() {
-            return Ok(Head::String(text));
+            return Ok(contextual(text, context));
         }
 
         self.charge(text.len())?;
@@ -40,7 +44,7 @@ impl<'a> Eval<'a> {
                 // Meter even failed comparisons and long common prefixes.
                 self.charge(1 + pattern.len().min(rest.len()))?;
                 if let Some(tail) = rest.strip_prefix(pattern.as_bytes()) {
-                    let value = self.replace_string(*replacement, depth)?;
+                    let value = self.replace_string(*replacement, depth, Some(&mut context))?;
                     self.charge(value.len())?;
                     output.extend_from_slice(value.as_bytes());
                     if pattern.is_empty() {
@@ -62,13 +66,24 @@ impl<'a> Eval<'a> {
         // strings cannot represent arbitrary bytes. Never replace them lossily.
         let result = String::from_utf8(output)
             .map_err(|_| Error::Unsupported("non-UTF-8 replaceStrings result"))?;
-        Ok(Head::String(result.into()))
+        Ok(contextual(result.into(), context))
     }
 
-    fn replace_string(&mut self, id: Id, depth: usize) -> Result<Rc<str>> {
-        let Head::String(text) = self.force(id, depth)? else {
-            return Err(Error::Type("replaceStrings string argument"));
-        };
-        Ok(text)
+    fn replace_string(
+        &mut self,
+        id: Id,
+        depth: usize,
+        context: Option<&mut Context>,
+    ) -> Result<Rc<str>> {
+        match self.force(id, depth)? {
+            Head::String(text) => Ok(text),
+            Head::ContextString(text, deps) => {
+                if let Some(context) = context {
+                    self.merge_context(context, &deps)?;
+                }
+                Ok(text)
+            }
+            _ => Err(Error::Type("replaceStrings string argument")),
+        }
     }
 }

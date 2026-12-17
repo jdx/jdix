@@ -77,7 +77,7 @@ impl<'a> Eval<'a> {
             Head::Int(n) => Ok(Value::Int(n)),
             Head::Float(n) if target == Target::Arguments => Ok(Value::String(self.float_text(n)?)),
             Head::Float(_) => Err(Error::Unsupported("float in plain data")),
-            Head::String(s) => {
+            Head::String(s) | Head::ContextString(s, _) => {
                 self.charge(s.len())?;
                 Ok(Value::String(s.to_string()))
             }

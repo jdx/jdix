@@ -1,0 +1,238 @@
+use super::{Eval, Head};
+use crate::Result;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+// String dependencies describe store identities without authorizing reads.
+// Only the evaluator may introduce derivation output references.
+pub(super) type Context = BTreeMap<Rc<str>, Dependencies>;
+
+#[derive(Default)]
+pub(super) struct Dependencies {
+    pub path: bool,
+    pub all_outputs: bool,
+    pub outputs: BTreeSet<Rc<str>>,
+}
+
+#[derive(Default)]
+pub(super) struct StringBuffer {
+    pub text: String,
+    pub context: Context,
+}
+
+impl StringBuffer {
+    pub(super) fn finish<'a>(self) -> Head<'a> {
+        contextual(self.text.into(), self.context)
+    }
+}
+
+pub(super) fn contextual<'a>(text: Rc<str>, context: Context) -> Head<'a> {
+    if context.is_empty() {
+        Head::String(text)
+    } else {
+        Head::ContextString(text, Rc::new(context))
+    }
+}
+
+impl<'a> Head<'a> {
+    // Equality and ordering compare string bytes alone.
+    pub(super) fn without_context(self) -> Self {
+        match self {
+            Self::ContextString(text, _) => Self::String(text),
+            other => other,
+        }
+    }
+}
+
+impl Eval<'_> {
+    pub(super) fn merge_context(&mut self, dest: &mut Context, source: &Context) -> Result<()> {
+        for (path, deps) in source {
+            // Charge even repeated dependencies and output comparisons.
+            self.charge_insert(path, dest.len())?;
+            let entry = dest.entry(path.clone()).or_default();
+            entry.path |= deps.path;
+            entry.all_outputs |= deps.all_outputs;
+            for name in &deps.outputs {
+                self.charge_insert(name, entry.outputs.len())?;
+                entry.outputs.insert(name.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "verified-sources")]
+mod operations {
+    use super::{Context, Dependencies, Eval, Head, contextual};
+    use crate::eval::{Fields, Id, Imports, Primitive, Thunk};
+    use crate::{Error, Result};
+    use std::rc::Rc;
+
+    impl<'a> Eval<'a> {
+        pub(in crate::eval) fn string_context(
+            &mut self,
+            op: Primitive,
+            arg: Id,
+            depth: usize,
+        ) -> Result<Head<'a>> {
+            let (id, append) = match op {
+                Primitive::AppendContext(None) => {
+                    return Ok(Head::Primitive(Primitive::AppendContext(Some(arg))));
+                }
+                Primitive::AppendContext(Some(id)) => (id, true),
+                _ => (arg, false),
+            };
+            let value = self.force(id, depth)?;
+            let (text, context) = match &value {
+                Head::String(text) => (text, None),
+                Head::ContextString(text, context) => (text, Some(context.as_ref())),
+                _ => return Err(Error::Type("string for context operation")),
+            };
+            if !append {
+                if matches!(op, Primitive::HasContext) {
+                    return Ok(Head::Bool(context.is_some()));
+                }
+                return self.context_fields(context.unwrap_or(&Context::new()));
+            }
+            let Head::Set(entries) = self.force(arg, depth)? else {
+                return Err(Error::Type("context attribute set"));
+            };
+            let root = self
+                .imports
+                .as_ref()
+                .and_then(Imports::archive_root)
+                .ok_or(Error::InvalidSourcePath)?;
+            let mut add = false;
+            for (path, id) in entries.iter() {
+                self.charge(128 + path.len())?;
+                // Nix checks store validity even for a false path flag. The
+                // archive is our only verified object, never one of its files.
+                if path != root {
+                    return Err(Error::Unsupported("unverified string context"));
+                }
+                let Head::Set(attrs) = self.force(*id, depth)? else {
+                    return Err(Error::Type("context entry"));
+                };
+                add = self.context_flag(&attrs, "path", depth)?;
+                if self.context_flag(&attrs, "allOutputs", depth)? {
+                    return Err(Error::Unsupported("derivation context on archive"));
+                }
+                if let Some(id) = self.lookup(&attrs, "outputs")? {
+                    let Head::List(outputs) = self.force(id, depth)? else {
+                        return Err(Error::Type("context outputs list"));
+                    };
+                    if !outputs.is_empty() {
+                        return Err(Error::Unsupported("derivation context on archive"));
+                    }
+                }
+            }
+            if !add {
+                return Ok(value);
+            }
+            self.charge(128 + root.len())?;
+            let mut result = Context::from([(
+                root.into(),
+                Dependencies {
+                    path: true,
+                    ..Default::default()
+                },
+            )]);
+            if let Some(old) = context {
+                self.merge_context(&mut result, old)?;
+            }
+            Ok(contextual(text.clone(), result))
+        }
+
+        fn context_flag(&mut self, fields: &Fields<'a>, name: &str, depth: usize) -> Result<bool> {
+            let Some(id) = self.lookup(fields, name)? else {
+                return Ok(false);
+            };
+            let Head::Bool(flag) = self.force(id, depth)? else {
+                return Err(Error::Type("boolean context flag"));
+            };
+            Ok(flag)
+        }
+
+        fn context_fields(&mut self, context: &Context) -> Result<Head<'a>> {
+            let mut result = Fields::new();
+            for (path, deps) in context {
+                self.charge(5 * 128 + path.len())?;
+                let mut attrs = Fields::new();
+                if deps.all_outputs {
+                    attrs.push((
+                        "allOutputs".into(),
+                        self.push(Thunk::Done(Head::Bool(true))),
+                    ));
+                }
+                if !deps.outputs.is_empty() {
+                    let mut names = Vec::new();
+                    for name in &deps.outputs {
+                        self.charge(128)?;
+                        names.push(self.push(Thunk::Done(Head::String(name.clone()))));
+                    }
+                    attrs.push((
+                        "outputs".into(),
+                        self.push(Thunk::Done(Head::List(Rc::new(names)))),
+                    ));
+                }
+                if deps.path {
+                    attrs.push(("path".into(), self.push(Thunk::Done(Head::Bool(true)))));
+                }
+                result.push((
+                    path.to_string().into(),
+                    self.push(Thunk::Done(Head::Set(Rc::new(attrs)))),
+                ));
+            }
+            Ok(Head::Set(Rc::new(result)))
+        }
+    }
+}
+
+#[cfg(all(test, feature = "verified-sources"))]
+mod tests {
+    use super::{Context, Dependencies, Eval, StringBuffer, contextual};
+    use crate::eval::{Primitive, Thunk};
+    use crate::{Error, Value, parse};
+
+    #[test]
+    fn internal_derivation_dependencies_are_sorted_merged_and_metered() {
+        let (expr, order) = parse::parse("null").unwrap();
+        let (mut eval, _) = Eval::new(&expr, &order, false, None).unwrap();
+        let drv = "/nix/store/00000000000000000000000000000000-example.drv";
+        let mut buffer = StringBuffer::default();
+        for output in [Some("out"), None, Some("dev"), Some("out")] {
+            let deps = Dependencies {
+                all_outputs: output.is_none(),
+                outputs: output.into_iter().map(Into::into).collect(),
+                ..Default::default()
+            };
+            let value = contextual("x".into(), Context::from([(drv.into(), deps)]));
+            eval.append_string(&mut buffer, value).unwrap();
+        }
+        let head = buffer.finish();
+        let id = eval.push(Thunk::Done(head.clone()));
+        let attrs = eval.string_context(Primitive::GetContext, id, 0).unwrap();
+        let expected = Value::Attrs(
+            [
+                ("allOutputs".into(), Value::Bool(true)),
+                (
+                    "outputs".into(),
+                    Value::List(vec![
+                        Value::String("dev".into()),
+                        Value::String("out".into()),
+                    ]),
+                ),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            eval.materialize(attrs, &mut Vec::new()),
+            Ok(Value::Attrs([(drv.into(), expected)].into()))
+        );
+
+        let mut result = StringBuffer::default();
+        eval.append_string(&mut result, head.clone()).unwrap();
+        eval.budget = 4;
+        assert_eq!(eval.append_string(&mut result, head), Err(Error::Limit));
+    }
+}

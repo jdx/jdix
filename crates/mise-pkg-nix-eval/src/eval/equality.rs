@@ -36,7 +36,7 @@ impl<'a> Eval<'a> {
         if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
-        match (left, right) {
+        match (left.without_context(), right.without_context()) {
             (Head::Int(a), Head::Int(b)) => Ok(a < b),
             (Head::Float(a), Head::Float(b)) => Ok(a < b),
             (Head::Int(a), Head::Float(b)) => Ok((a as f64) < b),
@@ -65,7 +65,7 @@ impl<'a> Eval<'a> {
         if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
-        match (left, right) {
+        match (left.without_context(), right.without_context()) {
             (Head::Null, Head::Null) | (Head::Builtins, Head::Builtins) => Ok(true),
             (Head::Bool(a), Head::Bool(b)) => Ok(a == b),
             (Head::Int(a), Head::Int(b)) => Ok(a == b),
@@ -196,7 +196,9 @@ impl<'a> Eval<'a> {
         let Some(id) = self.lookup(fields, "type")? else {
             return Ok(false);
         };
-        Ok(matches!(self.force(id, depth)?, Head::String(tag) if &*tag == "derivation"))
+        Ok(
+            matches!(self.force(id, depth)?.without_context(), Head::String(tag) if &*tag == "derivation"),
+        )
     }
 }
 
