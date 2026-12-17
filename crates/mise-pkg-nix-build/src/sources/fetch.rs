@@ -137,7 +137,10 @@ impl FetchedSources {
     /// root's `flake.lock` must equal the fetched lock; only a lock without
     /// inputs may be absent. `dir` only selects an entrypoint, as in Nix:
     /// evaluated code can read any file of each verified archive. Each fetched
-    /// archive is hashed again here. Only GitHub and GitLab inputs on their
+    /// archive is verified again here as a [mise_pkg_store::source::LargeSource],
+    /// whose limits can reject an archive that [Self::fetch] accepted: in
+    /// particular, symlink targets across the whole archive may total at
+    /// most 8 MiB, even outside the selected `dir`. Only GitHub and GitLab inputs on their
     /// default hosts can be evaluated. See [verified::flake_closure] for
     /// the evaluation, its limits and errors. The closure is an untrusted
     /// description: it grants no permission to run its builders.
