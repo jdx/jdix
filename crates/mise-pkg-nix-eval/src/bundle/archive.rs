@@ -45,6 +45,14 @@ impl<'a> Bundle<'a> {
         self.archive.is_some()
     }
 
+    /// The local root snapshot also backs its registered copies.
+    pub(crate) fn is_local_root_tree(&self, tree: TreeId) -> bool {
+        self.archive
+            .as_ref()
+            .and_then(|archives| archives.trees.get(tree.0)?.get())
+            .is_some_and(|archive| archive.source == super::ROOT_TREE.0)
+    }
+
     /// The verified source and logical store path of an archive tree.
     pub(crate) fn archive(&self, tree: TreeId) -> Option<(&'a LargeSource<'a>, &str)> {
         let archives = self.archive.as_ref()?;

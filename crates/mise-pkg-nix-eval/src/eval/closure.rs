@@ -245,6 +245,25 @@ impl<'a> Eval<'a> {
         }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));
+        for (path, literal) in std::mem::take(&mut self.identities.copied_subpaths) {
+            if !sources.contains(&path) || generated_sources.contains_key(&path) {
+                continue;
+            }
+            let (tree, relative) = literal.target();
+            let (archive, _) = self.archive(tree)?;
+            let nar = archive
+                .copied_nar_metered(&relative, |bytes| {
+                    self.charge(bytes + 32)
+                        .map_err(|_| std::io::ErrorKind::QuotaExceeded.into())
+                })
+                .map_err(|err| match err.kind() {
+                    std::io::ErrorKind::QuotaExceeded => Error::Limit,
+                    _ => Error::InvalidSourcePath,
+                })?;
+            if let Some(nar) = nar {
+                generated_sources.insert(path, nar);
+            }
+        }
         Ok(Evaluated {
             attribute,
             program,

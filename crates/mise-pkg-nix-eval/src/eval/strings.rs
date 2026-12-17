@@ -251,12 +251,18 @@ impl<'a> Eval<'a> {
                     ErrorKind::NotFound => Error::MissingSource(path.clone()),
                     _ => Error::InvalidSourcePath,
                 })?;
+                let bundle = self
+                    .imports
+                    .as_ref()
+                    .ok_or(Error::InvalidSourcePath)?
+                    .bundle;
                 if flake_root {
-                    self.imports
-                        .as_ref()
-                        .ok_or(Error::InvalidSourcePath)?
-                        .bundle
-                        .register_root_copy(tree, &copied)?;
+                    bundle.register_root_copy(tree, &copied)?;
+                } else if self.identities.records.is_some() && bundle.is_local_root_tree(tree) {
+                    self.identities
+                        .copied_subpaths
+                        .entry(copied.clone())
+                        .or_insert_with(|| Rc::clone(&literal));
                 }
                 output.text.push_str(&copied);
                 let deps = output.context.entry(copied.into()).or_default();
