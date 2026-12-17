@@ -14,9 +14,13 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 mod develop;
+#[cfg(target_os = "linux")]
+mod program;
 mod receipt;
 #[cfg(target_os = "linux")]
 pub use develop::dev_shell_inputs;
+#[cfg(target_os = "linux")]
+pub use program::{CachedProgram, CachedProgramReceipt};
 #[cfg(target_os = "linux")]
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;

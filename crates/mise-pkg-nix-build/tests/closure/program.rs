@@ -1,0 +1,130 @@
+use super::*;
+use mise_pkg_nix_build::{CachedProgram, CachedProgramReceipt};
+
+#[test]
+fn cached_program_replays_signed_metadata_and_verifies_each_object() {
+    let dirs = Dirs::new();
+    let mut primary = FakeCache::new();
+    let mut fallback = FakeCache::new();
+    fallback.key = SigningKey::from_bytes(&[8; 32]);
+    primary.add(
+        OUT,
+        Node::Dir(vec![("hello", Node::File(b"exit 37\n".to_vec(), true))]),
+        &[SRC],
+    );
+    fallback.add(SRC, Node::File(b"actual".to_vec(), false), &[]);
+    let keys = [&primary.client(), &fallback.client()];
+    let exe = Path::new("hello");
+    let (_, receipt) = CachedProgram::stage_recorded(OUT, exe, &dirs.store, &keys, |index, key| {
+        [&primary, &fallback][index].fetch(key)
+    })
+    .unwrap()
+    .unwrap();
+    let receipt: CachedProgramReceipt =
+        serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+    receipt.replay(OUT, exe, &dirs.store, &keys).unwrap();
+    assert!(matches!(
+        receipt.replay(SRC, exe, &dirs.store, &keys),
+        Err(BuildError::Invalid(_))
+    ));
+    assert!(matches!(
+        receipt.replay(OUT, exe, &dirs.store, &[keys[1], keys[0]]),
+        Err(BuildError::Cache(mise_pkg_store::Error::Metadata { .. }))
+    ));
+    let empty_store = dirs.store.join("empty");
+    assert!(matches!(
+        receipt.replay(OUT, exe, &empty_store, &keys),
+        Err(BuildError::Cache(mise_pkg_store::Error::Store { .. }))
+    ));
+
+    let changed = dirs.store.join(base(SRC));
+    fs::set_permissions(&changed, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&changed, b"forged").unwrap();
+    fs::set_permissions(&changed, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(matches!(
+        receipt.replay(OUT, exe, &dirs.store, &keys),
+        Err(BuildError::Cache(mise_pkg_store::Error::Store { .. }))
+    ));
+}
+
+#[test]
+fn cached_program_rejects_out_of_root_paths_before_fetch() {
+    let client = Client::default();
+    let dirs = Dirs::new();
+    for path in ["", ".", "../hello", "/bin/sh"] {
+        let result = CachedProgram::stage_recorded::<io::Empty>(
+            OUT,
+            Path::new(path),
+            &dirs.store,
+            &[&client],
+            |_, _| panic!("invalid executable reached the cache"),
+        );
+        assert!(matches!(result, Err(BuildError::Invalid(_))));
+    }
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
+fn cached_program_runs_original_paths_inside_the_sandbox() {
+    const DATA: &str = "/nix/store/44444444444444444444444444444444-stdenv/file";
+    const DATA_LINK: &str = "/nix/store/55555555555555555555555555555555-src.txt/alias";
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let dirs = Dirs::new();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, &shell, &[BUSYBOX]);
+    cache.add(TOOL, Node::File(b"unrelated".to_vec(), false), &[]);
+    cache
+        .client()
+        .install_verbatim(TOOL, &dirs.store, |key| cache.fetch(key))
+        .unwrap();
+    cache.add(
+        STDENV,
+        Node::Dir(vec![("file", Node::File(b"dependency\n".to_vec(), false))]),
+        &[],
+    );
+    cache.add(SRC, Node::Dir(vec![("alias", Node::Link(DATA))]), &[STDENV]);
+    let script = format!(
+        r#"#!{BUSYBOX}/bin/sh
+set -eu
+test "$1" = 'literal $(exit 99)'
+test "$PWD" = /tmp
+test "$HOME" = /tmp
+test -z "${{MISE_PKG_TEST_STATIC_SH+x}}"
+test ! -e /usr/bin
+test ! -e /etc/shadow
+test ! -e /proc/self/fd/9
+test ! -e /proc/self/fd/117
+test ! -e {TOOL}
+test ! -e /nix/store/00000000000000000000000000000000-example
+IFS= read -r data < {OUT}/resource
+test "$data" = dependency
+if ( : > {OUT}/resource ) 2>/dev/null; then exit 25; fi
+test ! -e ./marker
+: > ./marker
+exit 37
+"#,
+    );
+    cache.add(
+        OUT,
+        Node::Dir(vec![
+            ("hello", Node::File(script.into_bytes(), true)),
+            ("resource", Node::Link(DATA_LINK)),
+        ]),
+        &[BUSYBOX, SRC],
+    );
+    let client = cache.client();
+    let exe = Path::new("hello");
+    let (program, receipt) =
+        CachedProgram::stage_recorded(OUT, exe, &dirs.store, &[&client], |_, key| cache.fetch(key))
+            .unwrap()
+            .unwrap();
+    let replayed = receipt.replay(OUT, exe, &dirs.store, &[&client]).unwrap();
+    for program in [program, replayed] {
+        let status = program.status_trusted(&["literal $(exit 99)"]).unwrap();
+        assert_eq!(status.code(), Some(37));
+    }
+    assert_eq!(
+        fs::read(dirs.store.join(base(STDENV)).join("file")).unwrap(),
+        b"dependency\n"
+    );
+}

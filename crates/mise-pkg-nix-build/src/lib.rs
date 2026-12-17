@@ -65,7 +65,7 @@ pub use local::LocalFlake;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, Origin};
 #[cfg(target_os = "linux")]
-pub use closure::{DevShellReceipt, dev_shell_inputs};
+pub use closure::{CachedProgram, CachedProgramReceipt, DevShellReceipt, dev_shell_inputs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::AppProgram;
 #[cfg(target_os = "linux")]
