@@ -2,16 +2,19 @@
 //! in memory. This accepts a bounded, acyclic subset. It never opens a file,
 //! contacts a forge, evaluates a flake or authenticates source bytes.
 //!
-//! A caller must independently authenticate the lock, match its inputs to the
-//! flake declarations and verify each source tree before using it. The existing
-//! package planners still require root-only locks.
+//! [resolve] inspects only the graph. [reconcile] additionally checks root input
+//! declarations. Callers must independently authenticate the lock and root,
+//! verify each source tree and check child declarations before using inputs.
+//! The existing package planners still require root-only locks.
 
+mod declarations;
 mod source;
 mod wire;
 
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub use declarations::reconcile;
 pub use source::{Forge, Source};
 
 /// Labels are local to this lock. Two edges to one label share a single node.
@@ -35,6 +38,9 @@ pub struct Node {
 #[non_exhaustive]
 pub enum Error {
     InvalidLock,
+    Flake(crate::Error),
+    DeclarationMismatch(String),
+    SharedNode(String),
     UnsupportedVersion(u64),
     MissingNode(String),
     MissingInput { node: String, input: String },
@@ -49,6 +55,11 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Flake(error) => write!(f, "checking flake declarations: {error}"),
+            Self::DeclarationMismatch(name) => {
+                write!(f, "input {name:?} does not match its lock declaration")
+            }
+            Self::SharedNode(id) => write!(f, "multiple direct inputs share node {id:?}"),
             Self::InvalidLock => f.write_str("invalid flake lock structure"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported flake lock version {v}"),
             Self::MissingNode(id) => write!(f, "missing flake lock node {id:?}"),
@@ -65,7 +76,14 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Flake(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Resolve input names from the declared root of a v7 lock.
 ///
@@ -80,7 +98,10 @@ impl std::error::Error for Error {}
 /// assert!(graph.nodes[&graph.root].inputs.is_empty());
 /// ```
 pub fn resolve(lock: &str) -> Result<Graph, Error> {
-    let raw = wire::parse(lock)?;
+    resolve_lock(&wire::parse(lock)?)
+}
+
+fn resolve_lock(raw: &wire::Lock) -> Result<Graph, Error> {
     let mut nodes = BTreeMap::new();
     let mut resolved = BTreeMap::new();
     for (id, node) in &raw.nodes {
@@ -94,7 +115,7 @@ pub fn resolve(lock: &str) -> Result<Graph, Error> {
         };
         let mut inputs = BTreeMap::new();
         for name in node.inputs.keys() {
-            let target = resolve_edge(&raw, (id, name), &mut resolved)?;
+            let target = resolve_edge(raw, (id, name), &mut resolved)?;
             inputs.insert(name.clone(), target.to_owned());
         }
         nodes.insert(
@@ -107,7 +128,7 @@ pub fn resolve(lock: &str) -> Result<Graph, Error> {
         );
     }
     let graph = Graph {
-        root: raw.root,
+        root: raw.root.clone(),
         nodes,
     };
     graph.check_connected()?;
