@@ -143,6 +143,14 @@ pub(crate) fn nix32(bytes: &[u8; 32]) -> String {
     result
 }
 
+/// `builtins.placeholder output`: a slash and the Nix base-32 SHA-256 of
+/// `nix-output:<output>`. Input-addressed derivations keep it, and Nix
+/// replaces it with the output path when the build starts.
+pub(crate) fn placeholder(output: &str) -> String {
+    let hash = nix32(&Sha256::digest(format!("nix-output:{output}")).into());
+    format!("/{}", &hash["sha256:".len()..])
+}
+
 /// Every complete store reference in a derivation string.
 fn references(mut value: &str) -> Result<Vec<&str>, BuildError> {
     if value.contains('\0') {
@@ -515,6 +523,10 @@ impl StorePlan {
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
+        // Nix resolves the output placeholder in everything the builder sees,
+        // but the recipe identity keeps the derivation as written.
+        let (placeholder, path) = (placeholder("out"), format!("{STORE}{out}"));
+        let resolve = |s: &str| s.replace(&placeholder, &path);
         // Structured attributes reach the builder only through the two files.
         let (attrs, checks) = match &drv.structured_attrs {
             Some(attrs) => {
@@ -525,12 +537,15 @@ impl StorePlan {
                     env.insert(name.into(), format!("/build/{file}"));
                 }
                 (
-                    Some(structured::files(attrs, out)),
+                    Some(structured::files(
+                        &structured::replace(attrs, &placeholder, &path),
+                        out,
+                    )),
                     OutputChecks::parse(attrs, out)?,
                 )
             }
             None => {
-                env.extend(drv.env.clone());
+                env.extend(drv.env.iter().map(|(k, v)| (k.clone(), resolve(v))));
                 (None, None)
             }
         };
@@ -545,7 +560,7 @@ impl StorePlan {
             id,
             output: out.to_owned(),
             builder: drv.builder.clone(),
-            args: drv.args.clone(),
+            args: drv.args.iter().map(|a| resolve(a)).collect(),
             env,
             attrs,
             checks,
@@ -823,6 +838,15 @@ mod tests {
         }
         remove_tree(&top).unwrap();
         assert!(!top.exists());
+    }
+
+    #[test]
+    fn placeholder_matches_nix() {
+        // `builtins.placeholder "out"` in official Nix 2.36.
+        assert_eq!(
+            placeholder("out"),
+            "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9"
+        );
     }
 
     #[test]

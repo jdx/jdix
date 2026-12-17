@@ -80,6 +80,23 @@ pub(super) fn validate(
     Ok(())
 }
 
+/// The attributes with `from` replaced by `to` in every string and key, as
+/// Nix rewrites output placeholders before the build.
+pub(super) fn replace(attrs: &Map<String, Value>, from: &str, to: &str) -> Map<String, Value> {
+    fn value(v: &Value, from: &str, to: &str) -> Value {
+        match v {
+            Value::String(s) => Value::String(s.replace(from, to)),
+            Value::Array(items) => Value::Array(items.iter().map(|i| value(i, from, to)).collect()),
+            Value::Object(map) => Value::Object(replace(map, from, to)),
+            other => other.clone(),
+        }
+    }
+    attrs
+        .iter()
+        .map(|(k, v)| (k.replace(from, to), value(v, from, to)))
+        .collect()
+}
+
 /// Every string in the attributes, keys included, for the reference check.
 pub(super) fn strings(attrs: &Map<String, Value>) -> Vec<&str> {
     let mut found = Vec::new();
@@ -329,11 +346,17 @@ impl OutputChecks {
         let invalid = |what: &str| Invalid(format!("outputChecks.out.{what}"));
         let checks = match attrs.get("outputChecks") {
             None => return Ok(None),
-            Some(Value::Object(checks)) => match checks.get("out") {
-                None => return Ok(None),
-                Some(Value::Object(checks)) => checks,
-                Some(_) => return Err(Invalid("outputChecks.out".into())),
-            },
+            Some(Value::Object(checks)) => {
+                // Nix requires every entry to be a set, even for outputs the
+                // derivation does not have.
+                if let Some((name, _)) = checks.iter().find(|(_, c)| !c.is_object()) {
+                    return Err(Invalid(format!("outputChecks.{name}")));
+                }
+                match checks.get("out") {
+                    Some(Value::Object(checks)) => checks,
+                    _ => return Ok(None),
+                }
+            }
             Some(_) => return Err(Invalid("outputChecks".into())),
         };
         let paths = |key: &str| -> Result<Option<BTreeSet<String>>, BuildError> {

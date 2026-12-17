@@ -18,11 +18,14 @@ const OUT: &str = "/nix/store/55555555555555555555555555555555-structured";
 const BUSYBOX_DRV: &str = "66666666666666666666666666666666-busybox.drv";
 const HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000";
 
-/// `out` is not in the environment, so the path is literal, as Nix's
-/// placeholder rewriting would leave it.
+/// `builtins.placeholder "out"`, which the derivation keeps. `out` is not
+/// in the environment, so the script uses the placeholder, and the executor
+/// resolves it as Nix does.
+const PLACEHOLDER: &str = "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9";
+
 const SCRIPT: &str = r#"
 bin=/nix/store/11111111111111111111111111111111-busybox/bin
-out=/nix/store/55555555555555555555555555555555-structured
+out=/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9
 $bin/mkdir "$out"
 $bin/env > "$out/env"
 $bin/cat "$NIX_ATTRS_JSON_FILE" > "$out/attrs.json"
@@ -92,6 +95,7 @@ fn document(checks: Value) -> Value {
                     "flags": ["-O2", "it's"],
                     "hardening": { "format": true, "pie": false },
                     "count": 3,
+                    "prefix": format!("{PLACEHOLDER}/bin"),
                     "nested": { "a": { "b": 1 } },
                     "outputChecks": { "out": checks },
                 }
@@ -149,7 +153,7 @@ fn builds_with_structured_attributes_like_nix() {
     assert_eq!(
         read("attrs.json"),
         format!(
-            r#"{{"DATA_REF":"{DATA}","builder":"{BUSYBOX}/bin/sh","count":3,"env":{{"DATA_REF":"{DATA}"}},"flags":["-O2","it's"],"hardening":{{"format":true,"pie":false}},"name":"structured","nested":{{"a":{{"b":1}}}},"outputChecks":{{"out":{{"allowedReferences":["{BUSYBOX}","{DATA}","out"]}}}},"outputs":{{"out":"{OUT}"}},"system":"{system}"}}"#
+            r#"{{"DATA_REF":"{DATA}","builder":"{BUSYBOX}/bin/sh","count":3,"env":{{"DATA_REF":"{DATA}"}},"flags":["-O2","it's"],"hardening":{{"format":true,"pie":false}},"name":"structured","nested":{{"a":{{"b":1}}}},"outputChecks":{{"out":{{"allowedReferences":["{BUSYBOX}","{DATA}","out"]}}}},"outputs":{{"out":"{OUT}"}},"prefix":"{OUT}/bin","system":"{system}"}}"#
         )
     );
     assert_eq!(
@@ -163,6 +167,7 @@ fn builds_with_structured_attributes_like_nix() {
              declare -A hardening=(['format']=1 ['pie']= )\n\
              declare name='structured'\n\
              declare -A outputs=(['out']='{OUT}' )\n\
+             declare prefix='{OUT}/bin'\n\
              declare system='{system}'\n"
         )
     );
