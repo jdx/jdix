@@ -18,6 +18,9 @@ an unpublished scratch package offline from local crates and a copy of the
 workspace lockfile. Its tests and reference runs are opt-in. It adds no edges
 to the workspace dependency graph. Use the same Git commit for a repeat run.
 
+For `.drv` and output path parity on a real flake with pinned nixpkgs,
+see [parity/README.md](parity/README.md).
+
 ## Choose a suite
 
 The default, also available as `run.sh baseline`, preserves the original 24
