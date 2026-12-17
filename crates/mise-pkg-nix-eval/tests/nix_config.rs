@@ -29,6 +29,23 @@ fn literal_settings_leave_lock_checks_intact() {
 }
 
 #[test]
+fn scalar_cache_hints_and_paths_in_outputs_are_inert() {
+    let source = r#"{
+        nixConfig.extra-substituters = "https://a.invalid https://b.invalid";
+        nixConfig.extra-trusted-public-keys = "a.invalid:key b.invalid:key";
+        outputs = { self }: { module = self.modules + /module.nix; };
+    }"#;
+    assert_eq!(reconcile(source, LOCK).unwrap(), resolve(LOCK).unwrap());
+    for nonliteral in ["/module.nix", "builtins.readFile /module.nix"] {
+        let bad = source.replace(r#""a.invalid:key b.invalid:key""#, nonliteral);
+        assert!(matches!(
+            reconcile(&bad, LOCK),
+            Err(Error::Flake(EvalError::Unsupported(_)))
+        ));
+    }
+}
+
+#[test]
 fn config_cannot_evaluate_values_or_set_other_options() {
     for value in [
         r#"{ commit-lock-file-summary = ["text"]; }"#,
@@ -43,7 +60,8 @@ fn config_cannot_evaluate_values_or_set_other_options() {
         r#"{ extra-substituters = [ "${throw "untrusted"}" ]; }"#,
         r#"{ extra-substituters = [ ./local ]; }"#,
         r#"{ extra-trusted-public-keys = [ 7 ]; }"#,
-        r#"{ extra-substituters = "https://example.invalid"; }"#,
+        r#"{ extra-substituters = "${throw "do not evaluate"}"; }"#,
+        r#"{ extra-trusted-public-keys = 7; }"#,
         r#"{ extra-substituters = builtins.readFile ./file; }"#,
         r#"{ ${name} = []; }"#,
         r#"rec { extra-substituters = []; }"#,
