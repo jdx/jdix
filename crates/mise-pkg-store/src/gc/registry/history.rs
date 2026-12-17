@@ -71,6 +71,20 @@ impl Registry {
     /// on registration. Signed dependencies must remain consistent for
     /// each path between observations. A returned plan is historical and
     /// never authorizes deletion.
+    ///
+    /// # Store compatibility and recovery
+    ///
+    /// The first observation can create `.mise-pkg-roots-v1/grace-v1`
+    /// even if interrupted. Older scanners reject this directory. Once it
+    /// exists, all new registrations must durably mark use there, even if
+    /// their caller never observes the store. If marking fails, registration
+    /// fails closed. Damage confined to the checkpoint blocks observation
+    /// but does not prevent registration.
+    ///
+    /// To reset history or revert to older writers, stop all store activity,
+    /// move only `grace-v1` outside the store and sync the parent directories.
+    /// Preserve every live and retired root. Never restore the old history.
+    /// Resume observations only with compatible writers and a fresh inventory.
     pub fn observe<'a>(
         &self,
         inventory: &Inventory<'a>,

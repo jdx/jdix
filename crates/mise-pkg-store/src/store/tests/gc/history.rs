@@ -193,3 +193,36 @@ fn crash_and_invalid_observation_cannot_consume_a_touch() {
     assert!(registry.observe(&evidence, 91, 10).is_err());
     assert_eq!(fs::read(store.join(NAME)).unwrap(), b"data");
 }
+
+#[test]
+fn unavailable_history_blocks_new_owners_until_reset_without_losing_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let records = entries(std::slice::from_ref(&object));
+    let evidence = inventory(&records);
+    registry.observe(&evidence, 1, 10).unwrap();
+    let history = store.join(".mise-pkg-roots-v1/grace-v1");
+    fs::write(history.join("checkpoint"), b"damaged").unwrap();
+    assert!(registry.observe(&evidence, 20, 10).is_err());
+    // Writers only need to record use, never to decode the checkpoint.
+    let id = registry.record_installation(&object).unwrap();
+    fs::rename(&history, temp.path().join("old-history")).unwrap();
+    fs::write(&history, b"unexpected").unwrap();
+    assert!(registry.lease(&object).is_err());
+    assert!(registry.start_application(&object).is_err());
+    assert!(registry.record_installation(&object).is_err());
+    // With all activity stopped, set aside only the broken history.
+    fs::rename(&history, temp.path().join("broken")).unwrap();
+    let reopened = Registry::open(&store).unwrap();
+    let plan = reopened.observe(&evidence, 30, 10).unwrap();
+    assert_eq!(
+        plan.objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Receipt)])
+    );
+    reopened.retire_installation(&object, &id).unwrap();
+    let next = reopened.observe(&evidence, 40, 10).unwrap();
+    assert_eq!(next.objects[0].unreferenced_since, Some(40));
+    assert!(!next.objects[0].is_candidate());
+}
