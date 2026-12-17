@@ -473,6 +473,12 @@ set -- ignored
     let plan = with_hook(Some(
         r#"
 [[ $FROM_SETUP == ready && $PWD == /build && ! -e /build/hooked ]] || exit 90
+[[ ! -e /proc/self/fd/4 ]] || exit 91
+for cmdline in /proc/[0-9]*/cmdline; do
+    while IFS= read -r -d '' arg; do
+        [[ $arg != *private-hook-marker* ]] || exit 92
+    done < "$cmdline"
+done
 : > /build/hooked
 echo hook
 echo diagnostic >&2
@@ -526,6 +532,9 @@ printf '%s:%s\n' "$value" /build/no-match-*
         .run_trusted_with_hook(&["/bin/sh", "-c", "exit 0"])
         .unwrap();
     assert_eq!(out.stdout, b"/build/out\n");
+    let hook = "printf '%s' \"$shellHook\"; exit 0\n\n";
+    let out = with_hook(Some(hook)).run_trusted_with_hook(&argv).unwrap();
+    assert_eq!(out.stdout, hook.as_bytes());
     let plan = with_hook(None);
     assert_eq!(
         plan.run_trusted_with_hook(&argv).unwrap().stdout,
@@ -555,7 +564,7 @@ fn checkout_hook_has_only_the_sandbox_view() {
     closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["shellHook"] = json!(
         r#"
 [[ $PWD == '/workspace/sub dir' && $(<message) == test && ! -w . && ! -w message ]] || exit 91
-[[ ! -e /sys/class/net/eth0 && ! -e /etc/shadow && ! -e /proc/self/fd/3 ]] || exit 92
+[[ ! -e /sys/class/net/eth0 && ! -e /etc/shadow && ! -e /proc/self/fd/3 && ! -e /proc/self/fd/4 ]] || exit 92
 [[ -r /proc/net/dev ]] || exit 93
 while read -r interface rest; do
     [[ $interface != *: || $interface == lo: ]] || exit 93

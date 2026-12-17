@@ -16,12 +16,12 @@ use std::process::{Command, ExitStatus, Output};
 const SETUP: &str = r#"
 set -e
 # The working directory is always absolute. Only the explicit Linux
-# hook calls prepend this marker and one argument containing trusted code.
+# hook calls prepend this marker and mount a private hook file.
 if [[ $1 == --hook ]]; then
-    readonly -a mise_dev_hook=("$2")
-    shift 2
+    readonly mise_dev_hook=1
+    shift
 else
-    readonly -a mise_dev_hook=()
+    readonly mise_dev_hook=0
 fi
 readonly mise_dev_dir="$1"
 shift
@@ -43,7 +43,8 @@ builtin cd -P -- "$mise_dev_dir" || exit 125
 if [[ $mise_dev_dir != /build && $PWD != /workspace && $PWD != /workspace/* ]]; then
     exit 125
 fi
-if [[ -v mise_dev_hook[0] ]]; then
+if (( mise_dev_hook )); then
+    IFS= builtin read -r -d '' shellHook < /mise-shell-hook || exit 125
     # Match nix develop: a hook may exit the session, including with 0.
     # An ordinary false command does not abort unless the hook opts in.
     trap - EXIT
@@ -54,8 +55,8 @@ if [[ -v mise_dev_hook[0] ]]; then
     set --
     shopt -u nullglob
     if shopt -q inherit_errexit 2>/dev/null; then shopt -u inherit_errexit; fi
-    export shellHook="${mise_dev_hook[0]}" || exit 125
-    builtin eval -- "${mise_dev_hook[0]}"
+    export shellHook || exit 125
+    builtin eval -- "$shellHook"
 fi
 exec -- "${mise_dev_argv[@]}"
 "#;
@@ -278,9 +279,9 @@ impl DevShellPlan {
             Some(checkout) => (Some(checkout.root), checkout.cwd),
             None => (None, PathBuf::from("/build")),
         };
-        let mut command = self.plan.dev_command(etc.path(), root)?;
-        if let Some(code) = hook {
-            command.arg("--hook").arg(code);
+        let mut command = self.plan.dev_command(etc.path(), root, hook)?;
+        if hook.is_some() {
+            command.arg("--hook");
         }
         run(command.arg(cwd).args(argv)).map_err(|err| SandboxError::Launch(err).into())
     }
