@@ -207,10 +207,18 @@ fn damaged_application_cannot_be_mistaken_for_an_idle_lease() {
     assert!(registry.plan(&inventory(&entries), 1, 0).is_err());
     assert!(app.finish().is_err());
 
-    // Restore the interrupted marker. Losing its handle is conservative.
+    // Recover the marker, retry the same handle, then replay that retirement.
     fs::rename(idle, active).unwrap();
     let reopened = Registry::open(&store).unwrap();
-    assert!(!reopened.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate());
+    let snapshot = || reopened.plan(&inventory(&entries), 1, 0).unwrap();
+    assert!(!snapshot().objects[0].is_candidate());
+    app.finish().unwrap();
+    assert!(snapshot().objects[0].is_candidate());
+    let next = registry.start_application(&object).unwrap();
+    app.finish().unwrap();
+    assert!(!snapshot().objects[0].is_candidate());
+    next.finish().unwrap();
+    assert!(snapshot().objects[0].is_candidate());
 }
 
 #[test]

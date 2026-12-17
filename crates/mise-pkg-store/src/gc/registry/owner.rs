@@ -23,8 +23,10 @@ impl ApplicationLease<'_> {
     /// Retire this invocation only after its entire workload has stopped, or
     /// when launch certainly failed before spawning. On timeout or an
     /// uncertain exit, leave the record in place. No store object is removed.
-    pub fn finish(self) -> io::Result<()> {
-        self.registry.retire(self.owner)
+    /// A failed call can be retried, including after the rename succeeded
+    /// but the directory sync failed. Success ends the lease immediately.
+    pub fn finish(&self) -> io::Result<()> {
+        self.registry.retire(&self.owner)
     }
 }
 
@@ -56,7 +58,7 @@ impl Registry {
     /// Permanent pins and [super::Lease::record_receipt] remain in force.
     pub fn retire_installation(&self, object: &Object, id: &str) -> io::Result<()> {
         let (_, root) = encode(RootKind::Receipt, object)?;
-        self.retire(Owner::new(id, &root)?)
+        self.retire(&Owner::new(id, &root)?)
     }
 
     fn claim(&self, object: &Object, kind: RootKind) -> io::Result<Owner> {
@@ -93,7 +95,7 @@ impl Registry {
         Ok(owner)
     }
 
-    fn retire(&self, owner: Owner) -> io::Result<()> {
+    fn retire(&self, owner: &Owner) -> io::Result<()> {
         let _activity = StoreLock::shared(store::open_private(&self.store)?)?;
         let directory = self.store.join(DIRECTORY);
         let dir = StoreLock::exclusive(store::open_private(&directory)?)?;
