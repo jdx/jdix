@@ -2,7 +2,6 @@ use super::fixed::{Fetcher, Fixed, FixedSource, is_fixed};
 use super::store::nix32;
 use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
-use super::structured::OutputChecks;
 use super::{Derivation, STORE};
 use crate::output::{nar_digest, nar_size};
 use crate::{BuildError, Input};
@@ -132,7 +131,7 @@ impl BuildGraph {
                 Recipe::Fixed(Fixed::parse(&name, value.get())?)
             } else {
                 let drv = Derivation::parse(&name, value.get())?;
-                drv.validate(&name)?;
+                drv.validate_store_build(&name)?;
                 Recipe::Build(drv)
             };
             drvs.insert(name, recipe);
@@ -247,10 +246,7 @@ impl BuildGraph {
         for (drv, kept_names) in &kept {
             let outputs = drvs[drv].outputs();
             let checks = match &drvs[drv] {
-                Recipe::Build(build) => match &build.structured_attrs {
-                    Some(attrs) => OutputChecks::parse(attrs, &outputs)?,
-                    None => BTreeMap::new(),
-                },
+                Recipe::Build(build) => build.output_checks(&outputs)?,
                 Recipe::Fixed(_) => BTreeMap::new(),
             };
             for name in kept_names {

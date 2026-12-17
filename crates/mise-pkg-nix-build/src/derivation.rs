@@ -122,6 +122,24 @@ impl Derivation {
     }
 
     fn validate(&self, name: &str) -> Result<(), BuildError> {
+        self.validate_build(name, false)
+    }
+
+    fn validate_store_build(&self, name: &str) -> Result<(), BuildError> {
+        self.validate_build(name, true)
+    }
+
+    fn output_checks(
+        &self,
+        outputs: &BTreeMap<&str, &str>,
+    ) -> Result<BTreeMap<String, structured::OutputChecks>, BuildError> {
+        match &self.structured_attrs {
+            Some(attrs) => structured::OutputChecks::parse(attrs, outputs),
+            None => structured::OutputChecks::parse_legacy(&self.env, outputs),
+        }
+    }
+
+    fn validate_build(&self, name: &str, audits_legacy_denylists: bool) -> Result<(), BuildError> {
         check_name(name)?;
         if !name.ends_with(".drv") || self.version != 4 {
             return Err(Unsupported("expected v4 .drv".into()));
@@ -178,6 +196,7 @@ impl Derivation {
                 | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
+                "disallowedReferences" | "disallowedRequisites" if audits_legacy_denylists => {}
                 // Ordinary Darwin stdenv declares these system files even for
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
@@ -225,6 +244,9 @@ impl Derivation {
             if self.env.get(*name).and_then(|p| p.strip_prefix(STORE)) != Some(path) {
                 return Err(Invalid(format!("{name} does not match its output path")));
             }
+        }
+        if audits_legacy_denylists {
+            self.output_checks(&outputs)?;
         }
         Ok(())
     }
