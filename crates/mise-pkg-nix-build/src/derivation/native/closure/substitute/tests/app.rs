@@ -80,14 +80,33 @@ fn rejects_invalid_or_ambiguous_program_metadata() {
 }
 
 #[test]
-fn rejects_wrong_output_non_executables_and_escaping_links() {
+fn rejects_non_executable_files() {
     let mut fixture = Fixture::new();
-    let mut resolved = fixture.app();
+    let resolved = fixture.app();
     fixture.add_root(b"inert fixture", false);
     fixture.add(RUNTIME, "", b"also inert", true);
     let report = fixture.install().unwrap().unwrap();
+    report.verify_at(&fixture.prefix).unwrap();
+    let app = AppProgram::new(&resolved).unwrap();
+    assert!(matches!(
+        app.path(&report, &fixture.prefix),
+        Err(Invalid(_))
+    ));
+}
+
+#[test]
+fn checks_selected_output_even_if_the_same_relative_path_is_executable() {
+    let mut fixture = Fixture::new();
+    let mut resolved = fixture.app();
+    fixture.add_root(b"inert fixture", true);
+    fixture.add(RUNTIME, "", b"also inert", true);
+    let report = fixture.install().unwrap().unwrap();
+    let app = AppProgram::new(&resolved).unwrap();
+    assert_eq!(
+        app.path(&report, &fixture.prefix).unwrap(),
+        report.objects[0].path.join("file")
+    );
     for program in [
-        resolved.program.clone().unwrap(),
         resolved.closure.outputs()["bin"].clone(),
         format!("{}/missing", resolved.closure.outputs()["bin"]),
         format!("{}/file", resolved.closure.outputs()["out"]),
@@ -96,11 +115,32 @@ fn rejects_wrong_output_non_executables_and_escaping_links() {
         let app = AppProgram::new(&resolved).unwrap();
         assert!(app.path(&report, &fixture.prefix).is_err());
     }
+}
+
+#[test]
+fn rejects_escape_and_reentry_even_when_the_final_target_is_in_the_closure() {
+    let mut fixture = Fixture::new();
+    fixture.add_root(b"inert fixture", true);
+    fixture.add(RUNTIME, "", b"also inert", true);
+    let report = fixture.install().unwrap().unwrap();
+    let roots = report
+        .objects
+        .iter()
+        .map(|o| o.path.clone())
+        .collect::<Vec<_>>();
     let path = report.objects[0].path.join("file");
+    assert_eq!(crate::paths::resolve(&path, &roots).unwrap(), path);
     fs::remove_file(&path).unwrap();
     let outside = fixture._tmp.path().join("outside");
     symlink(report.objects[1].path.join("file"), &outside).unwrap();
     symlink(outside, &path).unwrap();
+    assert_eq!(
+        path.canonicalize().unwrap(),
+        report.objects[1].path.join("file")
+    );
+    // Exercise confinement separately from detection of the changed digest.
+    assert!(crate::paths::resolve(&path, &roots).is_err());
+    assert!(report.verify_at(&fixture.prefix).is_err());
     let resolved = fixture.app();
     assert!(
         AppProgram::new(&resolved)

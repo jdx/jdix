@@ -112,12 +112,7 @@ pub fn copy(
         let executable = meta.mode() & 0o111 != 0;
         // Scanning and validating the embedded binary tables needs the whole
         // file. Avoid unbounded allocations for unexpectedly large artifacts.
-        if meta.len() > 256 * 1024 * 1024 {
-            return Err(unsupported(format!(
-                "{} exceeds the 256 MiB file limit",
-                input.display()
-            )));
-        }
+        check_file_size(input, meta.len())?;
         let mut data = fs::read(input)?;
         let sign = if !executable && depth == 4 && crate::terminfo::candidate(input, &data) {
             crate::terminfo::rewrite(input, &mut data, paths, source).map(|()| {
@@ -140,6 +135,9 @@ pub fn copy(
         if sign {
             drop(data);
             data = binary::sign(input, output)?;
+            // The signature can grow the file. Never issue a receipt
+            // for a tree that verification would reject on size alone.
+            check_file_size(output, data.len() as u64)?;
             #[cfg(target_os = "macos")]
             state.queue_check(output)?;
             state.report.macho_files_signed += 1;
@@ -151,6 +149,16 @@ pub fn copy(
     } else {
         Err(invalid("unexpected special file in extracted tree"))
     }
+}
+
+fn check_file_size(path: &Path, size: u64) -> io::Result<()> {
+    if size > 256 * 1024 * 1024 {
+        return Err(unsupported(format!(
+            "{} exceeds the 256 MiB file limit",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn file_digest(executable: bool) -> Sha256 {
@@ -195,7 +203,8 @@ pub fn digest(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
         directory_digest(path, |name| digest(&path.join(name), depth + 1))
     } else if meta.is_symlink() {
         Ok(link_digest(&fs::read_link(path)?))
-    } else if meta.is_file() && meta.len() <= 256 * 1024 * 1024 {
+    } else if meta.is_file() {
+        check_file_size(path, meta.len())?;
         let mut hash = file_digest(meta.mode() & 0o111 != 0);
         io::copy(&mut File::open(path)?, &mut hash)?;
         Ok(hash.finalize().into())
