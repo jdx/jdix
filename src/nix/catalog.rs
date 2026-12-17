@@ -1,25 +1,34 @@
-//! Select one authenticated Nix output and install it through the private store.
+//! Select an authenticated Nix output for a lock on any platform.
+//! Installation through the private store is available on Linux and macOS.
 //!
 //! The caller supplies an independently trusted manifest key, checks snapshot
 //! freshness and rollback, and chooses the target system and version order.
 //!
 //! ```no_run
-//! use mise_pkg::nix::{Client, catalog};
+//! use mise_pkg::nix::catalog;
 //! # fn example(shard: &catalog::Shard, store: &std::path::Path, prefix: &std::path::Path,
 //! # cache: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
 //! let output = catalog::select(shard, "jq", "x86_64-linux", "jq", ["1.8.2"], "bin")?;
-//! let report = output.install(&Client::default(), store, prefix, |key| {
+//! let record = output.record();
+//! let key = mise_pkg::narinfo_path(&record.resolution.store_path).unwrap();
+//! # #[cfg(any(target_os = "linux", target_os = "macos"))]
+//! # {
+//! let report = output.install(&mise_pkg::nix::Client::default(), store, prefix, |key| {
 //!     std::fs::File::open(cache.join(key))
 //! })?;
 //! let root = &report.objects[0].path;
+//! # }
 //! # Ok(())
 //! # }
 //! ```
 
-use super::{Client, InstallError, Report, invalid};
 pub use mise_pkg_index::{InstallRecord, Manifest, Shard};
-use std::io::{self, Read};
-use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {
+    super::{Client, InstallError, Report, invalid},
+    std::io::{self, Read},
+    std::path::Path,
+};
 
 #[cfg(test)]
 mod tests;
@@ -67,6 +76,7 @@ impl Output<'_> {
     /// Install this exact output under the same path and cache requirements
     /// as [super::install]. The first reported object is the selected output.
     /// Even offline installs must provide the original raw narinfo files.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn install<R: Read>(
         &self,
         client: &Client,

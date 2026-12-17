@@ -1,9 +1,15 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cache;
 
 use super::*;
 use mise_pkg_index::{Flake, Resolution, generate_install};
-use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+};
+
+const ROOT: &str = "/nix/store/00000000000000000000000000000000-demo";
 
 // Detached Ed25519 signature over generate_install's deterministic manifest,
 // using the synthetic seed [42; 32], independent of the cache key.
@@ -30,7 +36,7 @@ fn shard() -> Shard {
             },
             attr: "pkgs.demo".into(),
             output: "out".into(),
-            store_path: cache::ROOT.into(),
+            store_path: ROOT.into(),
         },
         narinfo_sha256: "2cef4657a912fea76ef3b281c7ea0404dde4ea5fa4262d2e1ba6779151190525".into(),
         max_prefix_bytes: 36,
@@ -56,7 +62,13 @@ fn selected(shard: &Shard) -> Output<'_> {
 #[test]
 fn binds_target_and_requests_in_provider_order() {
     let shard = shard();
-    assert_eq!(selected(&shard).record().resolution.version, "lts/edge");
+    let output = selected(&shard);
+    let record = output.record();
+    assert_eq!(record.resolution.version, "lts/edge");
+    assert_eq!(
+        crate::narinfo_path(&record.resolution.store_path).as_deref(),
+        Some("00000000000000000000000000000000.narinfo")
+    );
     let choose =
         |tool, system, attr, version, output| select(&shard, tool, system, attr, [version], output);
     assert_eq!(
@@ -85,6 +97,7 @@ fn binds_target_and_requests_in_provider_order() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn private_parent() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("p")
@@ -93,6 +106,7 @@ fn private_parent() -> tempfile::TempDir {
         .unwrap()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn checks_byte_limit_and_paths_before_fetch() {
     let shard = shard();
@@ -132,13 +146,14 @@ fn checks_byte_limit_and_paths_before_fetch() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn verifies_root_bytes_on_cold_and_warm_installs() {
     let shard = shard();
     let selected = selected(&shard);
     let dir = private_parent();
     let store = dir.path().join("store");
-    let key = crate::narinfo_path(cache::ROOT).unwrap();
+    let key = crate::narinfo_path(ROOT).unwrap();
     let client = Client::new(cache::KEY).unwrap();
     for name in ["cold-tamper", "cold", "warm-tamper", "warm"] {
         let prefix = dir.path().join(name);
@@ -168,7 +183,7 @@ fn verifies_root_bytes_on_cold_and_warm_installs() {
             assert!(prefix.read_dir().unwrap().next().is_none());
         } else {
             let report = result.unwrap();
-            assert_eq!(report.objects[0].source.store_path, cache::ROOT);
+            assert_eq!(report.objects[0].source.store_path, ROOT);
             assert_eq!(fs::read(&report.objects[0].path).unwrap(), b"hello\n");
         }
     }
