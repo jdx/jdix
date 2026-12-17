@@ -540,6 +540,28 @@ fn cache_failures_fail_closed() {
     .unwrap();
     assert!(matches!(error, BuildError::Fetch { .. }), "{error}");
 
+    // So is a NotFound while reading a narinfo the transport returned.
+    struct Broken;
+    impl io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+    let error = ClosurePlan::new(
+        &closure(),
+        "out",
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        |key| match key.ends_with(".narinfo") {
+            true => Ok(Box::new(Broken) as Box<dyn io::Read>),
+            false => Ok(Box::new(cache.fetch(key)?)),
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, BuildError::Fetch { .. }), "{error}");
+
     // A cached package whose reference is missing cannot be built instead.
     let mut cache = FakeCache::new();
     populate(&mut cache, b"", &[OUT]);

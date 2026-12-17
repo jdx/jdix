@@ -586,17 +586,22 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
                 None => Err(io::ErrorKind::NotFound.into()),
             };
         }
-        let mut bytes = Vec::new();
-        match (self.fetch)(key).and_then(|r| r.take(MAX_NARINFO).read_to_end(&mut bytes)) {
-            Ok(_) => {
-                self.narinfos.insert(key.to_owned(), Some(bytes.clone()));
-                Ok(Body::Memo(Cursor::new(bytes)))
-            }
+        // Only the transport's own answer can be a definite miss. A failure
+        // while reading the body is a transfer error, whatever its kind.
+        let reader = match (self.fetch)(key) {
+            Ok(reader) => reader,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.narinfos.insert(key.to_owned(), None);
-                Err(e)
+                return Err(e);
             }
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_NARINFO)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
+        self.narinfos.insert(key.to_owned(), Some(bytes.clone()));
+        Ok(Body::Memo(Cursor::new(bytes)))
     }
 }
