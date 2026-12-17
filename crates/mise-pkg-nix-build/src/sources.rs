@@ -1,5 +1,7 @@
 mod fetch;
 mod inputs;
+#[cfg(target_os = "linux")]
+mod plan;
 
 pub use fetch::{FetchedSources, SourceCache};
 

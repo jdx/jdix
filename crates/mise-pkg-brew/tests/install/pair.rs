@@ -4,7 +4,7 @@ use object::elf;
 use serde_json::{Value, json};
 
 // ELF64 with one load segment, a dynamic segment and two strings. Never run.
-fn shared_library(soname: &str, needed: &str) -> Vec<u8> {
+pub(super) fn shared_library(soname: &str, needed: &str) -> Vec<u8> {
     let mut data = vec![0; 256];
     let strings = format!("\0{needed}\0{soname}\0");
     data.extend_from_slice(strings.as_bytes());
@@ -194,16 +194,24 @@ fn locks_and_replays_only_a_linked_pair_with_the_exact_runtime_dependency() {
             })
             .is_err()
     );
+    // A formula edit must not turn a linked lock into two leaves.
     app.bottle.dependencies.clear();
     let unrelated = index(&app.bottle);
-    assert!(matches!(
-        unrelated
-            .lock(&[request("app"), request("dep")], linux(39), |_| panic!(
-                "unexpected lookup"
-            ))
-            .unwrap(),
-        Availability::Unsupported(_)
-    ));
+    assert!(
+        lock.verify(
+            &unrelated,
+            &[request("dep"), request("app")],
+            linux(39),
+            |b| {
+                let f = if b.name == "dep" { &dep } else { &app };
+                Ok(PinnedManifest {
+                    sha256: &f.pin,
+                    bytes: &f.index,
+                })
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]

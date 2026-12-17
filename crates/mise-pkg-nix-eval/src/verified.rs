@@ -9,7 +9,7 @@
 //! across at most 64 MiB of NAR data, 100,000 entries and 8 MiB of indexed
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
-use crate::archive::{ArchiveProfile, on_worker};
+use crate::archive::{Limits, on_worker};
 use crate::bundle::{Bundle, TreeId};
 use crate::eval::closure::{self, LockedNode, Meta};
 use crate::locked_inputs::{self, FlakeInput, Prepared};
@@ -137,8 +137,11 @@ impl FlakeClosure {
 /// modification time. `import`, `builtins.readFile`, `pathExists` and
 /// `readDir` accept an input, its `outPath` or a string below it.
 ///
-/// Evaluation uses the [ArchiveProfile::Nixpkgs] limits across all trees
-/// and runs on one scoped worker. Unsupported built-ins and features fail
+/// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
+/// except for work. Planning the entire closure allows 288 times the usual
+/// work budget, shared across all trees on one scoped worker. Large closures
+/// can require over 1 GiB of memory. Bound concurrent calls independently.
+/// Unsupported built-ins and features fail
 /// with an error naming them, wrapped in [Error::At] with the position of
 /// the innermost failing binding when one is known.
 pub fn flake_closure(
@@ -177,20 +180,56 @@ pub fn resolve_installable(
     system: &str,
     installable: Installable<'_>,
 ) -> Result<ResolvedInstallable> {
+    resolve_installable_at(lock, root, "", inputs, system, installable)
+}
+
+/// Like [resolve_installable], select a flake in `root_dir` inside the complete
+/// verified source archive. `root_dir` must be a canonical slash-separated path
+/// relative to the source root, or empty. Every component names a directory
+/// in the archive. The lock is bound to the selected
+/// directory, while source identities are computed over the entire archive.
+pub fn resolve_installable_at(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+) -> Result<ResolvedInstallable> {
+    let (resolved, _) = root
+        .resolve(root_dir)
+        .map_err(|_| Error::InvalidSourcePath)?;
+    if resolved != root_dir {
+        return Err(Error::InvalidSourcePath);
+    }
+    let has_lock = root
+        .read_dir(root_dir)
+        .map_err(|_| Error::InvalidSourcePath)?
+        .any(|(name, _)| name == b"flake.lock");
+    let prefix = if root_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{root_dir}/")
+    };
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
     if inputs.len() != graph.nodes.len() - 1 {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
-    match root.file("flake.lock") {
+    match root.file(&format!("{prefix}flake.lock")) {
         Ok(text) if text == lock.as_bytes() => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && graph.nodes.len() == 1 => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && !has_lock
+                && graph.nodes.len() == 1 => {}
         _ => return Err(Error::InvalidPackage("root flake.lock must equal the lock")),
     }
     // The root is the first tree. Inputs follow in label order.
     let mut sources = vec![root];
-    let mut trees =
-        BTreeMap::from([(graph.root.clone(), (TreeId::archive(0), "flake.nix".into()))]);
+    let mut trees = BTreeMap::from([(
+        graph.root.clone(),
+        (TreeId::archive(0), format!("{prefix}flake.nix")),
+    )]);
     for (label, node) in &graph.nodes {
         let Some(pin) = &node.source else { continue };
         let archive = inputs
@@ -206,27 +245,26 @@ pub fn resolve_installable(
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
     }
-    let limits = ArchiveProfile::Nixpkgs.limits();
+    let limits = Limits::verified_closure();
     let found = on_worker(&limits, || {
         let (bundle, expr) = Bundle::from_archives("null", &sources, &limits)?;
         locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, _) = trees[label];
-            let info = match &node.source {
-                Some(pin) => source_info(pin),
-                None => vec![("narHash", Meta::Text(root.nar_hash().to_owned()))],
+            let (dir, info) = match &node.source {
+                Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
+                None => (
+                    root_dir,
+                    vec![("narHash", Meta::Text(root.nar_hash().to_owned()))],
+                ),
             };
             nodes.insert(
                 label.clone(),
                 LockedNode {
                     tree,
                     flake: node.flake,
-                    dir: node
-                        .source
-                        .as_ref()
-                        .and_then(|pin| pin.dir.as_deref())
-                        .unwrap_or(""),
+                    dir,
                     inputs: &node.inputs,
                     info,
                 },

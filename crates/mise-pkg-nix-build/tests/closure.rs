@@ -2,6 +2,9 @@
 //! binary cache.
 #![cfg(target_os = "linux")]
 
+#[path = "closure/develop.rs"]
+mod develop;
+
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg_nix_build::{
@@ -1211,6 +1214,7 @@ fn local_app(shell: &[u8]) -> (FlakeClosure, FakeCache, String, Vec<u8>) {
           shell = "${boot}/bin/sh";
           stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
         in {
+          devShells.SYSTEM.default = self.packages.SYSTEM.default;
           packages.SYSTEM.default = derivation {
             name = "app";
             inherit system stdenv;
@@ -1379,3 +1383,6 @@ fn local_sources_never_replace_signed_cache_references_or_the_shell() {
     assert!(!cache.requested(&path));
     assert!(!dirs.store.join(base(&path)).exists());
 }
+
+#[path = "closure/generated.rs"]
+mod generated;

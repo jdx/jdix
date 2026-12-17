@@ -182,7 +182,7 @@ MISE_PKG_TEST_NIXPKGS_TARBALL=$HOME/parity/nixpkgs.tar.gz MISE_PKG_TEST_CACHE=$H
 
 ## Build with pre-relocated inputs on Linux or macOS
 
-On Linux or macOS, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pkg_nix_runtime::DerivationPlan`. Bind each source or derivation output with `StagedInput::from_relocation(edge, original_store_path, &report)`. The caller must authenticate the graph, including the mapping from a derivation and output name to the original store path. Nix's top-level JSON alone cannot establish that mapping. Use a trusted `mise_pkg_relocate::Report` containing only verified dependencies of this build. Keep those private trees immutable and available for the lifetime of the result.
+On Linux or macOS, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pkg_nix_runtime::DerivationPlan`. Bind each source or derivation output with `StagedInput::from_relocation(edge, original_store_path, &report)`. The caller must authenticate the graph, including the mapping from a derivation and output name to the original store path. Nix's top-level JSON alone cannot establish that mapping. Use a trusted `mise_pkg_relocate::Report` containing only verified dependencies of this build. Keep those private trees immutable and available for the lifetime of the result. The plan rewrites every complete `/nix/store/<hash>-<name>` path in the arguments and environment to its private location, and `out` to the private output. As in Nix, `builtins.placeholder "out"` (`/1rz4g4…`) first becomes the output's store path, so the builder sees the private output there too. The recipe ID still covers the derivation as written. Plans from earlier versions used a different recipe identity, so their directories never block a new build.
 
 `execute_trusted()` on a runtime plan requires the host sandbox: `/usr/bin/bwrap` on Linux, `/usr/bin/sandbox-exec` on macOS. On Linux it runs the staged builder in new namespaces, including a user namespace in which it runs as uid 1000 and gid 100, with no external network, read-only input trees, a writable private build directory, and private proc and dev mounts. No host shell or system Nix is mounted. The current implementation requires a self-contained builder. Missing isolation fails the build.
 
@@ -194,7 +194,7 @@ Every isolated build first runs the host's `true` in the host sandbox. On macOS 
 
 Call `check_sandbox()` ahead of time to skip builds on a host that can't run them. An error means no build can run here, so go straight to a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when the check was inconclusive: it found no Bubblewrap setup failure but never saw the probe run. That happens when the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, those binds were refused, the probe was killed, or it couldn't be started because of a temporary resource limit (for example, running out of file descriptors or memory). Any other failure to launch Bubblewrap, such as a missing, non-executable or corrupt binary, is an error. An unverified result is not evidence that the sandbox works.
 
-Both success results describe the host, not a particular build. The check never mounts a build's staged inputs or private build directory, so a build can still fail with `BuildError::Failed` if the host denies one of those binds. Treat a failed build as a possible reason to use the cache too:
+Both success results describe the host, not a particular build. The check never mounts a build's staged inputs or private build directory, so a build can still fail with `BuildError::Failed` if the host denies one of those binds. Treat a failed build as a possible reason to use the cache too. `BuildError::Disallowed` and `BuildError::TooLarge` are different: the build ran, and its output broke the derivation's own `outputChecks`. As in Nix, a cached substitute is not checked against those rules, so falling back accepts it on the cache's signature alone. Stop instead if the rules must hold whatever the output's origin:
 
 ```rust
 use mise_pkg_nix_build::check_sandbox;
@@ -203,7 +203,8 @@ if let Err(error) = check_sandbox() {
     eprintln!("{error}");
     // Install a cached output instead of building it.
 } else {
-    // Build, and fall back to the cache if the build fails.
+    // Build, and fall back to the cache if the build fails or the
+    // sandbox refuses it.
 }
 ```
 
@@ -369,10 +370,10 @@ let output = graph.execute_trusted(&mut cache)?;
 
 Keep the store exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `RelocatedBuildCache` between builds in that store. The executor audits each cached tree again before reuse. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
 
-To run the synthetic four-node graph offline on Linux, point `MISE_PKG_TEST_STATIC_SH` at a trusted statically linked shell that works when installed as `bin/sh`. The test copies it into a disposable private store and runs it only inside Bubblewrap. On macOS the test runs by default with an ad hoc signed copy of `/bin/dash` inside `sandbox-exec`.
+To run the synthetic graph tests offline on Linux, point `MISE_PKG_TEST_STATIC_SH` at a trusted statically linked shell that works when installed as `bin/sh`. The tests copy it into a disposable private store and run it only inside Bubblewrap. On macOS they run by default with an ad hoc signed copy of `/bin/dash` inside `sandbox-exec`. The four-node graph checks scheduling and reuse. The placeholder test checks that a builder given `builtins.placeholder "out"` in its arguments and environment writes to the private output.
 
 ```sh
-cargo test --offline --locked -p mise-pkg-nix-build --lib relocated::tests::isolated_diamond -- --ignored
+MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --lib relocated::tests::isolated -- --ignored
 ```
 
 ## Reproduce the offline integration test

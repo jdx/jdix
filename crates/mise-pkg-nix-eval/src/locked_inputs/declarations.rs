@@ -8,9 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// Accepts static `inputs.NAME.url` strings of the form `github:OWNER/REPO`
 /// or `gitlab:OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
-/// and an optional boolean `flake`. Every lock pin must match its original
+/// and an optional boolean `flake`. These pins must match their original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
 /// owners, implicit inputs and registry lookups are unsupported.
+/// The shorthand `nixpkgs/REF` requires an indirect original with that
+/// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
 /// GitHub also accepts a single named component in place of FULL_REV when it
 /// exactly matches `original.ref`. Names must begin with a lowercase ASCII
 /// letter and contain only ASCII letters, digits, dots, underscores or hyphens.
@@ -239,9 +241,36 @@ pub(super) fn direct_urls<'a>(
     Ok(urls)
 }
 
+fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result<&'a str, Error> {
+    // Git's null object ID cannot pin a named ref.
+    if source.rev.bytes().all(|b| b == b'0') {
+        return Err(Error::InvalidSource(id.into()));
+    }
+    original
+        .get("ref")
+        .and_then(|value| value.as_str())
+        .filter(|name| github_ref(name))
+        .ok_or_else(|| Error::UnsupportedSource(id.into()))
+}
+
 // Construct the only accepted spelling from validated components. Never
 // decode, normalize, follow a redirect or interpret arbitrary URL options.
 fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<String, Error> {
+    // Recognize a pinned shorthand without resolving a registry entry.
+    if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
+        if original
+            .keys()
+            .any(|key| !matches!(key.as_str(), "type" | "id" | "ref"))
+            || original.get("id").and_then(|v| v.as_str()) != Some("nixpkgs")
+            || source.forge != Forge::Github
+            || source.owner != "NixOS"
+            || source.repo != "nixpkgs"
+            || source.dir.is_some()
+        {
+            return Err(Error::UnsupportedSource(id.into()));
+        }
+        return Ok(format!("nixpkgs/{}", named_ref(id, source, original)?));
+    }
     let forge = match source.forge {
         Forge::Github => "github",
         Forge::Gitlab => "gitlab",
@@ -271,13 +300,7 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
         if source.forge != Forge::Github || original.contains_key("rev") {
             return Err(Error::UnsupportedSource(id.into()));
         }
-        // Git's null object ID cannot pin a named ref.
-        if source.rev.bytes().all(|b| b == b'0') {
-            return Err(Error::InvalidSource(id.into()));
-        }
-        let name = text("ref")
-            .filter(|name| github_ref(name))
-            .ok_or_else(|| Error::UnsupportedSource(id.into()))?;
+        let name = named_ref(id, source, original)?;
         url.push('/');
         url.push_str(name);
     } else if original.contains_key("rev") {

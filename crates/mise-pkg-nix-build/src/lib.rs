@@ -60,6 +60,8 @@ mod sources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
 
+#[cfg(target_os = "linux")]
+pub use closure::dev_shell_inputs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, Origin};
 pub use derivation::{
