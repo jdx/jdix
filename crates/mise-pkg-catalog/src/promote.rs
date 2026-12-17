@@ -2,18 +2,11 @@
 //! channel update. Only the verified bytes and the independently rebuilt bundle
 //! cross the publication boundary. Never reopen staging files here.
 use crate::{Bundle, Result, Verified, digest, read};
-use serde::{Deserialize, Serialize};
+use mise_pkg_index::feed::Checkpoint;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Pointer {
-    sequence: u64,
-    snapshot_sha256: String,
-}
 
 fn directory(path: &Path) -> Result<()> {
     match fs::create_dir(path) {
@@ -66,18 +59,15 @@ pub(super) fn publish(
     let fresh = !feed.try_exists()?;
     directory(&feed)?;
     let channel = feed.join("stable.json");
-    let next = Pointer {
-        sequence: verified.snapshot.sequence,
-        snapshot_sha256: digest(&verified.snapshot_bytes),
-    };
+    let next = verified.snapshot.checkpoint();
     // An interrupted response may leave the caller with the old checkpoint
     // even though the intended pointer was published. Recheck every object.
     let retry = match channel.symlink_metadata() {
         Ok(_) => {
-            let current: Pointer = serde_json::from_slice(&read(&channel, 256)?)?;
-            if current == next {
+            let current = Checkpoint::from_pointer(&read(&channel, 256)?)?;
+            if &current == next {
                 true
-            } else if format!("{}:{}", current.sequence, current.snapshot_sha256) == previous {
+            } else if current.to_string() == previous {
                 false
             } else {
                 return Err("channel changed since the supplied checkpoint".into());
@@ -94,20 +84,20 @@ pub(super) fn publish(
     }
     let manifests = feed.join("manifests");
     directory(&manifests)?;
-    let manifest = manifests.join(&verified.snapshot.manifest_sha256);
+    let manifest = manifests.join(verified.snapshot.manifest_sha256());
     directory(&manifest)?;
     immutable(&manifest, "manifest.json", &bundle.manifest)?;
     immutable(&manifest, "manifest.sig", &verified.manifest_signature)?;
 
     let snapshots = feed.join("snapshots");
     directory(&snapshots)?;
-    let snapshot = snapshots.join(&next.snapshot_sha256);
+    let snapshot = snapshots.join(next.snapshot_sha256());
     directory(&snapshot)?;
     immutable(&snapshot, "snapshot.json", &verified.snapshot_bytes)?;
     immutable(&snapshot, "snapshot.sig", &verified.snapshot_signature)?;
 
     if !retry {
-        pending(&feed, &serde_json::to_vec(&next)?)?.persist(channel)?;
+        pending(&feed, &serde_json::to_vec(next)?)?.persist(channel)?;
     }
     Ok(())
 }

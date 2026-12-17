@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use mise_pkg_index::{Bundle, Manifest, Resolution, generate, generate_install};
+use ed25519_dalek::{Signer, SigningKey};
+use mise_pkg_index::{
+    Bundle, Resolution,
+    feed::{Snapshot, encode_snapshot},
+    generate, generate_install,
+};
 mod install;
 mod promote;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fs;
@@ -13,46 +17,12 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const LIMIT: u64 = 16 << 20; // Match mise-pkg lookup's manifest and shard limits.
-const FORMAT: &str = "mise-pkg-snapshot-v1";
 const USAGE: &str = "mise-pkg-catalog stage DEST SEQUENCE ISSUED EXPIRES ROW.json... < seed.raw
 mise-pkg-catalog stage-install DEST SEQUENCE ISSUED EXPIRES CACHE ROW.json... < seed.raw
 mise-pkg-catalog verify CATALOG PUBLIC.key NOW new|SEQUENCE:SNAPSHOT_SHA256
 mise-pkg-catalog verify-install CATALOG PUBLIC.key NOW CHECKPOINT CACHE ROW.json...
 mise-pkg-catalog promote-install DEST CATALOG PUBLIC.key NOW CHECKPOINT STAGING_CACHE SERVING_CACHE ROW.json...
 Times are Unix seconds. The seed must contain exactly 32 raw bytes.";
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Snapshot {
-    format: String,
-    sequence: u64,
-    issued: u64,
-    expires: u64,
-    manifest_sha256: String,
-}
-
-impl Snapshot {
-    fn check(&self, now: u64, previous: &str, bytes: &[u8]) -> Result<String> {
-        if self.format != FORMAT || self.sequence == 0 {
-            return Err("unsupported snapshot format or zero sequence".into());
-        }
-        if !(self.issued..self.expires).contains(&now) {
-            return Err("snapshot outside validity window".into());
-        }
-        let hash = digest(bytes);
-        if previous != "new" {
-            let (number, pinned) = previous.split_once(':').ok_or("invalid checkpoint")?;
-            let number = number.parse::<u64>()?;
-            if number == 0 || pinned.len() != 64 || !pinned.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("invalid checkpoint".into());
-            }
-            if self.sequence < number || (self.sequence == number && hash != pinned) {
-                return Err("catalog rollback or conflicting snapshot".into());
-            }
-        }
-        Ok(format!("{}:{hash}", self.sequence))
-    }
-}
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -102,7 +72,6 @@ fn file_count(path: &Path) -> Result<usize> {
 }
 
 struct Verified {
-    checkpoint: String,
     snapshot: Snapshot,
     snapshot_bytes: Vec<u8>,
     snapshot_signature: [u8; 64],
@@ -110,21 +79,22 @@ struct Verified {
 }
 
 fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<Verified> {
-    let bytes = read(&dir.join("snapshot.json"), 4096)?;
-    let signature = Signature::from_bytes(&raw(&dir.join("snapshot.sig"))?);
-    VerifyingKey::from_bytes(key)
-        .and_then(|key| key.verify_strict(&bytes, &signature))
-        .map_err(|_| "invalid snapshot signature or public key")?;
-    let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
-    let checkpoint = snapshot.check(now, previous, &bytes)?;
-
-    let snapshot_bytes = bytes;
+    let previous = match previous {
+        "new" => None,
+        text => Some(text.parse()?),
+    };
+    let snapshot_bytes = read(&dir.join("snapshot.json"), 4096)?;
+    let snapshot_signature = raw(&dir.join("snapshot.sig"))?;
+    let snapshot = Snapshot::verify(
+        &snapshot_bytes,
+        &snapshot_signature,
+        key,
+        now,
+        previous.as_ref(),
+    )?;
     let bytes = read(&dir.join("manifest.json"), LIMIT)?;
-    if digest(&bytes) != snapshot.manifest_sha256 {
-        return Err("snapshot does not cover this manifest".into());
-    }
     let manifest_signature = raw(&dir.join("manifest.sig"))?;
-    let manifest = Manifest::verify(&bytes, &manifest_signature, key)?;
+    let manifest = snapshot.open_manifest(&bytes, &manifest_signature)?;
     let directory: Directory = serde_json::from_slice(&bytes)?;
     let shards = dir.join("shards");
     if !shards.symlink_metadata()?.is_dir() || directory.shards.is_empty() {
@@ -138,10 +108,9 @@ fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<Verifi
         manifest.open(&tool, &system, &read(&shards.join(hash), LIMIT)?)?;
     }
     Ok(Verified {
-        checkpoint,
         snapshot,
         snapshot_bytes,
-        snapshot_signature: signature.to_bytes(),
+        snapshot_signature,
         manifest_signature,
     })
 }
@@ -174,14 +143,7 @@ fn stage(
     files: &[String],
 ) -> Result<String> {
     let bundle = build(cache, None, files)?;
-    let snapshot = Snapshot {
-        format: FORMAT.into(),
-        sequence,
-        issued,
-        expires,
-        manifest_sha256: digest(&bundle.manifest),
-    };
-    let snapshot = serde_json::to_vec(&snapshot)?;
+    let snapshot = encode_snapshot(sequence, issued, expires, &bundle.manifest)?;
     let mut seed = [0; 32];
     let mut stdin = io::stdin().lock();
     stdin.read_exact(&mut seed)?;
@@ -208,7 +170,10 @@ fn stage(
         )?;
         fs::write(catalog.join(format!("{name}.json")), bytes)?;
     }
-    let checkpoint = verify(&catalog, &public, issued, "new")?.checkpoint;
+    let checkpoint = verify(&catalog, &public, issued, "new")?
+        .snapshot
+        .checkpoint()
+        .to_string();
     if !matches!(dest.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return Err("destination already exists".into());
     }
@@ -224,7 +189,7 @@ fn verify_install(
     files: &[String],
 ) -> Result<Bundle> {
     let rebuilt = build(Some(cache), compare, files)?;
-    if digest(&rebuilt.manifest) != verified.snapshot.manifest_sha256 {
+    if digest(&rebuilt.manifest) != verified.snapshot.manifest_sha256() {
         return Err(
             "catalog differs from the supplied resolutions or serving cache metadata".into(),
         );
@@ -258,7 +223,7 @@ fn run() -> Result<String> {
                 files,
             )?;
             promote::publish(Path::new(dest), &key, previous, &verified, bundle)?;
-            Ok(verified.checkpoint)
+            Ok(verified.snapshot.checkpoint().to_string())
         }
         [cmd, dir, key, now, previous, extra @ ..]
             if cmd == "verify" || cmd == "verify-install" =>
@@ -276,7 +241,7 @@ fn run() -> Result<String> {
                 }
                 _ => return Err(USAGE.into()),
             }
-            Ok(verified.checkpoint)
+            Ok(verified.snapshot.checkpoint().to_string())
         }
         [cmd, dest, seq, issued, expires, args @ ..] => {
             let (cache, files) = match (cmd.as_str(), args) {
