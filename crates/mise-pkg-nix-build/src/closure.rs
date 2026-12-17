@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
 use std::path::Path;
 
+mod receipt;
+pub use receipt::SubstitutionReceipt;
+
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.
 const MAX_NARINFO: u64 = 64 * 1024 + 1;
