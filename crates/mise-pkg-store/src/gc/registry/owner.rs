@@ -6,10 +6,52 @@ use rustix::fs::{CWD, RenameFlags, renameat_with};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
-    fs,
+    fs::{self, File},
     io::{self, Write},
+    os::unix::fs::DirBuilderExt,
     path::Path,
 };
+
+pub(super) const RETIRED: &str = "retired";
+
+/// The caller must not publish or launch. Call [Self::cancel] before
+/// retrying to retire any record left by a failed directory sync.
+#[derive(thiserror::Error)]
+#[error("could not commit store owner: {source}")]
+pub struct ClaimError {
+    source: io::Error,
+    recovery: Option<Box<(Registry, Owner)>>,
+}
+
+impl std::fmt::Debug for ClaimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimError")
+            .field("source", &self.source)
+            .field("needs_cancellation", &self.recovery.is_some())
+            .finish()
+    }
+}
+
+impl From<io::Error> for ClaimError {
+    fn from(source: io::Error) -> Self {
+        Self {
+            source,
+            recovery: None,
+        }
+    }
+}
+
+impl ClaimError {
+    /// Cancel only this attempt. Safe to retry after a transient failure.
+    /// A failure before the record became visible needs no cleanup. Dropping
+    /// this error without cancellation may conservatively retain the root.
+    pub fn cancel(&self) -> io::Result<()> {
+        match self.recovery.as_deref() {
+            Some((registry, owner)) => registry.retire(owner),
+            None => Ok(()),
+        }
+    }
+}
 
 /// One supervised invocation. Only [Self::finish] retires its root. If the
 /// launcher disappears its descendants may still be using the installation.
@@ -34,10 +76,11 @@ impl Registry {
     /// Retain an authenticated, installed output before launching a flake app.
     /// Each invocation gets a distinct durable lease. Retain its handle until
     /// every consumer exits. This does not execute or monitor processes.
-    pub fn start_application(&self, object: &Object) -> io::Result<ApplicationLease<'_>> {
+    /// On error, call [ClaimError::cancel] and do not launch.
+    pub fn start_application(&self, object: &Object) -> Result<ApplicationLease<'_>, ClaimError> {
         Ok(ApplicationLease {
             registry: self,
-            owner: self.claim(object, RootKind::Lease)?,
+            owner: self.claim(object, RootKind::Lease, sync_directory)?,
         })
     }
 
@@ -45,11 +88,12 @@ impl Registry {
     /// Hold [Self::lease] through publication. Persist the opaque ID alongside
     /// the authenticated root in trusted installation metadata. Each call
     /// creates an independent owner, even for identical packages.
+    /// On error, call [ClaimError::cancel] and do not publish.
     ///
     /// If publication is uncertain, leave the receipt in place. Losing the ID
     /// conservatively retains the root. Keep IDs out of portable lockfiles.
-    pub fn record_installation(&self, object: &Object) -> io::Result<String> {
-        Ok(self.claim(object, RootKind::Receipt)?.id)
+    pub fn record_installation(&self, object: &Object) -> Result<String, ClaimError> {
+        Ok(self.claim(object, RootKind::Receipt, sync_directory)?.id)
     }
 
     /// Retire only the specified receipt. Serialize with prefix publication,
@@ -61,7 +105,12 @@ impl Registry {
         self.retire(&Owner::new(id, &root)?)
     }
 
-    fn claim(&self, object: &Object, kind: RootKind) -> io::Result<Owner> {
+    fn claim(
+        &self,
+        object: &Object,
+        kind: RootKind,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<Owner, ClaimError> {
         let (_, root) = encode(kind, object)?;
         let activity = StoreLock::shared(store::open_private(&self.store)?)?;
         let directory = self.store.join(DIRECTORY);
@@ -76,10 +125,8 @@ impl Registry {
         let owner = Owner::new(nonce, &root)?;
         // Never reuse an old generation. A replayed uninstall must not affect
         // a new installation, even if the random suffix happens to repeat.
-        match fs::symlink_metadata(directory.join(owner.finished())) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-            Ok(_) => return Err(invalid("previously retired owner")),
+        if retired_record(&directory, &owner)?.is_some() {
+            return Err(invalid("previously retired owner").into());
         }
         pending.write_all(owner.record.as_bytes())?;
         pending.as_file().sync_all()?;
@@ -89,10 +136,25 @@ impl Registry {
             CWD,
             directory.join(owner.active()),
             RenameFlags::NOREPLACE,
-        )?;
+        )
+        .map_err(io::Error::from)?;
         pending.disable_cleanup(true);
-        sync_directory(&dir.0)?;
+        if let Err(source) = sync(&dir.0) {
+            let registry = Registry {
+                store: self.store.clone(),
+            };
+            return Err(ClaimError {
+                source,
+                recovery: Some(Box::new((registry, owner))),
+            });
+        }
         Ok(owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_claim_sync(&self, object: &Object, kind: RootKind) -> ClaimError {
+        self.claim(object, kind, |_| Err(io::Error::other("test sync failure")))
+            .unwrap_err()
     }
 
     fn retire(&self, owner: &Owner) -> io::Result<()> {
@@ -100,15 +162,34 @@ impl Registry {
         let directory = self.store.join(DIRECTORY);
         let dir = StoreLock::exclusive(store::open_private(&directory)?)?;
         let active = directory.join(owner.active());
-        let finished = directory.join(owner.finished());
+        let history = directory.join(RETIRED);
         match read_record(&active) {
             Ok((_, record)) if record == owner.record => {
-                renameat_with(CWD, active, CWD, finished, RenameFlags::NOREPLACE)?;
+                let archive = match open_history(&directory)? {
+                    Some(dir) => dir,
+                    None => {
+                        fs::DirBuilder::new().mode(0o700).create(&history)?;
+                        store::open_private(&history)?
+                    }
+                };
+                // Retry this sync even if a previous attempt left the directory.
+                sync_directory(&dir.0)?;
+                renameat_with(
+                    CWD,
+                    active,
+                    &archive,
+                    owner.finished(),
+                    RenameFlags::NOREPLACE,
+                )?;
+                sync_directory(&archive)?;
             }
             Ok(_) => return Err(invalid("owner record changed")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if read_record(&finished)?.1 != owner.record {
-                    return Err(invalid("retired owner record changed"));
+                if retired_record(&directory, owner)?.as_deref() != Some(&owner.record) {
+                    return Err(invalid("missing or changed retirement record"));
+                }
+                if let Some(archive) = open_history(&directory)? {
+                    sync_directory(&archive)?;
                 }
             }
             Err(e) => return Err(e),
@@ -117,9 +198,32 @@ impl Registry {
     }
 }
 
+fn open_history(directory: &Path) -> io::Result<Option<File>> {
+    match store::open_private(&directory.join(RETIRED)) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn retired_record(directory: &Path, owner: &Owner) -> io::Result<Option<String>> {
+    // Look up this generation directly, including a prior flat marker.
+    let name = owner.finished();
+    let archived = open_history(directory)?.map(|_| directory.join(RETIRED).join(&name));
+    for path in archived.into_iter().chain([directory.join(name)]) {
+        match read_record(&path) {
+            Ok((_, record)) => return Ok(Some(record)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 // Bind both the name and the record to the exact generation, role and
 // authenticated root. A renamed application must never look like an idle
 // process lease. Completed records intentionally remain for safe retries.
+#[derive(Debug)]
 struct Owner {
     id: String,
     suffix: String,

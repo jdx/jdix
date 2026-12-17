@@ -116,6 +116,9 @@ pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<St
 
 /// Persistent roots in a dedicated private [crate::Client::install] store.
 /// Use a stable path under trusted parents and cooperating writers.
+/// All cooperating processes must use the same registry format. Once the
+/// first individual owner is recorded, earlier readers cannot plan and
+/// earlier writers cannot arbitrate conflicting identities.
 /// Pins and [Lease::record_receipt] are permanent. Installations and
 /// applications can retire individual records. No objects are removed.
 /// A durable root commits to the signed metadata of the root object. Callers
@@ -349,6 +352,12 @@ impl Registry {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let name = entry.file_name();
+            if name == owner::RETIRED {
+                // Only a successful retirement can move a record here. Validate
+                // the directory, but leave history out of live-root scans.
+                store::open_private(&entry.path())?;
+                continue;
+            }
             let bytes = name.as_encoded_bytes();
             let pending = bytes
                 .strip_prefix(PENDING.as_bytes())
@@ -406,7 +415,7 @@ impl Registry {
 }
 
 mod owner;
-pub use owner::ApplicationLease;
+pub use owner::{ApplicationLease, ClaimError};
 
 fn pending_record(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
     tempfile::Builder::new()

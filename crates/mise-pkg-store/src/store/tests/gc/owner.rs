@@ -20,7 +20,15 @@ fn overlapping_applications_retain_only_their_reachable_closure() {
         .unwrap();
     let object = installed[0].object.clone();
     let dep = installed[1].object.clone();
-    let entries = [&object, &dep].map(|object| Entry {
+    const OTHER: &str = "/nix/store/22222222222222222222222222222222-unrelated";
+    let unrelated = Cache::signed(OTHER, "", &bytes, &bytes);
+    let other = unrelated
+        .client
+        .install(OTHER, &store, |key| Ok(unrelated.fetch(key)))
+        .unwrap()
+        .remove(0)
+        .object;
+    let entries = [&object, &dep, &other].map(|object| Entry {
         object,
         unreferenced_since: None,
     });
@@ -34,12 +42,20 @@ fn overlapping_applications_retain_only_their_reachable_closure() {
     let second = registry.start_application(&object).unwrap();
     first.finish().unwrap();
     let snapshot_while_running = snapshot();
-    for entry in snapshot_while_running.objects {
+    let decision = |path: &str| {
+        snapshot_while_running
+            .objects
+            .iter()
+            .find(|d| d.object.store_path == path)
+            .unwrap()
+    };
+    for path in [ROOT, DEP] {
         assert_eq!(
-            entry.reasons,
+            decision(path).reasons,
             BTreeSet::from([reason(&object, RootKind::Lease)])
         );
     }
+    assert!(decision(OTHER).is_candidate());
     second.finish().unwrap();
     assert!(snapshot().objects.iter().all(|d| d.is_candidate()));
     assert_eq!(fs::read(store.join(NAME)).unwrap(), b"data");
@@ -299,4 +315,72 @@ fn invalid_retirements_and_retired_owners_cannot_affect_permanent_roots() {
             reason(&object, RootKind::Pin)
         ])
     );
+}
+
+#[test]
+fn failed_claim_sync_can_be_cancelled_without_releasing_a_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let snapshot = || {
+        Registry::open(&store)
+            .unwrap()
+            .plan(&inventory(&entries), 1, 0)
+            .unwrap()
+    };
+    for kind in [RootKind::Receipt, RootKind::Lease] {
+        let failure = registry.fail_claim_sync(&object, kind);
+        assert_eq!(
+            snapshot().objects[0].reasons,
+            BTreeSet::from([reason(&object, kind)])
+        );
+        let retry = registry.record_installation(&object).unwrap();
+        failure.cancel().unwrap();
+        failure.cancel().unwrap();
+        assert_eq!(
+            snapshot().objects[0].reasons,
+            BTreeSet::from([reason(&object, RootKind::Receipt)])
+        );
+        registry.retire_installation(&object, &retry).unwrap();
+        assert!(snapshot().objects[0].is_candidate());
+    }
+}
+
+#[test]
+fn retirement_history_is_only_read_for_the_requested_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let snapshot = || registry.plan(&inventory(&entries), 1, 0);
+    let first = registry.start_application(&object).unwrap();
+    first.finish().unwrap();
+    let directory = store.join(".mise-pkg-roots-v1");
+    let history = directory.join("retired");
+    let marker = fs::read_dir(&history).unwrap().next().unwrap().unwrap();
+    let bytes = fs::read(marker.path()).unwrap();
+    fs::write(marker.path(), b"changed").unwrap();
+    assert!(first.finish().is_err());
+    let second = registry.start_application(&object).unwrap();
+    assert!(!snapshot().unwrap().objects[0].is_candidate());
+    second.finish().unwrap();
+    assert!(snapshot().unwrap().objects[0].is_candidate());
+    fs::write(marker.path(), bytes).unwrap();
+    fs::rename(marker.path(), directory.join(marker.file_name())).unwrap();
+    first.finish().unwrap();
+    assert!(snapshot().unwrap().objects[0].is_candidate());
+    fs::rename(&history, temp.path().join("elsewhere")).unwrap();
+    symlink(temp.path().join("elsewhere"), history).unwrap();
+    assert!(snapshot().is_err());
+    assert!(registry.start_application(&object).is_err());
+    assert!(second.finish().is_err());
 }
