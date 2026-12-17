@@ -1,4 +1,6 @@
 use super::{Entry, MAX_PATH, VerifiedSource, invalid, io, validate_path};
+use crate::nar;
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
 const MAX_LINK_BYTES: usize = 8 << 20;
@@ -31,6 +33,42 @@ impl<'a> LargeSource<'a> {
     /// This computes an identity without writing to the host store.
     pub fn source_path(&self) -> Result<String, crate::Error> {
         crate::identity::nar("source", self.0.digest, &[])
+    }
+
+    /// Logical store path from copying a node by its basename. Resolve
+    /// parent links inside the archive but copy a final symlink as link data.
+    /// The empty path denotes the complete archive named `source`.
+    /// Each call hashes the selected subtree; use [Self::copied_path_metered]
+    /// for a shared work budget across multiple calls.
+    pub fn copied_path(&self, path: &str) -> io::Result<String> {
+        self.copied_path_metered(path, |_| Ok(()))
+    }
+
+    /// Charge lookup work as in [Self::resolve_metered] and the complete
+    /// standalone NAR byte count before hashing. The root digest is cached.
+    pub fn copied_path_metered(
+        &self,
+        path: &str,
+        mut charge: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<String> {
+        if path.is_empty() {
+            return self
+                .source_path()
+                .map_err(|_| invalid("invalid source identity"));
+        }
+        let (resolved, _) = self.resolve_metered(path, false, &mut charge)?;
+        let node = self.0.entries[resolved.as_bytes()].node;
+        let len = nar::MAGIC.len() as u64;
+        let padding = nar::padding(len);
+        charge(8 + nar::MAGIC.len() + padding.len() + node.len())?;
+        let digest = Sha256::new_with_prefix(len.to_le_bytes())
+            .chain_update(nar::MAGIC)
+            .chain_update(padding)
+            .chain_update(node)
+            .finalize();
+        let name = path.rsplit('/').next().expect("nonempty source path");
+        crate::identity::nar(name, digest.into(), &[])
+            .map_err(|_| invalid("invalid copied source name"))
     }
 
     /// Uncompressed bytes charged to a caller's aggregate archive budget.
@@ -125,6 +163,7 @@ impl<'a> LargeSource<'a> {
         self.0
             .entries
             .get(path.as_bytes())
+            .map(|v| &v.entry)
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
@@ -158,7 +197,7 @@ impl<'a> LargeSource<'a> {
                     continue; // archive root
                 }
                 let Some(slash) = name.iter().position(|&byte| byte == b'/') else {
-                    return Some((name, entry));
+                    return Some((name, &entry.entry));
                 };
                 // Seek only after encountering a descendant. Siblings such
                 // as foo-file and foo.z sort between foo and foo/sub. The

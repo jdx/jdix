@@ -442,3 +442,65 @@ fn metered_lookup_can_leave_the_last_link_untouched() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Interrupted);
 }
+
+#[test]
+fn copied_paths_preserve_node_kind_mode_and_basename() {
+    // Nix 2.36.0 interpolation of these synthetic paths from a pinned tree.
+    let bytes = tree(true, b"payload", b"lib");
+    let archive = LargeSource::verify(&bytes, EXEC).unwrap();
+    for (path, expected) in [
+        ("alias", "/nix/store/mmzhhw9rbvybpakz38li9db1qi2wrdiw-alias"),
+        ("lib", "/nix/store/a2jc1h79r20jqqgdfxymk94adc5d1awq-lib"),
+        ("run", "/nix/store/93mvczpr66l31iw7vd5zf3gq3yniz524-run"),
+        (
+            "alias/flake.nix",
+            "/nix/store/g252skngc5kcmbpid7l4pmiy3n96f79v-flake.nix",
+        ),
+    ] {
+        assert_eq!(archive.copied_path(path).unwrap(), expected);
+    }
+    assert_eq!(
+        archive.copied_path("").unwrap(),
+        archive.source_path().unwrap()
+    );
+    let other = tree(false, b"payload", b"lib");
+    let regular = LargeSource::verify(&other, REGULAR).unwrap();
+    assert_ne!(
+        archive.copied_path("run").unwrap(),
+        regular.copied_path("run").unwrap()
+    );
+    assert_eq!(
+        archive.copied_path("lib").unwrap(),
+        regular.copied_path("lib").unwrap()
+    );
+}
+
+#[test]
+fn copied_paths_charge_only_selected_bytes_and_reject_escaping_parents() {
+    let bytes = tree(false, b"payload", b"../outside");
+    let archive = LargeSource::verify(&bytes, &pin(&bytes)).unwrap();
+    let standalone = pack(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"payload",
+        b")",
+    ]);
+    let mut charges = vec![];
+    let err = archive
+        .copied_path_metered("run", |n| {
+            charges.push(n);
+            if n >= standalone.len() {
+                return Err(ErrorKind::QuotaExceeded.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::QuotaExceeded);
+    assert_eq!(charges.last(), Some(&standalone.len()));
+    assert!(archive.copied_path("alias/flake.nix").is_err());
+    assert!(archive.copied_path("../run").is_err());
+    assert!(archive.copied_path("missing").is_err());
+}
