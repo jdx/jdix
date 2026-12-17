@@ -229,6 +229,9 @@ impl DevShellPlan {
     /// It can export variables, change directories, replace the command or
     /// exit early, even with status zero. A plain `false` does not abort
     /// unless the hook enables errexit. A missing hook is a no-op.
+    /// The prepared hook is exported as `shellHook`. Its full environment
+    /// entry including the NUL terminator must fit in 128 KiB. The combined
+    /// environment and argv remain subject to the host's exec limits.
     pub fn run_trusted_with_hook(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
         self.invoke(argv, None, self.command_hook.as_deref(), Command::output)
     }
@@ -271,6 +274,15 @@ impl DevShellPlan {
             program.is_empty() || program.starts_with(b"-")
         }) {
             return Err(Invalid("expected a development command".into()));
+        }
+        // Linux limits each exec string to 32 pages. Enforce the 4 KiB
+        // page bound even on larger-page hosts, before any setup or hook
+        // side effects. Use the prepared text after placeholder expansion.
+        const MAX_HOOK_BYTES: usize = 128 * 1024 - b"shellHook=\0".len();
+        if hook.is_some_and(|text| text.len() > MAX_HOOK_BYTES) {
+            return Err(Unsupported(
+                "shellHook environment entry exceeds 128 KiB".into(),
+            ));
         }
         check_sandbox()?;
         let etc = tempfile::tempdir()?;

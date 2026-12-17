@@ -592,3 +592,16 @@ export VALUE="$(<message)"
             .is_err()
     );
 }
+
+#[test]
+fn oversized_export_is_rejected_before_launch_only_when_requested() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    let hook = "x".repeat(128 * 1024 - "shellHook=".len());
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["shellHook"] = json!(hook);
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    assert_eq!(plan.shell_hook(), Some(hook.as_str()));
+    assert!(
+        matches!(plan.run_trusted_with_hook(&["/bin/sh"]),Err(BuildError::Unsupported(m)) if m.contains("128 KiB"))
+    );
+}
