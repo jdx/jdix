@@ -317,6 +317,33 @@ class Replay(unittest.TestCase):
         self.assertEqual(result["held"], 2)
         self.assertTrue(result["complete"])
 
+    def test_daily_scan_retains_complete_output_when_an_ancestor_denies_sync(self):
+        ancestor = self.root / "traverse-only"
+        ancestor.mkdir(mode=0o300)
+        self.addCleanup(ancestor.chmod, 0o700)
+        sync = daily_scan.sync_directory
+
+        def denied(path):
+            if path == ancestor:
+                raise PermissionError("ancestor is traverse-only")
+            sync(path)
+
+        self.narinfo(self.new, [])
+        with patch.object(daily_scan, "sync_directory", side_effect=denied), patch.object(
+            daily_scan, "collect", return_value={"new.aarch64-darwin": "http_404"},
+        ):
+            result = self.advance_daily("traverse-only/report")
+        self.assertTrue(result["complete"])
+        public = ancestor / "report"
+        retained = Path(result["retained_output"])
+        self.assertEqual(retained.parent, self.root / "daily-progress")
+        files = {path.relative_to(public): path.read_bytes() for path in public.rglob("*") if path.is_file()}
+        retained_files = {path.relative_to(retained): path.read_bytes() for path in retained.rglob("*") if path.is_file()}
+        self.assertEqual(files, retained_files)
+        self.assertIn(Path("native-x86_64-linux.json"), files)
+        self.assertIn(Path("candidates/manifest.json"), files)
+        self.assertEqual(candidates.decode(files[Path("result.json")]), result)
+
     def test_recreated_capture_gets_its_own_daily_progress(self):
         generation = daily_scan.capture_generation(self.capture)
         self.assertEqual(daily_scan.capture_generation(self.capture), generation)

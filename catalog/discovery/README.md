@@ -149,10 +149,13 @@ collects one bounded page and checkpoints progress for the release,
 approval digest, scope and capture generation. On interruption, rerun with
 the same workspace and scope to resume the recorded page. The scan records
 batch outcomes before generating the report and syncs the output before
-advancing the checkpoint. A stop before an outcome is recorded can repeat
-the bounded request. An exhausted request budget keeps the job pending
-without consuming its retry. A completed sweep makes no further collection
-requests. For a whole-release sweep, omit `--shard`.
+advancing the checkpoint. If an output ancestor denies the read access
+needed for syncing, the scan retains a complete copy in an `output-*`
+directory beside its checkpoint and reports its path in `retained_output`.
+A stop before an outcome is recorded can repeat the bounded request. An
+exhausted request budget keeps the job pending without consuming its retry.
+A completed sweep makes no further collection requests. For a whole-release
+sweep, omit `--shard`.
 
 Repeat `--native` for Apple Silicon with that worker's policy and installer
 digests. Repeat `--trusted` for independently pinned receipt batches for

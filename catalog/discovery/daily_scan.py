@@ -69,15 +69,41 @@ def snapshot(capture, output, approval, sha256):
     return digest(read(output / "manifest.json", STATE_LIMIT))
 
 
-def sync_snapshot(tree, files):
+def sync_files(tree, files):
     directories = {tree}
-    for name in (*files, "manifest.json"):
+    for name in files:
         path = tree / name
         with path.open("r+b") as stream:
             os.fsync(stream.fileno())
         directories.update(parent for parent in path.parents if parent.is_relative_to(tree))
     for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
         sync_directory(directory)
+
+
+def sync_snapshot(tree, files):
+    sync_files(tree, (*files, "manifest.json"))
+
+
+def write_report(output, progress, files, summary):
+    sync_snapshot(output / "candidates", files)
+    document(output / "result.json", summary)
+    try:
+        for directory in output.resolve(strict=True).parents:
+            sync_directory(directory)
+    except PermissionError:
+        # A traverse-only ancestor can permit writing the output without permitting fsync.
+        retained = progress.resolve(strict=True) / f"output-{os.urandom(16).hex()}"
+        summary["retained_output"] = str(retained)
+        with TemporaryDirectory(dir=progress) as temporary:
+            copy = Path(temporary) / "report"
+            shutil.copytree(output, copy)
+            document(copy / "result.json", summary)
+            paths = [f"candidates/{name}" for name in (*files, "manifest.json")]
+            paths.extend(path.name for path in copy.glob("*.json"))
+            sync_files(copy, paths)
+            copy.rename(retained)
+        sync_directory(progress)
+        document(output / "result.json", summary)
 
 
 def native_orders(tree, sha256, approval, approval_sha256, checks, receipts, output):
@@ -125,7 +151,7 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
     pending = state["pending"]
     attempted = {}
     if not state["complete"] and pending is None:
-        with TemporaryDirectory(dir=output) as temporary:
+        with TemporaryDirectory(dir=progress) as temporary:
             initial = Path(temporary) / "tree"
             sha256 = snapshot(capture, initial, approval, approval_sha256)
             plan = plan_jobs.plan(initial, sha256, approval, approval_sha256, shard=shard,
@@ -135,7 +161,7 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
                 state["pending"] = pending
                 document(journal, state)
             else:
-                initial.rename(tree)
+                shutil.move(initial, tree)
                 state["complete"] = True
                 pending = None
     if pending is not None:
@@ -181,10 +207,7 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
                    attempted=attempted, held=len(state["held"]), complete=state["complete"],
                    pending_jobs=state["pending"]["jobs"] if state["pending"] else [],
                    retry_jobs=state["pending"]["retries"] if state["pending"] else [])
-    sync_snapshot(tree, files)
-    document(output / "result.json", summary)
-    for directory in output.resolve(strict=True).parents:
-        sync_directory(directory)
+    write_report(output, progress, files, summary)
     document(journal, state)
     return summary
 
