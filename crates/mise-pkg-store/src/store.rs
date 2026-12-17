@@ -417,8 +417,8 @@ fn install_archive<R: Read>(
     Ok(())
 }
 
-// Called only after validating the complete reference graph and matching
-// the store's directory entries. Reconstruct the normal installation layout.
+// The registry validates all paths and matches the exact installed name
+// before calling this. Reconstruct the normal installation layout.
 pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Result<()> {
     let links = nar::Links {
         store,

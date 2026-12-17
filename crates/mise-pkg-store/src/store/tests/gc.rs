@@ -279,11 +279,14 @@ fn conflicting_pin_and_receipt_have_exactly_one_durable_winner() {
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let pin = fixture();
-    let bytes = nar(&["(", "type", "regular", "contents", "edit", ")"]);
-    let receipt = Cache::new(&bytes, &bytes);
-    let first = identity(&pin);
+    // Both sets of signed metadata match the installed bytes. Only the
+    // declared edges differ, so registration must arbitrate the conflict.
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let receipt = Cache::signed(ROOT, ROOT, &bytes, &bytes);
+    let first = pin.install(&store).unwrap().remove(0).object;
     let second = identity(&receipt);
-    assert_ne!(first.nar_hash, second.nar_hash);
+    assert_eq!(first.nar_hash, second.nar_hash);
+    assert_ne!(first.references, second.references);
     let lease = registry.lease(&second).unwrap();
     let barrier = Barrier::new(2);
     let (pinned, recorded) = std::thread::scope(|scope| {
@@ -355,4 +358,66 @@ fn a_duplicated_descriptor_does_not_extend_store_activity() {
         next.try_lock_shared().unwrap();
         drop(inherited);
     }
+}
+
+#[test]
+fn conflicting_durable_roots_cannot_poison_an_install_in_either_order() {
+    let installed = fixture();
+    let bytes = nar(&["(", "type", "regular", "contents", "edit", ")"]);
+    let wrong = identity(&Cache::new(&bytes, &bytes));
+    for install_first in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let registry = Registry::initialize(&store).unwrap();
+        if install_first {
+            installed.install(&store).unwrap();
+        }
+        let lease = registry.lease(&wrong).unwrap();
+        assert!(registry.pin(&wrong).is_err());
+        assert!(lease.record_receipt().is_err());
+        drop(lease);
+
+        let object = installed.install(&store).unwrap().remove(0).object;
+        assert_ne!(object.nar_hash, wrong.nar_hash);
+        let entries = [Entry {
+            object: &object,
+            unreferenced_since: None,
+        }];
+        let evidence = inventory(&entries);
+        let reopened = Registry::open(&store).unwrap();
+        assert!(reopened.plan(&evidence, 1, 0).unwrap().objects[0].is_candidate());
+        reopened.pin(&object).unwrap();
+        let plan = reopened.plan(&evidence, 1, 0).unwrap();
+        assert_eq!(
+            plan.objects[0].reasons,
+            BTreeSet::from([reason(&object, RootKind::Pin)])
+        );
+    }
+}
+
+#[test]
+fn conflicting_pin_racing_publication_cannot_claim_the_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    let bytes = nar(&["(", "type", "regular", "contents", "edit", ")"]);
+    let wrong = identity(&Cache::new(&bytes, &bytes));
+    let barrier = Barrier::new(2);
+    let object = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            barrier.wait();
+            registry.pin(&wrong)
+        });
+        barrier.wait();
+        let installed = cache.install(&store).unwrap().remove(0).object;
+        assert!(writer.join().unwrap().is_err());
+        installed
+    });
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let plan = registry.plan(&inventory(&entries), 1, 0).unwrap();
+    assert!(plan.objects[0].is_candidate());
 }

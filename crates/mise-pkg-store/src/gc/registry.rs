@@ -21,6 +21,15 @@ fn invalid(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::E
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+// A pre-rename file sync cannot persist the directory entry. On macOS
+// fsync alone does not ask the device to flush its volatile write cache.
+fn sync_directory(dir: &File) -> io::Result<()> {
+    fsync(dir)?;
+    #[cfg(target_os = "macos")]
+    rustix::fs::fcntl_fullfsync(dir)?;
+    Ok(())
+}
+
 /// Persistent, additive roots in a dedicated private [crate::Client::install]
 /// store. Use a stable path under trusted parents and cooperating writers.
 /// There is no root retirement or object removal. The registry does not
@@ -42,8 +51,9 @@ pub struct Lease<'a> {
 }
 
 impl Lease<'_> {
-    /// Persist this root before publishing the installation. If publication
-    /// subsequently fails, the extra receipt conservatively retains the tree.
+    /// Verify the installed root and persist its receipt before publishing the
+    /// relocated installation. If publication subsequently fails, the extra
+    /// receipt conservatively retains the tree.
     pub fn record_receipt(&self) -> io::Result<()> {
         self.registry.register(self.object, RootKind::Receipt)?;
         Ok(())
@@ -60,7 +70,7 @@ impl Registry {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(store.join(DIRECTORY))?;
-        fsync(&dir.0)?;
+        sync_directory(&dir.0)?;
         Ok(Self { store })
     }
 
@@ -83,13 +93,27 @@ impl Registry {
     }
 
     /// Permanently retain an authenticated offline pin and its dependencies.
+    /// The root must already be installed and match the supplied metadata.
     pub fn pin(&self, object: &Object) -> io::Result<()> {
         self.register(object, RootKind::Pin)?;
         Ok(())
     }
 
+    // Concurrent installers only add missing objects, never replace
+    // published trees. Check the exact retained name even on case-folding
+    // filesystems. Only a lease may precede installation.
+    fn verify_installed_root(&self, object: &Object) -> io::Result<()> {
+        let name = &object.store_path[metadata::PREFIX.len()..];
+        for entry in fs::read_dir(&self.store)? {
+            if entry?.file_name() == name {
+                return store::verify_inventory_object(&self.store, object);
+            }
+        }
+        Err(invalid("root is not installed"))
+    }
+
     fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
-        let _activity = StoreLock::shared(store::open_private(&self.store)?)?;
+        let activity = StoreLock::shared(store::open_private(&self.store)?)?;
         let directory = self.store.join(DIRECTORY);
         let dir = store::open_private(&directory)?;
         let (name, record) = encode(kind, object)?;
@@ -103,6 +127,10 @@ impl Registry {
             RootKind::Lease => None,
         };
         let dir = if let Some(other) = other {
+            self.verify_installed_root(object)?;
+            // A concurrent installer can have renamed the tree but not
+            // yet flushed the store. Persist its name before the record.
+            sync_directory(&activity.0)?;
             let guard = StoreLock::exclusive(dir)?;
             let (name, expected) = encode(other, object)?;
             match read_record(&directory.join(name)) {
@@ -139,7 +167,7 @@ impl Registry {
             Err(e) => return Err(e.into()),
         };
         let guard = StoreLock::shared(file)?;
-        fsync(&dir.0)?;
+        sync_directory(&dir.0)?;
         Ok(guard)
     }
 
