@@ -1,0 +1,248 @@
+use super::{Error, Graph, Inventory, Object, Plan, Root, RootKind, decide, validate};
+use crate::{metadata, store};
+use rustix::fs::{Mode, OFlags, fsync, open};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+const DIRECTORY: &str = ".mise-pkg-roots-v1";
+const PENDING: &str = ".pending-";
+const RANDOM_LEN: usize = 16;
+const MAX_RECORD: u64 = 512;
+
+fn invalid(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+/// Persistent, additive roots in a dedicated private [crate::Client::install]
+/// store. Use a stable path under trusted parents and cooperating writers.
+/// There is no root retirement or object removal. The registry does not
+/// discover old installations or track use after a cache install returns.
+pub struct Registry {
+    store: PathBuf,
+}
+
+/// Keep this guard alive from before using an object through publication of
+/// its receipt. Each holder has an independent shared lock. Process exit or
+/// dropping the last guard ends protection without removing the record.
+#[must_use]
+pub struct Lease<'a> {
+    registry: &'a Registry,
+    object: &'a Object,
+    _guard: File,
+}
+
+impl Lease<'_> {
+    /// Persist this root before publishing the installation. If publication
+    /// subsequently fails, the extra receipt conservatively retains the tree.
+    pub fn record_receipt(&self) -> io::Result<()> {
+        self.registry.register(self.object, RootKind::Receipt)?;
+        Ok(())
+    }
+}
+
+impl Registry {
+    /// Explicitly bootstrap the registry, once. Existing installations must
+    /// still be supplied as external roots until reconciled. Use [Self::open]
+    /// on restart so a missing registry never looks like an empty one.
+    pub fn initialize(store: &Path) -> io::Result<Self> {
+        let store = std::path::absolute(store.components().as_path())?;
+        let dir = store::create_private(&store)?;
+        dir.lock_shared()?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(store.join(DIRECTORY))?;
+        fsync(&dir)?;
+        Ok(Self { store })
+    }
+
+    /// Open an existing registry without creating or cleaning anything.
+    pub fn open(store: &Path) -> io::Result<Self> {
+        let store = std::path::absolute(store.components().as_path())?;
+        store::open_private(&store)?;
+        store::open_private(&store.join(DIRECTORY))?;
+        Ok(Self { store })
+    }
+
+    /// Lease a verified identity before installation or use. A live lease
+    /// for a still-missing object prevents a complete plan.
+    pub fn lease<'a>(&'a self, object: &'a Object) -> io::Result<Lease<'a>> {
+        Ok(Lease {
+            registry: self,
+            object,
+            _guard: self.register(object, RootKind::Lease)?,
+        })
+    }
+
+    /// Permanently retain an authenticated offline pin and its dependencies.
+    pub fn pin(&self, object: &Object) -> io::Result<()> {
+        self.register(object, RootKind::Pin)?;
+        Ok(())
+    }
+
+    fn register(&self, object: &Object, kind: RootKind) -> io::Result<File> {
+        let activity = store::open_private(&self.store)?;
+        activity.lock_shared()?;
+        let directory = self.store.join(DIRECTORY);
+        let dir = store::open_private(&directory)?;
+        let record = encode(kind, &object.store_path, &object.nar_hash)?;
+        let path = directory.join(key(&record));
+        let mut pending = tempfile::Builder::new()
+            .prefix(PENDING)
+            .rand_bytes(RANDOM_LEN)
+            .tempfile_in(&directory)?;
+        pending.write_all(record.as_bytes())?;
+        pending.as_file().sync_all()?;
+        // Never replace a record. Other processes may hold leases on its inode.
+        let file = match pending.persist_noclobber(&path) {
+            Ok(file) => file,
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                let (file, existing) = read_record(&path)?;
+                if existing != record {
+                    return Err(invalid("conflicting root record"));
+                }
+                file
+            }
+            Err(e) => return Err(e.error),
+        };
+        file.lock_shared()?;
+        fsync(&dir)?;
+        Ok(file)
+    }
+
+    /// Dry run against caller-authenticated entries and all external roots.
+    /// The caller must still attest completeness and discard uncertain grace
+    /// history, including when a lease could have come and gone between scans.
+    /// Returns WouldBlock during an install or root registration. Unknown
+    /// files, unfinished object stages and inconsistent evidence fail closed.
+    /// This validates the regular store layout, not verbatim build inputs.
+    pub fn plan<'a>(
+        &self,
+        inventory: &Inventory<'a>,
+        now: u64,
+        grace: u64,
+    ) -> io::Result<Plan<'a>> {
+        if !inventory.complete {
+            return Err(invalid(Error::Incomplete));
+        }
+        // New leases cannot start under this lock. Concurrent drops can
+        // only over-retain objects until the next snapshot.
+        let activity = store::open_private(&self.store)?;
+        activity.try_lock()?;
+        let graph = validate(inventory.entries, now).map_err(invalid)?;
+        let mut missing: BTreeSet<_> = graph.keys().copied().collect();
+        for entry in fs::read_dir(&self.store)? {
+            let name = entry?.file_name();
+            if name == DIRECTORY {
+                continue;
+            }
+            let name = name.to_str().ok_or_else(|| invalid(Error::Incomplete))?;
+            if !missing.remove(format!("{}{name}", metadata::PREFIX).as_str()) {
+                return Err(invalid(Error::Incomplete));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(invalid(Error::Incomplete));
+        }
+        let mut roots = inventory.roots.to_vec();
+        self.read_roots(&graph, &mut roots)?;
+        for entry in inventory.entries {
+            store::verify_inventory_object(&self.store, entry.object)?;
+        }
+        decide(graph, &roots, now, grace).map_err(invalid)
+    }
+
+    fn read_roots<'a>(&self, graph: &Graph<'a>, roots: &mut Vec<Root<'a>>) -> io::Result<()> {
+        let directory = self.store.join(DIRECTORY);
+        store::open_private(&directory)?;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            let pending = bytes
+                .strip_prefix(PENDING.as_bytes())
+                .is_some_and(|suffix| {
+                    suffix.len() == RANDOM_LEN && suffix.iter().all(u8::is_ascii_alphanumeric)
+                });
+            if !pending && (bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit)) {
+                return Err(invalid("unexpected root registry entry"));
+            }
+            let (file, record) = read_record(&entry.path())?;
+            if pending {
+                // An interrupted write cannot commit a root. Only private,
+                // regular staging files are eligible for this exception.
+                continue;
+            }
+            let mut fields = record.split('\n');
+            let kind = match fields.next() {
+                Some("lease") => RootKind::Lease,
+                Some("receipt") => RootKind::Receipt,
+                Some("pin") => RootKind::Pin,
+                _ => return Err(invalid("unknown root kind")),
+            };
+            let path = fields.next().unwrap_or_default();
+            let hash = fields.next().unwrap_or_default();
+            if encode(kind, path, hash)? != record || name != key(&record).as_str() {
+                return Err(invalid("invalid root record"));
+            }
+            if kind == RootKind::Lease {
+                match file.try_lock() {
+                    Ok(()) => continue,
+                    Err(fs::TryLockError::WouldBlock) => {}
+                    Err(fs::TryLockError::Error(e)) => return Err(e),
+                }
+            }
+            let object = graph
+                .get(path)
+                .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
+                .object;
+            if object.nar_hash != hash {
+                return Err(invalid(Error::RootMismatch(path.to_owned())));
+            }
+            roots.push(Root {
+                kind,
+                store_path: &object.store_path,
+                nar_hash: &object.nar_hash,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn encode(kind: RootKind, path: &str, hash: &str) -> io::Result<String> {
+    if metadata::path_hash(path).is_none()
+        || !hash.strip_prefix("sha256:").is_some_and(metadata::digest)
+    {
+        return Err(invalid("invalid root identity"));
+    }
+    let tag = match kind {
+        RootKind::Receipt => "receipt",
+        RootKind::Pin => "pin",
+        RootKind::Lease => "lease",
+    };
+    Ok(format!("{tag}\n{path}\n{hash}\n"))
+}
+
+fn key(record: &str) -> String {
+    format!("{:x}", Sha256::digest(record.as_bytes()))
+}
+
+fn read_record(path: &Path) -> io::Result<(File, String)> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = File::from(open(path, flags, Mode::empty())?);
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+        || meta.len() > MAX_RECORD
+    {
+        return Err(invalid("unsafe root record"));
+    }
+    let mut text = String::new();
+    (&file).take(MAX_RECORD + 1).read_to_string(&mut text)?;
+    Ok((file, text))
+}

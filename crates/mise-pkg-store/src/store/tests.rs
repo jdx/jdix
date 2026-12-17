@@ -1,3 +1,5 @@
+mod gc;
+
 use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};

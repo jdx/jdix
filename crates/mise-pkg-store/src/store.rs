@@ -52,7 +52,7 @@ pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<
     if store.starts_with("/nix") || store.canonicalize()?.as_os_str() != store.as_os_str() {
         return Err(invalid("expected a canonical private store outside /nix"));
     }
-    private_dir(store)?;
+    let _activity = private_dir(store)?;
     let path = store.join(basename);
     let nar_hash = nix_hash(&digest);
     let links = nar::Links {
@@ -135,7 +135,9 @@ impl Client {
                 source,
             })?;
         let objects = self.resolve_roots(roots, &mut fetch)?;
-        private_dir(&store).map_err(|source| Error::Store {
+        // Cover stage cleanup, publication and warm verification. Concurrent
+        // installers share this lock. Only a GC snapshot needs exclusivity.
+        let _activity = private_dir(&store).map_err(|source| Error::Store {
             path: store.display().to_string(),
             source,
         })?;
@@ -188,18 +190,32 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    let meta = path.symlink_metadata()?;
+    open_private(path)
+}
+
+pub(crate) fn open_private(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = File::from(open(path, flags, Mode::empty())?);
+    let meta = dir.metadata()?;
     if !meta.is_dir()
         || meta.uid() != rustix::process::geteuid().as_raw()
         || meta.mode() & 0o077 != 0
     {
         return Err(invalid("expected a private, user-owned directory"));
     }
+    Ok(dir)
+}
+
+fn private_dir(path: &Path) -> io::Result<File> {
+    let activity = create_private(path)?;
+    activity.lock_shared()?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -218,7 +234,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
             fs::remove_dir_all(stage)?;
         }
     }
-    Ok(())
+    Ok(activity)
 }
 
 fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
@@ -327,11 +343,7 @@ fn install_archive<R: Read>(
     nar_hash: &str,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<()> {
-    let verify = |tree: &Path| {
-        let mut hash = CheckedWriter::new(io::sink(), nar_size);
-        nar::encode(tree, &mut hash, links)?;
-        hash.finish(nar_hash)
-    };
+    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash);
     match path.symlink_metadata() {
         Ok(_) => return verify(path),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -376,6 +388,37 @@ fn install_archive<R: Read>(
     }
     fsync(&store_dir)?;
     Ok(())
+}
+
+// Called only after validating the complete reference graph and matching
+// the store's directory entries. Reconstruct the normal installation layout.
+pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Result<()> {
+    let links = nar::Links {
+        store,
+        dependencies: object
+            .references
+            .iter()
+            .map(|p| &p[PREFIX.len()..])
+            .collect(),
+        verbatim: false,
+    };
+    verify_existing(
+        &store.join(&object.store_path[PREFIX.len()..]),
+        &links,
+        object.nar_size,
+        &object.nar_hash,
+    )
+}
+
+fn verify_existing(
+    path: &Path,
+    links: &nar::Links,
+    nar_size: u64,
+    nar_hash: &str,
+) -> io::Result<()> {
+    let mut hash = CheckedWriter::new(io::sink(), nar_size);
+    nar::encode(path, &mut hash, links)?;
+    hash.finish(nar_hash)
 }
 
 // Spool bounded inputs to anonymous files so neither compressed bytes nor a

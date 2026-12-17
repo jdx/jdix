@@ -1,0 +1,246 @@
+use super::*;
+use crate::gc::{Entry, Inventory, Reason, Registry, Root, RootKind};
+use std::collections::BTreeSet;
+use std::io::BufRead;
+use std::process::{Command, Stdio};
+
+fn fixture() -> Cache {
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    Cache::new(&bytes, &bytes)
+}
+
+fn identity(cache: &Cache) -> Object {
+    cache
+        .client
+        .resolve(ROOT, |key| Ok(cache.fetch(key)))
+        .unwrap()
+        .remove(0)
+}
+
+fn inventory<'a>(entries: &'a [Entry<'a>]) -> Inventory<'a> {
+    Inventory {
+        complete: true,
+        entries,
+        roots: &[],
+    }
+}
+
+fn reason(object: &Object, kind: RootKind) -> Reason<'_> {
+    Reason::Root(Root {
+        kind,
+        store_path: &object.store_path,
+        nar_hash: &object.nar_hash,
+    })
+}
+
+#[test]
+fn active_publishers_prevent_snapshots_in_both_layouts() {
+    for verbatim in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let registry = Registry::initialize(&store).unwrap();
+        let cache = fixture();
+        let fetch = |key: &str| {
+            if key.starts_with("nar/") {
+                // Before the stage even exists the store may look empty.
+                let err = registry.plan(&inventory(&[]), 1, 0).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            }
+            Ok(cache.fetch(key))
+        };
+        if verbatim {
+            cache.client.install_verbatim(ROOT, &store, fetch).unwrap();
+        } else {
+            cache.client.install(ROOT, &store, fetch).unwrap();
+        }
+        assert!(registry.plan(&inventory(&[]), 1, 0).is_err());
+    }
+}
+
+#[test]
+fn overlapping_leases_hand_off_to_durable_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    let object = identity(&cache);
+    let first = registry.lease(&object).unwrap();
+    assert!(registry.plan(&inventory(&[]), 1, 0).is_err());
+    cache.install(&store).unwrap();
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: Some(0),
+    }];
+    let evidence = inventory(&entries);
+    let second = Registry::open(&store).unwrap();
+    let lease = second.lease(&object).unwrap();
+    drop(first);
+    let held = registry.plan(&evidence, 9, 1).unwrap();
+    assert_eq!(
+        held.objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Lease)])
+    );
+    assert_eq!(held.objects[0].unreferenced_since, None);
+    lease.record_receipt().unwrap();
+    lease.record_receipt().unwrap();
+    drop(lease);
+    registry.pin(&object).unwrap();
+    let reopened = Registry::open(&store).unwrap();
+    let retained = reopened.plan(&evidence, 10, 0).unwrap();
+    assert_eq!(
+        retained.objects[0].reasons,
+        BTreeSet::from([
+            reason(&object, RootKind::Receipt),
+            reason(&object, RootKind::Pin)
+        ])
+    );
+    assert_eq!(retained.candidate_nar_bytes, 0);
+}
+
+// This is the same synthetic test executable running without inherited
+// environment or credentials. Exit directly to skip every Rust destructor.
+#[test]
+fn lease_process() {
+    if std::env::var_os("MISE_PKG_TEST_LEASE_CHILD").is_none() {
+        return;
+    }
+    let registry = Registry::open(Path::new("store")).unwrap();
+    let object = identity(&fixture());
+    let lease = registry.lease(&object).unwrap();
+    println!("\nlease ready");
+    io::stdout().flush().unwrap();
+    let mut request = String::new();
+    io::stdin().read_line(&mut request).unwrap();
+    if request.trim() == "receipt" {
+        lease.record_receipt().unwrap();
+    }
+    std::process::exit(0);
+}
+
+#[test]
+fn process_exit_releases_lease_but_retains_committed_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let evidence = inventory(&entries);
+    for request in ["exit", "receipt"] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::tests::gc::lease_process", "--nocapture"])
+            .current_dir(temp.path())
+            .env_clear()
+            .env("MISE_PKG_TEST_LEASE_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap() == "lease ready");
+        let snapshot = registry.plan(&evidence, 10, 0);
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(ready);
+        assert_eq!(
+            snapshot.unwrap().objects[0].reasons,
+            BTreeSet::from([reason(&object, RootKind::Lease)])
+        );
+        let after = registry.plan(&evidence, 11, 0).unwrap();
+        assert_eq!(after.objects[0].is_candidate(), request == "exit");
+        assert_eq!(fs::read(store.join(NAME)).unwrap(), b"data");
+    }
+}
+
+#[test]
+fn stale_inventory_or_corrupt_evidence_never_produces_a_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let mut evidence = inventory(&entries);
+    evidence.complete = false;
+    assert!(registry.plan(&evidence, 1, 0).is_err());
+    evidence.complete = true;
+    let stage = Stage::new(&store, NAME.len()).unwrap();
+    assert!(registry.plan(&evidence, 1, 0).is_err());
+    assert!(stage.dir.path().exists());
+    drop(stage);
+    let mut other = object.clone();
+    other.nar_hash = format!("sha256:{}", "0".repeat(52));
+    let lease = registry.lease(&other).unwrap();
+    assert!(registry.plan(&evidence, 1, 0).is_err());
+    drop(lease);
+    assert!(registry.plan(&evidence, 1, 0).unwrap().objects[0].is_candidate());
+    let path = store.join(NAME);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path, "edit").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(registry.plan(&evidence, 1, 0).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"edit");
+    fs::rename(&path, temp.path().join("moved")).unwrap();
+    assert!(registry.plan(&evidence, 1, 0).is_err());
+}
+
+#[test]
+fn only_uncommitted_private_staging_files_are_ignored() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let directory = store.join(".mise-pkg-roots-v1");
+    let pending = directory.join(".pending-0123456789abcdef");
+    let mut file = File::create_new(&pending).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    file.write_all(b"receipt\n/nix/st").unwrap();
+    drop(file);
+    registry.plan(&inventory(&[]), 1, 0).unwrap();
+    assert!(pending.exists());
+    fs::rename(&pending, directory.join("0".repeat(64))).unwrap();
+    assert!(registry.plan(&inventory(&[]), 1, 0).is_err());
+}
+
+#[test]
+fn corrupt_or_redirected_receipts_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let evidence = inventory(&entries);
+    registry.pin(&object).unwrap();
+    let directory = store.join(".mise-pkg-roots-v1");
+    let pin = fs::read_dir(&directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // A valid-looking change to an idle lease must not hide a live pin.
+    let body = fs::read_to_string(&pin).unwrap();
+    fs::write(&pin, body.replacen("pin", "lease", 1)).unwrap();
+    assert!(registry.plan(&evidence, 1, 0).is_err());
+    assert!(registry.pin(&object).is_err());
+    let outside = temp.path().join("outside");
+    fs::rename(&pin, &outside).unwrap();
+    fs::write(&outside, body).unwrap();
+    symlink(&outside, &pin).unwrap();
+    assert!(registry.plan(&evidence, 1, 0).is_err());
+    assert!(registry.pin(&object).is_err());
+    fs::rename(&directory, temp.path().join("previous")).unwrap();
+    assert!(Registry::open(&store).is_err());
+    assert!(registry.plan(&evidence, 1, 0).is_err());
+    symlink(temp.path().join("previous"), &directory).unwrap();
+    assert!(Registry::open(&store).is_err());
+    assert!(registry.plan(&evidence, 1, 0).is_err());
+}

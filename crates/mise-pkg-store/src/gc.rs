@@ -1,4 +1,7 @@
-//! Dry-run reachability for one private store. No filesystem access or deletion.
+//! Dry-run reachability for one private store. No deletion.
+//!
+//! [plan] is purely in memory. On Linux and macOS, the optional registry
+//! reconciles a snapshot with installed objects and persistent root records.
 //!
 //! Supply one consistent snapshot of authenticated [Object]s and live roots.
 //! Callers authenticate metadata and associate history with the full path
@@ -9,6 +12,11 @@
 
 use crate::{Object, metadata};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod registry;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use registry::{Lease, Registry};
 
 #[cfg(test)]
 mod tests;
@@ -161,8 +169,21 @@ pub fn plan<'a>(inventory: &Inventory<'a>, now: u64, grace: u64) -> Result<Plan<
     if !inventory.complete {
         return Err(Error::Incomplete);
     }
-    let mut graph = validate(inventory.entries, now)?;
-    for &root in inventory.roots {
+    decide(
+        validate(inventory.entries, now)?,
+        inventory.roots,
+        now,
+        grace,
+    )
+}
+
+fn decide<'a>(
+    mut graph: Graph<'a>,
+    roots: &[Root<'a>],
+    now: u64,
+    grace: u64,
+) -> Result<Plan<'a>, Error> {
+    for &root in roots {
         let decision = graph
             .get(root.store_path)
             .ok_or_else(|| Error::Missing(root.store_path.to_owned()))?;
