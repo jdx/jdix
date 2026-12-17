@@ -46,7 +46,7 @@ No host directories, host shell or system Nix are mounted. After a successful bu
 
 `BuildGraph::from_json` takes a trusted v4 JSON document containing the root and exactly the derivations to build locally. Use the bare `.drv` key for the root. Bind each external output and source once. Planning checks each derivation's literal store references. For a node with local inputs, references that those outputs could supply are checked once they are built. `graph.order()` lists each local derivation once, dependencies first. A node mounts the closure of its direct inputs. For a local dependency, that closure follows the references found in its output. A change on one branch leaves independent siblings reusable.
 
-Keep the build directory exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `BuildCache` between builds in that directory. The executor audits each cached output again, including its NAR hash, before reuse. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
+Keep the build directory exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `BuildCache` between builds in that directory. The executor audits each cached output again, including its NAR hash, before reuse. A receipt also records the private trees that were mounted. Mounting another copy of an object with the same NAR hash, such as a raw tree instead of the mise-pkg-store layout, makes the directory occupied rather than reusing an output built against the other copy. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
 
 ### Run the sandbox tests
 
@@ -67,7 +67,7 @@ On Linux, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pk
 
 ## Check the sandbox
 
-Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the same namespaces and mounts, and remembers a success for the rest of the process. This happens before the build directory is reserved. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: Docker, another container runtime, AppArmor's restriction on unprivileged user namespaces, or user namespaces disabled by a sysctl. A builder that fails is still reported as `BuildError::Failed`.
+Every isolated build first starts Bubblewrap with the same namespaces and mounts and a program that does not exist in the sandbox, and remembers a success for the rest of the process. Bubblewrap only tries to run the program once the whole sandbox is set up, so its `execvp` failure shows the setup works without depending on any host program. This happens before the build directory is reserved. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: Docker, another container runtime, AppArmor's restriction on unprivileged user namespaces, or user namespaces disabled by a sysctl. A builder that fails is still reported as `BuildError::Failed`.
 
 Call `check_sandbox()` ahead of time to choose between building and installing from a binary cache:
 
@@ -84,7 +84,7 @@ Docker's default seccomp and AppArmor profiles, along with its masked `/proc` pa
 docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
 ```
 
-`--privileged` also works. Each option weakens the container's isolation from its host. On a host without `/usr/bin/true` or `/bin/true` the check only confirms that Bubblewrap can be launched. It does not remember that result, and the build still fails closed. To check a host by hand:
+`--privileged` also works. Each option weakens the container's isolation from its host. To check a host by hand:
 
 ```sh
 cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture

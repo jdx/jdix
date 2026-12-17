@@ -489,6 +489,14 @@ impl StorePlan {
         &self.id
     }
 
+    /// Identifies the private trees this plan mounts. The recipe ID only
+    /// covers their NAR hashes and stays independent of locations.
+    pub(crate) fn mounts_sha256(&self) -> Result<[u8; 32], BuildError> {
+        let mounts: Vec<_> = self.closure.iter().map(|(n, o)| (n, &o.path)).collect();
+        let encoded = serde_json::to_vec(&(mounts, &self.sandbox_paths))?;
+        Ok(Sha256::digest(encoded).into())
+    }
+
     /// The original output path the builder creates.
     pub fn store_path(&self) -> String {
         format!("{STORE}{}", self.output)

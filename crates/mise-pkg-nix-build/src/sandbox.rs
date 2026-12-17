@@ -110,55 +110,45 @@ impl SandboxHint {
     }
 }
 
+/// A path that never exists in the empty sandbox root.
+const PROBE: &str = "/mise-pkg-sandbox-probe";
+
 /// Check that Bubblewrap can create the build sandbox on this host.
 ///
-/// Runs the host's `true` with the same namespaces and mounts as a build,
-/// plus read-only system directories. Executable builds run this check before
-/// reserving their directory. Call it in advance to choose between building and
-/// installing from a binary cache. A success is remembered for the process.
-/// Without a host `true` only Bubblewrap's presence is checked. That result
-/// is not remembered, and the build itself still fails closed, only without
-/// a specific diagnosis.
+/// Starts Bubblewrap with the same namespaces and mounts as a build, and a
+/// program that does not exist in the sandbox. Bubblewrap only tries to run
+/// it after the whole sandbox is set up, so its `execvp` failure shows that
+/// the setup worked, without depending on any host program. Executable builds
+/// run this check before reserving their directory. Call it in advance to
+/// choose between building and installing from a binary cache. A success is
+/// remembered for the process.
 pub fn check_sandbox() -> Result<(), SandboxError> {
     static WORKS: OnceLock<()> = OnceLock::new();
-    if WORKS.get().is_none() && probe()? {
+    if WORKS.get().is_none() {
+        probe()?;
         let _ = WORKS.set(());
     }
     Ok(())
 }
 
-/// Returns whether the namespaces and mounts were actually exercised.
-fn probe() -> Result<bool, SandboxError> {
-    let Some(program) = ["/usr/bin/true", "/bin/true"]
-        .into_iter()
-        .find(|path| Path::new(path).is_file())
-    else {
-        Command::new(BWRAP)
-            .env_clear()
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(SandboxError::Launch)?;
-        return Ok(false);
-    };
-    let mut command = Command::new(BWRAP);
-    command.env_clear().args(ISOLATION);
-    for dir in ["/usr", "/bin", "/lib", "/lib64"] {
-        command.args(["--ro-bind-try", dir, dir]);
-    }
-    let output = command
-        .args(["--remount-ro", "/", "--", program])
+fn probe() -> Result<(), SandboxError> {
+    let output = Command::new(BWRAP)
+        .env_clear()
+        .args(ISOLATION)
+        .args(["--remount-ro", "/", "--", PROBE])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
         .map_err(SandboxError::Launch)?;
-    if output.status.success() {
-        return Ok(true);
+    probe_result(&output.stderr, output.status)
+}
+
+fn probe_result(stderr: &[u8], status: std::process::ExitStatus) -> Result<(), SandboxError> {
+    let stderr = String::from_utf8_lossy(stderr);
+    if stderr.starts_with(&format!("bwrap: execvp {PROBE}: ")) {
+        return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
     let mut message: String = stderr
         .trim()
         .trim_end_matches('.')
@@ -166,7 +156,7 @@ fn probe() -> Result<bool, SandboxError> {
         .take(1024)
         .collect();
     if message.is_empty() {
-        message = format!("bwrap exited with {}", output.status);
+        message = format!("bwrap exited with {status}");
     }
     Err(SandboxError::Setup {
         message,
@@ -351,6 +341,33 @@ mod tests {
             "-c",
             "two words"
         ]));
+    }
+
+    #[test]
+    fn probe_succeeds_only_once_bwrap_reaches_exec() {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        let missing = format!("bwrap: execvp {PROBE}: No such file or directory\n");
+        assert!(probe_result(missing.as_bytes(), failed).is_ok());
+        let setup = b"bwrap: Can't mount proc on /newroot/proc: Operation not permitted\n";
+        match probe_result(setup, failed) {
+            Err(SandboxError::Setup { message, .. }) => {
+                assert_eq!(
+                    message,
+                    "bwrap: Can't mount proc on /newroot/proc: Operation not permitted"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // A program with that name elsewhere does not count.
+        let other = b"bwrap: execvp /other: No such file or directory\n";
+        assert!(probe_result(other, failed).is_err());
+        match probe_result(b"", failed) {
+            Err(SandboxError::Setup { message, .. }) => {
+                assert!(message.starts_with("bwrap exited with"))
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     fn classify(files: &[(&str, &str)]) -> SandboxHint {

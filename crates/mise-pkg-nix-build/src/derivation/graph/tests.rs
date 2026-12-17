@@ -220,6 +220,17 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
     );
     let second = graph.run(&mut cache, |_| panic!("cache miss")).unwrap();
     assert_eq!(first.recipe_id, second.recipe_id);
+    // A copy with the same NAR hash keeps the recipe ID, but the receipt
+    // records the tree the builder saw.
+    let copy = tmp.path().canonicalize().unwrap().join("copy");
+    fs::create_dir_all(copy.join("bin")).unwrap();
+    fs::write(copy.join("bin/sh"), b"not executed").unwrap();
+    let mut moved = inputs.clone();
+    moved.objects[0].path = copy;
+    assert!(matches!(
+        plan(&moved).run(&mut cache, |_| panic!("cache miss")),
+        Err(BuildError::Occupied(_))
+    ));
     inputs.objects[0].nar_hash = nix32(&[1; 32]);
     let changed = plan(&inputs).run(&mut cache, execute).unwrap();
     assert_ne!(changed.recipe_id, first.recipe_id);
