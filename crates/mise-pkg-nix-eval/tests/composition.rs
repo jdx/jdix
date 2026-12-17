@@ -71,7 +71,7 @@ fn fallback_does_not_swallow_errors_in_the_set_key_or_field() {
     }
     assert!(matches!(
         evaluate("builtins.readFile or 0"),
-        Err(Error::Unsupported(_))
+        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
     ));
 }
 

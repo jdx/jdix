@@ -1,7 +1,8 @@
-use super::{Files, PIN, archive, bind, file, library, lock, package_root};
-use mise_pkg_nix_build::{FlakeSources, LockedFlakeBundle};
+use super::{Files, PIN, archive, closure, file, library, lock, package, package_root};
+use mise_pkg_nix_build::FlakeSources;
 use mise_pkg_nix_eval::{Error, verified};
-use mise_pkg_store::source::VerifiedSource;
+use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
+use serde_json::json;
 use std::collections::BTreeMap;
 
 // Nix 2.36 path-input oracle for the complete archive, including name.nix
@@ -28,61 +29,58 @@ fn query(raw: bool, args: &str) -> Files {
 #[test]
 fn exposes_full_nar_hash_through_aliases_and_preserves_user_outputs() {
     let nar = source();
+    let archives = BTreeMap::from([("child".into(), nar.as_slice())]);
     for raw in [false, true] {
         let mut lock = lock(HASH);
         if raw {
             lock["nodes"]["child"]["flake"] = false.into();
         }
         let text = lock.to_string();
-        let sources = bind(&text, &nar);
         let args =
             r#"inputs.lib.narHash inputs.alias.narHash (builtins.hasAttr "narHash" inputs.lib)"#;
         let mut expected = vec!["root", HASH, HASH, "1"];
         let mut selection = args.to_owned();
         if !raw {
+            // sourceInfo overrides an output of the same name, as in Nix.
             selection.push_str(" inputs.lib.outputs.narHash inputs.lib.original");
             expected.extend(["user", HASH]);
         }
-        let root = query(raw, &selection);
-        let digest = LockedFlakeBundle::digest(&root).unwrap();
-        let plan = sources
-            .plan_package(&root, digest, "x86_64-linux", "default")
-            .unwrap();
-        assert_eq!(plan.args, expected);
-        for expr in [
-            r#"(inputs.self.narHash or "unknown")"#,
-            r#"(inputs.lib.sourceInfo.narHash or "unknown")"#,
-            r#"(inputs.lib.rev or "unknown")"#,
-            r#"(inputs.lib.lastModified or 0)"#,
-        ] {
-            let invalid = query(raw, expr);
-            assert!(
-                sources
-                    .plan_package(
-                        &invalid,
-                        LockedFlakeBundle::digest(&invalid).unwrap(),
-                        "x86_64-linux",
-                        "default"
-                    )
-                    .is_err(),
-                "{expr}"
-            );
-        }
+        let result = closure(&text, &query(raw, &selection), &archives, "default").unwrap();
+        assert_eq!(package(&result)["args"], json!(expected));
+        // The rest of call-flake's source metadata for a locked GitHub input.
+        let metadata = r#"inputs.lib.sourceInfo.narHash inputs.lib.rev inputs.lib.shortRev
+            (inputs.lib.lastModified or 0) inputs.self.narHash"#;
+        let result = closure(&text, &query(raw, metadata), &archives, "default").unwrap();
+        let args = &package(&result)["args"];
+        let rev = "a".repeat(40);
+        assert_eq!(args[1], HASH);
+        assert_eq!(args[2], rev.as_str());
+        assert_eq!(args[3], &rev[..7]);
+        assert_eq!(args[4], "0");
+        assert!(args[5].as_str().unwrap().starts_with("sha256-"), "{args}");
+        assert_ne!(args[5], HASH);
     }
 }
 
 #[test]
 fn a_verified_archive_for_another_pin_cannot_supply_a_hash() {
     let nar = archive(&library());
-    let different = VerifiedSource::verify(&nar, PIN).unwrap();
+    let different = LargeSource::verify(&nar, PIN).unwrap();
     assert_eq!(different.nar_hash(), PIN);
     assert_eq!(different.nar_size(), nar.len());
     let lock = lock(HASH).to_string();
-    let root = query(false, "inputs.lib.narHash");
+    let files = query(false, "inputs.lib.narHash");
+    let mut entries: Vec<(&str, &[u8], bool)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_bytes(), false))
+        .collect();
+    entries.push(("flake.lock", lock.as_bytes(), false));
+    let root = nar_from_files(entries).unwrap();
+    let root = LargeSource::verify(&root, &nar_hash(&root)).unwrap();
     for key in ["child", "wrong"] {
         let archives = BTreeMap::from([(key.into(), &different)]);
         assert!(matches!(
-            verified::plan_package(&root, &lock, &archives, "x86_64-linux", "default"),
+            verified::flake_closure(&lock, &root, &archives, "x86_64-linux", "default"),
             Err(Error::Inputs(_))
         ));
     }
@@ -94,4 +92,5 @@ fn a_verified_archive_for_another_pin_cannot_supply_a_hash() {
     changed[index] = b'X';
     let archives = BTreeMap::from([("child".into(), changed.as_slice())]);
     assert!(FlakeSources::verify(&lock, super::digest(&lock), &archives).is_err());
+    assert!(closure(&lock, &files, &archives, "default").is_err());
 }

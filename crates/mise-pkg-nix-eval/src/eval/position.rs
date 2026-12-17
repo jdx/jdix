@@ -18,7 +18,7 @@ impl<'a> Eval<'a> {
     // verified position for its synthetic fields, including functionArgs.
     pub(super) fn internal_field(&mut self, value: Thunk<'a>) -> Result<Id> {
         #[cfg(feature = "verified-sources")]
-        if self.archive_source().is_some() {
+        if self.archive_mode() {
             self.charge(32)?;
             self.positions.push((self.heap.len(), None));
         }
@@ -54,22 +54,15 @@ impl<'a> Eval<'a> {
         let pos = self.positions[index]
             .1
             .ok_or(Error::Unsupported("internal derivation position"))?;
-        let root = self
-            .imports
-            .as_ref()
-            .and_then(super::Imports::archive_root)
-            .ok_or(Error::InvalidSourcePath)?;
-        self.charge(3 * 128 + 2 * (root.len() + 1 + pos.file.len()))?;
-        let file = format!("{root}/{}", pos.file);
+        // Archive modules record their logical store path as the file.
+        self.charge(3 * 128 + 2 * pos.file.len())?;
+        let file = pos.file.clone();
         Ok(Head::Set(Rc::new(vec![
             (
                 "column".into(),
                 self.push(Thunk::Done(Head::Int(pos.column.into()))),
             ),
-            (
-                "file".into(),
-                self.push(Thunk::Done(Head::String(file.into()))),
-            ),
+            ("file".into(), self.push(Thunk::Done(Head::String(file)))),
             (
                 "line".into(),
                 self.push(Thunk::Done(Head::Int(pos.line.into()))),

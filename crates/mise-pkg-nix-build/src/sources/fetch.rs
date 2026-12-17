@@ -1,19 +1,23 @@
 use crate::BuildError;
 use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
-use mise_pkg_store::source::{TarballLimits, nar_from_tarball};
+use mise_pkg_nix_eval::verified::{self, FlakeClosure};
+use mise_pkg_store::source::{LargeSource, TarballLimits, nar_from_tarball};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
-// The aggregate limits of FlakeSources::verify, which charges every label.
-const MAX_NAR_BYTES: usize = 64 << 20;
-const MAX_ENTRIES: usize = 100_000;
+// Room for a nixpkgs-sized input next to ordinary ones. Each archive is
+// further limited by LargeSource: 256 MiB and 100,000 entries.
+const MAX_NAR_BYTES: usize = 1 << 30;
+const MAX_ENTRIES: usize = 400_000;
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,
 /// downloaded through a caller-supplied transport and checked against each
 /// node's `narHash`.
 pub struct FetchedSources {
-    nars: Vec<Vec<u8>>,
+    lock: String,
+    // Each distinct download with the narHash it matched.
+    nars: Vec<(Vec<u8>, String)>,
     labels: BTreeMap<String, usize>,
 }
 
@@ -29,11 +33,12 @@ impl FetchedSources {
     /// with [BuildError::Unsupported] before any request is made. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
-    /// Each transfer is bounded by the remaining NAR budget plus a quarter and
-    /// 1 MiB for archive overhead. Across all labels the
-    /// limits are those of [super::FlakeSources::verify]: 64 MiB of NAR bytes
-    /// and 100,000 entries. `FlakeSources::verify` separately limits indexed
-    /// paths. Gzip, xz and uncompressed tar archives are accepted.
+    /// Each archive is limited to 256 MiB of NAR bytes and 100,000 entries,
+    /// which fits nixpkgs, and each transfer to its NAR limit plus a quarter
+    /// and 1 MiB for archive overhead. Across all labels the limits are
+    /// 1 GiB of NAR bytes and 400,000 entries. [super::FlakeSources::verify]
+    /// accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
+    /// are accepted.
     pub fn fetch<R: Read>(
         lock: &str,
         lock_sha256: [u8; 32],
@@ -71,13 +76,13 @@ impl FetchedSources {
         for ((url, nar_hash), shared) in unique {
             let copies = shared.len();
             let limits = TarballLimits {
-                nar_bytes: nar_bytes / copies,
+                nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
                 entries: entries / copies,
             };
             // One transfer serves every label sharing the pin. A compressed
             // archive can exceed its NAR through headers, padding and
             // incompressible content, so allow a quarter more plus 1 MiB.
-            let max_transfer = nar_bytes + nar_bytes / 4 + (1 << 20);
+            let max_transfer = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
             let mut archive = Vec::new();
             fetch(&url)
                 .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
@@ -103,9 +108,55 @@ impl FetchedSources {
             for label in shared {
                 labels.insert(label.to_owned(), nars.len());
             }
-            nars.push(unpacked.nar);
+            nars.push((unpacked.nar, nar_hash.to_owned()));
         }
-        Ok(Self { nars, labels })
+        Ok(Self {
+            lock: lock.to_owned(),
+            nars,
+            labels,
+        })
+    }
+
+    /// The lock these sources were fetched for, as authenticated by [Self::fetch].
+    pub fn lock(&self) -> &str {
+        &self.lock
+    }
+
+    /// Evaluate `packages.<system>.<package>` of the root flake, or
+    /// `legacyPackages.<system>.<package>` as `nix build` falls back to,
+    /// and return every derivation needed to build it with its `.drv`
+    /// path, output paths and version 4 JSON, plus every source path.
+    /// [FlakeClosure::to_json] is the document [crate::BuildGraph::from_json]
+    /// takes.
+    ///
+    /// `root_nar` is the root flake directory as an uncompressed NAR, and
+    /// `root_nar_hash` an independently trusted SHA-256 SRI of it. A
+    /// `flake.lock` in the root must equal the fetched lock. Each fetched
+    /// archive is hashed again here. Only GitHub and GitLab inputs on their
+    /// default hosts can be evaluated. See [verified::flake_closure] for
+    /// the evaluation, its limits and errors. The closure is an untrusted
+    /// description: it grants no permission to run its builders.
+    pub fn closure(
+        &self,
+        root_nar: &[u8],
+        root_nar_hash: &str,
+        system: &str,
+        package: &str,
+    ) -> Result<FlakeClosure, BuildError> {
+        let invalid = |what: &str, err: io::Error| BuildError::Invalid(format!("{what}: {err}"));
+        let root = LargeSource::verify(root_nar, root_nar_hash)
+            .map_err(|err| invalid("root source", err))?;
+        let mut sources = BTreeMap::new();
+        let mut verified = Vec::with_capacity(self.nars.len());
+        for (nar, nar_hash) in &self.nars {
+            verified
+                .push(LargeSource::verify(nar, nar_hash).map_err(|err| invalid("source", err))?);
+        }
+        for (label, &index) in &self.labels {
+            sources.insert(label.clone(), &verified[index]);
+        }
+        verified::flake_closure(&self.lock, &root, &sources, system, package)
+            .map_err(|err| BuildError::Invalid(format!("flake package: {err}")))
     }
 
     /// One borrowed NAR per non-root node label, as expected by
@@ -113,7 +164,7 @@ impl FetchedSources {
     pub fn archives(&self) -> BTreeMap<String, &[u8]> {
         self.labels
             .iter()
-            .map(|(label, index)| (label.clone(), self.nars[*index].as_slice()))
+            .map(|(label, index)| (label.clone(), self.nars[*index].0.as_slice()))
             .collect()
     }
 
@@ -121,7 +172,7 @@ impl FetchedSources {
     pub fn nar(&self, label: &str) -> Option<&[u8]> {
         self.labels
             .get(label)
-            .map(|index| self.nars[*index].as_slice())
+            .map(|index| self.nars[*index].0.as_slice())
     }
 
     /// Number of distinct downloads.

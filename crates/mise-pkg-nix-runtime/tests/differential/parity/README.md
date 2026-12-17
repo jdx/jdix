@@ -65,7 +65,7 @@ input.
 
 `fixture/flake.nix` declares `inputs.nixpkgs.url = "github:NixOS/nixpkgs/<rev>"`
 and uses `pkgs = nixpkgs.legacyPackages.${system}`. That is the most common
-idiom in real flakes. The fixture defines two packages:
+idiom in real flakes. The fixture defines three packages:
 
 - `default` is a `pkgs.stdenv.mkDerivation` with `pname`, `version`, custom
   `buildPhase` and `installPhase`, and `dontConfigure`. Its `src` is
@@ -76,6 +76,8 @@ idiom in real flakes. The fixture defines two packages:
 - `script` is `pkgs.writeShellScriptBin`. Its text reads
   `self.packages.${system}.default.pname`, which exercises the flake's
   recursive `self`.
+- `imported` uses the other common idiom, `import nixpkgs { inherit system; }`,
+  and wraps that package set's `hello` in `writeShellScriptBin`.
 
 ## What runs on each side
 
@@ -87,14 +89,18 @@ point at the snapshot as `path:/source/nixpkgs` with the same `narHash`. The
 runtime mounts the source at `/source`. Nix checks the `narHash` and copies
 the input to the same `/nix/store/…-source` path the GitHub input would get.
 The path input has no `rev`, so `lib.trivial.versionSuffix` comes out as
-`.19700101.dirty` on both sides. None of the fixture's derivations depend on
-it.
+`.19700101.dirty` there and in the native archive strategies. `flake-closure`
+passes the locked `rev` and `lastModified`, as a GitHub fetch would. None of
+the fixture's derivations depend on them.
 
 **Native** runs three strategies:
 
-1. `locked-graph`: `verified::plan_package` with the GitHub-locked fixture
-   unchanged and a `VerifiedSource` of the snapshot. This is the planner a
-   locked flake would use today.
+1. `flake-closure`: `verified::flake_closure` with the GitHub-locked fixture
+   unchanged and a `LargeSource` of the snapshot. It calls the flake the way
+   `nix build` does, with source metadata from the lock, and returns every
+   derivation. This is the API a locked flake uses. The tool compares the
+   whole closure: every `.drv` path and every derivation's JSON must equal
+   Nix's `nix derivation show --recursive` output.
 2. `archive`: `evaluate_archive_with_profile` with the `Nixpkgs` profile.
    The expression calls the fixture's `outputs` the way Nix's call-flake does.
    It builds the `nixpkgs` input from nixpkgs' own `flake.nix` and gives it
@@ -106,8 +112,10 @@ it.
    shows that the rest of the evaluation agrees with Nix.
 
 The report also lists probes, small expressions that localize native
-failures. The native evaluator's errors carry no source position. So for a
-probe that names a file, the tool scans that file for lookup paths
+failures. Probes run through the archive evaluator, whose errors carry no
+source position. (Errors from `flake_closure` name the file, line and column
+of the binding being evaluated.) So for a probe that names a file, the tool
+scans that file for lookup paths
 (`<name>`) and for each `builtins.NAME` the evaluator rejects, and reports
 each as `file:line:column`.
 
@@ -139,14 +147,16 @@ It covers plain and structured attributes, but not `passAsFile` contents.
 
 ## Current result (2026-12-17)
 
-The archive evaluator matches the official root derivation and output paths
-for both packages with the original nixpkgs overlay lookup. The substituted
-run is a control. Closure sizes below come from official Nix.
+`flake-closure` returns the same closure as official Nix for all three
+packages: the same `.drv` paths and identical derivation JSON. The archive
+strategies match the root derivation and output paths. The substituted run
+is a control. Times are for evaluation only, on one machine.
 
-| Package | Official Nix | `locked-graph` | `archive` | `archive-substituted` |
+| Package | Official Nix | `flake-closure` | `archive` | `archive-substituted` |
 |---|---|---|---|---|
-| `default` | `gfif54n1…-hello-parity-1.drv` → `61jcw0gs…-hello-parity-1`, 620 derivations | source NAR exceeds size limit | **match** | **match** |
-| `script` | `qsf1lf6r…-hello-parity-script.drv` → `fzcy6pqg…-hello-parity-script`, 579 derivations | source NAR exceeds size limit | **match** | **match** |
+| `default` | `gfif54n1…-hello-parity-1.drv` → `61jcw0gs…-hello-parity-1`, 620 derivations, 3.2 s | **match**, 620 derivations and 156 sources, 0.28 s | **match** | **match** |
+| `script` | `qsf1lf6r…-hello-parity-script.drv` → `fzcy6pqg…-hello-parity-script`, 579 derivations, 2.9 s | **match**, 579 derivations and 145 sources, 0.26 s | **match** | **match** |
+| `imported` | `hdlfwiv8…-hello-parity-imported.drv` → `nsq44239…-hello-parity-imported`, 622 derivations, 2.9 s | **match**, 622 derivations and 156 sources, 0.24 s | **match** | **match** |
 
 All six native probes produce their expected values.
 
@@ -164,16 +174,14 @@ evaluation the lookup fails inside `builtins.tryEval`, and nixpkgs falls
 back to an empty list. Check the probe's `native` value when interpreting
 these static warnings.
 
-The `import nixpkgs { … }` probe exercises a set whose `outPath` comes from
-the verified archive root. A matching string or a context constructed with
-`builtins.appendContext` cannot grant access to a source.
+The `import nixpkgs { … }` probe and the `imported` package exercise a set
+whose `outPath` the evaluator issued for a verified archive root. A matching
+string or a context constructed with `builtins.appendContext` cannot grant
+access to a source.
 
 ## Remaining limits
 
-The locked-graph planner rejects this 210 MiB snapshot at the 64 MiB
-`VerifiedSource` limit. The archive strategy uses a separate `LargeSource`
-with the `Nixpkgs` profile. Its success does not imply that a locked flake
-can load nixpkgs through the graph planner.
-
-Native errors still lack file and line information. The scan can help narrow
-down a failure when several built-ins occur in the same expression.
+Only the official side substitutes a `path:` input, so this run can't catch
+a difference in source metadata that a derivation depends on. The synthetic
+tests in `mise-pkg-nix-eval/tests/flake_closure.rs` cover those values
+instead.

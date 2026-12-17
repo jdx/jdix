@@ -1,5 +1,5 @@
 use super::{Eval, Head, Id, Thunk};
-use crate::bundle::ROOT_TREE;
+use crate::bundle::{SourcePath, TreeId};
 use crate::eval::{Fields, Primitive};
 use crate::{Error, Result};
 use mise_pkg_store::source::{Entry, LargeSource};
@@ -7,8 +7,77 @@ use std::io::ErrorKind;
 use std::rc::Rc;
 
 impl<'a> Eval<'a> {
-    pub(in crate::eval) fn archive_source(&self) -> Option<&'a LargeSource<'a>> {
-        self.imports.as_ref()?.bundle.archive_source()
+    /// True when paths resolve inside verified archives.
+    pub(in crate::eval) fn archive_mode(&self) -> bool {
+        self.imports
+            .as_ref()
+            .is_some_and(|imports| imports.bundle.is_archive())
+    }
+
+    /// The archive tree named by a logical store path string, and the
+    /// relative path inside it.
+    pub(in crate::eval) fn archive_tree_of<'t>(&self, text: &'t str) -> Option<(TreeId, &'t str)> {
+        self.imports.as_ref()?.bundle.archive_tree(text)
+    }
+
+    /// Resolve a string, or a set coerced through `outPath`, that names a
+    /// complete verified archive or a path inside one, such as a flake
+    /// input. Only the evaluator issues that authority: a copy of a typed
+    /// archive root or a locked input's `outPath`, possibly extended by
+    /// concatenation. Plain text, reconstructed contexts and copied
+    /// subpaths, which have their own store identities, return None.
+    pub(in crate::eval) fn archive_string_path(
+        &mut self,
+        value: Head<'a>,
+        depth: usize,
+    ) -> Result<Option<Rc<SourcePath>>> {
+        if !self.archive_mode() {
+            return Ok(None);
+        }
+        let value = match value {
+            Head::Set(fields) => {
+                // Nix gives a custom coercion hook precedence over outPath.
+                // Don't silently skip one or trust its string result.
+                if self.lookup(&fields, "__toString")?.is_some() {
+                    return Err(Error::Unsupported("custom import coercion"));
+                }
+                let Some(id) = self.lookup(&fields, "outPath")? else {
+                    return Ok(None);
+                };
+                match self.force(id, depth + 1)? {
+                    // A typed path keeps the authority it already has.
+                    Head::Path(literal) => return Ok(Some(literal)),
+                    other => other,
+                }
+            }
+            other => other,
+        };
+        let Head::ContextString(text, context) = value else {
+            return Ok(None);
+        };
+        self.charge(128 + text.len())?;
+        let Some((tree, rest)) = self.archive_tree_of(&text) else {
+            return Ok(None);
+        };
+        let (_, root) = self.archive(tree)?;
+        let issued = context.len() == 1
+            && context
+                .get(root)
+                .is_some_and(|deps| deps.path && deps.archive_root_copy);
+        if !issued {
+            return Ok(None);
+        }
+        // Text that leaves the tree, such as a parent component, is no
+        // path inside it.
+        Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
+    }
+
+    /// The verified source and logical store path of an archive tree.
+    pub(in crate::eval) fn archive(&self, tree: TreeId) -> Result<(&'a LargeSource<'a>, &'a str)> {
+        self.imports
+            .as_ref()
+            .and_then(|imports| imports.bundle.archive(tree))
+            .ok_or(Error::InvalidSourcePath)
     }
 
     pub(in crate::eval) fn archive_query(
@@ -19,17 +88,21 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         let literal = match self.force(arg, depth)? {
             Head::Path(literal) => literal,
-            Head::String(text) if matches!(op, Primitive::PathExists) && text.starts_with('/') => {
-                return self.absent_outside_store(&text);
-            }
-            _ => return Err(Error::Unsupported("expected an archive path")),
+            value => match self.archive_string_path(value.clone(), depth)? {
+                Some(literal) => literal,
+                None => match value {
+                    Head::String(text)
+                        if matches!(op, Primitive::PathExists) && text.starts_with('/') =>
+                    {
+                        return self.absent_outside_store(&text);
+                    }
+                    _ => return Err(Error::Unsupported("expected an archive path")),
+                },
+            },
         };
         self.charge(128 + literal.target_len())?;
         let (tree, path) = literal.target();
-        if tree != ROOT_TREE {
-            return Err(Error::InvalidSourcePath);
-        }
-        let source = self.archive_source().ok_or(Error::InvalidSourcePath)?;
+        let (source, _) = self.archive(tree)?;
         // pathExists checks the final directory entry, including a dangling
         // symlink. readDir follows only confined links to the directory.
         let listing = matches!(op, Primitive::ReadDir);

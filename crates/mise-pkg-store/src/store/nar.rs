@@ -26,9 +26,20 @@ fn check_link(target: &Path, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
+// The NAR has no symlink roots, so a link always sits inside a directory
+// the extractor created. Nothing here or in re-encoding follows it.
+fn verbatim(target: &Path) -> io::Result<PathBuf> {
+    if target.as_os_str().is_empty() {
+        return Err(invalid("invalid symlink"));
+    }
+    Ok(target.to_owned())
+}
+
 pub(super) struct Links<'a> {
     pub store: &'a Path,
     pub dependencies: HashSet<&'a str>,
+    /// Keep every target exactly as signed, without checking or following it.
+    pub verbatim: bool,
 }
 
 impl Links<'_> {
@@ -69,6 +80,9 @@ impl Links<'_> {
     }
 
     fn local(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
+        if self.verbatim {
+            return verbatim(target);
+        }
         if depth > 0
             && let Some(path) = target.to_str().and_then(|s| s.strip_prefix(PREFIX))
         {
@@ -82,6 +96,9 @@ impl Links<'_> {
     // Exactly depth parents reaches the private store. Ordinary relative
     // links permit at most depth - 1, so these representations are disjoint.
     fn upstream(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
+        if self.verbatim {
+            return verbatim(target);
+        }
         if depth > 0
             && let Some(path) = target
                 .to_str()

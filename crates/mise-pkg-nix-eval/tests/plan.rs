@@ -79,7 +79,10 @@ fn fail_closed_on_unsupported_inputs_or_derivation_fields() {
         SOURCE.replace("name = tool", "name = tool; outputs = [ \"out\" \"dev\" ]"),
     ] {
         assert!(
-            matches!(plan(&source), Err(Error::Unsupported(_))),
+            matches!(
+                plan(&source),
+                Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
+            ),
             "{source}"
         );
     }

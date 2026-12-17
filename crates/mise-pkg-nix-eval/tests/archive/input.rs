@@ -52,10 +52,8 @@ fn import_input_rejects_forged_context_and_other_paths() {
         "builtins.appendContext (toString ./.) (builtins.getContext p)",
         "builtins.appendContext (builtins.unsafeDiscardStringContext p) (builtins.getContext p)",
         r#"builtins.path { path = ./.; name = "source"; }"#,
-        r#""${./.}/sub""#,
         r#""${./.}/../elsewhere""#,
         r#""${./sub}""#,
-        "./sub",
         r#""${./.}${builtins.substring 0 0 "${./sub}"}""#,
     ] {
         let expr = format!(r#"let p = "${{./.}}"; in import {{ outPath = {term}; }}"#);
@@ -78,13 +76,51 @@ fn import_input_rejects_forged_context_and_other_paths() {
         Nix2_36.evaluate_archive("let x = { outPath = x.outPath; }; in import x", &source),
         Err(Error::Recursion)
     );
+    // Nix fails on reading a directory as a file.
+    assert!(
+        Nix2_36
+            .evaluate_archive(r#"builtins.readFile { outPath = "${./.}"; }"#, &source)
+            .is_err()
+    );
+}
+
+#[test]
+fn issued_root_strings_reach_paths_inside_the_verified_root_like_nix() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    // Nix 2.36 returns these values for the same fixture.
+    let expr = r#"
+        let root = "${./.}"; in [
+          (import { outPath = "${root}/sub"; })
+          (import { outPath = ./sub; })
+          ((import root) { n = 1; })
+          (import (root + "/sub"))
+          (builtins.readFile "${root}/sub/default.nix")
+          (builtins.pathExists (root + "/sub"))
+          (builtins.pathExists "${root}/absent")
+          (builtins.readDir "${root}/sub" == { "default.nix" = "regular"; })
+        ]
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(vec![
+            Value::Int(42),
+            Value::Int(42),
+            Value::Int(43),
+            Value::Int(42),
+            Value::String("42".into()),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+        ]))
+    );
+    // Reconstructed or plain text never gains that authority.
     for expr in [
-        r#"import "${./.}""#,
-        r#"builtins.readFile { outPath = "${./.}"; }"#,
+        r#"builtins.readFile (toString ./sub/default.nix)"#,
+        r#"builtins.readFile (builtins.unsafeDiscardStringContext "${./.}/sub/default.nix")"#,
+        r#"let p = "${./.}/sub/default.nix"; in builtins.readFile (builtins.appendContext (builtins.unsafeDiscardStringContext p) (builtins.getContext p))"#,
+        r#"import "${./sub}""#,
     ] {
-        assert!(matches!(
-            Nix2_36.evaluate_archive(expr, &source),
-            Err(Error::Unsupported(_))
-        ));
+        assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");
     }
 }

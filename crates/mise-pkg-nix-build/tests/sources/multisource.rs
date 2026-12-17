@@ -1,6 +1,6 @@
-use super::digest;
 use super::fixture::{self, directory, file, from_entries};
-use mise_pkg_nix_build::{BuildError, FlakeSources, LockedFlakeBundle};
+use super::{closure, digest, package};
+use mise_pkg_nix_build::{BuildError, FlakeSources};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -60,7 +60,7 @@ fn named_package_follows_a_raw_input_without_merging_equal_pins() {
     let mono = monorepo();
     let other = fixture::archive();
     let lock = lock();
-    let sources = FlakeSources::verify(&lock, digest(&lock), &archives(&mono, &other)).unwrap();
+    let archives = archives(&mono, &other);
     let flake = r#"{
         inputs.app.url = "github:team/mono?dir=pkg";
         inputs.assets.follows = "app/data";
@@ -86,27 +86,18 @@ fn named_package_follows_a_raw_input_without_merging_equal_pins() {
         ("name.nix".into(), r#""root""#.into()),
         ("Cargo.toml".into(), "root".into()),
     ]);
-    let pin = LockedFlakeBundle::digest(&root).unwrap();
-    let plan = sources
-        .plan_package(&root, pin, "x86_64-linux", "cli")
-        .unwrap();
-    assert_eq!(plan.name, "cli");
-    assert_eq!(plan.args, ["root", "child", "raw"]);
-    let missing = sources
-        .plan_package(&root, pin, "x86_64-linux", "absent")
-        .unwrap_err();
+    let cli = closure(&lock, &root, &archives, "cli").unwrap();
+    assert_eq!(package(&cli)["name"], "cli");
+    assert_eq!(package(&cli)["args"], json!(["root", "child", "raw"]));
+    let missing = closure(&lock, &root, &archives, "absent").unwrap_err();
     assert!(
-        missing
-            .to_string()
-            .contains(r#"missing attribute "absent""#),
+        missing.to_string().contains("packages.x86_64-linux.absent"),
         "{missing}"
     );
 
     // Cargo.toml exists in the root, sibling and crate working directory.
     // The raw input should resolve it only inside pkg-data.
-    let err = sources
-        .plan_package(&root, pin, "x86_64-linux", "probe")
-        .unwrap_err();
+    let err = closure(&lock, &root, &archives, "probe").unwrap_err();
     assert!(
         err.to_string().contains("missing source file") && err.to_string().contains("Cargo.toml"),
         "{err}"

@@ -1,16 +1,21 @@
 //! Plan from verified full source archives. Callers must independently
-//! authenticate the root file map and the exact lock text. This API checks
-//! each non-root archive against the lock and derives every selected file
-//! from that same archive. It never reads the host filesystem.
+//! authenticate the root and the exact lock text. These APIs check each
+//! non-root archive against the lock and derive every selected file from
+//! that same archive. They never read the host filesystem.
 //!
-//! Across labels this accepts at most 64 MiB of NAR data, 100,000 entries
-//! and 8 MiB of indexed paths. The root and all selected directories share
-//! the file and text limits of [crate::plan_locked_package_bundle].
+//! [flake_closure] evaluates a locked flake package with the archive
+//! evaluator, including nixpkgs-sized inputs, and reports every derivation
+//! needed to build it. [check_declarations] only compares declarations,
+//! across at most 64 MiB of NAR data, 100,000 entries and 8 MiB of indexed
+//! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
+use crate::archive::{ArchiveProfile, on_worker};
+use crate::bundle::{Bundle, TreeId};
+use crate::eval::closure::{self, LockedNode, Meta};
 use crate::locked_inputs::{self, FlakeInput, Prepared};
-use crate::{Error, PackagePlan, Result, eval, plan};
-use mise_pkg_store::source::{Entry, VerifiedSource};
-use std::collections::BTreeMap;
+use crate::{Error, Result};
+use mise_pkg_store::source::{Entry, LargeSource, VerifiedSource};
+use std::collections::{BTreeMap, BTreeSet};
 
 type Files = BTreeMap<String, String>;
 
@@ -24,22 +29,203 @@ pub fn check_declarations(
     with_graph(root, lock, archives, |_| Ok(()))
 }
 
-/// Plan a package using one verified directory archive per non-root label.
-/// The caller must independently authenticate the exact lock text and root map.
-/// Only this archive-based API supplies `narHash` on non-root inputs, including
-/// source-only nodes. The hash covers the full NAR before selecting `dir`.
-/// The metadata of the root and all other source fields remain unsupported.
-/// As with [crate::plan_locked_package_graph], plans confer no execution authority.
-pub fn plan_package(
-    root: &Files,
+/// One derivation in a [FlakeClosure].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureDerivation {
+    /// Output names and their full store paths, including fixed outputs.
+    pub outputs: BTreeMap<String, String>,
+    /// The derivation as `nix derivation show` (version 4) prints it.
+    pub json: serde_json::Value,
+}
+
+/// A flake package and its complete build closure, as official Nix 2.36
+/// computes it. These are logical identities: nothing is realised, and
+/// nothing here authorizes running a builder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlakeClosure {
+    /// The attribute that was evaluated, such as `packages.x86_64-linux.default`.
+    pub attribute: String,
+    /// The package's `.drv` store path.
+    pub drv_path: String,
+    /// Every derivation in the closure, including the package, by full
+    /// `.drv` store path.
+    pub derivations: BTreeMap<String, ClosureDerivation>,
+    /// Every source store path an input derivation references, such as
+    /// copied files, `builtins.toFile` text and whole flake inputs.
+    pub sources: BTreeSet<String>,
+}
+
+impl FlakeClosure {
+    /// The package's own output paths.
+    pub fn outputs(&self) -> &BTreeMap<String, String> {
+        &self.derivations[&self.drv_path].outputs
+    }
+
+    /// A version 4 derivation graph document, keyed by `.drv` base names,
+    /// as `nix derivation show --recursive` prints it and `BuildGraph`
+    /// accepts it.
+    pub fn to_json(&self) -> serde_json::Value {
+        let derivations: serde_json::Map<String, serde_json::Value> = self
+            .derivations
+            .iter()
+            .map(|(path, drv)| {
+                let name = path.strip_prefix("/nix/store/").unwrap_or(path);
+                (name.to_owned(), drv.json.clone())
+            })
+            .collect();
+        serde_json::json!({ "version": 4, "derivations": derivations })
+    }
+}
+
+/// Evaluate `packages.<system>.<package>` of a locked flake, falling back
+/// to `legacyPackages.<system>.<package>` as `nix build` does, and return
+/// its complete derivation closure.
+///
+/// `root` is the root flake's directory as a verified archive, which Nix
+/// would copy to the store. If it contains `flake.lock`, that file must be
+/// exactly `lock`. `inputs` holds one archive per non-root lock label; each
+/// must match its node's `narHash` and covers the whole repository even
+/// when `dir` selects a subdirectory. The caller must authenticate the
+/// lock and root independently. Every flake's input declarations are
+/// checked against the lock before any output is evaluated.
+///
+/// Each input is called as Nix's call-flake does: a flake is its outputs
+/// updated with its `sourceInfo` (`outPath`, `narHash`, `rev`, `shortRev`,
+/// `lastModified`, `lastModifiedDate` and `revCount` when locked) and with
+/// `outPath`, `inputs`, `outputs`, `sourceInfo` and `_type`. A
+/// `flake = false` input is its `sourceInfo` with `outPath`. The root has
+/// only `outPath` and `narHash`, like a `path:` flake without
+/// modification time. `import`, `builtins.readFile`, `pathExists` and
+/// `readDir` accept an input, its `outPath` or a string below it.
+///
+/// Evaluation uses the [ArchiveProfile::Nixpkgs] limits across all trees
+/// and runs on one scoped worker. Unsupported built-ins and features fail
+/// with an error naming them, wrapped in [Error::At] with the position of
+/// the innermost failing binding when one is known.
+pub fn flake_closure(
     lock: &str,
-    archives: &BTreeMap<String, &VerifiedSource<'_>>,
+    root: &LargeSource<'_>,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
     system: &str,
     package: &str,
-) -> Result<PackagePlan> {
-    with_graph(root, lock, archives, |sources| {
-        plan::recipe(eval::graph_package(sources, system, package)?, system)
+) -> Result<FlakeClosure> {
+    let invalid = |err| Error::Inputs(Box::new(err));
+    let graph = locked_inputs::resolve(lock).map_err(invalid)?;
+    if inputs.len() != graph.nodes.len() - 1 {
+        return Err(invalid(locked_inputs::Error::SourceSet));
+    }
+    match root.file("flake.lock") {
+        Ok(text) if text == lock.as_bytes() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && graph.nodes.len() == 1 => {}
+        _ => return Err(Error::InvalidPackage("root flake.lock must equal the lock")),
+    }
+    // The root is the first tree. Inputs follow in label order.
+    let mut sources = vec![root];
+    let mut trees =
+        BTreeMap::from([(graph.root.clone(), (TreeId::archive(0), "flake.nix".into()))]);
+    for (label, node) in &graph.nodes {
+        let Some(pin) = &node.source else { continue };
+        let archive = inputs
+            .get(label)
+            .ok_or_else(|| invalid(locked_inputs::Error::SourceSet))?;
+        if archive.nar_hash() != pin.nar_hash {
+            return Err(invalid(locked_inputs::Error::InvalidSource(label.clone())));
+        }
+        let path = match &pin.dir {
+            Some(dir) => format!("{dir}/flake.nix"),
+            None => "flake.nix".into(),
+        };
+        trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
+        sources.push(archive);
+    }
+    let limits = ArchiveProfile::Nixpkgs.limits();
+    let found = on_worker(&limits, || {
+        let (bundle, expr) = Bundle::from_archives("null", &sources, &limits)?;
+        locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
+        let mut nodes = BTreeMap::new();
+        for (label, node) in &graph.nodes {
+            let (tree, _) = trees[label];
+            let info = match &node.source {
+                Some(pin) => source_info(pin),
+                None => vec![("narHash", Meta::Text(root.nar_hash().to_owned()))],
+            };
+            nodes.insert(
+                label.clone(),
+                LockedNode {
+                    tree,
+                    flake: node.flake,
+                    dir: node
+                        .source
+                        .as_ref()
+                        .and_then(|pin| pin.dir.as_deref())
+                        .unwrap_or(""),
+                    inputs: &node.inputs,
+                    info,
+                },
+            );
+        }
+        closure::evaluate(
+            &bundle,
+            &expr,
+            &nodes,
+            &graph.root,
+            system,
+            package,
+            &limits,
+        )
+    })?;
+    Ok(FlakeClosure {
+        attribute: found.attribute,
+        drv_path: found.drv_path,
+        derivations: found
+            .derivations
+            .into_iter()
+            .map(|(path, (outputs, json))| (path, ClosureDerivation { outputs, json }))
+            .collect(),
+        sources: found.sources,
     })
+}
+
+// The metadata Nix's fetchers report for a locked GitHub or GitLab input.
+fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
+    let mut info = vec![
+        ("narHash", Meta::Text(pin.nar_hash.clone())),
+        ("rev", Meta::Text(pin.rev.clone())),
+        ("shortRev", Meta::Text(pin.rev.chars().take(7).collect())),
+    ];
+    if let Some(time) = pin.last_modified {
+        info.push((
+            "lastModified",
+            Meta::Int(time.try_into().unwrap_or(i64::MAX)),
+        ));
+        info.push(("lastModifiedDate", Meta::Text(timestamp(time))));
+    }
+    if let Some(count) = pin.rev_count {
+        info.push(("revCount", Meta::Int(count.try_into().unwrap_or(i64::MAX))));
+    }
+    info
+}
+
+// UTC as %Y%m%d%H%M%S, from days since the epoch with the proleptic
+// Gregorian calendar (Howard Hinnant's civil_from_days).
+fn timestamp(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}{:02}{:02}{:02}",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 fn with_graph<T>(

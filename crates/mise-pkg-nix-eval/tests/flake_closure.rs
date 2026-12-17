@@ -1,0 +1,349 @@
+#![cfg(feature = "verified-sources")]
+//! Locked flakes with a small nixpkgs-like input, evaluated to their
+//! complete derivation closures.
+
+use mise_pkg_nix_eval::Error;
+use mise_pkg_nix_eval::verified::{FlakeClosure, flake_closure};
+use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const SYSTEM: &str = "x86_64-linux";
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+// A tiny package set shaped like nixpkgs: a flake whose legacyPackages
+// import the default.nix that `import nixpkgs { ... }` also reaches.
+const PKGS_FLAKE: &str = include_str!("fixtures/flake-closure/pkgs/flake.nix");
+
+const PKGS_DEFAULT: &str = include_str!("fixtures/flake-closure/pkgs/default.nix");
+
+struct Archive {
+    nar: Vec<u8>,
+    hash: String,
+}
+
+fn archive(files: &[(&str, &str)]) -> Archive {
+    let nar = nar_from_files(files.iter().map(|(p, t)| (*p, t.as_bytes(), false))).unwrap();
+    let hash = nar_hash(&nar);
+    Archive { nar, hash }
+}
+
+fn nixpkgs() -> Archive {
+    archive(&[
+        ("flake.nix", PKGS_FLAKE),
+        ("default.nix", PKGS_DEFAULT),
+        (
+            "setup.sh",
+            include_str!("fixtures/flake-closure/pkgs/setup.sh"),
+        ),
+        (
+            "data/value.txt",
+            include_str!("fixtures/flake-closure/pkgs/data/value.txt"),
+        ),
+    ])
+}
+
+fn github(repo: &str, hash: &str) -> Value {
+    json!({
+        "locked": {
+            "type": "github", "owner": "example", "repo": repo, "rev": REV,
+            "narHash": hash, "lastModified": 1_700_000_000
+        },
+        "original": { "type": "github", "owner": "example", "repo": repo }
+    })
+}
+
+fn lock(nodes: Value, root_inputs: Value) -> String {
+    let mut nodes = nodes;
+    nodes["root"] = json!({ "inputs": root_inputs });
+    json!({ "version": 7, "root": "root", "nodes": nodes }).to_string()
+}
+
+fn closure(
+    flake: &str,
+    lock: &str,
+    inputs: &[(&str, &Archive)],
+    package: &str,
+) -> Result<FlakeClosure, Error> {
+    let root = archive(&[("flake.nix", flake), ("flake.lock", lock)]);
+    let root_source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let verified: Vec<(String, LargeSource<'_>)> = inputs
+        .iter()
+        .map(|(label, a)| {
+            (
+                label.to_string(),
+                LargeSource::verify(&a.nar, &a.hash).unwrap(),
+            )
+        })
+        .collect();
+    let map = verified
+        .iter()
+        .map(|(l, s)| (l.clone(), s))
+        .collect::<BTreeMap<_, _>>();
+    flake_closure(lock, &root_source, &map, SYSTEM, package)
+}
+
+fn names(closure: &FlakeClosure) -> Vec<&str> {
+    let mut names: Vec<&str> = closure
+        .derivations
+        .values()
+        .map(|drv| drv.json["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+const ROOT: &str = include_str!("fixtures/flake-closure/app/flake.nix");
+
+fn root_lock(pkgs: &Archive) -> String {
+    lock(
+        json!({ "nixpkgs": github("pkgs", &pkgs.hash) }),
+        json!({ "nixpkgs": "nixpkgs" }),
+    )
+}
+
+// `nix derivation show --recursive` output from official Nix 2.36 for
+// these fixtures, with the same archive as a `path:` input.
+fn assert_nix_closure(closure: &FlakeClosure, oracle: &str) {
+    let official: BTreeMap<String, Value> = serde_json::from_str(oracle).unwrap();
+    let ours: BTreeMap<&String, &Value> = closure
+        .derivations
+        .iter()
+        .map(|(path, drv)| (path, &drv.json))
+        .collect();
+    assert_eq!(ours, official.iter().collect::<BTreeMap<_, _>>());
+}
+
+#[test]
+fn legacy_packages_and_import_give_the_same_closure() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let inputs = [("nixpkgs", &pkgs)];
+    let legacy = closure(ROOT, &lock, &inputs, "default").unwrap();
+    let imported = closure(ROOT, &lock, &inputs, "imported").unwrap();
+    assert_eq!(legacy.attribute, "packages.x86_64-linux.default");
+    assert_eq!(imported.attribute, "packages.x86_64-linux.imported");
+    assert_eq!(legacy.drv_path, imported.drv_path);
+    assert_eq!(legacy.derivations, imported.derivations);
+    assert_eq!(names(&legacy), ["greet", "hello", "setup"]);
+    assert_eq!(
+        legacy.drv_path,
+        "/nix/store/fvpznrcgiiwhs1rs3chr4fr2cl3mq0dn-greet.drv"
+    );
+    assert_nix_closure(
+        &legacy,
+        include_str!("fixtures/flake-closure/nix-2.36/greet.json"),
+    );
+
+    let greet = &legacy.derivations[&legacy.drv_path];
+    let json = &greet.json;
+    assert_eq!(json["version"], 4);
+    assert_eq!(json["builder"], "/bin/sh");
+    let hello = legacy
+        .derivations
+        .iter()
+        .find(|(_, d)| d.json["name"] == "hello")
+        .unwrap();
+    let hello_out = &hello.1.outputs["out"];
+    assert_eq!(json["args"][1], format!("{hello_out} > $out"));
+    assert_eq!(json["env"]["out"], greet.outputs["out"].as_str());
+    let bare = |p: &str| p.strip_prefix("/nix/store/").unwrap().to_owned();
+    assert_eq!(
+        json["inputs"]["drvs"][bare(hello.0)],
+        json!({ "dynamicOutputs": {}, "outputs": ["out"] })
+    );
+    assert_eq!(
+        json["outputs"]["out"],
+        json!({ "path": bare(&greet.outputs["out"]) })
+    );
+    // ./data is copied whole. setup.sh only enters through the setup recipe.
+    let srcs = json["inputs"]["srcs"].as_array().unwrap();
+    assert_eq!(srcs.len(), 1);
+    assert!(srcs[0].as_str().unwrap().ends_with("-data"), "{srcs:?}");
+    assert_eq!(legacy.sources.len(), 2);
+    assert!(legacy.sources.iter().any(|p| p.ends_with("-setup.sh")));
+    assert_eq!(legacy.outputs(), &greet.outputs);
+
+    let document = legacy.to_json();
+    assert_eq!(document["version"], 4);
+    assert_eq!(document["derivations"][bare(&legacy.drv_path)], *json);
+}
+
+#[test]
+fn falls_back_to_legacy_packages_like_nix_build() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let hello = closure(ROOT, &lock, &[("nixpkgs", &pkgs)], "hello").unwrap();
+    assert_eq!(hello.attribute, "legacyPackages.x86_64-linux.hello");
+    assert_eq!(names(&hello), ["hello"]);
+    let missing = closure(ROOT, &lock, &[("nixpkgs", &pkgs)], "absent").unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .contains("legacyPackages.x86_64-linux.absent"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn fixed_and_structured_outputs_match_nix_json() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let result = closure(ROOT, &lock, &[("nixpkgs", &pkgs)], "structured").unwrap();
+    assert_eq!(names(&result), ["fetched.txt", "hello", "structured"]);
+    assert_nix_closure(
+        &result,
+        include_str!("fixtures/flake-closure/nix-2.36/structured.json"),
+    );
+    let fetched = result
+        .derivations
+        .values()
+        .find(|d| d.json["name"] == "fetched.txt")
+        .unwrap();
+    assert_eq!(
+        fetched.json["outputs"],
+        json!({ "out": { "hash": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", "method": "flat" } })
+    );
+    assert_eq!(fetched.json["env"]["out"], fetched.outputs["out"].as_str());
+    let structured = &result.derivations[&result.drv_path];
+    let env = structured.json["env"].as_object().unwrap();
+    assert_eq!(env.keys().collect::<Vec<_>>(), ["doc", "out"]);
+    let attrs = &structured.json["structuredAttrs"];
+    assert_eq!(attrs["flags"], json!({ "level": 2, "strip": true }));
+    assert_eq!(attrs["deps"][1], fetched.outputs["out"].as_str());
+    assert!(attrs.get("__structuredAttrs").is_none());
+}
+
+#[test]
+fn exposes_locked_source_metadata_like_call_flake() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let result = closure(ROOT, &lock, &[("nixpkgs", &pkgs)], "meta").unwrap();
+    let drv = &result.derivations[&result.drv_path].json;
+    assert_eq!(
+        drv["args"],
+        json!([
+            REV,
+            &REV[..7],
+            "20231114221320",
+            &REV[..7],
+            "1700000000",
+            pkgs.hash,
+            drv["args"][6]
+        ])
+    );
+    // The root source is a whole-archive input of the derivation.
+    let src = drv["env"]["src"].as_str().unwrap();
+    assert!(src.ends_with("-source"), "{src}");
+    assert_eq!(
+        drv["inputs"]["srcs"],
+        json!([src.strip_prefix("/nix/store/").unwrap()])
+    );
+}
+
+#[test]
+fn follows_and_source_only_inputs() {
+    let pkgs = nixpkgs();
+    let tool = archive(&[(
+        "flake.nix",
+        r#"{
+              inputs.nixpkgs.url = "github:example/other";
+              outputs = { self, nixpkgs }: {
+                packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.hello;
+              };
+            }"#,
+    )]);
+    let data = archive(&[("message.txt", "from data\n"), ("sub/name.nix", r#""sub""#)]);
+    let mut nodes = json!({
+        "nixpkgs": github("pkgs", &pkgs.hash),
+        "tool": github("tool", &tool.hash),
+        "data": github("data", &data.hash),
+    });
+    nodes["tool"]["inputs"] = json!({ "nixpkgs": ["nixpkgs"] });
+    nodes["data"]["flake"] = json!(false);
+    let lock = lock(
+        nodes,
+        json!({ "nixpkgs": "nixpkgs", "tool": "tool", "data": "data" }),
+    );
+    let flake = r#"{
+      inputs.nixpkgs.url = "github:example/pkgs";
+      inputs.tool.url = "github:example/tool";
+      inputs.tool.inputs.nixpkgs.follows = "nixpkgs";
+      inputs.data = { url = "github:example/data"; flake = false; };
+      outputs = { self, nixpkgs, tool, data }: {
+        packages.x86_64-linux.default = derivation {
+          name = "combined";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          args = [
+            (builtins.readFile (data + "/message.txt"))
+            (import "${data}/sub/name.nix")
+            (builtins.readFile "${data.outPath}/message.txt")
+            (if builtins.pathExists "${data}/missing" then "yes" else "no")
+            (builtins.concatStringsSep "," (builtins.attrNames (builtins.readDir data)))
+          ];
+          tool = tool.packages.x86_64-linux.default;
+          hello = nixpkgs.legacyPackages.x86_64-linux.hello;
+        };
+      };
+    }"#;
+    let inputs = [("nixpkgs", &pkgs), ("tool", &tool), ("data", &data)];
+    let result = closure(flake, &lock, &inputs, "default").unwrap();
+    let drv = &result.derivations[&result.drv_path].json;
+    assert_eq!(
+        drv["args"],
+        json!(["from data\n", "sub", "from data\n", "no", "message.txt,sub"])
+    );
+    // Through follows, the tool's nixpkgs is the same value as the root's.
+    assert_eq!(drv["env"]["tool"], drv["env"]["hello"]);
+    assert_eq!(names(&result), ["combined", "hello"]);
+}
+
+#[test]
+fn rejects_mismatched_archives_locks_and_declarations() {
+    let pkgs = nixpkgs();
+    let other = archive(&[("flake.nix", PKGS_FLAKE)]);
+    let lock = root_lock(&pkgs);
+    let wrong = closure(ROOT, &lock, &[("nixpkgs", &other)], "default").unwrap_err();
+    assert!(matches!(wrong, Error::Inputs(_)), "{wrong:?}");
+    let missing = closure(ROOT, &lock, &[], "default").unwrap_err();
+    assert!(matches!(missing, Error::Inputs(_)), "{missing:?}");
+    // The declared URL must agree with the lock.
+    let moved = ROOT.replace("example/pkgs", "example/moved");
+    let stale = closure(&moved, &lock, &[("nixpkgs", &pkgs)], "default").unwrap_err();
+    assert!(matches!(stale, Error::Inputs(_)), "{stale:?}");
+
+    // The root's own flake.lock must be the lock being evaluated.
+    let root = archive(&[("flake.nix", ROOT), ("flake.lock", "{}")]);
+    let root = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let source = LargeSource::verify(&pkgs.nar, &pkgs.hash).unwrap();
+    let inputs = BTreeMap::from([("nixpkgs".to_owned(), &source)]);
+    assert!(flake_closure(&lock, &root, &inputs, SYSTEM, "default").is_err());
+}
+
+#[test]
+fn unsupported_features_name_the_builtin_and_position() {
+    let pkgs = nixpkgs();
+    let lock = root_lock(&pkgs);
+    let flake = ROOT.replace(
+        "packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.greet;",
+        "packages.x86_64-linux.default = builtins.fetchGit { url = \"x\"; };",
+    );
+    let error = closure(&flake, &lock, &[("nixpkgs", &pkgs)], "default").unwrap_err();
+    let Error::At {
+        file, line, error, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert!(file.ends_with("-source/flake.nix"), "{file}");
+    assert_eq!(*line, 4);
+    assert_eq!(**error, Error::UnsupportedBuiltin("fetchGit".into()));
+    let message = closure(&flake, &lock, &[("nixpkgs", &pkgs)], "default")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("builtins.fetchGit") && message.contains("flake.nix:4:"),
+        "{message}"
+    );
+}

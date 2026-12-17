@@ -1,5 +1,5 @@
-use super::digest;
 use super::fixture::{directory, file, from_entries, symlink};
+use super::{closure, digest, package};
 use mise_pkg_nix_build::{BuildError, FlakeSources, LockedFlakeBundle};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -186,12 +186,9 @@ fn checks_unused_children_and_original_follows_paths() {
     lock["nodes"]["last"]["original"]["repo"] = json!("other");
     assert!(check(&lock).is_err());
 
-    // Planning must also reject the stale child before forcing the throwing root.
+    // Evaluation must also reject the stale child before forcing the throwing root.
     let raw = lock.to_string();
-    let sources = FlakeSources::verify(&raw, digest(&raw), &archives).unwrap();
-    let err = sources
-        .plan_package(&root, pin, "x86_64-linux", "default")
-        .unwrap_err();
+    let err = closure(&raw, &root, &archives, "default").unwrap_err();
     assert!(err.to_string().contains(r#"flake node "child""#), "{err}");
 }
 
@@ -213,63 +210,60 @@ fn package_root() -> Files {
 }
 
 #[test]
-fn plans_from_pinned_sources_and_keeps_the_child_closure_in_its_own_tree() {
+fn evaluates_pinned_sources_and_keeps_the_child_closure_in_its_own_tree() {
     let nar = archive(&library());
     let lock = lock(PIN).to_string();
-    let sources = bind(&lock, &nar);
+    let archives = BTreeMap::from([("child".into(), nar.as_slice())]);
     let mut root = package_root();
-    let pin = LockedFlakeBundle::digest(&root).unwrap();
-    let plan = sources
-        .plan_package(&root, pin, "x86_64-linux", "default")
-        .unwrap();
-    assert_eq!(plan.args, ["root", "via-library"]);
-    assert_eq!(plan.name, "multisource-probe");
-    assert_eq!(plan.system, "x86_64-linux");
-    assert_eq!(plan.builder, "/never/run/this");
+    let result = closure(&lock, &root, &archives, "default").unwrap();
+    let drv = package(&result);
+    assert_eq!(drv["args"], json!(["root", "via-library"]));
+    assert_eq!(drv["name"], "multisource-probe");
+    assert_eq!(drv["system"], "x86_64-linux");
+    assert_eq!(drv["builder"], "/never/run/this");
+    // The root is the archive supplied, not a separately pinned bundle.
     root.insert("name.nix".into(), r#""changed""#.into());
-    assert!(
-        sources
-            .plan_package(&root, pin, "x86_64-linux", "default")
-            .is_err()
-    );
+    let changed = closure(&lock, &root, &archives, "default").unwrap();
+    assert_eq!(package(&changed)["args"], json!(["changed", "via-library"]));
     let wrong = root["flake.nix"].replace("team/lib", "team/other");
     root.insert("flake.nix".into(), wrong);
-    let pin = LockedFlakeBundle::digest(&root).unwrap();
-    assert!(
-        sources
-            .plan_package(&root, pin, "x86_64-linux", "default")
-            .is_err()
-    );
+    assert!(closure(&lock, &root, &archives, "default").is_err());
 }
 
 #[test]
-fn missing_imports_cannot_reach_the_root_or_the_parent_of_a_selected_directory() {
+fn imports_resolve_inside_the_whole_input_archive_like_nix() {
     let mut missing = library();
     missing.remove(1);
     let mut parent = library();
     parent[2].1 = file(br#"prefix: prefix + "-" + (import ../name.nix)"#);
     let root = package_root();
     let pin = LockedFlakeBundle::digest(&root).unwrap();
-    for (files, hash, reason) in [
+    // Nix copies the whole repository, so ../ from the selected directory
+    // reaches the input's own top level, never the root flake.
+    for (files, hash, expected) in [
         (
             missing,
             "sha256-pz0105PL3lE7Zj+9IYla6uHWcTkFNWaBlJ1WvAidA4g=",
-            "missing source file",
+            Err("missing source file"),
         ),
         (
             parent,
             "sha256-YddrRvFu+VAZqStXF5WZCXPLK2sonBe6UDQKU228m3E=",
-            "invalid virtual source path",
+            Ok("via-outside"),
         ),
     ] {
         let nar = archive(&files);
         let lock = lock(hash).to_string();
-        let sources = bind(&lock, &nar);
-        sources.check_declarations(&root, pin).unwrap();
-        let err = sources
-            .plan_package(&root, pin, "x86_64-linux", "default")
-            .unwrap_err();
-        assert!(err.to_string().contains(reason), "{err}");
+        bind(&lock, &nar).check_declarations(&root, pin).unwrap();
+        let archives = BTreeMap::from([("child".into(), nar.as_slice())]);
+        let result = closure(&lock, &root, &archives, "default");
+        match expected {
+            Ok(arg) => assert_eq!(package(&result.unwrap())["args"][1], arg),
+            Err(reason) => {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(reason), "{err}");
+            }
+        }
     }
 }
 
@@ -279,20 +273,17 @@ fn raw_imports_and_reads_share_the_verified_selected_directory() {
     let mut lock = lock(PIN);
     lock["nodes"]["child"]["flake"] = json!(false);
     let raw = lock.to_string();
-    let sources = bind(&raw, &nar);
+    let archives = BTreeMap::from([("child".into(), nar.as_slice())]);
     let mut root = package_root();
     let source = root["flake.nix"]
         .replace("inputs.lib.url", "inputs.lib.flake = false; inputs.lib.url")
         .replace(r#"(inputs.alias.read "via")"#,
             r#"((import (inputs.alias + "/read.nix")) "via") (builtins.readFile (inputs.lib.outPath + "/name.nix"))"#);
-    let check = |root: &Files| {
-        let pin = LockedFlakeBundle::digest(root).unwrap();
-        sources.plan_package(root, pin, "x86_64-linux", "default")
-    };
+    let check = |root: &Files| closure(&raw, root, &archives, "default");
     root.insert("flake.nix".into(), source.clone());
     assert_eq!(
-        check(&root).unwrap().args,
-        ["root", "via-library", r#""library""#]
+        package(&check(&root).unwrap())["args"],
+        json!(["root", "via-library", r#""library""#])
     );
     root.insert(
         "flake.nix".into(),
@@ -314,17 +305,13 @@ fn github_ref_is_bound_to_the_exact_lock_and_selected_subdirectory() {
     lock["nodes"]["child"]["original"]["ref"] = json!("release-1");
     let raw = lock.to_string();
     let nar = archive(&library());
-    let plan = bind(&raw, &nar)
-        .plan_package(&root, pin, "x86_64-linux", "default")
-        .unwrap();
-    assert_eq!(plan.args, ["root", "via-library"]);
+    let archives = BTreeMap::from([("child".into(), nar.as_slice())]);
+    bind(&raw, &nar).check_declarations(&root, pin).unwrap();
+    let result = closure(&raw, &root, &archives, "default").unwrap();
+    assert_eq!(package(&result)["args"], json!(["root", "via-library"]));
 
     let changed = raw.replace("release-1", "release-2");
-    let archives = BTreeMap::from([("child".into(), nar.as_slice())]);
     assert!(FlakeSources::verify(&changed, digest(&raw), &archives).is_err());
-    assert!(
-        bind(&changed, &nar)
-            .plan_package(&root, pin, "x86_64-linux", "default")
-            .is_err()
-    );
+    assert!(bind(&changed, &nar).check_declarations(&root, pin).is_err());
+    assert!(closure(&changed, &root, &archives, "default").is_err());
 }

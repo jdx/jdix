@@ -125,6 +125,47 @@ pub fn nar_from_tarball(
     Ok(TarballNar { nar, entries })
 }
 
+/// Serialize regular files as the canonical NAR of a source directory, as
+/// Nix would copy them into its store. Paths are slash-separated and
+/// relative. Parent directories are implied, so empty directories and
+/// symlinks cannot be expressed. Reject duplicates, conflicting entries,
+/// traversal and archives larger than [super::LargeSource::MAX_NAR].
+pub fn nar_from_files<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a [u8], bool)>,
+) -> io::Result<Vec<u8>> {
+    let mut root = BTreeMap::new();
+    for (path, contents, executable) in files {
+        let parts = components(path.as_bytes())?;
+        let (name, parents) = parts
+            .split_last()
+            .ok_or_else(|| invalid("invalid source file path"))?;
+        let mut dir = &mut root;
+        for part in parents {
+            let node = dir
+                .entry(part.to_vec())
+                .or_insert_with(|| Node::Directory(BTreeMap::new()));
+            let Node::Directory(children) = node else {
+                return Err(invalid("source file path conflicts with a file"));
+            };
+            dir = children;
+        }
+        let file = Node::Regular {
+            executable,
+            contents: contents.to_vec(),
+        };
+        if dir.insert(name.to_vec(), file).is_some() {
+            return Err(invalid("duplicate or conflicting source file path"));
+        }
+    }
+    let mut out = Limited {
+        bytes: Vec::new(),
+        max: super::LargeSource::MAX_NAR,
+    };
+    write_string(&mut out, MAGIC)?;
+    encode(&mut out, &Node::Directory(root))?;
+    Ok(out.bytes)
+}
+
 const XZ_MEMORY_KIB: u32 = 96 << 10;
 
 fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {

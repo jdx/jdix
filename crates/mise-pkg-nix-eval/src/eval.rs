@@ -3,6 +3,8 @@ mod attributes;
 mod bindings;
 mod builtins;
 mod class;
+#[cfg(feature = "verified-sources")]
+pub(crate) mod closure;
 mod context;
 #[cfg(feature = "verified-sources")]
 mod derivation;
@@ -86,6 +88,14 @@ enum Thunk<'a> {
         args: Id,
         output: Option<Id>,
     },
+    // A locked flake from a verified archive, called on first use.
+    #[cfg(feature = "verified-sources")]
+    LockedFlake {
+        tree: TreeId,
+        path: Rc<str>,
+        inputs: Rc<Fields<'a>>,
+        overlay: Rc<Fields<'a>>,
+    },
     MappedField {
         function: Id,
         key: Rc<str>,
@@ -140,6 +150,9 @@ struct Eval<'a> {
     // the previous contents of each thunk marked Busy.
     catching: usize,
     unwind: Vec<(Id, Thunk<'a>)>,
+    // The innermost binding with a known position whose evaluation failed.
+    // Cleared again when tryEval or a fallback catches the error.
+    error_at: Option<&'a crate::parse::Position>,
 }
 
 pub(crate) fn run(
@@ -230,6 +243,7 @@ impl<'a> Eval<'a> {
             imports: None,
             catching: 0,
             unwind: Vec::new(),
+            error_at: None,
         };
         let globals = BTreeMap::from([
             (
@@ -310,7 +324,7 @@ impl<'a> Eval<'a> {
         #[cfg(feature = "verified-sources")]
         let globals = {
             let mut globals = globals;
-            if bundle.and_then(Bundle::archive_source).is_some() {
+            if bundle.is_some_and(Bundle::is_archive) {
                 globals.insert(
                     "placeholder",
                     Thunk::Done(Head::Primitive(Primitive::Placeholder)),
@@ -456,6 +470,36 @@ impl<'a> Eval<'a> {
     }
 
     fn force(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
+        let result = self.force_thunk(id, depth);
+        if result.is_err() && self.error_at.is_none() {
+            self.locate(id);
+        }
+        result
+    }
+
+    // Remember where the innermost failing binding was defined. Only
+    // bindings parsed from archive modules have recorded positions.
+    fn locate(&mut self, id: Id) {
+        if let Ok(index) = self.positions.binary_search_by_key(&id, |(id, _)| *id) {
+            self.error_at = self.positions[index].1;
+        }
+    }
+
+    // Attach the recorded position to an error leaving the evaluator.
+    #[cfg(feature = "verified-sources")]
+    fn located(&mut self, error: Error) -> Error {
+        match self.error_at.take() {
+            Some(pos) if !matches!(error, Error::At { .. }) => Error::At {
+                file: pos.file.to_string(),
+                line: pos.line,
+                column: pos.column,
+                error: Box::new(error),
+            },
+            _ => error,
+        }
+    }
+
+    fn force_thunk(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
         let result = match self.heap[id].clone() {
             Thunk::Unsupported(feature) => return Err(Error::Unsupported(feature)),
             Thunk::Alias(target) => return self.force(target, depth),
@@ -519,6 +563,16 @@ impl<'a> Eval<'a> {
             } => {
                 self.busy(id);
                 self.apply_flake(id, entry, inputs, nar_hash, depth)?
+            }
+            #[cfg(feature = "verified-sources")]
+            Thunk::LockedFlake {
+                tree,
+                path,
+                inputs,
+                overlay,
+            } => {
+                self.busy(id);
+                self.apply_locked_flake(id, (tree, &path), &inputs, &overlay, depth)?
             }
             Thunk::Inherited(source, name) => {
                 if depth >= self.depth_limit {
@@ -642,9 +696,7 @@ impl<'a> Eval<'a> {
                             return Err(Error::Unsupported("flake self interpolation"));
                         }
                         #[cfg(feature = "verified-sources")]
-                        value @ (Head::Set(_) | Head::Path(_))
-                            if self.archive_source().is_some() =>
-                        {
+                        value @ (Head::Set(_) | Head::Path(_)) if self.archive_mode() => {
                             self.stringify(
                                 value,
                                 &mut output,

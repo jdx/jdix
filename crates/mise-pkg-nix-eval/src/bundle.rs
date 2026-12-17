@@ -25,6 +25,14 @@ pub(crate) struct TreeId(usize);
 
 pub(crate) const ROOT_TREE: TreeId = TreeId(0);
 
+impl TreeId {
+    /// The tree of the archive at this position in an archive bundle.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) const fn archive(index: usize) -> Self {
+        Self(index)
+    }
+}
+
 pub(crate) struct Origin {
     tree: TreeId,
     path: String,
@@ -46,7 +54,7 @@ struct Tree<'a> {
 
 pub(crate) struct Bundle<'a> {
     #[cfg(feature = "verified-sources")]
-    archive: Option<archive::Archive<'a>>,
+    archive: Option<archive::Archives<'a>>,
     trees: Vec<Tree<'a>>,
     remaining_files: usize,
     remaining_bytes: usize,
@@ -117,10 +125,8 @@ impl<'a> Bundle<'a> {
     // Exact file access, without the directory fallback used by import.
     pub(crate) fn read(&self, tree: TreeId, path: &str) -> Result<&str> {
         #[cfg(feature = "verified-sources")]
-        if tree == ROOT_TREE
-            && let Some(archive) = &self.archive
-        {
-            return Ok(&archive.get(path, false)?.1.text);
+        if let Some(archive) = &self.archive {
+            return Ok(&archive.get(tree, path, false)?.1.text);
         }
         self.trees
             .get(tree.0)
@@ -139,11 +145,11 @@ impl<'a> Bundle<'a> {
 
     pub(crate) fn load(&self, tree: TreeId, path: &str) -> Result<(&str, &Expr)> {
         #[cfg(feature = "verified-sources")]
-        if tree == ROOT_TREE
-            && let Some(archive) = &self.archive
-        {
-            let (name, source) = archive.get(path, true)?;
-            return Ok((name, source.parse(tree, name, &self.state)?));
+        if let Some(archive) = &self.archive {
+            let (name, source) = archive.get(tree, path, true)?;
+            // Positions name the file by its logical store path.
+            let file = format!("{}/{name}", archive.root(tree)?);
+            return Ok((name, source.parse(tree, name, &file, &self.state)?));
         }
         let index = self.trees.get(tree.0).ok_or(Error::InvalidSourcePath)?;
         let default;
@@ -159,19 +165,25 @@ impl<'a> Bundle<'a> {
             .files
             .get_key_value(path)
             .ok_or_else(|| Error::MissingSource(path.to_owned()))?;
-        Ok((name, source.parse(tree, name, &self.state)?))
+        Ok((name, source.parse(tree, name, name, &self.state)?))
     }
 }
 
 impl<T: AsRef<str>> Source<T> {
-    fn parse(&self, tree: TreeId, name: &str, state: &parse::ParseState) -> Result<&Expr> {
+    fn parse(
+        &self,
+        tree: TreeId,
+        name: &str,
+        file: &str,
+        state: &parse::ParseState,
+    ) -> Result<&Expr> {
         self.expr
             .get_or_init(|| {
                 let origin = Origin {
                     tree,
                     path: name.into(),
                 };
-                parse::parse_module(self.text.as_ref(), Some(origin), state, Some(name))
+                parse::parse_module(self.text.as_ref(), Some(origin), state, Some(file))
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -272,10 +284,26 @@ impl SourcePath {
         })
     }
 
+    /// A path inside an archive tree, named by a verified store path string.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn archive_entry(tree: TreeId, path: &str) -> Result<Self> {
+        if path.len() > MAX_PATH || !(path.is_empty() || valid_name(path)) {
+            return Err(Error::InvalidSourcePath);
+        }
+        Ok(Self {
+            importer: Rc::new(Origin {
+                tree,
+                path: String::new(),
+            }),
+            prefix_len: 0,
+            tail: path.into(),
+        })
+    }
+
     #[cfg(feature = "verified-sources")]
     pub(crate) fn archive_parent(&self) -> Result<Self> {
-        let (tree, mut tail) = self.target();
-        if tree != ROOT_TREE || tail.is_empty() {
+        let (_, mut tail) = self.target();
+        if tail.is_empty() {
             return Err(Error::InvalidSourcePath);
         }
         tail.truncate(tail.rfind('/').unwrap_or(0));

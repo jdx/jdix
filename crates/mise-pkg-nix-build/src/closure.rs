@@ -1,0 +1,607 @@
+//! Realise a flake closure: substitute what a binary cache has, build the rest.
+
+use crate::derivation::store::{private_dir, relocate_objects};
+use crate::{BuildCache, BuildError, BuildGraph, Input, LocalObject, StoreInputs};
+use BuildError::{Invalid, Unsupported};
+use mise_pkg_nix_eval::verified::FlakeClosure;
+use mise_pkg_store::Client;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{self, Cursor, Read};
+use std::path::Path;
+
+const STORE: &str = "/nix/store/";
+/// The client rejects larger narinfos. Read one byte more so it can.
+const MAX_NARINFO: u64 = 64 * 1024 + 1;
+
+/// Decides, for every derivation output a flake package needs, whether to
+/// install it from a binary cache or build it locally, as Nix's substitution
+/// does. Planning installs the cached outputs and validates the remaining
+/// [BuildGraph]. Nothing runs until [Self::execute_trusted].
+pub struct ClosurePlan {
+    store_path: String,
+    objects: BTreeMap<String, LocalObject>,
+    cached: Vec<CachedOutput>,
+    builds: Vec<String>,
+    graph: Option<BuildGraph>,
+}
+
+/// A derivation output installed from the binary cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CachedOutput {
+    /// The full `.drv` store path.
+    pub drv: String,
+    pub output: String,
+    pub store_path: String,
+}
+
+/// A derivation built locally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalBuild {
+    /// The full `.drv` store path.
+    pub drv: String,
+    pub store_path: String,
+    /// See [crate::StorePlan::recipe_id].
+    pub recipe_id: String,
+    /// The NAR hash of the local output. It is not an upstream identity.
+    pub nar_hash: String,
+}
+
+/// Where a relocated object came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum Origin {
+    /// Installed from the binary cache with signature and NAR checks.
+    Cache,
+    /// Built locally by the recipe with this ID.
+    Built { recipe_id: String },
+}
+
+/// The result of [ClosurePlan::execute_trusted].
+#[derive(Debug)]
+pub struct ClosureReport {
+    /// The package output and its runtime closure in the private prefix,
+    /// the package output first.
+    pub relocation: mise_pkg_relocate::Report,
+    /// The origin of every relocated object, by original store path.
+    pub origins: BTreeMap<String, Origin>,
+    /// Every derivation output installed from the cache, as planned.
+    pub cached: Vec<CachedOutput>,
+    /// Every derivation built locally, dependencies first.
+    pub built: Vec<LocalBuild>,
+}
+
+impl ClosurePlan {
+    /// Walk `closure` from the package. Each needed derivation output whose
+    /// narinfo the cache has is installed into `store` with
+    /// [Client::install_verbatim], which checks signatures and NAR hashes,
+    /// along with its runtime closure. Inputs of a derivation whose needed outputs are
+    /// all cached are never looked up. The other derivations, which always
+    /// include the package itself, form the build graph. Their sources must
+    /// be in the cache too. Builds see `/bin/sh` as the shell of the
+    /// package's `stdenv`, like Nix's `sandbox-paths`. Like the package, the
+    /// shell must be in the closure and the cache.
+    ///
+    /// `output` names the package output to relocate later. A built package
+    /// has only `out`. `store` and `builds` must be existing, canonical,
+    /// private directories. Dedicate `store` to verbatim objects. `fetch`
+    /// gets cache keys as for [Client::install]. It must return [io::ErrorKind::NotFound] only for
+    /// a key the cache definitely does not have, such as an HTTP 404. A
+    /// missing narinfo for a needed output means "build it". Any other
+    /// failure, a missing reference of a cached object, or a failed
+    /// verification stops planning.
+    ///
+    /// Uncached fixed-output derivations, sources, structured attributes,
+    /// multiple outputs and the other limits of [BuildGraph] fail with
+    /// [BuildError::Unsupported] before any builder runs.
+    pub fn new<R: Read>(
+        closure: &FlakeClosure,
+        output: &str,
+        client: &Client,
+        store: &Path,
+        builds: &Path,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        private_dir(store)?;
+        private_dir(builds)?;
+        let root = closure.drv_path.as_str();
+        let derivations = Derivations::new(closure)?;
+        let mut cache = Cache {
+            client,
+            store,
+            transport: Transport::new(fetch),
+            objects: BTreeMap::new(),
+        };
+
+        // Parents come first, so every consumer has added the outputs it
+        // needs before a derivation is decided.
+        let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::from([(root, [output].into())]);
+        let mut cached = Vec::new();
+        let mut local: Vec<&str> = Vec::new();
+        for &drv in derivations.order.iter().rev() {
+            let Some(outputs) = wanted.remove(drv) else {
+                continue;
+            };
+            let mut paths = Vec::new();
+            for &name in &outputs {
+                paths.push((name, derivations.output(drv, name)?));
+            }
+            let mut substitutable = true;
+            for (_, path) in &paths {
+                if !cache.probe(path)? {
+                    substitutable = false;
+                    break;
+                }
+            }
+            if substitutable {
+                for (name, path) in paths {
+                    cache.install(path)?;
+                    cached.push(CachedOutput {
+                        drv: drv.to_owned(),
+                        output: name.to_owned(),
+                        store_path: path.to_owned(),
+                    });
+                }
+                continue;
+            }
+            derivations.check_buildable(drv)?;
+            for (input, names) in &derivations.edges[drv].drvs {
+                wanted
+                    .entry(input.as_str())
+                    .or_default()
+                    .extend(names.iter().map(String::as_str));
+            }
+            local.push(drv);
+        }
+
+        let store_path = derivations.output(root, output)?.to_owned();
+        let Some(&first) = local.first() else {
+            return Ok(Self {
+                store_path,
+                objects: cache.objects,
+                cached,
+                builds: Vec::new(),
+                graph: None,
+            });
+        };
+        debug_assert_eq!(first, root);
+        let building: BTreeSet<&str> = local.iter().copied().collect();
+        let mut bindings = BTreeMap::new();
+        let mut document = serde_json::Map::new();
+        for &drv in &local {
+            let edges = &derivations.edges[drv];
+            for src in &edges.srcs {
+                let path = format!("{STORE}{src}");
+                if !cache.probe(&path)? {
+                    return Err(Unsupported(format!(
+                        "source {path} of {drv} is not in the binary cache"
+                    )));
+                }
+                cache.install(&path)?;
+                bindings.insert(Input::Source(src.clone()), path);
+            }
+            for (input, names) in &edges.drvs {
+                if building.contains(input.as_str()) {
+                    continue;
+                }
+                for name in names {
+                    let edge = Input::Output {
+                        drv: base(input).to_owned(),
+                        output: name.clone(),
+                    };
+                    bindings.insert(edge, derivations.output(input, name)?.to_owned());
+                }
+            }
+            document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
+        }
+        let shell = derivations.shell(root)?;
+        let shell_object = format!("{STORE}{}", object_name(&shell)?);
+        if !cache.probe(&shell_object)? {
+            return Err(Unsupported(format!(
+                "sandbox /bin/sh: {shell} is not in the binary cache"
+            )));
+        }
+        cache.install(&shell_object)?;
+        let inputs = StoreInputs {
+            objects: cache.objects.values().cloned().collect(),
+            bindings,
+            sandbox_paths: BTreeMap::from([("/bin/sh".to_owned(), shell)]),
+        };
+        let json = serde_json::to_vec(&serde_json::json!({
+            "version": 4,
+            "derivations": document,
+        }))?;
+        let graph = BuildGraph::from_json(&json, base(root), builds, &inputs)?;
+        let builds = graph.order().map(|name| format!("{STORE}{name}")).collect();
+        Ok(Self {
+            store_path,
+            objects: cache.objects,
+            cached,
+            builds,
+            graph: Some(graph),
+        })
+    }
+
+    /// The original store path of the requested package output.
+    pub fn store_path(&self) -> &str {
+        &self.store_path
+    }
+
+    /// Every needed derivation output found in the cache, parents first.
+    pub fn cached(&self) -> &[CachedOutput] {
+        &self.cached
+    }
+
+    /// The full `.drv` paths to build, dependencies first and the package
+    /// last. Empty when the package itself is cached.
+    pub fn builds(&self) -> &[String] {
+        &self.builds
+    }
+
+    /// Every object installed from the cache: the cached outputs, their
+    /// runtime closures, the sources of local builds and the sandbox shell.
+    pub fn objects(&self) -> impl Iterator<Item = &LocalObject> {
+        self.objects.values()
+    }
+
+    /// Build the uncached derivations with [BuildGraph::execute_trusted],
+    /// then relocate the package output and its runtime closure into
+    /// `prefix` with [crate::StoreOutput::relocate]. `output` and `prefix`
+    /// follow [mise_pkg_relocate::relocate]. The same trust requirements
+    /// apply. Publish only after success.
+    pub fn execute_trusted(
+        &self,
+        cache: &mut BuildCache,
+        output: &Path,
+        prefix: &Path,
+    ) -> Result<ClosureReport, BuildError> {
+        let mut built = Vec::new();
+        let closure = match &self.graph {
+            Some(graph) => {
+                let nodes = graph.execute_each_trusted(cache)?;
+                for (name, node) in &nodes {
+                    built.push(LocalBuild {
+                        drv: format!("{STORE}{name}"),
+                        store_path: node.object.store_path.clone(),
+                        recipe_id: node.recipe_id.clone(),
+                        nar_hash: node.object.nar_hash.clone(),
+                    });
+                }
+                let (_, root) = nodes.into_iter().last().expect("a graph contains its root");
+                root.runtime_closure
+            }
+            None => self.runtime_closure()?,
+        };
+        let relocation = relocate_objects(&closure, output, prefix)?;
+        let origins = closure
+            .iter()
+            .map(|object| {
+                let origin = match built.iter().find(|b| b.store_path == object.store_path) {
+                    Some(build) => Origin::Built {
+                        recipe_id: build.recipe_id.clone(),
+                    },
+                    None => Origin::Cache,
+                };
+                (object.store_path.clone(), origin)
+            })
+            .collect();
+        Ok(ClosureReport {
+            relocation,
+            origins,
+            cached: self.cached.clone(),
+            built,
+        })
+    }
+
+    /// The cached package output first, then every object it reaches.
+    fn runtime_closure(&self) -> Result<Vec<LocalObject>, BuildError> {
+        let mut pending = vec![self.store_path.as_str()];
+        let mut seen = BTreeSet::new();
+        let mut closure = Vec::new();
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path) {
+                continue;
+            }
+            let object = self
+                .objects
+                .get(path)
+                .ok_or_else(|| Invalid(format!("missing closure object {path}")))?;
+            pending.extend(object.references.iter().map(String::as_str));
+            closure.push(object.clone());
+        }
+        Ok(closure)
+    }
+}
+
+fn base(path: &str) -> &str {
+    path.strip_prefix(STORE).unwrap_or(path)
+}
+
+/// The store object an absolute store path is inside.
+fn object_name(path: &str) -> Result<&str, BuildError> {
+    path.strip_prefix(STORE)
+        .and_then(|rest| rest.split('/').next())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| Invalid(format!("expected a store path: {path}")))
+}
+
+/// Input edges of one derivation, with full `.drv` paths.
+#[derive(Default)]
+struct Edges {
+    drvs: BTreeMap<String, Vec<String>>,
+    srcs: Vec<String>,
+    /// The first input with dynamic outputs. Only a local build rejects it.
+    dynamic: Option<String>,
+}
+
+struct Derivations<'a> {
+    closure: &'a FlakeClosure,
+    edges: BTreeMap<&'a str, Edges>,
+    /// Every derivation reachable from the package, in postorder.
+    order: Vec<&'a str>,
+}
+
+impl<'a> Derivations<'a> {
+    fn new(closure: &'a FlakeClosure) -> Result<Self, BuildError> {
+        let mut edges = BTreeMap::new();
+        for (path, drv) in &closure.derivations {
+            edges.insert(path.as_str(), parse_edges(path, &drv.json)?);
+        }
+        let root = closure.drv_path.as_str();
+        if !edges.contains_key(root) {
+            return Err(Invalid(format!("closure lacks its package {root}")));
+        }
+        // Iterative postorder, so deep bootstrap chains cannot overflow.
+        let mut pending = vec![(root, false)];
+        let mut state: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut order = Vec::new();
+        while let Some((drv, finished)) = pending.pop() {
+            if finished {
+                state.insert(drv, true);
+                order.push(drv);
+                continue;
+            }
+            match state.get(drv) {
+                Some(true) => continue,
+                Some(false) => return Err(Invalid(format!("cycle at {drv}"))),
+                None => {}
+            }
+            state.insert(drv, false);
+            pending.push((drv, true));
+            for input in edges[drv].drvs.keys() {
+                let (key, _) = edges
+                    .get_key_value(input.as_str())
+                    .ok_or_else(|| Invalid(format!("closure lacks {input}, an input of {drv}")))?;
+                if state.get(key) != Some(&true) {
+                    pending.push((key, false));
+                }
+            }
+        }
+        Ok(Self {
+            closure,
+            edges,
+            order,
+        })
+    }
+
+    fn output(&self, drv: &str, name: &str) -> Result<&'a str, BuildError> {
+        self.closure.derivations[drv]
+            .outputs
+            .get(name)
+            .map(String::as_str)
+            .ok_or_else(|| Invalid(format!("{drv} has no output {name}")))
+    }
+
+    /// Reject what the executor cannot build with a clear reason, before
+    /// anything is built.
+    fn check_buildable(&self, drv: &str) -> Result<(), BuildError> {
+        if let Some(input) = &self.edges[drv].dynamic {
+            return Err(Unsupported(format!(
+                "{drv} uses dynamic outputs of {input} and is not in the binary cache"
+            )));
+        }
+        let json = &self.closure.derivations[drv].json;
+        let outputs = json.get("outputs").and_then(Value::as_object);
+        if outputs.is_some_and(|o| o.values().any(|o| o.get("hash").is_some())) {
+            return Err(Unsupported(format!(
+                "fixed-output derivation {drv} is not in the binary cache, \
+                 and building fixed-output derivations is not supported yet"
+            )));
+        }
+        if outputs.is_some_and(|o| o.values().any(|o| o.get("path").is_none())) {
+            return Err(Unsupported(format!("content-addressed derivation {drv}")));
+        }
+        if json.get("structuredAttrs").is_some() {
+            return Err(Unsupported(format!(
+                "{drv} uses structured attributes and is not in the binary cache"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The shell nixpkgs' stdenv builds with: the `shell` of the derivation
+    /// whose output is the package's `stdenv`.
+    fn shell(&self, root: &str) -> Result<String, BuildError> {
+        let missing = || {
+            Unsupported(format!(
+                "no /bin/sh for the sandbox: {root} names no stdenv with a shell in its closure"
+            ))
+        };
+        let env = |drv: &str| self.closure.derivations[drv].json.get("env");
+        let stdenv = env(root)
+            .and_then(|env| env.get("stdenv"))
+            .and_then(Value::as_str)
+            .ok_or_else(missing)?;
+        let shell = self
+            .order
+            .iter()
+            .find(|drv| {
+                self.closure.derivations[**drv]
+                    .outputs
+                    .values()
+                    .any(|path| path == stdenv)
+            })
+            .and_then(|drv| env(drv)?.get("shell")?.as_str())
+            .ok_or_else(missing)?;
+        let object = format!("{STORE}{}", object_name(shell)?);
+        let provided = self.closure.sources.contains(&object)
+            || self
+                .closure
+                .derivations
+                .values()
+                .any(|drv| drv.outputs.values().any(|path| *path == object));
+        if !provided {
+            return Err(Invalid(format!(
+                "sandbox /bin/sh: {shell} is not in the closure"
+            )));
+        }
+        Ok(shell.to_owned())
+    }
+}
+
+fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {
+    let malformed = || Invalid(format!("malformed inputs in {path}"));
+    let Some(inputs) = json.get("inputs") else {
+        return Ok(Edges::default());
+    };
+    let mut edges = Edges::default();
+    for src in inputs
+        .get("srcs")
+        .and_then(Value::as_array)
+        .ok_or_else(malformed)?
+    {
+        edges
+            .srcs
+            .push(src.as_str().ok_or_else(malformed)?.to_owned());
+    }
+    for (input, dependency) in inputs
+        .get("drvs")
+        .and_then(Value::as_object)
+        .ok_or_else(malformed)?
+    {
+        if dependency
+            .get("dynamicOutputs")
+            .and_then(Value::as_object)
+            .is_some_and(|d| !d.is_empty())
+        {
+            edges.dynamic.get_or_insert_with(|| input.clone());
+        }
+        let mut names = Vec::new();
+        for name in dependency
+            .get("outputs")
+            .and_then(Value::as_array)
+            .ok_or_else(malformed)?
+        {
+            names.push(name.as_str().ok_or_else(malformed)?.to_owned());
+        }
+        edges.drvs.insert(format!("{STORE}{input}"), names);
+    }
+    Ok(edges)
+}
+
+/// Installs objects through one transport, remembering every narinfo.
+struct Cache<'a, F> {
+    client: &'a Client,
+    store: &'a Path,
+    transport: Transport<F>,
+    objects: BTreeMap<String, LocalObject>,
+}
+
+impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
+    /// Whether the cache has a narinfo for this path. Its signature is
+    /// checked when the path is installed.
+    fn probe(&mut self, path: &str) -> Result<bool, BuildError> {
+        if self.objects.contains_key(path) {
+            return Ok(true);
+        }
+        let hash = object_name(path)?
+            .split_once('-')
+            .map(|(hash, _)| hash)
+            .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
+        let key = format!("{hash}.narinfo");
+        match self.transport.get(&key) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(BuildError::Fetch { url: key, source }),
+        }
+    }
+
+    fn install(&mut self, path: &str) -> Result<(), BuildError> {
+        if self.objects.contains_key(path) {
+            return Ok(());
+        }
+        let transport = &mut self.transport;
+        let installed = self
+            .client
+            .install_verbatim(path, self.store, |key| transport.get(key))?;
+        for entry in installed {
+            let object = LocalObject {
+                store_path: entry.object.store_path.clone(),
+                nar_hash: entry.object.nar_hash,
+                path: entry.path,
+                references: entry.object.references.into_iter().collect(),
+            };
+            self.objects.insert(entry.object.store_path, object);
+        }
+        Ok(())
+    }
+}
+
+/// The caller's transport, with narinfos and definite misses remembered so
+/// each one is requested at most once.
+struct Transport<F> {
+    fetch: F,
+    narinfos: HashMap<String, Option<Vec<u8>>>,
+}
+
+enum Body<R> {
+    Memo(Cursor<Vec<u8>>),
+    Live(R),
+}
+
+impl<R: Read> Read for Body<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Body::Memo(memo) => memo.read(buf),
+            Body::Live(live) => live.read(buf),
+        }
+    }
+}
+
+impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
+    fn new(fetch: F) -> Self {
+        Self {
+            fetch,
+            narinfos: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> io::Result<Body<R>> {
+        if !key.ends_with(".narinfo") {
+            return (self.fetch)(key).map(Body::Live);
+        }
+        if let Some(memo) = self.narinfos.get(key) {
+            return match memo {
+                Some(bytes) => Ok(Body::Memo(Cursor::new(bytes.clone()))),
+                None => Err(io::ErrorKind::NotFound.into()),
+            };
+        }
+        // Only the transport's own answer can be a definite miss. A failure
+        // while reading the body is a transfer error, whatever its kind.
+        let reader = match (self.fetch)(key) {
+            Ok(reader) => reader,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.narinfos.insert(key.to_owned(), None);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_NARINFO)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
+        self.narinfos.insert(key.to_owned(), Some(bytes.clone()));
+        Ok(Body::Memo(Cursor::new(bytes)))
+    }
+}
