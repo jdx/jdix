@@ -41,17 +41,31 @@ pub(super) struct Writes {
 }
 
 impl Writes {
+    fn start(&mut self, file: &File) {
+        // Probe once with the copy loop's own file still open. On a tight
+        // descriptor limit keep the serial path. Drop all probe handles
+        // before starting workers. Other threads can still open files.
+        if (0..WIDTH)
+            .map(|_| file.try_clone())
+            .collect::<io::Result<Vec<_>>>()
+            .is_err()
+        {
+            return;
+        }
+        for _ in 0..WIDTH {
+            let Ok(worker) = Worker::start() else {
+                break;
+            };
+            self.workers.push_back(worker);
+        }
+    }
+
     pub(super) fn sync(&mut self, file: File) -> io::Result<()> {
         self.count = self.count.saturating_add(1);
         // Avoid spawning workers for small closures. If thread creation
         // fails, use the available workers or continue synchronously.
-        if self.count <= WIDTH {
-            return file.sync_all();
-        }
-        if self.count <= WIDTH * 2
-            && let Ok(worker) = Worker::start()
-        {
-            self.workers.push_front(worker);
+        if self.count == WIDTH + 1 {
+            self.start(&file);
         }
         let Some(worker) = self.workers.pop_front() else {
             return file.sync_all();
@@ -112,7 +126,7 @@ mod tests {
         let mut writes = Writes::default();
         for i in 1..=WIDTH * 4 {
             writes.sync(tempfile::tempfile().unwrap()).unwrap();
-            assert_eq!(writes.workers.len(), i.saturating_sub(WIDTH).min(WIDTH));
+            assert_eq!(writes.workers.len(), if i <= WIDTH { 0 } else { WIDTH });
         }
         // Observe shutdown after CopyState is dropped without finish().
         let (tx, rx) = sync_channel::<File>(0);
