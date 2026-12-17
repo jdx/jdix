@@ -83,11 +83,15 @@ impl FlakeClosure {
 /// its complete derivation closure.
 ///
 /// `root` is the root flake's directory as a verified archive, which Nix
-/// would copy to the store. If it contains `flake.lock`, that file must be
-/// exactly `lock`. `inputs` holds one archive per non-root lock label; each
-/// must match its node's `narHash` and covers the whole repository even
-/// when `dir` selects a subdirectory. The caller must authenticate the
-/// lock and root independently. Every flake's input declarations are
+/// would copy to the store. Its `flake.lock` must be exactly `lock`, as
+/// Nix reads the lock from the root. Only a lock without inputs may be
+/// absent from the root. Check this before downloading inputs. `inputs`
+/// holds one archive per non-root lock label; each must match its node's
+/// `narHash` and covers the whole repository even when `dir` selects a
+/// subdirectory. As in Nix, `dir` only selects the entrypoint: code can
+/// read any file of a verified archive through its `outPath`, but never
+/// the host or an archive outside the lock. The caller must authenticate
+/// the lock and root independently. Every flake's input declarations are
 /// checked against the lock before any output is evaluated.
 ///
 /// Each input is called as Nix's call-flake does: a flake is its outputs

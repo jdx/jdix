@@ -133,8 +133,10 @@ impl FetchedSources {
     /// their outputs as external inputs.
     ///
     /// `root_nar` is the root flake directory as an uncompressed NAR, and
-    /// `root_nar_hash` an independently trusted SHA-256 SRI of it. A
-    /// `flake.lock` in the root must equal the fetched lock. Each fetched
+    /// `root_nar_hash` an independently trusted SHA-256 SRI of it. The
+    /// root's `flake.lock` must equal the fetched lock; only a lock without
+    /// inputs may be absent. `dir` only selects an entrypoint, as in Nix:
+    /// evaluated code can read any file of each verified archive. Each fetched
     /// archive is hashed again here. Only GitHub and GitLab inputs on their
     /// default hosts can be evaluated. See [verified::flake_closure] for
     /// the evaluation, its limits and errors. The closure is an untrusted
