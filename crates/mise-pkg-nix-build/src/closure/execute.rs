@@ -3,7 +3,6 @@ use super::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild,
 use crate::derivation::{FixedSource, store::nix32};
 use crate::{BuildCache, BuildError, Fetcher, LocalObject};
 use mise_pkg_store::source::DirectorySnapshot;
-use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -53,6 +52,11 @@ impl ClosurePlan {
     /// Returns an immutable snapshot checked against the original NAR
     /// hash of [Self::store_path]. The directory may contain live logical
     /// store references. No relocation, hook activation or import occurs.
+    ///
+    /// This is for generated sources. Even a valid store output can exceed
+    /// the evaluator's source limits (256 MiB NAR, 4096-byte paths and
+    /// separate 8 MiB budgets for paths and link targets). Use
+    /// [Self::execute_trusted] for installing packages without these bounds.
     /// Keep the private store and build roots stable throughout capture.
     pub fn execute_directory_trusted<R: Read>(
         &self,
@@ -65,8 +69,14 @@ impl ClosurePlan {
             .iter()
             .find(|object| object.store_path == self.store_path)
             .ok_or_else(|| BuildError::Invalid("missing directory output".into()))?;
-        let snapshot = DirectorySnapshot::capture(&root.path, |_| true, &Default::default())?;
-        if nix32(&Sha256::digest(snapshot.nar()).into()) != root.nar_hash {
+        let snapshot = DirectorySnapshot::capture(&root.path, |_| true, &Default::default())
+            .map_err(|error| {
+                BuildError::Invalid(format!(
+                    "cannot capture {} as an evaluation source: {error}",
+                    self.store_path
+                ))
+            })?;
+        if nix32(snapshot.nar_digest()) != root.nar_hash {
             return Err(BuildError::Invalid(format!(
                 "directory output hash mismatch for {}",
                 self.store_path
