@@ -157,3 +157,21 @@ fn repeated_small_overlays_fit_the_normal_budget() {
     "#;
     assert_eq!(evaluate(source), Ok(Value::Bool(true)));
 }
+
+#[test]
+fn chained_overlays_keep_the_last_thunk_and_fit_the_normal_budget() {
+    let source = r#"
+      let
+        field = i: { name = toString i; value = throw "unused"; };
+        base = builtins.listToAttrs (builtins.genList field 1024);
+        overlay = i:
+          let
+            f = x: x + i;
+            old.answer = throw "overwritten";
+            result = base // old // {} // { answer = f; } // { extra = i; };
+          in builtins.elem f (builtins.attrValues (builtins.intersectAttrs old result))
+            && result.answer 2 == result.extra + 2;
+      in builtins.all overlay (builtins.genList (i: i) 60)
+    "#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+}

@@ -1,8 +1,30 @@
 use super::{FixedHash, Result, invalid};
-use crate::metadata;
+use crate::metadata::ALPHABET;
 use base64::prelude::*;
 
 impl FixedHash {
+    /// Parse canonical SHA-256 and SHA-512 hashes for a fixed `out`.
+    /// Bare base64, Nix base32 and lowercase hex require an explicit algorithm.
+    pub fn parse(hash: &str, algo: Option<&str>, mode: Option<&str>) -> Result<Self> {
+        let algorithm = match algo {
+            None | Some("") => hash.split_once('-').map(|(prefix, _)| prefix),
+            explicit => explicit,
+        };
+        match algorithm {
+            Some("sha256") => Self::parse_sha256(hash, algo, mode),
+            Some("sha512") => {
+                let digest = decode(hash, "sha512-")
+                    .ok_or_else(|| invalid("invalid SHA-512 output hash"))?;
+                match mode {
+                    None | Some("flat") => Ok(Self::FlatSha512(digest)),
+                    Some("recursive") => Ok(Self::NarSha512(digest)),
+                    _ => Err(invalid("unsupported output hash mode")),
+                }
+            }
+            _ => Err(invalid("unsupported output hash algorithm")),
+        }
+    }
+
     /// Parse outputHash, outputHashAlgo and outputHashMode for a fixed `out`.
     /// Only canonical SHA-256 SRI may omit the algorithm or leave it empty.
     /// Bare base64, Nix base32 and lowercase hex require an explicit `sha256`.
@@ -12,7 +34,8 @@ impl FixedHash {
             None | Some("") if hash.starts_with("sha256-") => {}
             _ => return Err(invalid("expected SHA-256 output hash algorithm")),
         }
-        let digest = decode(hash).ok_or_else(|| invalid("invalid SHA-256 output hash"))?;
+        let digest =
+            decode(hash, "sha256-").ok_or_else(|| invalid("invalid SHA-256 output hash"))?;
         match mode {
             None | Some("flat") => Ok(Self::Flat(digest)),
             Some("recursive") => Ok(Self::Nar(digest)),
@@ -21,27 +44,32 @@ impl FixedHash {
     }
 }
 
-fn decode(hash: &str) -> Option<[u8; 32]> {
-    let mut digest = [0; 32];
-    if hash.starts_with("sha256-") || hash.len() == 44 {
-        let encoded = hash.strip_prefix("sha256-").unwrap_or(hash);
+fn decode<const N: usize>(hash: &str, prefix: &str) -> Option<[u8; N]> {
+    let mut digest = [0; N];
+    let base64_len = N.div_ceil(3) * 4;
+    if hash.starts_with(prefix) || hash.len() == base64_len {
+        let encoded = hash.strip_prefix(prefix).unwrap_or(hash);
         // Standard base64 enforces canonical padding and zero trailing bits.
-        if encoded.len() != 44 || BASE64_STANDARD.decode_slice(encoded, &mut digest).ok()? != 32 {
+        if encoded.len() != base64_len
+            || BASE64_STANDARD.decode_slice(encoded, &mut digest).ok()? != N
+        {
             return None;
         }
-    } else if metadata::digest(hash) {
+    } else if hash.len() == (N * 8).div_ceil(5) {
         // Nix prints the most significant group first, with byte 0 at
-        // the little end. The leading group contains only one useful bit.
+        // the little end. Reject any leading bits outside the digest.
         for (i, c) in hash.bytes().rev().enumerate() {
-            let value = metadata::ALPHABET.iter().position(|&b| b == c)?;
+            let value = ALPHABET.iter().position(|&b| b == c)?;
             let bit = i * 5;
             let [lo, hi] = ((value as u16) << (bit % 8)).to_le_bytes();
             digest[bit / 8] |= lo;
             if let Some(next) = digest.get_mut(bit / 8 + 1) {
                 *next |= hi;
+            } else if hi != 0 {
+                return None;
             }
         }
-    } else if hash.len() == 64 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+    } else if hash.len() == N * 2 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
         for (i, byte) in digest.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).ok()?;
         }
@@ -114,5 +142,42 @@ mod tests {
         for mode in ["", "nar", "text"] {
             assert!(FixedHash::parse_sha256(SRI, ALGO, Some(mode)).is_err());
         }
+    }
+
+    #[test]
+    fn canonical_sha512_hashes() {
+        let algo = Some("sha512");
+        let base64 = format!("{}w==", "/".repeat(85));
+        let sri = format!("sha512-{base64}");
+        let nix = format!("3{}", "z".repeat(102));
+        let hex = "ff".repeat(64);
+        for hash in [&sri, &base64, &nix, &hex] {
+            assert!(matches!(
+                FixedHash::parse(hash, algo, None),
+                Ok(FixedHash::FlatSha512(bytes)) if bytes == [255; 64]
+            ));
+            assert!(matches!(
+                FixedHash::parse(hash, algo, Some("recursive")),
+                Ok(FixedHash::NarSha512(bytes)) if bytes == [255; 64]
+            ));
+        }
+        for algo in [None, Some("")] {
+            assert!(matches!(
+                FixedHash::parse(&sri, algo, Some("flat")),
+                Ok(FixedHash::FlatSha512(bytes)) if bytes == [255; 64]
+            ));
+            assert!(FixedHash::parse(&base64, algo, None).is_err());
+        }
+        for hash in [
+            format!("4{}", &nix[1..]),
+            sri.replace("w==", "x=="),
+            sri.trim_end_matches('=').to_owned(),
+            SRI.to_owned(),
+            BASE64.to_owned(),
+        ] {
+            assert!(FixedHash::parse(&hash, algo, None).is_err(), "{hash}");
+        }
+        assert!(FixedHash::parse(&sri, ALGO, None).is_err());
+        assert!(FixedHash::parse(&sri, algo, Some("text")).is_err());
     }
 }

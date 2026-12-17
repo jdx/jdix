@@ -369,6 +369,37 @@ fn fixed_and_recursive_outputs_contribute_their_fixed_input_hashes() {
 }
 
 #[test]
+fn sha512_fixed_outputs_match_nix_paths() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+        let mk = attrs: derivation ({name="tiny-sha512"; system="x86_64-linux"; builder="/dummy";} // attrs);
+            flat = mk {outputHashMode="flat"; outputHash="sha512-FbBbYMX3KxU6/Yhh1ST3mOvMLlMNie2DQ1PPS1lukb/vfw1N15ETUOVhsiP09AX8uoaG+5D1bll25o8Rfdt0kg==";};
+            recursive = mk {__structuredAttrs=true; outputHashAlgo="sha512"; outputHashMode="recursive"; outputHash="15b05b60c5f72b153afd8861d524f798ebcc2e530d89ed834353cf4b596e91bfef7f0d4dd7911350e561b223f4f405fcba8686fb90f56e5976e68f117ddb7492";};
+            child = mk {dep=flat; args=[recursive];};
+        in [flat.drvPath flat.outPath recursive.drvPath recursive.outPath child.drvPath child.outPath]
+    "#;
+    // Nix 2.36.0, evaluated offline without invoking the builder.
+    let expected = [
+        "cnjgchby9v010n9q46agg7cnkzqr2cr2-tiny-sha512.drv",
+        "1lmnzlcpa0gqd2lpy9gfqzbcb2l3lnvj-tiny-sha512",
+        "c8v4vi1xf13s46xadqr6xcrsv7jfr8lx-tiny-sha512.drv",
+        "9jvhjpxa6hh9k9ls3rilbplvzigqkvbx-tiny-sha512",
+        "580k1pm1h7bhc790b7cxc9zp10faby5i-tiny-sha512.drv",
+        "vi9flzjpjv0s1dglgh46d22b05761fm0-tiny-sha512",
+    ];
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(
+            expected
+                .into_iter()
+                .map(|s| Value::String(format!("/nix/store/{s}")))
+                .collect()
+        ))
+    );
+}
+
+#[test]
 fn outputs_replace_environment_values_after_evaluation() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
