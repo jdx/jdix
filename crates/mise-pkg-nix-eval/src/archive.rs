@@ -26,7 +26,7 @@ pub(crate) struct Limits {
 impl CompatibilityTarget {
     /// Evaluate as in [Self::evaluate_archive] with an explicit resource profile.
     /// [ArchiveProfile::Nixpkgs] reserves a 64 MiB worker stack per call and
-    /// allows depth 512, 6 MiB of aggregate input, 524,288 tokens and 144 times
+    /// allows depth 512, 6 MiB of aggregate input, 589,824 tokens and 144 times
     /// the usual work budget. The expression is limited to 1 MiB and each
     /// imported module to 2 MiB. Up to 512 files (including the expression) and
     /// 1,024 lookup paths can be cached. Bound concurrent
@@ -66,7 +66,9 @@ impl ArchiveProfile {
                 files: 4 * bundle::MAX_FILES,
                 bytes: 6 * parse::MAX_SOURCE,
                 module_bytes: 2 * parse::MAX_SOURCE,
-                tokens: 4 * parse::MAX_TOKENS,
+                // The pinned nixpkgs Git closure at dd3cfca uses 547,421
+                // tokens across 439 files, within the 6 MiB source budget.
+                tokens: 576 * 1024,
                 work: 144 * eval::WORK_BUDGET,
             },
         }
@@ -87,4 +89,31 @@ pub(crate) fn on_worker<T: Send>(
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_token_budget_is_shared_across_modules_and_stops_at_the_boundary() {
+        // Charge a list and its two brackets per module. Discard each
+        // parsed tree immediately to keep this test's peak allocation small.
+        const CHUNK: usize = 4096;
+        let module = format!("[{}]", "0 ".repeat(CHUNK - 2));
+        for (profile, tokens) in [
+            (ArchiveProfile::Standard, 131_072),
+            (ArchiveProfile::Nixpkgs, 589_824),
+        ] {
+            let limits = profile.limits();
+            let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);
+            for _ in 0..tokens / CHUNK {
+                parse::parse_module(&module, None, &state, Some("data.nix")).unwrap();
+            }
+            assert!(matches!(
+                parse::parse_module("1", None, &state, Some("next.nix")),
+                Err(Error::Limit)
+            ));
+        }
+    }
 }
