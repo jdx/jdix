@@ -46,6 +46,7 @@ use validate::validate;
 // thunk arena. Even mutually recursive closures are released with the arena.
 type Id = usize;
 const MAX_DATA_DEPTH: usize = 64;
+pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 // Sorted for metered binary search. Only computed names need owned storage.
 type Fields<'a> = Vec<(Cow<'a, str>, Id)>;
@@ -141,6 +142,7 @@ struct Eval<'a> {
     order: &'a IdentifierOrder,
     budget: usize,
     depth_limit: usize,
+    toml_bytes: usize,
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
     derivations: bool,
@@ -154,6 +156,8 @@ struct Eval<'a> {
     // Cleared again when tryEval or a fallback catches the error.
     error_at: Option<&'a crate::parse::Position>,
 }
+
+const GLOBAL_FETCHERS: [&str; 4] = ["fetchGit", "fetchTarball", "fetchTree", "fetchMercurial"];
 
 pub(crate) fn run(
     source: &str,
@@ -184,11 +188,7 @@ pub(crate) fn archive(
     target: crate::CompatibilityTarget,
     limits: &crate::archive::Limits,
 ) -> Result<Value> {
-    let (mut eval, globals) = Eval::new(expr, bundle.order(), true, Some(bundle))?;
-    eval.target = Some(target);
-    // The archive entry point supplies a dedicated stack for deeper imports.
-    eval.depth_limit = limits.depth;
-    eval.budget = limits.work;
+    let (mut eval, globals) = Eval::new_archive(expr, bundle, target, limits)?;
     let head = eval.evaluate(expr, &globals, 0)?;
     eval.materialize(head, &mut Vec::new())
 }
@@ -223,6 +223,22 @@ pub(crate) fn package(
 }
 
 impl<'a> Eval<'a> {
+    // Both archive entry points supply a dedicated stack for deeper imports.
+    #[cfg(feature = "verified-sources")]
+    fn new_archive(
+        expr: &Expr,
+        bundle: &'a Bundle<'a>,
+        target: crate::CompatibilityTarget,
+        limits: &crate::archive::Limits,
+    ) -> Result<(Self, Env<'a>)> {
+        let (mut eval, globals) = Self::new(expr, bundle.order(), true, Some(bundle))?;
+        eval.target = Some(target);
+        eval.depth_limit = limits.depth;
+        eval.budget = limits.work;
+        eval.toml_bytes = limits.toml_bytes;
+        Ok((eval, globals))
+    }
+
     fn new(
         expr: &Expr,
         order: &'a IdentifierOrder,
@@ -236,6 +252,7 @@ impl<'a> Eval<'a> {
             order,
             budget: WORK_BUDGET,
             depth_limit: 96,
+            toml_bytes: DEFAULT_TOML_BYTES,
             #[cfg(feature = "verified-sources")]
             identities: Default::default(),
             derivations,
@@ -245,7 +262,7 @@ impl<'a> Eval<'a> {
             unwind: Vec::new(),
             error_at: None,
         };
-        let globals = BTreeMap::from([
+        let mut globals = BTreeMap::from([
             (
                 "__elem",
                 Thunk::Done(Head::Primitive(Primitive::Elem(None))),
@@ -262,6 +279,7 @@ impl<'a> Eval<'a> {
                 "__addErrorContext",
                 Thunk::Done(Head::Primitive(Primitive::AddErrorContext)),
             ),
+            ("__toJSON", Thunk::Done(Head::Primitive(Primitive::ToJson))),
             ("__div", Thunk::Done(Head::Primitive(Primitive::Div(None)))),
             (
                 "__parseDrvName",
@@ -321,45 +339,49 @@ impl<'a> Eval<'a> {
             ),
             ("true", Thunk::Done(Head::Bool(true))),
         ]);
+        // Nix binds these names even in pure mode. Validating a module may
+        // encounter a fetch in a branch the selected package never forces.
+        for name in GLOBAL_FETCHERS {
+            globals.insert(
+                name,
+                Thunk::Done(Head::Primitive(Primitive::SourceFetcher(name))),
+            );
+        }
         #[cfg(feature = "verified-sources")]
-        let globals = {
-            let mut globals = globals;
-            if bundle.is_some_and(Bundle::is_archive) {
-                globals.insert(
-                    "placeholder",
-                    Thunk::Done(Head::Primitive(Primitive::Placeholder)),
-                );
-                globals.insert(
-                    "__pathExists",
-                    Thunk::Done(Head::Primitive(Primitive::PathExists)),
-                );
-                globals.insert(
-                    "__warn",
-                    Thunk::Done(Head::Primitive(Primitive::Warn(None))),
-                );
-                for (name, op) in [
-                    ("__path", Primitive::Path),
-                    ("__getContext", Primitive::GetContext),
-                    ("__hasContext", Primitive::HasContext),
-                    ("__appendContext", Primitive::AppendContext(None)),
-                ] {
-                    globals.insert(name, Thunk::Done(Head::Primitive(op)));
-                }
-                globals.insert(
-                    "__unsafeDiscardStringContext",
-                    Thunk::Done(Head::Primitive(Primitive::DiscardStringContext)),
-                );
-                globals.insert(
-                    "__unsafeGetAttrPos",
-                    Thunk::Done(Head::Primitive(Primitive::UnsafeGetAttrPos(None))),
-                );
-                globals.insert(
-                    "__readDir",
-                    Thunk::Done(Head::Primitive(Primitive::ReadDir)),
-                );
+        if bundle.is_some_and(Bundle::is_archive) {
+            globals.insert(
+                "placeholder",
+                Thunk::Done(Head::Primitive(Primitive::Placeholder)),
+            );
+            globals.insert(
+                "__pathExists",
+                Thunk::Done(Head::Primitive(Primitive::PathExists)),
+            );
+            globals.insert(
+                "__warn",
+                Thunk::Done(Head::Primitive(Primitive::Warn(None))),
+            );
+            for (name, op) in [
+                ("__path", Primitive::Path),
+                ("__getContext", Primitive::GetContext),
+                ("__hasContext", Primitive::HasContext),
+                ("__appendContext", Primitive::AppendContext(None)),
+            ] {
+                globals.insert(name, Thunk::Done(Head::Primitive(op)));
             }
-            globals
-        };
+            globals.insert(
+                "__unsafeDiscardStringContext",
+                Thunk::Done(Head::Primitive(Primitive::DiscardStringContext)),
+            );
+            globals.insert(
+                "__unsafeGetAttrPos",
+                Thunk::Done(Head::Primitive(Primitive::UnsafeGetAttrPos(None))),
+            );
+            globals.insert(
+                "__readDir",
+                Thunk::Done(Head::Primitive(Primitive::ReadDir)),
+            );
+        }
         validate(expr, &mut vec![globals.keys().copied().collect()])?;
         let fields = globals
             .into_iter()

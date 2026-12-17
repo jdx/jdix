@@ -201,8 +201,30 @@ fn check_slice(bytes: &[u8]) -> object::read::Result<Slice<'_>> {
 }
 
 #[cfg(target_os = "macos")]
+fn codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
+    let result = std::process::Command::new("/usr/bin/codesign")
+        .env_clear()
+        .args(args)
+        .args(paths.iter().map(AsRef::as_ref))
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(format!(
+            "codesign failed ({}): {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn verify(paths: &[std::path::PathBuf]) -> io::Result<()> {
+    codesign(&["--verify", "--strict", "--all-architectures"], paths)
+}
+
+#[cfg(target_os = "macos")]
 pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
-    use std::{fs, process::Command};
+    use std::fs;
 
     // Compare against the original file: the rewrite invalidates its signature
     // and could itself have changed a path embedded in the entitlements.
@@ -215,23 +237,7 @@ pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
     {
         sign.push("--preserve-metadata=entitlements");
     }
-    for args in [
-        sign.as_slice(),
-        &["--verify", "--strict", "--all-architectures"],
-    ] {
-        let result = Command::new("/usr/bin/codesign")
-            .env_clear()
-            .args(args)
-            .arg(path)
-            .output()?;
-        if !result.status.success() {
-            return Err(io::Error::other(format!(
-                "codesign failed for {}: {}",
-                path.display(),
-                String::from_utf8_lossy(&result.stderr)
-            )));
-        }
-    }
+    codesign(&sign, &[path])?;
     let signed = fs::read(path)?;
     let after = check_macho(&signed)?;
     if before != after {

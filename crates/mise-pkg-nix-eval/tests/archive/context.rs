@@ -162,3 +162,69 @@ fn text_objects_capture_only_plain_source_references() {
         assert!(run(term).is_err(), "{term}");
     }
 }
+
+#[test]
+fn json_carries_nested_path_and_derivation_dependencies() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let run = |expr| Nix2_36.evaluate_archive(expr, &source);
+    assert_eq!(
+        run(r#"
+            let p = "${./lib}";
+                version = "${./lib/version}";
+                hook = { __toString = _: "${./lib/n}"; };
+                encoded = builtins.toJSON [ ./lib { file = version; inherit hook; } ];
+            in builtins.getContext encoded == builtins.getContext "${p}${version}${hook}"
+               && builtins.fromJSON (builtins.unsafeDiscardStringContext encoded)
+                 == [ p { file = version; hook = "${hook}"; } ]
+        "#),
+        Ok(Value::Bool(true))
+    );
+    // Stock Nix 2.36.0. Dropping the context of payload changes both
+    // parent paths even if the serialized JSON is byte-for-byte identical.
+    let expr = r#"
+        let drv = name: { inherit name; system = "x86_64-linux"; builder = "/no-builder"; };
+            d = derivation (drv "json-src");
+            payload = builtins.toJSON { z = [ d ]; a = { __toString = _: d; }; };
+            parent = derivation ((drv "json-parent") // { inherit payload; });
+        in [
+            (builtins.getContext payload == builtins.getContext d.outPath)
+            parent.drvPath parent.outPath
+        ]
+    "#;
+    assert_eq!(
+        run(expr),
+        Ok(Value::List(vec![
+            Value::Bool(true),
+            Value::String("/nix/store/yrmis2icz01nkl6qpz9ndlvah4zlcaak-json-parent.drv".into()),
+            Value::String("/nix/store/gcf0000004c7isrnyiqj3hs6gcxgszmd-json-parent".into()),
+        ]))
+    );
+}
+
+#[test]
+fn json_hooks_preserve_lexical_paths_but_keep_explicit_copy_contexts() {
+    // Nix 2.36 copies paths for JSON values, but a __toString hook
+    // coerces paths returned directly or through another set as text.
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+        let json = builtins.toJSON;
+            hook = op: json { __toString = op; };
+            path = ./lib;
+            text = json (toString path);
+            copied = json path;
+        in hook (_: path) == text
+           && hook (_: { outPath = path; }) == text
+           && !(builtins.hasContext (hook (_: path)))
+           && json { outPath = path; } == copied
+           && copied != text
+           && hook (_: "${path}") == copied
+           && builtins.getContext (hook (_: "${path}")) == builtins.getContext copied
+           && builtins.hasContext copied
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::Bool(true))
+    );
+}

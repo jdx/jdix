@@ -1,0 +1,149 @@
+use super::{LargeSource, Limited, MAX_PATH, MAX_PATH_BYTES, invalid};
+use crate::nar::{MAGIC, MAX_DEPTH, MAX_NODES, padding, write_string};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, readlinkat, statat};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+const READ: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+
+/// Capture a local source directory as a canonical, uncompressed Nix archive.
+///
+/// The caller chooses a trusted root and selects relative paths to include.
+/// Returning false for a directory excludes its whole subtree. Include all
+/// paths for a Nix `path:` source, or select tracked paths and their parents
+/// for a Git worktree. No ignore rules are applied implicitly. Symlinks are
+/// copied as link text, never traversed. Only the owner execute bit matters.
+/// This is a bounded read, not an atomic filesystem snapshot. Use the
+/// returned bytes for both hashing and evaluation, never reopen the inputs.
+pub fn nar_from_directory(
+    root: &Path,
+    mut include: impl FnMut(&Path) -> bool,
+) -> io::Result<Vec<u8>> {
+    let dir = File::from(open(root, READ | OFlags::DIRECTORY, Mode::empty())?);
+    let mut snapshot = Snapshot {
+        out: Limited {
+            bytes: Vec::new(),
+            max: LargeSource::MAX_NAR,
+        },
+        entries: MAX_NODES - 1,
+        paths: MAX_PATH_BYTES,
+    };
+    write_string(&mut snapshot.out, MAGIC)?;
+    snapshot.directory(&dir, Path::new(""), 0, &mut include)?;
+    Ok(snapshot.out.bytes)
+}
+
+struct Snapshot {
+    out: Limited,
+    entries: usize,
+    paths: usize,
+}
+
+impl Snapshot {
+    fn directory(
+        &mut self,
+        dir: &File,
+        path: &Path,
+        depth: usize,
+        include: &mut impl FnMut(&Path) -> bool,
+    ) -> io::Result<()> {
+        let mut names = Vec::new();
+        for item in Dir::read_from(dir)? {
+            let item = item?;
+            let raw = item.file_name().to_bytes();
+            if matches!(raw, b"." | b"..") {
+                continue;
+            }
+            let child = path.join(OsStr::from_bytes(raw));
+            if !include(&child) {
+                continue;
+            }
+            if depth >= MAX_DEPTH || raw.len() > 255 || child.as_os_str().len() > MAX_PATH {
+                return Err(invalid("source path exceeds NAR limits"));
+            }
+            self.entries = self
+                .entries
+                .checked_sub(1)
+                .ok_or_else(|| invalid("too many source entries"))?;
+            self.paths = self
+                .paths
+                .checked_sub(child.as_os_str().len())
+                .ok_or_else(|| invalid("source paths exceed budget"))?;
+            names.push(raw.to_vec());
+        }
+        names.sort_unstable();
+        self.tokens(&[b"(", b"type", b"directory"])?;
+        for raw in names {
+            let name = OsStr::from_bytes(&raw);
+            let child = path.join(name);
+            self.tokens(&[b"entry", b"(", b"name", &raw, b"node"])?;
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => {
+                    let sub =
+                        File::from(openat(dir, name, READ | OFlags::DIRECTORY, Mode::empty())?);
+                    self.directory(&sub, &child, depth + 1, include)?;
+                }
+                FileType::RegularFile => {
+                    // A concurrent swap to a FIFO must not block the caller.
+                    let file = File::from(openat(
+                        dir,
+                        name,
+                        READ | OFlags::NONBLOCK | OFlags::NOCTTY,
+                        Mode::empty(),
+                    )?);
+                    self.regular(file)?;
+                }
+                FileType::Symlink => {
+                    let target = readlinkat(dir, name, Vec::new())?;
+                    self.tokens(&[
+                        b"(",
+                        b"type",
+                        b"symlink",
+                        b"target",
+                        target.as_bytes(),
+                        b")",
+                    ])?;
+                }
+                _ => return Err(invalid("unsupported local source file type")),
+            }
+            write_string(&mut self.out, b")")?;
+        }
+        write_string(&mut self.out, b")")
+    }
+
+    fn regular(&mut self, file: File) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(invalid("source file changed type"));
+        }
+        let len = meta.len();
+        if len > (self.out.max - self.out.bytes.len()) as u64 {
+            return Err(invalid("source NAR exceeds size limit"));
+        }
+        self.tokens(&[b"(", b"type", b"regular"])?;
+        if meta.permissions().mode() & 0o100 != 0 {
+            self.tokens(&[b"executable", b""])?;
+        }
+        write_string(&mut self.out, b"contents")?;
+        self.out.write_all(&len.to_le_bytes())?;
+        if io::copy(&mut file.take(len + 1), &mut self.out)? != len {
+            return Err(invalid("source file changed size"));
+        }
+        self.out.write_all(padding(len))?;
+        write_string(&mut self.out, b")")
+    }
+
+    fn tokens(&mut self, tokens: &[&[u8]]) -> io::Result<()> {
+        for token in tokens {
+            write_string(&mut self.out, token)?;
+        }
+        Ok(())
+    }
+}

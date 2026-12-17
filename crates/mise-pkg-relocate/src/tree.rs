@@ -34,6 +34,39 @@ pub fn check_private(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// Even full-length macOS paths keep this well below ARG_MAX.
+#[cfg(target_os = "macos")]
+const VERIFY_BATCH: usize = 32;
+
+#[derive(Default)]
+pub struct CopyState {
+    pub report: Report,
+    #[cfg(target_os = "macos")]
+    pending: Vec<std::path::PathBuf>,
+}
+
+impl CopyState {
+    // Signing and entitlement comparison are per image. Strict verification
+    // accepts multiple paths, so amortize process startup across the closure.
+    #[cfg(target_os = "macos")]
+    fn queue_check(&mut self, path: &Path) -> io::Result<()> {
+        self.pending.push(path.to_owned());
+        if self.pending.len() == VERIFY_BATCH {
+            binary::verify(&self.pending)?;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> io::Result<Report> {
+        #[cfg(target_os = "macos")]
+        if !self.pending.is_empty() {
+            binary::verify(&self.pending)?;
+        }
+        Ok(self.report)
+    }
+}
+
 // A node's digest commits to its type and payload. Directories contain a
 // sorted sequence of length-prefixed raw names and fixed-width child digests.
 // `source` is the object's declared store path, independent of where its
@@ -43,7 +76,7 @@ pub fn copy(
     output: &Path,
     paths: &Paths,
     source: &str,
-    report: &mut Report,
+    state: &mut CopyState,
     depth: usize,
 ) -> io::Result<[u8; 32]> {
     if depth > 256 {
@@ -67,7 +100,7 @@ pub fn copy(
                 &output.join(&name),
                 paths,
                 source,
-                report,
+                state,
                 depth + 1,
             )?;
             hash.update((name.len() as u64).to_be_bytes());
@@ -78,7 +111,7 @@ pub fn copy(
         let old = fs::read_link(input)?;
         let target = paths.link(&old, depth)?;
         symlink(&target, output)?;
-        report.links_changed += usize::from(old != target);
+        state.report.links_changed += usize::from(old != target);
         hash.update(b"link\0");
         hash.update(target.as_os_str().as_bytes());
     } else if meta.is_file() {
@@ -94,11 +127,11 @@ pub fn copy(
         let mut data = fs::read(input)?;
         let sign = if !executable && depth == 4 && crate::terminfo::candidate(input, &data) {
             crate::terminfo::rewrite(input, &mut data, paths, source).map(|()| {
-                report.terminfo_files_changed += 1;
+                state.report.terminfo_files_changed += 1;
                 false
             })
         } else {
-            binary::rewrite(&mut data, paths, report)
+            binary::rewrite(&mut data, paths, &mut state.report)
         }
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let mut file = File::create_new(output)?;
@@ -113,7 +146,9 @@ pub fn copy(
         if sign {
             drop(data);
             data = binary::sign(input, output)?;
-            report.macho_files_signed += 1;
+            #[cfg(target_os = "macos")]
+            state.queue_check(output)?;
+            state.report.macho_files_signed += 1;
         }
         hash.update(b"file\0");
         hash.update([u8::from(executable)]);
@@ -122,4 +157,46 @@ pub fn copy(
         return Err(invalid("unexpected special file in extracted tree"));
     }
     Ok(hash.finalize().into())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn rejects_damage_in_full_and_partial_signature_batches() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fixture.c");
+    let image = dir.path().join("fixture");
+    fs::write(&file, "int main(void) { return 0; }").unwrap();
+    assert!(
+        Command::new("/usr/bin/cc")
+            .arg(&file)
+            .arg("-o")
+            .arg(&image)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let signed = dir.path().join("signed");
+    fs::copy(&image, &signed).unwrap();
+    binary::sign(&image, &signed).unwrap();
+
+    let mut state = CopyState::default();
+    for _ in 0..VERIFY_BATCH {
+        state.queue_check(&signed).unwrap();
+    }
+    assert!(state.pending.is_empty());
+    let damaged = dir.path().join("damaged");
+    fs::copy(&signed, &damaged).unwrap();
+    for path in [&signed, &damaged, &signed] {
+        state.queue_check(path).unwrap();
+    }
+    fs::write(&damaged, b"truncated").unwrap();
+    assert!(state.finish().is_err());
+
+    let mut full = CopyState::default();
+    full.queue_check(&damaged).unwrap();
+    for _ in 1..VERIFY_BATCH - 1 {
+        full.queue_check(&signed).unwrap();
+    }
+    assert!(full.queue_check(&signed).is_err());
 }

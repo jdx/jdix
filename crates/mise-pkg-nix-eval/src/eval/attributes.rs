@@ -149,6 +149,7 @@ impl<'a> Eval<'a> {
                 "concatLists" => Primitive::ConcatLists,
                 "concatStringsSep" => Primitive::ConcatStringsSep(None),
                 "fromJSON" => Primitive::FromJson,
+                "toJSON" => Primitive::ToJson,
                 "fromTOML" => Primitive::FromToml,
                 "match" => Primitive::Match(None),
                 "split" => Primitive::Split(None),
@@ -197,7 +198,11 @@ impl<'a> Eval<'a> {
                 "readFile" if self.imports.is_some() => Primitive::ReadFile,
                 "import" if self.imports.is_some() => Primitive::Import,
                 "derivation" if self.derivations => Primitive::Derivation,
-                _ => return Err(Error::UnsupportedBuiltin(name.into())),
+                "fetchurl" => Primitive::SourceFetcher("fetchurl"),
+                _ => match super::GLOBAL_FETCHERS.into_iter().find(|&key| key == name) {
+                    Some(key) => Primitive::SourceFetcher(key),
+                    None => return Err(Error::UnsupportedBuiltin(name.into())),
+                },
             }))),
             Head::Recipe(_) => Err(Error::Unsupported("derivation attribute selection")),
             Head::Set(fields) => self

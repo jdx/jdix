@@ -16,7 +16,51 @@ use std::time::Instant;
 const FLAKE: &str = include_str!("fixture/flake.nix");
 const LOCK: &str = include_str!("fixture/flake.lock");
 const SYSTEM: &str = "x86_64-linux";
-const PACKAGES: [&str; 3] = ["default", "script", "imported"];
+const FIXTURES: &[&str] = &["default", "script", "imported"];
+const MATRIX: &[&str] = &[
+    "hello",
+    "jq",
+    "zlib",
+    "openssl",
+    "sqlite",
+    "curl",
+    "git",
+    "bash",
+    "coreutils",
+    "gnumake",
+    "ripgrep",
+    "fd",
+    "bat",
+    "fzf",
+    "shfmt",
+    "yq-go",
+    "python3",
+    "nodejs",
+    "go",
+    "rustc",
+];
+
+fn select(args: &[String]) -> io::Result<Vec<&str>> {
+    match args {
+        [] => Ok(FIXTURES.to_vec()),
+        [flag] if flag == "--matrix" => Ok(MATRIX.to_vec()),
+        names => {
+            let mut selected = Vec::new();
+            for name in names {
+                let name = name.as_str();
+                if !FIXTURES.contains(&name) && !MATRIX.contains(&name) {
+                    return Err(Error::other(format!("unknown parity package: {name}")));
+                }
+                if selected.contains(&name) {
+                    return Err(Error::other(format!("duplicate parity package: {name}")));
+                }
+                selected.push(name);
+            }
+            Ok(selected)
+        }
+    }
+}
+
 // The runtime mounts the flake source read-only at this path on Linux.
 const SANDBOX_NIXPKGS: &str = "/source/nixpkgs";
 
@@ -276,7 +320,11 @@ impl Walk<'_> {
         let diffs = compare(&info, nix);
         let mut unpaired = Vec::new();
         let mut children = Vec::new();
-        if let Some(drvs) = nix["inputs"]["drvs"].as_object() {
+        // Wrappers can expose another derivation's `all` and `drvAttrs`.
+        // With the same .drv, report the output mismatch at this node.
+        if info.drv_path != node.nix_drv
+            && let Some(drvs) = nix["inputs"]["drvs"].as_object()
+        {
             for child in drvs.keys().map(|d| full(d)) {
                 // A shared .drv normally fixes its outputs. Where the native
                 // parent holds the input in an attribute, require its output
@@ -447,6 +495,8 @@ fn verdict(
 }
 
 fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let selected = select(&args)?;
     let nixpkgs = setting("MISE_PKG_TEST_NIXPKGS").ok_or_else(|| {
         Error::other("set MISE_PKG_TEST_NIXPKGS to an unpacked nixpkgs tree (see README.md)")
     })?;
@@ -482,12 +532,50 @@ fn main() -> io::Result<()> {
     for probe in &probes {
         eprintln!("probe {}: {}", probe["probe"], probe["native"]);
     }
+    let dump = setting("MISE_PKG_PARITY_DUMP");
+    let packages = compare_packages(&native, &selected, dump.as_deref(), |package| {
+        runtime.plan_closure(&dir, SYSTEM, package)
+    })?;
+    let incomplete = packages.iter().any(|row| row["status"] == "official-error");
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "fixture": { "system": SYSTEM, "nixpkgs": pin.rev, "nar_hash": pin.nar_hash },
+            "probes": probes,
+            "packages": packages,
+        }))?
+    );
+    scratch.close()?;
+    if incomplete {
+        return Err(Error::other(
+            "official reference missing for one or more packages",
+        ));
+    }
+    Ok(())
+}
+
+fn compare_packages(
+    native: &Native<'_>,
+    selected: &[&str],
+    dump: Option<&Path>,
+    mut plan: impl FnMut(&str) -> io::Result<DerivationClosure>,
+) -> io::Result<Vec<Json>> {
     let mut packages = Vec::new();
-    for package in PACKAGES {
+    for &package in selected {
         eprintln!("evaluating {package} with official Nix");
-        let (closure, nix_ms) = timed(|| runtime.plan_closure(&dir, SYSTEM, package));
-        let closure = closure.map_err(|e| Error::other(format!("{package}: {e}")))?;
-        if let Some(dump) = setting("MISE_PKG_PARITY_DUMP") {
+        let (closure, nix_ms) = timed(|| plan(package));
+        let closure = match closure {
+            Ok(closure) => closure,
+            Err(error) => {
+                eprintln!("{package}: official-error {error}");
+                packages.push(json!({
+                    "package": package, "status": "official-error",
+                    "nix": {"error": error.to_string(), "ms": nix_ms}, "native": {},
+                }));
+                continue;
+            }
+        };
+        if let Some(dump) = dump {
             let file = dump.join(format!("{package}.closure.json"));
             fs::write(&file, serde_json::to_string_pretty(&closure.derivations)?)?;
             eprintln!("wrote the official closure to {}", file.display());
@@ -502,12 +590,15 @@ fn main() -> io::Result<()> {
         for (name, substitute) in [("archive", false), ("archive-substituted", true)] {
             eprintln!("evaluating {package} natively ({name})");
             let (result, ms) = timed(|| native.package(package, substitute));
-            let mut entry = verdict(&native, &closure, package, substitute, result)?;
+            let mut entry = verdict(native, &closure, package, substitute, result).unwrap_or_else(
+                |error| json!({"status": "mismatch", "walk_error": error.to_string()}),
+            );
             entry["ms"] = json!(ms);
             strategies.insert(name.into(), entry);
         }
         let report = json!({
             "package": package,
+            "status": strategies["flake-closure"]["result"]["status"],
             "nix": {
                 "drv_path": closure.root.drv_path,
                 "outputs": closure.root.outputs,
@@ -519,15 +610,7 @@ fn main() -> io::Result<()> {
         eprintln!("{package}: {}", summary(&report));
         packages.push(report);
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "fixture": { "system": SYSTEM, "nixpkgs": pin.rev, "nar_hash": pin.nar_hash },
-            "probes": probes,
-            "packages": packages,
-        }))?
-    );
-    scratch.close()
+    Ok(packages)
 }
 
 fn summary(report: &Json) -> String {
@@ -552,6 +635,9 @@ fn summary(report: &Json) -> String {
                     "({} derivations, {} sources)",
                     result["derivations"], result["sources"]
                 ),
+                "mismatch" if result.get("walk_error").is_some() => {
+                    result["walk_error"].to_string()
+                }
                 "mismatch" => result["divergence"]["chain"]
                     .as_array()
                     .and_then(|c| c.last())
@@ -613,6 +699,59 @@ mod tests {
             "env": env, "inputs": { "drvs": drvs, "srcs": [] },
             "outputs": { "out": { "path": bare(out) } },
         })
+    }
+
+    #[test]
+    fn selects_only_known_packages_in_request_order() {
+        assert_eq!(select(&[]).unwrap(), FIXTURES);
+        assert_eq!(select(&["--matrix".into()]).unwrap(), MATRIX);
+        assert_eq!(
+            select(&["zlib".into(), "default".into()]).unwrap(),
+            ["zlib", "default"]
+        );
+        for args in [
+            vec!["../bad".into()],
+            vec!["jq".into(), "jq".into()],
+            vec!["--matrix".into(), "git".into()],
+        ] {
+            assert!(select(&args).is_err());
+        }
+        let (_, inherited) = FLAKE.split_once("inherit (pkgs)").unwrap();
+        let (names, _) = inherited.split_once(';').unwrap();
+        assert_eq!(names.split_whitespace().collect::<Vec<_>>(), MATRIX);
+    }
+
+    #[test]
+    fn missing_official_reference_does_not_hide_later_comparisons() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("default.nix"), MODULE).unwrap();
+        fs::write(dir.path().join("flake.nix"), NIXPKGS_FLAKE).unwrap();
+        let (nar, hash) = source::nar(dir.path()).unwrap();
+        let native = Native::new(&nar, &hash, ROOT_FLAKE, LOCK).unwrap();
+        let root = native.package("default", false).unwrap();
+        let reports = compare_packages(&native, &["git", "default"], None, |package| {
+            if package == "git" {
+                return Err(Error::other("reference too large"));
+            }
+            let out = root.outputs["out"].clone().unwrap();
+            let derivation = drv("root", &[], json!({}), &out);
+            Ok(DerivationClosure {
+                derivations: BTreeMap::from([(root.drv_path.clone(), derivation.clone())]),
+                root: DerivationPlan {
+                    drv_path: root.drv_path.clone(),
+                    outputs: BTreeMap::from([("out".into(), out)]),
+                    derivation,
+                },
+            })
+        })
+        .unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0]["status"], "official-error");
+        assert_eq!(reports[0]["nix"]["error"], "reference too large");
+        assert_eq!(reports[1]["package"], "default");
+        assert_eq!(reports[1]["native"]["archive"]["status"], "match");
+        // The synthetic archive lacks the real fixture's locked hash.
+        assert_eq!(reports[1]["status"], "native-rejected");
     }
 
     #[test]
@@ -713,10 +852,12 @@ mod tests {
         let other = fake("root-other");
         let mut moved = agreeing;
         moved.root.outputs = BTreeMap::from([("out".into(), other.clone())]);
-        moved.derivations.insert(
-            same.drv_path.clone(),
-            drv("root", &[], json!({ "name": "root" }), &other),
-        );
+        // Retain the divergent b input. Following it would misattribute
+        // the wrapper's output mismatch to a different derivation.
+        let mut wrapper = moved.derivations[&root_drv].clone();
+        wrapper["outputs"]["out"]["path"] = bare(&other).into();
+        wrapper["env"]["out"] = other.into();
+        moved.derivations.insert(same.drv_path.clone(), wrapper);
         let report = verdict(&native, &moved, "default", false, Ok(same)).unwrap();
         assert_eq!(report["status"], "mismatch");
         assert_eq!(report["divergence"]["chain"].as_array().unwrap().len(), 1);

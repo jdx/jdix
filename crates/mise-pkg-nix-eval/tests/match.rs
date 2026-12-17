@@ -57,7 +57,12 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "a**",
         "^a$",
         "((a))",
-        "(ab)+",
+        "(ab)+c",
+        "(a?)*",
+        "(a*b?)+",
+        "()*",
+        "(ab)**",
+        "(a)+(b)+",
         "a*?",
         "?",
         "(ab",
@@ -167,6 +172,52 @@ fn ordered_literal_choices_and_final_anchors() {
 fn choices_are_metered_even_in_a_single_capture() {
     let pattern = format!("({}|b)$", "a".repeat(950));
     let text = "a".repeat(10000);
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn repeated_final_capture_returns_the_last_iteration_or_null() {
+    // Stock Nix 2.36.0, including nixpkgs' toLua name validation.
+    for source in [
+        r#"builtins.match "(ab)*" "" == [null]"#,
+        r#"builtins.match "(ab)+" "" == null"#,
+        r#"builtins.match "(ab)+$" "abab" == ["ab"]"#,
+        r#"builtins.match "(.*)(ab)*" "abab" == ["abab" null]"#,
+        r#"builtins.match "(.*)(ab)+" "abab" == ["ab" "ab"]"#,
+        r#"builtins.match "(a|ab)(bc)*" "abcbc" == ["a" "bc"]"#,
+        r#"builtins.match "(a?bc*)+" "abccbb" == ["b"]"#,
+        r#"builtins.match "(a+b)*" "aa" == null"#,
+        r#"builtins.match "(a+b)*" "abaab" == ["aab"]"#,
+        r#"__match "(aa?)+" "aaa" == ["a"]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+    let pattern = r"[[:alpha:]_][[:alnum:]_]*(\\.[[:alpha:]_][[:alnum:]_]*)*";
+    for (name, expected) in [
+        ("rocks_trees", "[null]"),
+        ("vim.api", r#"[".api"]"#),
+        ("vim.api.nvim_set_hl", r#"[".nvim_set_hl"]"#),
+        ("vim.0", "null"),
+        ("vim..api", "null"),
+        ("vim.", "null"),
+        ("vim.λ", "null"),
+    ] {
+        let source = format!(r#"builtins.match "{pattern}" "{name}" == {expected}"#);
+        assert_eq!(evaluate(&source), Ok(Value::Bool(true)), "{name}");
+    }
+}
+
+#[test]
+fn repeated_capture_reuses_the_bounded_match_table() {
+    let text = "a".repeat(30_000);
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "(a)+" "{text}" == ["a"]"#)),
+        Ok(Value::Bool(true))
+    );
+    let pattern = format!("({}a)+", "a?".repeat(30));
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
         Err(Error::Limit)

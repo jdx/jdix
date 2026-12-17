@@ -1,9 +1,12 @@
-//! Call a locked flake graph the way Nix does for `nix build`, then report
-//! the selected package's complete derivation closure. Every node is a
+//! Call a locked flake graph and report the selected derivation's
+//! complete build closure. Every node is a
 //! verified archive. No input is fetched and no builder runs.
+mod selector;
+
 use super::context::{Context, Dependencies, contextual};
 use super::{Eval, Fields, Head, Id, Thunk};
 use crate::bundle::{Bundle, TreeId};
+use crate::verified::Installable;
 use crate::{Error, Result};
 use serde_json::Value as Json;
 use std::borrow::Cow;
@@ -42,15 +45,13 @@ pub(crate) fn evaluate(
     nodes: &BTreeMap<String, LockedNode<'_>>,
     root: &str,
     system: &str,
-    package: &str,
+    installable: Installable<'_>,
     limits: &crate::archive::Limits,
 ) -> Result<Evaluated> {
-    let (mut eval, _) = Eval::new(expr, bundle.order(), true, Some(bundle))?;
-    eval.target = Some(crate::CompatibilityTarget::Nix2_36);
-    eval.depth_limit = limits.depth;
-    eval.budget = limits.work;
+    let (mut eval, _) =
+        Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
-    match eval.locked_package(nodes, root, system, package) {
+    match eval.locked_package(nodes, root, system, installable) {
         Ok(found) => Ok(found),
         Err(error) => Err(eval.located(error)),
     }
@@ -62,7 +63,7 @@ impl<'a> Eval<'a> {
         nodes: &BTreeMap<String, LockedNode<'_>>,
         root: &str,
         system: &str,
-        package: &str,
+        installable: Installable<'_>,
     ) -> Result<Evaluated> {
         // Reserve one thunk per label before linking any edges, so an
         // input shared through follows is a single value.
@@ -76,7 +77,7 @@ impl<'a> Eval<'a> {
             self.heap[ids[label.as_str()]] = thunk;
         }
         let flake = self.force(ids[root], 0)?;
-        let (attribute, value) = self.installable(flake, system, package)?;
+        let (attribute, value) = self.installable(flake, system, installable)?;
         if !matches!(
             self.try_select(&value, "type", 0)?.map(Head::without_context),
             Some(Head::String(kind)) if kind.as_ref() == "derivation"
@@ -200,36 +201,6 @@ impl<'a> Eval<'a> {
         merged.extend(overlay.iter().cloned());
         merged.insert(Cow::Borrowed("outputs"), outputs);
         Ok(Head::Set(Rc::new(merged.into_iter().collect())))
-    }
-
-    // `nix build .#NAME` tries packages, then legacyPackages, for the
-    // current system. Only a missing attribute moves on to the next one.
-    fn installable(
-        &mut self,
-        flake: Head<'a>,
-        system: &str,
-        package: &str,
-    ) -> Result<(String, Head<'a>)> {
-        for prefix in ["packages", "legacyPackages"] {
-            let mut value = flake.clone();
-            let mut found = true;
-            for name in [prefix, system, package] {
-                match self.try_select(&value, name, 0)? {
-                    Some(next) => value = next,
-                    None if matches!(value, Head::Set(_)) => {
-                        found = false;
-                        break;
-                    }
-                    None => return Err(Error::Type("attribute set")),
-                }
-            }
-            if found {
-                return Ok((format!("{prefix}.{system}.{package}"), value));
-            }
-        }
-        Err(Error::Missing(format!(
-            "packages.{system}.{package} or legacyPackages.{system}.{package}"
-        )))
     }
 
     // Every input of a lowered derivation was itself lowered first, since

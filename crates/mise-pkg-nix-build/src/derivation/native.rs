@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 
 mod bundle;
+mod closure;
 pub use bundle::LockedFlakeBundle;
 
 struct NativeIdentity<'a> {

@@ -4,8 +4,10 @@ use crate::{Error, Result};
 
 #[derive(Clone, Copy)]
 pub(super) enum Primitive {
+    SourceFetcher(&'static str),
     FunctionArgs,
     FromJson,
+    ToJson,
     FromToml,
     GetEnv,
     ParseDrvName,
@@ -120,6 +122,9 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            // Resolving a function value is pure. Applying it would need an
+            // authenticated input supplied by the caller. Never fetch here.
+            Primitive::SourceFetcher(name) => Err(Error::UnsupportedBuiltin(name.into())),
             // The public result carries only the primary error. Nix uses the
             // first argument solely for trace rendering. Even a failing
             // context leaves the original error intact.
@@ -136,6 +141,7 @@ impl<'a> Eval<'a> {
                 self.force(arg, depth)
             }
             Primitive::FromJson => self.decode_json(arg, depth),
+            Primitive::ToJson => self.encode_json(arg, depth),
             Primitive::GetEnv => {
                 // Pure Nix still forces and type-checks the name. Never
                 // consult the process environment, even for an empty name.

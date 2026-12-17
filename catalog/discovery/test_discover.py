@@ -69,14 +69,13 @@ class Discovery(unittest.TestCase):
         self.cache(self.old["store_path"])
         self.cache(self.dep)
         self.offer("1.10.0")
-        for context in (
-            patch.object(d, "CACHE_KEY", self.key.public_key()),
+        stack.enter_context(patch.object(d, "CACHE_KEY", self.key.public_key()))
+        self.fetch = stack.enter_context(
             patch.object(
                 d, "fetch", side_effect=lambda host, path, *args: self.responses[host, path]
-            ),
-            contextlib.redirect_stderr(io.StringIO()),
-        ):
-            stack.enter_context(context)
+            )
+        )
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
 
     def cache(self, path, refs=()):
         digest = "sha256:" + "0" * 52
@@ -136,8 +135,6 @@ class Discovery(unittest.TestCase):
 
     def test_no_mapping_or_revision_switch(self):
         for obj, change in [
-            (self.old, {"attr": "../other"}),
-            (self.old, {"output": "out"}),
             (self.build, {"jobset": "stable"}),
             (self.build, {"buildstatus": 1}),
             (self.build, {"system": "aarch64-darwin"}),
@@ -155,6 +152,51 @@ class Discovery(unittest.TestCase):
                 d.discover([self.old])
         with self.assertRaisesRegex(ValueError, "duplicate"):
             d.discover([self.old, self.old])
+
+    def test_large_manual_catalog_preserves_rows_around_daily_updates(self):
+        # Manual pins never enter Hydra or narinfo discovery.
+        manual = [
+            dict(
+                self.old,
+                tool=name,
+                attr=name,
+                version="1",
+                output="out",
+                store_path=output("4", f"{name}-1"),
+            )
+            for name in (f"manual-{i}" for i in range(449))
+        ]
+        darwin = dict(self.old, system="aarch64-darwin")
+        history = dict(darwin, version="1.8.1", store_path=output("3", "jq-1.8.1-bin"))
+        rows = [darwin, *manual[:200], self.old, *manual[200:], history]
+        proposed = d.discover(rows)
+        updated = dict(
+            self.old, version="1.10.0", store_path=self.new, flake=dict(d.NIXPKGS, rev=NEW)
+        )
+        self.assertEqual(proposed, [darwin, *manual[:200], updated, *manual[200:], history])
+        jobs = [
+            args[1]
+            for args, _ in self.fetch.call_args_list
+            if args[0] == d.HYDRA and args[1].endswith("/latest")
+        ]
+        self.assertEqual(jobs, ["/job/nixpkgs/unstable/jq.x86_64-linux/latest"])
+
+    def test_unmapped_system_attribute_and_output_remain_unchanged(self):
+        for row in (
+            dict(self.old, attr="jq-custom"),
+            dict(self.old, output="out", store_path=output("0", "jq-1.8.2")),
+            dict(self.old, system="aarch64-linux"),
+        ):
+            with self.subTest(row=row):
+                self.assertEqual(d.discover([row]), [row])
+        self.fetch.assert_not_called()
+
+    def test_malformed_manual_row_does_not_escape_validation(self):
+        row = dict(self.old, tool="manual")
+        del row["store_path"]
+        with self.assertRaisesRegex(ValueError, "unexpected resolution fields"):
+            d.discover([self.old, row])
+        self.fetch.assert_not_called()
 
     def test_checks_signed_dependencies_and_retained_roots(self):
         key = self.cache(self.dep)
