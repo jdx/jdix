@@ -892,27 +892,31 @@ fn the_binary_cache_is_consulted_before_any_download() {
     assert!(matches!(error, BuildError::Cache(_)), "{error}");
     assert_eq!(s.builds.read_dir().unwrap().count(), 0);
 
-    // A signed root with references stops before any other narinfo or archive.
-    let s = scratch();
+    // A signed root with references stops before any other narinfo or
+    // archive, including a root that lists itself.
     let dependency = "/nix/store/dddddddddddddddddddddddddddddddd-dependency";
-    let referencing = Cache::with_references(&path, file_nar(data, false), &[dependency]);
-    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
-        .unwrap()
-        .execute_trusted_with_fetcher(
-            &mut BuildCache::default(),
-            &mut Fetcher::new(|url: &str| upstream.get(url))
-                .with_binary_cache(&referencing.client, |key: &str| referencing.get(key)),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("references")),
-        "{error}"
-    );
-    assert_eq!(
-        *referencing.requests.borrow(),
-        [format!("{}.narinfo", &path[11..43])]
-    );
-    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+    for reference in [dependency, path.as_str()] {
+        let s = scratch();
+        let referencing = Cache::with_references(&path, file_nar(data, false), &[reference]);
+        let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| upstream.get(url))
+                    .with_binary_cache(&referencing.client, |key: &str| referencing.get(key)),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("references")),
+            "{reference}: {error}"
+        );
+        assert_eq!(
+            *referencing.requests.borrow(),
+            [format!("{}.narinfo", &path[11..43])],
+            "{reference}"
+        );
+        assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+    }
 
     // A validly signed object whose contents do not match the hash fails.
     let s = scratch();

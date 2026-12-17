@@ -393,16 +393,16 @@ impl Fixed {
         {
             let store_path = self.store_path();
             let narinfo = format!("{}.narinfo", &self.out[..32]);
-            // A fixed output has no references. The installer resolves the
-            // whole closure before downloading any archive, so refusing any
-            // other narinfo stops a root with references before its payloads.
+            // A fixed output has no references, not even to itself. Check the
+            // signed root metadata before any archive is requested. Refusing
+            // any other narinfo stops the walk at the first dependency.
             let mut root_only = |key: &str| {
                 if key.ends_with(".narinfo") && key != narinfo {
                     return Err(io::Error::other("fixed output has references"));
                 }
                 fetch(key)
             };
-            let installed = match client.install(&store_path, directory, &mut root_only) {
+            let resolved = match client.resolve(&store_path, &mut root_only) {
                 Err(mise_pkg_store::Error::Fetch { key, source })
                     if key == narinfo && source.kind() == io::ErrorKind::NotFound =>
                 {
@@ -415,6 +415,10 @@ impl Fixed {
                 }
                 result => result?,
             };
+            if !matches!(resolved.as_slice(), [root] if root.references.is_empty()) {
+                return Err(self.failed("cached output has references"));
+            }
+            let installed = client.install(&store_path, directory, &mut root_only)?;
             let [item] = installed.as_slice() else {
                 return Err(self.failed("cached output has references"));
             };
