@@ -629,6 +629,16 @@ impl<'a> Eval<'a> {
                             return Err(Error::Unsupported("flake self interpolation"));
                         }
                         Head::Path(_) => return Err(Error::Unsupported("path interpolation")),
+                        #[cfg(feature = "verified-sources")]
+                        set @ Head::Set(_) if self.archive_source().is_some() => {
+                            self.stringify(
+                                set,
+                                &mut output,
+                                &mut Vec::new(),
+                                depth + 1,
+                                builtins::Coercion::StringOnly,
+                            )?;
+                        }
                         Head::Set(_) | Head::Recipe(_) => {
                             return Err(Error::Unsupported("attribute set string coercion"));
                         }

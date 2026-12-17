@@ -7,6 +7,8 @@ use mise_pkg_store::source::LargeSource;
 mod derivation;
 #[path = "archive/directory.rs"]
 mod directory;
+#[path = "archive/interpolation.rs"]
+mod interpolation;
 #[path = "archive/positions.rs"]
 mod positions;
 
