@@ -1,0 +1,123 @@
+use super::{Eval, Head, Id, MAX_DATA_DEPTH, Thunk};
+use crate::{Error, Result};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use toml::de::{DeTable, DeValue};
+use toml_parser::{Source, lexer::TokenKind};
+
+const INVALID: Error = Error::Type("valid TOML document");
+
+impl<'a> Eval<'a> {
+    pub(super) fn decode_toml(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::String(text) = self.force(arg, depth)? else {
+            return Err(Error::Type("string argument to fromTOML"));
+        };
+        self.check_toml(&text)?;
+        let table = DeTable::parse(&text).map_err(|_| INVALID)?;
+        self.toml_value(DeValue::Table(table.into_inner()), 0)
+    }
+
+    // DeTable builds a temporary tree before conversion. Meter the streaming
+    // lexer first, including malformed inputs and every repeated parse. Bound
+    // both explicit containers and the implicit tables created by dotted keys.
+    fn check_toml(&mut self, text: &str) -> Result<()> {
+        use TokenKind::*;
+        if text.len() > 64 * 1024 {
+            return Err(Error::Limit);
+        }
+        self.charge(16 * text.len())?;
+        let mut stack = Vec::new();
+        let mut dots = 0;
+        let mut last = None;
+        let source = Source::new(text);
+        for token in source.lex() {
+            self.charge(128)?;
+            let kind = token.kind();
+            match kind {
+                LeftSquareBracket => stack.push(RightSquareBracket),
+                LeftCurlyBracket => stack.push(RightCurlyBracket),
+                RightSquareBracket | RightCurlyBracket => {
+                    if stack.pop() != Some(kind) {
+                        return Err(INVALID);
+                    }
+                    if kind == RightCurlyBracket && last == Some(Comma) {
+                        return Err(INVALID);
+                    }
+                }
+                Dot => dots += 1,
+                Newline if stack.is_empty() => dots = 0,
+                // Only arrays may span lines inside an inline table. Also
+                // reject TOML 1.1 string escapes unsupported by stock Nix.
+                Newline if stack.last() == Some(&RightCurlyBracket) => return Err(INVALID),
+                BasicString | MlBasicString => {
+                    let raw = source.get(token.span()).ok_or(INVALID)?;
+                    let mut bytes = raw.as_str().bytes();
+                    while let Some(b) = bytes.next() {
+                        if b == b'\\' && matches!(bytes.next(), Some(b'e' | b'x')) {
+                            return Err(INVALID);
+                        }
+                    }
+                }
+                Whitespace => continue,
+                _ => {}
+            }
+            if stack.len() > 24 || dots > 32 {
+                return Err(Error::Limit);
+            }
+            last = Some(kind);
+        }
+        if !stack.is_empty() {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    fn toml_value(&mut self, value: DeValue<'_>, depth: usize) -> Result<Head<'a>> {
+        if depth >= MAX_DATA_DEPTH {
+            return Err(Error::Limit);
+        }
+        self.charge(128)?;
+        Ok(match value {
+            DeValue::Boolean(b) => Head::Bool(b),
+            DeValue::String(s) => {
+                self.charge(s.len())?;
+                if s.contains('\0') {
+                    return Err(Error::Unsupported("NUL in TOML string"));
+                }
+                Head::String(s.into_owned().into())
+            }
+            DeValue::Datetime(_) => return Err(Error::Unsupported("TOML date or time")),
+            DeValue::Integer(n) => {
+                Head::Int(i64::from_str_radix(n.as_str(), n.radix()).map_err(|_| Error::Overflow)?)
+            }
+            DeValue::Float(n) => {
+                let f = n.as_str().parse::<f64>().map_err(|_| INVALID)?;
+                if !f.is_finite() {
+                    return Err(Error::Unsupported("non-finite TOML number"));
+                }
+                Head::Float(f)
+            }
+            DeValue::Array(array) => {
+                let mut ids = Vec::new();
+                for item in array {
+                    let value = self.toml_value(item.into_inner(), depth + 1)?;
+                    ids.push(self.push(Thunk::Done(value)));
+                }
+                Head::List(Rc::new(ids))
+            }
+            DeValue::Table(table) => {
+                let mut fields = BTreeMap::new();
+                for (name, value) in table {
+                    let key = name.into_inner();
+                    self.charge_insert(&key, fields.len())?;
+                    if key.contains('\0') {
+                        return Err(Error::Unsupported("NUL in TOML key"));
+                    }
+                    let value = self.toml_value(value.into_inner(), depth + 1)?;
+                    fields.insert(key.into_owned().into(), self.push(Thunk::Done(value)));
+                }
+                Head::Set(Rc::new(fields.into_iter().collect()))
+            }
+        })
+    }
+}

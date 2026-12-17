@@ -8,6 +8,7 @@ mod inspect;
 mod json;
 mod lists;
 mod sets;
+mod toml;
 mod validate;
 mod values;
 
