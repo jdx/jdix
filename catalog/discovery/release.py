@@ -1,0 +1,136 @@
+"""Read package hints and store paths from one official nixpkgs channel release."""
+
+from collections import defaultdict
+import hashlib
+import lzma
+import os
+import re
+import subprocess
+
+from catalog.discovery.capture import Capture, decode, digest
+from catalog.discovery.discover import HYDRA, STORE, SYSTEMS, require
+
+BASE = "https://releases.nixos.org/nixpkgs/"
+RELEASE = re.compile(r"nixpkgs-[0-9.]+pre[0-9]+\.[a-f0-9]{12}")
+TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.-]{0,127}")
+
+
+def commit_tree(commit, revision):
+    verification = commit["verification"]
+    require(
+        commit["sha"] == revision
+        and verification["verified"] is True
+        and verification["reason"] == "valid",
+        "unverified nixpkgs commit",
+    )
+    header, message = verification["payload"].split("\n\n", 1)
+    tree = commit["tree"]["sha"]
+    require(header.startswith(f"tree {tree}\n"), "wrong commit tree")
+    signature = verification["signature"]
+    for text in (signature, signature.rstrip("\n")):
+        body = (header + "\ngpgsig " + text.replace("\n", "\n ") + "\n\n" + message).encode()
+        if hashlib.sha1(f"commit {len(body)}\0".encode() + body).hexdigest() == revision:
+            return tree
+    raise ValueError("wrong nixpkgs commit identity")
+
+
+def release_inputs(root):
+    capture = Capture(root, required=True)
+    url = capture.records["release.html"]["url"]
+    name = url.removeprefix(BASE)
+    require(RELEASE.fullmatch(name), "unexpected release URL")
+    html = capture.get("release.html", BASE + name, 128 << 10).decode()
+    require(f"<title>nixpkgs-unstable release {name}</title>" in html, "wrong release title")
+    evaluations = re.findall(r"https://hydra\.nixos\.org/eval/([1-9][0-9]{0,10})'", html)
+    require(len(evaluations) == 1, "expected one channel evaluation")
+    eid = int(evaluations[0])
+    blobs = {}
+    for file, limit in (("git-revision", 40), ("packages.json.br", 32 << 20), ("store-paths.xz", 32 << 20)):
+        link = re.escape(f"href='/nixpkgs/{name}/{file}'>{file}</a>")
+        hashes = re.findall(link + r"[^\n]*?<tt>([0-9a-f]{64})</tt>", html)
+        require(len(hashes) == 1, f"missing release digest for {file}")
+        blobs[file] = capture.get(file, f"{url}/{file}", limit)
+        require(digest(blobs[file]) == hashes[0], f"bad release digest for {file}")
+    revision = blobs["git-revision"].decode("ascii")
+    require(
+        re.fullmatch("[0-9a-f]{40}", revision) and name.endswith("." + revision[:12]),
+        "wrong release revision",
+    )
+    evaluation = decode(capture.get(f"eval-{eid}", f"https://{HYDRA}/eval/{eid}", 4 << 20))
+    source = evaluation["jobsetevalinputs"]["nixpkgs"]
+    require(
+        type(evaluation["id"]) is int and evaluation["id"] == eid
+        and source["type"] == "git"
+        and source["uri"].lower() == "https://github.com/nixos/nixpkgs.git"
+        and source["revision"] == revision,
+        "evaluation does not match the release",
+    )
+    require(all(type(i) is int and i > 0 for i in evaluation["builds"]), "invalid evaluation build IDs")
+    commit = decode(capture.get(
+        "commit.json", "https://api.github.com/repos/NixOS/nixpkgs/git/commits/" + revision,
+        128 << 10,
+    ))
+    return (
+        dict(release=url, evaluation=eid, revision=revision, tree=commit_tree(commit, revision)),
+        set(evaluation["builds"]),
+        blobs,
+        capture.ledger,
+    )
+
+
+def packages(blob):
+    # Brotli is absent from the Python standard library. Run a fixed decoder.
+    raw = subprocess.check_output(
+        ["node", "-e", "process.stdout.write(require('node:zlib').brotliDecompressSync("
+         "require('node:fs').readFileSync(0),{maxOutputLength:536870912}))"],
+        input=blob, env={"PATH": os.environ.get("PATH", os.defpath)}, timeout=90,
+    )
+    document = decode(raw)
+    require(document["version"] == "2", "unsupported package metadata")
+    return document["packages"]
+
+
+def store_paths(blob):
+    decoder = lzma.LZMADecompressor(memlimit=128 << 20)
+    raw = decoder.decompress(blob, max_length=128 << 20)
+    require(decoder.eof and not decoder.unused_data, "invalid release store list")
+    paths = defaultdict(set)
+    for path in raw.decode("ascii").splitlines():
+        require(STORE.fullmatch(path), "invalid release store path")
+        paths[path.split("-", 1)[1]].add(path)
+    return paths
+
+
+def package_hint(attr, package, paths):
+    require(TOKEN.fullmatch(attr) and "." not in attr, "not_simple_top_level")
+    meta = package["meta"]
+    require(package["system"] == "x86_64-linux", "unexpected_system")
+    for key in ("broken", "insecure", "unfree", "unsupported"):
+        require(meta.get(key) is False, key + "_or_unknown")
+    require(meta.get("available") is True, "unavailable")
+    program = meta.get("mainProgram")
+    require(isinstance(program, str) and TOKEN.fullmatch(program), "no_simple_main_program")
+    version = package.get("version")
+    require(isinstance(version, str) and TOKEN.fullmatch(version), "no_simple_version")
+    output = package.get("outputName")
+    require(
+        output in ("out", "bin")
+        and output in package["outputs"]
+        and output in meta.get("outputsToInstall", []),
+        "review_output",
+    )
+    require(output == "bin" or "bin" not in package["outputs"], "review_bin")
+    name = package["name"]
+    require(name == package.get("pname", "") + "-" + version, "name_mismatch")
+    matches = paths.get(name if output == "out" else name + "-bin")
+    require(matches, "no_release_path")
+    systems = [s for s in sorted(SYSTEMS) if s in meta.get("platforms", []) and s not in meta.get("badPlatforms", [])]
+    require(systems, "no_target_platform")
+    homepage = meta.get("homepage")
+    position = meta.get("position")
+    return dict(
+        attr=attr, version=version, output=output, name=name, program=program,
+        systems=systems, paths=sorted(matches),
+        homepage=homepage if isinstance(homepage, str) and len(homepage) <= 2048 else None,
+        position=position if isinstance(position, str) and len(position) <= 512 else None,
+    )

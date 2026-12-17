@@ -12,6 +12,8 @@ from pathlib import Path
 
 MAX_NARINFO_BYTES = 64 * 1024
 MAX_REVIEW_BYTES = 16 * 1024 * 1024
+# Match check_bin in examples/check_platform.rs.
+CHECKER_PROGRAMS = {"miller": "mlr", "yq-go": "yq"}
 STORE_PATH = re.compile(
     r"/nix/store/([0123456789abcdfghijklmnpqrsvwxyz]{32})-[a-zA-Z0-9+._?=-]{1,211}"
 )
@@ -101,6 +103,7 @@ def candidates(tree, manifest_sha256, system):
                 or attr != pin["attr"]
                 or system != row["system"]
                 or system != pin["system"]
+                or not isinstance(pin.get("tool"), str)
                 or "flake" not in pin
                 or name != f"shards/{system}/{sha(attr.encode())[:2]}.json"
             ):
@@ -114,7 +117,10 @@ def candidates(tree, manifest_sha256, system):
                 digest(obj["sha256"])
                 if not set(obj["references"]) <= closure.keys():
                     raise ValueError("missing reference")
-            yield dict(resolution=pin, program=row["program"], closure=closure)
+            tool = pin["tool"]
+            program = CHECKER_PROGRAMS.get(tool, tool)
+            if row["program"] == program:
+                yield dict(resolution=pin, program=program, closure=closure)
 
 
 def passes(receipts, now):
