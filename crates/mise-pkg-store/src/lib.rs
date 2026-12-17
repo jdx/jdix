@@ -83,6 +83,26 @@ pub struct Client {
     key: VerifyingKey,
 }
 
+/// One binary cache transport paired with its independently trusted signing key.
+/// The transport receives relative keys for this cache's origin.
+pub struct CacheSource<'a, R> {
+    client: &'a Client,
+    fetch: &'a mut dyn FnMut(&str) -> io::Result<R>,
+}
+
+impl<'a, R> CacheSource<'a, R> {
+    pub fn new(client: &'a Client, fetch: &'a mut dyn FnMut(&str) -> io::Result<R>) -> Self {
+        Self { client, fetch }
+    }
+}
+
+/// A verified narinfo and the index of its source in the caller's cache list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedObject {
+    pub object: Object,
+    pub cache_index: usize,
+}
+
 impl Default for Client {
     fn default() -> Self {
         Self::new("cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=")
@@ -108,52 +128,120 @@ impl Client {
         roots: &[&str],
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Object>, Error> {
-        const MAX_INFO: u64 = 64 * 1024;
-        const MAX_PATHS: usize = 4096;
-        let mut pending = VecDeque::new();
-        let mut seen = HashSet::new();
-        for &root in roots {
-            metadata::path_hash(root).ok_or(Error::InvalidPath)?;
-            if seen.insert(root.to_owned()) {
+        Ok(require_root(
+            roots.first().copied().unwrap_or_default(),
+            resolve_caches(roots, &mut [CacheSource::new(self, &mut fetch)])?,
+        )?
+        .into_iter()
+        .map(|record| record.object)
+        .collect())
+    }
+
+    /// Resolve the closure using the supplied caches in order for each path.
+    /// A transport may return [io::ErrorKind::NotFound] for a definite miss.
+    /// Only that error when opening narinfo permits trying another cache.
+    /// Each cache's own key authenticates its narinfo. The closure limits
+    /// described in [Self::resolve] are shared across the caches.
+    pub fn resolve_from_caches<R: Read>(
+        root: &str,
+        caches: &mut [CacheSource<'_, R>],
+    ) -> Result<Vec<CachedObject>, Error> {
+        require_root(root, resolve_caches(&[root], caches)?)
+    }
+}
+
+fn resolve_caches<R: Read>(
+    roots: &[&str],
+    caches: &mut [CacheSource<'_, R>],
+) -> Result<Option<Vec<CachedObject>>, Error> {
+    const MAX_INFO: u64 = 64 * 1024;
+    const MAX_PATHS: usize = 4096;
+    let mut pending = VecDeque::new();
+    let mut seen = HashSet::new();
+    for &root in roots {
+        metadata::path_hash(root).ok_or(Error::InvalidPath)?;
+        if seen.insert(root.to_owned()) {
+            if seen.len() > MAX_PATHS {
+                return Err(Error::Limit);
+            }
+            pending.push_back(root.to_owned());
+        }
+    }
+    let mut objects = Vec::new();
+    let mut metadata_size = 0;
+    let mut file_size = 0;
+    let mut nar_size = 0;
+    while let Some(path) = pending.pop_front() {
+        let hash = metadata::path_hash(&path).ok_or(Error::InvalidPath)?;
+        let key = format!("{hash}.narinfo");
+        let Some((cache, response)) =
+            open_narinfo(&key, caches).map_err(|source| Error::Fetch {
+                key: key.clone(),
+                source,
+            })?
+        else {
+            return if roots == [path.as_str()] {
+                Ok(None)
+            } else {
+                Err(missing_narinfo(key))
+            };
+        };
+        let mut text = String::new();
+        response
+            .take(MAX_INFO + 1)
+            .read_to_string(&mut text)
+            .map_err(|source| Error::Fetch { key, source })?;
+        metadata_size += text.len();
+        if text.len() as u64 > MAX_INFO || metadata_size > 16 << 20 {
+            return Err(Error::Limit);
+        }
+        let object = caches[cache]
+            .client
+            .parse(&path, &text)
+            .map_err(|reason| Error::Metadata { path, reason })?;
+        file_size += object.file_size;
+        nar_size += object.nar_size;
+        if file_size > 16_u64 << 30 || nar_size > 16_u64 << 30 {
+            return Err(Error::Limit);
+        }
+        for reference in &object.references {
+            if seen.insert(reference.clone()) {
                 if seen.len() > MAX_PATHS {
                     return Err(Error::Limit);
                 }
-                pending.push_back(root.to_owned());
+                pending.push_back(reference.clone());
             }
         }
-        let mut objects = Vec::new();
-        let mut metadata_size = 0;
-        let mut file_size = 0;
-        let mut nar_size = 0;
-        while let Some(path) = pending.pop_front() {
-            let hash = metadata::path_hash(&path).ok_or(Error::InvalidPath)?;
-            let key = format!("{hash}.narinfo");
-            let mut text = String::new();
-            fetch(&key)
-                .and_then(|r| r.take(MAX_INFO + 1).read_to_string(&mut text))
-                .map_err(|source| Error::Fetch { key, source })?;
-            metadata_size += text.len();
-            if text.len() as u64 > MAX_INFO || metadata_size > 16 << 20 {
-                return Err(Error::Limit);
-            }
-            let object = self
-                .parse(&path, &text)
-                .map_err(|reason| Error::Metadata { path, reason })?;
-            file_size += object.file_size;
-            nar_size += object.nar_size;
-            if file_size > 16_u64 << 30 || nar_size > 16_u64 << 30 {
-                return Err(Error::Limit);
-            }
-            for reference in &object.references {
-                if seen.insert(reference.clone()) {
-                    if seen.len() > MAX_PATHS {
-                        return Err(Error::Limit);
-                    }
-                    pending.push_back(reference.clone());
-                }
-            }
-            objects.push(object);
-        }
-        Ok(objects)
+        objects.push(CachedObject {
+            object,
+            cache_index: cache,
+        });
     }
+    Ok(Some(objects))
+}
+
+fn open_narinfo<R>(key: &str, caches: &mut [CacheSource<'_, R>]) -> io::Result<Option<(usize, R)>> {
+    for (index, cache) in caches.iter_mut().enumerate() {
+        match (cache.fetch)(key) {
+            Ok(response) => return Ok(Some((index, response))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn missing_narinfo(key: String) -> Error {
+    Error::Fetch {
+        key,
+        source: io::ErrorKind::NotFound.into(),
+    }
+}
+
+fn require_root<T>(root: &str, result: Option<T>) -> Result<T, Error> {
+    if let Some(result) = result {
+        return Ok(result);
+    }
+    let hash = metadata::path_hash(root).ok_or(Error::InvalidPath)?;
+    Err(missing_narinfo(format!("{hash}.narinfo")))
 }
