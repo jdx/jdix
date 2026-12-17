@@ -98,11 +98,29 @@ impl Client {
     pub fn resolve<R: Read>(
         &self,
         root: &str,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Vec<Object>, Error> {
+        self.resolve_roots(&[root], fetch)
+    }
+
+    fn resolve_roots<R: Read>(
+        &self,
+        roots: &[&str],
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Object>, Error> {
         const MAX_INFO: u64 = 64 * 1024;
-        let mut pending = VecDeque::from([root.to_owned()]);
-        let mut seen = HashSet::from([root.to_owned()]);
+        const MAX_PATHS: usize = 4096;
+        let mut pending = VecDeque::new();
+        let mut seen = HashSet::new();
+        for &root in roots {
+            metadata::path_hash(root).ok_or(Error::InvalidPath)?;
+            if seen.insert(root.to_owned()) {
+                if seen.len() > MAX_PATHS {
+                    return Err(Error::Limit);
+                }
+                pending.push_back(root.to_owned());
+            }
+        }
         let mut objects = Vec::new();
         let mut metadata_size = 0;
         let mut file_size = 0;
@@ -128,7 +146,7 @@ impl Client {
             }
             for reference in &object.references {
                 if seen.insert(reference.clone()) {
-                    if seen.len() > 4096 {
+                    if seen.len() > MAX_PATHS {
                         return Err(Error::Limit);
                     }
                     pending.push_back(reference.clone());

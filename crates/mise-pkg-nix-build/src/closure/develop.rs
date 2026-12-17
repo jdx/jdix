@@ -1,4 +1,4 @@
-use super::{Cache, Derivations, STORE, Transport, private_dir};
+use super::{Cache, Derivations, STORE, Transport, base, object_name, private_dir};
 use crate::{BuildError, LocalObject};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -13,7 +13,9 @@ use std::path::Path;
 /// verbatim store objects. The requested dependency outputs, sandbox shell and
 /// their runtime closures must be available in the signed cache. Neither the
 /// shell derivation's own output nor the build inputs of cached dependencies
-/// are requested. A missing input fails planning without trying a local build.
+/// are requested. All signed inputs share one verification pass and the
+/// aggregate limits of [Client::resolve]. A missing input fails planning
+/// without trying a local build.
 ///
 /// As in [super::ClosurePlan::with_sources], `sources` maps original source
 /// store paths to complete, uncompressed NARs. Only direct source edges may
@@ -53,15 +55,16 @@ pub fn dev_shell_inputs<R: Read>(
         transport: Transport::new(fetch),
         objects: BTreeMap::new(),
     };
+    // No speculative probes. The store bounds the whole union before
+    // issuing requests and validates each narinfo before reading the next.
+    let mut roots = BTreeMap::new();
     for (drv, outputs) in &edges.drvs {
         for output in outputs {
             let path = graph.output(drv, output)?;
-            if !cache.probe(path)? {
-                return Err(Unsupported(format!(
-                    "development shell input {drv}:{output} ({path}) is not in the binary cache"
-                )));
-            }
-            cache.install(path)?;
+            roots.insert(
+                path.to_owned(),
+                format!("development shell input {drv}:{output} ({path})"),
+            );
         }
     }
     let mut local = BTreeSet::new();
@@ -70,8 +73,29 @@ pub fn dev_shell_inputs<R: Read>(
         if !closure.sources.contains(&path) {
             return Err(Invalid(format!("undeclared shell source {path}")));
         }
-        cache.source(&path, root, sources, &mut local)?;
+        if sources.contains_key(&path) {
+            local.insert(path);
+        } else {
+            roots.insert(path.clone(), format!("source {path} of {root}"));
+        }
     }
-    cache.finish_inputs(&shell, local, sources)?;
+    let shell_object = format!("{STORE}{}", object_name(&shell)?);
+    roots
+        .entry(shell_object)
+        .or_insert_with(|| format!("sandbox /bin/sh: {shell}"));
+    let paths: Vec<_> = roots.keys().map(String::as_str).collect();
+    cache.install_many(&paths).map_err(|error| {
+        // Keep diagnostics for direct misses. Transport distinguishes a
+        // missing key from a NotFound error while reading the response body.
+        if let BuildError::Cache(mise_pkg_store::Error::Fetch { key, source }) = &error
+            && source.kind() == io::ErrorKind::NotFound
+            && let Some(hash) = key.strip_suffix(".narinfo")
+            && let Some((_, input)) = roots.iter().find(|(path, _)| base(path).starts_with(hash))
+        {
+            return Unsupported(format!("{input} is not in the binary cache"));
+        }
+        error
+    })?;
+    cache.install_sources(local, sources)?;
     Ok(cache.objects.into_values().collect())
 }

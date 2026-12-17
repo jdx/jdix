@@ -598,3 +598,52 @@ fn local_file_rejects_symlink_store_and_preexisting_symlink_root() {
     assert_eq!(install_source(&store, &path, &bytes).unwrap().path, file);
     assert_eq!(fs::read(file).unwrap(), b"data");
 }
+
+#[test]
+fn verbatim_roots_share_one_traversal_even_with_a_cycle() {
+    const OTHER: &str = "/nix/store/11111111111111111111111111111111-other";
+    const SHARED: &str = "/nix/store/22222222222222222222222222222222-shared";
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("bin", "bin");
+    let first = Cache::signed(ROOT, SHARED, &bytes, &bytes);
+    let other = Cache::signed(OTHER, SHARED, &bytes, &bytes);
+    let shared = Cache::signed(SHARED, ROOT, &bytes, &bytes);
+    let mut requests = HashSet::new();
+    let installed = first
+        .client
+        .install_verbatim_many(&[OTHER, ROOT, OTHER], &store, |key| {
+            if key.starts_with("nar/") {
+                return Ok(first.file.as_slice());
+            }
+            assert!(requests.insert(key.to_owned()), "duplicate lookup {key}");
+            Ok(match key.as_bytes()[0] {
+                b'0' => first.info.as_bytes(),
+                b'1' => other.info.as_bytes(),
+                b'2' => shared.info.as_bytes(),
+                _ => panic!("unexpected key {key}"),
+            })
+        })
+        .unwrap();
+    assert_eq!(requests.len(), 3);
+    let paths: Vec<_> = installed
+        .iter()
+        .map(|entry| {
+            assert_eq!(fs::read(entry.path.join("bin")).unwrap(), b"data");
+            entry.object.store_path.as_str()
+        })
+        .collect();
+    assert_eq!(paths, [OTHER, ROOT, SHARED]);
+}
+
+#[test]
+fn verbatim_roots_share_the_path_limit_before_fetching() {
+    let roots: Vec<_> = (0..4097).map(|n| format!("{ROOT}-{n}")).collect();
+    let paths: Vec<_> = roots.iter().map(String::as_str).collect();
+    let temp = tempfile::tempdir().unwrap();
+    let result =
+        Client::default().install_verbatim_many(&paths, temp.path(), |_| -> io::Result<&[u8]> {
+            panic!("excessive roots should fail before fetching")
+        });
+    assert!(matches!(result, Err(Error::Limit)));
+}
