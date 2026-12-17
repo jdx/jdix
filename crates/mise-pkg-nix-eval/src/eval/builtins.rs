@@ -8,6 +8,8 @@ pub(super) enum Primitive {
     FromJson,
     FromToml,
     SplitVersion,
+    CompareVersions(Option<Id>),
+    Abort,
     Floor,
     Ceil,
     IntersectAttrs(Option<Id>),
@@ -63,6 +65,22 @@ impl<'a> Eval<'a> {
             Primitive::FromJson => self.decode_json(arg, depth),
             Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
+            Primitive::CompareVersions(None) => {
+                Ok(Head::Primitive(Primitive::CompareVersions(Some(arg))))
+            }
+            Primitive::CompareVersions(Some(left)) => self.compare_versions(left, arg, depth),
+            Primitive::Abort => {
+                let value = self.force(arg, depth)?;
+                let mut message = String::new();
+                self.stringify(
+                    value,
+                    &mut message,
+                    &mut Vec::new(),
+                    depth + 1,
+                    Coercion::StringOnly,
+                )?;
+                Err(Error::Abort(message))
+            }
             Primitive::Floor | Primitive::Ceil => {
                 let rounded = match self.force(arg, depth)? {
                     // Nix 2.36 rejects integers that would lose precision in
@@ -254,7 +272,7 @@ impl<'a> Eval<'a> {
             Head::Null | Head::Bool(_) | Head::Int(_) | Head::Float(_) | Head::List(_)
                 if mode == Coercion::StringOnly =>
             {
-                return Err(Error::Type("string element in concatStringsSep"));
+                return Err(Error::Type("string or string-coercible set"));
             }
             Head::Null | Head::Bool(false) => {}
             Head::Bool(true) => output.push('1'),
