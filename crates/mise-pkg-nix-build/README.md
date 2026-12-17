@@ -29,7 +29,17 @@ Each full archive must match its node's `narHash`, including files outside the s
 
 Call `sources.check_declarations(&root, root_sha256)?` to authenticate the separate root bundle and check every flake's declarations against the original lock edges, including unused children and exact follows paths. Obtain `root_sha256` independently using `LockedFlakeBundle::digest` on trusted sources. This step parses the entrypoints without evaluating outputs or resolving imports.
 
-The root and all selected directories together must fit 128 files and 1 MiB of UTF-8 text. Paths use the evaluator's relative path syntax and a 512-byte limit. Checks reject symlinks in the selected trees and any `flake = false` input. Unlike Nix, a selected `dir` bounds the entire input view, even if a parent file has the same archive pin. Existing build planners still require self-contained flakes.
+The root and all selected directories together must fit 128 files and 1 MiB of UTF-8 text. Paths use the evaluator's relative path syntax and a 512-byte limit. Checks reject symlinks in the selected trees and any `flake = false` input. Unlike Nix, a selected `dir` bounds the entire input view, even if a parent file has the same archive pin. The executable `BuildPlan` constructors for locked flakes still require self-contained sources.
+
+### Plan a package from verified inputs
+
+```rust
+let plan = sources.plan_package(&root, root_sha256, "x86_64-linux", "default")?;
+```
+
+Planning includes the declaration check. No separate call is needed. If the root and library each provide a `name.nix`, a function imported from the library reads its own file even when called by the root. A missing file cannot fall back to the root or the host.
+
+The returned `mise_pkg_nix_eval::PackagePlan` contains untrusted name, system, builder and argument values. It authorizes no execution. The planner makes no network requests and runs no builders.
 
 ## Build a self-contained locked flake on Linux
 

@@ -5,8 +5,8 @@
 //! and [BuildPlan::from_locked_flake_bundle] evaluate pinned inputs in memory.
 //! These constructors and [BuildPlan::from_runtime] require Linux Bubblewrap.
 //! [BuildPlan::from_json] relies on caller-provided isolation.
-//! [FlakeSources] verifies external input archives separately. They cannot be
-//! passed to a build plan.
+//! [FlakeSources::plan_package] inspects a package from pinned input archives
+//! offline. Its result cannot be passed to a [BuildPlan].
 //! Only execute trusted code. The caller owns resource limits.
 //!
 //! [BuildGraph] schedules a v4 graph directly on Linux. Supply staged inputs from

@@ -184,4 +184,90 @@ fn checks_unused_children_and_original_follows_paths() {
     lock["nodes"]["last"]["locked"]["repo"] = json!("other");
     lock["nodes"]["last"]["original"]["repo"] = json!("other");
     assert!(check(&lock).is_err());
+
+    // Planning must also reject the stale child before forcing the throwing root.
+    let raw = lock.to_string();
+    let sources = FlakeSources::verify(&raw, digest(&raw), &archives).unwrap();
+    let err = sources
+        .plan_package(&root, pin, "x86_64-linux", "default")
+        .unwrap_err();
+    assert!(err.to_string().contains(r#"flake node "child""#), "{err}");
+}
+
+fn package_root() -> Files {
+    let mut files = root();
+    let package = r#"inputs: {
+        packages.x86_64-linux.default = builtins.derivation {
+            name = "multisource-probe";
+            system = "x86_64-linux";
+            builder = "/never/run/this";
+            args = [ (import ./name.nix) (inputs.alias.read "via") ];
+        };
+    }"#;
+    files.insert(
+        "flake.nix".into(),
+        ROOT.replace(r#"args: throw "must stay lazy""#, package),
+    );
+    files
+}
+
+#[test]
+fn plans_from_pinned_sources_and_keeps_the_child_closure_in_its_own_tree() {
+    let nar = archive(&library());
+    let lock = lock(PIN).to_string();
+    let sources = bind(&lock, &nar);
+    let mut root = package_root();
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    let plan = sources
+        .plan_package(&root, pin, "x86_64-linux", "default")
+        .unwrap();
+    assert_eq!(plan.args, ["root", "via-library"]);
+    assert_eq!(plan.name, "multisource-probe");
+    assert_eq!(plan.system, "x86_64-linux");
+    assert_eq!(plan.builder, "/never/run/this");
+    root.insert("name.nix".into(), r#""changed""#.into());
+    assert!(
+        sources
+            .plan_package(&root, pin, "x86_64-linux", "default")
+            .is_err()
+    );
+    let wrong = root["flake.nix"].replace("team/lib", "team/other");
+    root.insert("flake.nix".into(), wrong);
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    assert!(
+        sources
+            .plan_package(&root, pin, "x86_64-linux", "default")
+            .is_err()
+    );
+}
+
+#[test]
+fn missing_imports_cannot_reach_the_root_or_the_parent_of_a_selected_directory() {
+    let mut missing = library();
+    missing.remove(1);
+    let mut parent = library();
+    parent[2].1 = file(br#"prefix: prefix + "-" + (import ../name.nix)"#);
+    let root = package_root();
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    for (files, hash, reason) in [
+        (
+            missing,
+            "sha256-pz0105PL3lE7Zj+9IYla6uHWcTkFNWaBlJ1WvAidA4g=",
+            "missing source file",
+        ),
+        (
+            parent,
+            "sha256-YddrRvFu+VAZqStXF5WZCXPLK2sonBe6UDQKU228m3E=",
+            "invalid virtual source path",
+        ),
+    ] {
+        let nar = archive(&files);
+        let lock = lock(hash).to_string();
+        let sources = bind(&lock, &nar);
+        sources.check_declarations(&root, pin).unwrap();
+        let err = sources
+            .plan_package(&root, pin, "x86_64-linux", "default")
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
 }
