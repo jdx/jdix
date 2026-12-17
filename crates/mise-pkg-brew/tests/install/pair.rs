@@ -138,6 +138,64 @@ fn record() -> Value {
 }
 
 #[test]
+fn locks_and_replays_only_a_linked_pair_with_the_exact_runtime_dependency() {
+    use mise_pkg_brew::{Index, PinnedManifest};
+    use mise_pkg_core::Availability;
+    let dep = dependency();
+    let mut app = Fixture::new(
+        "app",
+        "app.h",
+        &shared_library("libapp.so.1", "libdep.so.1"),
+        record(),
+    );
+    let index = |app: &Bottle| {
+        let entries = [formula(&dep.bottle), formula(app)];
+        Index::from_reader(serde_json::to_vec(&entries).unwrap().as_slice()).unwrap()
+    };
+    let requests = [request("app")];
+    let linked = index(&app.bottle);
+    let manifest = |b: &Bottle| {
+        let fixture = if b.name == "dep" { &dep } else { &app };
+        Ok(PinnedManifest {
+            sha256: &fixture.pin,
+            bytes: &fixture.index,
+        })
+    };
+    let Availability::Available(lock) = linked
+        .lock_linux_x86_64(&requests, (2, 39), manifest)
+        .unwrap()
+    else {
+        panic!("expected a linked plan");
+    };
+    let replay = lock
+        .verify_linux_x86_64(&linked, &requests, (2, 39), manifest)
+        .unwrap();
+    assert_eq!((&replay[0], &replay[1]), (&dep.bottle, &app.bottle));
+    app.edit_tab(|tab| tab["runtime_dependencies"][0]["version"] = "1.5".into());
+    assert!(
+        linked
+            .lock_linux_x86_64(&requests, (2, 39), |b| {
+                let fixture = if b.name == "dep" { &dep } else { &app };
+                Ok(PinnedManifest {
+                    sha256: &fixture.pin,
+                    bytes: &fixture.index,
+                })
+            })
+            .is_err()
+    );
+    app.bottle.dependencies.clear();
+    let unrelated = index(&app.bottle);
+    assert!(matches!(
+        unrelated
+            .lock_linux_x86_64(&[request("app"), request("dep")], (2, 39), |_| panic!(
+                "unexpected lookup"
+            ))
+            .unwrap(),
+        Availability::Unsupported(_)
+    ));
+}
+
+#[test]
 fn publishes_both_libraries_once_with_scoped_compiler_arguments() {
     let dir = tempdir().unwrap();
     let prefix = secure_prefix(dir.path());

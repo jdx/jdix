@@ -524,3 +524,138 @@ fn retry_recovers_unreadable_payload_directories_without_following_links() {
 
 #[path = "install/pair.rs"]
 mod pair;
+
+fn formula(bottle: &Bottle) -> serde_json::Value {
+    serde_json::json!({
+        "name": bottle.name,
+        "versions": {"stable": bottle.version},
+        "revision": bottle.revision,
+        "disabled": false,
+        "post_install_defined": false,
+        "dependencies": bottle.dependencies,
+        "uses_from_macos": [],
+        "aliases": [],
+        "bottle": {"stable": {
+            "rebuild": bottle.rebuild,
+            "files": {(TAG): {
+                "cellar": match bottle.cellar {
+                    Cellar::Any => ":any",
+                    Cellar::AnySkipRelocation => ":any_skip_relocation",
+                },
+                "url": bottle.url,
+                "sha256": bottle.sha256
+            }}
+        }}
+    })
+}
+
+fn request(name: &str) -> mise_pkg_core::PackageRequest {
+    mise_pkg_core::PackageRequest {
+        name: name.into(),
+        version: "*".into(),
+        outputs: vec![],
+    }
+}
+
+#[test]
+fn replays_metadata_before_install_and_rejects_drift() {
+    use mise_pkg_brew::{GroupLock, Index, PinnedManifest};
+    use mise_pkg_core::Availability;
+
+    let archive = archive("libz.a");
+    let expected = bottle(&archive);
+    let bytes = manifest(&archive, &[], "2.39");
+    let digest = sha256(&bytes);
+    let pinned = |_: &Bottle| {
+        Ok(PinnedManifest {
+            sha256: &digest,
+            bytes: &bytes,
+        })
+    };
+    let requests = [request("zlib")];
+    let index = Index::from_reader(
+        serde_json::to_vec(&[formula(&expected)])
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    let Availability::Available(lock) =
+        index.lock_linux_x86_64(&requests, (2, 39), pinned).unwrap()
+    else {
+        panic!("expected a metadata lock")
+    };
+    let json = serde_json::to_string(&lock).unwrap();
+    assert!(!json.contains("https://"));
+    let lock: GroupLock = serde_json::from_str(&json).unwrap();
+    let verify = |lock: &GroupLock| lock.verify_linux_x86_64(&index, &requests, (2, 39), pinned);
+    let plan = verify(&lock).unwrap();
+    assert_eq!(plan, [expected]);
+    let dir = tempdir().unwrap();
+    plan[0]
+        .install_linux_x86_64(
+            &lock.bottles[0].manifest_sha256,
+            &bytes,
+            &archive,
+            (2, 39),
+            &secure_prefix(dir.path()),
+        )
+        .unwrap();
+
+    for key in ["name", "version", "sha256", "manifest_sha256"] {
+        let mut changed = serde_json::to_value(&lock).unwrap();
+        changed["bottles"][0][key] = "b".repeat(64).into();
+        assert!(
+            verify(&serde_json::from_value(changed).unwrap()).is_err(),
+            "{key}"
+        );
+    }
+    assert!(
+        lock.verify_linux_x86_64(&index, &requests, (2, 38), pinned)
+            .is_err()
+    );
+    let mut changed = requests.clone();
+    changed[0].version = "1.5".into();
+    assert!(
+        lock.verify_linux_x86_64(&index, &changed, (2, 39), pinned)
+            .is_err()
+    );
+    assert!(
+        lock.verify_linux_x86_64(&index, &requests, (2, 39), |_| Err(io::Error::other(
+            "unavailable"
+        )))
+        .is_err()
+    );
+}
+
+#[test]
+fn metadata_lock_requires_a_trusted_manifest_and_bounded_archive() {
+    use mise_pkg_brew::{Index, PinnedManifest};
+    let payload = b"no archive required";
+    let bottle = bottle(payload);
+    let bytes = manifest(payload, &[], "2.39");
+    let index =
+        Index::from_reader(serde_json::to_vec(&[formula(&bottle)]).unwrap().as_slice()).unwrap();
+    let lock = |sha256: &str, bytes: &[u8]| {
+        index.lock_linux_x86_64(&[request("zlib")], (2, 39), |_| {
+            Ok(PinnedManifest { sha256, bytes })
+        })
+    };
+    assert!(lock(&"0".repeat(64), &bytes).is_err());
+    assert!(lock(&sha256(&bytes), &bytes).is_ok());
+    let mut invalid = formula(&bottle);
+    invalid["versions"]["stable"] = "../other".into();
+    let invalid = Index::from_reader(serde_json::to_vec(&[invalid]).unwrap().as_slice()).unwrap();
+    assert!(
+        invalid
+            .lock_linux_x86_64(&[request("zlib")], (2, 39), |_| panic!(
+                "unsafe version in lookup"
+            ))
+            .is_err()
+    );
+    for size in ["0", "67108865"] {
+        let mut bad: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        bad["manifests"][0]["annotations"]["sh.brew.bottle.size"] = size.into();
+        let bad = serde_json::to_vec(&bad).unwrap();
+        assert!(lock(&sha256(&bad), &bad).is_err());
+    }
+}
