@@ -121,8 +121,12 @@ impl CachedProgram {
     ///
     /// The returned child is the Bubblewrap monitor in its own process group.
     /// This keeps a terminal interrupt from killing the monitor before the
-    /// caller can signal the program in its separate sandbox session. Killing
-    /// the monitor tears down the sandbox without a cleanup opportunity.
+    /// caller can signal the program in its separate sandbox session.
+    ///
+    /// Callers that need graceful shutdown must supply their own way to
+    /// identify the program, detect readiness and request shutdown. Spawning
+    /// only confirms launch of the monitor. Killing it tears down the sandbox
+    /// without a cleanup opportunity.
     pub fn spawn_trusted(&self, args: &[impl AsRef<OsStr>]) -> Result<Child, BuildError> {
         self.command(args)?
             .process_group(0)
