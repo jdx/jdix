@@ -3,7 +3,8 @@ min_version = "2026.12.0"
 [tools]
 bats = "1.14.0"
 cargo-deny = { version = "latest", lazy = true }
-"github:rust-fuzz/cargo-fuzz" = { version = "0.13.2", lazy = true }
+# Built from crates.io: the GitHub releases have no arm64 builds.
+"cargo:cargo-fuzz" = { version = "0.13.2", lazy = true, lazy_bins = ["cargo-fuzz"] }
 communique = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 jactionlint = "latest"
@@ -44,13 +45,13 @@ run = "cargo test --workspace --all-features --locked --release fuzz_"
 
 [tasks."fuzz:run"]
 description = "Run one cargo-fuzz target with libFuzzer on nightly Rust"
-tools = { "github:rust-fuzz/cargo-fuzz" = "0.13.2" }
+tools = { "cargo:cargo-fuzz" = "0.13.2" }
 usage = '''
 arg "<target>" help="A [[bin]] name from fuzz/Cargo.toml, such as source_nar"
 flag "--seconds <seconds>" default="60" help="Stop after this many seconds"
 '''
 # fuzz/corpus collects new inputs locally. fuzz/seeds holds the checked-in starts.
-# Pass the host triple: the musl cargo-fuzz release otherwise targets musl.
+# Pass the host triple, so a musl-built cargo-fuzz never picks musl.
 run = """
 set -euo pipefail
 host=$(rustc +nightly -vV | sed -n 's/^host: //p')

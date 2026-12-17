@@ -28,8 +28,12 @@ jobs:
           cache: false
         env:
           MISE_LOCKED: "1"
+      # The task audits the root and fuzz/ workspaces. Install nothing else.
       - timeout-minutes: 10
-        run: mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings advisories
+        env:
+          MISE_TASK_RUN_AUTO_INSTALL: "0"
+          MISE_EXEC_AUTO_INSTALL: "0"
+        run: mise run advisories
 
   notify:
     needs: advisories
