@@ -328,7 +328,9 @@ impl CompatibilityTarget {
     /// equality computes logical paths for ordinary input-addressed recipes
     /// and single fixed SHA-256 outputs.
     /// This includes named dependencies and structured attributes containing
-    /// integers, strings, booleans, nulls, sets and lists. Deep derivation
+    /// integers, strings, booleans, nulls, sets and lists. Structured metadata
+    /// may include user keys starting with `__`. Builder restrictions still
+    /// apply separately when planning local builds. Deep derivation
     /// dependencies are unsupported. Derivations and string
     /// interpolation use a path's copied store identity. Explicit `toString`
     /// keeps the original source path. Neither operation accesses the host
