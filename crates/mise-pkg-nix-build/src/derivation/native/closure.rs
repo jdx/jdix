@@ -1,16 +1,17 @@
-use super::super::{Inputs, STORE};
+use super::super::{Inputs, STORE, fixed::Fixed};
 use crate::{BuildError, Input, RelocatedBuildGraph, StagedInput};
 use BuildError::Invalid;
 use mise_pkg_nix_eval::verified::{ClosureDerivation, FlakeClosure};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 impl RelocatedBuildGraph {
     /// Build a graph from the result of [crate::FetchedSources::closure].
     /// Supply the pre-relocated sources and dependency outputs
-    /// already staged in the private store. A staged output cuts off its build
-    /// dependencies. The package itself must be built locally.
+    /// already staged in the private store, including any required fixed
+    /// outputs. A staged output cuts off its build dependencies. The package
+    /// itself must be built locally.
     ///
     /// No cache probes, installation or `/bin/sh` mounts are performed.
     /// The builder must be a declared input and work at relocated paths.
@@ -29,10 +30,23 @@ impl RelocatedBuildGraph {
             .drv_path
             .strip_prefix(STORE)
             .ok_or_else(|| Invalid("expected a full package derivation path".into()))?;
-        let leaves: BTreeMap<_, _> = staged
-            .iter()
-            .map(|item| (&item.input, item.store_name.as_str()))
-            .collect();
+        let mut leaves = BTreeSet::new();
+        for item in staged {
+            match &item.input {
+                Input::Source(src) => {
+                    if !closure.sources.contains(&format!("{STORE}{src}")) {
+                        return Err(Invalid(format!("undeclared source {src}")));
+                    }
+                }
+                Input::Output { drv, output: key } => {
+                    let producer = lookup(closure, drv)?;
+                    if output(producer, drv, key)? != item.store_name {
+                        return Err(Invalid(format!("wrong staged output for {drv}:{key}")));
+                    }
+                }
+            }
+            leaves.insert(&item.input);
+        }
         let mut local = BTreeMap::new();
         let mut pending = vec![root.to_owned()];
         while let Some(name) = pending.pop() {
@@ -45,26 +59,17 @@ impl RelocatedBuildGraph {
                     "expected one output for {name}"
                 )));
             }
-            output(drv, "out")?;
+            if drv.json["outputs"]["out"].get("hash").is_some() {
+                return Err(BuildError::Unsupported(format!(
+                    "fixed output {name} must be staged"
+                )));
+            }
+            output(drv, &name, "out")?;
             for edge in Inputs::deserialize(&drv.json["inputs"])?.required()? {
-                match &edge {
-                    Input::Source(src) => {
-                        if !closure.sources.contains(&format!("{STORE}{src}")) {
-                            return Err(Invalid(format!("undeclared source {src}")));
-                        }
-                    }
-                    Input::Output { drv, output: key } => {
-                        let expected = output(lookup(closure, drv)?, key)?;
-                        if let Some(&staged) = leaves.get(&edge) {
-                            if staged != expected {
-                                return Err(Invalid(format!(
-                                    "wrong staged output for {drv}:{key}"
-                                )));
-                            }
-                        } else {
-                            pending.push(drv.clone());
-                        }
-                    }
+                if !leaves.contains(&edge)
+                    && let Input::Output { drv, .. } = edge
+                {
+                    pending.push(drv);
                 }
             }
             local.insert(name, &drv.json);
@@ -86,16 +91,26 @@ fn lookup<'a>(closure: &'a FlakeClosure, name: &str) -> Result<&'a ClosureDeriva
         .ok_or_else(|| Invalid(format!("missing derivation {name}")))
 }
 
-// ClosureDerivation exposes both full output paths and the bare names in
-// the v4 document. Check agreement even for leaves the graph won't parse.
-fn output<'a>(drv: &'a ClosureDerivation, key: &str) -> Result<&'a str, BuildError> {
+// Check the full path against the v4 document even for staged producers.
+// Fixed outputs encode the method and hash instead of a bare store name.
+fn output<'a>(drv: &'a ClosureDerivation, name: &str, key: &str) -> Result<&'a str, BuildError> {
     let path = drv
         .outputs
         .get(key)
         .and_then(|p| p.strip_prefix(STORE))
         .ok_or_else(|| Invalid(format!("missing output path for {key}")))?;
-    if drv.json["outputs"][key]["path"].as_str() != Some(path) {
-        return Err(Invalid(format!("inconsistent output path for {key}")));
+    let declared = &drv.json["outputs"][key];
+    let matches = if declared.get("hash").is_some() {
+        key == "out"
+            && drv.outputs.len() == 1
+            && Fixed::parse(name, &serde_json::to_string(&drv.json)?)?.out == path
+    } else {
+        declared["path"].as_str() == Some(path)
+    };
+    if !matches {
+        return Err(Invalid(format!(
+            "inconsistent output path for {name}:{key}"
+        )));
     }
     Ok(path)
 }

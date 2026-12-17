@@ -26,24 +26,27 @@ const FLAKE: &str = r#"{
     };
 }"#;
 
-fn fixture(store: &Path, shell: &[u8]) -> (FlakeClosure, [StagedInput; 2]) {
+fn evaluate(flake: &str) -> FlakeClosure {
     let system = host_system();
     let lock = r#"{"version":7,"root":"root","nodes":{"root":{}}}"#;
     let nar = nar_from_files([(
         "flake.nix",
-        FLAKE.replace("HOST", &system).as_bytes(),
+        flake.replace("HOST", &system).as_bytes(),
         false,
     )])
     .unwrap();
-    let closure = FetchedSources::fetch(
+    FetchedSources::fetch(
         lock,
         Sha256::digest(lock).into(),
         |_| -> std::io::Result<&[u8]> { panic!("unexpected fetch") },
     )
     .unwrap()
     .closure(&nar, &nar_hash(&nar), &system, "default")
-    .unwrap();
+    .unwrap()
+}
 
+fn fixture(store: &Path, shell: &[u8]) -> (FlakeClosure, [StagedInput; 2]) {
+    let closure = evaluate(FLAKE);
     let tool = store.join("tool");
     fs::create_dir_all(tool.join("bin")).unwrap();
     fs::write(tool.join("bin/sh"), shell).unwrap();
@@ -113,6 +116,7 @@ fn checks_staged_paths_and_prunes_their_producers() {
     assert!(
         matches!(plan(&changed, &staged), Err(Invalid(s)) if s.contains("inconsistent output"))
     );
+    let mut changed = closure.clone();
     changed.derivations.remove(&closure.drv_path);
     assert!(matches!(plan(&changed, &staged), Err(Invalid(s)) if s.contains("missing derivation")));
     assert_eq!(fs::read_dir(store).unwrap().count(), 2);
@@ -139,4 +143,40 @@ fn builds_a_native_flake_with_a_staged_shell() {
     let output = graph.execute_trusted(&mut cache).unwrap();
     assert_eq!(fs::read_to_string(&output.path).unwrap(), "42\n");
     assert_eq!(graph.execute_trusted(&mut cache).unwrap().path, output.path);
+}
+
+#[test]
+fn staged_fixed_output_must_match_the_calculated_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().canonicalize().unwrap();
+    let (_, mut staged) = fixture(&store, b"not executed");
+    // Same staged bytes as the toFile fixture, now from a fixed-output edge.
+    let mut closure = evaluate(&FLAKE.replace(
+        r#"builtins.toFile "value" "41\n""#,
+        r#"derivation {
+            name = "value"; inherit system; builder = "builtin:fetchurl";
+            url = "https://example.invalid/value";
+            outputHashMode = "flat";
+            outputHash = "sha256-BAMW7KXnfbsiEsHv6LgcsjvGfOCsjLXJ2QLZi9Rd36E=";
+        }"#,
+    ));
+    let (drv, fixed) = closure
+        .derivations
+        .iter()
+        .find(|(_, drv)| drv.json["name"] == "value")
+        .unwrap();
+    let drv = drv.clone();
+    staged[1].input = Input::Output {
+        drv: drv.strip_prefix(STORE).unwrap().into(),
+        output: "out".into(),
+    };
+    staged[1].store_name = fixed.outputs["out"].strip_prefix(STORE).unwrap().into();
+    let plan = |c: &FlakeClosure, inputs: &[StagedInput]| {
+        RelocatedBuildGraph::from_flake_closure(c, &store, inputs)
+    };
+    assert_eq!(plan(&closure, &staged).unwrap().order().count(), 2);
+    assert!(plan(&closure, &staged[..1]).is_err());
+    closure.derivations.get_mut(&drv).unwrap().json["outputs"]["out"]["hash"] =
+        "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".into();
+    assert!(plan(&closure, &staged).is_err());
 }
