@@ -113,6 +113,14 @@ def replace_bytes(path, data):
             tmp.unlink(missing_ok=True)
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class Recorder:
     def __init__(self, root, transport):
         root.mkdir(mode=0o700, exist_ok=True)
@@ -152,6 +160,7 @@ class Recorder:
         if not observations:
             return
         root = self.capture.root
+        directories = {root}
         records, additions, replacements = {}, [], {}
         for name, url, data in observations:
             relative = Path(name)
@@ -166,6 +175,7 @@ class Recorder:
                 parent /= part
                 parent.mkdir(mode=0o700, exist_ok=True)
                 require(stat.S_ISDIR(parent.lstat().st_mode), f"invalid capture directory: {parent}")
+                directories.add(parent)
             item = dict(file=name, url=url, size=len(data), sha256=digest(data), time=datetime.now(timezone.utc).isoformat())
             records[name] = item
             line = (json.dumps(item, sort_keys=True) + "\n").encode()
@@ -187,7 +197,10 @@ class Recorder:
         # A whole transaction becomes visible with the ledger rename.
         for name, _, data in observations:
             replace_bytes(root / name, data)
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            sync_directory(directory)
         replace_bytes(root / "sources.jsonl", ledger)
+        sync_directory(root)
         self.ledger = ledger
         self.capture.records.update(records)
 

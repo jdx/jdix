@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from catalog.discovery.collect import CACHE, HYDRA, Recorder, Transport, private_capture, replace_bytes
 from catalog.discovery.capture import Capture, Missing, digest
@@ -172,3 +172,22 @@ class Collector(unittest.TestCase):
             self.fail("symlink accepted as capture root")
         with self.assertRaisesRegex(ValueError, "invalid capture directory"):
             Recorder(self.root, Mock()).record_all([("linked/observation", BUILD, b"fixture")])
+
+    def test_payload_directories_are_synced_before_publishing_ledger(self):
+        transport = Mock()
+        transport.get.return_value = b"verified"
+        with patch("catalog.discovery.collect.replace_bytes", wraps=replace_bytes) as replace, patch(
+            "catalog.discovery.collect.sync_directory"
+        ) as sync:
+            events = Mock()
+            events.attach_mock(replace, "replace")
+            events.attach_mock(sync, "sync")
+            Recorder(self.root, transport).get("new/nested/job", JOB, 128)
+        self.assertEqual(events.mock_calls, [
+            call.replace(self.root / "new/nested/job", b"verified"),
+            call.sync(self.root / "new/nested"),
+            call.sync(self.root / "new"),
+            call.sync(self.root),
+            call.replace(self.root / "sources.jsonl", (self.root / "sources.jsonl").read_bytes()),
+            call.sync(self.root),
+        ])
