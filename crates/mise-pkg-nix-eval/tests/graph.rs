@@ -177,7 +177,7 @@ fn each_label_needs_its_own_checked_tree_even_for_equal_pins() {
 }
 
 #[test]
-fn a_selected_subdirectory_is_the_entire_visible_tree() {
+fn malformed_paths_in_unused_input_fields_still_fail_during_parsing() {
     let mut lock = lock();
     for field in ["original", "locked"] {
         lock["nodes"]["node_1"][field]["dir"] = json!("pkgs");
@@ -187,13 +187,26 @@ fn a_selected_subdirectory_is_the_entire_visible_tree() {
     let app = root(&APP.replace("sample/helpers", "sample/helpers?dir=pkgs"));
     let mut inputs = trees(&graph);
     assert_eq!(reconcile_all(&app, &lock, &inputs).unwrap(), graph);
-    let outside = HELPERS.replace(
-        "inherit (copy)",
-        "unused = import ../name.nix; inherit (copy)",
-    );
-    inputs.get_mut("node_1").unwrap().files = root(&outside);
-    assert!(matches!(reconcile_all(&app, &lock, &inputs),
-        Err(Error::AtNode { node, error }) if node == "node_1" && *error == Error::Flake(EvalError::InvalidSourcePath)));
+    let outside =
+        root(&app["flake.nix"].replace("value =", "unused = import ../name.nix; value ="));
+    assert!(matches!(reconcile_all(&outside, &lock, &inputs),
+        Err(Error::AtNode { node, error }) if node == "top" && *error == Error::Flake(EvalError::InvalidSourcePath)));
+    for path in [
+        "../bad//name".into(),
+        "../bad/".into(),
+        format!("../{}", "x".repeat(513)),
+    ] {
+        let invalid = HELPERS.replace(
+            "inherit (copy)",
+            &format!("unused = import {path}; inherit (copy)"),
+        );
+        inputs.get_mut("node_1").unwrap().files = root(&invalid);
+        assert!(
+            matches!(reconcile_all(&app, &lock, &inputs),
+            Err(Error::AtNode { node, error }) if node == "node_1" && *error == Error::Flake(EvalError::InvalidSourcePath)),
+            "{path}"
+        );
+    }
 }
 
 #[path = "graph/plan.rs"]
