@@ -321,7 +321,7 @@ fn streams_checkout_command() {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             output.stderr,
-            b"input value:two words:$(exit 88):checkout data\n"
+            b"input value:two words:$(exit 88):checkout data\ndevelopment checkout or working directory is inaccessible in the sandbox\n"
         );
         return;
     }
@@ -378,4 +378,13 @@ exit 37
         )
         .unwrap();
     assert_eq!(status.code(), Some(37));
+
+    // O_PATH can open this directory, but the command must not run with
+    // an unreadable checkout. Test effective permissions inside Bubblewrap.
+    fs::set_permissions(root.join(cwd), fs::Permissions::from_mode(0o100)).unwrap();
+    let status = plan
+        .status_trusted_in(&["/bin/sh", "-c", "exit 0"], &root, cwd)
+        .unwrap();
+    fs::set_permissions(root.join(cwd), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(status.code(), Some(125));
 }

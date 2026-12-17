@@ -19,13 +19,22 @@ readonly mise_dev_dir="$1"
 shift
 readonly -a mise_dev_argv=("$@")
 set --
+# Check access under the actual sandbox identity before setup runs.
+if [[ $mise_dev_dir != /build ]] &&
+   [[ ! -r /workspace || ! -x /workspace || ! -r $mise_dev_dir || ! -x $mise_dev_dir ]]; then
+    echo "development checkout or working directory is inaccessible in the sandbox" >&2
+    exit 125
+fi
 trap 'if (( $? == 0 )); then echo "stdenv setup exited before the command" >&2; exit 125; fi' EXIT
 . "$stdenv/setup" </dev/null >&2
 mise_setup_status=$?
 if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
 export HOME=/build
 builtin cd -P -- "$mise_dev_dir" || exit 125
-[[ "$PWD" == "$mise_dev_dir" ]] || exit 125
+[[ . -ef "$mise_dev_dir" ]] || exit 125
+if [[ $mise_dev_dir != /build && $PWD != /workspace && $PWD != /workspace/* ]]; then
+    exit 125
+fi
 exec -- "${mise_dev_argv[@]}"
 "#;
 
@@ -162,7 +171,9 @@ impl DevShellPlan {
     /// parent components. The entire checkout is visible at /workspace,
     /// including untracked files, Git metadata, sockets and nested mounts.
     /// Only supply a trusted tree safe to expose to setup and the command.
-    /// Keep it and its ancestors stable until the command exits.
+    /// Keep it and its ancestors stable until the command exits. The sandbox
+    /// may lack host supplementary groups. It returns 125 before setup if
+    /// it cannot read and traverse the checkout root and working directory.
     ///
     /// Requires Linux openat2 and Bubblewrap --ro-bind-fd. Failure never
     /// retries with a path-based mount or outside the sandbox.
