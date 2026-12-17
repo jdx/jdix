@@ -159,7 +159,7 @@ def newer_release(row, version):
     return release_time(new) > release_time(old)
 
 
-def references(text, path):
+def cache_record(text, path):
     fields, signatures = [], []
     for line in text.splitlines():
         key, value = line.split(": ", 1)
@@ -194,10 +194,19 @@ def references(text, path):
         if name == "cache.nixos.org-1":
             try:
                 CACHE_KEY.verify(base64.b64decode(value, validate=True), message.encode())
-                return refs
+                return dict(
+                    references=refs,
+                    nar_hash=info["NarHash"],
+                    nar_bytes=int(info["NarSize"]),
+                    file_bytes=int(info["FileSize"]),
+                )
             except (ValueError, InvalidSignature):
                 continue
     raise ValueError(f"missing trusted signature for {path}")
+
+
+def references(text, path):
+    return cache_record(text, path)["references"]
 
 
 def verify_cache(paths):
