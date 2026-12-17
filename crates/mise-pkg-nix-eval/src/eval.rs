@@ -7,7 +7,9 @@ mod imports;
 mod inspect;
 mod json;
 mod lists;
+mod replace;
 mod sets;
+mod split;
 mod toml;
 mod validate;
 mod values;
@@ -229,7 +231,20 @@ impl<'a> Eval<'a> {
             imports: None,
         };
         let globals = BTreeMap::from([
+            (
+                "__elem",
+                Thunk::Done(Head::Primitive(Primitive::Elem(None))),
+            ),
+            ("__seq", Thunk::Done(Head::Primitive(Primitive::Seq(None)))),
+            (
+                "__deepSeq",
+                Thunk::Done(Head::Primitive(Primitive::DeepSeq(None))),
+            ),
             ("abort", Thunk::Done(Head::Primitive(Primitive::Abort))),
+            (
+                "__substring",
+                Thunk::Done(Head::Primitive(Primitive::Substring(None))),
+            ),
             (
                 "baseNameOf",
                 Thunk::Done(Head::Primitive(Primitive::BaseNameOf)),

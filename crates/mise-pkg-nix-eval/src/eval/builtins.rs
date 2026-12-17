@@ -9,8 +9,13 @@ pub(super) enum Primitive {
     FromToml,
     GetEnv,
     SplitVersion,
+    Split(Option<Id>),
+    Substring(Option<Id>),
+    Slice { start: Id, length: Id },
     CompareVersions(Option<Id>),
     LessThan(Option<Id>),
+    Seq(Option<Id>),
+    DeepSeq(Option<Id>),
     Abort,
     Floor,
     Ceil,
@@ -20,6 +25,7 @@ pub(super) enum Primitive {
     Head,
     Tail,
     Length,
+    Elem(Option<Id>),
     ElemAt(Option<Id>),
     Map(Option<Id>),
     GenList(Option<Id>),
@@ -28,6 +34,9 @@ pub(super) enum Primitive {
     RemoveAttrs(Option<Id>),
     BaseNameOf,
     DirOf,
+    ReplaceStrings(Option<Id>),
+    ReplaceWith { from: Id, to: Id },
+    StringLength,
     ToString,
     Derivation,
     Import,
@@ -66,6 +75,16 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            Primitive::Seq(None) => Ok(Head::Primitive(Primitive::Seq(Some(arg)))),
+            Primitive::DeepSeq(None) => Ok(Head::Primitive(Primitive::DeepSeq(Some(arg)))),
+            Primitive::Seq(Some(first)) => {
+                self.inspect(first, depth)?;
+                self.force(arg, depth)
+            }
+            Primitive::DeepSeq(Some(first)) => {
+                self.force_deep(first, depth, &mut Default::default())?;
+                self.force(arg, depth)
+            }
             Primitive::FromJson => self.decode_json(arg, depth),
             Primitive::GetEnv => {
                 // Pure Nix still forces and type-checks the name. Never
@@ -77,6 +96,13 @@ impl<'a> Eval<'a> {
             }
             Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
+            Primitive::Substring(None) => Ok(Head::Primitive(Primitive::Substring(Some(arg)))),
+            Primitive::Substring(Some(start)) => {
+                Ok(Head::Primitive(Primitive::Slice { start, length: arg }))
+            }
+            Primitive::Slice { start, length } => self.substring(start, length, arg, depth),
+            Primitive::Split(None) => Ok(Head::Primitive(Primitive::Split(Some(arg)))),
+            Primitive::Split(Some(pattern)) => self.split(pattern, arg, depth),
             Primitive::LessThan(None) => Ok(Head::Primitive(Primitive::LessThan(Some(arg)))),
             Primitive::LessThan(Some(left)) => {
                 let lhs = self.force(left, depth)?;
@@ -190,7 +216,14 @@ impl<'a> Eval<'a> {
             }
             Primitive::ZipAttrsWith(Some(function)) => self.zip_attrs_with(function, arg, depth),
             Primitive::ListToAttrs => self.list_to_attrs(arg, depth),
-            Primitive::BaseNameOf | Primitive::DirOf => {
+            Primitive::ReplaceStrings(None) => {
+                Ok(Head::Primitive(Primitive::ReplaceStrings(Some(arg))))
+            }
+            Primitive::ReplaceStrings(Some(from)) => {
+                Ok(Head::Primitive(Primitive::ReplaceWith { from, to: arg }))
+            }
+            Primitive::ReplaceWith { from, to } => self.replace_strings(from, to, arg, depth),
+            Primitive::StringLength | Primitive::BaseNameOf | Primitive::DirOf => {
                 let value = self.force(arg, depth)?;
                 let mut text = String::new();
                 self.stringify(
@@ -200,6 +233,9 @@ impl<'a> Eval<'a> {
                     depth + 1,
                     Coercion::StringOnly,
                 )?;
+                if matches!(op, Primitive::StringLength) {
+                    return Ok(Head::Int(text.len() as i64));
+                }
                 // Nix splits on literal slashes on every host. Only baseNameOf
                 // drops one trailing slash. Neither operation normalizes paths.
                 self.charge(text.len() + 1)?;
@@ -243,6 +279,8 @@ impl<'a> Eval<'a> {
                 };
                 Ok(Head::Int(items.len() as i64))
             }
+            Primitive::Elem(None) => Ok(Head::Primitive(Primitive::Elem(Some(arg)))),
+            Primitive::Elem(Some(key)) => self.elem(key, arg, depth),
             Primitive::ElemAt(None) => Ok(Head::Primitive(Primitive::ElemAt(Some(arg)))),
             Primitive::ElemAt(Some(list)) => {
                 let Head::List(items) = self.force(list, depth)? else {
@@ -295,6 +333,40 @@ impl<'a> Eval<'a> {
         // Sign, at most 309 whole digits, decimal point and six places.
         self.charge(317)?;
         Ok(format!("{n:.6}"))
+    }
+
+    fn substring(&mut self, start: Id, length: Id, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::Int(start) = self.force(start, depth)? else {
+            return Err(Error::Type("integer start for substring"));
+        };
+        if start < 0 {
+            return Err(Error::Type("nonnegative start for substring"));
+        }
+        let Head::Int(length) = self.force(length, depth)? else {
+            return Err(Error::Type("integer length for substring"));
+        };
+        let value = self.force(arg, depth)?;
+        let mut text = String::new();
+        self.stringify(
+            value,
+            &mut text,
+            &mut Vec::new(),
+            depth + 1,
+            Coercion::StringOnly,
+        )?;
+        // Offsets count bytes. Negative lengths take the rest of the string.
+        let start = usize::try_from(start).unwrap_or(usize::MAX).min(text.len());
+        let count = usize::try_from(length)
+            .unwrap_or(usize::MAX)
+            .min(text.len() - start);
+        if count == 0 {
+            return Ok(Head::String("".into()));
+        }
+        let part = text
+            .get(start..start + count)
+            .ok_or(Error::Unsupported("non-UTF-8 substring"))?;
+        self.charge(count)?;
+        Ok(Head::String(part.into()))
     }
 
     // Append directly into one bounded buffer, even for deeply nested lists.

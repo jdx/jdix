@@ -106,6 +106,8 @@ impl<'a> Eval<'a> {
                 "nixVersion" if self.target == Some(CompatibilityTarget::Nix2_36) => {
                     return Ok(Some(Head::String("2.36.0".into())));
                 }
+                "seq" => Primitive::Seq(None),
+                "deepSeq" => Primitive::DeepSeq(None),
                 "abort" => Primitive::Abort,
                 "typeOf" => Primitive::TypeOf,
                 "isAttrs" => Primitive::Is(Kind::Set),
@@ -120,6 +122,7 @@ impl<'a> Eval<'a> {
                 "head" => Primitive::Head,
                 "tail" => Primitive::Tail,
                 "length" => Primitive::Length,
+                "elem" => Primitive::Elem(None),
                 "elemAt" => Primitive::ElemAt(None),
                 "map" => Primitive::Map(None),
                 "genList" => Primitive::GenList(None),
@@ -128,6 +131,8 @@ impl<'a> Eval<'a> {
                 "removeAttrs" => Primitive::RemoveAttrs(None),
                 "baseNameOf" => Primitive::BaseNameOf,
                 "dirOf" => Primitive::DirOf,
+                "replaceStrings" => Primitive::ReplaceStrings(None),
+                "stringLength" => Primitive::StringLength,
                 "toString" => Primitive::ToString,
                 "foldl'" => Primitive::Fold,
                 "any" => Primitive::Any(None),
@@ -139,6 +144,8 @@ impl<'a> Eval<'a> {
                 "concatStringsSep" => Primitive::ConcatStringsSep(None),
                 "fromJSON" => Primitive::FromJson,
                 "fromTOML" => Primitive::FromToml,
+                "split" => Primitive::Split(None),
+                "substring" => Primitive::Substring(None),
                 "splitVersion" => Primitive::SplitVersion,
                 "lessThan" => Primitive::LessThan(None),
                 "compareVersions" => Primitive::CompareVersions(None),

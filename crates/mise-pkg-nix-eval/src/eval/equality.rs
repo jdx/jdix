@@ -2,10 +2,24 @@ use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH};
 use crate::{Error, Result};
 
 impl<'a> Eval<'a> {
+    pub(super) fn elem(&mut self, key: Id, list: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::List(items) = self.force(list, depth)? else {
+            return Err(Error::Type("list argument to elem"));
+        };
+        // Like nested list equality, membership observes shared thunk
+        // identity. An empty list never demands the key.
+        for &item in items.iter() {
+            if self.equal_item(key, item, depth + 1)? {
+                return Ok(Head::Bool(true));
+            }
+        }
+        Ok(Head::Bool(false))
+    }
+
     fn equal_item(&mut self, left: Id, right: Id, depth: usize) -> Result<bool> {
         self.charge(32)?;
-        let lhs = self.force(left, depth)?;
-        let rhs = self.force(right, depth)?;
+        let lhs = self.inspect(left, depth)?;
+        let rhs = self.inspect(right, depth)?;
         // Nix uses identity only within a container, and only after both
         // elements have been forced. A shared throw still raises its error.
         if !matches!(
@@ -87,8 +101,8 @@ impl<'a> Eval<'a> {
                 if a.len() != b.len() {
                     return Ok(false);
                 }
-                let left = self.comparison_order(&a)?;
-                let right = self.comparison_order(&b)?;
+                let left = self.identifier_order(&a)?;
+                let right = self.identifier_order(&b)?;
                 for ((ka, x), (kb, y)) in left.into_iter().zip(right) {
                     self.charge(1 + ka.len().min(kb.len()))?;
                     if ka != kb || !self.equal_item(x, y, depth + 1)? {
@@ -165,7 +179,10 @@ impl<'a> Eval<'a> {
         }
     }
 
-    fn comparison_order<'s>(&mut self, fields: &'s Fields<'a>) -> Result<Vec<(&'s str, Id)>> {
+    pub(super) fn identifier_order<'s>(
+        &mut self,
+        fields: &'s Fields<'a>,
+    ) -> Result<Vec<(&'s str, Id)>> {
         let mut sorted = Vec::new();
         for (name, id) in fields {
             self.charge(64 + name.len())?;
@@ -181,4 +198,24 @@ impl<'a> Eval<'a> {
         };
         Ok(matches!(self.force(id, depth)?, Head::String(tag) if &*tag == "derivation"))
     }
+}
+
+#[test]
+fn shared_cached_recipe_at_comparison_limit_needs_no_recursive_evaluation() {
+    use super::{Expr, IdentifierOrder, Thunk};
+    let order = IdentifierOrder::default();
+    let (mut eval, _) = Eval::new(&Expr::Int(0), &order, true, None).unwrap();
+    let attrs = eval.push(Thunk::Done(Head::Set(Default::default())));
+    let recipe = eval.push(Thunk::Done(Head::Recipe(attrs)));
+    assert!(
+        eval.equal_item(recipe, recipe, super::MAX_EVAL_DEPTH)
+            .unwrap()
+    );
+
+    let pending = eval.push(Thunk::Inherited(attrs, "not_cached"));
+    let recipe = eval.push(Thunk::Done(Head::Recipe(pending)));
+    assert_eq!(
+        eval.equal_item(recipe, recipe, super::MAX_EVAL_DEPTH),
+        Err(Error::Limit)
+    );
 }

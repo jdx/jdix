@@ -464,3 +464,47 @@ fn less_than_uses_shared_identifier_order_and_rejects_path_ordering() {
         assert!(matches!(plan(&files), Err(Error::Type(_))));
     }
 }
+
+#[test]
+fn sequencing_does_not_skip_deferred_recipes_or_claim_complete_flake_data() {
+    let expr = r#"builtins.seq (derivation (throw "attrs")) "ignored""#;
+    assert_eq!(plan(&named(expr)), Err(Error::Throw("attrs".into())));
+    for expr in [
+        r#"builtins.deepSeq self "ignored""#,
+        r#"builtins.deepSeq [ (derivation {}) ] "ignored""#,
+    ] {
+        assert!(
+            matches!(plan(&named(expr)), Err(Error::Unsupported(_))),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn membership_checks_recipe_arguments_before_accepting_shared_identity() {
+    let make = |items: &str| {
+        named(&format!(
+            r#"let d = derivation (throw "attrs"); in if builtins.elem d {items} then "yes" else "no""#
+        ))
+    };
+    assert_eq!(plan(&make("[ d ]")), Err(Error::Throw("attrs".into())));
+    assert!(plan(&make("[]")).is_ok());
+}
+
+#[test]
+fn shared_recipes_demand_explicit_output_names_but_leave_other_fields_lazy() {
+    for check in [
+        "builtins.elem d [ d ]",
+        "[ d ] == [ d ]",
+        "{ a = d; } == { a = d; }",
+        "builtins.lessThan [ d 1 ] [ d 2 ]",
+    ] {
+        let expr = format!(
+            r#"let d = derivation {{ outputs = [ "out" "dev" ]; name = throw "unused"; }};
+               in if {check} then "yes" else "no""#
+        );
+        assert_eq!(plan(&named(&expr)).unwrap().name, "yes", "{check}");
+        let bad = expr.replace("\"dev\"", "(throw \"output\")");
+        assert_eq!(plan(&named(&bad)), Err(Error::Throw("output".into())));
+    }
+}

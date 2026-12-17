@@ -1,6 +1,7 @@
 use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH, Primitive, Thunk};
 use crate::parse::Param;
 use crate::{Error, Result};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,7 +35,7 @@ impl Kind {
 }
 
 impl<'a> Eval<'a> {
-    fn inspect(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+    pub(super) fn inspect(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
         let value = self.force(arg, depth)?;
         if let Head::Recipe(mut attrs) = value {
             // Recipes defer their arguments. A nested derivation is itself
@@ -42,7 +43,9 @@ impl<'a> Eval<'a> {
             // succeed. A cached recipe can refer back to itself.
             let mut seen = Vec::new();
             loop {
-                if depth + seen.len() >= MAX_EVAL_DEPTH {
+                // Bound this iterative walk separately. force checks the
+                // call depth if it actually needs to evaluate a thunk.
+                if seen.len() >= MAX_EVAL_DEPTH {
                     return Err(Error::Limit);
                 }
                 self.charge(32 + seen.len())?;
@@ -54,8 +57,14 @@ impl<'a> Eval<'a> {
                     Head::Builtins => break,
                     Head::Recipe(inner) => attrs = inner,
                     Head::Set(fields) => {
-                        if self.lookup(&fields, "outputs")?.is_some() {
-                            return Err(Error::Unsupported("explicit derivation outputs"));
+                        if let Some(outputs) = self.lookup(&fields, "outputs")? {
+                            let shadows_outputs =
+                                self.inspect_outputs(outputs, depth + seen.len())?;
+                            // Each outer derivation consumes the previous result.
+                            // A named output replaces the original list with a set.
+                            if seen.len() > 1 && shadows_outputs {
+                                return Err(Error::Type("derivation outputs list"));
+                            }
                         }
                         break;
                     }
@@ -64,6 +73,63 @@ impl<'a> Eval<'a> {
             }
         }
         Ok(value)
+    }
+
+    // Inspecting the outer set only needs the output names. Materializing
+    // a package plan still requires the planner's supported output shape.
+    fn inspect_outputs(&mut self, outputs: Id, depth: usize) -> Result<bool> {
+        let Head::List(names) = self.force(outputs, depth)? else {
+            return Err(Error::Type("derivation outputs list"));
+        };
+        if names.is_empty() {
+            return Err(Error::Unsupported("empty derivation outputs"));
+        }
+        let mut shadows_outputs = false;
+        for &name in names.iter() {
+            self.charge(32)?;
+            let Head::String(name) = self.force(name, depth)? else {
+                return Err(Error::Type("string derivation output name"));
+            };
+            shadows_outputs |= &*name == "outputs";
+        }
+        Ok(shadows_outputs)
+    }
+
+    // A recursive container may already have a head even when one of
+    // its fields refers back to it. Strict cycles still fail in force.
+    pub(super) fn force_deep(
+        &mut self,
+        id: Id,
+        depth: usize,
+        seen: &mut HashSet<Id>,
+    ) -> Result<()> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::Limit);
+        }
+        self.charge(64)?;
+        let value = self.force(id, depth)?;
+        if !seen.insert(self.identity(id)) {
+            return Ok(());
+        }
+        match value {
+            Head::List(items) => {
+                for &item in items.iter() {
+                    self.force_deep(item, depth + 1, seen)?;
+                }
+            }
+            Head::Set(fields) => {
+                for (_, field) in self.identifier_order(&fields)? {
+                    self.force_deep(field, depth + 1, seen)?;
+                }
+            }
+            Head::Recipe(_) | Head::FlakeSelf(_) | Head::Raw(..) => {
+                return Err(Error::Unsupported("deepSeq on a partial attribute set"));
+            }
+            // Primitives, functions and the builtin namespace contain
+            // no user-supplied fields to traverse.
+            _ => {}
+        }
+        Ok(())
     }
 
     // Inspect only the outer value. In particular, path literals need no
