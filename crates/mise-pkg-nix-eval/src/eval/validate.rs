@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 // Check lexical scope before evaluation. Even a dead branch must bind its names.
 pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) -> Result<()> {
     match expr {
-        Expr::Var(name) => {
+        Expr::Var(name, _) => {
             if !scopes.iter().rev().any(|s| s.contains(name.as_str())) {
                 return Err(Error::Undefined(name.clone()));
             }
