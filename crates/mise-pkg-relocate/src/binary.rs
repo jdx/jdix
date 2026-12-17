@@ -224,11 +224,11 @@ pub fn verify(paths: &[std::path::PathBuf]) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
-    use std::fs;
+    use crate::tree::{FINAL_LIMIT, INPUT_LIMIT, read_file};
 
     // Compare against the original file: the rewrite invalidates its signature
     // and could itself have changed a path embedded in the entitlements.
-    let original = fs::read(input)?;
+    let original = read_file(input, INPUT_LIMIT)?;
     let before = check_macho(&original)?;
     let mut sign = vec!["--force", "--sign", "-", "--timestamp=none"];
     if before
@@ -238,7 +238,7 @@ pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
         sign.push("--preserve-metadata=entitlements");
     }
     codesign(&sign, &[path])?;
-    let signed = fs::read(path)?;
+    let signed = read_file(path, FINAL_LIMIT)?;
     let after = check_macho(&signed)?;
     if before != after {
         return Err(invalid(format!(

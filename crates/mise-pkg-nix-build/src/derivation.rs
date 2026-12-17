@@ -18,6 +18,8 @@ pub(crate) mod store;
 mod structured;
 pub use fixed::Fetcher;
 pub use graph::{BuildCache, BuildGraph};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StorePlan};

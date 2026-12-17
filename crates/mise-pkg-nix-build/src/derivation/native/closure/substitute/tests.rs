@@ -9,6 +9,8 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 
+mod app;
+
 // Leave room for the canonical macOS temporary directory in both store paths.
 const RUNTIME: &str = "/nix/store/11111111111111111111111111111111-synthetic-runtime-for-the-darwin-flake-binary-substitution-test";
 const FLAKE: &str = r#"{
@@ -16,6 +18,10 @@ const FLAKE: &str = r#"{
     system = "aarch64-darwin";
     tool = derivation { name = "tool"; inherit system; builder = "/never-built"; };
   in {
+    apps.aarch64-darwin.default = {
+      type = "app";
+      program = "${self.packages.aarch64-darwin.default.bin}/file";
+    };
     packages.aarch64-darwin.default = derivation {
       name = "synthetic-package-for-the-darwin-flake-binary-substitution-test";
       inherit system;
@@ -72,6 +78,10 @@ impl Fixture {
 
     fn add(&mut self, path: &str, reference: &str, data: &[u8], executable: bool) {
         let nar = nar_from_files([("file", data, executable)]).unwrap();
+        self.add_nar(path, reference, nar);
+    }
+
+    fn add_nar(&mut self, path: &str, reference: &str, nar: Vec<u8>) {
         let hash = nix32(&Sha256::digest(&nar).into());
         let url = format!("nar/{}.nar", &hash[7..]);
         let size = nar.len();
