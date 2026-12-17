@@ -2,6 +2,8 @@
 //! also support installation without invoking Nix or running the package.
 
 pub mod catalog;
+#[cfg(all(feature = "nix-eval", any(target_os = "linux", target_os = "macos")))]
+pub mod nixpkgs;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod paths;
