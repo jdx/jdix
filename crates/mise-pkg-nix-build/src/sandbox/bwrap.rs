@@ -216,19 +216,40 @@ impl StorePlan {
         &self,
         etc: &Path,
         checkout: Option<std::os::fd::OwnedFd>,
+        hook: Option<&str>,
     ) -> Result<Command, BuildError> {
         use command_fds::{CommandFdExt, FdMapping};
         let mut sandbox = sandbox_command();
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
         self.mount_inputs(&mut sandbox);
+        let mut mappings = Vec::new();
         if let Some(root) = checkout {
-            sandbox
-                .fd_mappings(vec![FdMapping {
-                    parent_fd: root,
-                    child_fd: 3,
-                }])
-                .map_err(io::Error::other)?;
+            mappings.push(FdMapping {
+                parent_fd: root,
+                child_fd: 3,
+            });
             sandbox.args(["--ro-bind-fd", "3", "/workspace"]);
+        }
+        if let Some(code) = hook {
+            use rustix::fs::{MemfdFlags, memfd_create};
+            use std::io::{Seek, Write};
+
+            // Keep the prepared hook out of both launcher and Bash argv.
+            // Bubblewrap consumes this descriptor before starting the shell.
+            let fd =
+                memfd_create(c"mise-shell-hook", MemfdFlags::CLOEXEC).map_err(io::Error::from)?;
+            let mut body = fs::File::from(fd);
+            body.write_all(code.as_bytes())?;
+            body.write_all(&[0])?;
+            body.rewind()?;
+            mappings.push(FdMapping {
+                parent_fd: body.into(),
+                child_fd: 4,
+            });
+            sandbox.args(["--ro-bind-data", "4", "/mise-shell-hook"]);
+        }
+        if !mappings.is_empty() {
+            sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
         }
         Ok(self.command(sandbox, etc))
     }
@@ -314,10 +335,8 @@ mod tests {
         ]));
     }
 
-    #[test]
-    fn store_builds_mount_objects_at_their_original_paths() {
-        let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
-        let plan = StorePlan {
+    fn store_plan(name: &str) -> StorePlan {
+        StorePlan {
             id: "fixture".into(),
             directory: "/private/builds/fixture".into(),
             output: "cccccccccccccccccccccccccccccccc-out".into(),
@@ -337,7 +356,32 @@ mod tests {
             )]
             .into(),
             sandbox_paths: vec![("/bin/sh".into(), "/private/objects/tool/bin/sh".into())],
-        };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_explicit_hook_calls_mount_code_and_keep_it_off_argv() {
+        let plan = store_plan("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool");
+        for hook in [None, Some("echo private-hook-marker")] {
+            let command = plan.dev_command(Path::new("/etc"), None, hook).unwrap();
+            assert_eq!(command.get_envs().count(), 0);
+            assert!(
+                !command
+                    .get_args()
+                    .any(|arg| arg.to_string_lossy().contains("private-hook-marker"))
+            );
+            assert_eq!(
+                command.get_args().any(|arg| arg == "--ro-bind-data"),
+                hook.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn store_builds_mount_objects_at_their_original_paths() {
+        let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+        let plan = store_plan(name);
         let dir = Path::new("/private/builds/fixture");
         let sandbox = plan
             .isolate(&dir.join("store"), &dir.join("build"), &dir.join("etc"))
