@@ -2,7 +2,9 @@
 
 use crate::derivation::store::{private_dir, relocate_objects, store_name};
 use crate::derivation::{Download, FixedSource, fetch_input, supplied_nar_hash};
-use crate::{BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs};
+use crate::{
+    BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, PublicGoProxy, StoreInputs,
+};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::{Client, InstalledSource, derivation::FixedHash, source::LargeSource};
@@ -42,6 +44,7 @@ pub struct ClosurePlan {
     fetches: Vec<String>,
     builds: Vec<String>,
     graph: Option<BuildGraph>,
+    public_go_proxy: Option<PublicGoProxy>,
 }
 
 /// Uncompressed NARs supplied for recursive fixed-output derivations.
@@ -49,6 +52,12 @@ pub struct ClosurePlan {
 /// derivation's full digest and store identity after a binary-cache miss.
 #[derive(Default)]
 pub struct FixedOutputNars<'a>(BTreeMap<String, &'a [u8]>);
+
+struct LocalInputs<'a> {
+    sources: &'a BTreeMap<String, &'a [u8]>,
+    fixed_nars: &'a FixedOutputNars<'a>,
+    public_go_proxy: Option<&'a PublicGoProxy>,
+}
 
 impl<'a> FixedOutputNars<'a> {
     /// Key the archives by their full output paths. Set the aggregate byte
@@ -234,6 +243,62 @@ impl ClosurePlan {
         fixed_nars: &FixedOutputNars<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
+        Self::with_local_inputs(
+            closure,
+            output,
+            client,
+            directories,
+            LocalInputs {
+                sources,
+                fixed_nars,
+                public_go_proxy: None,
+            },
+            fetch,
+        )
+    }
+
+    /// Like [Self::with_sources], enabling the reviewed Go-module recipe
+    /// for the public module versions the host has explicitly approved.
+    /// Supply `directories` as the private store and build directory.
+    /// On a signed-cache miss, execution requests allowed module ZIPs from
+    /// `https://proxy.golang.org` through the caller's upstream transport.
+    /// The transport controls redirects and aggregate download budgets.
+    pub fn with_public_go_proxy<R: Read>(
+        closure: &FlakeClosure,
+        output: &str,
+        client: &Client,
+        directories: (&Path, &Path),
+        sources: &BTreeMap<String, &[u8]>,
+        proxy: &PublicGoProxy,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        Self::with_local_inputs(
+            closure,
+            output,
+            client,
+            directories,
+            LocalInputs {
+                sources,
+                fixed_nars: &FixedOutputNars::default(),
+                public_go_proxy: Some(proxy),
+            },
+            fetch,
+        )
+    }
+
+    fn with_local_inputs<R: Read>(
+        closure: &FlakeClosure,
+        output: &str,
+        client: &Client,
+        directories: (&Path, &Path),
+        inputs: LocalInputs<'_>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        let LocalInputs {
+            sources,
+            fixed_nars,
+            public_go_proxy,
+        } = inputs;
         if !(sources.is_empty() && fixed_nars.0.is_empty()) && !cfg!(target_os = "linux") {
             return Err(Unsupported("local closure sources require Linux".into()));
         }
@@ -323,7 +388,7 @@ impl ClosurePlan {
                 // BuildGraph parses every fixed derivation, so one it cannot
                 // parse fails now. Only an unsupported fetcher can be left to
                 // a sibling with the same output path.
-                let mirrors = fetch_input(base(drv), &json, declared)
+                let mirrors = fetch_input(base(drv), &json, declared, public_go_proxy)
                     .map_err(|e| match e {
                         Unsupported(reason) => {
                             Unsupported(format!("{drv} is not in the binary cache: {reason}"))
@@ -357,6 +422,7 @@ impl ClosurePlan {
                 fetches: Vec::new(),
                 builds: Vec::new(),
                 graph: None,
+                public_go_proxy: None,
             });
         };
         debug_assert_eq!(first, root);
@@ -495,6 +561,7 @@ impl ClosurePlan {
             fetches,
             builds,
             graph: Some(graph),
+            public_go_proxy: public_go_proxy.cloned(),
         })
     }
 
@@ -550,6 +617,9 @@ impl ClosurePlan {
         let closure = match &self.graph {
             Some(graph) => {
                 let mut fetcher = Fetcher::new(upstream);
+                if let Some(proxy) = &self.public_go_proxy {
+                    fetcher = fetcher.with_public_go_proxy(proxy);
+                }
                 let nodes = graph.execute_each_trusted(cache, Some(&mut fetcher))?;
                 for (name, node, source) in &nodes {
                     let drv = format!("{STORE}{name}");
