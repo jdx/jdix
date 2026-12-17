@@ -40,7 +40,11 @@ fn app_program_and_context_match_nix_2_36() {
             .derivations
             .contains_key("/nix/store/m7yq389gmprf917fd6zff5smyf6gppy8-sample-data.drv")
     );
-    for name in ["inspect", ".apps.x86_64-linux.inspect"] {
+    for name in [
+        "inspect",
+        ".apps.x86_64-linux.inspect",
+        r#"."apps".x86_64-linux."inspect""#,
+    ] {
         let named = resolve(FLAKE, Some(name)).unwrap();
         assert_eq!(named.closure.attribute, "apps.x86_64-linux.inspect");
         assert_eq!(named.program, app.program);
