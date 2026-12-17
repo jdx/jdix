@@ -89,6 +89,13 @@ impl<'a> Eval<'a> {
                 .map(|id| self.force(id, depth))
                 .transpose(),
             Head::Builtins => Ok(Some(Head::Primitive(match name {
+                "nixVersion" => {
+                    let Some(crate::CompatibilityTarget::Nix2_36) = self.target else {
+                        return Err(Error::Unsupported("built-in"));
+                    };
+                    return Ok(Some(Head::String("2.36.0".into())));
+                }
+                "abort" => Primitive::Abort,
                 "typeOf" => Primitive::TypeOf,
                 "isAttrs" => Primitive::Is(Kind::Set),
                 "isBool" => Primitive::Is(Kind::Bool),
@@ -120,6 +127,7 @@ impl<'a> Eval<'a> {
                 "fromJSON" => Primitive::FromJson,
                 "fromTOML" => Primitive::FromToml,
                 "splitVersion" => Primitive::SplitVersion,
+                "compareVersions" => Primitive::CompareVersions(None),
                 "floor" => Primitive::Floor,
                 "ceil" => Primitive::Ceil,
                 "functionArgs" => Primitive::FunctionArgs,

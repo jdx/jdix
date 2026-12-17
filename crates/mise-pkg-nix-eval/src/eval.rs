@@ -11,6 +11,7 @@ mod sets;
 mod toml;
 mod validate;
 mod values;
+mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
 use crate::parse::{Expr, Param};
@@ -98,6 +99,7 @@ struct Eval<'a> {
     heap: Vec<Thunk<'a>>,
     budget: usize,
     planning: bool,
+    target: Option<crate::CompatibilityTarget>,
     imports: Option<Imports<'a>>,
 }
 
@@ -114,8 +116,10 @@ pub(crate) fn run(
     expr: &Expr,
     inputs: Option<&BTreeMap<String, Value>>,
     path: &[&str],
+    target: Option<crate::CompatibilityTarget>,
 ) -> Result<Value> {
     let (mut eval, globals) = Eval::new(expr, false, None)?;
+    eval.target = target;
     let mut head = eval.evaluate(expr, &globals, 0)?;
     if let Some(inputs) = inputs {
         let outputs = eval.select(head, "outputs", 0)?;
@@ -164,9 +168,11 @@ impl<'a> Eval<'a> {
             heap: Vec::new(),
             budget: 8 * 1024 * 1024,
             planning,
+            target: None,
             imports: None,
         };
         let globals = BTreeMap::from([
+            ("abort", Thunk::Done(Head::Primitive(Primitive::Abort))),
             ("builtins", Thunk::Done(Head::Builtins)),
             (
                 "derivation",

@@ -31,7 +31,10 @@
 //!
 //! `builtins.splitVersion` splits a string at dots, hyphens and transitions
 //! between ASCII digits and other characters. It preserves leading zeros
-//! and omits empty components. It does not compare or order versions.
+//! and omits empty components. [`builtins.compareVersions`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-compareVersions)
+//! returns -1, 0 or 1 using Nix component order. The optional [CompatibilityTarget]
+//! only affects version queries. Unsupported built-ins still fail closed.
+//! `abort` and `builtins.abort` return [Error::Abort] when demanded.
 //!
 //! `builtins.head` forces only the first element. `builtins.tail` returns the
 //! remaining elements without forcing any of them. Both require nonempty lists.
@@ -147,6 +150,7 @@ pub enum Error {
     InvalidPackage(&'static str),
     Overflow,
     Throw(String),
+    Abort(String),
     AssertionFailed,
     Recursion,
     Limit,
@@ -172,6 +176,7 @@ impl fmt::Display for Error {
             Self::InvalidPackage(reason) => write!(f, "invalid package: {reason}"),
             Self::Overflow => f.write_str("integer overflow"),
             Self::Throw(message) => f.write_str(message),
+            Self::Abort(message) => write!(f, "evaluation aborted: {message}"),
             Self::AssertionFailed => f.write_str("assertion failed"),
             Self::Recursion => f.write_str("infinite recursion"),
             Self::Limit => f.write_str("Nix expression exceeds evaluator limits"),
@@ -198,7 +203,25 @@ type Result<T> = std::result::Result<T, Error>;
 /// ```
 pub fn evaluate(source: &str) -> Result<Value> {
     let expr = parse::parse(source)?;
-    eval::run(&expr, None, &[])
+    eval::run(&expr, None, &[], None)
+}
+
+/// A version reported to expressions that gate behavior on `builtins.nixVersion`.
+/// Selecting a target does not provide all of that Nix version's features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CompatibilityTarget {
+    /// Report the version of the Nix 2.36.0 reference used in differential tests.
+    Nix2_36,
+}
+
+impl CompatibilityTarget {
+    /// Evaluate plain data with an explicit language target. [evaluate] and
+    /// package planning leave `builtins.nixVersion` unsupported by default.
+    pub fn evaluate(self, source: &str) -> Result<Value> {
+        let expr = parse::parse(source)?;
+        eval::run(&expr, None, &[], Some(self))
+    }
 }
 
 /// Apply a flake's `outputs` function to explicit data, then force only the
@@ -224,5 +247,5 @@ pub fn evaluate_output(
     path: &[&str],
 ) -> Result<Value> {
     let expr = parse::parse(source)?;
-    eval::run(&expr, Some(inputs), path)
+    eval::run(&expr, Some(inputs), path, None)
 }

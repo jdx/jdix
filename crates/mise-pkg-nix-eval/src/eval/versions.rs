@@ -1,0 +1,86 @@
+use super::{Eval, Head, Id, Thunk};
+use crate::{Error, Result};
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+// A digit transition is always a UTF-8 boundary. Yield borrowed components
+// so comparison never has to allocate or materialize a list of thunks.
+fn components(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['.', '-']).flat_map(|mut part| {
+        std::iter::from_fn(move || {
+            let first = part.as_bytes().first()?;
+            let end = part
+                .bytes()
+                .position(|b| b.is_ascii_digit() != first.is_ascii_digit())
+                .unwrap_or(part.len());
+            let (item, rest) = part.split_at(end);
+            part = rest;
+            Some(item)
+        })
+    })
+}
+
+// In Nix 2.36 only decimal runs fitting a signed 32-bit integer compare
+// numerically. "pre" sorts before even the end of a version.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Component<'a> {
+    Pre,
+    End,
+    Text(&'a str),
+    Number(i32),
+}
+
+fn component(item: Option<&str>) -> Component<'_> {
+    match item {
+        None => Component::End,
+        Some("pre") => Component::Pre,
+        Some(text) => text
+            .parse()
+            .map_or(Component::Text(text), Component::Number),
+    }
+}
+
+fn compare(left: &str, right: &str) -> Ordering {
+    let mut left = components(left);
+    let mut right = components(right);
+    loop {
+        let a = left.next();
+        let b = right.next();
+        let order = component(a).cmp(&component(b));
+        if order != Ordering::Equal || a.is_none() {
+            return order;
+        }
+    }
+}
+
+impl<'a> Eval<'a> {
+    pub(super) fn compare_versions(
+        &mut self,
+        left: Id,
+        right: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        let Head::String(left) = self.force(left, depth)? else {
+            return Err(Error::Type("string argument to compareVersions"));
+        };
+        let Head::String(right) = self.force(right, depth)? else {
+            return Err(Error::Type("string argument to compareVersions"));
+        };
+        self.charge(left.len())?;
+        self.charge(right.len())?;
+        Ok(Head::Int(compare(&left, &right) as i64))
+    }
+
+    pub(super) fn split_version(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::String(text) = self.force(arg, depth)? else {
+            return Err(Error::Type("string argument to splitVersion"));
+        };
+        self.charge(text.len())?;
+        let mut ids = Vec::new();
+        for item in components(&text) {
+            self.charge(128 + item.len())?;
+            ids.push(self.push(Thunk::Done(Head::String(item.into()))));
+        }
+        Ok(Head::List(Rc::new(ids)))
+    }
+}
