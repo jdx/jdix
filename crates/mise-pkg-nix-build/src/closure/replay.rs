@@ -73,13 +73,7 @@ impl LocalFlake {
                 .ok_or_else(|| io::Error::other("local receipt too large"))?;
             body
         })?;
-        if plan.builds().is_empty()
-            || !plan.fetches().is_empty()
-            || plan
-                .builds()
-                .iter()
-                .any(|drv| closure.derivations[drv].outputs.len() != 1)
-        {
+        if plan.builds().is_empty() || !plan.fetches().is_empty() {
             return Err(Unsupported(
                 "recording requires ordinary single-output local builds".into(),
             ));
@@ -99,7 +93,37 @@ impl LocalFlake {
             store_path: plan.store_path().to_owned(),
             narinfos,
         };
-        Ok(RecordedPlan { plan, inputs })
+        // Use the actual JSON encoder before authorizing any work. Only the
+        // two fixed-width SHA-256 fields are unknown until a node is built.
+        let mut built = Vec::new();
+        for drv in plan.builds() {
+            let node = &closure.derivations[drv];
+            let outputs = &node.json["outputs"];
+            let Some((name, path)) = node.outputs.first_key_value().filter(|_| {
+                node.outputs.len() == 1 && outputs.as_object().is_some_and(|map| map.len() == 1)
+            }) else {
+                return Err(Unsupported(format!("expected one local output for {drv}")));
+            };
+            if outputs[name]["path"].as_str() != Some(super::store_name(path)?) {
+                return Err(Invalid(format!("inconsistent local output for {drv}")));
+            }
+            built.push(LocalBuild {
+                drv: drv.clone(),
+                store_path: path.clone(),
+                recipe_id: hex::encode([0; 32]),
+                nar_hash: crate::derivation::store::nix32(&[0; 32]),
+            });
+        }
+        let preview = Record {
+            version: 1,
+            inputs,
+            built,
+        };
+        preview.write_to(io::sink())?;
+        Ok(RecordedPlan {
+            plan,
+            inputs: preview.inputs,
+        })
     }
 }
 
@@ -141,16 +165,7 @@ impl LocalBuildReceipt {
     pub fn publish(&self, path: &Path) -> Result<[u8; 32], BuildError> {
         let parent = directory(path)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        let pin = {
-            let mut writer = Writer {
-                file: io::BufWriter::new(file.as_file_mut()),
-                remaining: LIMIT,
-                hash: Sha256::new(),
-            };
-            serde_json::to_writer(&mut writer, &self.0)?;
-            writer.flush()?;
-            writer.hash.finalize().into()
-        };
+        let pin = self.0.write_to(io::BufWriter::new(file.as_file_mut()))?;
         file.as_file().sync_all()?;
         file.persist_noclobber(path).map_err(|e| e.error)?;
         File::open(parent)?.sync_all()?;
@@ -242,18 +257,36 @@ fn directory(path: &Path) -> Result<&Path, BuildError> {
     Ok(parent)
 }
 
-struct Writer<'a> {
-    file: io::BufWriter<&'a mut File>,
+impl Record {
+    fn write_to(&self, file: impl Write) -> Result<[u8; 32], BuildError> {
+        let mut writer = Writer {
+            file,
+            remaining: LIMIT,
+            hash: Sha256::new(),
+        };
+        if let Err(e) = serde_json::to_writer(&mut writer, self) {
+            if e.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+                return Err(Invalid("local receipt too large".into()));
+            }
+            return Err(e.into());
+        }
+        writer.flush()?;
+        Ok(writer.hash.finalize().into())
+    }
+}
+
+struct Writer<W> {
+    file: W,
     remaining: usize,
     hash: Sha256,
 }
 
-impl Write for Writer<'_> {
+impl<W: Write> Write for Writer<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.remaining = self
             .remaining
             .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("local receipt too large"))?;
+            .ok_or(io::ErrorKind::FileTooLarge)?;
         self.file.write_all(bytes)?;
         self.hash.update(bytes);
         Ok(bytes.len())

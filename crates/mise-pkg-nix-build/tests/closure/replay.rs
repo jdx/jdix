@@ -70,8 +70,38 @@ fn only_definite_misses_can_be_recorded() {
         })
     };
     assert_eq!(record(&cache).unwrap().plan().builds().len(), 2);
+    let mut inconsistent = closure.clone();
+    inconsistent
+        .derivations
+        .get_mut(&closure.drv_path)
+        .unwrap()
+        .outputs
+        .insert("out".into(), super::OUT.into());
+    let changed = root.plan_recorded(&inconsistent, &client, &dirs.store, &dirs.builds, |key| {
+        cache.fetch(key)
+    });
+    assert!(matches!(changed, Err(BuildError::Invalid(reason)) if reason.contains("inconsistent")));
     cache.add(&closure.outputs()["out"], Node::File(vec![], false), &[]);
     assert!(matches!(record(&cache), Err(BuildError::Unsupported(_))));
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn planning_reserves_space_for_the_complete_encoded_receipt() {
+    let (root, mut closure) = package("world\n");
+    let cache = cache(&closure, b"not executed".to_vec());
+    let dirs = Dirs::new();
+    // A selection with a large label fits the raw budget, but the signed
+    // inputs, JSON escaping and local records must fit alongside it.
+    closure.attribute = "x".repeat(16 * 1024 * 1024 - 4096) + &"\n".repeat(1800);
+    let result = root.plan_recorded(
+        &closure,
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        |key| cache.fetch(key),
+    );
+    assert!(matches!(result, Err(BuildError::Invalid(reason)) if reason.contains("too large")));
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
 }
 
