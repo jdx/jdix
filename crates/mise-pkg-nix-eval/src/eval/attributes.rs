@@ -106,6 +106,8 @@ impl<'a> Eval<'a> {
                 "nixVersion" if self.target == Some(CompatibilityTarget::Nix2_36) => {
                     return Ok(Some(Head::String("2.36.0".into())));
                 }
+                "seq" => Primitive::Seq(None),
+                "deepSeq" => Primitive::DeepSeq(None),
                 "abort" => Primitive::Abort,
                 "typeOf" => Primitive::TypeOf,
                 "isAttrs" => Primitive::Is(Kind::Set),

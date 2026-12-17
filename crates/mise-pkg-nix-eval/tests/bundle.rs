@@ -464,3 +464,18 @@ fn less_than_uses_shared_identifier_order_and_rejects_path_ordering() {
         assert!(matches!(plan(&files), Err(Error::Type(_))));
     }
 }
+
+#[test]
+fn sequencing_does_not_skip_deferred_recipes_or_claim_complete_flake_data() {
+    let expr = r#"builtins.seq (derivation (throw "attrs")) "ignored""#;
+    assert_eq!(plan(&named(expr)), Err(Error::Throw("attrs".into())));
+    for expr in [
+        r#"builtins.deepSeq self "ignored""#,
+        r#"builtins.deepSeq [ (derivation {}) ] "ignored""#,
+    ] {
+        assert!(
+            matches!(plan(&named(expr)), Err(Error::Unsupported(_))),
+            "{expr}"
+        );
+    }
+}

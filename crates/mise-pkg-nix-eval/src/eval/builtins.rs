@@ -11,6 +11,8 @@ pub(super) enum Primitive {
     SplitVersion,
     CompareVersions(Option<Id>),
     LessThan(Option<Id>),
+    Seq(Option<Id>),
+    DeepSeq(Option<Id>),
     Abort,
     Floor,
     Ceil,
@@ -66,6 +68,16 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            Primitive::Seq(None) => Ok(Head::Primitive(Primitive::Seq(Some(arg)))),
+            Primitive::DeepSeq(None) => Ok(Head::Primitive(Primitive::DeepSeq(Some(arg)))),
+            Primitive::Seq(Some(first)) => {
+                self.inspect(first, depth)?;
+                self.force(arg, depth)
+            }
+            Primitive::DeepSeq(Some(first)) => {
+                self.force_deep(first, depth, &mut Default::default())?;
+                self.force(arg, depth)
+            }
             Primitive::FromJson => self.decode_json(arg, depth),
             Primitive::GetEnv => {
                 // Pure Nix still forces and type-checks the name. Never

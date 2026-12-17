@@ -229,6 +229,11 @@ impl<'a> Eval<'a> {
             imports: None,
         };
         let globals = BTreeMap::from([
+            ("__seq", Thunk::Done(Head::Primitive(Primitive::Seq(None)))),
+            (
+                "__deepSeq",
+                Thunk::Done(Head::Primitive(Primitive::DeepSeq(None))),
+            ),
             ("abort", Thunk::Done(Head::Primitive(Primitive::Abort))),
             (
                 "baseNameOf",

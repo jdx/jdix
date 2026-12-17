@@ -1,6 +1,7 @@
 use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH, Primitive, Thunk};
 use crate::parse::Param;
 use crate::{Error, Result};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,7 +35,7 @@ impl Kind {
 }
 
 impl<'a> Eval<'a> {
-    fn inspect(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+    pub(super) fn inspect(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
         let value = self.force(arg, depth)?;
         if let Head::Recipe(mut attrs) = value {
             // Recipes defer their arguments. A nested derivation is itself
@@ -64,6 +65,43 @@ impl<'a> Eval<'a> {
             }
         }
         Ok(value)
+    }
+
+    // A recursive container may already have a head even when one of
+    // its fields refers back to it. Strict cycles still fail in force.
+    pub(super) fn force_deep(
+        &mut self,
+        id: Id,
+        depth: usize,
+        seen: &mut HashSet<Id>,
+    ) -> Result<()> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::Limit);
+        }
+        self.charge(64)?;
+        let value = self.force(id, depth)?;
+        if !seen.insert(self.identity(id)) {
+            return Ok(());
+        }
+        match value {
+            Head::List(items) => {
+                for &item in items.iter() {
+                    self.force_deep(item, depth + 1, seen)?;
+                }
+            }
+            Head::Set(fields) => {
+                for (_, field) in self.identifier_order(&fields)? {
+                    self.force_deep(field, depth + 1, seen)?;
+                }
+            }
+            Head::Recipe(_) | Head::FlakeSelf(_) | Head::Raw(..) => {
+                return Err(Error::Unsupported("deepSeq on a partial attribute set"));
+            }
+            // Primitives, functions and the builtin namespace contain
+            // no user-supplied fields to traverse.
+            _ => {}
+        }
+        Ok(())
     }
 
     // Inspect only the outer value. In particular, path literals need no

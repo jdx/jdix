@@ -87,8 +87,8 @@ impl<'a> Eval<'a> {
                 if a.len() != b.len() {
                     return Ok(false);
                 }
-                let left = self.comparison_order(&a)?;
-                let right = self.comparison_order(&b)?;
+                let left = self.identifier_order(&a)?;
+                let right = self.identifier_order(&b)?;
                 for ((ka, x), (kb, y)) in left.into_iter().zip(right) {
                     self.charge(1 + ka.len().min(kb.len()))?;
                     if ka != kb || !self.equal_item(x, y, depth + 1)? {
@@ -165,7 +165,10 @@ impl<'a> Eval<'a> {
         }
     }
 
-    fn comparison_order<'s>(&mut self, fields: &'s Fields<'a>) -> Result<Vec<(&'s str, Id)>> {
+    pub(super) fn identifier_order<'s>(
+        &mut self,
+        fields: &'s Fields<'a>,
+    ) -> Result<Vec<(&'s str, Id)>> {
         let mut sorted = Vec::new();
         for (name, id) in fields {
             self.charge(64 + name.len())?;
