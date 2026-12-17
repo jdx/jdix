@@ -1,0 +1,203 @@
+//! Logical store paths per <https://nix.dev/manual/nix/2.36/protocols/store-path>.
+//! These functions compute identities only. They do not verify the inputs,
+//! serialize derivations, or access the host store.
+
+use crate::{
+    Error,
+    metadata::{ALPHABET, PREFIX, path_hash},
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+/// A recursive SHA-256 fixed output or source tree without self-references.
+/// Pass the hash of the uncompressed NAR and the full store paths it
+/// references, treated as a set. The caller must exclude self-referencing
+/// objects because their digest cannot be computed from the raw NAR alone.
+pub fn nar(name: &str, nar_sha256: [u8; 32], references: &[&str]) -> Result<String, Error> {
+    finish(referenced("source", references)?, name, nar_sha256)
+}
+
+/// Text object, including any referenced paths from the string context.
+pub fn text(name: &str, contents: &[u8], references: &[&str]) -> Result<String, Error> {
+    finish(
+        referenced("text", references)?,
+        name,
+        Sha256::digest(contents).into(),
+    )
+}
+
+/// Flat fixed output. Pass the SHA-256 of the file bytes, without NAR framing.
+pub fn flat(name: &str, file_sha256: [u8; 32]) -> Result<String, Error> {
+    let inner = Sha256::digest(format!("fixed:out:sha256:{}:", hex(file_sha256)));
+    finish(Sha256::new_with_prefix("output:out"), name, inner.into())
+}
+
+/// Input-addressed output. The caller supplies the SHA-256 of the fully
+/// masked derivation and its original name (without an output suffix).
+pub fn output(derivation_name: &str, id: &str, masked_sha256: [u8; 32]) -> Result<String, Error> {
+    if derivation_name.is_empty()
+        || id.is_empty()
+        || id == "drvPath"
+        || derivation_name.len() > 211
+        || id.len() > 211
+    {
+        return Err(Error::InvalidPath);
+    }
+    let name = if id == "out" {
+        derivation_name.to_owned()
+    } else {
+        format!("{derivation_name}-{id}")
+    };
+    finish(
+        Sha256::new_with_prefix(format!("output:{id}")),
+        &name,
+        masked_sha256,
+    )
+}
+
+fn referenced(kind: &str, references: &[&str]) -> Result<Sha256, Error> {
+    let mut state = Sha256::new_with_prefix(kind);
+    let mut unique = BTreeSet::new();
+    for path in references {
+        path_hash(path).ok_or(Error::InvalidPath)?;
+        unique.insert(*path);
+    }
+    for path in unique {
+        state.update(b":");
+        state.update(path);
+    }
+    Ok(state)
+}
+
+fn hex(bytes: [u8; 32]) -> String {
+    format!("{:x}", sha2::digest::Output::<Sha256>::from(bytes))
+}
+
+fn finish(mut state: Sha256, name: &str, inner: [u8; 32]) -> Result<String, Error> {
+    if name.len() > 211 {
+        return Err(Error::InvalidPath);
+    }
+    state.update(format!(":sha256:{}:/nix/store:{name}", hex(inner)));
+    let mut folded = [0u8; 20];
+    for (i, byte) in state.finalize().into_iter().enumerate() {
+        folded[i % 20] ^= byte;
+    }
+    // Five little-endian bytes yield eight Nix32 digits. Emit the most
+    // significant digit of the most significant block first.
+    let mut path = String::from(PREFIX);
+    for block in folded.rchunks_exact(5) {
+        let mut bytes = [0; 8];
+        bytes[..5].copy_from_slice(block);
+        let value = u64::from_le_bytes(bytes);
+        for i in (0..8).rev() {
+            path.push(ALPHABET[((value >> (i * 5)) & 31) as usize] as char);
+        }
+    }
+    path.push('-');
+    path.push_str(name);
+    path_hash(&path).ok_or(Error::InvalidPath)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Synthetic vectors checked with an offline Nix 2.36.0 local store.
+    #[test]
+    fn flat_and_recursive_fixed_outputs() {
+        let hash = Sha256::digest(b"payload").into();
+        assert_eq!(
+            flat("demo", hash).unwrap(),
+            "/nix/store/93d9n0r8mz8dm8q2a66n38aw4wfgxd1j-demo"
+        );
+        assert_eq!(
+            nar("demo", hash, &[]).unwrap(),
+            "/nix/store/q1bjr16r5p69iq3kbgfwynfnb6mcyxgw-demo"
+        );
+    }
+
+    fn digest(hex: &str) -> [u8; 32] {
+        std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    #[test]
+    fn recursive_tree() {
+        // nix store add-path --name sample-tree on a directory containing
+        // a single non-executable file named sample with bytes "synthetic\n".
+        let hash = digest("a63c07935db77778031e9d9bd50cd48bf9e8da04d713c8d9e50ab97126308d6b");
+        assert_eq!(
+            nar("sample-tree", hash, &[]).unwrap(),
+            "/nix/store/8rsq1zfi96lh9brm2qc86dxmbwl5nh0j-sample-tree"
+        );
+    }
+
+    #[test]
+    fn text_context_is_a_set() {
+        let a = text("a", b"x", &[]).unwrap();
+        let b = text("b", b"y", &[]).unwrap();
+        let contents = format!("{b}:{a}:{b}");
+        assert_eq!(
+            text("joined", contents.as_bytes(), &[&b, &a, &b]).unwrap(),
+            "/nix/store/0cv47b0p6lj8s1lixzlp2d0vllpgmjsi-joined"
+        );
+    }
+
+    #[test]
+    fn recursive_references() {
+        // nix store make-content-addressed on the joined text above.
+        // The NAR contains the rewritten references in the same b:a:b order.
+        let a = "/nix/store/bgx7nx44cfl4yl5cqgmq9vnszn9xmk2q-a";
+        let b = "/nix/store/8b478wsg6sg4nf9dyii1r7vcgqz9hmpk-b";
+        let hash = digest("f4a9264d2373d51110709cde485862cdb78ee5261995ccfbada0a058a59e95cc");
+        let joined = nar("joined", hash, &[a, b]).unwrap();
+        assert_eq!(joined, "/nix/store/kxldldj9ri6d7axn6v7s051grf5xkh1h-joined");
+        assert_eq!(joined, nar("joined", hash, &[b, a, b]).unwrap());
+    }
+
+    #[test]
+    fn multiple_outputs_share_the_masked_digest() {
+        let masked = br#"Derive([("dev","","",""),("out","","","")],[],[],"x86_64-linux","/dummy",[],[("builder","/dummy"),("dev",""),("name","sample"),("out",""),("outputs","out dev"),("system","x86_64-linux")])"#;
+        let hash = Sha256::digest(masked).into();
+        assert_eq!(
+            output("sample", "out", hash).unwrap(),
+            "/nix/store/qzib80bv33qcxhfl6f1wrxq7bc9ld2qj-sample"
+        );
+        assert_eq!(
+            output("sample", "dev", hash).unwrap(),
+            "/nix/store/ww576i2rwhp2w0cfqamcpxrchvhzqjdp-sample-dev"
+        );
+    }
+
+    #[test]
+    fn reject_noncanonical_inputs() {
+        for name in [
+            "",
+            ".",
+            "..",
+            ".-a",
+            "..-b",
+            "a/b",
+            "a:b",
+            "abc\0",
+            "é",
+            &"x".repeat(212),
+        ] {
+            assert!(flat(name, [0; 32]).is_err());
+        }
+        for id in ["", "drvPath", "bad:id", "bad/id"] {
+            assert!(output("name", id, [0; 32]).is_err());
+        }
+        assert!(output(&"x".repeat(211), "out", [0; 32]).is_ok());
+        assert!(output(&"x".repeat(211), "dev", [0; 32]).is_err());
+        for path in [
+            "/nix/store/short-a",
+            "/tmp/a",
+            "self",
+            "/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a/sub",
+        ] {
+            assert!(text("a", b"", &[path]).is_err());
+            assert!(nar("a", [0; 32], &[path]).is_err());
+        }
+    }
+}
