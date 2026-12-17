@@ -210,7 +210,7 @@ impl BuildGraph {
                     continue;
                 }
             };
-            pending.push((name, true));
+            pending.push((name.clone(), true));
             let edges = drv.inputs.required()?;
             let mut direct = BTreeSet::new();
             let mut external = Vec::new();
@@ -238,6 +238,18 @@ impl BuildGraph {
             // object or a declared output. Planning that node checks its
             // references against its actual closure again.
             let closure = pool.closure(external)?;
+            // A kept output that its own build mounts, such as one in the
+            // sandbox shell's closure, would sit read-only where the builder
+            // must create it again.
+            if let Some(out) = drv.outputs.values().find(|o| {
+                kept_paths.contains(o.path.as_str())
+                    && (closure.contains_key(&o.path) || shared.contains_key(&o.path))
+            }) {
+                return Err(Unsupported(format!(
+                    "{name} must be rebuilt, but its valid output {STORE}{} is one of its own inputs",
+                    out.path
+                )));
+            }
             check_references(drv, |name| {
                 drv.outputs.values().any(|o| o.path == name)
                     || direct.contains(name)

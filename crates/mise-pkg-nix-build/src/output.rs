@@ -381,13 +381,36 @@ pub(super) fn canonicalize(path: &Path, depth: usize) -> Result<(), BuildError> 
 /// directory. Links are hashed as data and never followed. As in Nix, a
 /// file is executable exactly when its owner can execute it.
 pub(super) fn nar_digest<D: Digest>(root: &Path) -> Result<sha2::digest::Output<D>, BuildError> {
-    fn string<D: Digest>(hash: &mut D, bytes: &[u8]) {
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
-        hash.update(&[0; 8][..(8 - bytes.len() % 8) % 8]);
-    }
     let mut hash = D::new();
-    string(&mut hash, b"nix-archive-1");
+    nar_write(root, &mut DigestWriter(&mut hash))?;
+    Ok(hash.finalize())
+}
+
+/// The size of an object's NAR, under the same rules as [nar_digest].
+pub(crate) fn nar_size(root: &Path) -> Result<u64, BuildError> {
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    nar_write(root, &mut counter)?;
+    Ok(counter.0)
+}
+
+fn nar_write<W: std::io::Write>(root: &Path, hash: &mut W) -> Result<(), BuildError> {
+    fn string<W: std::io::Write>(hash: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+        hash.write_all(&(bytes.len() as u64).to_le_bytes())?;
+        hash.write_all(bytes)?;
+        hash.write_all(&[0; 8][..(8 - bytes.len() % 8) % 8])
+    }
+    string(hash, b"nix-archive-1")?;
     // Directory entries are closed after their children.
     enum Step {
         Open(PathBuf, usize),
@@ -398,9 +421,9 @@ pub(super) fn nar_digest<D: Digest>(root: &Path) -> Result<sha2::digest::Output<
         let (path, depth) = match step {
             Step::Open(path, depth) => (path, depth),
             Step::Close(depth) => {
-                string(&mut hash, b")");
+                string(hash, b")")?;
                 if depth > 0 {
-                    string(&mut hash, b")");
+                    string(hash, b")")?;
                 }
                 continue;
             }
@@ -411,16 +434,16 @@ pub(super) fn nar_digest<D: Digest>(root: &Path) -> Result<sha2::digest::Output<
         }
         let meta = path.symlink_metadata()?;
         if depth > 0 {
-            string(&mut hash, b"entry");
-            string(&mut hash, b"(");
-            string(&mut hash, b"name");
-            string(&mut hash, path.file_name().unwrap().as_encoded_bytes());
-            string(&mut hash, b"node");
+            string(hash, b"entry")?;
+            string(hash, b"(")?;
+            string(hash, b"name")?;
+            string(hash, path.file_name().unwrap().as_encoded_bytes())?;
+            string(hash, b"node")?;
         }
-        string(&mut hash, b"(");
-        string(&mut hash, b"type");
+        string(hash, b"(")?;
+        string(hash, b"type")?;
         if meta.is_dir() {
-            string(&mut hash, b"directory");
+            string(hash, b"directory")?;
             let mut names = fs::read_dir(&path)?
                 .map(|entry| entry.map(|e| e.file_name()))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -435,38 +458,35 @@ pub(super) fn nar_digest<D: Digest>(root: &Path) -> Result<sha2::digest::Output<
             continue;
         }
         if meta.is_file() {
-            string(&mut hash, b"regular");
+            string(hash, b"regular")?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 if meta.permissions().mode() & 0o100 != 0 {
-                    string(&mut hash, b"executable");
-                    string(&mut hash, b"");
+                    string(hash, b"executable")?;
+                    string(hash, b"")?;
                 }
             }
-            string(&mut hash, b"contents");
-            hash.update(meta.len().to_le_bytes());
-            let copied = std::io::copy(&mut File::open(&path)?, &mut DigestWriter(&mut hash))?;
+            string(hash, b"contents")?;
+            hash.write_all(&meta.len().to_le_bytes())?;
+            let copied = std::io::copy(&mut File::open(&path)?, hash)?;
             if copied != meta.len() {
                 return Err(invalid());
             }
-            hash.update(&[0; 8][..((8 - meta.len() % 8) % 8) as usize]);
+            hash.write_all(&[0; 8][..((8 - meta.len() % 8) % 8) as usize])?;
         } else if meta.is_symlink() && depth > 0 {
-            string(&mut hash, b"symlink");
-            string(&mut hash, b"target");
-            string(
-                &mut hash,
-                fs::read_link(&path)?.as_os_str().as_encoded_bytes(),
-            );
+            string(hash, b"symlink")?;
+            string(hash, b"target")?;
+            string(hash, fs::read_link(&path)?.as_os_str().as_encoded_bytes())?;
         } else {
             return Err(invalid());
         }
-        string(&mut hash, b")");
+        string(hash, b")")?;
         if depth > 0 {
-            string(&mut hash, b")");
+            string(hash, b")")?;
         }
     }
-    Ok(hash.finalize())
+    Ok(())
 }
 
 /// Feeds written bytes into a digest.

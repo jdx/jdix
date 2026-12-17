@@ -197,11 +197,11 @@ fn a_partially_cached_derivation_builds_and_keeps_its_cached_outputs() {
 }
 
 #[test]
-fn a_cached_output_installed_with_the_sandbox_shell_is_kept() {
+fn a_cached_output_in_the_sandbox_shell_fails_planning_clearly() {
     // Only lib's `dev` is needed and it is missing, so lib is built. Its
-    // cached `out` enters the store only with the sandbox shell, after every
-    // needed output was decided, and must still be kept rather than left
-    // unbound.
+    // cached `out` enters the store only with the sandbox shell. The build
+    // would have to recreate it where the shell's copy is mounted, so
+    // planning fails with that reason rather than an ambiguous output.
     const SHELL: &str = "/nix/store/mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm-shell";
     let mut cache = FakeCache::new();
     populate_multi(&mut cache, b"", &[BUSYBOX, STDENV, SCRIPT2, LIB]);
@@ -212,11 +212,11 @@ fn a_cached_output_installed_with_the_sandbox_shell_is_kept() {
     let stdenv = closure.derivations.get_mut(STDENV_DRV).unwrap();
     stdenv.json["env"]["shell"] = json!(format!("{SHELL}/bin/sh"));
     let dirs = Dirs::new();
-    let plan = plan_multi(&closure, None, &cache, &dirs).unwrap();
-    assert_eq!(plan.builds(), [LIB_DRV, APP_DRV]);
-    assert!(plan.objects().any(|o| o.store_path == LIB));
-    // It was never a needed output, so it is not reported as substituted.
-    assert!(!cached(&plan).iter().any(|(drv, _, _)| *drv == LIB_DRV));
+    let error = plan_multi(&closure, None, &cache, &dirs).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(LIB) && m.contains("own inputs")),
+        "{error}"
+    );
 }
 
 #[test]

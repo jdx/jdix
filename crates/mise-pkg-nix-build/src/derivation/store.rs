@@ -831,10 +831,27 @@ impl StorePlan {
             .collect();
         let mut outputs = BTreeMap::new();
         for (name, audit) in &audits {
+            let path = self.outputs[*name].as_str();
+            let output = self.finish(&objects, path);
             if self.kept.contains(*name) {
+                // Both the rebuilt copy and the valid object kept in its
+                // place must pass the output's checks.
+                if let Some(checks) = self.checks.get(*name) {
+                    let mut rebuilt = objects.clone();
+                    rebuilt.insert(
+                        path,
+                        LocalObject {
+                            store_path: format!("{STORE}{path}"),
+                            nar_hash: nix32(&audit.nar_sha256),
+                            path: self.directory.join(path),
+                            references: audit.references.clone(),
+                        },
+                    );
+                    checks.check(&self.finish(&rebuilt, path), audit.nar_size)?;
+                    checks.check(&output, output::nar_size(&output.object.path)?)?;
+                }
                 continue;
             }
-            let output = self.finish(&objects, &self.outputs[*name]);
             if let Some(checks) = self.checks.get(*name) {
                 checks.check(&output, audit.nar_size)?;
             }

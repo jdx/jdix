@@ -425,3 +425,74 @@ fn partially_cached_outputs_keep_the_valid_objects() {
     shadow.bindings.remove(&edge);
     assert!(plan(&shadow).is_err());
 }
+
+/// A kept output keeps its checks: the rebuilt copy and the valid object
+/// that replaces it must both pass them.
+#[test]
+fn kept_outputs_pass_their_output_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (builds, inputs) = fixture(&root, b"not executed");
+    let mut doc = three();
+    let drv = &mut doc["derivations"][MULTI];
+    drv["env"] = json!({ "out": OUT, "dev": DEV, "lib": LIB });
+    drv["structuredAttrs"] = json!({
+        "builder": format!("{TOOL}/bin/sh"),
+        "name": "multi",
+        "system": system(),
+        "outputs": ["out", "dev", "lib"],
+        "outputChecks": {
+            "lib": { "maxSize": 1024, "disallowedReferences": [TOOL] },
+        },
+    });
+    let run = |cached: &str, references: &[&str], rebuilt: String| {
+        let dir = root.join("objects/cached-lib");
+        let _ = crate::derivation::store::remove_tree(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lib.so"), cached).unwrap();
+        let mut inputs = inputs.clone();
+        inputs.objects.push(LocalObject {
+            store_path: LIB.into(),
+            nar_hash: nix32(&[3; 32]),
+            path: dir,
+            references: references.iter().map(|r| (*r).to_owned()).collect(),
+        });
+        let edge = Input::Output {
+            drv: MULTI.into(),
+            output: "lib".into(),
+        };
+        inputs.bindings.insert(edge, LIB.into());
+        for entry in builds.read_dir().unwrap() {
+            crate::derivation::store::remove_tree(&entry.unwrap().path()).unwrap();
+        }
+        let graph = graph(&builds, &doc, MULTI, &inputs);
+        graph.run(&mut BuildCache::default(), None, |plan| {
+            write(
+                plan,
+                &[
+                    ("out", "".into()),
+                    ("dev", "".into()),
+                    ("lib", rebuilt.clone()),
+                ],
+            )
+        })
+    };
+    let outputs = run("cached", &[], "rebuilt".into()).unwrap();
+    assert_eq!(outputs.keys().collect::<Vec<_>>(), ["dev", "out"]);
+    let large = "x".repeat(2048);
+    for (cached, references, rebuilt) in [
+        // The rebuilt copy.
+        ("cached", &[][..], large.clone()),
+        ("cached", &[][..], TOOL.to_owned()),
+        // The kept object.
+        (large.as_str(), &[][..], "rebuilt".to_owned()),
+        ("cached", &[TOOL][..], "rebuilt".to_owned()),
+    ] {
+        match run(cached, references, rebuilt) {
+            Err(BuildError::TooLarge { output, .. } | BuildError::Disallowed { output, .. }) => {
+                assert_eq!(output, LIB)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
