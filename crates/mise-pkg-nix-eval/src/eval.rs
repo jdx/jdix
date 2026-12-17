@@ -464,7 +464,21 @@ impl<'a> Eval<'a> {
     }
 
     fn force_thunk(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
-        let result = match self.heap[id].clone() {
+        let thunk = self.heap[id].clone();
+        // A compact field may be a bare variable. Expand it before dispatch
+        // so forwarding an argument keeps the original thunk's identity.
+        #[cfg(feature = "verified-sources")]
+        let thunk = match thunk {
+            Thunk::Pending(Expr::Compact(part), env) => {
+                if depth + 1 >= self.depth_limit {
+                    return Err(Error::Limit);
+                }
+                self.charge(128 + part.reparse_cost())?;
+                Thunk::Pending(part.get()?, env)
+            }
+            other => other,
+        };
+        let result = match thunk {
             Thunk::Unsupported(feature) => return Err(Error::Unsupported(feature)),
             Thunk::Alias(target) => return self.force(target, depth),
             Thunk::Busy => return Err(Error::Recursion),

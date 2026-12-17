@@ -190,3 +190,18 @@ fn forced_fields_share_a_reparse_budget_and_repeated_uses_share_syntax() {
         &Error::Limit
     );
 }
+
+#[test]
+fn compact_fields_preserve_the_identity_of_forwarded_functions() {
+    // Stock Nix compares the function by identity inside the result sets.
+    let module = "fn: { forward = fn; }";
+    let expr = r#"let wrap = import ./large.nix; ident = x: x; in
+        if (wrap ident) == (wrap ident) && (wrap ident) != (wrap (x: x))
+        then "shared" else "unexpected""#;
+    for source in [module.to_owned(), padded(module)] {
+        assert_eq!(
+            plan(expr, &[("large.nix", source.as_bytes())]),
+            Ok("shared".into())
+        );
+    }
+}
