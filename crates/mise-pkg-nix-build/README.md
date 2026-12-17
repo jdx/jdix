@@ -173,7 +173,7 @@ Every isolated build first runs the host's `true` in the host sandbox. On macOS 
 
 Call `check_sandbox()` ahead of time to skip builds on a host that can't run them. An error means no build can run here, so go straight to a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when the check was inconclusive: it found no Bubblewrap setup failure but never saw the probe run. That happens when the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, those binds were refused, the probe was killed, or it couldn't be started because of a temporary resource limit (for example, running out of file descriptors or memory). Any other failure to launch Bubblewrap, such as a missing, non-executable or corrupt binary, is an error. An unverified result is not evidence that the sandbox works.
 
-Both success results describe the host, not a particular build. The check never mounts a build's staged inputs or private build directory, so a build can still fail with `BuildError::Failed` if the host denies one of those binds. Treat a failed build as a possible reason to use the cache too:
+Both success results describe the host, not a particular build. The check never mounts a build's staged inputs or private build directory, so a build can still fail with `BuildError::Failed` if the host denies one of those binds. Treat a failed build as a possible reason to use the cache too. `BuildError::Disallowed` and `BuildError::TooLarge` are different: the build ran, and its output broke the derivation's own `outputChecks`. As in Nix, a cached substitute is not checked against those rules, so falling back accepts it on the cache's signature alone. Stop instead if the rules must hold whatever the output's origin:
 
 ```rust
 use mise_pkg_nix_build::check_sandbox;
@@ -182,7 +182,8 @@ if let Err(error) = check_sandbox() {
     eprintln!("{error}");
     // Install a cached output instead of building it.
 } else {
-    // Build, and fall back to the cache if the build fails.
+    // Build, and fall back to the cache if the build fails or the
+    // sandbox refuses it.
 }
 ```
 

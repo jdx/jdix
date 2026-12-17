@@ -11,7 +11,9 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-const POLICY: &str = "mise-pkg-nix-build-store-v1";
+// v2: placeholders resolve to the output path, and structured attributes
+// reach the builder through files.
+const POLICY: &str = "mise-pkg-nix-build-store-v2";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// Sandbox locations that the executor provides itself.
