@@ -615,3 +615,40 @@ fn bootstrap_retry_preserves_committed_records_and_rejects_redirection() {
     symlink(outside, directory).unwrap();
     assert!(Registry::initialize(&store).is_err());
 }
+
+#[test]
+fn conflicting_dependency_names_stop_before_any_archive_is_published() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let object = dep
+        .client
+        .install(DEP, &store, |key| Ok(dep.fetch(key)))
+        .unwrap()
+        .remove(0)
+        .object;
+    let alternate = DEP.replace("library", "Library");
+    let other = Cache::signed(&alternate, "", &bytes, &bytes);
+    let root = Cache::signed(ROOT, &alternate, &bytes, &bytes);
+    let mut archives = 0;
+    let result = root.client.install(ROOT, &store, |key| {
+        if key.starts_with("nar/") {
+            archives += 1;
+        }
+        Ok(if key.starts_with('1') {
+            other.fetch(key)
+        } else {
+            root.fetch(key)
+        })
+    });
+    assert!(result.is_err());
+    assert!(!store.join(NAME).exists());
+    assert_eq!(archives, 0);
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    assert!(registry.plan(&inventory(&entries), 1, 0).is_ok());
+}

@@ -60,8 +60,11 @@ pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<
         dependencies: HashSet::new(),
         verbatim: false,
     };
-    install_archive(&path, &links, nar.len() as u64, &nar_hash, || Ok(nar))?;
-    crate::gc::check_reuse(store, std::iter::once(basename))?;
+    if let Publication::Reused =
+        install_archive(&path, &links, nar.len() as u64, &nar_hash, || Ok(nar))?
+    {
+        crate::gc::check_reuse(store, basename)?;
+    }
     Ok(InstalledSource { path, nar_hash })
 }
 
@@ -142,6 +145,16 @@ impl Client {
             path: store.display().to_string(),
             source,
         })?;
+        let missing = crate::gc::preflight(
+            &store,
+            objects
+                .iter()
+                .map(|object| &object.store_path[PREFIX.len()..]),
+        )
+        .map_err(|source| Error::Store {
+            path: store.display().to_string(),
+            source,
+        })?;
         // Reverse breadth-first order can visit a shared dependency too late.
         // Walk references in postorder, skipping back edges. Absolute links
         // across a back edge fail closed even with a populated local cache.
@@ -159,7 +172,8 @@ impl Client {
                 }
                 continue;
             }
-            let path = store.join(&object.store_path[PREFIX.len()..]);
+            let name = &object.store_path[PREFIX.len()..];
+            let path = store.join(name);
             let links = nar::Links {
                 store: &store,
                 dependencies: object
@@ -170,25 +184,20 @@ impl Client {
                     .collect(),
                 verbatim,
             };
-            install_one(object, &path, &links, &mut fetch).map_err(|source| Error::Store {
+            let local = |source| Error::Store {
                 path: object.store_path.clone(),
                 source,
-            })?;
+            };
+            if let Publication::Reused =
+                install_one(object, &path, &links, &mut fetch).map_err(local)?
+                && missing.contains(name)
+            {
+                // A concurrent writer won since preflight. Matching bytes
+                // alone cannot distinguish a case-folded path alias.
+                crate::gc::check_reuse(&store, name).map_err(local)?;
+            }
             verified.insert(object.store_path.as_str());
         }
-        // Include warm hits and lost publication races in one exact-name
-        // scan. Every new object was also checked under the publication
-        // lock before its rename. No registry guard crosses a fetch.
-        crate::gc::check_reuse(
-            &store,
-            objects
-                .iter()
-                .map(|object| &object.store_path[PREFIX.len()..]),
-        )
-        .map_err(|source| Error::Store {
-            path: store.display().to_string(),
-            source,
-        })?;
         let installed = objects
             .into_iter()
             .map(|object| Installed {
@@ -346,12 +355,17 @@ impl Stage {
     }
 }
 
+enum Publication {
+    Reused,
+    Published,
+}
+
 fn install_one<R: Read>(
     object: &Object,
     path: &Path,
     links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
-) -> io::Result<()> {
+) -> io::Result<Publication> {
     install_archive(path, links, object.nar_size, &object.nar_hash, || {
         let store = links.store;
         let transfer = verified_file(
@@ -383,14 +397,14 @@ fn install_archive<R: Read>(
     nar_size: u64,
     nar_hash: &str,
     open: impl FnOnce() -> io::Result<R>,
-) -> io::Result<()> {
+) -> io::Result<Publication> {
     let basename = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash);
     match path.symlink_metadata() {
-        Ok(_) => return verify(path),
+        Ok(_) => return verify(path).map(|()| Publication::Reused),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -419,7 +433,7 @@ fn install_archive<R: Read>(
         }
         if error.kind() == io::ErrorKind::AlreadyExists {
             // A concurrent installer won publication. Verify its tree too.
-            return verify(path);
+            return verify(path).map(|()| Publication::Reused);
         }
         return Err(error);
     }
@@ -430,7 +444,7 @@ fn install_archive<R: Read>(
         drop(stage);
     }
     fsync(&store_dir)?;
-    Ok(())
+    Ok(Publication::Published)
 }
 
 // The registry validates all paths and matches the exact installed name

@@ -6,7 +6,7 @@ use crate::{
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, fsync, open, renameat_with};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -32,8 +32,11 @@ fn sync_directory(dir: &File) -> io::Result<()> {
 
 // A cache key can identify only one name in a complete inventory. Compare
 // directory entries byte-for-byte even on case-insensitive filesystems.
-// Return false for missing names, but always reject a conflicting name.
-fn installed_names<'a>(store: &Path, names: impl IntoIterator<Item = &'a str>) -> io::Result<bool> {
+// Return absent names so callers can recognize later publication races.
+fn missing_names<'a>(
+    store: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> io::Result<HashSet<&'a str>> {
     let mut expected = HashMap::new();
     for name in names {
         let (key, _) = name
@@ -66,7 +69,10 @@ fn installed_names<'a>(store: &Path, names: impl IntoIterator<Item = &'a str>) -
             *found = true;
         }
     }
-    Ok(expected.values().all(|(_, found)| *found))
+    Ok(expected
+        .into_values()
+        .filter_map(|(name, found)| (!found).then_some(name))
+        .collect())
 }
 
 // The shared store lock held by installers excludes concurrent initialization.
@@ -78,17 +84,22 @@ fn open_registry(store: &Path) -> io::Result<Option<File>> {
     }
 }
 
-// Resolving a pathname on a case-insensitive volume doesn't prove that
-// its exact signed spelling can be used in a receipt.
-pub(crate) fn check_reuse<'a>(
+// Scan once before any dependency can be accepted or published. Published
+// objects are never replaced, so only initially missing names can race.
+pub(crate) fn preflight<'a>(
     store: &Path,
-    names: impl Iterator<Item = &'a str>,
-) -> io::Result<()> {
-    if let Some(directory) = open_registry(store)? {
-        let _guard = StoreLock::shared(directory)?;
-        if !installed_names(store, names)? {
-            return Err(invalid("installed name differs from signed name"));
-        }
+    names: impl IntoIterator<Item = &'a str>,
+) -> io::Result<HashSet<&'a str>> {
+    let Some(directory) = open_registry(store)? else {
+        return Ok(HashSet::new());
+    };
+    let _guard = StoreLock::shared(directory)?;
+    missing_names(store, names)
+}
+
+pub(crate) fn check_reuse(store: &Path, name: &str) -> io::Result<()> {
+    if !preflight(store, [name])?.is_empty() {
+        return Err(invalid("installed name differs from signed name"));
     }
     Ok(())
 }
@@ -99,7 +110,7 @@ pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<St
         return Ok(None);
     };
     let guard = StoreLock::exclusive(directory)?;
-    installed_names(store, [name])?;
+    missing_names(store, [name])?;
     Ok(Some(guard))
 }
 
@@ -228,7 +239,7 @@ impl Registry {
             let names = std::iter::once(&object.store_path)
                 .chain(&object.references)
                 .map(|path| &path[metadata::PREFIX.len()..]);
-            if !installed_names(&self.store, names)? {
+            if !missing_names(&self.store, names)?.is_empty() {
                 return Err(invalid("root or direct reference is not installed"));
             }
             store::verify_inventory_object(&self.store, object)?;
