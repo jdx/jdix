@@ -53,7 +53,7 @@ fn skips_the_shell_output_and_build_only_inputs_even_on_a_root_cache_hit() {
     populate(
         &mut cache,
         b"not executed",
-        &[OUT, BUSYBOX, TOOL, STDENV, BUILDER, SRC],
+        &[OUT, BUSYBOX, TOOL, STDENV, BUILDER, src()],
     );
     let dirs = Dirs::new();
     let staged = dev_shell_inputs(
@@ -66,7 +66,7 @@ fn skips_the_shell_output_and_build_only_inputs_even_on_a_root_cache_hit() {
     .unwrap();
     assert_eq!(
         store_paths(staged.iter().map(|object| object.store_path.as_str())),
-        store_paths([BUSYBOX, TOOL, STDENV, BUILDER, SRC])
+        store_paths([BUSYBOX, TOOL, STDENV, BUILDER, src()])
     );
     assert!(!cache.requested(OUT));
     assert!(!cache.requested(BOOT));
@@ -86,7 +86,7 @@ fn misses_and_corrupt_inputs_never_fall_back_to_a_build() {
     populate(
         &mut cache,
         b"not executed",
-        &[BUSYBOX, STDENV, BUILDER, SRC],
+        &[BUSYBOX, STDENV, BUILDER, src()],
     );
     let dirs = Dirs::new();
     let stage = |cache: &FakeCache| {
@@ -134,7 +134,7 @@ fn staging_needs_known_inputs_but_never_builds_the_shell_itself() {
     populate(
         &mut cache,
         b"not executed",
-        &[BUSYBOX, TOOL, STDENV, BUILDER, SRC],
+        &[BUSYBOX, TOOL, STDENV, BUILDER, src()],
     );
     let dirs = Dirs::new();
     let stage = |shell: &FlakeClosure| {
@@ -175,7 +175,7 @@ fn verifies_all_shell_metadata_before_publication_and_rechecks_shared_files() {
     populate(
         &mut cache,
         b"original",
-        &[BUSYBOX, STDENV, BUILDER, SRC, TOOL],
+        &[BUSYBOX, STDENV, BUILDER, src(), TOOL],
     );
     let dirs = Dirs::new();
     let stage = |cache: &FakeCache| {

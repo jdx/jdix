@@ -322,7 +322,16 @@ impl<'a> Eval<'a> {
         let mode = env.get("outputHashMode").map(String::as_str);
         let structured = structured.then_some(&json);
         if let Some(hash) = env.get("outputHash") {
-            let hash = FixedHash::parse(hash, algo, mode)
+            // Nix accepts one extra '=' in SHA-256 SRI (for example
+            // nixpkgs' Python 3.13.16). Keep the original spelling in the
+            // recipe. Only the output digest uses the canonical padding.
+            let digest = hash
+                .strip_suffix('=')
+                .filter(|s| {
+                    s.starts_with("sha256-") && s.len() == "sha256-".len() + 44 && s.ends_with('=')
+                })
+                .unwrap_or(hash);
+            let hash = FixedHash::parse(digest, algo, mode)
                 .map_err(|_| Error::Unsupported("invalid or unsupported output hash"))?;
             let fixed = recipe
                 .compute_fixed(hash)

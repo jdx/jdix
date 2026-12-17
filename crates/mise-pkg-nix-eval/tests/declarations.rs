@@ -389,3 +389,73 @@ fn nixpkgs_shorthand_requires_the_exact_indirect_ref_and_official_forge_pin() {
         assert!(reconcile(&input(&format!("nixpkgs/{name}")), &lock.to_string()).is_err());
     }
 }
+
+#[test]
+fn github_revision_query_requires_the_exact_original_pin() {
+    let mut pin = lock();
+    pin["nodes"]["helpers_2"]["original"]["rev"] = json!(REV);
+    let locked = pin.to_string();
+    let source = |url: &str| ROOT.replace("github:tools/helpers", url);
+    let query = format!("github:tools/helpers?rev={REV}");
+    let graph = reconcile(&source(&query), &locked).unwrap();
+    assert_eq!(graph, resolve(&locked).unwrap());
+    assert!(reconcile(&source(&query), &lock().to_string()).is_err());
+    for wrong in [
+        format!("{query}&rev={REV}"),
+        format!("{query}?rev={REV}"),
+        format!("{query}&dir=lib"),
+        format!("{query}&host=elsewhere"),
+        format!("github:tools/helpers/{REV}?rev={REV}"),
+        format!("github:tools/helpers?dir=lib&rev={REV}"),
+        format!("github:tools/helpers?ref={REV}"),
+        query.replace(REV, &REV[..12]),
+        query.replace(REV, &REV.to_uppercase()),
+        query.replace(REV, &"1".repeat(40)),
+        query.replace("tools", "other"),
+        query.replace("?rev=", "%3Frev%3D"),
+    ] {
+        assert!(reconcile(&source(&wrong), &locked).is_err(), "{wrong}");
+    }
+    let mut directory = lock();
+    for key in ["locked", "original"] {
+        directory["nodes"]["helpers_2"][key]["dir"] = json!(format!("lib/{REV}"));
+    }
+    assert!(
+        reconcile(
+            &source(&format!("github:tools/helpers?dir=lib?rev={REV}")),
+            &directory.to_string()
+        )
+        .is_err()
+    );
+    for key in ["locked", "original"] {
+        pin["nodes"]["helpers_2"][key]["type"] = json!("gitlab");
+    }
+    assert!(
+        reconcile(
+            &source(&query.replace("github:", "gitlab:")),
+            &pin.to_string()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn github_revision_query_cannot_use_the_repository_name_as_a_revision() {
+    let mut pin = lock();
+    let repo = "1".repeat(40);
+    for key in ["locked", "original"] {
+        pin["nodes"]["helpers_2"][key]["repo"] = json!(repo);
+    }
+    let locked = pin.to_string();
+    let source = |suffix: &str| ROOT.replace("tools/helpers", suffix);
+    assert!(reconcile(&source(&format!("tools/{repo}")), &locked).is_ok());
+    assert!(reconcile(&source(&format!("tools?rev={repo}")), &locked).is_err());
+    pin["nodes"]["helpers_2"]["original"]["rev"] = json!(REV);
+    assert!(
+        reconcile(
+            &source(&format!("tools/{repo}?rev={REV}")),
+            &pin.to_string()
+        )
+        .is_ok()
+    );
+}

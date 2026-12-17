@@ -12,6 +12,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+mod install;
+pub use install::LeasedInstall;
+
 const DIRECTORY: &str = ".mise-pkg-roots-v1";
 const PENDING: &str = ".pending-";
 const RANDOM_LEN: usize = 16;
@@ -122,6 +125,9 @@ pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<St
 /// still authenticate the full transitive inventory for every snapshot.
 /// In an initialized store, publication checks the new name against existing
 /// cache keys under the same lock used to register durable roots.
+///
+/// Use [Self::install] to extend protection beyond [crate::Client::install]
+/// through relocation and the handoff to a receipt or another live root.
 pub struct Registry {
     store: PathBuf,
 }
