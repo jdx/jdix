@@ -76,13 +76,31 @@ impl PublicGoProxy {
             return Err(BuildError::Invalid("invalid Go proxy limits".into()));
         }
         let entries = self.offline_pins(go_sum)?;
-        let mut remaining = limits.nar_bytes;
+        // Validate all escaped paths, implied directories and NAR framing
+        // before the transport sees any approved module name.
+        let layout_size = {
+            let paths: Vec<_> = entries
+                .iter()
+                .flat_map(|(module, pins)| {
+                    let path = module.proxy_path();
+                    [
+                        Some(format!("{path}.info")),
+                        Some(format!("{path}.mod")),
+                        pins.zip.map(|_| format!("{path}.zip")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                })
+                .collect();
+            nar_from_files(paths.iter().map(|path| (path.as_str(), &b""[..], false)))?.len()
+        };
+        let mut remaining = charge(limits.nar_bytes, layout_size)?;
         let mut expanded = limits.zip_contents_bytes;
         let mut files = Vec::new();
         for (module, pins) in entries {
             let path = module.proxy_path();
             let info = serde_json::to_vec(&serde_json::json!({"Version": module.version}))?;
-            remaining = charge(remaining, info.len())?;
+            remaining = charge(remaining, info.len().next_multiple_of(8))?;
             files.push((format!("{path}.info"), info));
 
             let mod_path = format!("{path}.mod");
@@ -92,7 +110,7 @@ impl PublicGoProxy {
             if hash.finalize()[..] != pins.module.expect("validated module pin") {
                 return Err(checksum_error(&mod_path));
             }
-            remaining = charge(remaining, contents.len())?;
+            remaining = charge(remaining, contents.len().next_multiple_of(8))?;
             files.push((mod_path, contents));
 
             if let Some(pin) = pins.zip {
@@ -102,7 +120,7 @@ impl PublicGoProxy {
                 if actual != pin {
                     return Err(checksum_error(&zip_path));
                 }
-                remaining = charge(remaining, bytes.len())?;
+                remaining = charge(remaining, bytes.len().next_multiple_of(8))?;
                 files.push((zip_path, bytes));
             }
         }
@@ -199,7 +217,6 @@ fn zip_hash(
     let mut archive = open_zip(bytes, limits)?;
     let prefix = format!("{}@{}/", module.path, module.version);
     let mut hashes = BTreeMap::new();
-    let mut left = limits.nar_bytes;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
         let name = std::str::from_utf8(entry.name_raw())
@@ -230,9 +247,6 @@ fn zip_hash(
         }
         let size = usize::try_from(entry.size())
             .map_err(|_| invalid("Go module ZIP exceeds size limit"))?;
-        left = left
-            .checked_sub(size)
-            .ok_or_else(|| invalid("Go module ZIP exceeds size limit"))?;
         *remaining = remaining
             .checked_sub(size)
             .ok_or_else(|| invalid("Go module ZIPs exceed aggregate checksum byte limit"))?;

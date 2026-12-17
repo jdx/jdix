@@ -137,3 +137,39 @@ fn rejects_modified_bodies_unsafe_zip_paths_and_excess_checksum_work() {
         assert!(message.contains(reason), "{message}");
     }
 }
+
+#[test]
+fn escaped_proxy_paths_are_checked_before_any_download() {
+    for name in [
+        format!("example.org/{}", "A".repeat(130)),
+        format!("example.org/{}pkg", "x/".repeat(63)),
+    ] {
+        let prefix = METADATA_SUM.replace("example.org/metadata", &name);
+        let policy = PublicGoProxy::new([(&*name, "v1.0.0"), (MODULE, VERSION)]).unwrap();
+        let result = policy.prepare_offline::<io::Empty>(
+            &format!("{SUM}{prefix}"),
+            GoProxyLimits::default(),
+            |_| panic!("invalid snapshot layout must fail before any request"),
+        );
+        assert!(
+            matches!(result, Err(BuildError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
+        );
+    }
+}
+
+#[test]
+fn zip_checksum_work_uses_the_expansion_budget() {
+    let module = GoModule::new(MODULE, VERSION).unwrap();
+    let bytes = archive("lib.go", LIB);
+    let mut expanded = MOD.len() + LIB.len();
+    let limits = TarballLimits {
+        nar_bytes: 1,
+        ..TarballLimits::default()
+    };
+    let digest = zip_hash(&module, &bytes, limits, &mut expanded).unwrap();
+    assert_eq!(
+        BASE64_STANDARD.encode(digest),
+        "SNaVG1s5Ps3hy6vfCDFMFAIcnnVngameNHa0NfJVb7U="
+    );
+    assert_eq!(expanded, 0);
+}
