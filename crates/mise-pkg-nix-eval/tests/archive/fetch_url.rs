@@ -63,10 +63,20 @@ fn fetch_url_returns_lazy_derivation_metadata() {
 fn exact_import_never_enables_general_search_paths() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
-    let run = |expr| Nix2_36.evaluate_archive(expr, &source);
+    let run = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
     let import = "builtins.isFunction (builtins.import <nix/fetchurl.nix>)";
     assert_eq!(run(import), Ok(Value::Bool(true)));
     assert!(Nix2_36.evaluate(import).is_err());
+    // In Nix 2.36 the global search builtins outrank dynamic with
+    // scopes. Even a throwing scope remains unevaluated.
+    for scope in [
+        r#"with { __findFile = _: _: throw "shadow"; };"#,
+        r#"with { __nixPath = throw "shadow"; };"#,
+        r#"with (throw "forced");"#,
+    ] {
+        let expr = format!("{scope} builtins.isFunction (import <nix/fetchurl.nix>)");
+        assert_eq!(run(&expr), Ok(Value::Bool(true)), "{expr}");
+    }
     assert_eq!(
         run("let import = _: 7; in import <nix/fetchurl.nix>"),
         Ok(Value::Int(7))
