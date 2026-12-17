@@ -1,3 +1,5 @@
+mod classify;
+
 use super::{Env, Eval, Head, Id, Thunk};
 use crate::parse::Expr;
 use crate::{Error, Result};

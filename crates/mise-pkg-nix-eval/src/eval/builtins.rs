@@ -23,6 +23,10 @@ pub(super) enum Primitive {
     Fold,
     FoldWith(Id),
     FoldFrom { function: Id, initial: Id },
+    Any(Option<Id>),
+    All(Option<Id>),
+    Partition(Option<Id>),
+    GroupBy(Option<Id>),
     Filter(Option<Id>),
     ConcatLists,
     ConcatStringsSep(Option<Id>),
@@ -77,6 +81,15 @@ impl<'a> Eval<'a> {
             Primitive::FoldFrom { function, initial } => {
                 self.fold_left(function, initial, arg, depth)
             }
+            Primitive::Any(None) => Ok(Head::Primitive(Primitive::Any(Some(arg)))),
+            Primitive::All(None) => Ok(Head::Primitive(Primitive::All(Some(arg)))),
+            Primitive::Any(Some(predicate)) | Primitive::All(Some(predicate)) => {
+                self.quantify(predicate, arg, matches!(op, Primitive::All(_)), depth)
+            }
+            Primitive::Partition(None) => Ok(Head::Primitive(Primitive::Partition(Some(arg)))),
+            Primitive::Partition(Some(predicate)) => self.partition(predicate, arg, depth),
+            Primitive::GroupBy(None) => Ok(Head::Primitive(Primitive::GroupBy(Some(arg)))),
+            Primitive::GroupBy(Some(key)) => self.group_by(key, arg, depth),
             Primitive::Filter(None) => Ok(Head::Primitive(Primitive::Filter(Some(arg)))),
             Primitive::Filter(Some(predicate)) => self.filter(predicate, arg, depth),
             Primitive::ConcatLists => self.concat_lists(arg, depth),

@@ -18,6 +18,10 @@
 //! and `removeAttrs`. `genList` delays each application to a zero-based index.
 //! `foldl'` applies a curried function from left to right, forcing each step's
 //! result only to its outer value. The initial value and items stay lazy.
+//! `any` and `all` stop at the first decisive result. `partition` visits
+//! each item before applying the predicate, collecting matches under
+//! `right` and the remaining items under `wrong`. `groupBy` groups items
+//! by string key in input order without forcing unused elements.
 //! `concatMap` evaluates each returned list but leaves its elements lazy.
 //! `attrValues` returns values in attribute name order. `catAttrs` collects a
 //! named field from a list of sets, skipping missing fields. `zipAttrsWith`
