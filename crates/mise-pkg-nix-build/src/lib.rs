@@ -28,7 +28,8 @@
 //! offline into the complete derivation closure that [BuildGraph] schedules.
 //! [FlakeSources] checks the declarations of smaller input sets.
 //! [ClosurePlan] installs what a binary cache has from such a closure,
-//! builds the rest as a [BuildGraph] and relocates the package.
+//! fetches uncached fixed outputs, builds the rest as a [BuildGraph] and
+//! relocates the package.
 //! Only execute trusted code. The caller owns resource limits. Keep input
 //! objects immutable and live for the lifetime of the output.
 //!
@@ -65,7 +66,7 @@ pub use closure::SubstitutionReceipt;
 pub use local::LocalFlake;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
+pub use closure::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, Origin};
 #[cfg(target_os = "linux")]
 pub use closure::{DevShellReceipt, dev_shell_inputs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -91,6 +92,12 @@ use std::process::{Command, ExitStatus, Stdio};
 pub enum BuildError {
     #[error("invalid or unsupported derivation JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid or unsupported derivation JSON in {drv}: {source}")]
+    DerivationJson {
+        drv: String,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("unsupported derivation: {0}")]
     Unsupported(String),
     #[error("invalid build input: {0}")]

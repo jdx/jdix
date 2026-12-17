@@ -27,6 +27,8 @@ const HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000"
 
 const SCRIPT: &str = r#"#!/nix/store/11111111111111111111111111111111-busybox/bin/sh
 set -eu
+test ! -e /proc/self/fd/9
+test ! -e /proc/self/fd/117
 bin=/nix/store/11111111111111111111111111111111-busybox/bin
 $bin/mkdir -p "$out/bin" "$out/share"
 printf '%s\n' "$data/value" > "$out/share/ref"

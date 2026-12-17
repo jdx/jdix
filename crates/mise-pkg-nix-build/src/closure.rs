@@ -1,7 +1,8 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_name};
-use crate::{BuildCache, BuildError, BuildGraph, Input, LocalObject, StoreInputs};
+use crate::derivation::{Download, FixedSource, fetch_input};
+use crate::{BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::Client;
@@ -25,15 +26,16 @@ const STORE: &str = "/nix/store/";
 const MAX_NARINFO: u64 = 64 * 1024 + 1;
 
 /// Decides, for every derivation output a flake package needs, whether to
-/// install it from a binary cache or build it locally, as Nix's substitution
-/// does. Planning installs the cached outputs and validates the remaining
-/// [BuildGraph]. Nothing runs until [Self::execute_trusted].
+/// install it from a binary cache, fetch it or build it locally, as Nix's
+/// substitution does. Planning installs the cached outputs and validates the
+/// remaining [BuildGraph]. Nothing runs until [Self::execute_trusted].
 pub struct ClosurePlan {
     output: String,
     store_path: String,
     objects: BTreeMap<String, LocalObject>,
     local_sources: BTreeSet<String>,
     cached: Vec<CachedOutput>,
+    fetches: Vec<String>,
     builds: Vec<String>,
     graph: Option<BuildGraph>,
 }
@@ -45,6 +47,20 @@ pub struct CachedOutput {
     pub drv: String,
     pub output: String,
     pub store_path: String,
+}
+
+/// A fixed output downloaded and checked against its pinned hash, by this
+/// execution or an earlier one that shared the [BuildCache].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FetchedOutput {
+    /// The full `.drv` store path of the derivation this plan realized the
+    /// output for. When the bytes come from an earlier execution's download,
+    /// that may have been a sibling with the same output path and other URLs.
+    /// The output itself is the same, as it is pinned by its hash.
+    pub drv: String,
+    pub store_path: String,
+    /// The NAR hash of the checked output.
+    pub nar_hash: String,
 }
 
 /// A derivation output built locally.
@@ -65,6 +81,8 @@ pub struct LocalBuild {
 pub enum Origin {
     /// Verified through the signed cache, even if also supplied locally.
     Cache,
+    /// An uncached fixed output, downloaded and checked against its hash.
+    Fetched,
     /// A caller-supplied NAR bound by its recursive store identity.
     LocalSource,
     /// Built locally by the recipe with this ID.
@@ -79,8 +97,11 @@ pub struct ClosureReport {
     pub relocation: mise_pkg_relocate::Report,
     /// The origin of every relocated object, by original store path.
     pub origins: BTreeMap<String, Origin>,
-    /// Every derivation output installed from the cache, as planned.
+    /// Every derivation output installed from the cache: those planned, then
+    /// any planned fetch that reused a [BuildCache] receipt from a binary cache.
     pub cached: Vec<CachedOutput>,
+    /// Every planned fetch whose bytes were downloaded, before its consumers.
+    pub fetched: Vec<FetchedOutput>,
     /// Every derivation output built locally, dependencies first. An output
     /// the cache had is not listed even if its derivation was built.
     pub built: Vec<LocalBuild>,
@@ -91,14 +112,18 @@ impl ClosurePlan {
     /// narinfo the cache has is installed into `store` with
     /// [Client::install_verbatim], which checks signatures and NAR hashes,
     /// along with its runtime closure. Inputs of a derivation whose needed outputs are
-    /// all cached are never looked up. The remaining derivations form the build
-    /// graph, where each one builds all of its outputs. As in Nix, outputs the
-    /// cache has are installed even then, and the build keeps them in place
-    /// of its own copies once it has checked that both have the same store
-    /// path. Their sources must be in the cache unless supplied to
-    /// [Self::with_sources]. Builds see `/bin/sh` as the shell of the package's
-    /// `stdenv`, like Nix's `sandbox-paths`. The shell must be in the closure
-    /// and the cache.
+    /// all cached are never looked up. The remaining derivations, which
+    /// always include the package itself, form the build graph, where each
+    /// one builds all of its outputs. As in Nix, outputs the cache has are
+    /// installed even then, and the build keeps them in place of its own
+    /// copies once it has checked that both have the same store path. Their
+    /// sources must be in the cache unless supplied to [Self::with_sources].
+    /// An uncached fixed output joins the graph to be downloaded by
+    /// [crate::Fetcher] at execution. Its builder never runs, so its inputs
+    /// are never looked up, apart from a `mirror://` URL's mirrors list, which
+    /// must be in the cache. Builds see `/bin/sh` as the shell of the
+    /// package's `stdenv`, like Nix's `sandbox-paths`. The shell must be in
+    /// the closure and the cache.
     ///
     /// `output` names the package output to relocate later, by default the
     /// closure's [FlakeClosure::output_name]. `store` and `builds` must be existing, canonical,
@@ -109,8 +134,10 @@ impl ClosurePlan {
     /// failure, a missing reference of a cached object, or a failed
     /// verification stops planning.
     ///
-    /// Uncached fixed-output derivations, sources, content-addressed and
-    /// dynamic outputs and the other limits of [BuildGraph] fail with
+    /// An uncached fixed output that no derivation with its output path can
+    /// fetch, because none has a supported `fetchurl` or `fetchzip` (with any
+    /// mirrors list cached), uncached sources, content-addressed and dynamic
+    /// outputs and the other limits of [BuildGraph] fail with
     /// [BuildError::Unsupported] before any builder runs.
     pub fn new<R: Read>(
         closure: &FlakeClosure,
@@ -174,6 +201,10 @@ impl ClosurePlan {
         let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::from([(root, [output].into())]);
         let mut cached = Vec::new();
         let mut local: Vec<&str> = Vec::new();
+        // Uncached fixed outputs, with the mirrors list each one reads, or
+        // why its fetcher is unsupported. A sibling with the same output may
+        // still be fetchable, so that is decided per output path below.
+        let mut fixed: BTreeMap<&str, Result<Download, String>> = BTreeMap::new();
         for &drv in derivations.order.iter().rev() {
             let Some(outputs) = wanted.remove(drv) else {
                 continue;
@@ -189,7 +220,8 @@ impl ClosurePlan {
                 }
             }
             let substitutable = found.len() == paths.len();
-            if !substitutable {
+            // A fixed output has only `out`, so a miss is never partial.
+            if !substitutable && !derivations.is_fixed(drv) {
                 derivations.check_buildable(drv)?;
             }
             for (name, path) in found {
@@ -201,6 +233,25 @@ impl ClosurePlan {
                 });
             }
             if substitutable {
+                continue;
+            }
+            // Only a definite miss reaches here. Fetch the pinned output
+            // instead of running its builder, so its inputs are not needed.
+            if derivations.is_fixed(drv) {
+                let json = serde_json::to_string(&closure.derivations[drv].json)?;
+                // BuildGraph parses every fixed derivation, so one it cannot
+                // parse fails now. Only an unsupported fetcher can be left to
+                // a sibling with the same output path.
+                let mirrors = fetch_input(base(drv), &json, derivations.output(drv, "out")?)
+                    .map_err(|e| match e {
+                        Unsupported(reason) => {
+                            Unsupported(format!("{drv} is not in the binary cache: {reason}"))
+                        }
+                        e => e,
+                    })?
+                    .map_err(|reason| format!("{drv} is not in the binary cache: {reason}"));
+                fixed.insert(drv, mirrors);
+                local.push(drv);
                 continue;
             }
             for (input, names) in &derivations.edges[drv].drvs {
@@ -220,6 +271,7 @@ impl ClosurePlan {
                 objects: cache.objects,
                 local_sources: BTreeSet::new(),
                 cached,
+                fetches: Vec::new(),
                 builds: Vec::new(),
                 graph: None,
             });
@@ -229,7 +281,82 @@ impl ClosurePlan {
         let mut required_sources = BTreeSet::new();
         let mut bindings = BTreeMap::new();
         let mut document = serde_json::Map::new();
+        // Derivations with the same fixed output path are fetched once. Pick
+        // the first, by .drv path, with a supported fetcher and a URL it may
+        // download, after expanding mirror:// URLs with a cached mirrors list.
+        // BuildGraph is told the choice. Fail with the first reason if none.
+        let mut by_out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for &drv in fixed.keys() {
+            by_out
+                .entry(derivations.output(drv, "out")?)
+                .or_default()
+                .push(drv);
+        }
+        // The chosen derivation per path, so a source bound for another build
+        // cannot change BuildGraph's choice.
+        let mut preferred = BTreeSet::new();
+        for siblings in by_out.into_values() {
+            let mut reason = None;
+            let mut chosen = false;
+            for drv in siblings {
+                let download = match &fixed[drv] {
+                    Ok(download) => download,
+                    Err(e) => {
+                        reason.get_or_insert_with(|| e.clone());
+                        continue;
+                    }
+                };
+                let list = match download.mirrors() {
+                    None => None,
+                    Some(src) => {
+                        let path = format!("{STORE}{src}");
+                        if !cache.probe(&path)? {
+                            reason.get_or_insert_with(|| {
+                                format!("mirrors list {path} of {drv} is not in the binary cache")
+                            });
+                            continue;
+                        }
+                        cache.install(&path)?;
+                        Some((src, path))
+                    }
+                };
+                let file = list
+                    .as_ref()
+                    .map(|(_, path)| cache.objects[path].path.as_path());
+                // An unusable mirrors list leaves the choice to a sibling, as
+                // the download is hash-checked whichever one is used.
+                match download.has_url(file) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        reason.get_or_insert_with(|| {
+                            format!("{drv} has no HTTPS URL to download after expanding mirrors")
+                        });
+                        continue;
+                    }
+                    Err(Invalid(e)) => {
+                        reason.get_or_insert_with(|| format!("{drv}: {e}"));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+                if let Some((src, path)) = list {
+                    bindings.insert(Input::Source(src.to_owned()), path);
+                }
+                preferred.insert(base(drv).to_owned());
+                chosen = true;
+                break;
+            }
+            if !chosen {
+                return Err(Unsupported(
+                    reason.expect("a fixed output has a derivation"),
+                ));
+            }
+        }
         for &drv in &local {
+            document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
+            if fixed.contains_key(drv) {
+                continue;
+            }
             let edges = &derivations.edges[drv];
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
@@ -248,15 +375,22 @@ impl ClosurePlan {
                     bindings.insert(edge, derivations.output(input, name)?.to_owned());
                 }
             }
-            document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
         }
-        let shell = derivations.shell(root)?;
-        let local_sources = cache.finish_inputs(&shell, required_sources, sources)?;
-        // Outputs of a local derivation that the cache already supplied, as
-        // needed outputs or in the closure of any installed object (the shell
-        // and sources included), stay valid. Bind them only once every input
-        // is installed, so none enters the pool unbound.
-        for &drv in &local {
+        // Only a sandboxed build needs a shell.
+        let shell = match local.iter().any(|drv| !fixed.contains_key(drv)) {
+            true => Some(derivations.shell(root)?),
+            false => None,
+        };
+        let local_sources = cache.finish_inputs(shell.as_deref(), required_sources, sources)?;
+        let sandbox_paths = shell
+            .into_iter()
+            .map(|shell| ("/bin/sh".to_owned(), shell))
+            .collect();
+        // Outputs of a local build that the cache already supplied, as needed
+        // outputs or in the closure of any installed object (the shell and
+        // sources included), stay valid. Bind them only once every input is
+        // installed, so none enters the pool unbound.
+        for &drv in local.iter().filter(|drv| !fixed.contains_key(*drv)) {
             for (name, path) in &closure.derivations[drv].outputs {
                 if cache.objects.contains_key(path) {
                     let edge = Input::Output {
@@ -270,20 +404,25 @@ impl ClosurePlan {
         let inputs = StoreInputs {
             objects: cache.objects.values().cloned().collect(),
             bindings,
-            sandbox_paths: BTreeMap::from([("/bin/sh".to_owned(), shell)]),
+            sandbox_paths,
         };
         let json = serde_json::to_vec(&serde_json::json!({
             "version": 4,
             "derivations": document,
         }))?;
-        let graph = BuildGraph::from_json(&json, base(root), builds, &inputs)?;
-        let builds = graph.order().map(|name| format!("{STORE}{name}")).collect();
+        let graph =
+            BuildGraph::from_json_preferring(&json, base(root), builds, &inputs, &preferred)?;
+        let (fetches, builds) = graph
+            .order()
+            .map(|name| format!("{STORE}{name}"))
+            .partition(|drv| fixed.contains_key(drv.as_str()));
         Ok(Self {
             output: output.to_owned(),
             store_path,
             objects: cache.objects,
             local_sources,
             cached,
+            fetches,
             builds,
             graph: Some(graph),
         })
@@ -304,8 +443,14 @@ impl ClosurePlan {
         &self.cached
     }
 
-    /// The full `.drv` paths to build, dependencies first and the package
-    /// last. Empty when the package itself is cached.
+    /// The full `.drv` paths of uncached fixed outputs to download, in
+    /// execution order. Derivations sharing one output path are listed once.
+    pub fn fetches(&self) -> &[String] {
+        &self.fetches
+    }
+
+    /// The full `.drv` paths to build in the sandbox, dependencies first and
+    /// the package last. Empty when the package itself is cached.
     pub fn builds(&self) -> &[String] {
         &self.builds
     }
@@ -316,33 +461,67 @@ impl ClosurePlan {
         self.objects.values()
     }
 
-    /// Build the uncached derivations with [BuildGraph::execute_trusted],
-    /// then relocate the requested package output and its runtime closure into
-    /// `prefix` with [crate::StoreOutput::relocate]. `output` and `prefix`
-    /// follow [mise_pkg_relocate::relocate]. The same trust requirements
-    /// apply. Publish only after success.
-    pub fn execute_trusted(
+    /// Fetch and build the uncached derivations with
+    /// [BuildGraph::execute_trusted_with_fetcher], then relocate the requested
+    /// package output and its runtime closure into `prefix` with
+    /// [crate::StoreOutput::relocate]. `output` and `prefix` follow
+    /// [mise_pkg_relocate::relocate]. The same trust requirements apply.
+    /// Publish only after success.
+    ///
+    /// `upstream` downloads the sources of [Self::fetches], as for
+    /// [Fetcher::new]. Planning already found them missing from the binary
+    /// cache, so it is not asked again. A download that does not match the
+    /// pinned hash fails before any consumer is built.
+    pub fn execute_trusted<R: Read>(
         &self,
         cache: &mut BuildCache,
+        upstream: impl FnMut(&str) -> io::Result<R>,
         output: &Path,
         prefix: &Path,
     ) -> Result<ClosureReport, BuildError> {
+        let mut cached = self.cached.clone();
+        let mut fetched = Vec::new();
         let mut built = Vec::new();
         let closure = match &self.graph {
             Some(graph) => {
-                let mut nodes = graph.execute_each_trusted(cache)?;
-                for (name, outputs) in &nodes {
+                let mut fetcher = Fetcher::new(upstream);
+                let mut nodes = graph.execute_each_trusted(cache, Some(&mut fetcher))?;
+                for (name, outputs, source) in &nodes {
                     for (output, node) in outputs {
+                        let drv = format!("{STORE}{name}");
+                        let store_path = node.object.store_path.clone();
+                        // Report where the bytes came from, not what was
+                        // planned: a shared BuildCache can hold a receipt
+                        // from a binary cache.
+                        match source {
+                            Some(FixedSource::Download) => {
+                                fetched.push(FetchedOutput {
+                                    drv,
+                                    store_path,
+                                    nar_hash: node.object.nar_hash.clone(),
+                                });
+                                continue;
+                            }
+                            Some(FixedSource::Cache) => {
+                                cached.push(CachedOutput {
+                                    drv,
+                                    output: output.clone(),
+                                    store_path,
+                                });
+                                continue;
+                            }
+                            None => {}
+                        }
                         built.push(LocalBuild {
-                            drv: format!("{STORE}{name}"),
+                            drv,
                             output: output.clone(),
-                            store_path: node.object.store_path.clone(),
+                            store_path,
                             recipe_id: node.recipe_id.clone(),
                             nar_hash: node.object.nar_hash.clone(),
                         });
                     }
                 }
-                let (_, mut root) = nodes.pop().expect("a graph contains its root");
+                let (_, mut root, _) = nodes.pop().expect("a graph contains its root");
                 match root.remove(&self.output) {
                     Some(output) => output.runtime_closure,
                     // Only an output the cache had is missing.
@@ -355,11 +534,13 @@ impl ClosurePlan {
         let origins = closure
             .iter()
             .map(|object| {
-                let origin = match built.iter().find(|b| b.store_path == object.store_path) {
+                let path = &object.store_path;
+                let origin = match built.iter().find(|b| b.store_path == *path) {
                     Some(build) => Origin::Built {
                         recipe_id: build.recipe_id.clone(),
                     },
-                    None if self.local_sources.contains(&object.store_path) => Origin::LocalSource,
+                    None if fetched.iter().any(|f| f.store_path == *path) => Origin::Fetched,
+                    None if self.local_sources.contains(path) => Origin::LocalSource,
                     None => Origin::Cache,
                 };
                 (object.store_path.clone(), origin)
@@ -368,7 +549,8 @@ impl ClosurePlan {
         Ok(ClosureReport {
             relocation,
             origins,
-            cached: self.cached.clone(),
+            cached,
+            fetched,
             built,
         })
     }
@@ -472,6 +654,14 @@ impl<'a> Derivations<'a> {
             .ok_or_else(|| Invalid(format!("{drv} has no output {name}")))
     }
 
+    /// Whether any output of `drv` is pinned by a hash.
+    fn is_fixed(&self, drv: &str) -> bool {
+        let json = &self.closure.derivations[drv].json;
+        json.get("outputs")
+            .and_then(Value::as_object)
+            .is_some_and(|o| o.values().any(|o| o.get("hash").is_some()))
+    }
+
     /// Reject what the executor cannot build with a clear reason, before
     /// anything is built.
     fn check_buildable(&self, drv: &str) -> Result<(), BuildError> {
@@ -482,12 +672,6 @@ impl<'a> Derivations<'a> {
         }
         let json = &self.closure.derivations[drv].json;
         let outputs = json.get("outputs").and_then(Value::as_object);
-        if outputs.is_some_and(|o| o.values().any(|o| o.get("hash").is_some())) {
-            return Err(Unsupported(format!(
-                "fixed-output derivation {drv} is not in the binary cache, \
-                 and building fixed-output derivations is not supported yet"
-            )));
-        }
         if outputs.is_some_and(|o| o.values().any(|o| o.get("path").is_none())) {
             return Err(Unsupported(format!("content-addressed derivation {drv}")));
         }
@@ -614,17 +798,19 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
 
     fn finish_inputs(
         &mut self,
-        shell: &str,
+        shell: Option<&str>,
         required_sources: BTreeSet<String>,
         sources: &BTreeMap<String, &[u8]>,
     ) -> Result<BTreeSet<String>, BuildError> {
-        let shell_object = format!("{STORE}{}", object_name(shell)?);
-        if !self.probe(&shell_object)? {
-            return Err(Unsupported(format!(
-                "sandbox /bin/sh: {shell} is not in the binary cache"
-            )));
+        if let Some(shell) = shell {
+            let shell_object = format!("{STORE}{}", object_name(shell)?);
+            if !self.probe(&shell_object)? {
+                return Err(Unsupported(format!(
+                    "sandbox /bin/sh: {shell} is not in the binary cache"
+                )));
+            }
+            self.install(&shell_object)?;
         }
-        self.install(&shell_object)?;
         self.install_sources(required_sources, sources)
     }
 

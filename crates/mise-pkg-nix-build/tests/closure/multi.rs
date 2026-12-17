@@ -230,7 +230,12 @@ fn builds_missing_outputs_and_relocates_the_requested_one() {
         let dirs = Dirs::new();
         let plan = plan_multi(&closure, output, &cache, &dirs).unwrap();
         let report = plan
-            .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+            .execute_trusted(
+                &mut BuildCache::default(),
+                no_upstream,
+                &dirs.prefix,
+                &dirs.prefix,
+            )
             .unwrap();
         let built: Vec<_> = report
             .built

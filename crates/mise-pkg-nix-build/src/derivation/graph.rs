@@ -1,6 +1,5 @@
-use super::fixed::{Fetcher, Fixed, is_fixed};
-use super::store::check_references;
-use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan};
+use super::fixed::{Fetcher, Fixed, FixedSource, is_fixed};
+use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
 use super::{Derivation, STORE};
 use crate::{BuildError, Input};
@@ -17,7 +16,7 @@ use std::path::{Path, PathBuf};
 pub struct BuildCache {
     /// The NAR hash of every output, by output name.
     nar_hashes: BTreeMap<PathBuf, BTreeMap<String, String>>,
-    fixed: BTreeMap<PathBuf, LocalObject>,
+    fixed: BTreeMap<PathBuf, (LocalObject, FixedSource)>,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +66,12 @@ struct Node {
     edges: BTreeSet<Input>,
     /// Outputs bound to valid objects, kept instead of the rebuilt copies.
     kept: BTreeSet<String>,
+    /// Other fixed-output .drv keys realized by this node: same output path.
+    aliases: Vec<String>,
 }
+
+/// A node's .drv key and outputs, with a fixed output's source.
+pub(crate) type Realized<'a> = (&'a str, StoreOutputs, Option<FixedSource>);
 
 fn edge(name: &str, output: &str) -> Input {
     Input::Output {
@@ -95,6 +99,19 @@ impl BuildGraph {
         builds: &Path,
         inputs: &StoreInputs,
     ) -> Result<Self, BuildError> {
+        Self::from_json_preferring(json, root, builds, inputs, &BTreeSet::new())
+    }
+
+    /// Like [Self::from_json]. Among fixed-output derivations that share an
+    /// output path, realize the one named in `preferred` (bare .drv keys), as
+    /// a caller that already chose one per path requires.
+    pub(crate) fn from_json_preferring(
+        json: &[u8],
+        root: &str,
+        builds: &Path,
+        inputs: &StoreInputs,
+        preferred: &BTreeSet<String>,
+    ) -> Result<Self, BuildError> {
         if !cfg!(target_os = "linux") {
             return Err(Unsupported(
                 "store-path graph builds require Linux Bubblewrap; use RelocatedBuildGraph on macOS"
@@ -119,6 +136,55 @@ impl BuildGraph {
         if !drvs.contains_key(root) {
             return Err(Invalid(format!("unknown graph root {root}")));
         }
+        // Fixed outputs with the same name and hash have the same store path,
+        // whatever their URLs. Realize each path once and let the other
+        // derivations alias that node. Prefer a supported fetcher whose
+        // mirrors list, if any, is bound, then any supported fetcher.
+        let mut by_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, recipe) in &drvs {
+            if let Recipe::Fixed(fixed) = recipe {
+                by_out
+                    .entry(fixed.out.clone())
+                    .or_default()
+                    .push(name.clone());
+            }
+        }
+        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+        let mut aliased = Vec::new();
+        for names in by_out.into_values().filter(|names| names.len() > 1) {
+            let ready = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.ready(inputs));
+            // With none ready, only a binary cache can realize the output, so
+            // pick one whose inputs are all bound.
+            let bound = |name: &String| {
+                matches!(&drvs[name], Recipe::Fixed(f)
+                    if f.mirrors().is_none_or(|m| inputs.bindings.contains_key(&m)))
+            };
+            let canonical = names
+                .iter()
+                .find(|n| preferred.contains(*n))
+                .or_else(|| names.iter().find(|n| ready(n)))
+                .or_else(|| names.iter().find(|n| bound(n)))
+                .unwrap_or(&names[0])
+                .clone();
+            for name in names.into_iter().filter(|n| *n != canonical) {
+                let Some(Recipe::Fixed(fixed)) = drvs.remove(&name) else {
+                    unreachable!("grouped as a fixed output")
+                };
+                aliased.push(fixed);
+                aliases.insert(name, canonical.clone());
+            }
+        }
+        let resolve = |name: &str| {
+            aliases
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.to_owned())
+        };
+        let mut reached_aliases: BTreeSet<&str> = BTreeSet::new();
+        if let Some((alias, _)) = aliases.get_key_value(root) {
+            reached_aliases.insert(alias);
+        }
+        let root = resolve(root);
         private_dir(builds)?;
         let pool = Pool::new(&inputs.objects)?;
         check_sandbox_paths(&inputs.sandbox_paths, &pool)?;
@@ -138,6 +204,7 @@ impl BuildGraph {
                 Input::Source(_) => None,
             };
             if matches!(local, Some((_, _, false)))
+                || matches!(input, Input::Output { drv, .. } if aliases.contains_key(drv))
                 || matches!(input, Input::Source(src) if src != name)
                 || !pool.contains(name)
             {
@@ -171,7 +238,7 @@ impl BuildGraph {
 
         // Iterative postorder avoids recursion on deep input chains. A shared
         // dependency is completed once, irrespective of how many parents use it.
-        let mut pending = vec![(root.to_owned(), false)];
+        let mut pending = vec![(root.clone(), false)];
         let mut visiting = BTreeSet::new();
         let mut complete = BTreeSet::new();
         let mut order = Vec::new();
@@ -222,10 +289,13 @@ impl BuildGraph {
                     direct.insert(leaf);
                 } else if let Input::Output { drv, output } = input
                     && let Some(path) = drvs
-                        .get(drv)
+                        .get(&resolve(drv))
                         .and_then(|c| c.outputs().get(output.as_str()).copied())
                 {
-                    pending.push((drv.clone(), false));
+                    if let Some((alias, _)) = aliases.get_key_value(drv) {
+                        reached_aliases.insert(alias);
+                    }
+                    pending.push((resolve(drv), false));
                     direct.insert(path);
                     local = true;
                 } else {
@@ -258,7 +328,20 @@ impl BuildGraph {
                     || (local && (pool.contains(name) || names.contains(name)))
             })?;
         }
-        if order.len() != drvs.len() || used.len() != leaves.len() {
+        // An alias never runs either. Its bound inputs count as used.
+        for fixed in &aliased {
+            used.extend(
+                fixed
+                    .inputs
+                    .iter()
+                    .filter(|input| leaf_names.contains_key(input))
+                    .cloned(),
+            );
+        }
+        if order.len() != drvs.len()
+            || reached_aliases.len() != aliases.len()
+            || used.len() != leaves.len()
+        {
             return Err(Invalid(
                 "unreachable derivations or unused staged inputs".into(),
             ));
@@ -271,11 +354,17 @@ impl BuildGraph {
                 Recipe::Fixed(fixed) => fixed.mirrors().into_iter().collect(),
             };
             let kept = kept.remove(&name).unwrap_or_default();
+            let aliases = aliases
+                .iter()
+                .filter(|(_, canonical)| **canonical == name)
+                .map(|(alias, _)| alias.clone())
+                .collect();
             nodes.push(Node {
                 name,
                 recipe,
                 edges,
                 kept,
+                aliases,
             });
         }
         Ok(Self {
@@ -288,6 +377,8 @@ impl BuildGraph {
     }
 
     /// Each local .drv key appears once, with the requested root last.
+    /// Fixed-output derivations with the same output path, such as one file
+    /// from different URLs, are realized once under a single key.
     pub fn order(&self) -> impl Iterator<Item = &str> {
         self.nodes.iter().map(|node| node.name.as_str())
     }
@@ -320,14 +411,20 @@ impl BuildGraph {
         self.run(cache, Some(fetcher), StorePlan::execute_built)
     }
 
-    /// Like [Self::execute_trusted], but return every node's outputs in
-    /// [Self::order], each with its .drv key.
+    /// Like [Self::execute_trusted_with_fetcher], but return every node's
+    /// outputs in [Self::order], each with its .drv key. A fixed output also
+    /// has the source of its bytes, kept through receipt reuse.
     pub(crate) fn execute_each_trusted(
         &self,
         cache: &mut BuildCache,
-    ) -> Result<Vec<(&str, StoreOutputs)>, BuildError> {
-        let outputs = self.run_each(cache, None, StorePlan::execute_built)?;
-        Ok(self.order().zip(outputs).collect())
+        fetcher: Option<&mut Fetcher<'_>>,
+    ) -> Result<Vec<Realized<'_>>, BuildError> {
+        let outputs = self.run_each(cache, fetcher, StorePlan::execute_built)?;
+        Ok(self
+            .order()
+            .zip(outputs)
+            .map(|(name, (outputs, source))| (name, outputs, source))
+            .collect())
     }
 
     fn run(
@@ -339,7 +436,8 @@ impl BuildGraph {
         let mut outputs = self.run_each(cache, fetcher, execute)?;
         Ok(outputs
             .pop()
-            .expect("a validated graph always contains its root"))
+            .expect("a validated graph always contains its root")
+            .0)
     }
 
     fn run_each(
@@ -347,7 +445,7 @@ impl BuildGraph {
         cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
         mut execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
-    ) -> Result<Vec<StoreOutputs>, BuildError> {
+    ) -> Result<Vec<(StoreOutputs, Option<FixedSource>)>, BuildError> {
         let mut pool = self.pool.clone();
         let mut built = BTreeMap::new();
         let mut results = Vec::with_capacity(self.nodes.len());
@@ -360,15 +458,15 @@ impl BuildGraph {
                     (key.clone(), path.clone())
                 })
                 .collect();
-            let outputs = match &node.recipe {
+            let (outputs, source) = match &node.recipe {
                 Recipe::Fixed(fixed) => {
-                    let output = fixed.realize(
+                    let (output, source) = fixed.realize(
                         &self.builds,
                         &pool,
                         fetcher.as_deref_mut(),
                         &mut cache.fixed,
                     )?;
-                    BTreeMap::from([("out".to_owned(), output)])
+                    (BTreeMap::from([("out".to_owned(), output)]), Some(source))
                 }
                 Recipe::Build(drv) => {
                     let context = Context {
@@ -381,23 +479,26 @@ impl BuildGraph {
                     let identity = serde_json::to_vec(&("graph-v2", &node.name, drv))?;
                     let mut plan = StorePlan::prepare(drv, &identity, &context, &bindings)?;
                     plan.keep(node.kept.clone(), &pool)?;
-                    if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
+                    let outputs = if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
                         Self::reuse(&plan, expected)?
                     } else {
                         let directory = plan.directory.clone();
                         let result = execute(plan)?;
                         cache.nar_hashes.insert(directory, result.nar_hashes);
                         result.outputs
-                    }
+                    };
+                    (outputs, None)
                 }
             };
             if index + 1 < self.nodes.len() {
                 for (name, output) in &outputs {
                     pool.insert(output.object.clone())?;
-                    built.insert(edge(&node.name, name), output.object.store_path.clone());
+                    for key in node.aliases.iter().chain([&node.name]) {
+                        built.insert(edge(key, name), output.object.store_path.clone());
+                    }
                 }
             }
-            results.push(outputs);
+            results.push((outputs, source));
         }
         Ok(results)
     }

@@ -1,7 +1,8 @@
 //! Derivations with several outputs, scheduled without a sandbox: each
 //! simulated builder writes its outputs and the real audit runs.
 use super::*;
-use crate::derivation::store::{Built, placeholder};
+use crate::derivation::fixed::FixedSource;
+use crate::derivation::store::{Built, StoreOutputs, placeholder};
 
 const MULTI: &str = "55555555555555555555555555555555-multi.drv";
 const USER: &str = "66666666666666666666666666666666-user.drv";
@@ -93,6 +94,17 @@ fn write(plan: StorePlan, contents: &[(&str, String)]) -> Result<Built, BuildErr
     plan.audit()
 }
 
+/// Every node's outputs, without the source of a fixed one.
+fn outputs(
+    nodes: Result<Vec<(StoreOutputs, Option<FixedSource>)>, BuildError>,
+) -> Vec<StoreOutputs> {
+    nodes
+        .unwrap()
+        .into_iter()
+        .map(|(outputs, _)| outputs)
+        .collect()
+}
+
 fn names(objects: &[LocalObject]) -> Vec<&str> {
     objects.iter().map(|o| o.store_path.as_str()).collect()
 }
@@ -137,7 +149,7 @@ fn every_output_reaches_the_builder_and_is_audited_on_its_own() {
         }
     };
     let mut cache = BuildCache::default();
-    let nodes = graph.run_each(&mut cache, None, &mut execute).unwrap();
+    let nodes = outputs(graph.run_each(&mut cache, None, &mut execute));
     assert_eq!(seen, ["multi", "user"]);
     let multi = &nodes[0];
     assert_eq!(multi.keys().collect::<Vec<_>>(), ["dev", "lib", "out"]);
@@ -165,9 +177,7 @@ fn every_output_reaches_the_builder_and_is_audited_on_its_own() {
     );
 
     // A receipt is rechecked for every output.
-    let again = graph
-        .run_each(&mut cache, None, |_| panic!("cache miss"))
-        .unwrap();
+    let again = outputs(graph.run_each(&mut cache, None, |_| panic!("cache miss")));
     assert_eq!(again[0]["lib"].object, multi["lib"].object);
     let dev = &multi["dev"].object.path;
     fs::set_permissions(dev, fs::Permissions::from_mode(0o644)).unwrap();
@@ -369,25 +379,24 @@ fn partially_cached_outputs_keep_the_valid_objects() {
     };
     inputs.bindings.insert(edge.clone(), LIB.into());
     let graph = graph(&builds, &three(), USER, &inputs);
-    let nodes = graph
-        .run_each(&mut BuildCache::default(), None, |plan| {
-            if plan.env["name"] == "user" {
-                assert!(plan.closure.contains_key(&LIB[11..]));
-                assert_eq!(plan.closure[&LIB[11..]], lib);
-                return write(plan, &[("out", DEV.into())]);
-            }
-            // The kept output is not mounted, but the builder recreates it.
-            assert!(!plan.closure.contains_key(&LIB[11..]));
-            write(
-                plan,
-                &[
-                    ("out", "".into()),
-                    ("dev", LIB.into()),
-                    ("lib", "rebuilt".into()),
-                ],
-            )
-        })
-        .unwrap();
+    let nodes = graph.run_each(&mut BuildCache::default(), None, |plan| {
+        if plan.env["name"] == "user" {
+            assert!(plan.closure.contains_key(&LIB[11..]));
+            assert_eq!(plan.closure[&LIB[11..]], lib);
+            return write(plan, &[("out", DEV.into())]);
+        }
+        // The kept output is not mounted, but the builder recreates it.
+        assert!(!plan.closure.contains_key(&LIB[11..]));
+        write(
+            plan,
+            &[
+                ("out", "".into()),
+                ("dev", LIB.into()),
+                ("lib", "rebuilt".into()),
+            ],
+        )
+    });
+    let nodes = outputs(nodes);
     assert_eq!(nodes[0].keys().collect::<Vec<_>>(), ["dev", "out"]);
     // The built `dev` refers to the cached `lib`, not the rebuilt copy.
     assert_eq!(nodes[0]["dev"].runtime_closure[1], lib);
