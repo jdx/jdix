@@ -80,10 +80,10 @@ fn replay_checks_every_recipe_and_output_in_dependency_order() {
             Ok(output)
         })
         .unwrap();
-    assert_eq!(graph.replay(&records).unwrap().object, result.object);
-    assert!(graph.replay(&records[1..]).is_err());
+    assert_eq!(graph.replay(&records, &[]).unwrap().object, result.object);
+    assert!(graph.replay(&records[1..], &[]).is_err());
     records.swap(1, 2);
-    assert!(graph.replay(&records).is_err());
+    assert!(graph.replay(&records, &[]).is_err());
     records.swap(1, 2);
     for field in ["recipe", "path", "hash"] {
         let mut bad = records.clone();
@@ -92,14 +92,16 @@ fn replay_checks_every_recipe_and_output_in_dependency_order() {
             "path" => bad[1].store_path.clear(),
             _ => bad[1].nar_hash.clear(),
         }
-        assert!(graph.replay(&bad).is_err());
+        assert!(graph.replay(&bad, &[]).is_err());
     }
     fs::set_permissions(&paths[0], fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&paths[0], b"other").unwrap();
     fs::set_permissions(&paths[0], fs::Permissions::from_mode(0o444)).unwrap();
-    assert!(matches!(graph.replay(&records), Err(BuildError::Output(path)) if path == paths[0]));
+    assert!(
+        matches!(graph.replay(&records, &[]), Err(BuildError::Output(path)) if path == paths[0])
+    );
     fs::remove_file(&paths[0]).unwrap();
-    assert!(graph.replay(&records).is_err());
+    assert!(graph.replay(&records, &[]).is_err());
 }
 
 #[test]

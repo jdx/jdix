@@ -56,6 +56,11 @@ pub struct CachedOutput {
 /// A fixed output downloaded and checked against its pinned hash, by this
 /// execution or an earlier one that shared the [BuildCache].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(
+    target_os = "linux",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct FetchedOutput {
     /// The full `.drv` store path of the derivation this plan realized the
     /// output for. When the bytes come from an earlier execution's download,

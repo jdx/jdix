@@ -407,6 +407,41 @@ impl Fixed {
         format!("{STORE}{}", self.out)
     }
 
+    fn recipe_id(&self) -> Result<String, BuildError> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            POLICY,
+            self.store_path(),
+        ))?)))
+    }
+
+    // Locate only the path derived from this recipe. Check the original
+    // fixed-output hash here. realize also checks the recorded NAR hash.
+    #[cfg(target_os = "linux")]
+    pub(super) fn reopen_download(
+        &self,
+        builds: &Path,
+        receipt: &crate::FetchedOutput,
+    ) -> Result<(PathBuf, LocalObject), BuildError> {
+        if receipt.drv.strip_prefix(STORE) != Some(self.drv.as_str())
+            || receipt.store_path != self.store_path()
+        {
+            return Err(Invalid("unexpected fixed-output receipt".into()));
+        }
+        let directory = builds.join(self.recipe_id()?);
+        super::store::private_dir(&directory)?;
+        let path = directory.join(&self.out);
+        self.verify(&path)?;
+        Ok((
+            directory,
+            LocalObject {
+                store_path: self.store_path(),
+                nar_hash: receipt.nar_hash.clone(),
+                path,
+                references: BTreeSet::new(),
+            },
+        ))
+    }
+
     /// Reuse a receipt, or reserve a directory under `builds` and fill it
     /// from the binary cache or by a native download.
     pub(super) fn realize(
@@ -416,10 +451,7 @@ impl Fixed {
         fetcher: Option<&mut Fetcher<'_>>,
         receipts: &mut BTreeMap<PathBuf, (LocalObject, FixedSource)>,
     ) -> Result<(StoreOutput, FixedSource), BuildError> {
-        let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
-            POLICY,
-            self.store_path(),
-        ))?));
+        let id = self.recipe_id()?;
         let directory = builds.join(&id);
         let (object, source) = if let Some((object, source)) = receipts.get(&directory) {
             if nix32(&nar_digest::<Sha256>(&object.path)?.into()) != object.nar_hash {

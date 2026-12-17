@@ -377,17 +377,39 @@ impl BuildGraph {
     // Only the authenticated receipt reader can reach this path. Recompute
     // each recipe with the same graph walk, with no executor or fetcher.
     #[cfg(target_os = "linux")]
-    pub(crate) fn replay(&self, records: &[crate::LocalBuild]) -> Result<StoreOutput, BuildError> {
-        if self.nodes.len() != records.len()
-            || self.nodes.iter().zip(records).any(|(node, record)| {
-                !matches!(node.recipe, Recipe::Build(_))
-                    || record.drv.strip_prefix(STORE) != Some(node.name.as_str())
-            })
-        {
-            return Err(Invalid("unexpected local build graph".into()));
+    pub(crate) fn replay(
+        &self,
+        records: &[crate::LocalBuild],
+        downloads: &[crate::FetchedOutput],
+    ) -> Result<StoreOutput, BuildError> {
+        let mut cache = BuildCache::default();
+        let mut fetched = downloads.iter();
+        let mut built = records.iter();
+        for node in &self.nodes {
+            match &node.recipe {
+                Recipe::Build(_) => {
+                    if built.next().and_then(|r| r.drv.strip_prefix(STORE))
+                        != Some(node.name.as_str())
+                    {
+                        return Err(Invalid("unexpected local build graph".into()));
+                    }
+                }
+                Recipe::Fixed(fixed) => {
+                    let record = fetched
+                        .next()
+                        .ok_or_else(|| Invalid("missing fixed-output receipt".into()))?;
+                    let (directory, object) = fixed.reopen_download(&self.builds, record)?;
+                    cache
+                        .fixed
+                        .insert(directory, (object, FixedSource::Download));
+                }
+            }
+        }
+        if built.next().is_some() || fetched.next().is_some() {
+            return Err(Invalid("unexpected extra local receipt entries".into()));
         }
         let mut records = records.iter();
-        self.run(&mut BuildCache::default(), None, |plan| {
+        self.run(&mut cache, None, |plan| {
             let record = records
                 .next()
                 .ok_or_else(|| Invalid("missing local build".into()))?;
