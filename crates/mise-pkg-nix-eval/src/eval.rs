@@ -7,6 +7,7 @@ mod imports;
 mod inspect;
 mod json;
 mod lists;
+mod replace;
 mod sets;
 mod toml;
 mod validate;

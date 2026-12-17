@@ -1,0 +1,74 @@
+use super::{Eval, Head, Id};
+use crate::{Error, Result};
+use std::rc::Rc;
+
+impl<'a> Eval<'a> {
+    pub(super) fn replace_strings(
+        &mut self,
+        from: Id,
+        to: Id,
+        input: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        let Head::List(from) = self.force(from, depth)? else {
+            return Err(Error::Type("replaceStrings search list"));
+        };
+        let Head::List(to) = self.force(to, depth)? else {
+            return Err(Error::Type("replaceStrings replacement list"));
+        };
+        if from.len() != to.len() {
+            return Err(Error::Type("equal length replaceStrings lists"));
+        }
+
+        // Force every search string before the input, but leave replacement
+        // thunks alone until their corresponding pattern wins a match.
+        self.charge(32 * from.len())?;
+        let mut patterns = Vec::with_capacity(from.len());
+        for (&pattern, &replacement) in from.iter().zip(to.iter()) {
+            patterns.push((self.replace_string(pattern, depth)?, replacement));
+        }
+        let text = self.replace_string(input, depth)?;
+        if patterns.is_empty() {
+            return Ok(Head::String(text));
+        }
+
+        self.charge(text.len())?;
+        let mut rest = text.as_bytes();
+        let mut output = Vec::new();
+        'scan: loop {
+            for (pattern, replacement) in &patterns {
+                // Meter even failed comparisons and long common prefixes.
+                self.charge(1 + pattern.len().min(rest.len()))?;
+                if let Some(tail) = rest.strip_prefix(pattern.as_bytes()) {
+                    let value = self.replace_string(*replacement, depth)?;
+                    self.charge(value.len())?;
+                    output.extend_from_slice(value.as_bytes());
+                    if pattern.is_empty() {
+                        // An empty match also copies one input byte, and
+                        // matches once more at the end of the input.
+                        break;
+                    }
+                    rest = tail;
+                    continue 'scan;
+                }
+            }
+            let Some((&byte, tail)) = rest.split_first() else {
+                break;
+            };
+            output.push(byte);
+            rest = tail;
+        }
+        // Empty matches can split a multibyte code point. The evaluator's
+        // strings cannot represent arbitrary bytes. Never replace them lossily.
+        let result = String::from_utf8(output)
+            .map_err(|_| Error::Unsupported("non-UTF-8 replaceStrings result"))?;
+        Ok(Head::String(result.into()))
+    }
+
+    fn replace_string(&mut self, id: Id, depth: usize) -> Result<Rc<str>> {
+        let Head::String(text) = self.force(id, depth)? else {
+            return Err(Error::Type("replaceStrings string argument"));
+        };
+        Ok(text)
+    }
+}

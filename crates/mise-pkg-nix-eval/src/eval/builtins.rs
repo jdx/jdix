@@ -30,6 +30,9 @@ pub(super) enum Primitive {
     RemoveAttrs(Option<Id>),
     BaseNameOf,
     DirOf,
+    ReplaceStrings(Option<Id>),
+    ReplaceWith { from: Id, to: Id },
+    StringLength,
     ToString,
     Derivation,
     Import,
@@ -202,7 +205,14 @@ impl<'a> Eval<'a> {
             }
             Primitive::ZipAttrsWith(Some(function)) => self.zip_attrs_with(function, arg, depth),
             Primitive::ListToAttrs => self.list_to_attrs(arg, depth),
-            Primitive::BaseNameOf | Primitive::DirOf => {
+            Primitive::ReplaceStrings(None) => {
+                Ok(Head::Primitive(Primitive::ReplaceStrings(Some(arg))))
+            }
+            Primitive::ReplaceStrings(Some(from)) => {
+                Ok(Head::Primitive(Primitive::ReplaceWith { from, to: arg }))
+            }
+            Primitive::ReplaceWith { from, to } => self.replace_strings(from, to, arg, depth),
+            Primitive::StringLength | Primitive::BaseNameOf | Primitive::DirOf => {
                 let value = self.force(arg, depth)?;
                 let mut text = String::new();
                 self.stringify(
@@ -212,6 +222,9 @@ impl<'a> Eval<'a> {
                     depth + 1,
                     Coercion::StringOnly,
                 )?;
+                if matches!(op, Primitive::StringLength) {
+                    return Ok(Head::Int(text.len() as i64));
+                }
                 // Nix splits on literal slashes on every host. Only baseNameOf
                 // drops one trailing slash. Neither operation normalizes paths.
                 self.charge(text.len() + 1)?;

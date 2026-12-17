@@ -130,6 +130,8 @@ impl<'a> Eval<'a> {
                 "removeAttrs" => Primitive::RemoveAttrs(None),
                 "baseNameOf" => Primitive::BaseNameOf,
                 "dirOf" => Primitive::DirOf,
+                "replaceStrings" => Primitive::ReplaceStrings(None),
+                "stringLength" => Primitive::StringLength,
                 "toString" => Primitive::ToString,
                 "foldl'" => Primitive::Fold,
                 "any" => Primitive::Any(None),
