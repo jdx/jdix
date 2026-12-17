@@ -1,6 +1,7 @@
 mod attributes;
 mod bindings;
 mod builtins;
+mod context;
 #[cfg(feature = "verified-sources")]
 mod derivation;
 mod equality;
@@ -14,6 +15,7 @@ mod position;
 mod replace;
 mod sets;
 mod split;
+mod strings;
 mod toml;
 mod validate;
 mod values;
@@ -24,6 +26,7 @@ use crate::parse::{Arithmetic, Comparison, Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
+use context::{Context, StringBuffer};
 pub(crate) use flakes::graph_package;
 use imports::Imports;
 use inspect::Kind;
@@ -97,6 +100,7 @@ enum Head<'a> {
     Int(i64),
     Float(f64),
     String(Rc<str>),
+    ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
@@ -339,6 +343,13 @@ impl<'a> Eval<'a> {
                     "__warn",
                     Thunk::Done(Head::Primitive(Primitive::Warn(None))),
                 );
+                for (name, op) in [
+                    ("__getContext", Primitive::GetContext),
+                    ("__hasContext", Primitive::HasContext),
+                    ("__appendContext", Primitive::AppendContext(None)),
+                ] {
+                    globals.insert(name, Thunk::Done(Head::Primitive(op)));
+                }
                 globals.insert(
                     "__unsafeDiscardStringContext",
                     Thunk::Done(Head::Primitive(Primitive::DiscardStringContext)),
@@ -618,12 +629,11 @@ impl<'a> Eval<'a> {
             }
             Expr::Concat(terms) => self.concat(terms, env, depth),
             Expr::Interpolate(parts) => {
-                let mut output = String::new();
+                let mut output = StringBuffer::default();
                 for part in parts {
                     match self.evaluate(part, env, depth + 1)? {
-                        Head::String(s) => {
-                            self.charge(s.len())?;
-                            output.push_str(&s);
+                        value @ (Head::String(_) | Head::ContextString(..)) => {
+                            self.append_string(&mut output, value)?;
                         }
                         Head::FlakeSelf(_) => {
                             return Err(Error::Unsupported("flake self interpolation"));
@@ -645,16 +655,39 @@ impl<'a> Eval<'a> {
                         _ => return Err(Error::Type("string in interpolation")),
                     }
                 }
-                Ok(Head::String(output.into()))
+                Ok(output.finish())
             }
             Expr::Arithmetic(first, rest) => {
                 let mut value = self.evaluate(first, env, depth + 1)?;
                 for (op, term) in rest {
                     let right = self.evaluate(term, env, depth + 1)?;
                     value = match (op, value, right) {
-                        (Arithmetic::Add, Head::String(x), Head::String(y)) => {
-                            self.charge(x.len() + y.len())?;
-                            Head::String(format!("{x}{y}").into())
+                        (
+                            Arithmetic::Add,
+                            x @ (Head::String(_) | Head::ContextString(..)),
+                            y @ (Head::String(_) | Head::ContextString(..)),
+                        ) => {
+                            let mut output = StringBuffer::default();
+                            self.append_string(&mut output, x)?;
+                            self.append_string(&mut output, y)?;
+                            output.finish()
+                        }
+                        #[cfg(feature = "verified-sources")]
+                        (
+                            Arithmetic::Add,
+                            x @ (Head::String(_) | Head::ContextString(..)),
+                            y @ Head::Set(_),
+                        ) if self.archive_source().is_some() => {
+                            let mut output = StringBuffer::default();
+                            self.append_string(&mut output, x)?;
+                            self.stringify(
+                                y,
+                                &mut output,
+                                &mut Vec::new(),
+                                depth + 1,
+                                builtins::Coercion::StringOnly,
+                            )?;
+                            output.finish()
                         }
                         (Arithmetic::Add, Head::Raw(tree, _), Head::String(suffix)) => {
                             self.raw_path(tree, &suffix)?

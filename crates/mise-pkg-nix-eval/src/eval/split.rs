@@ -35,10 +35,17 @@ impl<'a> Eval<'a> {
         };
         self.charge(pattern.len())?;
         let (literal, capture) = delimiter(&pattern)?;
-        let Head::String(text) = self.force(arg, depth)? else {
+        let input = self.force(arg, depth)?;
+        let (Head::String(text) | Head::ContextString(text, _)) = &input else {
             return Err(Error::Type("string argument to split"));
         };
         self.charge(text.len())?;
+        // An unmatched split retains the input itself. After a match the
+        // fragments and captures are new context-free strings.
+        if matches!(input, Head::ContextString(..)) && !text.contains(&literal) {
+            self.charge(128)?;
+            return Ok(Head::List(Rc::new(vec![arg])));
+        }
         let mut ids = Vec::new();
         for part in text.split(&literal) {
             if !ids.is_empty() {

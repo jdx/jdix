@@ -1,0 +1,195 @@
+use super::builtins::Coercion;
+use super::context::{StringBuffer, contextual};
+use super::{Eval, Head, Id, Thunk};
+use crate::{Error, Result};
+use std::rc::Rc;
+
+impl<'a> Eval<'a> {
+    pub(super) fn append_string(
+        &mut self,
+        output: &mut StringBuffer,
+        value: Head<'a>,
+    ) -> Result<()> {
+        let text = match value {
+            Head::String(text) => text,
+            Head::ContextString(text, context) => {
+                self.merge_context(&mut output.context, &context)?;
+                text
+            }
+            _ => return Err(Error::Type("string")),
+        };
+        self.charge(text.len())?;
+        output.text.push_str(&text);
+        Ok(())
+    }
+
+    pub(super) fn join(&mut self, separator: Id, list: Id, depth: usize) -> Result<Head<'a>> {
+        let mut output = StringBuffer::default();
+        let sep = match self.force(separator, depth)? {
+            Head::String(s) => s,
+            Head::ContextString(s, context) => {
+                self.merge_context(&mut output.context, &context)?;
+                s
+            }
+            _ => return Err(Error::Type("string separator")),
+        };
+        let Head::List(items) = self.force(list, depth)? else {
+            return Err(Error::Type("list argument to concatStringsSep"));
+        };
+        let mut ancestors = Vec::new();
+        for (index, &id) in items.iter().enumerate() {
+            if index > 0 {
+                self.charge(sep.len())?;
+                output.text.push_str(&sep);
+            }
+            let item = self.force(id, depth)?;
+            self.stringify(
+                item,
+                &mut output,
+                &mut ancestors,
+                depth + 1,
+                Coercion::StringOnly,
+            )?;
+        }
+        Ok(output.finish())
+    }
+
+    // Explicit toString permits more conversions than string interpolation.
+    pub(super) fn float_text(&mut self, n: f64) -> Result<String> {
+        // Sign, at most 309 whole digits, decimal point and six places.
+        self.charge(317)?;
+        Ok(format!("{n:.6}"))
+    }
+
+    pub(super) fn substring(
+        &mut self,
+        start: Id,
+        length: Id,
+        arg: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        let Head::Int(start) = self.force(start, depth)? else {
+            return Err(Error::Type("integer start for substring"));
+        };
+        if start < 0 {
+            return Err(Error::Type("nonnegative start for substring"));
+        }
+        let Head::Int(length) = self.force(length, depth)? else {
+            return Err(Error::Type("integer length for substring"));
+        };
+        let value = self.force(arg, depth)?;
+        let mut text = StringBuffer::default();
+        self.stringify(
+            value,
+            &mut text,
+            &mut Vec::new(),
+            depth + 1,
+            Coercion::StringOnly,
+        )?;
+        let StringBuffer { text, context } = text;
+        // Offsets count bytes. Negative lengths take the rest of the string.
+        let start = usize::try_from(start).unwrap_or(usize::MAX).min(text.len());
+        let count = usize::try_from(length)
+            .unwrap_or(usize::MAX)
+            .min(text.len() - start);
+        if count == 0 {
+            return Ok(contextual("".into(), context));
+        }
+        let part = text
+            .get(start..start + count)
+            .ok_or(Error::Unsupported("non-UTF-8 substring"))?;
+        self.charge(count)?;
+        Ok(contextual(part.into(), context))
+    }
+
+    // Append directly into one bounded buffer, even for deeply nested lists.
+    pub(super) fn stringify(
+        &mut self,
+        value: Head<'a>,
+        output: &mut StringBuffer,
+        ancestors: &mut Vec<Head<'a>>,
+        depth: usize,
+        mode: Coercion,
+    ) -> Result<()> {
+        if depth >= self.depth_limit {
+            return Err(Error::Limit);
+        }
+        // Covers a scalar (including any decimal i64), separators and new thunks.
+        self.charge(128)?;
+        match value {
+            Head::Null | Head::Bool(_) | Head::Int(_) | Head::Float(_) | Head::List(_)
+                if mode == Coercion::StringOnly =>
+            {
+                return Err(Error::Type("string or string-coercible set"));
+            }
+            Head::Null | Head::Bool(false) => {}
+            Head::Bool(true) => output.text.push('1'),
+            Head::Int(n) => output.text.push_str(&n.to_string()),
+            Head::Float(n) => output.text.push_str(&self.float_text(n)?),
+            v @ (Head::String(_) | Head::ContextString(..)) => self.append_string(output, v)?,
+            Head::List(items) => {
+                if ancestors
+                    .iter()
+                    .any(|v| matches!(v, Head::List(xs) if Rc::ptr_eq(xs, &items)))
+                {
+                    return Err(Error::Recursion);
+                }
+                ancestors.push(Head::List(items.clone()));
+                for (i, id) in items.iter().enumerate() {
+                    let item = self.force(*id, depth)?;
+                    // Nix skips the separator after a literal empty list, but
+                    // retains it after other values that render as empty strings.
+                    let empty = matches!(&item, Head::List(xs) if xs.is_empty());
+                    self.stringify(item, output, ancestors, depth + 1, mode)?;
+                    if !empty && i + 1 < items.len() {
+                        output.text.push(' ');
+                    }
+                }
+                ancestors.pop();
+            }
+            Head::Set(fields) => {
+                if ancestors
+                    .iter()
+                    .any(|v| matches!(v, Head::Set(xs) if Rc::ptr_eq(xs, &fields)))
+                {
+                    return Err(Error::Recursion);
+                }
+                ancestors.push(Head::Set(fields.clone()));
+                let result = if let Some(id) = self.lookup(&fields, "__toString")? {
+                    let function = self.force(id, depth)?;
+                    let this = self.push(Thunk::Done(Head::Set(fields)));
+                    self.apply(function, this, depth + 1)?
+                } else if let Some(id) = self.lookup(&fields, "outPath")? {
+                    self.force(id, depth)?
+                } else {
+                    return Err(Error::Type("set with __toString or outPath"));
+                };
+                self.stringify(result, output, ancestors, depth + 1, mode)?;
+                ancestors.pop();
+            }
+            Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
+            #[cfg(feature = "verified-sources")]
+            Head::Path(literal) if mode == Coercion::Explicit => {
+                // toString preserves the lexical suffix, even for a symlink
+                // or missing file. The string grants no import authority.
+                self.charge(literal.target_len() + 128)?;
+                let root = self
+                    .imports
+                    .as_ref()
+                    .and_then(|i| i.archive_root())
+                    .ok_or(Error::Unsupported("path string coercion"))?;
+                let (_, path) = literal.target();
+                output.text.push_str(root);
+                if !path.is_empty() {
+                    output.text.push('/');
+                    output.text.push_str(&path);
+                }
+            }
+            Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
+            Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),
+            Head::Builtins => return Err(Error::Unsupported("builtins attribute set")),
+            _ => return Err(Error::Type("string-coercible value")),
+        }
+        Ok(())
+    }
+}

@@ -3,6 +3,8 @@
 use mise_pkg_nix_eval::{CompatibilityTarget::Nix2_36, Error, Value};
 use mise_pkg_store::source::LargeSource;
 
+#[path = "archive/context.rs"]
+mod context;
 #[path = "archive/derivation.rs"]
 mod derivation;
 #[path = "archive/directory.rs"]

@@ -140,7 +140,7 @@ impl<'a> Eval<'a> {
             Head::Bool(_) => Kind::Bool,
             Head::Int(_) => Kind::Int,
             Head::Float(_) => Kind::Float,
-            Head::String(_) | Head::RawPath(..) => Kind::String,
+            Head::String(_) | Head::ContextString(..) | Head::RawPath(..) => Kind::String,
             Head::Path(_) => Kind::Path,
             Head::List(_) => Kind::List,
             Head::Closure(..) | Head::Primitive(_) => Kind::Lambda,

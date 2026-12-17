@@ -170,6 +170,14 @@ impl<'a> Eval<'a> {
                 #[cfg(feature = "verified-sources")]
                 "warn" if self.archive_source().is_some() => Primitive::Warn(None),
                 #[cfg(feature = "verified-sources")]
+                "getContext" if self.archive_source().is_some() => Primitive::GetContext,
+                #[cfg(feature = "verified-sources")]
+                "hasContext" if self.archive_source().is_some() => Primitive::HasContext,
+                #[cfg(feature = "verified-sources")]
+                "appendContext" if self.archive_source().is_some() => {
+                    Primitive::AppendContext(None)
+                }
+                #[cfg(feature = "verified-sources")]
                 "unsafeDiscardStringContext" if self.archive_source().is_some() => {
                     Primitive::DiscardStringContext
                 }
