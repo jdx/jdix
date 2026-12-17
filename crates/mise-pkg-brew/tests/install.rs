@@ -609,6 +609,13 @@ fn replays_metadata_before_install_and_rejects_drift() {
             "{key}"
         );
     }
+    // An older target makes a fresh lock unsupported, but a pinned group fails.
+    let Availability::Unsupported(reason) =
+        index.lock_linux_x86_64(&requests, (2, 38), pinned).unwrap()
+    else {
+        panic!("expected an unsupported target")
+    };
+    assert_eq!(reason, "bottle requires glibc 2.39");
     assert!(
         lock.verify_linux_x86_64(&index, &requests, (2, 38), pinned)
             .is_err()
@@ -642,6 +649,18 @@ fn metadata_lock_requires_a_trusted_manifest_and_bounded_archive() {
     };
     assert!(lock(&"0".repeat(64), &bytes).is_err());
     assert!(lock(&sha256(&bytes), &bytes).is_ok());
+    // An unauthenticated glibc requirement is an error, never unsupported.
+    let newer = manifest(payload, &[], "2.40");
+    assert!(lock(&"0".repeat(64), &newer).is_err());
+    // Errors from the caller's lookup never become unsupported.
+    assert!(
+        index
+            .lock_linux_x86_64(&[request("zlib")], (2, 39), |_| Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bottle requires glibc 2.40"
+            )))
+            .is_err()
+    );
     let mut invalid = formula(&bottle);
     invalid["versions"]["stable"] = "../other".into();
     let invalid = Index::from_reader(serde_json::to_vec(&[invalid]).unwrap().as_slice()).unwrap();

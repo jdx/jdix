@@ -226,8 +226,17 @@ fn nix_fixture() -> NixFixture {
 }
 
 /// Sign a narinfo and NAR for each `(store path, NAR, references)`. The
-/// first object is the catalog's `demo` output.
+/// first object is the catalog's `demo` `bin` output.
 fn nix_closure_fixture(objects: &[(&str, Vec<u8>, &[&str])]) -> NixFixture {
+    nix_catalog_fixture(objects, &[("bin", 50)])
+}
+
+/// Like [`nix_closure_fixture`], with a catalog row for each
+/// `(output, signed prefix limit)`, all resolving to the first object.
+fn nix_catalog_fixture(
+    objects: &[(&str, Vec<u8>, &[&str])],
+    outputs: &[(&str, usize)],
+) -> NixFixture {
     let cache_key = SigningKey::from_bytes(&[7; 32]);
     let mut cache = HashMap::new();
     let mut root_narinfo = None;
@@ -265,24 +274,27 @@ fn nix_closure_fixture(objects: &[(&str, Vec<u8>, &[&str])]) -> NixFixture {
     ))
     .unwrap();
 
-    let record = InstallRecord {
-        resolution: Resolution {
-            tool: "demo".into(),
-            version: "1.0".into(),
-            system: SYSTEM.into(),
-            flake: Flake::Github {
-                owner: "example".into(),
-                repo: "test".into(),
-                rev: "a".repeat(40),
+    let records = outputs
+        .iter()
+        .map(|&(output, max_prefix_bytes)| InstallRecord {
+            resolution: Resolution {
+                tool: "demo".into(),
+                version: "1.0".into(),
+                system: SYSTEM.into(),
+                flake: Flake::Github {
+                    owner: "example".into(),
+                    repo: "test".into(),
+                    rev: "a".repeat(40),
+                },
+                attr: "demo".into(),
+                output: output.into(),
+                store_path: objects[0].0.into(),
             },
-            attr: "demo".into(),
-            output: "bin".into(),
-            store_path: objects[0].0.into(),
-        },
-        narinfo_sha256: hex::encode(Sha256::digest(narinfo.as_bytes())),
-        max_prefix_bytes: 50,
-    };
-    let bundle = generate_install(vec![record]).unwrap();
+            narinfo_sha256: hex::encode(Sha256::digest(narinfo.as_bytes())),
+            max_prefix_bytes,
+        })
+        .collect();
+    let bundle = generate_install(records).unwrap();
     let catalog_key = SigningKey::from_bytes(&[42; 32]);
     let signature = catalog_key.sign(&bundle.manifest).to_bytes();
     let manifest = catalog::Manifest::verify(
@@ -702,4 +714,34 @@ fn nix_outputs_link_only_files_into_other_objects() {
     let output = &reports[0].objects[0].path;
     assert_eq!(fs::read(output.join("lib")).unwrap(), b"!<arch>\n");
     assert_eq!(installed.environment, PackageEnvironment::default());
+}
+
+#[test]
+fn nix_prefixes_are_all_checked_before_any_output_is_installed() {
+    let parent = private_dir();
+    let parent = parent.path().canonicalize().unwrap();
+    let root = fresh_root(&parent, "r");
+    // The first output fits its signed limit, the second does not.
+    let limit = root.join("1").as_os_str().len() - 1;
+    let fixture = nix_catalog_fixture(&[(STORE_PATH, nar(), &[])], &[("bin", 50), ("lib", limit)]);
+    let store = parent.join("store");
+    let sources = Sources {
+        nix: Some(nix_sources(&fixture, &store)),
+        ..Sources::default()
+    };
+    let policy = GroupPolicy {
+        explicit: None,
+        preference: &[Provider::Nix],
+    };
+    let mut demo = request("demo", "1.0");
+    demo.outputs = vec!["bin".into(), "lib".into()];
+    let (_, selection) = group::lock(&[demo], &policy, None, &sources).unwrap();
+    let (_, lock) = selection.selected.unwrap();
+    let mut fixtures = Fixtures {
+        nix: fixture.cache.clone(),
+        ..Fixtures::default()
+    };
+    let err = group::install(&lock, &sources, &mut fixtures, &root).unwrap_err();
+    assert!(matches!(err, Error::NixInstall(_)), "{err:?}");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }

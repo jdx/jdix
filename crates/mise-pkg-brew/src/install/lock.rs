@@ -1,4 +1,4 @@
-use super::manifest::{Role, valid_version, verify_metadata};
+use super::manifest::{Role, requires_newer_glibc, valid_version, verify_metadata};
 use crate::{Bottle, GroupLock, Index, LockedBottle, invalid};
 use mise_pkg_core::{Availability, PackageRequest};
 use std::io;
@@ -19,6 +19,8 @@ impl Index {
     /// newer x86-64 Linux target. The caller owns caching and authentication.
     /// Metadata verification cannot guarantee that the archives contain
     /// supported libraries. Installation still checks hashes, paths and ELF.
+    /// A pinned manifest whose bottle needs a newer glibc than `glibc` makes
+    /// the group unsupported. Every other manifest failure is an error.
     pub fn lock_linux_x86_64<'a>(
         &self,
         requests: &[PackageRequest],
@@ -34,7 +36,13 @@ impl Index {
                 "expected one unrevisioned, unrebuilt bottle or a direct dependency pair".into(),
             ));
         }
-        Ok(Availability::Available(pin(&plan, glibc, manifest)?))
+        match pin(&plan, glibc, manifest) {
+            Ok(lock) => Ok(Availability::Available(lock)),
+            Err(err) if requires_newer_glibc(&err) => {
+                Ok(Availability::Unsupported(err.to_string()))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 

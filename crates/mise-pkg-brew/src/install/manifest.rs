@@ -69,6 +69,23 @@ pub(super) fn verify(
     Ok(tab)
 }
 
+/// An authenticated bottle that needs a newer glibc than the target. Only a
+/// fresh lock treats this as unsupported; a pinned group still fails.
+#[derive(Debug)]
+struct NewerGlibc((u32, u32));
+
+impl std::fmt::Display for NewerGlibc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "bottle requires glibc {}.{}", self.0.0, self.0.1)
+    }
+}
+
+impl std::error::Error for NewerGlibc {}
+
+pub(super) fn requires_newer_glibc(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|inner| inner.is::<NewerGlibc>())
+}
+
 pub(super) fn verify_metadata(
     bottle: &Bottle,
     manifest_sha256: &str,
@@ -134,10 +151,10 @@ pub(super) fn verify_metadata(
         .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
         .ok_or_else(|| invalid("invalid bottle glibc requirement"))?;
     if glibc < required {
-        return Err(invalid(format!(
-            "bottle requires glibc {}.{}",
-            required.0, required.1
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            NewerGlibc(required),
+        ));
     }
     let raw: RawTab = serde_json::from_str(
         a["sh.brew.tab"]

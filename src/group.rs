@@ -233,6 +233,10 @@ pub fn install(
                 .nix
                 .as_ref()
                 .ok_or(Error::MissingSource(Provider::Nix))?;
+            // Check every derived prefix first, so a long root publishes nothing.
+            for (i, output) in outputs.iter().enumerate() {
+                output.check_prefix(&root.join(i.to_string()))?;
+            }
             let mut reports = Vec::with_capacity(outputs.len());
             for (i, output) in outputs.iter().enumerate() {
                 let prefix = root.join(i.to_string());
