@@ -53,7 +53,7 @@ fn cached_program_replays_signed_metadata_and_verifies_each_object() {
 fn cached_program_rejects_out_of_root_paths_before_fetch() {
     let client = Client::default();
     let dirs = Dirs::new();
-    for path in ["", ".", "../hello", "/bin/sh"] {
+    for path in ["", ".", "../hello", "/bin/sh", "bin/tool/", "bin/tool/."] {
         let result = CachedProgram::stage_recorded::<io::Empty>(
             OUT,
             Some(Path::new(path)),
@@ -62,6 +62,41 @@ fn cached_program_rejects_out_of_root_paths_before_fetch() {
             |_, _| panic!("invalid executable reached the cache"),
         );
         assert!(matches!(result, Err(BuildError::Invalid(_))));
+    }
+}
+
+#[test]
+fn cached_program_rejects_symlink_paths_requiring_an_executable_to_be_a_directory() {
+    let dirs = Dirs::new();
+    let mut cache = FakeCache::new();
+    cache.add(
+        OUT,
+        Node::Dir(vec![
+            ("hello", Node::File(b"exit 37\n".to_vec(), true)),
+            ("link", Node::Link("hello")),
+            ("trailing", Node::Link("hello/")),
+            ("dot", Node::Link("hello/.")),
+            ("parent", Node::Link("hello/../hello")),
+            ("chain", Node::Link("link/")),
+            ("dir", Node::Dir(vec![])),
+            ("valid", Node::Link("dir/../hello")),
+        ]),
+        &[],
+    );
+    let client = cache.client();
+    let keys = [&client];
+    let stage = |path| {
+        CachedProgram::stage_recorded(OUT, Some(Path::new(path)), &dirs.store, &keys, |_, key| {
+            cache.fetch(key)
+        })
+    };
+    let (_, receipt) = stage("valid").unwrap().unwrap();
+    for path in ["trailing", "dot", "parent", "chain"] {
+        assert!(matches!(stage(path), Err(BuildError::Invalid(_))), "{path}");
+        assert!(matches!(
+            receipt.replay(OUT, Some(Path::new(path)), &dirs.store, &keys),
+            Err(BuildError::Invalid(_))
+        ));
     }
 }
 

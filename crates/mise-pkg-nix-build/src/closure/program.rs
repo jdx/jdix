@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
@@ -180,6 +181,7 @@ fn executable_path(root: &str, executable: Option<&Path>) -> Result<PathBuf, Bui
         return Ok(root.to_owned());
     };
     if executable.as_os_str().is_empty()
+        || ends_with_directory_component(executable)
         || !executable
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
@@ -191,12 +193,20 @@ fn executable_path(root: &str, executable: Option<&Path>) -> Result<PathBuf, Bui
     Ok(root.join(executable))
 }
 
+// Path::components drops a trailing slash or dot. The kernel requires
+// a directory when either follows the last named component.
+fn ends_with_directory_component(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    bytes.ends_with(b"/") || bytes.ends_with(b"/.")
+}
+
 // Follow each symlink as it would resolve in the sandbox. A host
 // canonicalize would let absolute links reach the ambient filesystem.
 fn check_executable(path: &Path, objects: &[Installed]) -> Result<(), BuildError> {
     let store = Path::new(STORE);
     let outside = || BuildError::Invalid("executable leaves the verified store objects".into());
     let mut candidate = path.to_owned();
+    let mut requires_directory = false;
     'links: for _ in 0..=40 {
         let mut current = store.to_owned();
         let mut components = candidate
@@ -229,20 +239,29 @@ fn check_executable(path: &Path, objects: &[Installed]) -> Result<(), BuildError
             let meta = materialized.symlink_metadata()?;
             if meta.is_symlink() {
                 let target = materialized.read_link()?;
+                let remainder = components.as_path();
+                if remainder.as_os_str().is_empty() {
+                    requires_directory |= ends_with_directory_component(&target);
+                }
                 current.pop();
                 current.push(target);
-                if !components.as_path().as_os_str().is_empty() {
-                    current.push(components.as_path());
+                if !remainder.as_os_str().is_empty() {
+                    current.push(remainder);
                 }
                 candidate = current;
                 continue 'links;
             }
-            if components.as_path().as_os_str().is_empty()
+            if meta.is_dir() {
+                continue;
+            }
+            if !requires_directory
+                && components.as_path().as_os_str().is_empty()
                 && meta.is_file()
                 && meta.permissions().mode() & 0o100 != 0
             {
                 return Ok(());
             }
+            break;
         }
         return Err(BuildError::Invalid(
             "expected an executable store file".into(),
