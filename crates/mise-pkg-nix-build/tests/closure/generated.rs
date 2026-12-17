@@ -26,7 +26,11 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
         in {
           packages.SYSTEM.default = app {};
           packages.SYSTEM.both = app { root = self; };
-          devShells.SYSTEM.default = app { root = self; shellHook = "exit 42"; };
+          packages.SYSTEM.copy = app { copy = ./.; };
+          packages.SYSTEM.repeated = app { copy = builtins.path { path = "${./.}"; }; };
+          packages.SYSTEM.combined = app { root = self; copy = ./.; };
+          devShells.SYSTEM.default = app { root = self; copy = ./.; shellHook = "exit 42"; };
+          devShells.SYSTEM.copy = app { copy = ./.; };
         };
     }"#
     .replace("SYSTEM", &system);
@@ -61,7 +65,7 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
 
 #[test]
 fn planning_uses_only_referenced_snapshot_and_filtered_sources() {
-    for package in ["default", "both"] {
+    for package in ["default", "both", "copy", "combined", "repeated"] {
         let (snapshot, closure, cache) = resolve(package);
         let root = LargeSource::verify(snapshot.nar(), snapshot.nar_hash())
             .unwrap()
@@ -92,8 +96,32 @@ fn planning_uses_only_referenced_snapshot_and_filtered_sources() {
         assert!(!filtered.path.join("drop").exists());
         assert_eq!(
             plan.objects().any(|o| o.store_path == root),
-            package == "both"
+            matches!(package, "both" | "combined")
         );
+        let copies = matches!(package, "copy" | "combined" | "repeated");
+        if copies {
+            let copy = closure.derivations[&closure.drv_path].json["env"]["copy"]
+                .as_str()
+                .unwrap();
+            assert_ne!(copy, root);
+            if package == "repeated" {
+                let (_, previous) = super::base(copy).split_once('-').unwrap();
+                let first = format!("/nix/store/{previous}");
+                assert_ne!(first, root);
+                assert!(!closure.sources.contains(&first));
+                assert!(!cache.requested(&first));
+                assert!(!dirs.store.join(previous).exists());
+            }
+            assert!(!cache.requested(copy));
+            let object = plan.objects().find(|o| o.store_path == copy).unwrap();
+            assert_eq!(
+                fs::read(object.path.join("data/drop")).unwrap(),
+                b"excluded"
+            );
+        }
+        // Only the shell, stdenv and filtered data are always needed.
+        let roots = usize::from(copies) + usize::from(matches!(package, "both" | "combined"));
+        assert_eq!(plan.objects().count(), 3 + roots);
         assert!(!cache.requested(src));
         assert!(!cache.requested(&root));
         assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
@@ -152,7 +180,7 @@ fn shell_receipt_rechecks_signed_inputs_and_local_sources_offline() {
         Some("exit 42")
     );
     let env = &shell.derivations[&shell.drv_path].json["env"];
-    for key in ["root", "src"] {
+    for key in ["root", "copy", "src"] {
         let path = env[key].as_str().unwrap();
         assert!(!cache.requested(path));
         assert!(dirs.store.join(super::base(path)).exists());
@@ -197,4 +225,42 @@ fn shell_receipt_rechecks_signed_inputs_and_local_sources_offline() {
     fs::write(&setup, b"exit 42").unwrap();
     fs::set_permissions(&setup, mode).unwrap();
     assert!(replay(&receipt, &shell).is_err());
+}
+
+#[test]
+fn copied_root_requires_the_original_snapshot_and_preserves_supplied_bytes() {
+    use mise_pkg_nix_build::Installable;
+
+    let (snapshot, _, cache) = resolve("copy");
+    let inputs = snapshot.fetch::<io::Empty>(|_| panic!()).unwrap();
+    let mut shell = snapshot
+        .installable_closure(
+            &inputs,
+            &format!("{}-linux", std::env::consts::ARCH),
+            Installable::DevShell(Some("copy")),
+        )
+        .unwrap();
+    let copy = shell.derivations[&shell.drv_path].json["env"]["copy"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stage = |flake: &LocalFlake, shell: &FlakeClosure| {
+        flake.dev_shell_recorded(shell, &cache.client(), &Dirs::new().store, |key| {
+            cache.fetch(key)
+        })
+    };
+    // A conflicting generated NAR must fail verification even if the
+    // unchanged root snapshot would have satisfied the same path.
+    shell
+        .generated_sources
+        .insert(copy.clone(), b"changed".to_vec());
+    assert!(matches!(stage(&snapshot, &shell), Err(BuildError::Invalid(m)) if m.contains(&copy)));
+    assert!(!cache.requested(&copy));
+    shell.generated_sources.remove(&copy);
+
+    let changed = tempfile::tempdir().unwrap();
+    fs::write(changed.path().join("flake.nix"), "{}").unwrap();
+    let other = LocalFlake::snapshot(changed.path(), |_| true).unwrap();
+    assert!(matches!(stage(&other, &shell), Err(BuildError::Unsupported(m)) if m.contains(&copy)));
+    assert!(cache.requested(&copy));
 }

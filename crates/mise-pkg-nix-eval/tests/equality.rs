@@ -138,3 +138,19 @@ fn elem_charges_repeated_comparisons_of_shared_strings() {
     );
     assert_eq!(evaluate(&expr), Err(Error::Limit));
 }
+
+#[test]
+fn shared_set_equality_preserves_order_and_partial_evaluation() {
+    let source = r#"
+        let x = { first = 42; z = throw "first error"; a = throw "second error"; };
+        in builtins.seq x.first (x == x)
+    "#;
+    assert_eq!(evaluate(source), Err(Error::Throw("first error".into())));
+    for expr in [
+        r#"let x = { f = x: x; }; in builtins.seq x.f (x == x)"#,
+        r#"let x = { a = throw "deferred"; }; in !(builtins.tryEval (x == x)).success && !(builtins.tryEval (x == x)).success"#,
+        r#"let x = { type = "derivation"; outPath = "ok"; a = throw "unused"; }; in x == x"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+}

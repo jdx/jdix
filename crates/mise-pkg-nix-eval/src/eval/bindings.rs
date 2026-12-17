@@ -110,6 +110,32 @@ impl<'a> Eval<'a> {
         // Reserve once, accounting for both slices even when keys overlap.
         self.charge(size_of_val(left) + size_of_val(right))?;
         let mut result = Fields::with_capacity(left.len() + right.len());
+        // Prefer binary searches when even their worst-case comparison
+        // count is smaller than a linear scan of the larger set.
+        let small_is_right = left.len() >= right.len();
+        let (mut large, small) = if small_is_right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        if small.len().saturating_mul(large.len().ilog2() as usize + 1) < large.len() {
+            for field in small {
+                let (index, found) = self.field_index(large, &field.0)?;
+                let (prefix, rest) = large.split_at(index);
+                // The reservation charged every field copied here. Names
+                // are shared or borrowed, so copying a run reads no bytes
+                // from the strings themselves.
+                result.extend_from_slice(prefix);
+                if !found || small_is_right {
+                    result.push(field.clone());
+                    large = &rest[usize::from(found)..];
+                } else {
+                    large = rest;
+                }
+            }
+            result.extend_from_slice(large);
+            return Ok(Rc::new(result));
+        }
         while let (Some((a, xs)), Some((b, ys))) = (left.split_first(), right.split_first()) {
             self.charge(1 + a.0.len().min(b.0.len()))?;
             let order = a.0.cmp(&b.0);

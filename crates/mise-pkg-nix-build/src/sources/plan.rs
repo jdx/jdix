@@ -1,20 +1,29 @@
-use crate::{BuildError, ClosurePlan, LocalFlake};
+use crate::{BuildError, LocalFlake};
 use mise_pkg_nix_eval::verified::FlakeClosure;
-use mise_pkg_store::{Client, identity};
+use mise_pkg_store::identity;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{self, Read};
-use std::path::Path;
+#[cfg(target_os = "linux")]
+use {
+    crate::ClosurePlan,
+    mise_pkg_store::Client,
+    std::{
+        io::{self, Read},
+        path::Path,
+    },
+};
 
 impl LocalFlake {
     /// Plan a Linux build from the unchanged [FlakeClosure] evaluated from
     /// this snapshot. The caller must authenticate the snapshot and closure.
     ///
     /// Reuse the evaluator's filtered `builtins.path` NARs and the whole
-    /// snapshot for `src = self` when referenced. No source files are reopened.
+    /// snapshot for `src = self` or a copy of the whole root (`src = ./.`).
+    /// No source files are reopened.
     /// [ClosurePlan::with_sources] verifies each needed archive against its
     /// declared store identity and handles cache lookups for the other inputs.
     /// Its directory and transport requirements apply. No builder runs here.
+    #[cfg(target_os = "linux")]
     pub fn plan<R: Read>(
         &self,
         closure: &FlakeClosure,
@@ -42,9 +51,20 @@ impl LocalFlake {
             .iter()
             .any(|path| !sources.contains_key(path))
         {
-            let root = identity::nar("source", Sha256::digest(self.nar()).into(), &[])?;
-            if closure.sources.contains(&root) {
-                sources.entry(root).or_insert(self.nar());
+            let digest = Sha256::digest(self.nar()).into();
+            let mut path = identity::nar("source", digest, &[])?;
+            // Each unnamed copy uses the previous store basename, even
+            // when only the final copy is a direct source. The name grows
+            // by 33 bytes per copy until it exceeds Nix's 211-byte limit.
+            loop {
+                if closure.sources.contains(&path) {
+                    sources.entry(path.clone()).or_insert(self.nar());
+                }
+                let name = crate::derivation::store::store_name(&path)?;
+                if name.len() > 211 {
+                    break;
+                }
+                path = identity::nar(name, digest, &[])?;
             }
         }
         Ok(sources)

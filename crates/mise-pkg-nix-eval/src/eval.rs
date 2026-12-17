@@ -582,9 +582,14 @@ impl<'a> Eval<'a> {
             Expr::InterpolatedPath(parts) if self.archive_mode() => {
                 self.interpolated_path(parts, env, depth + 1)
             }
-            Expr::BlockedPath | Expr::InterpolatedPath(_) | Expr::FetchUrlPath => {
-                Err(Error::InvalidSourcePath)
-            }
+            // The same inert path as repeated dirOf above a verified input.
+            // It has no tree identity and cannot grant filesystem access.
+            #[cfg(feature = "verified-sources")]
+            Expr::FilesystemRoot if self.archive_mode() => Ok(Head::ArchiveAncestor("/")),
+            Expr::FilesystemRoot
+            | Expr::BlockedPath
+            | Expr::InterpolatedPath(_)
+            | Expr::FetchUrlPath => Err(Error::InvalidSourcePath),
             // Nix serves <nix/...> from files built into the evaluator, so
             // those names would resolve. Every other name fails catchably,
             // because pure evaluation has no search path.

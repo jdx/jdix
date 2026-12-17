@@ -32,6 +32,7 @@ fn fixture(dir: &Path) -> (FlakeClosure, Vec<LocalObject>) {
             INSTALL_PREFIX = builtins.placeholder "out";
             BIN_DIR = "${builtins.placeholder "out"}/bin";
             MESSAGE = "literal $(exit 77)";
+            mise_dev_hook = "from derivation";
           };
         };
     }"#
@@ -194,6 +195,8 @@ fn runs_only_setup_and_the_explicit_command_in_a_fresh_sandbox() {
         &setup,
         r#"
 test -z "${shellHook+x}"
+test "$mise_dev_hook" = "from derivation"
+mise_dev_hook=changed
 test "$INSTALL_PREFIX" = "$out"
 test "$BIN_DIR" = "$out/bin"
 test -z "${MISE_PKG_TEST_STATIC_SH+x}"
@@ -441,7 +444,8 @@ fn hooks_are_explicit_and_scoped_to_one_command() {
     fs::write(
         objects[0].path.join("setup"),
         r#"
-[[ ! -v shellHook && ! -v TEST ]]
+[[ ! -v shellHook && ! -v TEST && $mise_dev_hook == "from derivation" ]]
+mise_dev_hook=changed
 export FROM_SETUP=ready
 set -eu -o pipefail
 shopt -s inherit_errexit nullglob

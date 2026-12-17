@@ -1,6 +1,7 @@
 mod compact;
 mod fuzz;
 mod support;
+mod sync;
 mod terminfo;
 mod universal;
 

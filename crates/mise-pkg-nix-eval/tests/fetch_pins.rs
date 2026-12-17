@@ -73,7 +73,7 @@ fn normalizes_default_hosts() {
 
 #[test]
 fn rejects_other_input_types() {
-    for kind in ["git", "path", "indirect", "mercurial", "file", "sourcehut"] {
+    for kind in ["path", "indirect", "mercurial", "file", "sourcehut"] {
         let err = pin(json!({"type": kind, "url": "https://example.com", "narHash": NAR_HASH}))
             .unwrap_err();
         assert!(
@@ -150,4 +150,128 @@ fn rejects_unsafe_or_unpinned_sources() {
             "{key} = {value}"
         );
     }
+}
+
+fn git() -> Value {
+    json!({
+        "type": "git", "url": "https://git.example.com/r.git", "ref": "refs/heads/main",
+        "rev": REV, "narHash": NAR_HASH, "lastModified": 7, "revCount": 3,
+        "allRefs": false, "submodules": false, "lfs": false, "exportIgnore": false,
+        "dir": "sub",
+    })
+}
+
+fn edit(mut locked: Value, key: &str, value: Value) -> Result<FetchPin, Error> {
+    if value.is_null() {
+        locked.as_object_mut().unwrap().remove(key);
+    } else {
+        locked[key] = value;
+    }
+    pin(locked)
+}
+
+#[test]
+fn lists_git_pins() {
+    assert_eq!(
+        pin(git()).unwrap(),
+        FetchPin {
+            location: Location::Git {
+                url: "https://git.example.com/r.git".into(),
+                rev: REV.into(),
+                shallow: false,
+                last_modified: Some(7),
+                rev_count: Some(3),
+            },
+            nar_hash: NAR_HASH.into(),
+        }
+    );
+    let shallow = edit(
+        json!({"type": "git", "url": "https://h/r", "rev": REV, "narHash": NAR_HASH}),
+        "shallow",
+        json!(true),
+    )
+    .unwrap();
+    assert!(matches!(
+        shallow.location,
+        Location::Git {
+            shallow: true,
+            last_modified: None,
+            rev_count: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn rejects_unsupported_git_pins() {
+    for key in ["rev", "narHash"] {
+        assert!(matches!(
+            edit(git(), key, Value::Null),
+            Err(Error::Unlocked(_))
+        ));
+    }
+    for (key, value) in [
+        ("rev", json!("0123456")),
+        ("rev", json!(REV.to_uppercase())),
+        ("ref", json!(1)),
+        ("shallow", json!("true")),
+        ("revCount", json!("3")),
+        ("dir", json!("../x")),
+        ("url", json!(1)),
+    ] {
+        assert!(
+            matches!(
+                edit(git(), key, value.clone()),
+                Err(Error::InvalidSource(_))
+            ),
+            "{key} = {value}"
+        );
+    }
+    // A shallow result has no revCount to compare with a locked one.
+    assert!(matches!(
+        edit(git(), "shallow", json!(true)),
+        Err(Error::InvalidSource(_))
+    ));
+    for (key, value, feature) in [
+        ("submodules", json!(true), "git submodules"),
+        ("lfs", json!(true), "git LFS"),
+        ("exportIgnore", json!(true), "git export-ignore filtering"),
+        (
+            "verifyCommit",
+            json!(true),
+            "git commit signature verification",
+        ),
+        (
+            "keytype",
+            json!("ssh-ed25519"),
+            "git commit signature verification",
+        ),
+        ("url", json!("ssh://git@example.com/r.git"), "git URL"),
+        ("url", json!("file:///srv/r.git"), "git URL"),
+        ("url", json!("http://example.com/r.git"), "git URL"),
+        ("url", json!("git@example.com:r.git"), "git URL"),
+        (
+            "url",
+            json!("https://user:token@example.com/r.git"),
+            "git URL",
+        ),
+        (
+            "url",
+            json!("https://example.com/r.git?ref=main"),
+            "git URL",
+        ),
+    ] {
+        let err = edit(git(), key, value.clone()).unwrap_err();
+        assert!(
+            matches!(&err, Error::UnsupportedFeature { node, feature: f }
+                if node == "dep" && f.starts_with(feature)),
+            "{key} = {value}: {err:?}"
+        );
+        // Never echo a URL, which could carry credentials.
+        assert!(!err.to_string().contains("token"), "{err}");
+    }
+    assert!(matches!(
+        edit(git(), "unknown", json!(1)),
+        Err(Error::UnsupportedSource(_))
+    ));
 }

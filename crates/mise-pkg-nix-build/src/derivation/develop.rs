@@ -2,33 +2,35 @@
 
 use super::store::{Context, LocalObject, Pool, StorePlan, check_sandbox_paths};
 use super::{Derivation, STORE};
-use crate::{BuildError, Input, SandboxError, check_sandbox};
+use crate::{BuildError, Input};
+#[cfg(target_os = "linux")]
+use crate::{SandboxError, check_sandbox};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::os::fd::OwnedFd;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::OsStr,
+    os::fd::OwnedFd,
+    path::{Component, PathBuf},
+    process::{Command, ExitStatus, Output},
+};
+
+#[cfg(target_os = "macos")]
+mod darwin;
 
 // Source at Bash top level so declarations survive. Keep the original argv
 // even if setup uses `set --`. Never interpolate user text into shell code.
 const SETUP: &str = r#"
 set -e
-# The working directory is always absolute. Only the explicit Linux
-# hook calls prepend this marker and mount a private hook file.
-if [[ $1 == --hook ]]; then
-    readonly mise_dev_hook=1
-    shift
-else
-    readonly mise_dev_hook=0
-fi
+readonly mise_dev_home="$NIX_BUILD_TOP"
 readonly mise_dev_dir="$1"
 shift
 readonly -a mise_dev_argv=("$@")
 set --
 # Check access under the actual sandbox identity before setup runs.
-if [[ $mise_dev_dir != /build ]] &&
+if [[ $mise_dev_dir != "$mise_dev_home" ]] &&
    [[ ! -r /workspace || ! -x /workspace || ! -r $mise_dev_dir || ! -x $mise_dev_dir ]]; then
     echo "development checkout or working directory is inaccessible in the sandbox" >&2
     exit 125
@@ -37,31 +39,36 @@ trap 'if (( $? == 0 )); then echo "stdenv setup exited before the command" >&2; 
 . "$stdenv/setup" </dev/null >&2
 mise_setup_status=$?
 if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
-export HOME=/build
+export HOME="$mise_dev_home"
 builtin cd -P -- "$mise_dev_dir" || exit 125
 [[ . -ef "$mise_dev_dir" ]] || exit 125
-if [[ $mise_dev_dir != /build && $PWD != /workspace && $PWD != /workspace/* ]]; then
+if [[ $mise_dev_dir != "$mise_dev_home" && $PWD != /workspace && $PWD != /workspace/* ]]; then
     exit 125
 fi
-if (( mise_dev_hook )); then
-    IFS= builtin read -r -d '' shellHook < /mise-shell-hook || exit 125
-    # Match nix develop: a hook may exit the session, including with 0.
-    # An ordinary false command does not abort unless the hook opts in.
-    trap - EXIT
-    set +eu
-    set +o pipefail
-    # nix develop starts another Bash after capturing stdenv. Do not
-    # pass setup's arguments or its glob and substitution modes to hooks.
-    set --
-    shopt -u nullglob
-    if shopt -q inherit_errexit 2>/dev/null; then shopt -u inherit_errexit; fi
-    export shellHook || exit 125
-    builtin eval -- "$shellHook"
-fi
+"#;
+
+#[cfg(target_os = "linux")]
+const HOOK: &str = r#"
+IFS= builtin read -r -d '' shellHook < /mise-shell-hook || exit 125
+# Match nix develop: a hook may exit the session, including with 0.
+# An ordinary false command does not abort unless the hook opts in.
+trap - EXIT
+set +eu
+set +o pipefail
+# nix develop starts another Bash after capturing stdenv. Do not
+# pass setup's arguments or its glob and substitution modes to hooks.
+set --
+shopt -u nullglob
+if shopt -q inherit_errexit 2>/dev/null; then shopt -u inherit_errexit; fi
+export shellHook || exit 125
+builtin eval -- "$shellHook"
+"#;
+
+const EXEC: &str = r#"
 exec -- "${mise_dev_argv[@]}"
 "#;
 
-/// A Linux development shell for a single-output stdenv derivation using Bash.
+/// A development shell for a single-output stdenv derivation using Bash.
 /// Structured shell roots are unsupported. A structured stdenv input may
 /// still provide the shell used to run a conventional root.
 ///
@@ -145,19 +152,19 @@ impl DevShellPlan {
         }
         let hook = drv.env.get("shellHook").cloned();
         plan.builder = shell;
-        plan.args = vec![
-            "--noprofile".into(),
-            "--norc".into(),
-            "-c".into(),
-            SETUP.into(),
-            "mise-develop".into(),
-        ];
-        // StorePlan already resolved output placeholders. Redirect those
-        // references along with out to the command's private build tree.
-        let output = format!("{STORE}{out}");
-        for value in plan.env.values_mut() {
-            if value.contains(&output) {
-                *value = value.replace(&output, "/build/out");
+        plan.args = vec!["--noprofile".into(), "--norc".into(), "-c".into()];
+        #[cfg(target_os = "macos")]
+        plan.args
+            .extend([format!("{SETUP}{EXEC}"), "mise-develop".into()]);
+        // On macOS the work directory is only known at execution. Rewrite
+        // the resolved output placeholders there along with the inputs.
+        #[cfg(target_os = "linux")]
+        {
+            let output = format!("{STORE}{out}");
+            for value in plan.env.values_mut() {
+                if value.contains(&output) {
+                    *value = value.replace(&output, "/build/out");
+                }
             }
         }
         plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
@@ -176,7 +183,10 @@ impl DevShellPlan {
     pub fn shell_hook(&self) -> Option<&str> {
         self.hook.as_deref()
     }
+}
 
+#[cfg(target_os = "linux")]
+impl DevShellPlan {
     /// Run one explicit argv with null stdin and captured stdout and stderr.
     /// The caller must trust setup, all inputs and the command, keep the
     /// objects immutable and impose resource limits. Every call gets a fresh /build.
@@ -292,18 +302,23 @@ impl DevShellPlan {
             None => (None, PathBuf::from("/build")),
         };
         let mut command = self.plan.dev_command(etc.path(), root, hook)?;
-        if hook.is_some() {
-            command.arg("--hook");
-        }
+        // Only fixed script fragments belong in Bash source. Neither hook
+        // text nor user arguments are interpolated into it.
+        let extra = if hook.is_some() { HOOK } else { "" };
+        command
+            .arg(format!("{SETUP}{extra}{EXEC}"))
+            .arg("mise-develop");
         run(command.arg(cwd).args(argv)).map_err(|err| SandboxError::Launch(err).into())
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Checkout {
     root: OwnedFd,
     cwd: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl Checkout {
     fn open(root: &Path, cwd: &Path) -> Result<Self, BuildError> {
         use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};

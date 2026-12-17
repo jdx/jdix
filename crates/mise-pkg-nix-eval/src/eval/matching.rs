@@ -26,6 +26,7 @@ struct Pattern {
     captures: Vec<Range<usize>>,
 }
 
+const MAX_PATTERN: usize = 1024;
 const META: &[u8] = br"\[{()^$?*+|.";
 
 // Recognize only complete choices of nonempty literal strings. Leave other
@@ -49,11 +50,14 @@ fn literal_choices(rest: &str) -> Option<(usize, Vec<Vec<u8>>)> {
 }
 
 impl Pattern {
-    fn parse(pattern: &str) -> Result<Self> {
+    fn parse(pattern: &str, mut charge: impl FnMut(usize) -> Result<()>) -> Result<Self> {
         let unsupported = Error::Unsupported("match regular expression");
         if !pattern.is_ascii() || pattern.contains('\0') {
             return Err(unsupported);
         }
+        // The pattern already accounts for at most one atom per byte.
+        // Reserve extra rows for exact counts before expanding any atom.
+        let mut remaining = MAX_PATTERN.checked_sub(pattern.len()).ok_or(Error::Limit)?;
         // match requires the entire subject, so one leading anchor is
         // redundant. Keep interior and escaped carets for the parser.
         let pattern = pattern.strip_prefix('^').unwrap_or(pattern);
@@ -114,6 +118,28 @@ impl Pattern {
                 _ if META.contains(&byte) => return Err(unsupported),
                 _ => Class::literal(byte),
             };
+            if bytes.next_if_eq(&b'{').is_some() {
+                let mut n = 0usize;
+                while let Some(digit) = bytes.next_if(u8::is_ascii_digit) {
+                    n = n * 10 + usize::from(digit - b'0');
+                    if n > MAX_PATTERN {
+                        return Err(Error::Limit);
+                    }
+                }
+                if n == 0 || bytes.next() != Some(b'}') {
+                    return Err(unsupported);
+                }
+                remaining = remaining.checked_sub(n - 1).ok_or(Error::Limit)?;
+                charge(64 * (n - 1))?;
+                atoms.extend((0..n).map(|_| {
+                    Atom::Single(Single {
+                        class: class.clone(),
+                        optional: false,
+                        repeat: false,
+                    })
+                }));
+                continue;
+            }
             let quantifier = bytes.next_if(|b| matches!(b, b'?' | b'*' | b'+'));
             atoms.push(Atom::Single(Single {
                 class,
@@ -228,11 +254,11 @@ impl<'a> Eval<'a> {
         let Head::String(pattern) = self.force(pattern, depth)? else {
             return Err(Error::Type("string pattern for match"));
         };
-        if pattern.len() > 1024 {
+        if pattern.len() > MAX_PATTERN {
             return Err(Error::Limit);
         }
         self.charge(64 * pattern.len())?;
-        let pattern = Pattern::parse(&pattern)?;
+        let pattern = Pattern::parse(&pattern, |amount| self.charge(amount))?;
         // Nix allows context on the subject only. Captures are plain strings.
         let Head::String(text) = self.force(arg, depth)?.without_context() else {
             return Err(Error::Type("string argument to match"));
