@@ -1,0 +1,166 @@
+"""Offline fixtures for release-pinned updates and approval retention."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from catalog.discovery.capture import digest
+from catalog.discovery.discover import NIXPKGS
+from catalog.discovery.test_candidates import encode, observe
+from catalog.discovery.updates import Evidence, Snapshot, propose, run
+
+
+SYSTEM = "x86_64-linux"
+OLD = "a" * 40
+NEW = "b" * 40
+PROJECT = "https://github.com/Example/Demo"
+
+
+def pin(version, rev, digit):
+    return dict(tool="demo", attr="demo", system=SYSTEM, output="out", version=version,
+                store_path="/nix/store/" + digit * 32 + "-demo-" + version, flake=dict(NIXPKGS, rev=rev))
+
+
+def snapshot(root, row, eval_id, *, homepage=PROJECT, program="demo", signed=True):
+    rev = row["flake"]["rev"]
+    root.mkdir()
+    files = {}
+
+    def write(name, value):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = encode(value)
+        path.write_bytes(data)
+        files[name] = digest(data)
+
+    write("inventory.json", [dict(attr="demo", systems=[SYSTEM], program=program, homepage=homepage,
+                                  version=row["version"], output="out", paths=[row["store_path"]])])
+    write("objects.json", {row["store_path"]: dict(sha256="a" * 64, references=[])})
+    if signed:
+        write(f"shards/{SYSTEM}/{digest(b'demo')[:2]}.json", [dict(
+            attr="demo", system=SYSTEM, program=program, stage="signed_closure", resolution=row,
+            closure=dict(paths=[row["store_path"]]),
+        )])
+    manifest = root / "manifest.json"
+    manifest.write_bytes(encode(dict(
+        format="mise-pkg-candidates-v1", approved=False, files=files,
+        source=dict(revision=rev, evaluation=eval_id, tree="c" * 40,
+                    release=f"https://releases.nixos.org/nixpkgs/nixpkgs-1.0pre{eval_id}.{rev[:12]}"),
+    )))
+    return digest(manifest.read_bytes())
+
+
+class Updates(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.before = pin("2029.100", OLD, "0")
+        self.after = pin("spring", NEW, "1")
+        self.history = pin("history", "c" * 40, "2")
+        self.rows = [self.history, dict(preferred=self.before)]
+        self.old = self.root / "old"
+        self.new = self.root / "new"
+        self.old_sha = snapshot(self.old, self.before, 91)
+        self.new_sha = snapshot(self.new, self.after, 92)
+        self.ancestry = dict(status="ahead", base_commit=dict(sha=OLD), merge_base_commit=dict(sha=OLD))
+        self.latest = dict(tag_name="vspring", draft=False, prerelease=False, published_at="2030-01-01T00:00:00Z")
+        self.earlier = dict(tag_name="v2029.100", draft=False, prerelease=False, published_at="2029-01-01T00:00:00Z")
+
+    def proof(self, *, tags=True):
+        capture = self.root / "proof"
+        observe(capture, f"ancestry/{OLD}...{NEW}.json",
+                f"https://api.github.com/repos/NixOS/nixpkgs/compare/{OLD}...{NEW}?page=2&per_page=1",
+                encode(self.ancestry))
+        if tags:
+            observe(capture, "releases/example/demo/latest.json",
+                    "https://api.github.com/repos/example/demo/releases/latest", encode(self.latest))
+            observe(capture, "releases/example/demo/tags/v2029.100.json",
+                    "https://api.github.com/repos/example/demo/releases/tags/v2029.100", encode(self.earlier))
+        return capture, digest((capture / "sources.jsonl").read_bytes())
+
+    def plan(self, **settings):
+        proof, expected = self.proof(**settings)
+        return propose(self.rows, {OLD: [Snapshot(self.old, self.old_sha)]},
+                       Snapshot(self.new, self.new_sha), Evidence(proof, expected))
+
+    def test_exact_newer_stable_tag_keeps_old_pins_and_sets_explicit_preference(self):
+        proposed, report = self.plan()
+        self.assertEqual(proposed, [self.history, self.before, dict(preferred=self.after)])
+        self.assertEqual(report["updated"][0]["upstream"]["to_tag"], "vspring")
+        self.assertEqual(report["withheld"], [])
+
+    def test_multiple_partial_snapshots_can_cover_one_previous_revision(self):
+        partial = self.root / "partial"
+        partial_sha = snapshot(partial, self.before, 91, signed=False)
+        evidence, sha256 = self.proof()
+        proposed, report = propose(
+            self.rows, {OLD: [Snapshot(partial, partial_sha), Snapshot(self.old, self.old_sha)]},
+            Snapshot(self.new, self.new_sha), Evidence(evidence, sha256),
+        )
+        self.assertEqual(proposed[-1], dict(preferred=self.after))
+        self.assertEqual(report["withheld"], [])
+
+    def test_missing_release_evidence_requests_exact_upstream_identity(self):
+        proposed, report = self.plan(tags=False)
+        self.assertEqual(proposed, self.rows)
+        self.assertEqual(report["evidence_needed"], {
+            "releases/example/demo/latest.json": "https://api.github.com/repos/example/demo/releases/latest",
+        })
+
+    def test_missing_new_build_requests_exact_candidate_job(self):
+        self.new = self.root / "pending"
+        self.new_sha = snapshot(self.new, self.after, 92, signed=False)
+        proposed, report = self.plan(tags=False)
+        self.assertEqual(proposed, self.rows)
+        self.assertEqual(report["jobs_needed"], ["demo.x86_64-linux"])
+
+    def test_identity_changes_stay_out_of_proposal(self):
+        self.new = self.root / "fork"
+        self.new_sha = snapshot(self.new, self.after, 92, homepage="https://github.com/other/demo")
+        proposed, report = self.plan()
+        self.assertEqual(proposed, self.rows)
+        self.assertIn("changed upstream repository", report["withheld"][0]["reason"])
+
+    def test_rebuild_of_same_version_leaves_approved_bytes_unchanged(self):
+        self.new = self.root / "rebuild"
+        self.new_sha = snapshot(self.new, pin(self.before["version"], NEW, "1"), 92)
+        proposed, report = self.plan(tags=False)
+        self.assertEqual(proposed, self.rows)
+        self.assertEqual(report["updated"], [])
+        self.assertEqual(report["evidence_needed"], {})
+
+    def test_non_descendant_and_prerelease_stay_out_of_proposal(self):
+        for condition in ("behind", "prerelease", "published_at"):
+            with self.subTest(condition=condition):
+                prior = (self.ancestry.copy(), self.latest.copy())
+                if condition == "behind":
+                    self.ancestry["status"] = "behind"
+                elif condition == "prerelease":
+                    self.latest["prerelease"] = True
+                else:
+                    self.latest["published_at"] = "2028-01-01T00:00:00Z"
+                proposed, report = self.plan()
+                self.assertEqual(proposed, self.rows)
+                self.assertEqual(len(report["withheld"]), 1)
+                (self.root / "proof" / "sources.jsonl").unlink()
+                self.ancestry, self.latest = prior
+
+    def test_digest_mismatch_stops_before_writing_a_proposal(self):
+        approved = self.root / "approved.json"
+        raw = encode(self.rows)
+        approved.write_bytes(raw)
+        proof, expected = self.proof()
+        dest = self.root / "proposed"
+        args = ([(self.old, self.old_sha)], (self.new, self.new_sha), (proof, expected))
+        with self.assertRaisesRegex(ValueError, "approved rows digest mismatch"):
+            run(dest, approved, "0" * 64, *args)
+        with self.assertRaisesRegex(ValueError, "ledger digest mismatch"):
+            run(dest, approved, digest(raw), *args[:2], (proof, "0" * 64))
+        self.assertFalse(dest.exists())
+        run(dest, approved, digest(raw), *args)
+        report = json.loads((dest / "report.json").read_bytes())
+        self.assertFalse(report["approved"])
+        self.assertEqual(report["baseline_sha256"], digest(raw))
+        self.assertEqual(json.loads((dest / "proposed.json").read_bytes())[-1]["preferred"], self.after)
