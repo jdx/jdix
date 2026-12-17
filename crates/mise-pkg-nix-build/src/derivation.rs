@@ -7,8 +7,12 @@ use std::path::{Component, Path, PathBuf};
 
 mod graph;
 mod native;
+mod relocated;
+mod store;
 pub use graph::{BuildCache, BuildGraph};
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
+pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
+pub use store::{LocalObject, StoreInputs, StoreOutput, StorePlan};
 
 const STORE: &str = "/nix/store/";
 
@@ -365,7 +369,7 @@ impl BuildPlan {
             } else if cfg!(target_os = "macos") {
                 "mise-pkg-nix-build-seatbelt-v1"
             } else {
-                "mise-pkg-nix-build-bwrap-v1"
+                "mise-pkg-nix-build-bwrap-v2"
             },
             prefix,
             staged,

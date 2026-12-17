@@ -1,4 +1,4 @@
-use super::{StoreObject, fs, input, private, relocate, symlink};
+use super::{StoreObject, fs, input, private, relocate, relocate_trees, symlink};
 use crate::{paths::Paths, terminfo};
 use std::os::unix::fs::PermissionsExt;
 
@@ -87,7 +87,9 @@ fn malformed_or_aliased_fields_fail_before_any_edit() {
     let paths = Paths::new(output.path(), &objects).unwrap();
     let reject = |mut bytes: Vec<u8>| {
         let original = bytes.clone();
-        assert!(terminfo::rewrite(&root.join("share/terminfo/x/x"), &mut bytes, &paths).is_err());
+        let entry = root.join("share/terminfo/x/x");
+        let source = &objects[0].store_path;
+        assert!(terminfo::rewrite(&entry, &mut bytes, &paths, source).is_err());
         assert_eq!(bytes, original);
     };
     let plain = record(&objects[0].store_path, false);
@@ -154,4 +156,30 @@ fn refuses_executable_or_misplaced_records() {
         fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
         assert!(relocate(source.path(), output.path(), output.path(), &objects).is_err());
     }
+}
+
+#[test]
+fn separate_trees_use_the_declared_identity() {
+    let source = private();
+    let output = private();
+    let object = object();
+    // The unrelocated tree's own name says nothing about its store path.
+    let root = source.path().join("out");
+    fs::create_dir_all(root.join("share/terminfo/x")).unwrap();
+    fs::create_dir(root.join("share/tabset")).unwrap();
+    for name in ["std", "vt100"] {
+        fs::write(root.join("share/tabset").join(name), b"data").unwrap();
+    }
+    fs::write(
+        root.join("share/terminfo/x/x"),
+        record(&object.store_path, false),
+    )
+    .unwrap();
+    let report = relocate_trees(&[(object.clone(), root)], output.path(), output.path()).unwrap();
+    assert_eq!(report.terminfo_files_changed, 1);
+    let target = &report.objects[0].path;
+    assert_eq!(
+        fs::read(target.join("share/terminfo/x/x")).unwrap(),
+        record(target.to_str().unwrap(), false)
+    );
 }

@@ -17,14 +17,14 @@ pub fn candidate(input: &Path, bytes: &[u8]) -> bool {
         && memmem::find(bytes, STORE).is_some()
 }
 
-pub fn rewrite(input: &Path, bytes: &mut [u8], paths: &Paths) -> io::Result<()> {
+/// `source` is the object's declared store path. The tree's own directory
+/// name need not match it.
+pub fn rewrite(input: &Path, bytes: &mut [u8], paths: &Paths, source: &str) -> io::Result<()> {
     let bad = || unsupported("unsupported terminfo record or tabset path");
     let root = input.ancestors().nth(4).ok_or_else(bad)?;
-    let name = root.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
-    let source = format!("/nix/store/{name}");
     let target = paths
         .by_source
-        .get(&source)
+        .get(source)
         .ok_or_else(bad)?
         .as_os_str()
         .as_encoded_bytes();

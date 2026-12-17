@@ -71,7 +71,7 @@ impl BuildPlan {
             policy: if cfg!(target_os = "macos") {
                 "mise-pkg-native-bundle-seatbelt-v1"
             } else {
-                "mise-pkg-native-bundle-bwrap-v1"
+                "mise-pkg-native-bundle-bwrap-v2"
             },
             source_sha256: flake.sources_sha256,
             lock_sha256: flake.lock_sha256,

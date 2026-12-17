@@ -1,23 +1,29 @@
-use super::{Derivation, Document, rewrite, validate_staged};
-use crate::{BuildError, BuildPlan, BuiltOutput, Input, StagedInput, output};
+use super::store::{Context, Pool, StoreInputs, StoreOutput, StorePlan, check_references};
+use super::store::{check_sandbox_paths, nix32, private_dir};
+use super::{Derivation, Document, STORE};
+use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// In-memory receipts for successful graph nodes. Sharing this across calls
 /// permits reuse in one process. Existing directories alone are never trusted.
+/// Receipts are keyed by build directory, which names the mounted private
+/// trees as well as the recipe.
 #[derive(Debug, Default)]
 pub struct BuildCache {
-    digests: BTreeMap<String, [u8; 32]>,
+    nar_hashes: BTreeMap<PathBuf, String>,
 }
 
-/// A dependency-ordered Linux or macOS build. Only the selected root's uncached
-/// derivations belong in the document. Provide pre-relocated leaves separately.
+/// A dependency-ordered Linux build. Only the selected root's uncached
+/// derivations belong in the document. Every node sees its inputs' closures
+/// read-only at their original store paths, as in Nix's sandbox.
 pub struct BuildGraph {
-    store: PathBuf,
+    builds: PathBuf,
+    pool: Pool,
+    leaves: BTreeMap<Input, String>,
+    sandbox_paths: BTreeMap<String, String>,
     nodes: Vec<Node>,
-    leaves: BTreeMap<Input, StagedInput>,
 }
 
 struct Node {
@@ -36,17 +42,19 @@ fn edge(name: &str) -> Input {
 impl BuildGraph {
     /// Validate a v4 graph and its direct edges without executing builders.
     /// `root` is the bare .drv key. Every source and external derivation output
-    /// must have exactly one authenticated staging binding. Local outputs cannot
-    /// be shadowed by staged inputs. No evaluator or system Nix is invoked.
+    /// must have exactly one binding to a verified object in `inputs`. Local
+    /// outputs cannot be shadowed by inputs. Outputs appear under `builds`, an
+    /// existing canonical private directory. No evaluator or system Nix is invoked.
     pub fn from_json(
         json: &[u8],
         root: &str,
-        store: &Path,
-        staged: &[StagedInput],
+        builds: &Path,
+        inputs: &StoreInputs,
     ) -> Result<Self, BuildError> {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !cfg!(target_os = "linux") {
             return Err(Unsupported(
-                "graph builds require Linux Bubblewrap or macOS sandbox-exec".into(),
+                "store-path graph builds require Linux Bubblewrap; use RelocatedBuildGraph on macOS"
+                    .into(),
             ));
         }
         let doc: Document = serde_json::from_slice(json)?;
@@ -57,19 +65,30 @@ impl BuildGraph {
         if !drvs.contains_key(root) {
             return Err(Invalid(format!("unknown graph root {root}")));
         }
-        let bindings = validate_staged(store, staged)?;
-        let mut names: BTreeSet<_> = bindings.paths.into_keys().collect();
-        let mut leaves = BTreeMap::new();
-        for item in staged {
-            if matches!(&item.input, Input::Output { drv, .. } if drvs.contains_key(drv))
-                || leaves.insert(item.input.clone(), item.clone()).is_some()
+        private_dir(builds)?;
+        let pool = Pool::new(&inputs.objects)?;
+        check_sandbox_paths(&inputs.sandbox_paths, &pool)?;
+        let leaves = &inputs.bindings;
+        let mut leaf_names = BTreeMap::new();
+        for (input, path) in leaves {
+            let name = path.strip_prefix(STORE).unwrap_or_default();
+            if matches!(input, Input::Output { drv, .. } if drvs.contains_key(drv))
+                || matches!(input, Input::Source(src) if src != name)
+                || !pool.contains(name)
             {
-                return Err(Invalid(format!("ambiguous binding for {:?}", item.input)));
+                return Err(Invalid(format!("invalid binding for {input:?}")));
             }
+            leaf_names.insert(input, name);
         }
+        let sandbox_roots = inputs
+            .sandbox_paths
+            .values()
+            .filter_map(|s| s.strip_prefix(STORE)?.split('/').next());
+        let shared = pool.closure(sandbox_roots)?;
+        let mut names = BTreeSet::new();
         for (name, drv) in &drvs {
             let out = drv.validate(name)?;
-            if !names.insert(out) {
+            if pool.contains(out) || !names.insert(out) {
                 return Err(Invalid(format!("ambiguous output {out}")));
             }
         }
@@ -97,29 +116,39 @@ impl BuildGraph {
             let drv = &drvs[&name];
             pending.push((name, true));
             let edges = drv.inputs.required()?;
-            let mut paths = BTreeMap::new();
+            let mut direct = BTreeSet::new();
+            let mut external = Vec::new();
+            let mut local = false;
             for input in edges.iter().rev() {
-                let object = if let Some(leaf) = leaves.get(input) {
+                if let Some(&leaf) = leaf_names.get(input) {
                     used.insert(input.clone());
-                    &leaf.store_name
+                    external.push(leaf);
+                    direct.insert(leaf);
                 } else if let Input::Output { drv, output } = input
                     && let Some(child) = drvs.get(drv)
                     && output == "out"
                 {
                     pending.push((drv.clone(), false));
-                    &child.outputs["out"].path
+                    direct.insert(child.outputs["out"].path.as_str());
+                    local = true;
                 } else {
                     return Err(Invalid(format!("missing graph input {input:?}")));
-                };
-                paths.insert(object.as_str(), "");
+                }
             }
             // Check even the last consumer's literal references before
-            // starting work. Actual private paths depend on child digests.
-            rewrite(&drv.builder, &paths)?;
-            paths.insert(&drv.outputs["out"].path, "");
-            for value in drv.env.values().chain(&drv.args) {
-                rewrite(value, &paths)?;
-            }
+            // starting work. A local dependency's output can make more objects
+            // available, known only once it is built, but only a verified
+            // object or a declared output. Planning that node checks its
+            // references against its actual closure again.
+            let closure = pool.closure(external)?;
+            let out = drv.outputs["out"].path.as_str();
+            check_references(drv, |name| {
+                name == out
+                    || direct.contains(name)
+                    || closure.contains_key(name)
+                    || shared.contains_key(name)
+                    || (local && (pool.contains(name) || names.contains(name)))
+            })?;
         }
         if order.len() != drvs.len() || used.len() != leaves.len() {
             return Err(Invalid(
@@ -134,9 +163,11 @@ impl BuildGraph {
             nodes.push(Node { name, drv, edges });
         }
         Ok(Self {
-            store: store.into(),
+            builds: builds.into(),
+            pool,
+            leaves: leaves.clone(),
+            sandbox_paths: inputs.sandbox_paths.clone(),
             nodes,
-            leaves,
         })
     }
 
@@ -145,75 +176,65 @@ impl BuildGraph {
         self.nodes.iter().map(|node| node.name.as_str())
     }
 
-    /// Run trusted builders sequentially under the host sandbox: Bubblewrap on
-    /// Linux, `sandbox-exec` on macOS. Keep the private
-    /// store and all staged closures immutable and exclusively held throughout.
-    /// Revalidate cached outputs before any consumer sees them. A failed node
-    /// stops execution and successful dependencies remain available for retry.
-    pub fn execute_trusted(&self, cache: &mut BuildCache) -> Result<BuiltOutput, BuildError> {
-        self.run(cache, BuildPlan::execute_trusted)
+    /// Run trusted builders sequentially under Bubblewrap. Keep the build
+    /// directory and all input objects immutable and exclusively held
+    /// throughout. Revalidate cached outputs before any consumer sees them. A
+    /// failed node stops execution and successful dependencies remain available
+    /// for retry.
+    pub fn execute_trusted(&self, cache: &mut BuildCache) -> Result<StoreOutput, BuildError> {
+        self.run(cache, StorePlan::execute_trusted)
     }
 
     fn run(
         &self,
         cache: &mut BuildCache,
-        mut execute: impl FnMut(BuildPlan) -> Result<BuiltOutput, BuildError>,
-    ) -> Result<BuiltOutput, BuildError> {
-        let mut bindings = BTreeMap::new();
+        mut execute: impl FnMut(StorePlan) -> Result<StoreOutput, BuildError>,
+    ) -> Result<StoreOutput, BuildError> {
+        let mut pool = self.pool.clone();
+        let mut built = BTreeMap::new();
         for (index, node) in self.nodes.iter().enumerate() {
-            let staged: Vec<_> = node
+            let bindings = node
                 .edges
                 .iter()
-                .map(|key| self.leaves.get(key).unwrap_or_else(|| &bindings[key]))
+                .map(|key| {
+                    let path = self.leaves.get(key).unwrap_or_else(|| &built[key]);
+                    (key.clone(), path.clone())
+                })
                 .collect();
-            // Only this recipe and its own direct bindings affect its key,
-            // never unrelated siblings or the input document's map ordering.
-            let identity = serde_json::to_vec(&("graph-v1", &node.name, &node.drv))?;
-            let plan = BuildPlan::prepare_one(&node.drv, &identity, &self.store, staged, true)?;
-            let closure = plan.inputs.iter().cloned().collect();
-            let built = if let Some(&digest) = cache.digests.get(&plan.id) {
+            let context = Context {
+                builds: &self.builds,
+                pool: &pool,
+                sandbox_paths: &self.sandbox_paths,
+            };
+            // Only this recipe and its own closure affect its key, never
+            // unrelated siblings or the input document's map ordering.
+            let identity = serde_json::to_vec(&("graph-v2", &node.name, &node.drv))?;
+            let plan = StorePlan::prepare(&node.drv, &identity, &context, &bindings)?;
+            let output = if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
                 let path = plan.output_path();
-                if !plan.directory.symlink_metadata()?.is_dir()
-                    || output::digest(&path, &plan.inputs)? != digest
-                {
-                    return Err(BuildError::Output(path));
-                }
-                BuiltOutput {
-                    path,
-                    recipe_id: plan.id,
-                    tree_sha256: digest,
+                match plan.audit() {
+                    Ok((nar_sha256, references)) if nix32(&nar_sha256) == *expected => {
+                        plan.finish(nar_sha256, references)
+                    }
+                    _ => return Err(BuildError::Output(path)),
                 }
             } else {
-                let built = execute(plan)?;
+                let directory = plan.directory.clone();
+                let output = execute(plan)?;
                 cache
-                    .digests
-                    .insert(built.recipe_id.clone(), built.tree_sha256);
-                built
+                    .nar_hashes
+                    .insert(directory, output.object.nar_hash.clone());
+                output
             };
             if index + 1 == self.nodes.len() {
-                return Ok(built);
+                return Ok(output);
             }
-            let input = edge(&node.name);
-            let receipt_sha256 = Sha256::new()
-                .chain_update(b"mise-pkg-local-input-v1")
-                .chain_update(built.recipe_id.as_bytes())
-                .chain_update(built.tree_sha256)
-                .finalize()
-                .into();
-            bindings.insert(
-                input.clone(),
-                StagedInput {
-                    input,
-                    store_name: node.drv.outputs["out"].path.clone(),
-                    path: built.path,
-                    closure,
-                    receipt_sha256,
-                },
-            );
+            pool.insert(output.object.clone())?;
+            built.insert(edge(&node.name), output.object.store_path);
         }
         unreachable!("a validated graph always contains its root")
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
