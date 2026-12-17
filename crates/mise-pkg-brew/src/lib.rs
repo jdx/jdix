@@ -8,7 +8,10 @@
 //! On Linux and macOS, individual x86-64 Linux libraries or a linked pair can be staged
 //! from pinned OCI index and bottle bytes. Use `Index::lock_linux_x86_64`
 //! to validate the group against trusted OCI metadata before downloading
-//! archives. No downloads or formula execution.
+//! archives. Use `GroupLock::install_linux_x86_64` to publish a complete
+//! private prefix and retain the returned digest separately for offline
+//! validation with `GroupLock::validate_linux_x86_64`. No downloads or
+//! formula execution.
 #![forbid(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

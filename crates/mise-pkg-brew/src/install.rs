@@ -11,6 +11,7 @@ mod elf;
 mod lock;
 mod manifest;
 mod pair;
+mod receipt;
 pub use lock::PinnedManifest;
 pub use pair::{BottleInput, InstalledPair, install_pair_linux_x86_64};
 
@@ -246,7 +247,7 @@ fn prepare_keg(payload: &Path, bottle: &Bottle) -> io::Result<PathBuf> {
     Ok(keg)
 }
 
-fn publish<T>(prefix: &Path, stage_contents: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+fn prefix_parent(prefix: &Path) -> io::Result<&Path> {
     let parent = prefix
         .parent()
         .filter(|_| prefix.is_absolute() && prefix.file_name().is_some())
@@ -269,6 +270,11 @@ fn publish<T>(prefix: &Path, stage_contents: impl FnOnce(&Path) -> io::Result<T>
     {
         return Err(invalid("reserved staging name"));
     }
+    Ok(parent)
+}
+
+fn publish<T>(prefix: &Path, stage_contents: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    let parent = prefix_parent(prefix)?;
     let _lock = lock_parent(parent)?;
     let stage = tempfile::Builder::new()
         .prefix(STAGE)
