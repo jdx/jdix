@@ -208,3 +208,59 @@ fn archive_evaluation_is_bounded_independently_of_the_callers_stack() {
             .unwrap();
     });
 }
+
+#[test]
+fn absolute_literals_are_inert_until_demanded() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    for expr in [
+        r#"let convert = x: /. + builtins.unsafeDiscardStringContext x; in 42"#,
+        "if true then 42 else import /lib/n",
+        "(x: 42) /pkg-1.0+test/path",
+        "let x = /../lib/n; in 42",
+    ] {
+        assert_eq!(eval(expr), Ok(Value::Int(42)), "{expr}");
+        assert!(Nix2_36.evaluate(expr).is_err(), "{expr}");
+    }
+    for expr in [
+        "import /lib/n",
+        "builtins.readFile /lib/version",
+        "toString /.",
+        "builtins.isPath /lib/n",
+        r#"/. + "lib/n""#,
+    ] {
+        assert_eq!(eval(expr), Err(Error::InvalidSourcePath), "{expr}");
+    }
+    let store_path = format!("import {}/lib/n", source.source_path().unwrap());
+    assert_eq!(eval(&store_path), Err(Error::InvalidSourcePath));
+    assert_eq!(eval("import ./lib/n"), Ok(Value::Int(42)));
+}
+
+#[test]
+fn absolute_path_tokens_are_static_and_distinct_from_division_and_updates() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    for path in [
+        "/",
+        "/foo/",
+        "/x//y",
+        "/foo/*comment*/",
+        r#"/x${"y"}"#,
+        r#"/${"y"}"#,
+    ] {
+        assert!(
+            eval(&format!("if true then 42 else {path}")).is_err(),
+            "{path}"
+        );
+    }
+    let long = format!("if true then 42 else /{}", "x".repeat(512));
+    assert_eq!(eval(&long), Err(Error::InvalidSourcePath));
+    for expr in ["7 / 2", "7/ 2", "7 / /* ignored */ 2", "({x=1;}//{x=3;}).x"] {
+        assert_eq!(eval(expr), Ok(Value::Int(3)), "{expr}");
+    }
+    assert_eq!(eval("builtins.length [ 7 /2 ]"), Ok(Value::Int(2)));
+    assert_eq!(eval("builtins.length [ 7/2 ]"), Ok(Value::Int(1)));
+    assert!(eval("7 /2").is_err());
+}

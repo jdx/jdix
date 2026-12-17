@@ -239,6 +239,8 @@ pub enum CompatibilityTarget {
 impl CompatibilityTarget {
     /// Evaluate an expression at the root of a caller-verified archive.
     /// Only relative path literals grant access to `import` and `builtins.readFile`.
+    /// Static absolute path literals can occur in unused expressions. Forcing
+    /// one returns [Error::InvalidSourcePath], even for a path inside the archive.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete
     /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when

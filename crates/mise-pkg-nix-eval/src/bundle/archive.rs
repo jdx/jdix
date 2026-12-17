@@ -28,7 +28,7 @@ impl<'a> Bundle<'a> {
         let bytes = parse::MAX_SOURCE
             .checked_sub(expression.len())
             .ok_or(Error::Limit)?;
-        let state = parse::ParseState::new();
+        let state = parse::ParseState::archive();
         let expr = parse::parse_file(expression, Some(Origin::root()), &state)?;
         Ok((
             Self {
