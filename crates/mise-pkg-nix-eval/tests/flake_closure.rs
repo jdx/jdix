@@ -8,6 +8,9 @@ use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[path = "flake_closure/metadata.rs"]
+mod metadata;
+
 const SYSTEM: &str = "x86_64-linux";
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -91,92 +94,6 @@ fn names(closure: &FlakeClosure) -> Vec<&str> {
         .collect();
     names.sort();
     names
-}
-
-#[test]
-fn darwin_sandbox_metadata_matches_nix_2_36() {
-    let metadata = r#"
-        __darwinAllowLocalNetworking = true;
-        __impureHostDeps = [ "/bin/sh" "/usr/lib/libSystem.B.dylib" ];
-        __propagatedImpureHostDeps = [ "/dev/null" ];
-        __propagatedSandboxProfile = "propagated metadata";
-        __sandboxProfile = "metadata";
-    "#;
-    let lock = lock(json!({}), json!({}));
-    for (flag, drv_hash, out_hash, field, expected) in [
-        (
-            "",
-            "gqzgx43l6mrqs1sqmp2qkmm6jlnwr86p",
-            "59xb2rhqcsd05rmklpf89prc0jqy4bfy",
-            "env",
-            json!({
-                "__darwinAllowLocalNetworking": "1",
-                "__impureHostDeps": "/bin/sh /usr/lib/libSystem.B.dylib",
-                "__propagatedImpureHostDeps": "/dev/null",
-                "__propagatedSandboxProfile": "propagated metadata",
-                "__sandboxProfile": "metadata",
-            }),
-        ),
-        (
-            "__structuredAttrs = true;",
-            "dpi4896xp121mns4pnii99s3yb32qhrm",
-            "r36w0p5qkpjb3dwp0v6alx5m5hzkjjz0",
-            "structuredAttrs",
-            json!({
-                "__darwinAllowLocalNetworking": true,
-                "__impureHostDeps": ["/bin/sh", "/usr/lib/libSystem.B.dylib"],
-                "__propagatedImpureHostDeps": ["/dev/null"],
-                "__propagatedSandboxProfile": "propagated metadata",
-                "__sandboxProfile": "metadata",
-            }),
-        ),
-    ] {
-        let flake = format!(
-            r#"{{ outputs = {{ self }}: {{ packages.aarch64-darwin.default = derivation {{
-            name = "darwin-metadata"; builder = "/ignore"; system = "aarch64-darwin";
-            {metadata} {flag}
-        }}; }}; }}"#
-        );
-        let root = archive(&[("flake.nix", &flake)]);
-        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
-        let result = flake_closure(
-            &lock,
-            &verified,
-            &BTreeMap::new(),
-            "aarch64-darwin",
-            "default",
-        )
-        .unwrap();
-        assert_eq!(
-            result.drv_path,
-            format!("/nix/store/{drv_hash}-darwin-metadata.drv")
-        );
-        assert_eq!(
-            result.outputs()["out"],
-            format!("/nix/store/{out_hash}-darwin-metadata")
-        );
-        let actual = &result.derivations[&result.drv_path].json[field];
-        for (key, value) in expected.as_object().unwrap() {
-            assert_eq!(&actual[key], value, "{field}.{key}");
-        }
-    }
-    let flake = r#"{ outputs = { self }: { packages.aarch64-darwin.default = derivation {
-        name = "darwin-metadata"; builder = "/ignore"; system = "aarch64-darwin"; __noChroot = true;
-    }; }; }"#;
-    let root = archive(&[("flake.nix", flake)]);
-    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
-    let error = flake_closure(
-        &lock,
-        &verified,
-        &BTreeMap::new(),
-        "aarch64-darwin",
-        "default",
-    )
-    .unwrap_err();
-    assert_eq!(
-        error.root(),
-        &Error::Unsupported("special derivation attributes")
-    );
 }
 
 #[test]
