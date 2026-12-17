@@ -31,7 +31,9 @@ schema, count and contents before returning any rows.
 For a tool and system with several approved resolutions, wrap exactly one
 as `{"preferred": <resolution>}`. The publisher signs the reviewed choice as
 the default while exact historical versions stay available. Native checks
-still verify every resolution in the group.
+still verify every resolution in the group. A reviewed array with any
+preference marker uses `mise-pkg-approved-rows-v2`. Arrays with only plain
+resolutions use `mise-pkg-approved-rows-v1`.
 Adding a tool requires review of its upstream identity and a native executable
 check. Enroll it in daily release proposals by adding a release mapping to
 `catalog/discovery/discover.py`.

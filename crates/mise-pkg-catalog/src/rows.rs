@@ -6,7 +6,8 @@ use std::fs;
 use std::path::Path;
 
 const REVIEW_LIMIT: u64 = 4096;
-const SCHEMA: &str = "mise-pkg-approved-rows-v1";
+const PLAIN_SCHEMA: &str = "mise-pkg-approved-rows-v1";
+const PREFERRED_SCHEMA: &str = "mise-pkg-approved-rows-v2";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,7 +21,7 @@ fn key(row: &Resolution) -> (&str, &str, &str, &str, &str) {
     (&row.tool, &row.system, &row.attr, &row.version, &row.output)
 }
 
-fn canonical_rows(mut rows: Vec<InputRow>) -> Result<Vec<u8>> {
+fn canonical_rows(mut rows: Vec<InputRow>) -> Result<(&'static str, Vec<u8>)> {
     if rows.is_empty() {
         return Err("expected at least one approved row".into());
     }
@@ -40,20 +41,24 @@ fn canonical_rows(mut rows: Vec<InputRow>) -> Result<Vec<u8>> {
         *count += 1;
         *preferred += usize::from(matches!(row, InputRow::Preferred { .. }));
     }
+    let mut schema = PLAIN_SCHEMA;
     for ((tool, system), (count, preferred)) in groups {
         if preferred > 1 || (count > 1 && preferred == 0) {
             return Err(format!("expected one preferred row for {tool} on {system}").into());
         }
+        if preferred == 1 {
+            schema = PREFERRED_SCHEMA;
+        }
     }
-    Ok(bytes)
+    Ok((schema, bytes))
 }
 
 pub(super) fn bundle(dest: &Path, approved: &Path) -> Result<()> {
     let rows: Vec<InputRow> = serde_json::from_slice(&read(approved, LIMIT)?)?;
     let row_count = rows.len();
-    let bytes = canonical_rows(rows)?;
+    let (schema, bytes) = canonical_rows(rows)?;
     let review = Review {
-        schema: SCHEMA.into(),
+        schema: schema.into(),
         sha256: digest(&bytes),
         row_count,
     };
@@ -71,7 +76,7 @@ pub(super) fn bundle(dest: &Path, approved: &Path) -> Result<()> {
 
 pub(super) fn verify(review: &Path, object: &Path) -> Result<Vec<u8>> {
     let review: Review = serde_json::from_slice(&read(review, REVIEW_LIMIT)?)?;
-    if review.schema != SCHEMA {
+    if !matches!(review.schema.as_str(), PLAIN_SCHEMA | PREFERRED_SCHEMA) {
         return Err("unknown approved row schema".into());
     }
     if review.row_count == 0 {
@@ -93,7 +98,11 @@ pub(super) fn verify(review: &Path, object: &Path) -> Result<Vec<u8>> {
     if rows.len() != review.row_count {
         return Err("approved row count mismatch".into());
     }
-    if canonical_rows(rows)? != bytes {
+    let (schema, canonical) = canonical_rows(rows)?;
+    if review.schema != schema {
+        return Err("approved row schema does not match its contents".into());
+    }
+    if canonical != bytes {
         return Err("approved row object is not canonical".into());
     }
     Ok(bytes)

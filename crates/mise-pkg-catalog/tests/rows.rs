@@ -244,6 +244,7 @@ fn requires_one_reviewed_preference_for_multiple_outputs_or_versions() {
     success(run("bundle-rows", &[&dest, &approved]));
     let review_path = dest.join("review.json");
     let review: Value = serde_json::from_slice(&fs::read(&review_path).unwrap()).unwrap();
+    assert_eq!(review["schema"], "mise-pkg-approved-rows-v2");
     let object_path = dest
         .join("rows")
         .join(format!("{}.json", review["sha256"].as_str().unwrap()));
@@ -251,6 +252,21 @@ fn requires_one_reviewed_preference_for_multiple_outputs_or_versions() {
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap(),
         json!([preferred, history])
+    );
+    write_json(&review_path, &descriptor(&bytes, 2));
+    reject(
+        run("verify-rows", &[&review_path, &object_path]),
+        "approved row schema does not match its contents",
+    );
+    let plain: mise_pkg_index::Resolution = serde_json::from_value(jq.clone()).unwrap();
+    let plain = serde_json::to_vec(&[plain]).unwrap();
+    let mut wrong_schema = descriptor(&plain, 1);
+    wrong_schema["schema"] = json!("mise-pkg-approved-rows-v2");
+    fs::write(&object_path, &plain).unwrap();
+    write_json(&review_path, &wrong_schema);
+    reject(
+        run("verify-rows", &[&review_path, &object_path]),
+        "approved row schema does not match its contents",
     );
 
     let invalid = serde_json::to_vec(&json!([jq, history])).unwrap();
