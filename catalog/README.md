@@ -28,6 +28,12 @@ needs manual review. [The review descriptor](review.json) pins the exact canonic
 array of approved rows by SHA-256 and count. A fetch reads that immutable
 object from `https://nix.jdx.dev/rows/<sha256>.json` and checks its digest,
 schema, count and contents before returning any rows.
+For a tool and system with several approved resolutions, wrap exactly one
+as `{"preferred": <resolution>}`. The publisher signs the reviewed choice as
+the default while exact historical versions stay available. Native checks
+still verify every resolution in the group. A reviewed array with any
+preference marker uses `mise-pkg-approved-rows-v2`. Arrays with only plain
+resolutions use `mise-pkg-approved-rows-v1`.
 Adding a tool requires review of its upstream identity and a native executable
 check. Enroll it in daily release proposals by adding a release mapping to
 `catalog/discovery/discover.py`.
@@ -69,6 +75,13 @@ compares two cache captures and prepares the full mirror locally. Set the
 repository variable `NIX_INDEX_ENABLED` to `true` for scheduled proposals
 and publication. With that variable enabled, select `publish` on a dispatch
 to renew early. The separate `propose` input requests an update PR.
+
+Each capture reads up to four narinfo files concurrently and counts shared
+objects once across all reviewed rows. Each pass allows 8,192 distinct
+objects and 64 MiB of metadata in total, with a 64 KiB limit per file.
+Exceeding a limit or encountering conflicting names for one store
+hash stops renewal before publication. The Rust verifier still checks the
+full signed closure for each row and compares both captures before promotion.
 
 Only the `nix-index` environment on the `main` branch holds the base64
 Ed25519 seed and the R2 credentials for `mise-nix-index`. The Rust signer

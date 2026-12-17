@@ -13,8 +13,10 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 mod develop;
+mod receipt;
 #[cfg(target_os = "linux")]
 pub use develop::dev_shell_inputs;
+pub use receipt::SubstitutionReceipt;
 
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.
@@ -494,6 +496,12 @@ impl<'a> Derivations<'a> {
         }
         Ok(shell.to_owned())
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dev_shell(closure: &FlakeClosure) -> Result<String, BuildError> {
+    let graph = Derivations::new(closure)?;
+    graph.shell(&closure.drv_path)
 }
 
 fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {

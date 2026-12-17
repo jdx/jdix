@@ -53,7 +53,7 @@
 //! on individual atoms. Optional leading `^` and trailing `$` anchors and
 //! captures containing nonempty literal alternatives (including escaped metacharacters) such as
 //! `(tar|gz)` are supported.
-//! A final capture without alternatives that requires at least one byte
+//! A capture without alternatives that requires at least one byte
 //! may repeat with `*` or `+`. It returns its last match or null for zero
 //! iterations. A capture followed by `?` returns null when skipped and the
 //! empty string when it participates without consuming a byte. Nested
@@ -347,7 +347,9 @@ impl CompatibilityTarget {
     /// `builtins.path` computes a recursive source identity for an archive
     /// path, optionally with a new name or a predicate over child paths and
     /// types. Hash assertions and flat copies are unsupported. Its result
-    /// cannot be used to open a file.
+    /// cannot be used to open a file. `builtins.filterSource predicate path`
+    /// uses the same archive filter and takes its name from the input path,
+    /// including the store hash when filtering a whole archive.
     /// Direct `import <nix/fetchurl.nix>` uses a native metadata helper for
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
@@ -365,13 +367,14 @@ impl CompatibilityTarget {
     /// strings for the store, its parents or the archive fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
-    /// Static absolute path literals can occur in unused expressions. Forcing
-    /// one returns [Error::InvalidSourcePath], even for a path inside the archive.
+    /// `./dir/${name}` and `/${base}/${name}` can extend a verified path
+    /// with plain strings. An absolute literal or string cannot supply a base,
+    /// even if it spells a store path. Unused interpolations still parse.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete
     /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when
     /// imported via a link. The calling expression is separate from the tree.
-    /// `builtins.unsafeGetAttrPos` reports the resolved logical source filename
+    /// `__curPos` and `builtins.unsafeGetAttrPos` report the resolved logical source filename
     /// and one-based line and byte column. Expression-only bindings and fields
     /// without positions yield null. Internal derivation positions are unsupported.
     /// The expression and demanded files share 1 MiB, 128 files and the

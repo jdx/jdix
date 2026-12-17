@@ -324,7 +324,15 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         );
         plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default")
     };
-    assert_eq!(check(&helpers, consumer).unwrap().args, ["ok"]);
+    for url in [
+        "github:sample/original",
+        "github:sample/original/release-26.05?dir=flakes/library",
+        "github:sample/original?dir=flakes/library",
+        "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
+    ] {
+        let child = consumer.replace("github:sample/original", url);
+        assert_eq!(check(&helpers, &child).unwrap().args, ["ok"], "{url}");
+    }
     for parent in [
         helpers.replace("dep.follows = \"copy\"", "dep.follows = \"shared\""),
         helpers.replace("dep.follows", "extra.follows"),
@@ -336,12 +344,63 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     }
     for child in [
         consumer.replace("github:sample/original", "path:/outside"),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?dir=../library",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?dir=lib&host=other",
+        ),
+        consumer.replace("github:sample/original", "github:sample/original/abcdef"),
+        consumer.replace("github:sample/original", "github:sample/original/ref/extra"),
+        consumer.replace(
+            "github:sample/original",
+            "gitlab:sample/original/nixos-26.05",
+        ),
         consumer.replace("dep.url", "dep.follows"),
         consumer.replace("outputs =", "inputs.dep.flake = false; outputs ="),
         consumer.replace("\"github:sample/original\"", "(throw \"computed\")"),
     ] {
         assert!(matches!(check(&helpers, &child), Err(Error::Inputs(_))));
     }
+}
+
+#[test]
+fn follows_to_the_root_reuses_the_lazy_flake_value() {
+    let mut library = node("library");
+    library["inputs"] = json!({"back":[]});
+    let lock = json!({"version":7,"root":"app","nodes":{
+        "app":{"inputs":{"lib":"library"}}, "library":library
+    }})
+    .to_string();
+    let graph = resolve(&lock).unwrap();
+    let library = FlakeInput {
+        source: graph.nodes["library"].source.as_ref().unwrap(),
+        files: root(
+            r#"{
+          inputs.back.url = "github:sample/original";
+          outputs = { self, back }: { value = back.marker; };
+        }"#,
+        ),
+    };
+    let app = root(&format!(
+        r#"{{
+          inputs.lib.url = "github:sample/library";
+          inputs.lib.inputs.back.follows = "";
+          outputs = inputs: {{ marker = "root marker"; {} }};
+        }}"#,
+        recipe("inputs.lib.value")
+    ));
+    let result = plan_locked_package_graph(
+        &app,
+        &lock,
+        &[("library".into(), library)].into(),
+        SYSTEM,
+        "default",
+    )
+    .unwrap();
+    assert_eq!(result.args, ["root marker"]);
 }
 
 fn raw(args: &str, files: super::Files) -> Result<PackagePlan, Error> {

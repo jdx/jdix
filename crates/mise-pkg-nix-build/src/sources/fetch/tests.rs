@@ -372,6 +372,69 @@ fn evaluates_the_closure_of_a_package_from_fetched_inputs() {
     assert!(err.to_string().contains("legacyPackages"), "{err}");
 }
 
+#[test]
+fn follows_override_uses_only_the_fetched_pins() {
+    use mise_pkg_store::source::{nar_from_files, nar_hash};
+    let consumer = br#"{
+      inputs.dep.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
+      outputs = { self, dep }: {
+        package = derivation {
+          name = "sample";
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          args = [ dep.rev ];
+        };
+      };
+    }"#;
+    let consumer_nar = nar_from_files([("flake.nix", consumer.as_slice(), false)]).unwrap();
+    let lib_nar = nar_from_files([("flake.nix", FLAKE, false)]).unwrap();
+    let mut child = github(&nar_hash(&consumer_nar), json!({"dep": ["lib"]}));
+    child["original"]["repo"] = json!("consumer");
+    child["locked"]["repo"] = json!("consumer");
+    let lock = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"lib": "lib", "consumer": "consumer"}},
+        "consumer": child,
+        "lib": github(&nar_hash(&lib_nar), json!({})),
+    }})
+    .to_string();
+    let lib_archive = flake_tarball(FLAKE);
+    let consumer_archive = flake_tarball(consumer);
+    let consumer_url = format!("https://github.com/demo/consumer/archive/{REV}.tar.gz");
+    let fetched = FetchedSources::fetch(&lock, digest(&lock), |url| match url {
+        URL => Ok(lib_archive.as_slice()),
+        url if url == consumer_url => Ok(consumer_archive.as_slice()),
+        _ => panic!("unexpected request for {url}"),
+    })
+    .unwrap();
+    assert_eq!(fetched.downloads(), 2);
+
+    let flake = r#"{
+      inputs.lib.url = "github:demo/lib";
+      inputs.consumer.url = "github:demo/consumer";
+      inputs.consumer.inputs.dep.follows = "lib";
+      outputs = { self, lib, consumer }: {
+        packages.x86_64-linux.default = consumer.package;
+      };
+    }"#;
+    let evaluate = |flake: &str| {
+        let root = nar_from_files([
+            ("flake.lock", lock.as_bytes(), false),
+            ("flake.nix", flake.as_bytes(), false),
+        ])
+        .unwrap();
+        fetched.closure(&root, &nar_hash(&root), "x86_64-linux", "default")
+    };
+    let closure = evaluate(flake).unwrap();
+    assert_eq!(
+        closure.derivations[&closure.drv_path].json["args"],
+        json!([REV])
+    );
+
+    let without_override = flake.replace(r#"inputs.consumer.inputs.dep.follows = "lib";"#, "");
+    let error = evaluate(&without_override).unwrap_err();
+    assert!(matches!(error, BuildError::Invalid(message) if message.contains("input \"dep\"")));
+}
+
 #[derive(Default)]
 struct MemoryCache(RefCell<BTreeMap<String, Vec<u8>>>);
 

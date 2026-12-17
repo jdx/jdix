@@ -1,8 +1,10 @@
 use super::{Eval, Head, Id, Thunk};
+use crate::bundle::SourcePath;
 use crate::eval::StringBuffer;
 use crate::{Error, Result};
 use mise_pkg_store::source::Entry;
 use std::io::{self, ErrorKind};
+use std::rc::Rc;
 
 impl<'a> Eval<'a> {
     pub(in crate::eval) fn archive_path(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
@@ -12,7 +14,6 @@ impl<'a> Eval<'a> {
         let mut name = None;
         let mut literal = None;
         let mut filter = None;
-        let mut plain_file = false;
         for (key, id) in args.iter() {
             self.charge(64 + key.len())?;
             match key.as_ref() {
@@ -25,35 +26,10 @@ impl<'a> Eval<'a> {
                     }
                 }
                 "path" => {
-                    let path = match self.force(*id, depth)? {
-                        Head::Path(path) => path,
-                        // LLVM patch lists in nixpkgs construct names with
-                        // toString and interpolation. Accept only an exact
-                        // file identity in the authenticated closure. Never
-                        // issue a path value or import/read authority for it.
-                        Head::String(text) if self.identities.records.is_some() => {
-                            self.charge(128 + text.len())?;
-                            let (tree, path) = self
-                                .archive_tree_of(&text)
-                                .ok_or(Error::InvalidSourcePath)?;
-                            plain_file = true;
-                            crate::bundle::SourcePath::archive_entry(tree, path)?.into()
-                        }
-                        value => self
-                            .archive_string_path(value, depth)?
-                            .ok_or(Error::Type("archive path for builtins.path"))?,
-                    };
-                    literal = Some(path);
+                    let filtered = self.lookup(&args, "filter")?.is_some();
+                    literal = Some(self.source_argument(*id, depth, filtered)?);
                 }
-                "filter" => {
-                    let value = self.force(*id, depth)?;
-                    match &value {
-                        Head::Closure(..) | Head::Primitive(_) => {}
-                        Head::Set(fields) if self.lookup(fields, "__functor")?.is_some() => {}
-                        _ => return Err(Error::Type("function for builtins.path filter")),
-                    }
-                    filter = Some(value);
-                }
+                "filter" => filter = Some(self.source_filter(*id, depth)?),
                 "recursive" => match self.force(*id, depth)? {
                     Head::Bool(true) => {}
                     Head::Bool(false) => return Err(Error::Unsupported("flat path copy")),
@@ -64,16 +40,78 @@ impl<'a> Eval<'a> {
             }
         }
         let literal = literal.ok_or_else(|| Error::Missing("path".into()))?;
+        self.copy_archive_path(&literal, name.as_deref(), filter, depth)
+    }
+
+    pub(in crate::eval) fn filter_source(
+        &mut self,
+        filter: Id,
+        path: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        // Nix coerces the second argument before forcing the predicate.
+        let literal = self.source_argument(path, depth, true)?;
+        let filter = self.source_filter(filter, depth)?;
+        self.copy_archive_path(&literal, None, Some(filter), depth)
+    }
+
+    fn source_argument(&mut self, id: Id, depth: usize, filtered: bool) -> Result<Rc<SourcePath>> {
+        match self.force(id, depth)? {
+            Head::Path(path) => Ok(path),
+            // LLVM patch lists in nixpkgs use toString and interpolation.
+            // Permit only hashing an exact file in a verified closure.
+            // Neither filtering API may use plain strings to walk a tree.
+            Head::String(text) if !filtered && self.identities.records.is_some() => {
+                self.charge(128 + text.len())?;
+                let (tree, path) = self
+                    .archive_tree_of(&text)
+                    .ok_or(Error::InvalidSourcePath)?;
+                let literal = SourcePath::archive_entry(tree, path)?;
+                let (source, _) = self.archive(tree)?;
+                let (resolved, entry) = source
+                    .resolve_metered(path, false, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })
+                    .map_err(|err| match err.kind() {
+                        ErrorKind::QuotaExceeded => Error::Limit,
+                        _ => Error::InvalidSourcePath,
+                    })?;
+                if resolved != path || !matches!(entry, Entry::Regular { .. }) {
+                    return Err(Error::InvalidSourcePath);
+                }
+                Ok(literal.into())
+            }
+            value => self
+                .archive_string_path(value, depth)?
+                .ok_or(Error::Type("verified archive path")),
+        }
+    }
+
+    fn source_filter(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
+        let value = self.force(id, depth)?;
+        match &value {
+            Head::Closure(..) | Head::Primitive(_) => Ok(value),
+            Head::Set(fields) if self.lookup(fields, "__functor")?.is_some() => Ok(value),
+            _ => Err(Error::Type("function for source filter")),
+        }
+    }
+
+    fn copy_archive_path(
+        &mut self,
+        literal: &SourcePath,
+        name: Option<&str>,
+        filter: Option<Head<'a>>,
+        depth: usize,
+    ) -> Result<Head<'a>> {
         self.charge(512 + literal.target_len())?;
         let (tree, path) = literal.target();
         let (source, root) = self.archive(tree)?;
         // The root has no relative basename. Nix uses the last component
         // of the logical source path, including its hash.
         let basename = if path.is_empty() { root } else { &path };
-        let name = name
-            .as_deref()
-            .unwrap_or_else(|| basename.rsplit('/').next().unwrap());
-        let mut charge = |bytes| {
+        let name = name.unwrap_or_else(|| basename.rsplit('/').next().unwrap());
+        let charge = |bytes| {
             self.charge(bytes + 32)
                 .map_err(|_| ErrorKind::QuotaExceeded.into())
         };
@@ -92,17 +130,6 @@ impl<'a> Eval<'a> {
                 _ => Error::InvalidSourcePath,
             }
         };
-        if plain_file {
-            if filter.is_some() {
-                return Err(Error::Unsupported("filter on a plain path string"));
-            }
-            let (resolved, entry) = source
-                .resolve_metered(&path, false, &mut charge)
-                .map_err(source_error)?;
-            if resolved != path || !matches!(entry, Entry::Regular { .. }) {
-                return Err(Error::InvalidSourcePath);
-            }
-        }
         let copied = if let Some(filter) = filter {
             let (resolved, entry) = source
                 .resolve_metered(&path, true, charge)

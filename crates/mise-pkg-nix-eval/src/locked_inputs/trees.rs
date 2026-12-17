@@ -24,8 +24,10 @@ pub struct FlakeInput<'a> {
 /// with distinct labels need separate entries. For `flake = false`, the
 /// tree shares the file and byte limits but has no flake declarations.
 /// A `follows` path starts at the declaring flake, including when it
-/// overrides a child's plain `github:OWNER/REPO` or `gitlab:OWNER/REPO` URL.
+/// overrides a child's supported literal forge URL.
 /// The corresponding lock path starts at the graph root.
+/// A parent override may also replace a literal HTTPS archive URL with a
+/// recognized extension and an optional `?dir=SUBDIR`.
 ///
 /// Uses the [same declaration subset](super::reconcile) and the
 /// [bundle limits](crate::plan_locked_package_bundle) across all trees

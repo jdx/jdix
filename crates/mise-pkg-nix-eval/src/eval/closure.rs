@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 /// Source metadata that Nix exposes on a locked input besides `outPath`.
 pub(crate) enum Meta {
+    Bool(bool),
     Int(i64),
     Text(String),
 }
@@ -134,6 +135,7 @@ impl<'a> Eval<'a> {
         let mut info = BTreeMap::from([(FieldName::from("outPath"), source_path)]);
         for (key, value) in &node.info {
             let value = match value {
+                Meta::Bool(b) => Head::Bool(*b),
                 Meta::Int(n) => Head::Int(*n),
                 Meta::Text(text) => {
                     self.charge(text.len())?;

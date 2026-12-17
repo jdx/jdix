@@ -21,6 +21,9 @@ thiserror = "2"
 [target.'cfg(unix)'.dependencies]
 mise-pkg-relocate = { version = "=0.0.2", path = "../mise-pkg-relocate" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile = "3"
+
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }
 flate2 = "1"

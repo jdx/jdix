@@ -64,8 +64,7 @@ fn copies_reject_unsupported_options_and_cannot_open_files() {
     );
 }
 
-#[test]
-fn filtered_paths_match_nix_2_36() {
+fn filtered_fixture() -> Vec<u8> {
     let mut nar = Vec::new();
     tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
     link(&mut nar, "alias", b"child");
@@ -77,6 +76,12 @@ fn filtered_paths_match_nix_2_36() {
     file(&mut nar, "keep", b"one");
     link(&mut nar, "link", b"keep");
     tokens(&mut nar, &[b")"]);
+    nar
+}
+
+#[test]
+fn filtered_paths_match_nix_2_36() {
+    let nar = filtered_fixture();
     let source = LargeSource::verify(&nar, &mise_pkg_store::source::nar_hash(&nar)).unwrap();
     assert_eq!(
         source.source_path().unwrap(),
@@ -163,6 +168,69 @@ fn only_imported_nixpkgs_modules_can_use_two_mib() {
 }
 
 #[test]
+fn filter_source_matches_nix_2_36() {
+    let nar = filtered_fixture();
+    let source = LargeSource::verify(&nar, &mise_pkg_store::source::nar_hash(&nar)).unwrap();
+    let expr = r#"
+      let
+        copy = builtins.filterSource;
+        name = builtins.baseNameOf;
+        all = _: _: true;
+        pruned = copy (p: t: if name p == "never" then abort "unvisited" else t != "directory" && name p != "drop") ./.;
+        nested = copy (p: t: name p == "keep" || name p == "child" || (name p == "link" && t == "symlink")) ./.;
+        alias = copy (p: t: t == "regular" && builtins.dirOf p == (toString ./. + "/child")) ./alias;
+        child = copy { __functor = _: all; } { outPath = "${./.}/child"; };
+      in
+        pruned == "/nix/store/r4haq2rrmmsq2cz4yr4v1l8dxvbj3y92-8447gjl9k3kyw09rqgj2iciqi249bscp-source"
+        && nested == "/nix/store/8bcchj56zsk1l0hagar01s63kk3mg509-8447gjl9k3kyw09rqgj2iciqi249bscp-source"
+        && alias == "/nix/store/kd2mbn9ggqz93dc41jwxaln8gmdy6l44-alias"
+        && copy all ./link == "/nix/store/njbbb7adx45z8scs7w72anhdwhhx7kcj-link"
+        && copy (_: _: abort "root") ./keep == "/nix/store/a8g36psvknbjsii8mmwg3kv6fzvx9wl2-keep"
+        && child == __filterSource (p: t: builtins.isString p && !(builtins.hasContext p) && t == "regular") ./child
+        && builtins.isString child
+        && builtins.getContext child == { "/nix/store/c7w7r5pa1s5v4n8q8wmz5nyw9vbngzhi-child" = { path = true; }; }
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::Bool(true))
+    );
+}
+
+#[test]
+fn filter_source_forces_the_path_first_and_keeps_archive_authority() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    assert_eq!(
+        eval(r#"builtins.isFunction (builtins.filterSource (throw "lazy"))"#),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        eval(r#"builtins.filterSource (throw "predicate") (throw "path")"#),
+        Err(Error::Throw("path".into()))
+    );
+    assert_eq!(
+        eval(r#"builtins.filterSource (throw "predicate") ./missing"#),
+        Err(Error::Throw("predicate".into()))
+    );
+    for expr in [
+        "builtins.filterSource null ./lib/n",
+        "builtins.filterSource (_: _: 1) ./lib",
+        "builtins.filterSource (_: _: true) ./escape",
+        "builtins.filterSource (_: _: true) /outside",
+        "builtins.filterSource (_: _: true) (toString ./lib)",
+        "builtins.readFile (builtins.filterSource (_: _: true) ./lib/n)",
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
+    assert!(
+        Nix2_36
+            .evaluate("builtins.isFunction builtins.filterSource")
+            .is_err()
+    );
+}
+
+#[test]
 fn closure_hashes_lexical_patch_names_without_granting_read_authority() {
     use mise_pkg_nix_eval::verified::flake_closure;
     use mise_pkg_store::source::nar_hash;
@@ -226,7 +294,11 @@ fn closure_hashes_lexical_patch_names_without_granting_read_authority() {
             "{expr}"
         );
     }
-    for op in ["import", "builtins.readFile"] {
+    for op in [
+        "import",
+        "builtins.readFile",
+        "builtins.filterSource (_: _: true)",
+    ] {
         for value in [
             "(toString ./flake.nix)",
             "(builtins.path { path = toString ./flake.nix; })",

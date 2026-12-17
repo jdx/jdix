@@ -1,3 +1,4 @@
+use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
 use super::{Error, Forge, Graph, Source, resolve_lock, wire};
 use crate::bundle::Origin;
@@ -22,11 +23,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// No branch or tag is resolved or checked for current membership.
 /// A direct flake may override an immediate dependency with
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
-/// [super::reconcile_all] also checks the replaced declaration in the child.
+/// [super::reconcile_all] also checks the replaced literal forge URL in the
+/// child, including an optional revision, supported GitHub ref or subdirectory.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
 /// must reproduce the exact root-relative input path in the lock.
+/// At the root, an empty follows string names the root itself and can
+/// replace a source-only dependency with a literal `flake = false` flag.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. Relative literals in the outputs body are parsed in a virtual root.
@@ -94,7 +98,9 @@ pub(super) fn check_inputs(
             }
             // The parent already checked this exact edge. Its replacement
             // has a pin, but the child's original URL does not.
-            Input::Follows(_) if overridden.contains(name) => replaced_url(declaration)?,
+            Input::Follows(path) if overridden.contains(name) => {
+                replaced_url(declaration, path.is_empty())?
+            }
             Input::Follows(path) => follows(declaration, prefix, path)?,
         };
         if !matches {
@@ -105,28 +111,72 @@ pub(super) fn check_inputs(
 }
 
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
-    Ok(declaration.len() == 1
-        && declaration.contains_key("follows")
-        && prefix
-            .iter()
-            .copied()
-            .chain(literal(declaration, "follows")?.split('/'))
-            .eq(path.iter().map(String::as_str)))
+    if declaration.len() != 1 || !declaration.contains_key("follows") {
+        return Ok(false);
+    }
+    let path = path.iter().map(String::as_str);
+    let prefix = prefix.iter().copied();
+    let value = literal(declaration, "follows")?;
+    Ok(if value.is_empty() {
+        prefix.eq(path)
+    } else {
+        prefix.chain(value.split('/')).eq(path)
+    })
 }
 
-// Only replace a plain forge URL. Do not silently discard other options,
-// nested overrides or a second follows declaration.
-fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
-    if declaration.len() != 1 {
+// The parent already validated the exact replacement edge. The child's
+// original URL has no corresponding pin, so check its syntax alone.
+fn replaced_url(declaration: &Fields, empty_follows: bool) -> Result<bool, Error> {
+    // Nix accepts replacing a source-only dependency with an explicit
+    // reference to the root. The original flake flag does not apply to it.
+    let original_flag = empty_follows
+        && declaration.len() == 2
+        && matches!(
+            declaration.get("flake").map(value).transpose()?,
+            Some(Expr::Var(flag, _)) if flag == "true" || flag == "false"
+        );
+    if declaration.len() != 1 && !original_flag {
         return Ok(false);
     }
     let url = literal(declaration, "url")?;
-    let Some(("github" | "gitlab", repo)) = url.split_once(':') else {
+    if let Some(locator) = url.strip_prefix("https://") {
+        return Ok(url.len() <= 4096 && archive_locator(locator));
+    }
+    let Some((forge @ ("github" | "gitlab"), locator)) = url.split_once(':') else {
         return Ok(false);
     };
-    Ok(repo.split_once('/').is_some_and(|(owner, name)| {
-        super::source::component(owner) && super::source::component(name)
-    }))
+    let path = match locator.split_once('?') {
+        Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
+        Some(_) => return Ok(false),
+        None => locator,
+    };
+    let mut components = path.splitn(3, '/');
+    let (Some(owner), Some(repo)) = (components.next(), components.next()) else {
+        return Ok(false);
+    };
+    Ok(component(owner)
+        && component(repo)
+        && components.next().is_none_or(|reference| {
+            revision(reference) || (forge == "github" && github_ref(reference))
+        }))
+}
+
+fn archive_locator(locator: &str) -> bool {
+    let address = match locator.split_once('?') {
+        Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
+        Some(_) => return false,
+        None => locator,
+    };
+    let Some((host, path)) = address.split_once('/') else {
+        return false;
+    };
+    super::fetch::hostname(host)
+        && subdirectory(path)
+        && [
+            ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
+        ]
+        .iter()
+        .any(|extension| path.ends_with(extension))
 }
 
 fn declared_inputs<'a>(
@@ -319,9 +369,31 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
 fn github_ref(name: &str) -> bool {
     name.len() <= 255
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && super::source::component(name)
+        && component(name)
         && !name.contains("..")
         && !name.ends_with('.')
         && !name.ends_with(".lock")
         && !name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::archive_locator;
+
+    #[test]
+    fn overwritten_https_archives_allow_only_simple_locators() {
+        assert!(archive_locator(
+            "example.org/archives/lib.tar.gz?dir=flakes/library"
+        ));
+        for locator in [
+            "user@example.org/lib.tar.gz",
+            "example.org/../lib.tar.gz",
+            "example.org/lib.tar.gz?dir=../library",
+            "example.org/lib.tar.gz?token=secret",
+            "example.org/lib.tar.gz#fragment",
+            "example.org/lib.git",
+        ] {
+            assert!(!archive_locator(locator), "{locator}");
+        }
+    }
 }

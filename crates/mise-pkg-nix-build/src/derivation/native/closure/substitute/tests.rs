@@ -88,6 +88,13 @@ impl Fixture {
         self.files.insert(url, nar);
     }
 
+    fn fetch(&self, key: &str) -> io::Result<&[u8]> {
+        self.files
+            .get(key)
+            .map(Vec::as_slice)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
     fn install(&self) -> Result<Option<Report>, BuildError> {
         ClosurePlan::substitute(
             &self.closure,
@@ -96,12 +103,7 @@ impl Fixture {
             &self.store,
             &self.prefix,
             &self.prefix,
-            |key| {
-                self.files
-                    .get(key)
-                    .map(Vec::as_slice)
-                    .ok_or_else(|| io::ErrorKind::NotFound.into())
-            },
+            |key| self.fetch(key),
         )
     }
 }
@@ -267,3 +269,5 @@ fn signs_the_relocated_macho_from_the_cache() {
             .success()
     );
 }
+
+mod replay;
