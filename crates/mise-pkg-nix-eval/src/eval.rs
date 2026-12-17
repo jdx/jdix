@@ -340,6 +340,7 @@ impl<'a> Eval<'a> {
         self.charge(128)?;
         match expr {
             Expr::Path(path) => Ok(Head::Path(path)),
+            Expr::BlockedPath => Err(Error::InvalidSourcePath),
             Expr::Int(n) => Ok(Head::Int(*n)),
             Expr::String(s) => {
                 self.charge(s.len())?;

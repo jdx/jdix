@@ -14,6 +14,9 @@ serde = { version = "1", features = ["derive"] }
 # Property tests only. std keeps the default fork and timeout support out.
 proptest = { version = "1", default-features = false, features = ["std"] }
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [package]
 name = "mise-pkg"
 version.workspace = true
@@ -37,3 +40,6 @@ mise-pkg-store = { version = "=0.0.2", path = "crates/mise-pkg-store" }
 mise-pkg-relocate = { version = "=0.0.2", path = "crates/mise-pkg-relocate" }
 rustix = { version = "1", features = ["fs", "process"] }
 tempfile = "3"
+
+[lints]
+workspace = true

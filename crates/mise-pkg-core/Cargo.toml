@@ -8,3 +8,6 @@ description = "Package selection and native build environment types for mise-pkg
 
 [dependencies]
 serde.workspace = true
+
+[lints]
+workspace = true

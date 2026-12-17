@@ -26,3 +26,6 @@ tempfile = "3"
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
 lzma-rust2 = { version = "0.26", default-features = false, features = ["encoder"] }
+
+[lints]
+workspace = true

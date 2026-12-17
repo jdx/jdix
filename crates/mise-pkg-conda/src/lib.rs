@@ -1,7 +1,6 @@
 //! Offline group resolution against one caller-provided Conda channel snapshot.
 //! The caller owns channel configuration and supplies the target's virtual packages.
 //! No host detection, network access or package execution occurs here.
-#![forbid(unsafe_code)]
 
 use mise_pkg_core::{Availability, PackageRequest};
 use rattler_conda_types::{

@@ -82,7 +82,10 @@ pub fn plan_locked_package_bundle(
 /// its declared outputs. Aliases share one lazy flake per label.
 ///
 /// Paths remain inside their defining tree, including the selected subdirectory
-/// of a pinned input. All sources share parsing, import and evaluation limits.
+/// of a pinned input. An unused field in an input may refer outside
+/// the tree. Evaluating the literal fails before lookup. The root still
+/// rejects such paths at parse time, even in unused branches.
+/// All sources share parsing, import and evaluation limits.
 /// For `flake = false`, use `import (data + "/module.nix")` or
 /// `builtins.readFile (data.outPath + "/version")`. Only one canonical suffix
 /// is supported. The opaque path cannot be used as plain text or in a plan.
