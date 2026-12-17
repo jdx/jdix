@@ -2,14 +2,15 @@
 //! Locked flakes with a small nixpkgs-like input, evaluated to their
 //! complete derivation closures.
 
+#[path = "flake_closure/builtins.rs"]
+mod builtins;
+
 use mise_pkg_nix_eval::Error;
 use mise_pkg_nix_eval::verified::{FlakeClosure, flake_closure};
 use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[path = "flake_closure/builtins.rs"]
-mod builtins;
 #[path = "flake_closure/metadata.rs"]
 mod metadata;
 

@@ -1,5 +1,5 @@
-use super::{Eval, FieldName, Fields, Head, Thunk};
-use crate::Result;
+use super::{Eval, FieldName, Fields, Thunk};
+use crate::{Error, Result};
 use std::rc::Rc;
 
 // Observed via `builtins.attrNames builtins` in a pure Nix 2.36.0 flake.
@@ -132,11 +132,28 @@ impl<'a> Eval<'a> {
             return Ok(fields.clone());
         }
         self.charge(128)?;
-        let source = self.push(Thunk::Done(Head::Builtins));
+        // Nix shares global values with their entries in builtins. Use
+        // the original lexical globals, never the caller's visible names.
+        let globals = self
+            .imports
+            .as_ref()
+            .ok_or(Error::InvalidSourcePath)?
+            .globals
+            .fields
+            .clone();
+        let source = self
+            .lookup(&globals, "builtins")?
+            .ok_or_else(|| Error::Missing("builtins".into()))?;
         let mut fields = Fields::with_capacity(PURE_NAMES.len());
         for &name in PURE_NAMES {
             self.charge(192 + name.len())?;
-            let id = self.push(Thunk::Inherited(source, name));
+            let id = if let Some(id) = self.lookup(&globals, name)? {
+                id
+            } else if let Some(id) = self.lookup(&globals, &format!("__{name}"))? {
+                id
+            } else {
+                self.push(Thunk::Inherited(source, name))
+            };
             fields.push((FieldName::from(name), id));
         }
         let fields = Rc::new(fields);

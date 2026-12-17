@@ -129,6 +129,8 @@ impl<'a> Eval<'a> {
                 "seq" => Primitive::Seq(None),
                 "deepSeq" => Primitive::DeepSeq(None),
                 "abort" => Primitive::Abort,
+                #[cfg(feature = "verified-sources")]
+                "throw" if self.identities.records.is_some() => Primitive::Throw,
                 "typeOf" => Primitive::TypeOf,
                 "isAttrs" => Primitive::Is(Kind::Set),
                 "isBool" => Primitive::Is(Kind::Bool),
