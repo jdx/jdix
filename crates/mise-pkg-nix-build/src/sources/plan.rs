@@ -11,7 +11,8 @@ impl LocalFlake {
     /// this snapshot. The caller must authenticate the snapshot and closure.
     ///
     /// Reuse the evaluator's filtered `builtins.path` NARs and the whole
-    /// snapshot for `src = self` when referenced. No source files are reopened.
+    /// snapshot for `src = self` or a copy of the whole root (`src = ./.`).
+    /// No source files are reopened.
     /// [ClosurePlan::with_sources] verifies each needed archive against its
     /// declared store identity and handles cache lookups for the other inputs.
     /// Its directory and transport requirements apply. No builder runs here.
@@ -42,9 +43,20 @@ impl LocalFlake {
             .iter()
             .any(|path| !sources.contains_key(path))
         {
-            let root = identity::nar("source", Sha256::digest(self.nar()).into(), &[])?;
-            if closure.sources.contains(&root) {
-                sources.entry(root).or_insert(self.nar());
+            let digest = Sha256::digest(self.nar()).into();
+            let mut path = identity::nar("source", digest, &[])?;
+            // Each unnamed copy uses the previous store basename, even
+            // when only the final copy is a direct source. The name grows
+            // by 33 bytes per copy until it exceeds Nix's 211-byte limit.
+            loop {
+                if closure.sources.contains(&path) {
+                    sources.entry(path.clone()).or_insert(self.nar());
+                }
+                let name = crate::derivation::store::store_name(&path)?;
+                if name.len() > 211 {
+                    break;
+                }
+                path = identity::nar(name, digest, &[])?;
             }
         }
         Ok(sources)
