@@ -314,7 +314,8 @@ pub fn evaluate(source: &str) -> Result<Value> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CompatibilityTarget {
-    /// Report Nix 2.36.0. `builtins.getEnv` returns an empty string, and
+    /// Report Nix 2.36.0 and `builtins.langVersion` 6.
+    /// `builtins.getEnv` returns an empty string, and
     /// `builtins.currentTime` and `builtins.currentSystem` are absent.
     /// No host environment, clock or platform information is read.
     Nix2_36,
