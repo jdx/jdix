@@ -8,6 +8,25 @@ On Linux, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pk
 
 Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. The executor rejects structured attributes, dynamic inputs, fixed-output or content-addressed builds, multiple outputs and custom sandbox policies.
 
+## Inspect external flake sources offline
+
+`FlakeSources::verify` takes the exact v7 lock text, its independently trusted SHA-256 digest and a `BTreeMap<String, &[u8]>` of uncompressed NARs keyed by non-root **node label**. A `follows` alias uses the same node. Different labels require separate entries even if both borrow the same bytes.
+
+```rust
+use mise_pkg_nix_build::FlakeSources;
+
+let sources = FlakeSources::verify(lock, lock_sha256, &archives)?;
+let graph = sources.graph();
+let helpers = graph.nodes[&graph.root].inputs.get("helpers")
+    .and_then(|label| sources.source(label))
+    .ok_or("missing helpers input")?;
+let module = helpers.file("module.nix")?;
+```
+
+Each full archive must match its node's `narHash`, including files outside the selected `dir`. Reads stay inside that directory and reject symlinks. `flake_nix()` returns the selected UTF-8 entrypoint for flakes and `None` for source-only inputs. Limit downloads separately. The graph accepts at most 64 MiB of NARs, 100,000 entries and 8 MiB of indexed paths in total.
+
+The caller still authenticates the root source and checks declarations. Use `mise_pkg_nix_eval::locked_inputs::reconcile` with the root text and `sources.lock()` for the root check. Child declarations remain unchecked. This API does not evaluate inputs or enable external inputs in the build planners.
+
 ## Build a self-contained locked flake on Linux
 
 `BuildPlan::from_locked_flake` evaluates one package with the native evaluator. It reads the supplied strings in memory and never invokes Nix. The v7 lock must contain just the empty root. Pin both files independently because the lock does not authenticate the root source. The supported package has `name`, the host `system`, an approved `builder` and an optional `args` list. Each outer item becomes one argument. Strings, integers, booleans, null and nested lists are supported. For example, `[ 42 true false null [ "a" "b" ] ]` becomes `["42", "1", "", "", "a b"]`. Additional derivation attributes, external flake inputs and literal `/nix/store/` references in arguments are unsupported.
