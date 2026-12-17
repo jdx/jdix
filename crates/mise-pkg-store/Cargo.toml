@@ -9,10 +9,10 @@ description = "Verify signed Nix binary cache closures and materialize private s
 [dependencies]
 base64 = "0.23"
 ed25519-dalek = { version = "3", default-features = false }
+sha2 = "0.10"
 thiserror = "2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
-sha2 = "0.10"
 tempfile = "3"
 zstd = { version = "0.14", default-features = false }

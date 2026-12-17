@@ -1,19 +1,12 @@
 //! [Nix Archive format](https://nix.dev/manual/nix/latest/protocols/nix-archive)
 use super::{Stage, invalid};
+use crate::nar::{self, MAGIC, MAX_DEPTH, MAX_NODES, Sink, padding};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-
-const MAGIC: &[u8] = b"nix-archive-1";
-const MAX_NODES: usize = 100_000;
-pub(super) const MAX_DEPTH: usize = 64;
-
-fn padding(len: u64) -> &'static [u8] {
-    &[0; 8][..(len.wrapping_neg() % 8) as usize]
-}
 
 fn check_link(target: &Path, depth: usize) -> io::Result<()> {
     // Permit leading .. within this object. After a named component, .. is
@@ -33,11 +26,6 @@ fn check_link(target: &Path, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
-struct Archive<R> {
-    input: R,
-    remaining: usize,
-}
-
 const FILE_ROOT: &str = "file";
 pub(super) const FILE_SUFFIX_LEN: usize = 1 + FILE_ROOT.len();
 
@@ -47,145 +35,69 @@ pub(super) fn extract(
     basename_len: usize,
     directories: &mut Vec<PathBuf>,
 ) -> io::Result<(Stage, PathBuf)> {
-    let mut archive = Archive {
-        input,
-        remaining: MAX_NODES,
-    };
-    archive.expect(MAGIC)?;
-    let kind = archive.kind()?;
-    // Match the final path length so every staged descendant also fits after
-    // rename. Directory roots fill the staging directory itself, avoiding a
-    // change to read-only "..". A file root needs room for an extra component.
-    let suffix_len = match kind.as_slice() {
-        b"regular" => FILE_SUFFIX_LEN,
-        b"directory" => 0,
-        _ => return Err(invalid("unsupported NAR root")),
-    };
-    let stage = Stage::new(store, basename_len - suffix_len)?;
-    let tree = if kind == b"regular" {
-        stage.dir.path().join(FILE_ROOT)
-    } else {
-        stage.dir.path().to_owned()
-    };
-    archive.node(&kind, &tree, 0, directories)?;
-    if archive.input.read(&mut [0])? != 0 {
-        return Err(invalid("trailing NAR data"));
-    }
-    Ok((stage, tree))
+    let extracted = nar::decode(input, |root| {
+        // Match final path lengths even while staging. Directory roots fill
+        // the stage itself. File roots require one extra path component.
+        let suffix = match root {
+            nar::Root::File => FILE_SUFFIX_LEN,
+            nar::Root::Directory => 0,
+        };
+        let stage = Stage::new(store, basename_len - suffix)?;
+        let tree = match root {
+            nar::Root::File => stage.dir.path().join(FILE_ROOT),
+            nar::Root::Directory => stage.dir.path().to_owned(),
+        };
+        Ok(Extraction {
+            stage,
+            tree,
+            directories,
+        })
+    })?;
+    Ok((extracted.stage, extracted.tree))
 }
 
-impl<R: Read> Archive<R> {
-    fn length(&mut self) -> io::Result<u64> {
-        let mut bytes = [0; 8];
-        self.input.read_exact(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
-    }
+struct Extraction<'a> {
+    stage: Stage,
+    tree: PathBuf,
+    directories: &'a mut Vec<PathBuf>,
+}
 
-    fn pad(&mut self, len: u64) -> io::Result<()> {
-        let expected = padding(len);
-        let mut bytes = [0; 8];
-        self.input.read_exact(&mut bytes[..expected.len()])?;
-        if bytes != [0; 8] {
-            return Err(invalid("nonzero NAR padding"));
+impl Extraction<'_> {
+    fn path(&self, relative: &[u8]) -> PathBuf {
+        if relative.is_empty() {
+            self.tree.clone()
+        } else {
+            self.tree.join(OsStr::from_bytes(relative))
+        }
+    }
+}
+
+impl<R: Read> Sink<R> for Extraction<'_> {
+    fn directory(&mut self, path: &[u8]) -> io::Result<()> {
+        if !path.is_empty() {
+            fs::create_dir(self.path(path))?;
         }
         Ok(())
     }
 
-    fn string(&mut self, max: u64) -> io::Result<Vec<u8>> {
-        let len = self.length()?;
-        if len > max {
-            return Err(invalid("oversized NAR string"));
-        }
-        let mut bytes = vec![0; len as usize];
-        self.input.read_exact(&mut bytes)?;
-        self.pad(len)?;
-        Ok(bytes)
+    fn end_directory(&mut self, path: &[u8]) {
+        self.directories.push(self.path(path));
     }
 
-    fn expect(&mut self, token: &[u8]) -> io::Result<()> {
-        if self.string(16)? != token {
-            return Err(invalid("unexpected NAR token"));
+    fn file(&mut self, path: &[u8], executable: bool, input: &mut R, len: u64) -> io::Result<()> {
+        let mut file = File::create_new(self.path(path))?;
+        if io::copy(&mut input.take(len), &mut file)? != len {
+            return Err(invalid("truncated NAR file"));
         }
-        Ok(())
+        let mode = if executable { 0o555 } else { 0o444 };
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.sync_all()
     }
 
-    fn kind(&mut self) -> io::Result<Vec<u8>> {
-        self.expect(b"(")?;
-        self.expect(b"type")?;
-        self.string(16)
-    }
-
-    fn node(
-        &mut self,
-        kind: &[u8],
-        path: &Path,
-        depth: usize,
-        dirs: &mut Vec<PathBuf>,
-    ) -> io::Result<()> {
-        if depth > MAX_DEPTH || self.remaining == 0 {
-            return Err(invalid("NAR tree exceeds limits"));
-        }
-        self.remaining -= 1;
-        match kind {
-            b"directory" => {
-                if depth > 0 {
-                    fs::create_dir(path)?;
-                }
-                let mut previous = Vec::new();
-                loop {
-                    match self.string(16)?.as_slice() {
-                        b")" => break,
-                        b"entry" => {}
-                        _ => return Err(invalid("expected NAR directory entry")),
-                    }
-                    self.expect(b"(")?;
-                    self.expect(b"name")?;
-                    let name = self.string(255)?;
-                    if name <= previous
-                        || matches!(name.as_slice(), b"." | b"..")
-                        || name.contains(&b'/')
-                        || name.contains(&0)
-                    {
-                        return Err(invalid("unsafe or unordered NAR entry"));
-                    }
-                    self.expect(b"node")?;
-                    let kind = self.kind()?;
-                    self.node(&kind, &path.join(OsStr::from_bytes(&name)), depth + 1, dirs)?;
-                    self.expect(b")")?;
-                    previous = name;
-                }
-                dirs.push(path.to_owned());
-                return Ok(());
-            }
-            b"regular" => {
-                let mode = match self.string(16)?.as_slice() {
-                    b"executable" => {
-                        self.expect(b"")?;
-                        self.expect(b"contents")?;
-                        0o555
-                    }
-                    b"contents" => 0o444,
-                    _ => return Err(invalid("invalid NAR regular file")),
-                };
-                let len = self.length()?;
-                let mut file = File::create_new(path)?;
-                if io::copy(&mut self.input.by_ref().take(len), &mut file)? != len {
-                    return Err(invalid("truncated NAR file"));
-                }
-                self.pad(len)?;
-                file.set_permissions(fs::Permissions::from_mode(mode))?;
-                file.sync_all()?;
-            }
-            b"symlink" => {
-                self.expect(b"target")?;
-                let bytes = self.string(4096)?;
-                let target = Path::new(OsStr::from_bytes(&bytes));
-                check_link(target, depth)?;
-                symlink(target, path)?;
-            }
-            _ => return Err(invalid("unknown NAR node type")),
-        }
-        self.expect(b")")
+    fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize) -> io::Result<()> {
+        let target = Path::new(OsStr::from_bytes(&target));
+        check_link(target, depth)?;
+        symlink(target, self.path(path))
     }
 }
 

@@ -1,0 +1,245 @@
+use base64::prelude::*;
+use mise_pkg_store::source::{Entry, VerifiedSource};
+use sha2::{Digest, Sha256};
+use std::io::ErrorKind;
+
+// Independent pins from Nix 2.36.0 `nix hash path` on synthetic trees.
+// The regular-file fixture has a symlink alias -> lib, data (00 80 ff),
+// lib/flake.nix and run. The second pin changes only run from 0644 to 0755.
+const REGULAR: &str = "sha256-skc1bOiQd6cQKw5d9yWO7dHiqLAN7HoOvO2hb+GBRb8=";
+const EXEC: &str = "sha256-SuwuZw3Vc41aGhy0TN2hlZLLyHHTljlTmXd+VOrqDZc=";
+const FLAKE: &[u8] = b"{ outputs = { self }: {}; }\n";
+
+fn pack(tokens: &[&[u8]]) -> Vec<u8> {
+    let mut nar = vec![];
+    for token in tokens {
+        nar.extend((token.len() as u64).to_le_bytes());
+        nar.extend(*token);
+        nar.resize(nar.len().next_multiple_of(8), 0);
+    }
+    nar
+}
+
+fn entry(name: &[u8], kind: &[u8]) -> Vec<u8> {
+    pack(&[b"entry", b"(", b"name", name, b"node", b"(", b"type", kind])
+}
+
+fn tree(executable: bool, contents: &[u8], target: &[u8]) -> Vec<u8> {
+    let mut nar = pack(&[b"nix-archive-1", b"(", b"type", b"directory"]);
+    nar.extend(entry(b"alias", b"symlink"));
+    nar.extend(pack(&[b"target", target, b")", b")"]));
+    nar.extend(entry(b"data", b"regular"));
+    nar.extend(pack(&[b"contents", b"\0\x80\xff", b")", b")"]));
+    nar.extend(entry(b"lib", b"directory"));
+    nar.extend(entry(b"flake.nix", b"regular"));
+    nar.extend(pack(&[b"contents", FLAKE, b")", b")", b")", b")"]));
+    nar.extend(entry(b"run", b"regular"));
+    if executable {
+        nar.extend(pack(&[b"executable", b""]));
+    }
+    nar.extend(pack(&[b"contents", contents, b")", b")", b")"]));
+    nar
+}
+
+fn pin(bytes: &[u8]) -> String {
+    format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(bytes)))
+}
+
+#[test]
+fn full_nar_identity_includes_unselected_files_and_modes() {
+    let regular = tree(false, b"payload", b"lib");
+    let executable = tree(true, b"payload", b"lib");
+    let changed = tree(true, b"changed", b"lib");
+    for (nar, hash, mode) in [(&regular, REGULAR, false), (&executable, EXEC, true)] {
+        let source = VerifiedSource::verify(nar, hash).unwrap();
+        assert_eq!(source.file("lib/flake.nix").unwrap(), FLAKE);
+        let data = source.file("data").unwrap();
+        assert_eq!(data, b"\0\x80\xff");
+        assert!(nar.as_ptr_range().contains(&data.as_ptr()));
+        let entries: Vec<_> = source.entries().collect();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0], (b"".as_slice(), &Entry::Directory));
+        assert_eq!(
+            entries[5],
+            (
+                b"run".as_slice(),
+                &Entry::Regular {
+                    contents: b"payload",
+                    executable: mode
+                }
+            )
+        );
+    }
+    assert!(
+        VerifiedSource::verify(
+            &changed,
+            "sha256-cr7hEmpVs+3PoyeNYeodbfPvPuksU4x1h+g/qhQF+u8="
+        )
+        .is_ok()
+    );
+    assert!(VerifiedSource::verify(&changed, EXEC).is_err());
+    assert!(VerifiedSource::verify(&regular, EXEC).is_err());
+    for hash in [
+        REGULAR.to_owned(),
+        EXEC.trim_end_matches('=').to_owned(),
+        EXEC.replace("sha256-", "sha512-"),
+        format!("{EXEC} "),
+    ] {
+        assert!(VerifiedSource::verify(&executable, &hash).is_err());
+    }
+}
+
+#[test]
+fn links_are_data_even_when_the_target_exists() {
+    let nar = tree(true, b"payload", b"lib");
+    let source = VerifiedSource::verify(&nar, EXEC).unwrap();
+    for path in ["alias", "alias/flake.nix", "lib", "run/child"] {
+        assert_eq!(
+            source.file(path).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    for path in [
+        "",
+        "..",
+        "./run",
+        "/run",
+        "lib/../run",
+        "lib//flake.nix",
+        "run/",
+        "lib/./flake.nix",
+        "C:/run",
+        "lib\\flake.nix",
+        "run\0",
+    ] {
+        assert_eq!(
+            source.file(path).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        source.file("absent").unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    let escape = tree(true, b"payload", b"../outside");
+    assert!(VerifiedSource::verify(&escape, EXEC).is_err());
+    let source = VerifiedSource::verify(
+        &escape,
+        "sha256-01A/Y4kNkiemEK6GnEhM8mHNSg5bv1JAKER+plme1Zw=",
+    )
+    .unwrap();
+    assert!(source.file("alias").is_err());
+    assert!(
+        matches!(source.entries().nth(1), Some((b"alias",Entry::Symlink{target})) if target.as_ref()==b"../outside")
+    );
+}
+
+#[test]
+fn retained_non_utf8_names_and_absolute_links() {
+    let mut nar = tree(true, b"payload", b"/does-not-exist");
+    nar.truncate(nar.len() - pack(&[b")"]).len());
+    nar.extend(entry(b"\xff", b"regular"));
+    nar.extend(pack(&[b"contents", b"", b")", b")", b")"]));
+    let source =
+        VerifiedSource::verify(&nar, "sha256-KnrW6nWYEGwVILVrc6y0T/Cokp4upEoAtDu7jCwJMuI=")
+            .unwrap();
+    assert_eq!(source.entries().last().unwrap().0, b"\xff");
+    assert!(source.file("alias").is_err());
+}
+
+fn invalid(nar: &[u8]) {
+    assert!(VerifiedSource::verify(nar, &pin(nar)).is_err());
+}
+
+#[test]
+fn valid_digest_does_not_override_the_format_or_limits() {
+    let empty = pack(&[b"nix-archive-1", b"(", b"type", b"directory", b")"]);
+    assert!(
+        VerifiedSource::verify(
+            &empty,
+            "sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo="
+        )
+        .is_ok()
+    );
+    let mut bad = empty.clone();
+    bad.push(0);
+    invalid(&bad);
+    bad.pop();
+    bad[23] = 1;
+    invalid(&bad);
+    invalid(&pack(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"x",
+        b")",
+    ]));
+    for target in [b"".as_slice(), b"a\0b"] {
+        invalid(&tree(true, b"payload", target));
+    }
+    let mut huge = tree(true, b"payload", b"lib");
+    invalid(&huge[..huge.len() - 56]);
+    let offset = huge.windows(7).position(|s| s == b"payload").unwrap();
+    huge[offset - 8..offset].copy_from_slice(&u64::MAX.to_le_bytes());
+    invalid(&huge);
+}
+
+fn directories(names: &[&[u8]], nested: bool) -> Vec<u8> {
+    let mut nar = pack(&[b"nix-archive-1", b"(", b"type", b"directory"]);
+    for name in names {
+        nar.extend(entry(name, b"directory"));
+        if !nested {
+            nar.extend(pack(&[b")", b")"]));
+        }
+    }
+    if nested {
+        for _ in names {
+            nar.extend(pack(&[b")", b")"]));
+        }
+    }
+    nar.extend(pack(&[b")"]));
+    nar
+}
+
+#[test]
+fn malformed_entries_and_overlong_paths_fail_closed() {
+    for name in [
+        b"".as_slice(),
+        b".",
+        b"..",
+        b"/root",
+        b"a/b",
+        b"nul\0",
+        &[b'a'; 256],
+    ] {
+        invalid(&directories(&[name], false));
+    }
+    invalid(&directories(&[b"b", b"a"], false));
+    invalid(&directories(&[b"a", b"a"], false));
+    invalid(&directories(&[b"x".as_slice(); 65], true));
+    invalid(&directories(&[[b'x'; 255].as_slice(); 17], true));
+    let at_limit = directories(&[b"x".as_slice(); 64], true);
+    assert!(VerifiedSource::verify(&at_limit, &pin(&at_limit)).is_ok());
+}
+
+#[test]
+fn repeated_prefixes_are_charged_for_every_entry() {
+    let mut nar = pack(&[b"nix-archive-1", b"(", b"type", b"directory"]);
+    for _ in 0..15 {
+        nar.extend(entry(&[b'a'; 255], b"directory"));
+    }
+    // Less than 512 KiB on the wire, but over 8 MiB of full path names.
+    for i in 0..2200 {
+        nar.extend(entry(format!("{i:04}").as_bytes(), b"directory"));
+        nar.extend(pack(&[b")", b")"]));
+    }
+    for _ in 0..15 {
+        nar.extend(pack(&[b")", b")"]));
+    }
+    nar.extend(pack(&[b")"]));
+    assert!(nar.len() < 512 * 1024);
+    let err = VerifiedSource::verify(&nar, &pin(&nar)).err().unwrap();
+    assert_eq!(err.to_string(), "source NAR paths exceed limits");
+}

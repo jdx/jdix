@@ -102,7 +102,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
 }
 
 fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
-    if depth > nar::MAX_DEPTH {
+    if depth > crate::nar::MAX_DEPTH {
         return Err(invalid("abandoned stage exceeds depth limit"));
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
