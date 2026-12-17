@@ -917,6 +917,20 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
         matches!(&error, BuildError::Unsupported(m) if m.contains("fixed-output") && m.contains(SRC_DRV)),
         "{error}"
     );
+
+    // A sibling BuildGraph cannot parse fails planning at once, even though
+    // another could fetch the output, rather than when the graph is built.
+    let unparsable: fn(&mut Value) = |drv| drv["outputs"]["out"]["method"] = json!("text");
+    let dirs = Dirs::new();
+    let error = dirs
+        .plan_closure(&with_first(unparsable), &cache)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(SRC_DRV) && m.contains("output method text")),
+        "{error}"
+    );
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
 }
 
 #[test]

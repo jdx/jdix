@@ -216,13 +216,17 @@ impl ClosurePlan {
             // instead of running its builder, so its inputs are not needed.
             if derivations.is_fixed(drv) {
                 let json = serde_json::to_string(&closure.derivations[drv].json)?;
-                let mirrors = match fetch_input(base(drv), &json) {
-                    Ok(mirrors) => Ok(mirrors),
-                    Err(Unsupported(reason)) => {
-                        Err(format!("{drv} is not in the binary cache: {reason}"))
-                    }
-                    Err(e) => return Err(e),
-                };
+                // BuildGraph parses every fixed derivation, so one it cannot
+                // parse fails now. Only an unsupported fetcher can be left to
+                // a sibling with the same output path.
+                let mirrors = fetch_input(base(drv), &json)
+                    .map_err(|e| match e {
+                        Unsupported(reason) => {
+                            Unsupported(format!("{drv} is not in the binary cache: {reason}"))
+                        }
+                        e => e,
+                    })?
+                    .map_err(|reason| format!("{drv} is not in the binary cache: {reason}"));
                 fixed.insert(drv, mirrors);
                 local.push(drv);
                 continue;

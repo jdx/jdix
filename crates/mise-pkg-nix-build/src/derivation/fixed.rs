@@ -170,18 +170,22 @@ pub(super) fn is_fixed(json: &str) -> bool {
 }
 
 /// Check that the fixed-output derivation `drv` (a bare `.drv` name) can be
-/// realized natively, before anything runs. Return the source it reads, a
-/// mirrors list, if any. An unsupported fetcher fails with
-/// [BuildError::Unsupported] naming the derivation.
+/// realized natively, before anything runs. A derivation [BuildGraph] cannot
+/// parse fails here. Otherwise return the source it reads, a mirrors list, if
+/// any, or why its fetcher is unsupported, naming the derivation. A cache hit,
+/// or a sibling with the same output path, can still realize that one.
+///
+/// [BuildGraph]: super::BuildGraph
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn fetch_input(drv: &str, json: &str) -> Result<Option<String>, BuildError> {
+pub(crate) fn fetch_input(
+    drv: &str,
+    json: &str,
+) -> Result<Result<Option<String>, String>, BuildError> {
     let fixed = Fixed::parse(drv, json)?;
-    match fixed.recipe {
+    Ok(match fixed.recipe {
         Ok(recipe) => Ok(recipe.mirrors),
-        Err(reason) => Err(Unsupported(format!(
-            "fixed-output derivation {drv}: {reason}"
-        ))),
-    }
+        Err(reason) => Err(format!("fixed-output derivation {drv}: {reason}")),
+    })
 }
 
 /// Structured attributes with each key at most once. A JSON object with a
