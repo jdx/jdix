@@ -56,6 +56,12 @@ pub(super) enum Primitive {
     PathExists,
     #[cfg(feature = "verified-sources")]
     ReadDir,
+    #[cfg(feature = "verified-sources")]
+    Warn(Option<Id>),
+    #[cfg(feature = "verified-sources")]
+    DiscardStringContext,
+    #[cfg(feature = "verified-sources")]
+    UnsafeGetAttrPos(Option<Id>),
     ReadFile,
     Throw,
     Fold,
@@ -184,6 +190,37 @@ impl<'a> Eval<'a> {
                     mise_pkg_store::identity::placeholder(&name).into(),
                 ))
             }
+            #[cfg(feature = "verified-sources")]
+            Primitive::Warn(None) => Ok(Head::Primitive(Primitive::Warn(Some(arg)))),
+            #[cfg(feature = "verified-sources")]
+            Primitive::Warn(Some(message)) => {
+                // Evaluate the message first, without writing untrusted archive
+                // text to the embedding application's stderr.
+                if !matches!(self.force(message, depth)?, Head::String(_)) {
+                    return Err(Error::Type("string warning message"));
+                }
+                self.force(arg, depth)
+            }
+            #[cfg(feature = "verified-sources")]
+            Primitive::DiscardStringContext => {
+                // Archive strings currently carry no store dependencies. Use
+                // strict coercion so paths and unresolved outputs still fail.
+                let value = self.force(arg, depth)?;
+                let mut text = String::new();
+                self.stringify(
+                    value,
+                    &mut text,
+                    &mut Vec::new(),
+                    depth + 1,
+                    Coercion::StringOnly,
+                )?;
+                Ok(Head::String(text.into()))
+            }
+            #[cfg(feature = "verified-sources")]
+            Primitive::UnsafeGetAttrPos(name) => match name {
+                None => Ok(Head::Primitive(Primitive::UnsafeGetAttrPos(Some(arg)))),
+                Some(name) => self.attr_position(name, arg, depth),
+            },
             #[cfg(feature = "verified-sources")]
             Primitive::PathExists | Primitive::ReadDir => self.archive_query(op, arg, depth),
             Primitive::ReadFile => self.read_file(arg, depth),

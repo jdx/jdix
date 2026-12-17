@@ -1,10 +1,13 @@
+mod class;
+
 use super::{Eval, Head, Id, Thunk};
 use crate::{Error, Result};
+use class::Class;
 use std::ops::Range;
 use std::rc::Rc;
 
 struct Atom {
-    literal: Option<u8>,
+    class: Class,
     optional: bool,
     repeat: bool,
 }
@@ -23,10 +26,10 @@ impl Pattern {
         }
         let mut bytes = pattern.bytes().peekable();
         let mut captures = Vec::new();
-        let mut atoms = Vec::new();
+        let mut atoms = Vec::with_capacity(pattern.len());
         let mut open = None;
         while let Some(byte) = bytes.next() {
-            let literal = match byte {
+            let class = match byte {
                 b'(' if open.is_none() => {
                     open = Some(atoms.len());
                     continue;
@@ -38,19 +41,21 @@ impl Pattern {
                     captures.push(start..atoms.len());
                     continue;
                 }
-                b'.' => None,
+                b'.' => Class::ANY,
+                b'[' => Class::parse(&mut bytes)
+                    .ok_or(Error::Unsupported("match bracket expression"))?,
                 b'\\' => {
                     let Some(escaped) = bytes.next().filter(|b| META.contains(b)) else {
                         return Err(unsupported);
                     };
-                    Some(escaped)
+                    Class::literal(escaped)
                 }
                 _ if META.contains(&byte) => return Err(unsupported),
-                _ => Some(byte),
+                _ => Class::literal(byte),
             };
             let quantifier = bytes.next_if(|b| matches!(b, b'?' | b'*' | b'+'));
             atoms.push(Atom {
-                literal,
+                class,
                 optional: matches!(quantifier, Some(b'?' | b'*')),
                 repeat: matches!(quantifier, Some(b'+' | b'*')),
             });
@@ -71,7 +76,7 @@ impl Pattern {
             for j in (0..width).rev() {
                 let pos = i * width + j;
                 let mut end = None;
-                if j < text.len() && atom.literal.is_none_or(|b| text[j] == b) {
+                if j < text.len() && atom.class.contains(text[j]) {
                     if atom.repeat {
                         end = ends[pos + 1];
                     }

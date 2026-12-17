@@ -169,7 +169,7 @@ fn unsupported(feature: &'static str) -> Error {
     Error::Flake(crate::Error::Unsupported(feature))
 }
 
-type Fields = BTreeMap<String, Binding>;
+type Fields = BTreeMap<String, (Binding, Option<parse::Position>)>;
 
 fn fields(expr: &Expr) -> Result<&Fields, Error> {
     if let Expr::Set {
@@ -184,7 +184,7 @@ fn fields(expr: &Expr) -> Result<&Fields, Error> {
     Err(unsupported("non-literal flake declaration"))
 }
 
-fn value(binding: &Binding) -> Result<&Expr, Error> {
+fn value((binding, _): &(Binding, Option<parse::Position>)) -> Result<&Expr, Error> {
     match binding {
         Binding::Value(expr) => Ok(expr),
         _ => Err(unsupported("inherited flake declaration")),

@@ -1,4 +1,6 @@
 mod lexer;
+mod position;
+pub(crate) use position::Position;
 mod strings;
 
 use self::lexer::{Token, identifier, tokenize};
@@ -15,9 +17,9 @@ pub(crate) enum Name {
 
 #[derive(Default)]
 pub(crate) struct Bindings {
-    pub named: BTreeMap<String, Binding>,
+    pub named: BTreeMap<String, (Binding, Option<Position>)>,
     pub sources: Vec<Expr>,
-    pub dynamic: Vec<(Expr, Expr)>,
+    pub dynamic: Vec<(Expr, Expr, Option<Position>)>,
 }
 
 pub(crate) enum Binding {
@@ -31,7 +33,7 @@ pub(crate) enum Binding {
 pub(crate) enum Param {
     Name(String),
     Fields {
-        names: BTreeMap<String, Option<Expr>>,
+        names: BTreeMap<String, (Option<Expr>, Option<Position>)>,
         alias: Option<String>,
         open: bool,
     },
@@ -142,6 +144,15 @@ pub(crate) fn parse(source: &str) -> Result<(Expr, IdentifierOrder)> {
 }
 
 pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseState) -> Result<Expr> {
+    parse_module(source, origin, state, None)
+}
+
+pub(crate) fn parse_module(
+    source: &str,
+    origin: Option<Origin>,
+    state: &ParseState,
+    file: Option<&str>,
+) -> Result<Expr> {
     if source.len() > MAX_SOURCE {
         return Err(Error::Limit);
     }
@@ -156,6 +167,9 @@ pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseStat
     state.order.record(&tokens);
     let mut parser = Parser {
         tokens: &tokens,
+        cursor: file
+            .filter(|_| state.archive)
+            .map(|name| position::Cursor::new(name, source)),
         origin: origin.map(Rc::new),
     };
     let expr = parser.expression(0)?;
@@ -164,11 +178,18 @@ pub(crate) fn parse_file(source: &str, origin: Option<Origin>, state: &ParseStat
 }
 
 struct Parser<'a> {
+    cursor: Option<position::Cursor<'a>>,
     origin: Option<Rc<Origin>>,
     tokens: &'a [Token<'a>],
 }
 
 impl<'a> Parser<'a> {
+    fn position(&mut self) -> Option<Position> {
+        self.cursor
+            .as_mut()
+            .map(|cursor| cursor.at(self.tokens[0].offset))
+    }
+
     fn peek(&self, n: usize) -> &'a str {
         self.tokens.get(n).map_or("", |token| token.text)
     }
@@ -383,13 +404,14 @@ impl<'a> Parser<'a> {
             if !identifier(self.peek(0)) {
                 break false;
             }
+            let pos = self.position();
             let name = self.take();
             let default = if self.eat("?") {
                 Some(self.expression(depth + 1)?)
             } else {
                 None
             };
-            if names.insert(name.to_owned(), default).is_some() {
+            if names.insert(name.to_owned(), (default, pos)).is_some() {
                 return Err(Error::Duplicate(name.to_owned()));
             }
             if !self.eat(",") {
@@ -581,6 +603,7 @@ impl<'a> Parser<'a> {
                     None
                 };
                 while !self.eat(";") {
+                    let pos = self.position();
                     let Name::Static(name) = self.name(depth)? else {
                         return Err(Error::Unsupported("dynamic inherit name"));
                     };
@@ -588,10 +611,11 @@ impl<'a> Parser<'a> {
                         Some(index) => Binding::From(index),
                         None => Binding::Outer(Expr::Var(name.clone())),
                     };
-                    fields.insert(name, binding)?;
+                    fields.insert(name, binding, pos)?;
                 }
                 continue;
             }
+            let pos = self.position();
             let name = self.name(depth)?;
             if end == "in" && matches!(name, Name::Dynamic(_)) {
                 return Err(Error::Unsupported("dynamic let binding"));
@@ -608,24 +632,24 @@ impl<'a> Parser<'a> {
             self.expect(";", "semicolon")?;
             for component in path.into_iter().rev() {
                 let mut nested = Box::<Bindings>::default();
-                nested.assign(component, expr)?;
+                nested.assign(component, expr, pos.clone())?;
                 expr = Expr::Set {
                     recursive: false,
                     fields: nested,
                 };
             }
-            fields.assign(name, expr)?;
+            fields.assign(name, expr, pos)?;
         }
         Ok(fields)
     }
 }
 
 impl Bindings {
-    fn assign(&mut self, name: Name, expr: Expr) -> Result<()> {
+    fn assign(&mut self, name: Name, expr: Expr, pos: Option<Position>) -> Result<()> {
         match name {
-            Name::Static(key) => self.insert(key, Binding::Value(expr)),
+            Name::Static(key) => self.insert(key, Binding::Value(expr), pos),
             Name::Dynamic(key) => {
-                self.dynamic.push((key, expr));
+                self.dynamic.push((key, expr, pos));
                 Ok(())
             }
         }
@@ -633,23 +657,23 @@ impl Bindings {
 
     // Dotted bindings and literal sets can both contribute to one subtree.
     // As in Nix 2.35, the first declaration determines that subtree's rec flag.
-    fn insert(&mut self, name: String, binding: Binding) -> Result<()> {
+    fn insert(&mut self, name: String, binding: Binding, pos: Option<Position>) -> Result<()> {
         match (self.named.get_mut(&name), binding) {
             (None, value) => {
-                self.named.insert(name, value);
+                self.named.insert(name, (value, pos));
             }
             (
-                Some(Binding::Value(Expr::Set { fields, .. })),
+                Some((Binding::Value(Expr::Set { fields, .. }), _)),
                 Binding::Value(Expr::Set { fields: more, .. }),
             ) => {
                 let offset = fields.sources.len();
                 fields.sources.extend(more.sources);
                 fields.dynamic.extend(more.dynamic);
-                for (key, mut value) in more.named {
+                for (key, (mut value, pos)) in more.named {
                     if let Binding::From(index) = &mut value {
                         *index += offset;
                     }
-                    fields.insert(key, value)?;
+                    fields.insert(key, value, pos)?;
                 }
             }
             _ => return Err(Error::Duplicate(name)),

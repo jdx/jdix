@@ -239,7 +239,7 @@ fn check_flake(expr: &Expr) -> Result<()> {
     if !fields.dynamic.is_empty() || !fields.sources.is_empty() {
         return Err(Error::Unsupported("non-literal flake root"));
     }
-    for (name, binding) in &fields.named {
+    for (name, (binding, _)) in &fields.named {
         let Binding::Value(value) = binding else {
             return Err(Error::Unsupported("inherited flake metadata"));
         };

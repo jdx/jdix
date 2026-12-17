@@ -173,3 +173,33 @@ fn multi_system_flake_only_demands_the_requested_package() {
         Err(Error::Throw("unconfigured".into()))
     );
 }
+
+#[test]
+fn wide_mapped_sets_only_apply_the_selected_keys() {
+    let fields = (0..1000)
+        .map(|i| format!("p{i} = null; "))
+        .collect::<String>();
+    // Charging two additional application thunks for every unused key would
+    // exhaust the work budget even though only one field per set is needed.
+    let source = format!(
+        "let xs = {{ {fields} }}; in map (_: (builtins.mapAttrs (k: v: k) xs).p999) [ {} ]",
+        "0 ".repeat(28)
+    );
+    assert_eq!(
+        evaluate(&source),
+        Ok(Value::List(vec![Value::String("p999".into()); 28]))
+    );
+}
+
+#[test]
+fn mapped_fields_detect_recursion_during_the_first_application() {
+    for expr in [
+        "builtins.mapAttrs (key: xs.a) { a = 1; }",
+        "builtins.zipAttrsWith (key: xs.a) [ { a = 1; } ]",
+    ] {
+        assert_eq!(
+            evaluate(&format!("let xs = {expr}; in xs.a")),
+            Err(Error::Recursion)
+        );
+    }
+}

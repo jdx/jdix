@@ -37,7 +37,8 @@
 //! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
 //! `builtins.match` and `__match` match a whole string using ASCII literal
-//! bytes, escaped metacharacters, single-byte dots and greedy `*`, `+`, `?`
+//! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
+//! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
 //! on individual atoms. Captures cannot be nested or repeated. Patterns
 //! are limited to 1024 bytes and the matching table shares the work budget.
 //!
@@ -54,6 +55,10 @@
 //! `abort` and `builtins.abort` return [Error::Abort] when demanded.
 //! `builtins.addErrorContext` preserves the primary error. Trace messages
 //! are not rendered, so the context expression remains unevaluated.
+//! Verified archives support the value semantics of `builtins.warn` and
+//! `__warn`. They evaluate the warning string without printing it. The
+//! archive evaluator can discard context from plain strings and coercible
+//! sets, but cannot compute store dependencies or derivation output paths.
 //!
 //! `builtins.head` forces only the first element. `builtins.tail` returns the
 //! remaining elements without forcing any of them. Both require nonempty lists.
@@ -263,6 +268,9 @@ impl CompatibilityTarget {
     /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when
     /// imported via a link. The calling expression is separate from the tree.
+    /// `builtins.unsafeGetAttrPos` reports the resolved logical source filename
+    /// and one-based line and byte column. Expression-only bindings and fields
+    /// without positions yield null. Internal derivation positions are unsupported.
     /// The expression and demanded files share 1 MiB, 128 files and the
     /// usual token and work budgets. Up to 256 lookup paths are cached.
     ///

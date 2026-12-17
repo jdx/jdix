@@ -171,7 +171,7 @@ impl<T: AsRef<str>> Source<T> {
                     tree,
                     path: name.into(),
                 };
-                parse::parse_file(self.text.as_ref(), Some(origin), state)
+                parse::parse_module(self.text.as_ref(), Some(origin), state, Some(name))
             })
             .as_ref()
             .map_err(Clone::clone)

@@ -158,7 +158,8 @@ impl<'a> Eval<'a> {
             Head::Closure(Param::Fields { names, .. }, ..) => {
                 // Formal names are already sorted. Neither the alias nor
                 // the ellipsis introduces a keyword. Defaults stay unevaluated.
-                for (name, default) in names {
+                for (name, (default, pos)) in names {
+                    self.note_position(pos)?;
                     self.charge(128 + name.len())?;
                     let id = self.push(Thunk::Done(Head::Bool(default.is_some())));
                     fields.push((name.as_str().into(), id));
@@ -168,7 +169,10 @@ impl<'a> Eval<'a> {
             // default does not enable explicit outputs in package plans.
             Head::Primitive(Primitive::Derivation) => {
                 self.charge(128)?;
-                fields.push(("outputs".into(), self.push(Thunk::Done(Head::Bool(true)))));
+                fields.push((
+                    "outputs".into(),
+                    self.internal_field(Thunk::Done(Head::Bool(true)))?,
+                ));
             }
             Head::Closure(Param::Name(_), ..) | Head::Primitive(_) => {}
             _ => return Err(Error::Type("function argument to functionArgs")),

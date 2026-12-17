@@ -10,6 +10,7 @@ mod inspect;
 mod json;
 mod lists;
 mod matching;
+mod position;
 mod replace;
 mod sets;
 mod split;
@@ -72,6 +73,11 @@ enum Thunk<'a> {
         fields: Rc<Fields<'a>>,
         name: Id,
     },
+    MappedField {
+        function: Id,
+        key: Rc<str>,
+        argument: Id,
+    },
     Mapped {
         function: Id,
         argument: Id,
@@ -107,6 +113,7 @@ enum Head<'a> {
 
 struct Eval<'a> {
     heap: Vec<Thunk<'a>>,
+    positions: Vec<(Id, Option<&'a crate::parse::Position>)>,
     order: &'a IdentifierOrder,
     budget: usize,
     depth_limit: usize,
@@ -237,6 +244,7 @@ impl<'a> Eval<'a> {
         // Globals are lexical bindings too. They take precedence over with.
         let mut eval = Self {
             heap: Vec::new(),
+            positions: Vec::new(),
             order,
             budget: WORK_BUDGET,
             depth_limit: 96,
@@ -326,6 +334,18 @@ impl<'a> Eval<'a> {
                 globals.insert(
                     "__pathExists",
                     Thunk::Done(Head::Primitive(Primitive::PathExists)),
+                );
+                globals.insert(
+                    "__warn",
+                    Thunk::Done(Head::Primitive(Primitive::Warn(None))),
+                );
+                globals.insert(
+                    "__unsafeDiscardStringContext",
+                    Thunk::Done(Head::Primitive(Primitive::DiscardStringContext)),
+                );
+                globals.insert(
+                    "__unsafeGetAttrPos",
+                    Thunk::Done(Head::Primitive(Primitive::UnsafeGetAttrPos(None))),
                 );
                 globals.insert(
                     "__readDir",
@@ -460,8 +480,24 @@ impl<'a> Eval<'a> {
             }
             #[cfg(feature = "verified-sources")]
             Thunk::Output { fields, name } => self.output_metadata(&fields, name)?,
+            Thunk::MappedField {
+                function,
+                key,
+                argument,
+            } => {
+                // Preserve the depth of (function key) argument. Only the outer
+                // application can be shared, so the partial needs no heap slot.
+                if depth + 1 >= self.depth_limit {
+                    return Err(Error::Limit);
+                }
+                self.heap[id] = Thunk::Busy;
+                self.charge(128)?;
+                let key = self.push(Thunk::Done(Head::String(key)));
+                let func = self.force(function, depth + 2)?;
+                let partial = self.apply(func, key, depth + 2)?;
+                self.apply(partial, argument, depth + 1)?
+            }
             Thunk::Mapped { function, argument } => {
-                // A curried mapAttrs application can itself be a mapped thunk.
                 if depth >= self.depth_limit {
                     return Err(Error::Limit);
                 }

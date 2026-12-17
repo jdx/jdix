@@ -24,7 +24,7 @@ pub(crate) struct Limits {
 impl CompatibilityTarget {
     /// Evaluate as in [Self::evaluate_archive] with an explicit resource profile.
     /// [ArchiveProfile::Nixpkgs] reserves a 64 MiB worker stack per call and
-    /// allows depth 512, 4 MiB of aggregate input, 524,288 tokens and eight times
+    /// allows depth 512, 4 MiB of aggregate input, 524,288 tokens and 24 times
     /// the usual work budget. The expression and each parsed module still have
     /// a 1 MiB limit. File and lookup counts are unchanged. Bound concurrent
     /// calls independently. Package compatibility depends on
@@ -48,7 +48,7 @@ impl CompatibilityTarget {
                 depth: 512,
                 bytes: 4 * parse::MAX_SOURCE,
                 tokens: 4 * parse::MAX_TOKENS,
-                work: 8 * eval::WORK_BUDGET,
+                work: 24 * eval::WORK_BUDGET,
             },
         };
         // Parse, evaluate and drop the syntax tree on the same stack,

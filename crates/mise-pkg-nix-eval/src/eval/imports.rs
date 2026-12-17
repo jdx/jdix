@@ -11,7 +11,7 @@ pub(super) struct Imports<'a> {
 
 impl<'a> Imports<'a> {
     #[cfg(feature = "verified-sources")]
-    pub(super) fn archive_root(&self) -> Option<&str> {
+    pub(super) fn archive_root(&self) -> Option<&'a str> {
         self.bundle.archive_root()
     }
 

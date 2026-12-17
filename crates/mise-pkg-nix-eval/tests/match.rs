@@ -32,7 +32,27 @@ fn full_matches_and_greedy_captures() {
 #[test]
 fn match_rejects_unsupported_patterns_before_forcing_text() {
     for pattern in [
-        "a|ab", "[ab]", "a{2}", "a**", "^a$", "((a))", "(ab)+", "a*?", "?", "(ab", "ab)", "λ",
+        "a|ab",
+        "[a",
+        "[]",
+        "[^]",
+        "[a-b-c]",
+        "[z-a]",
+        "[[=a=]]",
+        "[[.x.]]",
+        "[[:unknown:]]",
+        "[[:digit:]-z]",
+        r"[\\d]",
+        "a{2}",
+        "a**",
+        "^a$",
+        "((a))",
+        "(ab)+",
+        "a*?",
+        "?",
+        "(ab",
+        "ab)",
+        "λ",
         r"\\d",
     ] {
         assert!(
@@ -72,4 +92,41 @@ fn match_charges_the_entire_table_before_allocating() {
         evaluate(&format!(r#"builtins.match "{}" "a""#, "a".repeat(1025))),
         Err(Error::Limit)
     );
+}
+
+#[test]
+fn bracket_sets_match_ascii_bytes_and_greedy_captures() {
+    // Stock Nix 2.36.0 on the nixpkgs name check.
+    let pattern = "[[:alnum:]+_?=-][[:alnum:]+._?=-]*";
+    for (name, valid) in [
+        ("hello-2.12.3", true),
+        ("-", true),
+        ("x.y-+=_?", true),
+        ("", false),
+        (".bad", false),
+        ("foo/bar", false),
+        ("aλ", false),
+        ("+", true),
+    ] {
+        let source = format!(r#"builtins.match "{pattern}" "{name}" == []"#);
+        assert_eq!(evaluate(&source), Ok(Value::Bool(valid)), "{source}");
+    }
+    for source in [
+        r#"builtins.match "([a-zA-Z]+)([0-9]+)" "Foo123" == ["Foo" "123"]"#,
+        r#"builtins.match "([[:alpha:]]*)([[:alnum:]]+)" "abC" == ["ab" "C"]"#,
+        r#"builtins.match "[[:xdigit:]]+" "A0bf" == []"#,
+        r#"builtins.match "[[:blank:]][[:space:]]" (builtins.fromJSON ''"\t\u000b"'') == []"#,
+        r#"builtins.match "[[:upper:]][[:lower:]][[:digit:]]" "Ab0" == []"#,
+        r#"builtins.match "[[:print:]][[:punct:]][[:graph:]][[:cntrl:]]" " !a\n" == []"#,
+        r#"builtins.match "[][]+" "[][" == []"#,
+        r#"builtins.match "[[]" "[" == []"#,
+        r#"builtins.match "[A-[]+" "AZ[" == []"#,
+        r#"builtins.match "[[-b]+" "[]ab" == []"#,
+        r#"builtins.match "[^-[]" "[" == null"#,
+        r#"builtins.match "[-a][]b]" "-]" == []"#,
+        r#"builtins.match "([^/]+)/(.*)" "λ/b" == ["λ" "b"]"#,
+        r#"builtins.match "[[:alnum:]]+" "λ" == null"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
 }

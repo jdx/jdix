@@ -34,14 +34,12 @@ impl<'a> Eval<'a> {
     // Both mapAttrs and zipAttrsWith delay the two callback applications
     // until this field is selected. Share the original argument thunk.
     fn mapped_field(&mut self, function: Id, name: &str, value: Id) -> Result<Id> {
-        self.charge(3 * 128 + name.len())?;
-        let key = self.push(Thunk::Done(Head::String(name.into())));
-        let partial = self.push(Thunk::Mapped {
+        // Reserve a single field thunk and an owned key. Allocate the key's
+        // argument slot only if the result is demanded.
+        self.charge(128 + 32 + name.len())?;
+        Ok(self.push(Thunk::MappedField {
             function,
-            argument: key,
-        });
-        Ok(self.push(Thunk::Mapped {
-            function: partial,
+            key: name.into(),
             argument: value,
         }))
     }

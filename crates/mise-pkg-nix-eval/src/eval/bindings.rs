@@ -28,7 +28,8 @@ impl<'a> Eval<'a> {
         };
         self.charge(128 * fields.sources.len())?;
         let source_base = self.heap.len() + ids.len();
-        for (name, binding) in &fields.named {
+        for (name, (binding, pos)) in &fields.named {
+            self.note_position(pos)?;
             self.push(match binding {
                 Binding::Value(expr) => Thunk::Pending(expr, scope.clone()),
                 Binding::Outer(var) => Thunk::Pending(var, env.clone()),
@@ -42,13 +43,14 @@ impl<'a> Eval<'a> {
             return Ok(ids);
         }
         let mut all: BTreeMap<_, _> = ids.iter().cloned().collect();
-        for (key, value) in &fields.dynamic {
+        for (key, value, pos) in &fields.dynamic {
             let name = match self.evaluate(key, &scope, depth + 1)? {
                 Head::Null => continue,
                 Head::String(name) => name,
                 _ => return Err(Error::Type("string or null attribute name")),
             };
             self.charge_insert(&name, all.len())?;
+            self.note_position(pos)?;
             let id = self.push(Thunk::Pending(value, scope.clone()));
             if all.insert(Cow::Owned(name.to_string()), id).is_some() {
                 return Err(Error::Duplicate(name.to_string()));
@@ -190,7 +192,7 @@ impl<'a> Eval<'a> {
                     _ => return Err(Error::Type("attribute set argument")),
                 };
                 let mut bindings = Fields::new();
-                for (name, default) in names {
+                for (name, (default, _)) in names {
                     self.charge(64 + name.len())?;
                     let id = match self.lookup(&fields, name)? {
                         Some(id) => id,
