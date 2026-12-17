@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 
 #[path = "flake_closure/copies.rs"]
 mod copies;
+#[path = "flake_closure/fetch_tree.rs"]
+mod fetch_tree;
 #[path = "flake_closure/metadata.rs"]
 mod metadata;
 #[path = "flake_closure/tails.rs"]

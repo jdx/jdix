@@ -30,6 +30,7 @@ pub(crate) enum Meta {
 /// One lock node bound to an archive tree.
 pub(crate) struct LockedNode<'s> {
     pub tree: TreeId,
+    pub pin: Option<&'s crate::locked_inputs::Source>,
     pub flake: bool,
     /// The flake's subdirectory inside its archive, or empty.
     pub dir: &'s str,
@@ -180,6 +181,9 @@ impl<'a> Eval<'a> {
         }
         let source_info: Fields<'a> = info.clone().into_iter().collect();
         let source_info = self.push(Thunk::Done(Head::Set(Rc::new(source_info))));
+        if let Some(pin) = node.pin {
+            self.register_tree(pin, source_info)?;
+        }
         let mut overlay = info;
         overlay.insert(FieldName::from("outPath"), out_path);
         overlay.insert(FieldName::from("sourceInfo"), source_info);

@@ -30,6 +30,7 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 agent-bridle-fdguard = "=0.8.0-rc.8"
 tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }

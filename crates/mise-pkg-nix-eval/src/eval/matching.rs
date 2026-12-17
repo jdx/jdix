@@ -8,6 +8,8 @@ enum Atom {
     // Separate a quantified capture's start offset from the preceding
     // capture's end. An optional capture can jump over its entire body.
     Enter { skip: Option<usize> },
+    // The first branch of ($|expr) can match only at the subject's end.
+    EndOr { end: usize },
     // A loop always passes a mandatory byte before it can return here.
     Repeat { start: usize, required: usize },
     Single(Single),
@@ -83,7 +85,10 @@ impl Pattern {
                     captures.push(start..start);
                     atoms.push(Atom::Enter { skip: None });
                     let rest = &pattern[pattern.len() - bytes.len()..];
-                    if let Some((length, choices)) = choices(rest) {
+                    if rest.starts_with("$|") {
+                        bytes.nth(1);
+                        atoms[start] = Atom::EndOr { end: 0 };
+                    } else if let Some((length, choices)) = choices(rest) {
                         alternative_bytes += length;
                         atoms.push(Atom::Alternatives(choices));
                         // Let the usual closing parenthesis handle the capture.
@@ -95,6 +100,15 @@ impl Pattern {
                     let Some((start, index)) = open.pop() else {
                         return Err(unsupported);
                     };
+                    if matches!(atoms[start], Atom::EndOr { .. }) {
+                        let end = atoms.len();
+                        if start + 1 == end {
+                            return Err(unsupported);
+                        }
+                        atoms[start] = Atom::EndOr { end };
+                        captures[index] = start..end;
+                        continue;
+                    }
                     if let Some(op) = bytes.next_if(|b| matches!(b, b'*' | b'+' | b'?')) {
                         let repeat = op != b'?';
                         // The loop solver needs a flat body. In particular
@@ -223,6 +237,11 @@ impl Pattern {
                     // Skipping differs from participating with an empty match.
                     offsets.resize(end, None);
                 }
+                Atom::EndOr { end } if j == text.len() => {
+                    // The first alternative won. Keep this capture's two
+                    // endpoints and mark the entire second branch absent.
+                    offsets.resize(end, None);
+                }
                 Atom::Repeat { start, .. } if ends[start * width + j].is_some() => {
                     // Prefer another iteration to the suffix whenever both
                     // can finish. Keep offsets only for the final iteration.
@@ -249,6 +268,14 @@ impl Atom {
                 return (ends[pos + width].is_some()
                     || skip.is_some_and(|end| ends[end * width + j].is_some()))
                 .then_some(j);
+            }
+            Self::EndOr { end } => {
+                let suffix = if j == text.len() {
+                    end * width + j
+                } else {
+                    pos + width
+                };
+                return ends[suffix].is_some().then_some(j);
             }
             Self::Repeat { start, .. } => {
                 return (ends[start * width + j].is_some() || ends[pos + width].is_some())

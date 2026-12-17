@@ -79,6 +79,7 @@ pub use closure::{DevShellReceipt, dev_shell_inputs};
 pub use derivation::AppProgram;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::DevShellPlan;
+pub use derivation::PublicGoProxy;
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput,
