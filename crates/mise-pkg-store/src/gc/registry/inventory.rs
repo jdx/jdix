@@ -120,7 +120,7 @@ impl Registry {
         let infos = RefCell::new(HashMap::new());
         let registry = self.store.join(super::DIRECTORY);
         let directory = registry.join(DIRECTORY);
-        client.install_roots(
+        let installed = client.install_roots(
             &[root],
             &self.store,
             |key| -> io::Result<Box<dyn Read + '_>> {
@@ -142,8 +142,7 @@ impl Registry {
                     {
                         return Err(err);
                     }
-                    // Also retry a failed proof sync from a prior publication.
-                    sync_directory(&store::open_private(&directory)?)?;
+                    store::open_private(&directory)?;
                     sync_directory(&guard.0)?;
                     // Reject known conflicts before requesting any archive.
                     let objects: HashMap<_, _> = selection
@@ -198,7 +197,17 @@ impl Registry {
                     sync_directory(&store::open_private(&directory)?)
                 }
             },
-        )
+        )?;
+        // Another writer can rename a proof after our initial check and
+        // fail its directory sync. Reused proofs are immutable, so one
+        // final sync after all reads covers every such handoff.
+        store::open_private(&directory)
+            .and_then(|dir| sync_directory(&dir))
+            .map_err(|source| Error::Store {
+                path: directory.display().to_string(),
+                source,
+            })?;
+        Ok(installed)
     }
 
     fn check_object(&self, object: &Object) -> io::Result<()> {
