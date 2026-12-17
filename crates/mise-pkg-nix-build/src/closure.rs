@@ -330,6 +330,8 @@ fn object_name(path: &str) -> Result<&str, BuildError> {
 struct Edges {
     drvs: BTreeMap<String, Vec<String>>,
     srcs: Vec<String>,
+    /// The first input with dynamic outputs. Only a local build rejects it.
+    dynamic: Option<String>,
 }
 
 struct Derivations<'a> {
@@ -393,6 +395,11 @@ impl<'a> Derivations<'a> {
     /// Reject what the executor cannot build with a clear reason, before
     /// anything is built.
     fn check_buildable(&self, drv: &str) -> Result<(), BuildError> {
+        if let Some(input) = &self.edges[drv].dynamic {
+            return Err(Unsupported(format!(
+                "{drv} uses dynamic outputs of {input} and is not in the binary cache"
+            )));
+        }
         let json = &self.closure.derivations[drv].json;
         let outputs = json.get("outputs").and_then(Value::as_object);
         if outputs.is_some_and(|o| o.values().any(|o| o.get("hash").is_some())) {
@@ -477,7 +484,7 @@ fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {
             .and_then(Value::as_object)
             .is_some_and(|d| !d.is_empty())
         {
-            return Err(Unsupported(format!("dynamic outputs of {input} in {path}")));
+            edges.dynamic.get_or_insert_with(|| input.clone());
         }
         let mut names = Vec::new();
         for name in dependency
