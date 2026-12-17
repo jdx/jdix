@@ -554,7 +554,8 @@ impl StorePlan {
                     .env
                     .get("passAsFile")
                     .into_iter()
-                    .flat_map(|s| s.split_ascii_whitespace())
+                    .flat_map(|s| s.split([' ', '\t', '\n', '\r']))
+                    .filter(|name| !name.is_empty())
                     .collect();
                 for (key, value) in &drv.env {
                     if names.contains(key.as_str()) {

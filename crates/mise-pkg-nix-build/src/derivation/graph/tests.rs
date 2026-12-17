@@ -55,11 +55,13 @@ fn pass_as_file_matches_nix_and_keeps_references_checked() {
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let mut doc = document();
     let drv = &mut doc["derivations"][SEED];
-    let names = "buildCommand\tfoo\nmissing buildCommand";
+    let names = "missing\rbuildCommand\tfoo\nmissing foo x\x0cy ";
     drv["env"]["passAsFile"] = json!(names);
     drv["env"]["buildCommand"] = json!(format!("echo {}\n\n", placeholder("out")));
     drv["env"]["foo"] = json!("value");
     drv["env"]["fooPath"] = json!("explicit");
+    drv["env"]["x"] = json!("one");
+    drv["env"]["y"] = json!("two");
     let mut drv: Derivation = serde_json::from_value(drv.take()).unwrap();
     drv.validate(SEED).unwrap();
     assert!(matches!(
@@ -81,6 +83,9 @@ fn pass_as_file_matches_nix_and_keeps_references_checked() {
     assert_eq!(plan.env["passAsFile"], names);
     assert_eq!(plan.env["buildCommandPath"], format!("/build/{command}"));
     assert_eq!(plan.env["fooPath"], "explicit");
+    // Nix keeps both names in the environment when separated by form feed.
+    assert_eq!(plan.env["x"], "one");
+    assert_eq!(plan.env["y"], "two");
     for key in ["buildCommand", "foo", "missingPath"] {
         assert!(!plan.env.contains_key(key));
     }
