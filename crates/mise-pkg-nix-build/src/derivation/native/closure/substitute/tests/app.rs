@@ -28,7 +28,23 @@ fn signed_app_selects_bin_and_keeps_the_program_alias() {
     let nar = nar_from_directory(tmp.path(), |_| true).unwrap();
     fixture.add_nar(&resolved.closure.outputs()[app.output()], RUNTIME, nar);
     fixture.add(RUNTIME, "", b"inert fixture", true);
-    let mut report = fixture.install().unwrap().unwrap();
+    let (mut report, receipt) = fixture.record().unwrap().unwrap();
+    let verify = || {
+        receipt.verify_relocated(
+            &resolved.closure,
+            app.output(),
+            &fixture.client,
+            &fixture.store,
+            &fixture.prefix,
+        )
+    };
+    if cfg!(target_os = "linux") {
+        let reused = verify().unwrap();
+        assert_eq!(reused, report);
+        report = reused;
+    } else {
+        assert!(verify().is_err());
+    }
     let path = app.path(&report, &fixture.prefix).unwrap();
     assert_eq!(path, report.objects[0].path.join("file"));
     assert_eq!(
@@ -42,7 +58,9 @@ fn signed_app_selects_bin_and_keeps_the_program_alias() {
     let runtime = report.objects.pop().unwrap();
     assert!(app.path(&report, &fixture.prefix).is_err());
     report.objects.push(runtime);
-    fs::write(&path, b"changed runtime").unwrap();
+    fs::write(&path, b"changed bytes").unwrap();
+    assert!(verify().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"changed bytes");
     assert!(app.path(&report, &fixture.prefix).is_err());
 }
 

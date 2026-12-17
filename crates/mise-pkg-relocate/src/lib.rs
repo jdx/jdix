@@ -131,8 +131,42 @@ pub fn relocate(
 ) -> io::Result<Report> {
     let paths = paths::Paths::new(prefix, closure)?;
     check_targets(output, prefix)?;
+    walk_store(extracted, output, prefix, &paths, closure, None)
+}
+
+/// On Linux, verify an existing private prefix against an independently verified,
+/// immutable verbatim store. Returns the same report as [relocate] without
+/// creating files, signing images or trusting a previously stored report.
+///
+/// Hold exclusive access to both trees and keep the result immutable while
+/// using it. The caller authenticates the complete ordered closure and its
+/// source trees, and ensures stable, trusted mounts. Checks every alias,
+/// directory entry, link target, file mode and byte against the transformation
+/// for this exact prefix. Additional links to files, extended attributes and
+/// images requiring ad hoc signing are unsupported. A mismatch is an error.
+pub fn verify_relocated(
+    extracted: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+) -> io::Result<Report> {
+    let paths = paths::Paths::new(prefix, closure)?;
+    let existing = tree::Existing::open(prefix, &paths)?;
+    walk_store(extracted, prefix, prefix, &paths, closure, Some(existing))
+}
+
+fn walk_store(
+    extracted: &Path,
+    output: &Path,
+    prefix: &Path,
+    paths: &paths::Paths,
+    closure: &[StoreObject],
+    existing: Option<tree::Existing>,
+) -> io::Result<Report> {
     let extracted = extracted.canonicalize()?;
     check_overlap(&extracted, output, prefix)?;
+    if existing.is_some() && extracted.starts_with(prefix) {
+        return Err(invalid("relocation contains its source tree"));
+    }
     let sources = closure
         .iter()
         .map(|source| {
@@ -140,7 +174,7 @@ pub fn relocate(
             (source, input)
         })
         .collect::<Vec<_>>();
-    copy_all(&sources, &paths, output)
+    copy_all(&sources, paths, output, existing)
 }
 
 /// Like [relocate], but read each object from its own unrelocated tree rather
@@ -162,7 +196,7 @@ pub fn relocate_trees(
         check_overlap(&tree, output, prefix)?;
         sources.push((source, tree));
     }
-    copy_all(&sources, &paths, output)
+    copy_all(&sources, &paths, output, None)
 }
 
 fn check_targets(output: &Path, prefix: &Path) -> io::Result<()> {
@@ -184,8 +218,10 @@ fn copy_all(
     sources: &[(&StoreObject, PathBuf)],
     paths: &paths::Paths,
     output: &Path,
+    existing: Option<tree::Existing>,
 ) -> io::Result<Report> {
     let mut state = tree::CopyState::default();
+    state.existing = existing;
     state.report.transform_version = TRANSFORM_VERSION;
     for (source, input) in sources {
         let path = &paths.by_source[&source.store_path];
