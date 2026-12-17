@@ -9,6 +9,8 @@ mod context;
 mod derivation;
 #[path = "archive/directory.rs"]
 mod directory;
+#[path = "archive/fetch_url.rs"]
+mod fetch_url;
 #[path = "archive/interpolation.rs"]
 mod interpolation;
 #[path = "archive/positions.rs"]

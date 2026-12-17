@@ -119,7 +119,8 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
             validate(yes, scopes)?;
             validate(no, scopes)?;
         }
-        Expr::Int(_) | Expr::String(_) | Expr::Path(_) | Expr::BlockedPath => {}
+        Expr::Int(_) | Expr::String(_) | Expr::Path(_) | Expr::BlockedPath | Expr::FetchUrlPath => {
+        }
     }
     Ok(())
 }

@@ -165,6 +165,14 @@ impl<'a> Eval<'a> {
                     fields.push((name.as_str().into(), id));
                 }
             }
+            #[cfg(feature = "verified-sources")]
+            Head::Primitive(Primitive::FetchUrl) => {
+                for name in super::fetch_url::PARAMETERS {
+                    self.charge(128 + name.len())?;
+                    let id = self.internal_field(Thunk::Done(Head::Bool(name != "url")))?;
+                    fields.push((name.into(), id));
+                }
+            }
             // Nix exposes derivation as a pattern function. Reflecting this
             // default does not enable explicit outputs in package plans.
             Head::Primitive(Primitive::Derivation) => {

@@ -1,6 +1,8 @@
 use super::ParseState;
 use crate::{Error, Result};
 
+pub(super) const FETCH_URL: &str = "<nix/fetchurl.nix>";
+
 pub(super) struct Token<'a> {
     pub(super) text: &'a str,
     pub(super) offset: usize,
@@ -158,6 +160,7 @@ pub(super) fn tokenize<'a>(
             b'&' if rest.starts_with("&&") => 2,
             b'|' if rest.starts_with("||") => 2,
             b'-' if rest.starts_with("->") => 2,
+            b'<' if state.archive && rest.starts_with(FETCH_URL) => FETCH_URL.len(),
             b'<' if bytes[1..]
                 .iter()
                 .find(|&&b| !component_byte(b) && b != b'/')

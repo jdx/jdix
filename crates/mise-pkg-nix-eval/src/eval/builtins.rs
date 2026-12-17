@@ -51,6 +51,10 @@ pub(super) enum Primitive {
     Derivation,
     Import,
     #[cfg(feature = "verified-sources")]
+    FetchUrl,
+    #[cfg(feature = "verified-sources")]
+    FetchDefault(super::fetch_url::DefaultField),
+    #[cfg(feature = "verified-sources")]
     Placeholder,
     #[cfg(feature = "verified-sources")]
     PathExists,
@@ -239,6 +243,10 @@ impl<'a> Eval<'a> {
             Primitive::PathExists | Primitive::ReadDir => self.archive_query(op, arg, depth),
             Primitive::ReadFile => self.read_file(arg, depth),
             Primitive::Import => self.import(arg, depth),
+            #[cfg(feature = "verified-sources")]
+            Primitive::FetchUrl => self.fetch_url(arg, depth),
+            #[cfg(feature = "verified-sources")]
+            Primitive::FetchDefault(field) => self.fetch_default(field, arg, depth),
             #[cfg(feature = "verified-sources")]
             Primitive::Derivation
                 if self
