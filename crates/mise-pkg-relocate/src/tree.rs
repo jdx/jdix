@@ -6,6 +6,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+mod sync;
+
 pub fn check_prefix(path: &Path) -> io::Result<()> {
     let uid = rustix::process::geteuid().as_raw();
     if path.starts_with("/nix") || path.canonicalize()?.as_os_str() != path.as_os_str() {
@@ -46,6 +49,8 @@ const VERIFY_BATCH: usize = 32;
 #[derive(Default)]
 pub struct CopyState {
     pub report: Report,
+    #[cfg(target_os = "linux")]
+    writes: sync::Writes,
     #[cfg(target_os = "macos")]
     pending: Vec<std::path::PathBuf>,
 }
@@ -68,6 +73,8 @@ impl CopyState {
         if !self.pending.is_empty() {
             binary::verify(&self.pending)?;
         }
+        #[cfg(target_os = "linux")]
+        self.writes.finish()?;
         Ok(self.report)
     }
 }
@@ -129,8 +136,13 @@ pub fn copy(
         } else {
             0o644
         }))?;
-        file.sync_all()?;
-        drop(file);
+        #[cfg(target_os = "linux")]
+        state.writes.sync(file)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            file.sync_all()?;
+            drop(file);
+        }
         if sign {
             drop(data);
             data = binary::sign(input, output)?;
