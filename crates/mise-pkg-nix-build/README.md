@@ -131,7 +131,7 @@ let plan = ClosurePlan::with_sources(
 )?;
 ```
 
-Only supply keys in `closure.sources`. A local NAR can satisfy a direct source edge of a local build. The planner checks its recursive SHA-256 store path, seals the file or directory in the private store and rehashes the tree even on reuse. It accepts reference-free sources up to 256 MiB each with links confined to the object. Mismatches fail without a cache fallback. A cached package skips its build inputs as usual. The shell, cached outputs and all their runtime dependencies still require signed cache entries.
+Only supply keys in `closure.sources`. A local NAR can satisfy a direct source edge of a local build. The planner checks its recursive SHA-256 store path, seals the file or directory in the private store and rehashes the tree even on reuse. It accepts reference-free sources up to 256 MiB each with links confined to the object. Mismatches fail without a cache fallback. A cached package skips its build inputs as usual. The shell, cached outputs and all their runtime dependencies still require signed cache entries. If a signed dependency is also supplied locally, the planner verifies both and retains `Origin::Cache`.
 
 The transport receives cache keys, as for `Client::install`. Return `io::ErrorKind::NotFound` only when the cache definitely lacks a key. A missing narinfo for a needed output means "build it". Any other transport error, a missing reference of a cached object, a bad signature or a NAR mismatch stops planning. Each narinfo is requested at most once. `store` holds the verbatim objects, so dedicate it to them and never share it with `Client::install`. Both `store` and `builds` must be existing canonical private directories.
 

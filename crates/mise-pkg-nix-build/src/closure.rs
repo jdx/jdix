@@ -52,7 +52,7 @@ pub struct LocalBuild {
 /// Where a relocated object came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Origin {
-    /// Installed from the binary cache with signature and NAR checks.
+    /// Verified through the signed cache, even if also supplied locally.
     Cache,
     /// A caller-supplied NAR bound by its recursive store identity.
     LocalSource,
@@ -207,7 +207,7 @@ impl ClosurePlan {
         };
         debug_assert_eq!(first, root);
         let building: BTreeSet<&str> = local.iter().copied().collect();
-        let mut local_sources = BTreeSet::new();
+        let mut required_sources = BTreeSet::new();
         let mut bindings = BTreeMap::new();
         let mut document = serde_json::Map::new();
         for &drv in &local {
@@ -215,7 +215,7 @@ impl ClosurePlan {
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
                 if sources.contains_key(&path) {
-                    local_sources.insert(path.clone());
+                    required_sources.insert(path.clone());
                 } else {
                     if !cache.probe(&path)? {
                         return Err(Unsupported(format!(
@@ -251,8 +251,9 @@ impl ClosurePlan {
 
         // Finish every signed cache lookup first. A local source must never
         // satisfy a probe for /bin/sh, a derivation output or a cache reference.
-        for path in &local_sources {
-            let installed = mise_pkg_store::install_source(store, path, sources[path])
+        let mut local_sources = BTreeSet::new();
+        for path in required_sources {
+            let installed = mise_pkg_store::install_source(store, &path, sources[&path])
                 .map_err(|e| Invalid(format!("local source {path}: {e}")))?;
             let object = LocalObject {
                 store_path: path.clone(),
@@ -260,10 +261,15 @@ impl ClosurePlan {
                 path: installed.path,
                 references: BTreeSet::new(),
             };
-            if cache.objects.get(path).is_some_and(|old| old != &object) {
-                return Err(Invalid(format!("conflicting local source {path}")));
+            if let Some(cached) = cache.objects.get(&path) {
+                // A signed runtime dependency retains its cache provenance.
+                if cached != &object {
+                    return Err(Invalid(format!("conflicting local source {path}")));
+                }
+            } else {
+                local_sources.insert(path.clone());
+                cache.objects.insert(path, object);
             }
-            cache.objects.insert(path.clone(), object);
         }
         let inputs = StoreInputs {
             objects: cache.objects.values().cloned().collect(),

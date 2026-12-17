@@ -145,6 +145,10 @@ impl FakeCache {
         let mut nar = Vec::new();
         token(&mut nar, b"nix-archive-1");
         encode(&mut nar, &node);
+        self.add_nar(store_path, nar, references);
+    }
+
+    fn add_nar(&mut self, store_path: &str, nar: Vec<u8>, references: &[&str]) {
         let nar_hash = format!("sha256:{}", nix32(&Sha256::digest(&nar)));
         let mut references: Vec<_> = references.to_vec();
         references.sort_unstable();
@@ -754,33 +758,41 @@ fn src_self_binds_the_verified_root_without_a_cache_request() {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
-fn src_self_build_reads_snapshot_and_reports_local_origin() {
+fn src_self_build_reads_snapshot_and_reports_its_origin() {
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
-    let (app, cache, path, nar) = local_app(&shell);
-    let dirs = Dirs::new();
-    let plan = ClosurePlan::with_sources(
-        &app,
-        "out",
-        &cache.client(),
-        &dirs.store,
-        &dirs.builds,
-        &BTreeMap::from([(path.clone(), nar.as_slice())]),
-        |key| cache.fetch(key),
-    )
-    .unwrap();
-    let report = plan
-        .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+    let (app, mut cache, path, nar) = local_app(&shell);
+    for expected in [Origin::LocalSource, Origin::Cache] {
+        if expected == Origin::Cache {
+            // stdenv also brings the same bytes into the signed cache closure.
+            let env = &app.derivations[&app.drv_path].json["env"];
+            cache.add_nar(&path, nar.clone(), &[]);
+            cache.add(env["stdenv"].as_str().unwrap(), Node::Dir(vec![]), &[&path]);
+        }
+        let dirs = Dirs::new();
+        let plan = ClosurePlan::with_sources(
+            &app,
+            "out",
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            &BTreeMap::from([(path.clone(), nar.as_slice())]),
+            |key| cache.fetch(key),
+        )
         .unwrap();
-    assert_eq!(report.built.len(), 1);
-    assert_eq!(report.origins[&path], Origin::LocalSource);
-    let objects = &report.relocation.objects;
-    assert_eq!(objects.len(), 2);
-    assert_eq!(objects[1].source.store_path, path);
-    assert_eq!(
-        fs::read_to_string(&objects[0].path).unwrap(),
-        format!("from-snapshot {}\n", objects[1].path.display())
-    );
-    assert!(!cache.requested(&path));
+        let report = plan
+            .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+            .unwrap();
+        assert_eq!(report.built.len(), 1);
+        assert_eq!(report.origins[&path], expected);
+        let objects = &report.relocation.objects;
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[1].source.store_path, path);
+        assert_eq!(
+            fs::read_to_string(&objects[0].path).unwrap(),
+            format!("from-snapshot {}\n", objects[1].path.display())
+        );
+        assert_eq!(cache.requested(&path), expected == Origin::Cache);
+    }
 }
 
 #[test]
