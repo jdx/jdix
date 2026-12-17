@@ -43,7 +43,11 @@ impl From<Target> for ReceiptTarget {
 }
 
 impl GroupLock {
-    /// Pour a locked library or linked pair from caller-supplied local inputs.
+    /// Pour locked libraries from caller-supplied local inputs. Independent
+    /// groups keep each keg's lib/pkgconfig directory. They require disjoint
+    /// headers and library names, at most one shared object per keg, and no
+    /// additional discovery roots. As with [Bottle::install], the caller must
+    /// check the flags in each selected module before use.
     /// The trusted index, requests and all pinned manifests are checked before
     /// requesting any archives. The same target and private parent requirements
     /// as [Bottle::install] apply. Use a canonical UTF-8 prefix.
@@ -82,17 +86,32 @@ impl GroupLock {
             .collect::<io::Result<Vec<_>>>()?;
         publish(prefix, |payload| {
             match inputs.as_slice() {
-                [single] => {
-                    let tab = single.verify(target, manifest::Role::Single)?;
-                    let keg = prepare_keg(payload, single.bottle)?;
-                    archive::extract(&payload.join("Cellar"), &keg, single.archive, tab, None)?;
-                }
-                [dep, root] => {
+                [dep, root] if !root.bottle.dependencies.is_empty() => {
                     let dep_tab = dep.verify(target, manifest::Role::Dependency)?;
                     let root_tab = root.verify(target, manifest::Role::Consumer(dep.bottle))?;
                     pair::stage_pair(payload, prefix, *dep, dep_tab, *root, root_tab)?;
                 }
-                _ => return Err(invalid("unsupported Homebrew group")),
+                leaves => {
+                    let tabs = leaves
+                        .iter()
+                        .map(|input| input.verify(target, manifest::Role::Single))
+                        .collect::<io::Result<Vec<_>>>()?;
+                    let cellar = payload.join("Cellar");
+                    let mut roots = Vec::new();
+                    for (input, tab) in leaves.iter().zip(tabs) {
+                        let keg = prepare_keg(payload, input.bottle)?;
+                        let mode = if leaves.len() == 1 {
+                            archive::Mode::Single
+                        } else {
+                            archive::Mode::Independent
+                        };
+                        archive::extract(&cellar, &keg, input.archive, tab, mode)?;
+                        roots.push(cellar.join(keg));
+                    }
+                    if roots.len() > 1 {
+                        super::discovery::check_leaves(&roots, target)?;
+                    }
+                }
             }
             let bytes = self.receipt(target, prefix, payload)?;
             write_private(&payload.join(RECEIPT), &bytes)?;

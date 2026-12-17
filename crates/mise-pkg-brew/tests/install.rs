@@ -523,6 +523,9 @@ fn retry_recovers_unreadable_payload_directories_without_following_links() {
     );
 }
 
+#[path = "install/leaves.rs"]
+mod leaves;
+
 #[path = "install/pair.rs"]
 mod pair;
 
