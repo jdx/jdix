@@ -262,7 +262,7 @@ impl<'a> Eval<'a> {
                 let deps = output.context.entry(copied.into()).or_default();
                 deps.path = true;
                 if path.is_empty() {
-                    deps.archive_copy = Some(super::context::ArchiveCopy::Root);
+                    deps.archive_copy = Some(super::context::ArchiveCopy::Root(tree));
                 } else if self.identities.records.is_some() {
                     deps.archive_copy = Some(super::context::ArchiveCopy::Subpath(literal));
                 }

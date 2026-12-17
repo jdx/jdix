@@ -10,7 +10,7 @@ pub(super) type Context = BTreeMap<Rc<str>, Dependencies>;
 #[cfg(feature = "verified-sources")]
 #[derive(Clone)]
 pub(super) enum ArchiveCopy {
-    Root,
+    Root(crate::bundle::TreeId),
     Subpath(Rc<crate::bundle::SourcePath>),
 }
 

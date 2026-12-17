@@ -124,7 +124,7 @@ impl<'a> Eval<'a> {
                 Rc::from(path),
                 Dependencies {
                     path: true,
-                    archive_copy: Some(super::context::ArchiveCopy::Root),
+                    archive_copy: Some(super::context::ArchiveCopy::Root(node.tree)),
                     ..Default::default()
                 },
             )])

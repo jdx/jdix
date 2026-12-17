@@ -1,5 +1,6 @@
 use super::{Eval, Head, Id, Thunk};
 use crate::bundle::{SourcePath, TreeId};
+use crate::eval::context::ArchiveCopy;
 use crate::eval::{Fields, Primitive};
 use crate::{Error, Result};
 use mise_pkg_store::source::{Entry, LargeSource};
@@ -66,33 +67,40 @@ impl<'a> Eval<'a> {
         let Some((root, deps)) = context.first_key_value() else {
             return Ok(None);
         };
-        if context.len() != 1 || !deps.path || deps.archive_copy.is_none() {
+        if context.len() != 1 || !deps.path {
             return Ok(None);
         }
         let Some(suffix) = text.strip_prefix(root.as_ref()) else {
             return Ok(None);
         };
-        if !suffix.is_empty() && !suffix.starts_with('/') {
-            return Ok(None);
-        }
+        let rest = match suffix.strip_prefix('/') {
+            Some(rest) => rest,
+            None if suffix.is_empty() => suffix,
+            None => return Ok(None),
+        };
         let bundle = self
             .imports
             .as_ref()
             .ok_or(Error::InvalidSourcePath)?
             .bundle;
-        if let Some(crate::eval::context::ArchiveCopy::Subpath(path)) = &deps.archive_copy
-            && bundle.archive_tree(root).is_none()
-        {
-            self.charge(512 + path.target_len())?;
-            let (tree, relative) = path.target();
-            bundle.register_directory_copy(tree, &relative, root, |bytes| {
-                self.charge(bytes + 32)
-                    .map_err(|_| ErrorKind::QuotaExceeded.into())
-            })?;
-        }
-        let Some((tree, rest)) = bundle.archive_tree(&text) else {
-            return Ok(None);
+        let target = match &deps.archive_copy {
+            None => return Ok(None),
+            Some(ArchiveCopy::Root(origin)) => bundle.copy_tree(*origin, root),
+            Some(ArchiveCopy::Subpath(path)) => {
+                self.charge(512 + path.target_len())?;
+                let (origin, relative) = path.target();
+                if let Some(tree) = bundle.copy_tree(origin, root) {
+                    Some(tree)
+                } else {
+                    bundle.register_directory_copy(origin, &relative, root, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })?;
+                    bundle.copy_tree(origin, root)
+                }
+            }
         };
+        let Some(tree) = target else { return Ok(None) };
         // Text that leaves the tree, such as a parent component, is no
         // path inside it.
         Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
