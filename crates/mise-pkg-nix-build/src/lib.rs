@@ -34,10 +34,14 @@
 //! pre-relocated inputs of the same verified graph. Return values describe
 //! local builds only.
 //!
-//! This subset excludes structured attributes, dynamic inputs, multiple
-//! outputs, fixed and content-addressed outputs, custom sandbox requests and
-//! reference constraints such as `allowedReferences`. Outputs must be a regular
-//! file or directory. The byte scans cannot discover computed runtime references.
+//! This subset excludes dynamic inputs, multiple outputs, fixed and
+//! content-addressed outputs, custom sandbox requests and the reference
+//! constraints of ordinary derivations such as `allowedReferences`. Store-path
+//! builds support structured attributes as Nix 2.36 does: the builder gets
+//! `.attrs.json` and `.attrs.sh` instead of environment variables, and
+//! `outputChecks.out` is enforced. Pre-relocated builds reject them. Outputs
+//! must be a regular file or directory. The byte scans cannot discover computed
+//! runtime references.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
@@ -79,6 +83,14 @@ pub enum BuildError {
     Output(PathBuf),
     #[error("output {output} references {reference} outside its input closure")]
     Reference { output: PathBuf, reference: String },
+    #[error("output {output} is not allowed to refer to {}", .paths.join(", "))]
+    Disallowed { output: String, paths: Vec<String> },
+    #[error("output {output} is too large at {size} bytes; the limit is {limit} bytes")]
+    TooLarge {
+        output: String,
+        size: u64,
+        limit: u64,
+    },
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
     #[error("private build I/O: {0}")]

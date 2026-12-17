@@ -101,8 +101,7 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
             fs::create_dir(&plan.directory)?;
             fs::write(plan.output_path(), "")?;
             crate::output::canonicalize(&plan.output_path(), 0)?;
-            let (nar_sha256, references) = plan.audit()?;
-            Ok(plan.finish(nar_sha256, references))
+            plan.audit()
         })
         .unwrap_err();
     assert!(matches!(error, BuildError::Invalid(s) if s.contains("55555555")));
@@ -210,9 +209,9 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
         // Each output refers to the tool, so it stays in the closure.
         fs::write(&path, format!("{name} {TOOL}/bin/sh"))?;
         crate::output::canonicalize(&path, 0)?;
-        let (nar_sha256, references) = plan.audit()?;
-        assert_eq!(references, BTreeSet::from([TOOL.to_owned()]));
-        Ok(plan.finish(nar_sha256, references))
+        let output = plan.audit()?;
+        assert_eq!(output.object.references, BTreeSet::from([TOOL.to_owned()]));
+        Ok(output)
     };
     let graph = plan(&inputs);
     let first = graph.run(&mut cache, &mut execute).unwrap();

@@ -1,5 +1,5 @@
 use super::store::{Context, Pool, StoreInputs, StoreOutput, StorePlan, check_references};
-use super::store::{check_sandbox_paths, nix32, private_dir};
+use super::store::{check_sandbox_paths, private_dir};
 use super::{Derivation, Document, STORE};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
@@ -235,9 +235,7 @@ impl BuildGraph {
             let output = if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
                 let path = plan.output_path();
                 match plan.audit() {
-                    Ok((nar_sha256, references)) if nix32(&nar_sha256) == *expected => {
-                        plan.finish(nar_sha256, references)
-                    }
+                    Ok(output) if output.object.nar_hash == *expected => output,
                     _ => return Err(BuildError::Output(path)),
                 }
             } else {
