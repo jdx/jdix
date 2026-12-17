@@ -116,6 +116,15 @@ class Updates(unittest.TestCase):
         self.assertEqual(proposed, self.rows)
         self.assertEqual(report["jobs_needed"], ["demo.x86_64-linux"])
 
+    def test_snapshot_requires_the_official_immutable_release_url(self):
+        manifest = self.new / "manifest.json"
+        document = json.loads(manifest.read_bytes())
+        document["source"]["release"] = document["source"]["release"].rsplit("/", 1)[1]
+        raw = encode(document)
+        manifest.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "invalid candidate release identity"):
+            Snapshot(self.new, digest(raw))
+
     def test_identity_changes_stay_out_of_proposal(self):
         self.new = self.root / "fork"
         self.new_sha = snapshot(self.new, self.after, 92, homepage="https://github.com/other/demo")

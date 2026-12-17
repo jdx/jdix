@@ -28,9 +28,10 @@ class Snapshot:
         )
         self.source = manifest["source"]
         self.revision = self.source["revision"]
-        name = self.source["release"].removeprefix(BASE)
+        release = self.source["release"]
+        name = release.removeprefix(BASE)
         require(
-            RELEASE.fullmatch(name) and name.endswith("." + self.revision[:12])
+            release == BASE + name and RELEASE.fullmatch(name) and name.endswith("." + self.revision[:12])
             and FLAKE_REV.fullmatch(self.revision) and FLAKE_REV.fullmatch(self.source["tree"])
             and type(self.source["evaluation"]) is int and self.source["evaluation"] > 0,
             "invalid candidate release identity",
