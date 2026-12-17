@@ -226,7 +226,8 @@ impl Registry {
     }
 
     /// Lease a verified identity before installation or use. A live lease
-    /// for a still-missing object prevents a complete plan.
+    /// for a still-missing object prevents a complete plan. If inventory
+    /// evidence exists, the lease must match its signed identity.
     pub fn lease<'a>(&'a self, object: &'a Object) -> io::Result<Lease<'a>> {
         Ok(Lease {
             registry: self,
@@ -285,7 +286,11 @@ impl Registry {
         let (name, record) = encode(kind, object)?;
         let path = directory.join(name);
         let dir = if kind == RootKind::Lease {
-            StoreLock::shared(dir)?
+            let guard = StoreLock::shared(dir)?;
+            // A concurrent inventory writer checks live leases under the
+            // exclusive side of this lock. Check the reverse order here.
+            inventory::check_identity(&directory, object)?;
+            guard
         } else {
             self.prepare_durable(object, &activity, dir)?
         };
@@ -370,7 +375,9 @@ impl Registry {
             });
             Ok(Some(object))
         })?;
+        let registry = self.store.join(DIRECTORY);
         for entry in inventory.entries {
+            inventory::check_identity(&registry, entry.object)?;
             store::verify_inventory_object(&self.store, entry.object)?;
         }
         Ok((graph, roots))

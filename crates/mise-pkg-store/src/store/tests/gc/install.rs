@@ -291,6 +291,13 @@ fn signed_inventory_and_durable_owners_reject_conflicting_edges_in_both_orders()
             );
         } else {
             drop(install().unwrap());
+            assert!(registry.lease(&other).is_err());
+            let conflicting = [Entry {
+                object: &other,
+                unreferenced_since: None,
+            }];
+            assert!(registry.plan(&inventory(&conflicting), 1, 0).is_err());
+            assert!(registry.observe(&inventory(&conflicting), 1, 0).is_err());
             assert!(registry.pin(&other).is_err());
             assert!(registry.record_installation(&other).is_err());
             assert!(
