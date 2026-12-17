@@ -95,6 +95,10 @@ pub enum BuildError {
     Output(PathBuf),
     #[error("output {output} references {reference} outside its input closure")]
     Reference { output: PathBuf, reference: String },
+    /// Like Nix, outputs of one derivation may refer to each other only
+    /// without a cycle.
+    #[error("cycle detected in the references of output {output} from output {from}")]
+    OutputCycle { output: String, from: String },
     #[error("output {output} is not allowed to refer to {}", .paths.join(", "))]
     Disallowed { output: String, paths: Vec<String> },
     #[error("output {output} is too large at {size} bytes; the limit is {limit} bytes")]

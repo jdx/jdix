@@ -1,5 +1,5 @@
 use super::fixed::{Fetcher, Fixed, is_fixed};
-use super::store::{Context, Pool, StoreInputs, StoreOutput, StorePlan, check_references};
+use super::store::{Built, Context, Pool, StoreInputs, StoreOutput, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
 use super::{Derivation, STORE};
 use crate::{BuildError, Input};
@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 /// trees as well as the recipe.
 #[derive(Debug, Default)]
 pub struct BuildCache {
-    nar_hashes: BTreeMap<PathBuf, String>,
+    /// The NAR hash of every output, by output name.
+    nar_hashes: BTreeMap<PathBuf, BTreeMap<String, String>>,
     fixed: BTreeMap<PathBuf, LocalObject>,
 }
 
@@ -33,17 +34,24 @@ enum Recipe {
 }
 
 impl Recipe {
-    fn out(&self) -> &str {
+    /// Output names and store base names. A fixed output has only `out`.
+    fn outputs(&self) -> BTreeMap<&str, &str> {
         match self {
-            Recipe::Build(drv) => &drv.outputs["out"].path,
-            Recipe::Fixed(fixed) => &fixed.out,
+            Recipe::Build(drv) => drv
+                .outputs
+                .iter()
+                .map(|(name, output)| (name.as_str(), output.path.as_str()))
+                .collect(),
+            Recipe::Fixed(fixed) => BTreeMap::from([("out", fixed.out.as_str())]),
         }
     }
 }
 
 /// A dependency-ordered Linux build. Only the selected root's uncached
-/// derivations belong in the document. Every node sees its inputs' closures
-/// read-only at their original store paths, as in Nix's sandbox.
+/// derivations belong in the document. Every node sees the closures of the
+/// input outputs it uses read-only at their original store paths, as in
+/// Nix's sandbox: a node that uses only `dev` of another one mounts that
+/// output's closure.
 pub struct BuildGraph {
     builds: PathBuf,
     pool: Pool,
@@ -56,21 +64,30 @@ struct Node {
     name: String,
     recipe: Recipe,
     edges: BTreeSet<Input>,
+    /// Outputs bound to valid objects, kept instead of the rebuilt copies.
+    kept: BTreeSet<String>,
 }
 
-fn edge(name: &str) -> Input {
+fn edge(name: &str, output: &str) -> Input {
     Input::Output {
         drv: name.into(),
-        output: "out".into(),
+        output: output.into(),
     }
 }
 
 impl BuildGraph {
     /// Validate a v4 graph and its direct edges without executing builders.
     /// `root` is the bare .drv key. Every source and external derivation output
-    /// must have exactly one binding to a verified object in `inputs`. Local
-    /// outputs cannot be shadowed by inputs. Outputs appear under `builds`, an
-    /// existing canonical private directory. No evaluator or system Nix is invoked.
+    /// must have exactly one binding to a verified object in `inputs`. Outputs
+    /// appear under `builds`, an existing canonical private directory. No
+    /// evaluator or system Nix is invoked.
+    ///
+    /// A local derivation's output can also be bound, at its own store path,
+    /// when it is already valid but another output of the derivation is
+    /// missing, like a cached `dev` whose `out` is not. As Nix does, the
+    /// derivation is built in full, the rebuilt copy of that output is
+    /// discarded, and dependents use the bound object. Otherwise inputs
+    /// cannot shadow local outputs.
     pub fn from_json(
         json: &[u8],
         root: &str,
@@ -92,7 +109,7 @@ impl BuildGraph {
             let recipe = if is_fixed(value.get()) {
                 Recipe::Fixed(Fixed::parse(&name, value.get())?)
             } else {
-                let drv: Derivation = serde_json::from_str(value.get())?;
+                let drv = Derivation::parse(&name, value.get())?;
                 drv.validate(&name)?;
                 Recipe::Build(drv)
             };
@@ -106,13 +123,30 @@ impl BuildGraph {
         check_sandbox_paths(&inputs.sandbox_paths, &pool)?;
         let leaves = &inputs.bindings;
         let mut leaf_names = BTreeMap::new();
+        let mut kept: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut kept_paths = BTreeSet::new();
+        let mut used = BTreeSet::new();
         for (input, path) in leaves {
             let name = path.strip_prefix(STORE).unwrap_or_default();
-            if matches!(input, Input::Output { drv, .. } if drvs.contains_key(drv))
+            let local = match input {
+                Input::Output { drv, output } => drvs.get_key_value(drv).map(|(key, recipe)| {
+                    let valid = matches!(recipe, Recipe::Build(_))
+                        && recipe.outputs().get(output.as_str()) == Some(&name);
+                    (key.clone(), output, valid)
+                }),
+                Input::Source(_) => None,
+            };
+            if matches!(local, Some((_, _, false)))
                 || matches!(input, Input::Source(src) if src != name)
                 || !pool.contains(name)
             {
                 return Err(Invalid(format!("invalid binding for {input:?}")));
+            }
+            if let Some((drv, output, _)) = local {
+                kept.entry(drv).or_default().insert(output.clone());
+                kept_paths.insert(name);
+                // Its own derivation uses it, which must still be reachable.
+                used.insert(input.clone());
             }
             leaf_names.insert(input, name);
         }
@@ -122,10 +156,15 @@ impl BuildGraph {
             .filter_map(|s| s.strip_prefix(STORE)?.split('/').next());
         let shared = pool.closure(sandbox_roots)?;
         let mut names = BTreeSet::new();
-        for recipe in drvs.values() {
-            let out = recipe.out();
-            if pool.contains(out) || !names.insert(out) {
-                return Err(Invalid(format!("ambiguous output {out}")));
+        for (drv, recipe) in &drvs {
+            let outputs = recipe.outputs();
+            if kept.get(drv).is_some_and(|k| k.len() == outputs.len()) {
+                return Err(Invalid(format!("every output of {drv} is already valid")));
+            }
+            for out in outputs.into_values() {
+                if (pool.contains(out) && !kept_paths.contains(out)) || !names.insert(out) {
+                    return Err(Invalid(format!("ambiguous output {out}")));
+                }
             }
         }
 
@@ -134,7 +173,6 @@ impl BuildGraph {
         let mut pending = vec![(root.to_owned(), false)];
         let mut visiting = BTreeSet::new();
         let mut complete = BTreeSet::new();
-        let mut used = BTreeSet::new();
         let mut order = Vec::new();
         while let Some((name, finish)) = pending.pop() {
             if finish {
@@ -182,11 +220,12 @@ impl BuildGraph {
                     external.push(leaf);
                     direct.insert(leaf);
                 } else if let Input::Output { drv, output } = input
-                    && let Some(child) = drvs.get(drv)
-                    && output == "out"
+                    && let Some(path) = drvs
+                        .get(drv)
+                        .and_then(|c| c.outputs().get(output.as_str()).copied())
                 {
                     pending.push((drv.clone(), false));
-                    direct.insert(child.out());
+                    direct.insert(path);
                     local = true;
                 } else {
                     return Err(Invalid(format!("missing graph input {input:?}")));
@@ -198,9 +237,8 @@ impl BuildGraph {
             // object or a declared output. Planning that node checks its
             // references against its actual closure again.
             let closure = pool.closure(external)?;
-            let out = drv.outputs["out"].path.as_str();
             check_references(drv, |name| {
-                name == out
+                drv.outputs.values().any(|o| o.path == name)
                     || direct.contains(name)
                     || closure.contains_key(name)
                     || shared.contains_key(name)
@@ -219,10 +257,12 @@ impl BuildGraph {
                 Recipe::Build(drv) => drv.inputs.required()?,
                 Recipe::Fixed(fixed) => fixed.mirrors().into_iter().collect(),
             };
+            let kept = kept.remove(&name).unwrap_or_default();
             nodes.push(Node {
                 name,
                 recipe,
                 edges,
+                kept,
             });
         }
         Ok(Self {
@@ -243,13 +283,17 @@ impl BuildGraph {
     /// directory and all input objects immutable and exclusively held
     /// throughout. Revalidate cached outputs before any consumer sees them. A
     /// failed node stops execution and successful dependencies remain available
-    /// for retry.
+    /// for retry. Returns every output of the root by name, except outputs
+    /// bound as already valid.
     ///
     /// A graph with a fixed-output node needs network access: use
     /// [Self::execute_trusted_with_fetcher]. Here, a fixed output without a
     /// receipt in `cache` fails with [BuildError::Unsupported].
-    pub fn execute_trusted(&self, cache: &mut BuildCache) -> Result<StoreOutput, BuildError> {
-        self.run(cache, None, StorePlan::execute_trusted)
+    pub fn execute_trusted(
+        &self,
+        cache: &mut BuildCache,
+    ) -> Result<BTreeMap<String, StoreOutput>, BuildError> {
+        self.run(cache, None, StorePlan::execute_built)
     }
 
     /// Like [Self::execute_trusted], realizing fixed-output nodes through
@@ -262,17 +306,17 @@ impl BuildGraph {
         &self,
         cache: &mut BuildCache,
         fetcher: &mut Fetcher<'_>,
-    ) -> Result<StoreOutput, BuildError> {
-        self.run(cache, Some(fetcher), StorePlan::execute_trusted)
+    ) -> Result<BTreeMap<String, StoreOutput>, BuildError> {
+        self.run(cache, Some(fetcher), StorePlan::execute_built)
     }
 
-    /// Like [Self::execute_trusted], but return every node's output in
+    /// Like [Self::execute_trusted], but return every node's outputs in
     /// [Self::order], each with its .drv key.
     pub(crate) fn execute_each_trusted(
         &self,
         cache: &mut BuildCache,
-    ) -> Result<Vec<(&str, StoreOutput)>, BuildError> {
-        let outputs = self.run_each(cache, None, StorePlan::execute_trusted)?;
+    ) -> Result<Vec<(&str, BTreeMap<String, StoreOutput>)>, BuildError> {
+        let outputs = self.run_each(cache, None, StorePlan::execute_built)?;
         Ok(self.order().zip(outputs).collect())
     }
 
@@ -280,8 +324,8 @@ impl BuildGraph {
         &self,
         cache: &mut BuildCache,
         fetcher: Option<&mut Fetcher<'_>>,
-        execute: impl FnMut(StorePlan) -> Result<StoreOutput, BuildError>,
-    ) -> Result<StoreOutput, BuildError> {
+        execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
+    ) -> Result<BTreeMap<String, StoreOutput>, BuildError> {
         let mut outputs = self.run_each(cache, fetcher, execute)?;
         Ok(outputs
             .pop()
@@ -292,11 +336,11 @@ impl BuildGraph {
         &self,
         cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
-        mut execute: impl FnMut(StorePlan) -> Result<StoreOutput, BuildError>,
-    ) -> Result<Vec<StoreOutput>, BuildError> {
+        mut execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
+    ) -> Result<Vec<BTreeMap<String, StoreOutput>>, BuildError> {
         let mut pool = self.pool.clone();
         let mut built = BTreeMap::new();
-        let mut outputs = Vec::with_capacity(self.nodes.len());
+        let mut results = Vec::with_capacity(self.nodes.len());
         for (index, node) in self.nodes.iter().enumerate() {
             let bindings = node
                 .edges
@@ -306,8 +350,7 @@ impl BuildGraph {
                     (key.clone(), path.clone())
                 })
                 .collect();
-            let drv = match &node.recipe {
-                Recipe::Build(drv) => drv,
+            let outputs = match &node.recipe {
                 Recipe::Fixed(fixed) => {
                     let output = fixed.realize(
                         &self.builds,
@@ -315,44 +358,55 @@ impl BuildGraph {
                         fetcher.as_deref_mut(),
                         &mut cache.fixed,
                     )?;
-                    if index + 1 < self.nodes.len() {
-                        pool.insert(output.object.clone())?;
-                        built.insert(edge(&node.name), output.object.store_path.clone());
+                    BTreeMap::from([("out".to_owned(), output)])
+                }
+                Recipe::Build(drv) => {
+                    let context = Context {
+                        builds: &self.builds,
+                        pool: &pool,
+                        sandbox_paths: &self.sandbox_paths,
+                    };
+                    // Only this recipe and its own closure affect its key, never
+                    // unrelated siblings or the input document's map ordering.
+                    let identity = serde_json::to_vec(&("graph-v2", &node.name, drv))?;
+                    let mut plan = StorePlan::prepare(drv, &identity, &context, &bindings)?;
+                    plan.keep(node.kept.clone(), &pool)?;
+                    if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
+                        Self::reuse(&plan, expected)?
+                    } else {
+                        let directory = plan.directory.clone();
+                        let result = execute(plan)?;
+                        cache.nar_hashes.insert(directory, result.nar_hashes);
+                        result.outputs
                     }
-                    outputs.push(output);
-                    continue;
                 }
-            };
-            let context = Context {
-                builds: &self.builds,
-                pool: &pool,
-                sandbox_paths: &self.sandbox_paths,
-            };
-            // Only this recipe and its own closure affect its key, never
-            // unrelated siblings or the input document's map ordering.
-            let identity = serde_json::to_vec(&("graph-v2", &node.name, drv))?;
-            let plan = StorePlan::prepare(drv, &identity, &context, &bindings)?;
-            let output = if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
-                let path = plan.output_path();
-                match plan.audit() {
-                    Ok(output) if output.object.nar_hash == *expected => output,
-                    _ => return Err(BuildError::Output(path)),
-                }
-            } else {
-                let directory = plan.directory.clone();
-                let output = execute(plan)?;
-                cache
-                    .nar_hashes
-                    .insert(directory, output.object.nar_hash.clone());
-                output
             };
             if index + 1 < self.nodes.len() {
-                pool.insert(output.object.clone())?;
-                built.insert(edge(&node.name), output.object.store_path.clone());
+                for (name, output) in &outputs {
+                    pool.insert(output.object.clone())?;
+                    built.insert(edge(&node.name, name), output.object.store_path.clone());
+                }
             }
-            outputs.push(output);
+            results.push(outputs);
         }
-        Ok(outputs)
+        Ok(results)
+    }
+
+    /// Audit a receipt's outputs again. Each must still have its NAR hash.
+    fn reuse(
+        plan: &StorePlan,
+        expected: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, StoreOutput>, BuildError> {
+        let paths = plan.output_paths();
+        let first = || BuildError::Output(paths.values().next().cloned().unwrap_or_default());
+        let audited = plan.audit().map_err(|_| first())?;
+        if let Some(name) = paths
+            .keys()
+            .find(|name| audited.nar_hashes.get(*name) != expected.get(*name))
+        {
+            return Err(BuildError::Output(paths[name].clone()));
+        }
+        Ok(audited.outputs)
     }
 }
 

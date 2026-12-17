@@ -125,7 +125,7 @@ fn plan(package: &str, drv: &str, out: &str) -> (Scratch, PathBuf, ClosurePlan) 
     let cache = setting("MISE_PKG_TEST_CACHE");
     let plan = ClosurePlan::new(
         &closure,
-        "out",
+        None,
         &Client::default(),
         &dir.join("store"),
         &dir.join("builds"),

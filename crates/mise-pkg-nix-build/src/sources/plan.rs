@@ -18,7 +18,7 @@ impl LocalFlake {
     pub fn plan<R: Read>(
         &self,
         closure: &FlakeClosure,
-        output: &str,
+        output: Option<&str>,
         client: &Client,
         store: &Path,
         builds: &Path,

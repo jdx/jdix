@@ -57,7 +57,8 @@ impl DevShellPlan {
                 "structured development shell attributes".into(),
             ));
         }
-        let out = drv.validate(name)?;
+        drv.validate(name)?;
+        let out = drv.single_out()?;
         if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
             return Err(Invalid(format!("inconsistent shell output {out}")));
         }

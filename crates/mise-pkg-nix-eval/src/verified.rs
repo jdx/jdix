@@ -143,6 +143,9 @@ pub struct FlakeClosure {
     pub attribute: String,
     /// The package's `.drv` store path.
     pub drv_path: String,
+    /// The output `nix build` selects: the package's `outputName`, `out`
+    /// when it has none, or for an app the output that holds its program.
+    pub output_name: String,
     /// Every derivation in the closure, including the package, by full
     /// `.drv` store path.
     pub derivations: BTreeMap<String, ClosureDerivation>,
@@ -366,6 +369,7 @@ pub fn resolve_installable_at_with_git(
     let closure = FlakeClosure {
         attribute: found.attribute,
         drv_path: found.drv_path,
+        output_name: found.output_name,
         derivations: found
             .derivations
             .into_iter()

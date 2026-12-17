@@ -25,6 +25,7 @@ const MAX_NARINFO: u64 = 64 * 1024 + 1;
 /// does. Planning installs the cached outputs and validates the remaining
 /// [BuildGraph]. Nothing runs until [Self::execute_trusted].
 pub struct ClosurePlan {
+    output: String,
     store_path: String,
     objects: BTreeMap<String, LocalObject>,
     local_sources: BTreeSet<String>,
@@ -42,11 +43,12 @@ pub struct CachedOutput {
     pub store_path: String,
 }
 
-/// A derivation built locally.
+/// A derivation output built locally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LocalBuild {
     /// The full `.drv` store path.
     pub drv: String,
+    pub output: String,
     pub store_path: String,
     /// See [crate::StorePlan::recipe_id].
     pub recipe_id: String,
@@ -75,7 +77,8 @@ pub struct ClosureReport {
     pub origins: BTreeMap<String, Origin>,
     /// Every derivation output installed from the cache, as planned.
     pub cached: Vec<CachedOutput>,
-    /// Every derivation built locally, dependencies first.
+    /// Every derivation output built locally, dependencies first. An output
+    /// the cache had is not listed even if its derivation was built.
     pub built: Vec<LocalBuild>,
 }
 
@@ -85,13 +88,16 @@ impl ClosurePlan {
     /// [Client::install_verbatim], which checks signatures and NAR hashes,
     /// along with its runtime closure. Inputs of a derivation whose needed outputs are
     /// all cached are never looked up. The remaining derivations form the build
-    /// graph. Their sources must be in the cache unless supplied to
+    /// graph, where each one builds all of its outputs. As in Nix, outputs the
+    /// cache has are installed even then, and the build keeps them in place
+    /// of its own copies once it has checked that both have the same store
+    /// path. Their sources must be in the cache unless supplied to
     /// [Self::with_sources]. Builds see `/bin/sh` as the shell of the package's
     /// `stdenv`, like Nix's `sandbox-paths`. The shell must be in the closure
     /// and the cache.
     ///
-    /// `output` names the package output to relocate later. A built package
-    /// has only `out`. `store` and `builds` must be existing, canonical,
+    /// `output` names the package output to relocate later, by default the
+    /// closure's [FlakeClosure::output_name]. `store` and `builds` must be existing, canonical,
     /// private directories. Dedicate `store` to verbatim objects. `fetch`
     /// gets cache keys as for [Client::install]. It must return [io::ErrorKind::NotFound] only for
     /// a key the cache definitely does not have, such as an HTTP 404. A
@@ -99,12 +105,12 @@ impl ClosurePlan {
     /// failure, a missing reference of a cached object, or a failed
     /// verification stops planning.
     ///
-    /// Uncached fixed-output derivations, sources, multiple outputs and the
-    /// other limits of [BuildGraph] fail with [BuildError::Unsupported] before
-    /// any builder runs.
+    /// Uncached fixed-output derivations, sources, content-addressed and
+    /// dynamic outputs and the other limits of [BuildGraph] fail with
+    /// [BuildError::Unsupported] before any builder runs.
     pub fn new<R: Read>(
         closure: &FlakeClosure,
-        output: &str,
+        output: Option<&str>,
         client: &Client,
         store: &Path,
         builds: &Path,
@@ -132,7 +138,7 @@ impl ClosurePlan {
     /// Keep the private store immutable through execution.
     pub fn with_sources<R: Read>(
         closure: &FlakeClosure,
-        output: &str,
+        output: Option<&str>,
         client: &Client,
         store: &Path,
         builds: &Path,
@@ -149,6 +155,7 @@ impl ClosurePlan {
         }
         private_dir(store)?;
         private_dir(builds)?;
+        let output = output.unwrap_or(&closure.output_name);
         let root = closure.drv_path.as_str();
         let derivations = Derivations::new(closure)?;
         let mut cache = Cache {
@@ -171,25 +178,27 @@ impl ClosurePlan {
             for &name in &outputs {
                 paths.push((name, derivations.output(drv, name)?));
             }
-            let mut substitutable = true;
-            for (_, path) in &paths {
-                if !cache.probe(path)? {
-                    substitutable = false;
-                    break;
+            let mut found = Vec::new();
+            for (name, path) in &paths {
+                if cache.probe(path)? {
+                    found.push((*name, *path));
                 }
+            }
+            let substitutable = found.len() == paths.len();
+            if !substitutable {
+                derivations.check_buildable(drv)?;
+            }
+            for (name, path) in found {
+                cache.install(path)?;
+                cached.push(CachedOutput {
+                    drv: drv.to_owned(),
+                    output: name.to_owned(),
+                    store_path: path.to_owned(),
+                });
             }
             if substitutable {
-                for (name, path) in paths {
-                    cache.install(path)?;
-                    cached.push(CachedOutput {
-                        drv: drv.to_owned(),
-                        output: name.to_owned(),
-                        store_path: path.to_owned(),
-                    });
-                }
                 continue;
             }
-            derivations.check_buildable(drv)?;
             for (input, names) in &derivations.edges[drv].drvs {
                 wanted
                     .entry(input.as_str())
@@ -202,6 +211,7 @@ impl ClosurePlan {
         let store_path = derivations.output(root, output)?.to_owned();
         let Some(&first) = local.first() else {
             return Ok(Self {
+                output: output.to_owned(),
                 store_path,
                 objects: cache.objects,
                 local_sources: BTreeSet::new(),
@@ -234,6 +244,17 @@ impl ClosurePlan {
                     bindings.insert(edge, derivations.output(input, name)?.to_owned());
                 }
             }
+            // Outputs of this derivation the cache already supplied, as
+            // needed outputs or in another object's closure, stay valid.
+            for (name, path) in &closure.derivations[drv].outputs {
+                if cache.objects.contains_key(path) {
+                    let edge = Input::Output {
+                        drv: base(drv).to_owned(),
+                        output: name.clone(),
+                    };
+                    bindings.insert(edge, path.clone());
+                }
+            }
             document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
         }
         let shell = derivations.shell(root)?;
@@ -250,6 +271,7 @@ impl ClosurePlan {
         let graph = BuildGraph::from_json(&json, base(root), builds, &inputs)?;
         let builds = graph.order().map(|name| format!("{STORE}{name}")).collect();
         Ok(Self {
+            output: output.to_owned(),
             store_path,
             objects: cache.objects,
             local_sources,
@@ -257,6 +279,11 @@ impl ClosurePlan {
             builds,
             graph: Some(graph),
         })
+    }
+
+    /// The package output to relocate.
+    pub fn output(&self) -> &str {
+        &self.output
     }
 
     /// The original store path of the requested package output.
@@ -282,7 +309,7 @@ impl ClosurePlan {
     }
 
     /// Build the uncached derivations with [BuildGraph::execute_trusted],
-    /// then relocate the package output and its runtime closure into
+    /// then relocate the requested package output and its runtime closure into
     /// `prefix` with [crate::StoreOutput::relocate]. `output` and `prefix`
     /// follow [mise_pkg_relocate::relocate]. The same trust requirements
     /// apply. Publish only after success.
@@ -295,17 +322,24 @@ impl ClosurePlan {
         let mut built = Vec::new();
         let closure = match &self.graph {
             Some(graph) => {
-                let nodes = graph.execute_each_trusted(cache)?;
-                for (name, node) in &nodes {
-                    built.push(LocalBuild {
-                        drv: format!("{STORE}{name}"),
-                        store_path: node.object.store_path.clone(),
-                        recipe_id: node.recipe_id.clone(),
-                        nar_hash: node.object.nar_hash.clone(),
-                    });
+                let mut nodes = graph.execute_each_trusted(cache)?;
+                for (name, outputs) in &nodes {
+                    for (output, node) in outputs {
+                        built.push(LocalBuild {
+                            drv: format!("{STORE}{name}"),
+                            output: output.clone(),
+                            store_path: node.object.store_path.clone(),
+                            recipe_id: node.recipe_id.clone(),
+                            nar_hash: node.object.nar_hash.clone(),
+                        });
+                    }
                 }
-                let (_, root) = nodes.into_iter().last().expect("a graph contains its root");
-                root.runtime_closure
+                let (_, mut root) = nodes.pop().expect("a graph contains its root");
+                match root.remove(&self.output) {
+                    Some(output) => output.runtime_closure,
+                    // Only an output the cache had is missing.
+                    None => self.runtime_closure()?,
+                }
             }
             None => self.runtime_closure()?,
         };

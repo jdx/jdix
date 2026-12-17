@@ -74,7 +74,7 @@ fn planning_uses_only_referenced_snapshot_and_filtered_sources() {
         let plan = snapshot
             .plan(
                 &closure,
-                "out",
+                None,
                 &cache.client(),
                 &dirs.store,
                 &dirs.builds,
@@ -105,7 +105,7 @@ fn generated_bytes_are_reverified_without_cache_fallback() {
     let dirs = Dirs::new();
     let plan = snapshot.plan(
         &closure,
-        "out",
+        None,
         &cache.client(),
         &dirs.store,
         &dirs.builds,
