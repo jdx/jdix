@@ -71,7 +71,7 @@ pub struct StorePlan {
 #[derive(Debug, Clone)]
 pub struct StoreOutput {
     /// The private output tree, its NAR hash and the references found in it.
-    /// The path is `<builds>/<recipe ID>/<hash>-<name>`.
+    /// The path is `<build directory>/<hash>-<name>`.
     pub object: LocalObject,
     pub recipe_id: String,
     /// The output first, then every object reachable from its references.
@@ -452,6 +452,17 @@ impl StorePlan {
         ))?);
         hash.update(identity);
         let id = hex::encode(hash.finalize());
+        // The directory also names the private trees the builder sees. Two
+        // copies of an object with the same NAR hash, such as a raw tree and
+        // the mise-pkg-store layout with relative dependency links, can look
+        // different to a builder, so each set of mounts builds on its own.
+        let mounts: Vec<_> = closure.iter().map(|(n, o)| (n, &o.path)).collect();
+        let place = Sha256::digest(serde_json::to_vec(&(
+            "mise-pkg-nix-build-mounts-v1",
+            &id,
+            mounts,
+            &sandbox_paths,
+        ))?);
 
         // Nix's order: defaults, the derivation, then forced build variables.
         let mut env: BTreeMap<String, String> = [
@@ -471,7 +482,7 @@ impl StorePlan {
         env.insert("TERM".into(), "xterm-256color".into());
 
         Ok(Self {
-            directory: context.builds.join(&id),
+            directory: context.builds.join(hex::encode(place)),
             id,
             output: out.to_owned(),
             builder: drv.builder.clone(),
@@ -485,16 +496,10 @@ impl StorePlan {
     /// SHA-256 over the executor policy, the derivation, its bindings, sandbox
     /// paths and the NAR hashes of every mounted object. It does not depend on
     /// private locations.
+    /// The build directory under `builds` is named from this ID together with
+    /// the private locations of the mounted trees.
     pub fn recipe_id(&self) -> &str {
         &self.id
-    }
-
-    /// Identifies the private trees this plan mounts. The recipe ID only
-    /// covers their NAR hashes and stays independent of locations.
-    pub(crate) fn mounts_sha256(&self) -> Result<[u8; 32], BuildError> {
-        let mounts: Vec<_> = self.closure.iter().map(|(n, o)| (n, &o.path)).collect();
-        let encoded = serde_json::to_vec(&(mounts, &self.sandbox_paths))?;
-        Ok(Sha256::digest(encoded).into())
     }
 
     /// The original output path the builder creates.

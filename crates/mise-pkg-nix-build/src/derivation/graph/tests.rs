@@ -220,21 +220,22 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
     );
     let second = graph.run(&mut cache, |_| panic!("cache miss")).unwrap();
     assert_eq!(first.recipe_id, second.recipe_id);
-    // A copy with the same NAR hash keeps the recipe ID, but the receipt
-    // records the tree the builder saw.
+    // A copy with the same NAR hash keeps the recipe ID but can look
+    // different to a builder. Every node mounts the tool, so each one builds
+    // again in its own directory, without reusing or blocking on the first.
     let copy = tmp.path().canonicalize().unwrap().join("copy");
     fs::create_dir_all(copy.join("bin")).unwrap();
     fs::write(copy.join("bin/sh"), b"not executed").unwrap();
     let mut moved = inputs.clone();
     moved.objects[0].path = copy;
-    assert!(matches!(
-        plan(&moved).run(&mut cache, |_| panic!("cache miss")),
-        Err(BuildError::Occupied(_))
-    ));
+    let elsewhere = plan(&moved).run(&mut cache, &mut execute).unwrap();
+    assert_eq!(elsewhere.recipe_id, first.recipe_id);
+    assert_ne!(elsewhere.object.path, first.object.path);
+    assert_eq!(builds.read_dir().unwrap().count(), 8);
     inputs.objects[0].nar_hash = nix32(&[1; 32]);
     let changed = plan(&inputs).run(&mut cache, execute).unwrap();
     assert_ne!(changed.recipe_id, first.recipe_id);
-    assert_eq!(calls.len(), 8);
+    assert_eq!(calls.len(), 12);
     assert_eq!(calls[0].0, "seed");
     fs::set_permissions(&calls[0].1, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&calls[0].1, "tampered").unwrap();

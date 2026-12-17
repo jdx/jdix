@@ -28,9 +28,9 @@ let output = BuildGraph::from_json(&json, root, &builds, &inputs)?
 let report = output.relocate(&prefix, &prefix)?;
 ```
 
-`builds` is an existing canonical private directory. Each build reserves `<builds>/<recipe ID>` and never reuses or deletes an existing one. The recipe ID covers the derivation, its bindings, the sandbox paths and the NAR hash of every mounted object. It does not depend on private locations.
+`builds` is an existing canonical private directory. Each build reserves a directory under `builds` and never reuses or deletes an existing one. The recipe ID covers the derivation, its bindings, the sandbox paths and the NAR hash of every mounted object. It does not depend on private locations. The directory is named from the recipe ID and the private locations of the mounted objects. Two copies of an object with the same NAR hash, such as a raw tree and the mise-pkg-store layout with relative dependency links, can look different to a builder, so each set of mounts builds in its own directory.
 
-The builder runs in new namespaces with no network. It sees:
+The builder runs in new namespaces with no network. Unlike pre-relocated builds, it always needs a new user namespace to run as uid 1000 and gid 100. `check_sandbox()` does not request one explicitly, so on a host whose setuid Bubblewrap works without user namespaces, the check can pass and a store-path build then fails with `BuildError::Failed`. It sees:
 
 - the closure of its direct inputs and sandbox paths, read-only at `/nix/store/<hash>-<name>`;
 - a writable `/nix/store`, backed by the build directory, in which it creates its output at the original path;
@@ -38,7 +38,7 @@ The builder runs in new namespaces with no network. It sees:
 - private `/proc` and `/dev`, `/etc/passwd`, `/etc/group` and `/etc/hosts` with a `nixbld` user (uid 1000, gid 100), and the host name `localhost`;
 - `HOME=/homeless-shelter`, `PATH=/path-not-set`, `NIX_STORE=/nix/store`, `NIX_BUILD_CORES=1`, `NIX_LOG_FD=2`, `TERM=xterm-256color`, the derivation's variables (including `out` at its `/nix/store` path), and `NIX_BUILD_TOP`, `TMPDIR`, `TEMPDIR`, `TMP`, `TEMP` and `PWD` set to `/build`.
 
-No host directories, host shell or system Nix are mounted. After a successful build the executor removes `/build`, checks that the builder wrote nothing else into `/nix/store`, and moves the output to `<builds>/<recipe ID>/<hash>-<name>`. Like Nix, it makes regular files read-only, executable exactly when the owner could execute them (modes 0444 and 0555). It then serializes the output as a NAR and scans it for the hash parts of the mounted closure and the output itself, as Nix does. These are the output's references. A complete `/nix/store/<hash>-<name>` reference must name a mounted object or the output exactly. Any other reference, a special file, a non-canonical file mode or a link outside the output and its closure fails the build. Links may point into the closure absolutely, or relatively with exactly enough `..` components to reach the store, as relocation accepts. The returned `StoreOutput` holds the output as a `LocalObject` with its NAR hash and references, and its runtime closure: the output first, then every object reachable from its references.
+No host directories, host shell or system Nix are mounted. After a successful build the executor removes `/build`, checks that the builder wrote nothing else into `/nix/store`, and moves the output to `<build directory>/<hash>-<name>`. Like Nix, it makes regular files read-only, executable exactly when the owner could execute them (modes 0444 and 0555). It then serializes the output as a NAR and scans it for the hash parts of the mounted closure and the output itself, as Nix does. These are the output's references. A complete `/nix/store/<hash>-<name>` reference must name a mounted object or the output exactly. Any other reference, a special file, a non-canonical file mode or a link outside the output and its closure fails the build. Links may point into the closure absolutely, or relatively with exactly enough `..` components to reach the store, as relocation accepts. The returned `StoreOutput` holds the output as a `LocalObject` with its NAR hash and references, and its runtime closure: the output first, then every object reachable from its references.
 
 `StoreOutput::relocate(output, prefix)` passes that runtime closure to `mise_pkg_relocate::relocate_trees`, with the same rules as cached installs. The first object in the report is the build output. Inputs that the output does not reference, such as the builder script, are not copied.
 
@@ -46,7 +46,7 @@ No host directories, host shell or system Nix are mounted. After a successful bu
 
 `BuildGraph::from_json` takes a trusted v4 JSON document containing the root and exactly the derivations to build locally. Use the bare `.drv` key for the root. Bind each external output and source once. Planning checks each derivation's literal store references. For a node with local inputs, references that those outputs could supply are checked once they are built. `graph.order()` lists each local derivation once, dependencies first. A node mounts the closure of its direct inputs. For a local dependency, that closure follows the references found in its output. A change on one branch leaves independent siblings reusable.
 
-Keep the build directory exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `BuildCache` between builds in that directory. The executor audits each cached output again, including its NAR hash, before reuse. A receipt also records the private trees that were mounted. Mounting another copy of an object with the same NAR hash, such as a raw tree instead of the mise-pkg-store layout, makes the directory occupied rather than reusing an output built against the other copy. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
+Keep the build directory exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `BuildCache` between builds in that directory. The executor audits each cached output again, including its NAR hash, before reuse. Receipts are keyed by build directory, so mounting another copy of an input builds again in a new directory rather than reusing an output built against the first copy. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
 
 ### Run the sandbox tests
 
@@ -64,37 +64,6 @@ Keep `TMPDIR` short. Relocation uses fixed-width paths, so the prefix must be sh
 On Linux, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pkg_nix_runtime::DerivationPlan`. Bind each source or derivation output with `StagedInput::from_relocation(edge, original_store_path, &report)`. The caller must authenticate the graph, including the mapping from a derivation and output name to the original store path. Nix's top-level JSON alone cannot establish that mapping. Use a trusted `mise_pkg_relocate::Report` containing only verified dependencies of this build. Keep those private trees immutable and available for the lifetime of the result.
 
 `execute_trusted()` on a runtime plan requires `/usr/bin/bwrap`. It runs the staged builder in new namespaces with no external network, read-only input trees, a writable private build directory, and private proc and dev mounts. No host shell or system Nix is mounted. This mode requires a self-contained builder. Missing isolation fails the build. The older `from_json` entry point still requires caller-provided isolation and uses a distinct recipe identity.
-
-## Check the sandbox
-
-Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the isolation every build uses (namespaces, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`, and remembers a success for the rest of the process. This happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: user namespaces disabled by a sysctl, Docker, another container runtime, or AppArmor's restriction on unprivileged user namespaces. Hints come from marker files and sysctls, not from the control that actually denied the setup, so every hint recommends the binary cache first. The Docker hint names the options that relax its profiles only as a trade-off. A builder that fails is still reported as `BuildError::Failed`.
-
-Call `check_sandbox()` ahead of time to skip builds on a host that can't run them. An error means no build can run here, so go straight to a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when the check was inconclusive: it found no Bubblewrap setup failure but never saw the probe run. That happens when the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, those binds were refused, the probe was killed, or it couldn't be started because of a temporary resource limit (for example, running out of file descriptors or memory). Any other failure to launch Bubblewrap, such as a missing, non-executable or corrupt binary, is an error. An unverified result is not evidence that the sandbox works.
-
-Both success results describe the host, not a particular build. The check never mounts a build's staged inputs or private build directory, so a build can still fail with `BuildError::Failed` if the host denies one of those binds. Treat a failed build as a possible reason to use the cache too:
-
-```rust
-use mise_pkg_nix_build::check_sandbox;
-
-if let Err(error) = check_sandbox() {
-    eprintln!("{error}");
-    // Install a cached output instead of building it.
-} else {
-    // Build, and fall back to the cache if the build fails.
-}
-```
-
-Docker's default seccomp and AppArmor profiles, along with its masked `/proc` paths, block the sandbox. If you accept weaker isolation between the container and its host, and user namespaces aren't disabled on the host, a container needs all three of these options:
-
-```sh
-docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
-```
-
-`--privileged` also works. Each option weakens the container's isolation from its host. To check a host by hand (an unverified check fails this test):
-
-```sh
-cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture
-```
 
 ## Check the sandbox
 

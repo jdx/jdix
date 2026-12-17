@@ -239,10 +239,8 @@ fn runtime_plans_do_not_depend_on_private_locations() {
         };
         let plan = StorePlan::from_runtime(&runtime, &root, &inputs).unwrap();
         assert_eq!(plan.store_path(), OUT);
-        assert_eq!(
-            plan.output_path(),
-            root.join(plan.recipe_id()).join(&OUT[11..])
-        );
+        let output = plan.output_path();
+        assert!(output.starts_with(&root) && output.ends_with(&OUT[11..]));
         // Planning reserves nothing.
         assert_eq!(root.read_dir().unwrap().count(), 1);
         let mut unbound = inputs.clone();

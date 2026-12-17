@@ -8,12 +8,11 @@ use std::path::{Path, PathBuf};
 
 /// In-memory receipts for successful graph nodes. Sharing this across calls
 /// permits reuse in one process. Existing directories alone are never trusted.
-/// A receipt also records which private trees were mounted. Two copies of an
-/// object with the same NAR hash, such as a raw tree and the mise-pkg-store
-/// layout with relative dependency links, can look different to a builder.
+/// Receipts are keyed by build directory, which names the mounted private
+/// trees as well as the recipe.
 #[derive(Debug, Default)]
 pub struct BuildCache {
-    receipts: BTreeMap<String, (String, [u8; 32])>,
+    nar_hashes: BTreeMap<PathBuf, String>,
 }
 
 /// A dependency-ordered Linux build. Only the selected root's uncached
@@ -207,11 +206,7 @@ impl BuildGraph {
             // unrelated siblings or the input document's map ordering.
             let identity = serde_json::to_vec(&("graph-v2", &node.name, &node.drv))?;
             let plan = StorePlan::prepare(&node.drv, &identity, &context, &bindings)?;
-            let mounts = plan.mounts_sha256()?;
-            let output = if let Some((expected, built_with)) = cache.receipts.get(&plan.id) {
-                if *built_with != mounts {
-                    return Err(BuildError::Occupied(plan.directory));
-                }
+            let output = if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
                 let path = plan.output_path();
                 match plan.audit() {
                     Ok((nar_sha256, references)) if nix32(&nar_sha256) == *expected => {
@@ -220,11 +215,11 @@ impl BuildGraph {
                     _ => return Err(BuildError::Output(path)),
                 }
             } else {
+                let directory = plan.directory.clone();
                 let output = execute(plan)?;
-                cache.receipts.insert(
-                    output.recipe_id.clone(),
-                    (output.object.nar_hash.clone(), mounts),
-                );
+                cache
+                    .nar_hashes
+                    .insert(directory, output.object.nar_hash.clone());
                 output
             };
             if index + 1 == self.nodes.len() {
