@@ -2,8 +2,10 @@
 //! before launching its shell, keeping the writable directory separate.
 
 use super::DevShellPlan;
-use crate::derivation::store::{private_dir, relocate_objects, remove_tree, store_name};
-use crate::derivation::{physical, rewrite};
+use crate::derivation::store::{
+    private_dir, references, relocate_objects, remove_tree, store_name,
+};
+use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -76,7 +78,7 @@ impl DevShellPlan {
         let mut command = Command::new(shell);
         command.env_clear().args(&plan.args).arg(&work).args(argv);
         for (key, value) in &plan.env {
-            command.env(key, rewrite(value, &names)?);
+            command.env(key, environment_value(value, &names)?);
         }
         command.env("NIX_STORE", &prefix);
         for name in ["PWD", "NIX_BUILD_TOP", "TMP", "TEMP", "TMPDIR", "TEMPDIR"] {
@@ -90,4 +92,34 @@ impl DevShellPlan {
         remove_tree(&temp.keep())?;
         Ok(output.map_err(SandboxError::Launch)?)
     }
+}
+
+// The shell environment can also contain plain text mentioning the store
+// directory. Replace only complete references, once, in the original value.
+fn environment_value(value: &str, names: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
+    let mut result = String::with_capacity(value.len());
+    let mut copied = 0;
+    for (start, name) in references(value)? {
+        result.push_str(&value[copied..start]);
+        result.push_str(
+            names
+                .get(name)
+                .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?,
+        );
+        copied = start + STORE.len() + name.len();
+    }
+    result.push_str(&value[copied..]);
+    Ok(result)
+}
+
+#[test]
+fn rewrites_only_complete_selected_references() {
+    let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+    let names = BTreeMap::from([(name, "/private/tool")]);
+    let value = format!("/nix/store/:/nix/store/x:/nix/store{STORE}{name}/bin:{STORE}{name}");
+    assert_eq!(
+        environment_value(&value, &names).unwrap(),
+        "/nix/store/:/nix/store/x:/nix/store/private/tool/bin:/private/tool"
+    );
+    assert!(environment_value(&format!("{STORE}{name}-other"), &names).is_err());
 }

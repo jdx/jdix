@@ -18,6 +18,7 @@ const SHELL: &str = r#"{
       args = [ "-c" "exit 99" ];
       nativeBuildInputs = [ tool ];
       shellHook = "exit 77";
+      storeHint = "/nix/store/";
       BIN_DIR = "${builtins.placeholder "out"}/bin";
     };
   };
@@ -83,6 +84,7 @@ set -eu
 [[ -z ${shellHook+x} && -z ${USER+x} && $IN_NIX_SHELL == pure ]]
 [[ $stdenv == "$NIX_STORE"/* && $nativeBuildInputs == "$NIX_STORE"/* ]]
 [[ $builder == @bash@/bash && -x $builder ]]
+[[ $storeHint == /nix/store/ ]]
 [[ $TMPDIR == "$PWD" && $NIX_BUILD_TOP == "$PWD" ]]
 [[ $BIN_DIR == "$out/bin" && $out == "$PWD/out" ]]
 [[ ! -r /etc/hosts && ! -e /bin/bash ]]

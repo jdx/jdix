@@ -153,8 +153,10 @@ pub(crate) fn placeholder(output: &str) -> String {
     format!("/{}", &hash["sha256:".len()..])
 }
 
-/// Every complete store reference in a derivation string.
-fn references(mut value: &str) -> Result<Vec<&str>, BuildError> {
+/// Byte offset and base name of each complete store reference. Relocating
+/// the environment must use the same boundaries as checking its inputs.
+pub(super) fn references(mut value: &str) -> Result<Vec<(usize, &str)>, BuildError> {
+    let total = value.len();
     if value.contains('\0') {
         return Err(Invalid("NUL in argument or environment".into()));
     }
@@ -165,7 +167,7 @@ fn references(mut value: &str) -> Result<Vec<&str>, BuildError> {
         // Like Nix, treat only complete store names as references. A bare
         // mention of the store directory or a scrubbed hash is plain text.
         if check_name(&rest[..len]).is_ok() {
-            found.push(&rest[..len]);
+            found.push((total - value.len() + start, &rest[..len]));
             value = &rest[len..];
         } else {
             // Resume at the store directory's final slash, which can begin
@@ -198,7 +200,10 @@ pub(super) fn check_references(
         .chain(drv.args.iter().map(String::as_str))
         .chain(attrs)
     {
-        if let Some(name) = references(value)?.into_iter().find(|name| !allowed(name)) {
+        if let Some((_, name)) = references(value)?
+            .into_iter()
+            .find(|(_, name)| !allowed(name))
+        {
             return Err(Invalid(format!("unbound {STORE}{name}")));
         }
     }
@@ -820,7 +825,7 @@ mod tests {
             references(value)
                 .unwrap()
                 .into_iter()
-                .map(str::to_owned)
+                .map(|(_, name)| name.to_owned())
                 .collect()
         }
         assert_eq!(found(&format!("/nix/store/nix/store/{name}/bin")), [name]);
