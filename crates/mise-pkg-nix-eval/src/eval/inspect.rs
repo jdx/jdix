@@ -58,7 +58,13 @@ impl<'a> Eval<'a> {
                     Head::Recipe(inner) => attrs = inner,
                     Head::Set(fields) => {
                         if let Some(outputs) = self.lookup(&fields, "outputs")? {
-                            self.inspect_outputs(outputs, depth + seen.len())?;
+                            let shadows_outputs =
+                                self.inspect_outputs(outputs, depth + seen.len())?;
+                            // Each outer derivation consumes the previous result.
+                            // A named output replaces the original list with a set.
+                            if seen.len() > 1 && shadows_outputs {
+                                return Err(Error::Type("derivation outputs list"));
+                            }
                         }
                         break;
                     }
@@ -71,20 +77,22 @@ impl<'a> Eval<'a> {
 
     // Inspecting the outer set only needs the output names. Materializing
     // a package plan still requires the planner's supported output shape.
-    fn inspect_outputs(&mut self, outputs: Id, depth: usize) -> Result<()> {
+    fn inspect_outputs(&mut self, outputs: Id, depth: usize) -> Result<bool> {
         let Head::List(names) = self.force(outputs, depth)? else {
             return Err(Error::Type("derivation outputs list"));
         };
         if names.is_empty() {
             return Err(Error::Unsupported("empty derivation outputs"));
         }
+        let mut shadows_outputs = false;
         for &name in names.iter() {
             self.charge(32)?;
-            if !matches!(self.force(name, depth)?, Head::String(_)) {
+            let Head::String(name) = self.force(name, depth)? else {
                 return Err(Error::Type("string derivation output name"));
-            }
+            };
+            shadows_outputs |= &*name == "outputs";
         }
-        Ok(())
+        Ok(shadows_outputs)
     }
 
     // A recursive container may already have a head even when one of

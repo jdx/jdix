@@ -182,3 +182,20 @@ fn path_name_builtins_keep_source_paths_opaque() {
         }
     }
 }
+
+#[test]
+fn nested_derivations_observe_outputs_replaced_by_a_named_output() {
+    let inner = r#"derivation { outputs = [ "out" "outputs" ]; }"#;
+    let simple = format!("builtins.typeOf ({inner})");
+    assert_eq!(plan(&named(&simple)).unwrap().name, "set");
+    for test in [
+        "builtins.typeOf d",
+        r#"builtins.seq d "bad""#,
+        r#"if builtins.elem d [ d ] then "bad" else "no""#,
+    ] {
+        let nested = format!("let d = derivation ({inner}); in {test}");
+        assert!(matches!(plan(&named(&nested)), Err(Error::Type(_))));
+        let failed = nested.replace("\"outputs\"", r#""outputs" (throw "later")"#);
+        assert_eq!(plan(&named(&failed)), Err(Error::Throw("later".into())));
+    }
+}
