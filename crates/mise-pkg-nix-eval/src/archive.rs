@@ -16,9 +16,11 @@ pub enum ArchiveProfile {
 pub(crate) struct Limits {
     pub(crate) large_set: bool,
     pub(crate) toml_bytes: usize,
+    pub(crate) json_bytes: usize,
     stack_bytes: usize,
     pub(crate) depth: usize,
     pub(crate) files: usize,
+    pub(crate) paths: usize,
     pub(crate) bytes: usize,
     pub(crate) module_bytes: usize,
     pub(crate) tokens: usize,
@@ -27,17 +29,19 @@ pub(crate) struct Limits {
 
 impl Limits {
     pub(crate) fn verified_closure() -> Self {
-        // Planning the locked mise development shell at bead772f costs
-        // 2.83 billion work units. Share one allowance across all inputs.
+        // Ghostty's Linux devShell at 6f8ac8af needs 1,574 files, 2,164
+        // lookups, 11,407,094 bytes and 851,612 ordinary tokens. Its Zig
+        // overlay reads a 2,245,106-byte JSON manifest. All trees share
+        // one work budget (4.19 billion units for this shell).
         Self {
             large_set: true,
-            work: 384 * eval::WORK_BUDGET,
-            // With nixpkgs 08264346, LibreOffice needs 1,375 files and
-            // KiCad needs 8,462,662 bytes and 780,042 ordinary tokens.
-            // Neither needs extra copied roots or lookup paths.
-            files: 1408,
-            bytes: 8448 * 1024,
-            tokens: 768 * 1024,
+            // Cap at usize::MAX on 32-bit targets.
+            work: eval::WORK_BUDGET.saturating_mul(512),
+            files: 2048,
+            paths: 3072,
+            bytes: 12 << 20,
+            tokens: 1 << 20,
+            json_bytes: 3 << 20,
             ..ArchiveProfile::Nixpkgs.limits()
         }
     }
@@ -74,9 +78,11 @@ impl ArchiveProfile {
             ArchiveProfile::Standard => Limits {
                 large_set: false,
                 toml_bytes: eval::DEFAULT_TOML_BYTES,
+                json_bytes: parse::MAX_SOURCE,
                 stack_bytes: 16 << 20,
                 depth: 192,
                 files: bundle::MAX_FILES,
+                paths: 2 * bundle::MAX_FILES,
                 bytes: parse::MAX_SOURCE,
                 module_bytes: parse::MAX_SOURCE,
                 tokens: parse::MAX_TOKENS,
@@ -85,9 +91,11 @@ impl ArchiveProfile {
             ArchiveProfile::Nixpkgs => Limits {
                 large_set: false,
                 toml_bytes: 512 * 1024,
+                json_bytes: parse::MAX_SOURCE,
                 stack_bytes: 64 << 20,
                 depth: 512,
                 files: 4 * bundle::MAX_FILES,
+                paths: 8 * bundle::MAX_FILES,
                 bytes: 6 * parse::MAX_SOURCE,
                 module_bytes: 2 * parse::MAX_SOURCE,
                 // The pinned nixpkgs Git closure at dd3cfca uses 547,421
@@ -128,7 +136,7 @@ mod tests {
         for (limits, tokens) in [
             (ArchiveProfile::Standard.limits(), 131_072),
             (ArchiveProfile::Nixpkgs.limits(), 589_824),
-            (Limits::verified_closure(), 786_432),
+            (Limits::verified_closure(), 1_048_576),
         ] {
             let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);
             for _ in 0..tokens / CHUNK {

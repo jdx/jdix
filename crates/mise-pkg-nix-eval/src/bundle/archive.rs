@@ -159,7 +159,7 @@ impl<'a> Bundle<'a> {
                         charged_as_text: Cell::new(false),
                     }),
                     cached: Cell::new(0),
-                    path_limit: 2 * roots,
+                    path_limit: limits.paths,
                 }),
             },
             expr,
@@ -348,7 +348,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
     for (limits, files, chunks, paths) in [
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
-        (Limits::verified_closure(), 1408, 33, 2048),
+        (Limits::verified_closure(), 2048, 48, 3072),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.
@@ -361,7 +361,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         };
         let slots = archives();
         assert_eq!(slots.path_limit, paths);
-        assert_eq!(slots.trees.len(), paths / 2);
+        assert_eq!(slots.trees.len(), files.min(1024));
         for i in 1..files {
             slots
                 .admit(TreeId(i % 2), i.to_string(), b"1", true)
@@ -401,8 +401,8 @@ fn file_capacity_does_not_allow_unbounded_directory_lookups() {
     // A directory import costs two lookup keys but only one file. Force
     // every slot with near-identical names, then try a new spelling of
     // an already admitted file. Its bytes do not grant a new lookup.
-    const FILES: usize = 1407;
-    const DIRS: usize = 2048 - FILES;
+    const FILES: usize = 2047;
+    const DIRS: usize = 3072 - FILES;
     let names = (0..FILES)
         .map(|i| format!("modules/module-{i:04}/default.nix"))
         .collect::<Vec<_>>();

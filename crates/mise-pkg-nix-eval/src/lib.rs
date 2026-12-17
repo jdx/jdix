@@ -27,7 +27,8 @@
 //! signed 64-bit integers and reject integer inputs inexact in binary64.
 //! Returning floats as plain data, embedded NULs, the reserved key
 //! `$serde_json::private::Number` and non-finite values are unsupported. Input text is
-//! limited to 1 MiB and decoded values to 64 levels including the root.
+//! limited to 1 MiB (3 MiB when planning a verified flake closure).
+//! Decoded values are limited to 64 levels including the root.
 //!
 //! `builtins.toJSON` and `__toJSON` encode nulls, booleans, integers, strings,
 //! lists and sets as compact JSON in attribute name order. A set's

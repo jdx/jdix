@@ -217,9 +217,10 @@ impl FlakeClosure {
 /// Missing or conflicting inputs and other fetch options fail without I/O.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
-/// with larger shared budgets of 1,408 files, 2,048 lookup paths, 8.25 MiB
-/// of source, 786,432 tokens and 384 times the usual work budget across
-/// all trees on one scoped worker. One imported
+/// with larger shared budgets of 2,048 files, 3,072 lookup paths, 12 MiB
+/// of source, 1,048,576 tokens and 512 times the usual work budget
+/// (capped at `usize::MAX`) across all trees on one scoped worker.
+/// Each `fromJSON` document may use up to 3 MiB. One imported
 /// module above 2 MiB may contain a flat set of static bindings, optionally
 /// behind function parameters. It has a separate allowance of 16 MiB and
 /// 2,097,152 tokens. Up to 32,768 fields, 8,192 tokens per field or header,
