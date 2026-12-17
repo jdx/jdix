@@ -1,4 +1,5 @@
 use super::{Env, Eval, Head, Kind, Primitive};
+use crate::CompatibilityTarget;
 use crate::parse::{Expr, Name};
 use crate::{Error, Result};
 
@@ -63,7 +64,7 @@ impl<'a> Eval<'a> {
     pub(super) fn select(&mut self, set: Head<'a>, name: &str, depth: usize) -> Result<Head<'a>> {
         self.try_select(&set, name, depth)?
             .ok_or_else(|| match set {
-                Head::Set(_) | Head::FlakeSelf(_) | Head::Raw(..) => {
+                Head::Set(_) | Head::Builtins | Head::FlakeSelf(_) | Head::Raw(..) => {
                     Error::Missing(name.to_owned())
                 }
                 _ => Error::Type("attribute set"),
@@ -72,7 +73,12 @@ impl<'a> Eval<'a> {
 
     // Only failure to traverse the path permits a fallback. Forcing an existing
     // field can itself fail with Missing or Type, which must propagate.
-    fn try_select(&mut self, set: &Head<'a>, name: &str, depth: usize) -> Result<Option<Head<'a>>> {
+    pub(super) fn try_select(
+        &mut self,
+        set: &Head<'a>,
+        name: &str,
+        depth: usize,
+    ) -> Result<Option<Head<'a>>> {
         self.charge(1 + name.len())?;
         match set {
             Head::Raw(tree, nar_hash) => match name {
@@ -89,10 +95,15 @@ impl<'a> Eval<'a> {
                 .map(|id| self.force(id, depth))
                 .transpose(),
             Head::Builtins => Ok(Some(Head::Primitive(match name {
-                "nixVersion" => {
-                    let Some(crate::CompatibilityTarget::Nix2_36) = self.target else {
-                        return Err(Error::Unsupported("built-in"));
-                    };
+                // Only the explicit pure target defines these queries.
+                // Other unsupported names must not trigger a fallback.
+                "currentSystem" | "currentTime"
+                    if self.target == Some(CompatibilityTarget::Nix2_36) =>
+                {
+                    return Ok(None);
+                }
+                "getEnv" if self.target == Some(CompatibilityTarget::Nix2_36) => Primitive::GetEnv,
+                "nixVersion" if self.target == Some(CompatibilityTarget::Nix2_36) => {
                     return Ok(Some(Head::String("2.36.0".into())));
                 }
                 "abort" => Primitive::Abort,

@@ -297,7 +297,11 @@ impl<'a> Eval<'a> {
                         return self.force(id, depth);
                     }
                 }
-                Head::Builtins => return self.select(set, name, depth),
+                Head::Builtins => {
+                    if let Some(value) = self.try_select(&set, name, depth)? {
+                        return Ok(value);
+                    }
+                }
                 Head::Recipe(_) => {
                     return Err(Error::Unsupported("derivation attribute selection"));
                 }

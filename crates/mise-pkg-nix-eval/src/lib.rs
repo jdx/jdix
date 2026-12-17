@@ -35,7 +35,7 @@
 //! between ASCII digits and other characters. It preserves leading zeros
 //! and omits empty components. [`builtins.compareVersions`](https://nix.dev/manual/nix/2.36/language/builtins.html#builtins-compareVersions)
 //! returns -1, 0 or 1 using Nix component order. The optional [CompatibilityTarget]
-//! only affects version queries. Unsupported built-ins still fail closed.
+//! enables version and pure environment queries. Other unsupported built-ins still fail closed.
 //! `abort` and `builtins.abort` return [Error::Abort] when demanded.
 //!
 //! `builtins.head` forces only the first element. `builtins.tail` returns the
@@ -73,7 +73,7 @@
 //! definition. A pattern alias retains the original set without filling in defaults.
 //! Only static names introduce variables in a recursive set.
 //! A `with` expression consults sets lazily after lexical lookup. Opening
-//! `builtins` as a scope only exposes supported names. For any other name
+//! `builtins` as a scope only exposes supported names. For an unsupported name
 //! the evaluator reports an unsupported built-in before probing outer sets.
 //!
 //! Set equality visits ordinary identifiers in order of first use across
@@ -209,12 +209,14 @@ pub fn evaluate(source: &str) -> Result<Value> {
     eval::run(&expr, None, &[], None)
 }
 
-/// A version reported to expressions that gate behavior on `builtins.nixVersion`.
+/// An explicit target for pure expressions that probe the evaluator.
 /// Selecting a target does not provide all of that Nix version's features.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CompatibilityTarget {
-    /// Report the version of the Nix 2.36.0 reference used in differential tests.
+    /// Report Nix 2.36.0. `builtins.getEnv` returns an empty string, and
+    /// `builtins.currentTime` and `builtins.currentSystem` are absent.
+    /// No host environment, clock or platform information is read.
     Nix2_36,
 }
 
@@ -236,7 +238,7 @@ impl CompatibilityTarget {
     }
 
     /// Evaluate plain data with an explicit language target. [evaluate] and
-    /// package planning leave `builtins.nixVersion` unsupported by default.
+    /// package planning leave these target-specific queries unsupported.
     pub fn evaluate(self, source: &str) -> Result<Value> {
         let expr = parse::parse(source)?;
         eval::run(&expr, None, &[], Some(self))

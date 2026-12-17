@@ -7,6 +7,7 @@ pub(super) enum Primitive {
     FunctionArgs,
     FromJson,
     FromToml,
+    GetEnv,
     SplitVersion,
     CompareVersions(Option<Id>),
     Abort,
@@ -63,6 +64,14 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         match op {
             Primitive::FromJson => self.decode_json(arg, depth),
+            Primitive::GetEnv => {
+                // Pure Nix still forces and type-checks the name. Never
+                // consult the process environment, even for an empty name.
+                let Head::String(_) = self.force(arg, depth)? else {
+                    return Err(Error::Type("string argument to getEnv"));
+                };
+                Ok(Head::String("".into()))
+            }
             Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
             Primitive::CompareVersions(None) => {

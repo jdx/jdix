@@ -72,6 +72,8 @@ fn fail_closed_on_unsupported_inputs_or_derivation_fields() {
         SOURCE.replace("{ self }", "{ self, dep ? {} }"),
         SOURCE.replace("name = tool", "name = self.rev or tool"),
         SOURCE.replace("name = tool", "name = builtins.getEnv or tool"),
+        SOURCE.replace("name = tool", "name = builtins.currentSystem or tool"),
+        SOURCE.replace("name = tool", "name = builtins.currentTime or tool"),
         SOURCE.replace("name = tool", "name = self.rev"),
         SOURCE.replace("name = tool", "name = builtins.readFile \"data\""),
         SOURCE.replace("name = tool", "name = tool; outputs = [ \"out\" \"dev\" ]"),
