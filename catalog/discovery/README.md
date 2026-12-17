@@ -31,7 +31,7 @@ and digest. Record acquisition time in `time` if available.
 | Directory | Saved files |
 |---|---|
 | `inputs` | `release.html`, `git-revision`, `packages.json.br`, `store-paths.xz`, `eval-<id>` and `commit.json`. Save the HTML from the immutable channel release, the metadata from its linked files, the JSON evaluation from Hydra and the JSON commit from GitHub. This ledger is required. |
-| `hydra` | `jobs/<attr>.<system>` with the exact `Location` from `/job/nixpkgs/unstable/<attr>.<system>/latest`, then `builds/<id>.json` with the corresponding build response. |
+| `hydra` | `evaluation-jobs/<attr>.<system>` with the exact `Location` from `/eval/<id>/job/<attr>.<system>` for the pinned release evaluation, then `builds/<id>.json` with the corresponding build response. |
 | `evidence` | `narinfo/<store-hash>.narinfo` with the raw cache response. |
 
 Archive the capture with independently pinned ledger digests. Store absent
@@ -56,6 +56,8 @@ attributes, one per line, and changes inventory order only.
   digest, and the manifest binds the release revision, tree and input ledgers.
 - Only complete signed cache closures yield files under `rows/`. The upstream
   signatures cover the store paths, NAR hashes, NAR sizes and references.
+  The stock native planner also requires the package's program hint to match
+  the executable the checker selects for its public tool name.
   `comparison.json` separates new tools and platforms from identical
   approvals, same-version changes and other existing-pin alternatives. It
   compares nixpkgs attributes even when their public catalog names differ,

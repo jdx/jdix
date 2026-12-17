@@ -106,7 +106,7 @@ class Replay(unittest.TestCase):
     def mark_job(self, attr, bid, root):
         job = f"{attr}.{self.system}"
         url = f"https://hydra.nixos.org/build/{bid}"
-        self.observe("hydra", f"jobs/{job}", f"https://hydra.nixos.org/job/nixpkgs/unstable/{job}/latest", url.encode())
+        self.observe("hydra", f"evaluation-jobs/{job}", f"https://hydra.nixos.org/eval/8/job/{job}", url.encode())
         self.observe("hydra", f"builds/{bid}.json", url, encode(dict(
             id=bid, job=job, system=self.system, project="nixpkgs", jobset="unstable",
             jobsetevals=[8], finished=1, buildstatus=0, nixname=attr + "-1.2",
@@ -155,10 +155,22 @@ class Replay(unittest.TestCase):
         summary = json.loads((dest / "metrics.json").read_bytes())
         self.assertEqual(summary["signed_rows"], 1)
         self.assertFalse((dest / "rows" / "new-x86_64-linux.json").exists())
-        build, _ = candidates.build_evidence(candidates.Capture(self.capture / "hydra"), "demo.x86_64-linux")
+        build, _ = candidates.build_evidence(candidates.Capture(self.capture / "hydra"), "demo.x86_64-linux", 8)
         hint = dict(attr="demo", version="1.2", name="demo-1.2", output="out", paths=[self.demo])
         with self.assertRaisesRegex(ValueError, "different_evaluation"):
             candidates.resolve(hint, self.system, build, {"revision": self.revision, "evaluation": 8}, {92})
+
+    def test_rejects_job_observation_from_other_eval(self):
+        job = "demo.x86_64-linux"
+        jobs = candidates.Capture(self.capture / "hydra")
+        build, evidence = candidates.build_evidence(jobs, job, 8)
+        self.assertEqual(build["id"], 91)
+        self.assertEqual(evidence["job_url"], f"https://hydra.nixos.org/eval/8/job/{job}")
+        with self.assertRaisesRegex(RuntimeError, "observation origin mismatch"):
+            candidates.build_evidence(jobs, job, 9)
+        jobs.records[f"evaluation-jobs/{job}"]["url"] = f"https://hydra.nixos.org/job/nixpkgs/unstable/{job}/latest"
+        with self.assertRaisesRegex(RuntimeError, "observation origin mismatch"):
+            candidates.build_evidence(jobs, job, 8)
 
     def test_approved_alias_is_matched_by_upstream_attribute(self):
         alias = dict(self.demo_row, tool="public-demo", flake=dict(self.demo_row["flake"], owner="nixos"))

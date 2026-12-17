@@ -54,9 +54,9 @@ def comparison(pin, approved, known_attrs, tool_names):
     return "new_platform" if pin["attr"] in known_attrs else "new_tool"
 
 
-def build_evidence(capture, job):
-    url = f"https://{HYDRA}/job/nixpkgs/unstable/{job}/latest"
-    target = capture.get(f"jobs/{job}", url, 16384).decode("ascii")
+def build_evidence(capture, job, evaluation):
+    url = f"https://{HYDRA}/eval/{evaluation}/job/{job}"
+    target = capture.get(f"evaluation-jobs/{job}", url, 16384).decode("ascii")
     build_url = rf"https://{re.escape(HYDRA)}/build/([1-9][0-9]{{0,10}})"
     match = re.fullmatch(build_url, target)
     require(match, "invalid build redirect")
@@ -130,7 +130,7 @@ def candidates(hints, jobs, closures, source, members, approved, tool_names):
                 priority=hint["priority"], native="untested", stage="job",
             )
             try:
-                build, evidence = build_evidence(jobs, f"{hint['attr']}.{system}")
+                build, evidence = build_evidence(jobs, f"{hint['attr']}.{system}", source["evaluation"])
                 row.update(stage="mapping", build_id=build["id"], evidence=evidence)
                 pin = resolve(hint, system, build, source, members)
                 row.update(stage="cache", resolution=pin, comparison=comparison(pin, approved, known_attrs, tool_names))

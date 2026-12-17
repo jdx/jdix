@@ -24,7 +24,7 @@ SYSTEM = "x86_64-linux"
 
 
 def record(attr):
-    pin = dict(system=SYSTEM, attr=attr, flake=dict(rev="1" * 40), store_path="root")
+    pin = dict(system=SYSTEM, tool=attr, attr=attr, flake=dict(rev="1" * 40), store_path="root")
     return dict(
         resolution=pin,
         program=attr,
@@ -234,11 +234,22 @@ class BatchTests(unittest.TestCase):
                 shard: write(shard, [row, dict(stage="pending")]),
                 "objects.json": write("objects.json", expected["closure"]),
             }
+            miller = dict(record("miller"), program="mlr")
+            yq = dict(record("yq-go"), program="yq")
+            ripgrep = dict(record("ripgrep"), program="rg")
+            for candidate in (miller, yq, ripgrep):
+                attr = candidate["resolution"]["attr"]
+                name = f"shards/{SYSTEM}/{sha(attr.encode())[:2]}.json"
+                files[name] = write(name, [dict(row, attr=attr, resolution=candidate["resolution"], program=candidate["program"])])
             manifest = write(
                 "manifest.json",
                 dict(format="mise-pkg-candidates-v1", approved=False, files=files),
             )
-            self.assertEqual(list(candidates(tree, manifest, SYSTEM)), [expected])
+            records = sorted(candidates(tree, manifest, SYSTEM), key=lambda record: record["resolution"]["attr"])
+            self.assertEqual(records, [miller, expected, yq])
+            review = dict(resolution=ripgrep["resolution"], program=ripgrep["program"])
+            with self.assertRaisesRegex(ValueError, "reviewed row does not match a complete candidate"):
+                reviewed_records(records, [review])
             self.assertEqual(list(candidates(tree, manifest, "aarch64-darwin")), [])
             write(shard, [])
             with self.assertRaises(ValueError):
