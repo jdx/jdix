@@ -400,6 +400,28 @@ let plan = saved.replay(&root, &closure, &client, &store)?;
 
 Replay checks the selected `.drv`, verifies cache signatures and rehashes installed inputs offline. The snapshot and evaluator provide the local source archives, including filtered paths. Keep objects immutable and protected from collection while using the plan. Neither operation runs setup or evaluates `shellHook`. On macOS, call `plan.run_relocated_trusted(&scratch, &argv)` to run the verified shell in a fresh private prefix.
 
+### Run a cached package at its original store paths on Linux
+
+Use `CachedProgram` for an explicit Bubblewrap invocation with the runtime closure at its original `/nix/store` paths. This preserves ELF interpreters, loader paths and links when a package requires those paths. Stage the independently selected output and relative executable with the ordered signing clients and a transport that routes each request to the corresponding cache.
+
+```rust
+let executable = Some(Path::new("bin/hello"));
+if let Some((program, receipt)) = CachedProgram::stage_recorded(
+    root, executable, &store, &[&client], |_, key| cache_get(key),
+)? {
+    let status = program.status_trusted(&["world"])?;
+    assert!(status.success());
+
+    // A later call can reauthenticate and rehash the store offline.
+    let replayed = receipt.replay(root, executable, &store, &[&client])?;
+    assert!(replayed.status_trusted(&["world"])?.success());
+}
+```
+
+For an evaluated flake app, pass `AppProgram::store_path()` and `AppProgram::relative_executable()`. An app can name the output file itself.
+
+The program gets inherited standard streams, a fresh 64 MiB scratch directory, and only its signed runtime objects mounted read-only. Bubblewrap clears the environment and isolates networking. Package and development commands close inherited descriptors above standard streams at launch. This requires Linux 5.11 or later with `close_range` permitted by the host or container policy. Keep the private verbatim store immutable through execution. Pass only trusted programs and safe streams, and impose execution limits in the caller. The receipt uses the same ordered signing clients for offline replay. Keep it private and bound its serialized size as for `SubstitutionReceipt`.
+
 ## Build a self-contained locked flake on Linux or macOS
 
 `BuildPlan::from_locked_flake` evaluates one package with the native evaluator. It reads the supplied strings in memory and never invokes Nix. The v7 lock must contain just the empty root. Pin both files independently because the lock does not authenticate the root source. The supported package has `name`, the host `system`, an approved `builder` and an optional `args` list. Each outer item becomes one argument. Strings, integers, booleans, null and nested lists are supported. For example, `[ 42 true false null [ "a" "b" ] ]` becomes `["42", "1", "", "", "a b"]`. Additional derivation attributes, external flake inputs and literal `/nix/store/` references in arguments are unsupported.

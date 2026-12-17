@@ -152,6 +152,48 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
     Ok(sandbox)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn program_command(
+    executable: &Path,
+    objects: &[mise_pkg_store::Installed],
+) -> Result<Command, BuildError> {
+    let mut sandbox = sandbox_command();
+    sandbox.args([
+        "--clearenv",
+        "--remount-ro",
+        "/proc",
+        "--dir",
+        "/nix/store",
+        "--size",
+        "67108864",
+        "--tmpfs",
+        "/tmp",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+    ]);
+    for entry in objects {
+        let meta = entry.path.symlink_metadata()?;
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(BuildError::Invalid(format!(
+                "expected a regular store object at {}",
+                entry.path.display()
+            )));
+        }
+        sandbox
+            .arg("--ro-bind")
+            .arg(&entry.path)
+            .arg(&entry.object.store_path);
+    }
+    sandbox
+        .args(["--remount-ro", "/", "--chdir", "/tmp", "--"])
+        .arg(executable);
+    Ok(sandbox)
+}
+
 impl StorePlan {
     /// Mount the closure read-only at its original store paths, over a
     /// writable private `/nix/store` that receives the output. Bubblewrap
