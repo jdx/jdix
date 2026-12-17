@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call, patch
 
-from catalog.discovery.collect import CACHE, HYDRA, Recorder, Transport, private_capture, replace_bytes
+from catalog.discovery.collect import CACHE, GITHUB, HYDRA, Recorder, Transport, private_capture, replace_bytes, update_observation
 from catalog.discovery.capture import Capture, Missing, digest
 
 
@@ -42,6 +42,45 @@ class Collector(unittest.TestCase):
             self.assertEqual(call.args, ("GET", "/eval/8/job/demo.x86_64-linux"))
             self.assertNotIn("Authorization", call.kwargs["headers"])
         response.read.assert_not_called()
+
+    @patch("catalog.discovery.collect.time.sleep")
+    @patch("catalog.discovery.collect.http.client.HTTPSConnection")
+    def test_update_transport_only_allows_public_release_endpoints(self, connect, _sleep):
+        old, new = "a" * 40, "b" * 40
+        path = f"/repos/NixOS/nixpkgs/compare/{old}...{new}"
+        origin = f"https://{GITHUB}"
+        response = connect.return_value.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.length = 2
+        response.read.return_value = b"{}"
+        transport = Transport({GITHUB: 4})
+        for invalid in (
+            path, path + "?page=1&per_page=1", path + "?page=2&per_page=1&extra=1",
+            "/repos/sample/project/issues", "/repos/sample/project/releases/tags/latest%2Fnew",
+            "/repos/sample/project/releases/tags/latest%252Fnew",
+            "/repos/sample/project/releases/tags/v1%0A",
+            "/repos/sample/project/releases/tags/%2E%2E",
+            "/repos/sample/project/releases/tags/1" + "%2B" * 171,
+        ):
+            with self.assertRaisesRegex(ValueError, "unsupported metadata URL"):
+                transport.get(origin + invalid, 128)
+        valid = [
+            path + "?page=2&per_page=1",
+            "/repos/sample/project/releases/tags/v1~rc%2B2",
+            "/repos/sample/project/releases/tags/v1-%C3%A9",
+            "/repos/sample/project/releases/tags/1" + "%2B" * 84,
+        ]
+        for endpoint in valid:
+            self.assertEqual(transport.get(origin + endpoint, 128), b"{}")
+        calls = connect.return_value.request.call_args_list
+        self.assertEqual([call.args for call in calls], [("GET", endpoint) for endpoint in valid])
+        self.assertTrue(all("Authorization" not in call.kwargs["headers"] for call in calls))
+
+    def test_tag_observation_names_do_not_collide_on_case_insensitive_filesystems(self):
+        path = "/repos/sample/project/releases/tags/"
+        names = [update_observation(path + tag, "") for tag in ("V1", "v1")]
+        self.assertEqual(names, [f"releases/sample/project/tags/{digest(tag)}.json" for tag in (b"V1", b"v1")])
+        self.assertNotEqual(names[0].casefold(), names[1].casefold())
 
     @patch("catalog.discovery.collect.time.sleep")
     @patch("catalog.discovery.collect.http.client.HTTPSConnection")

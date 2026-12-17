@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import candidates, collect, discover
+from catalog.discovery import acquire_updates, candidates, collect, discover
 from catalog.discovery.capture import digest
 from tools import native_batches
 
@@ -43,6 +43,7 @@ class Replay(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.capture = self.root / "capture"
+        self.capture.mkdir(mode=0o700)
         self.key = Ed25519PrivateKey.generate()
         self.dependency = "/nix/store/" + "0" * 32 + "-some-dep"
         self.tree = "a" * 40
@@ -182,6 +183,97 @@ class Replay(unittest.TestCase):
         with patch.object(collect.Transport, "get", side_effect=lambda url, _: assets[url]):
             collect.initialize(target, self.release)
         self.assertEqual(len(candidates.Capture(target / "inputs", required=True).records), 6)
+
+    def update_report(self, jobs, requests):
+        source, _, _, _ = collect.release_inputs(self.capture / "inputs")
+        old = "0" * 40
+        return dict(approved=False, candidate_release=source, jobs_needed=jobs,
+                    previous_manifests={old: ["0" * 64]}, evidence_needed=requests)
+
+    def run_acquisition(self, report, *, jobs_limit=1, job_offset=0, github_requests=12):
+        path = self.root / "report.json"
+        raw = encode(report)
+        path.write_bytes(raw)
+        acquire_updates.acquire(path, digest(raw), self.capture, self.root / "upstream",
+                                jobs_limit=jobs_limit, job_offset=job_offset, narinfos=0,
+                                github_requests=github_requests)
+
+    def test_acquires_update_evidence_with_a_resumable_budget(self):
+        old = "0" * 40
+        pair = f"{old}...{self.revision}"
+        ancestry = f"ancestry/{pair}.json"
+        latest = "releases/tags/tags/latest.json"
+        origin = "https://api.github.com/repos"
+        requests = {
+            ancestry: f"{origin}/NixOS/nixpkgs/compare/{pair}?page=2&per_page=1",
+            latest: f"{origin}/tags/tags/releases/latest",
+        }
+        report = self.update_report([], requests)
+
+        def response(document):
+            data = encode(document)
+            stream = io.BytesIO(data)
+            stream.status, stream.length = 200, len(data)
+            return stream
+
+        with patch.object(collect.http.client, "HTTPSConnection") as connect, patch.object(collect.time, "sleep"):
+            fetch = connect.return_value.getresponse
+            fetch.side_effect = [
+                response(dict(status="ahead", base_commit={"sha": old}, merge_base_commit={"sha": old})),
+                response(dict(tag_name="v2", draft=False, prerelease=False)),
+                response(dict(tag_name="v2", draft=False, prerelease=False, published_at="2026-01-01T00:00:00Z")),
+            ]
+            self.run_acquisition(report, github_requests=1)
+            capture = self.root / "upstream"
+            first = candidates.Capture(capture, required=True)
+            self.assertEqual(list(first.records), [ancestry])
+            self.run_acquisition(report, github_requests=1)
+            self.assertEqual(candidates.Capture(capture, required=True).ledger, first.ledger)
+            self.run_acquisition(report, github_requests=1)
+            verified = candidates.Capture(capture, required=True)
+            self.assertEqual(list(verified.records), [ancestry, latest])
+            self.run_acquisition(report, github_requests=1)
+            self.run_acquisition(self.update_report([], {}))
+            self.assertEqual(candidates.Capture(capture, required=True).ledger, verified.ledger)
+            self.assertEqual(connect.call_count, 3)
+
+    def test_acquisition_binds_job_batches_to_the_report_release(self):
+        jobs = [f"{attr}.{self.system}" for attr in ("new", "demo")]
+        report = self.update_report(jobs, {})
+        other = dict(report, candidate_release=dict(report["candidate_release"], evaluation=9))
+        with patch.object(collect.Transport, "get") as fetch:
+            with self.assertRaisesRegex(ValueError, "update report does not match release capture"):
+                self.run_acquisition(other, job_offset=1)
+            self.run_acquisition(report, job_offset=1)
+        fetch.assert_not_called()
+        self.assertFalse((self.root / "upstream").exists())
+
+    def test_job_offset_retries_a_job_that_exhausted_the_cache_budget(self):
+        demo, new = (f"{attr}.{self.system}" for attr in ("demo", "new"))
+        report = self.update_report([demo, new], {})
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.run_acquisition(report, jobs_limit=2)
+        summary = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(summary["incomplete_jobs"], [new])
+        self.assertEqual(summary["next_job_offset"], 1)
+        self.narinfo(self.new, [])
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.run_acquisition(report, job_offset=summary["next_job_offset"])
+        summary = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(summary["incomplete_jobs"], [])
+        self.assertEqual(summary["next_job_offset"], 2)
+
+    def test_acquisition_rejects_unbound_and_unexpected_requests(self):
+        old = "0" * 40
+        pair = f"{old}...{'a' * 40}"
+        ancestry = f"ancestry/{pair}.json"
+        url = f"https://api.github.com/repos/NixOS/nixpkgs/compare/{pair}?page=2&per_page=1"
+        report = self.update_report([], {ancestry: url})
+        with self.assertRaisesRegex(ValueError, "ancestry request does not match release comparison"):
+            self.run_acquisition(report)
+        report["evidence_needed"] = {"unrelated.json": "https://api.github.com/repos/example/demo/releases/latest"}
+        with self.assertRaisesRegex(ValueError, "invalid upstream evidence request"):
+            self.run_acquisition(report)
 
     def test_replays_signed_candidates_and_separates_approved_rows(self):
         self.narinfo(self.new, [self.dependency])
