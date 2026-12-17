@@ -1,13 +1,15 @@
 use super::fixed::{Fetcher, Fixed, FixedSource, is_fixed};
+use super::store::nix32;
 use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
 use super::structured::OutputChecks;
 use super::{Derivation, STORE};
 use crate::StoreOutput;
-use crate::output::nar_size;
+use crate::output::{nar_digest, nar_size};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
 use serde::Deserialize;
+use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -534,20 +536,19 @@ impl BuildGraph {
     }
 
     /// Audit a receipt's outputs again. Each must still have its NAR hash.
+    /// An output that is missing or changed is named as such. Any other
+    /// failure of the audit keeps its own error.
     fn reuse(
         plan: &StorePlan,
         expected: &BTreeMap<String, String>,
     ) -> Result<StoreOutputs, BuildError> {
-        let paths = plan.output_paths();
-        let first = || BuildError::Output(paths.values().next().cloned().unwrap_or_default());
-        let audited = plan.audit().map_err(|_| first())?;
-        if let Some(name) = paths
-            .keys()
-            .find(|name| audited.nar_hashes.get(*name) != expected.get(*name))
-        {
-            return Err(BuildError::Output(paths[name].clone()));
+        for (name, path) in plan.output_paths() {
+            let hash = nar_digest::<Sha256>(&path).map(|digest| nix32(&digest.into()));
+            if hash.ok().as_ref() != expected.get(&name) {
+                return Err(BuildError::Output(path));
+            }
         }
-        Ok(audited.outputs)
+        Ok(plan.audit()?.outputs)
     }
 }
 

@@ -179,6 +179,14 @@ fn every_output_reaches_the_builder_and_is_audited_on_its_own() {
     // A receipt is rechecked for every output.
     let again = outputs(graph.run_each(&mut cache, None, |_| panic!("cache miss")));
     assert_eq!(again[0]["lib"].object, multi["lib"].object);
+    // The changed output is named, not the first one.
+    let out = &multi["out"].object.path;
+    fs::set_permissions(out, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(out, "tampered").unwrap();
+    assert!(matches!(
+        graph.run_each(&mut cache, None, |_| panic!("cache miss")),
+        Err(BuildError::Output(path)) if path == *out
+    ));
     let dev = &multi["dev"].object.path;
     fs::set_permissions(dev, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(dev, "tampered").unwrap();
