@@ -20,6 +20,10 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod go_proxy;
+use go_proxy::GoModule;
+pub use go_proxy::PublicGoProxy;
+
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
 const MAX_FILE: u64 = 1 << 30;
@@ -42,6 +46,7 @@ fn boxed<'a, R: Read + 'a>(mut fetch: impl FnMut(&str) -> io::Result<R> + 'a) ->
 pub struct Fetcher<'a> {
     upstream: Transport<'a>,
     cache: Option<(&'a Client, Transport<'a>)>,
+    public_go_proxy: Option<&'a PublicGoProxy>,
 }
 
 impl<'a> Fetcher<'a> {
@@ -52,7 +57,14 @@ impl<'a> Fetcher<'a> {
         Self {
             upstream: boxed(upstream),
             cache: None,
+            public_go_proxy: None,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_public_go_proxy(mut self, policy: &'a PublicGoProxy) -> Self {
+        self.public_go_proxy = Some(policy);
+        self
     }
 
     /// Look up every fixed output in a binary cache before downloading it.
@@ -76,9 +88,7 @@ struct Json {
     name: String,
     #[allow(dead_code)]
     system: String,
-    #[allow(dead_code)]
     builder: String,
-    #[allow(dead_code)]
     args: Vec<String>,
     env: BTreeMap<String, String>,
     inputs: Inputs,
@@ -121,6 +131,8 @@ enum Kind {
     File { executable: bool },
     /// fetchzip: unpack a tarball and strip its lone top-level directory.
     Unpack,
+    /// Reconstruct a module's content-pinned NAR from its Go proxy ZIP.
+    GoModule(GoModule),
 }
 
 struct Recipe {
@@ -181,13 +193,17 @@ pub(crate) fn fetch_input(
     drv: &str,
     json: &str,
     declared: &str,
+    public_go_proxy: Option<&PublicGoProxy>,
 ) -> Result<Result<Download, String>, BuildError> {
     let fixed = planned_fixed(drv, json, declared)?;
     Ok(match fixed.recipe {
-        Ok(recipe) => Ok(Download {
+        Ok(recipe) if recipe.authorized(public_go_proxy) => Ok(Download {
             drv: drv.to_owned(),
             recipe,
         }),
+        Ok(_) => Err(format!(
+            "{drv}: public Go proxy fetch requires host approval"
+        )),
         Err(reason) => Err(format!("fixed-output derivation {drv}: {reason}")),
     })
 }
@@ -198,14 +214,7 @@ pub(crate) fn supplied_nar_hash(
     json: &str,
     declared: &str,
 ) -> Result<FixedHash, BuildError> {
-    let fixed = planned_fixed(drv, json, declared)?;
-    match (fixed.method, fixed.hash) {
-        (Method::Nar, Hash::Sha256(digest)) => Ok(FixedHash::Nar(digest)),
-        (Method::Nar, Hash::Sha512(digest)) => Ok(FixedHash::NarSha512(digest)),
-        (Method::Flat, _) => Err(Invalid(format!(
-            "{drv}: a supplied NAR requires a recursive output"
-        ))),
-    }
+    planned_fixed(drv, json, declared)?.recursive_pin()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -248,6 +257,13 @@ impl Download {
 }
 
 impl Recipe {
+    fn authorized(&self, public_go_proxy: Option<&PublicGoProxy>) -> bool {
+        match &self.kind {
+            Kind::GoModule(module) => public_go_proxy.is_some_and(|policy| policy.allows(module)),
+            _ => true,
+        }
+    }
+
     /// The URLs the transport may be asked for, in order, with `mirror://`
     /// URLs expanded from `mirrors`. Fetching, planning and BuildGraph's
     /// choice among siblings all use this.
@@ -385,7 +401,14 @@ impl Fixed {
         })?;
         let recipe = match &json.structured_attrs {
             Some(Attrs(attrs)) => recipe(attrs, method, hash, &inputs),
-            None => Err("unsupported fetcher without structured fetchurl attributes".into()),
+            None => {
+                let module = (method == Method::Nar)
+                    .then(|| go_proxy::recipe(&json, &inputs))
+                    .flatten();
+                module.ok_or_else(|| {
+                    "unsupported fetcher without structured fetchurl attributes".into()
+                })
+            }
         };
         Ok(Self {
             drv: drv.into(),
@@ -409,6 +432,10 @@ impl Fixed {
         let Ok(recipe) = &self.recipe else {
             return false;
         };
+        if !recipe.authorized(None) {
+            // The closure planner can explicitly prefer an authorized recipe.
+            return false;
+        }
         let list = match &recipe.mirrors {
             None => None,
             Some(name) => {
@@ -427,6 +454,18 @@ impl Fixed {
 
     fn store_path(&self) -> String {
         format!("{STORE}{}", self.out)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn recursive_pin(&self) -> Result<FixedHash, BuildError> {
+        match (self.method, self.hash) {
+            (Method::Nar, Hash::Sha256(digest)) => Ok(FixedHash::Nar(digest)),
+            (Method::Nar, Hash::Sha512(digest)) => Ok(FixedHash::NarSha512(digest)),
+            (Method::Flat, _) => Err(Invalid(format!(
+                "{}: a supplied NAR requires a recursive output",
+                self.drv
+            ))),
+        }
     }
 
     /// Reuse a receipt, or reserve a directory under `builds` and fill it
@@ -485,6 +524,12 @@ impl Fixed {
         let recipe = self.recipe.as_ref().map_err(|reason| {
             Unsupported(format!("fixed-output derivation {}: {reason}", self.drv))
         })?;
+        if !recipe.authorized(fetcher.public_go_proxy) {
+            return Err(Unsupported(format!(
+                "{}: public Go proxy fetch requires host approval",
+                self.drv
+            )));
+        }
         let mirrors = match &recipe.mirrors {
             Some(name) => mirror_list(pool, name)?,
             None => BTreeMap::new(),
@@ -682,6 +727,33 @@ impl Fixed {
                 // Check what landed on disk, not only the archive.
                 self.verify(&path)
                     .map_err(|_| BuildError::Output(path.clone()))?;
+            }
+            Kind::GoModule(module) => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    let nar = module
+                        .nar(body)
+                        .map_err(|err| self.failed(&err.to_string()))?;
+                    let store_path = self.store_path();
+                    let installed = mise_pkg_store::install_fixed_nar(
+                        directory,
+                        &store_path,
+                        self.recursive_pin()?,
+                        &nar,
+                    )
+                    .map_err(|err| self.failed(&err.to_string()))?;
+                    return Ok(LocalObject {
+                        store_path,
+                        path: installed.path,
+                        nar_hash: installed.nar_hash,
+                        references: BTreeSet::new(),
+                    });
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = (body, module);
+                    return Err(Unsupported("public Go proxy fixed outputs".into()));
+                }
             }
         }
         Ok(LocalObject {

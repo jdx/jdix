@@ -31,7 +31,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 6;
+pub const TRANSFORM_VERSION: u32 = 7;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,6 +61,7 @@ pub struct Report {
     pub elf_files_changed: usize,
     pub terminfo_files_changed: usize,
     pub macho_files_signed: usize,
+    pub archives_changed: usize,
     pub links_changed: usize,
 }
 
@@ -116,7 +117,10 @@ impl Report {
 /// little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
-/// blobs in both slices. Changed Mach-O files require ad hoc signing on macOS.
+/// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
+/// In BSD static archives only fixed-width references in the C string
+/// section of unsigned arm64 Mach-O object members can change. These
+/// members are linker inputs and are never individually signed.
 /// Inputs are limited to 256 MiB per file. Signed Mach-O images may grow
 /// to 272 MiB. Verification streams the final bytes with the same upper bound.
 /// Unrecognized binaries without store references are copied unchanged.

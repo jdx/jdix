@@ -1,3 +1,5 @@
+mod archive;
+
 use crate::{Report, invalid, paths::Paths, unsupported};
 use object::read::elf::{Dyn, FileHeader, ProgramHeader};
 use object::read::macho::{FatArch, LoadCommandVariant, MachHeader, MachOFatFile};
@@ -7,6 +9,12 @@ use std::path::Path;
 
 /// Returns true when the changed file must be signed before publication.
 pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
+    if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
+        if archive::rewrite(bytes, paths)? {
+            report.archives_changed += 1;
+        }
+        return Ok(false);
+    }
     if !paths.rewrite(bytes)? {
         return Ok(false);
     }

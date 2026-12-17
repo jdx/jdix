@@ -5,6 +5,8 @@ use super::{Error, wire};
 pub enum Forge {
     Github,
     Gitlab,
+    /// A Git tree fetched over HTTPS from GitHub, not a forge archive.
+    GithubGit,
     /// A pinned channel archive on releases.nixos.org. The corresponding
     /// download location is [super::Location::Tarball].
     NixosReleases,
@@ -18,6 +20,15 @@ impl Forge {
                 .split("%2F")
                 .flat_map(|s| s.split("%2f"))
                 .all(component),
+            Self::GithubGit => {
+                !owner.is_empty()
+                    && owner.len() <= 39
+                    && !owner.starts_with('-')
+                    && !owner.ends_with('-')
+                    && owner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }
             Self::NixosReleases => false, // Release paths have their own grammar.
         }
     }
@@ -68,6 +79,7 @@ impl Source {
             "tarball" => return super::release::source(id, attrs),
             "github" => Forge::Github,
             "gitlab" => Forge::Gitlab,
+            "git" => return super::git::source(id, attrs),
             _ => return Err(unsupported()),
         };
         // Do not discard fetcher options that can change the source tree.
