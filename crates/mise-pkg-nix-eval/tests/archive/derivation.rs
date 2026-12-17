@@ -156,3 +156,30 @@ fn output_placeholders_are_plain_strings_only_in_archive_evaluation() {
         Err(Error::Throw("forced".into()))
     );
 }
+
+#[test]
+fn discard_context_only_coerces_supported_archive_values() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+      let discard = builtins.unsafeDiscardStringContext;
+      in discard "abc" == "abc"
+        && discard { outPath = "abc"; } == "abc"
+        && __unsafeDiscardStringContext { __toString = _: "custom"; } == "custom"
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::Bool(true))
+    );
+    assert!(Nix2_36.evaluate(expr).is_err());
+    for value in ["1", "true", "null", "[]", "./.", "(derivation {})"] {
+        let e = format!("builtins.unsafeDiscardStringContext {value}");
+        assert!(
+            matches!(
+                Nix2_36.evaluate_archive(&e, &source),
+                Err(Error::Type(_) | Error::Unsupported(_))
+            ),
+            "{value}"
+        );
+    }
+}

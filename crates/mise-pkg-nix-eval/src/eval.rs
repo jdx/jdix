@@ -331,6 +331,10 @@ impl<'a> Eval<'a> {
                     Thunk::Done(Head::Primitive(Primitive::PathExists)),
                 );
                 globals.insert(
+                    "__unsafeDiscardStringContext",
+                    Thunk::Done(Head::Primitive(Primitive::DiscardStringContext)),
+                );
+                globals.insert(
                     "__unsafeGetAttrPos",
                     Thunk::Done(Head::Primitive(Primitive::UnsafeGetAttrPos(None))),
                 );

@@ -57,6 +57,8 @@ pub(super) enum Primitive {
     #[cfg(feature = "verified-sources")]
     ReadDir,
     #[cfg(feature = "verified-sources")]
+    DiscardStringContext,
+    #[cfg(feature = "verified-sources")]
     UnsafeGetAttrPos(Option<Id>),
     ReadFile,
     Throw,
@@ -185,6 +187,21 @@ impl<'a> Eval<'a> {
                 Ok(Head::String(
                     mise_pkg_store::identity::placeholder(&name).into(),
                 ))
+            }
+            #[cfg(feature = "verified-sources")]
+            Primitive::DiscardStringContext => {
+                // Archive strings currently carry no store dependencies. Use
+                // strict coercion so paths and unresolved outputs still fail.
+                let value = self.force(arg, depth)?;
+                let mut text = String::new();
+                self.stringify(
+                    value,
+                    &mut text,
+                    &mut Vec::new(),
+                    depth + 1,
+                    Coercion::StringOnly,
+                )?;
+                Ok(Head::String(text.into()))
             }
             #[cfg(feature = "verified-sources")]
             Primitive::UnsafeGetAttrPos(name) => match name {
