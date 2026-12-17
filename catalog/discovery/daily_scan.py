@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -69,19 +70,66 @@ def snapshot(capture, output, approval, sha256):
     return digest(read(output / "manifest.json", STATE_LIMIT))
 
 
-def sync_files(tree, files):
+def sync_directories(tree, files):
     directories = {tree}
     for name in files:
-        path = tree / name
-        with path.open("r+b") as stream:
-            os.fsync(stream.fileno())
-        directories.update(parent for parent in path.parents if parent.is_relative_to(tree))
+        directories.update(parent for parent in (tree / name).parents if parent.is_relative_to(tree))
     for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
         sync_directory(directory)
 
 
 def sync_snapshot(tree, files):
-    sync_files(tree, (*files, "manifest.json"))
+    paths = (*files, "manifest.json")
+    for name in paths:
+        with (tree / name).open("r+b") as stream:
+            os.fsync(stream.fileno())
+    sync_directories(tree, paths)
+
+
+def file_checksum(path):
+    checksum = sha256()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), f"expected a regular report file: {path}")
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def retain_report(output, progress, files, summary):
+    paths = {f"candidates/{name}": checksum for name, checksum in files.items()}
+    paths["candidates/manifest.json"] = summary["candidate_manifest_sha256"]
+    for path in output.glob("native-*.json"):
+        paths[path.name] = file_checksum(path)
+    identity = digest(json.dumps([paths, summary], sort_keys=True).encode())
+    retained = progress.resolve(strict=True) / f"output-{identity}"
+    summary["retained_output"] = str(retained)
+    if not retained.exists():
+        objects = progress / "report-objects"
+        objects.mkdir(mode=0o700, exist_ok=True)
+        with TemporaryDirectory(dir=progress) as temporary:
+            copy = Path(temporary) / "report"
+            copy.mkdir(mode=0o700)
+            for name, checksum in paths.items():
+                obj = objects / checksum
+                path = copy / name
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if obj.exists():
+                    require(file_checksum(obj) == checksum, f"retained report file digest mismatch: {name}")
+                    os.link(obj, path, follow_symlinks=False)
+                else:
+                    shutil.copyfile(output / name, path, follow_symlinks=False)
+                    require(file_checksum(path) == checksum, f"retained report file digest mismatch: {name}")
+                    with path.open("r+b") as stream:
+                        os.fchmod(stream.fileno(), 0o400)
+                        os.fsync(stream.fileno())
+                    os.link(path, obj, follow_symlinks=False)
+            sync_directory(objects)
+            sync_directories(copy, paths)
+            document(copy / "result.json", summary)
+            copy.rename(retained)
+    sync_directory(progress)
+    document(output / "result.json", summary)
 
 
 def write_report(output, progress, files, summary):
@@ -92,18 +140,7 @@ def write_report(output, progress, files, summary):
             sync_directory(directory)
     except PermissionError:
         # A traverse-only ancestor can permit writing the output without permitting fsync.
-        retained = progress.resolve(strict=True) / f"output-{os.urandom(16).hex()}"
-        summary["retained_output"] = str(retained)
-        with TemporaryDirectory(dir=progress) as temporary:
-            copy = Path(temporary) / "report"
-            shutil.copytree(output, copy)
-            document(copy / "result.json", summary)
-            paths = [f"candidates/{name}" for name in (*files, "manifest.json")]
-            paths.extend(path.name for path in copy.glob("*.json"))
-            sync_files(copy, paths)
-            copy.rename(retained)
-        sync_directory(progress)
-        document(output / "result.json", summary)
+        retain_report(output, progress, files, summary)
 
 
 def native_orders(tree, sha256, approval, approval_sha256, checks, receipts, output):
@@ -148,6 +185,7 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
 
     output.mkdir(mode=0o700)
     tree = output / "candidates"
+    already_complete = state["complete"]
     pending = state["pending"]
     attempted = {}
     if not state["complete"] and pending is None:
@@ -207,7 +245,10 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
                    attempted=attempted, held=len(state["held"]), complete=state["complete"],
                    pending_jobs=state["pending"]["jobs"] if state["pending"] else [],
                    retry_jobs=state["pending"]["retries"] if state["pending"] else [])
-    write_report(output, progress, files, summary)
+    if already_complete:
+        document(output / "result.json", summary)
+    else:
+        write_report(output, progress, files, summary)
     document(journal, state)
     return summary
 

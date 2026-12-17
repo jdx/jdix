@@ -152,8 +152,11 @@ batch outcomes before generating the report and syncs the output before
 advancing the checkpoint. If an output ancestor denies the read access
 needed for syncing, the scan retains a complete copy in an `output-*`
 directory beside its checkpoint and reports its path in `retained_output`.
-A stop before an outcome is recorded can repeat the bounded request. An
-exhausted request budget keeps the job pending without consuming its retry.
+Retained reports share unchanged files, and identical reruns reuse the
+same retained directory. Regenerating reports for a completed sweep does
+not create a retained copy. A stop before an outcome is recorded can
+repeat the bounded request. An exhausted request budget keeps the job
+pending without consuming its retry.
 A completed sweep makes no further collection requests. For a whole-release
 sweep, omit `--shard`.
 

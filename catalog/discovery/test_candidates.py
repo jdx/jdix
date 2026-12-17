@@ -322,20 +322,39 @@ class Replay(unittest.TestCase):
         ancestor.mkdir(mode=0o300)
         self.addCleanup(ancestor.chmod, 0o700)
         sync = daily_scan.sync_directory
+        document = daily_scan.document
 
         def denied(path):
             if path == ancestor:
                 raise PermissionError("ancestor is traverse-only")
             sync(path)
 
-        self.narinfo(self.new, [])
+        def interrupted(path, value):
+            if path.name == "state.json" and value["complete"]:
+                raise OSError("checkpoint commit interrupted")
+            document(path, value)
+
+        outcomes = [{"new.aarch64-darwin": "http_404"}, {"new.x86_64-linux": "http_404"}]
         with patch.object(daily_scan, "sync_directory", side_effect=denied), patch.object(
-            daily_scan, "collect", return_value={"new.aarch64-darwin": "http_404"},
-        ):
+            daily_scan, "collect", side_effect=outcomes,
+        ) as collect_batch:
+            first = self.advance_daily("traverse-only/first", jobs=1)
+            with patch.object(daily_scan, "document", side_effect=interrupted):
+                with self.assertRaisesRegex(OSError, "checkpoint commit interrupted"):
+                    self.advance_daily("traverse-only/interrupted")
+            saved = candidates.decode((ancestor / "interrupted" / "result.json").read_bytes())
             result = self.advance_daily("traverse-only/report")
+            completed = self.advance_daily("traverse-only/completed")
+        self.assertEqual(collect_batch.call_count, 2)
         self.assertTrue(result["complete"])
+        self.assertEqual(saved, result)
+        self.assertNotIn("retained_output", completed)
         public = ancestor / "report"
         retained = Path(result["retained_output"])
+        earlier = Path(first["retained_output"])
+        self.assertNotEqual(retained, earlier)
+        self.assertTrue((retained / "candidates/inventory.json").samefile(earlier / "candidates/inventory.json"))
+        self.assertEqual(set(retained.parent.glob("output-*")), {earlier, retained})
         self.assertEqual(retained.parent, self.root / "daily-progress")
         files = {path.relative_to(public): path.read_bytes() for path in public.rglob("*") if path.is_file()}
         retained_files = {path.relative_to(retained): path.read_bytes() for path in retained.rglob("*") if path.is_file()}
