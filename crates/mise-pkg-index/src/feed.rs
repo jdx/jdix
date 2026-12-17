@@ -2,6 +2,13 @@
 //! The caller supplies the trusted key, clock and durable per-feed checkpoint.
 //! Bound downloads before buffering them. A channel pointer is untrusted.
 
+// The on-disk client requires directory sync after atomic replacement.
+// The in-memory verifier remains available to hosts with other state stores.
+#[cfg(unix)]
+mod client;
+#[cfg(unix)]
+pub use client::{Client, ClientError};
+
 use super::{Manifest, digest, valid_digest};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -59,6 +66,13 @@ impl Checkpoint {
         }
         let p: Pointer = serde_json::from_slice(bytes).map_err(|_| Error::Checkpoint)?;
         Self::new(p.sequence, p.snapshot_sha256)
+    }
+
+    fn check_floor(&self, old: &Self) -> Result<(), Error> {
+        if self.sequence < old.sequence || (self.sequence == old.sequence && self != old) {
+            return Err(Error::Rollback);
+        }
+        Ok(())
     }
 
     pub fn sequence(&self) -> u64 {
@@ -168,10 +182,8 @@ impl Snapshot {
             return Err(Error::Expired);
         }
         let checkpoint = Checkpoint::new(doc.sequence, digest(bytes))?;
-        if let Some(old) = previous
-            && (doc.sequence < old.sequence || (doc.sequence == old.sequence && &checkpoint != old))
-        {
-            return Err(Error::Rollback);
+        if let Some(old) = previous {
+            checkpoint.check_floor(old)?;
         }
         Ok(Self {
             key: *key,
