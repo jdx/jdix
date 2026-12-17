@@ -25,7 +25,11 @@ let module = helpers.file("module.nix")?;
 
 Each full archive must match its node's `narHash`, including files outside the selected `dir`. Reads stay inside that directory and reject symlinks. `flake_nix()` returns the selected UTF-8 entrypoint for flakes and `None` for source-only inputs. Limit downloads separately. The graph accepts at most 64 MiB of NARs, 100,000 entries and 8 MiB of indexed paths in total.
 
-The caller still authenticates the root source and checks declarations. Use `mise_pkg_nix_eval::locked_inputs::reconcile` with the root text and `sources.lock()` for the root check. Child declarations remain unchecked. This API does not evaluate inputs or enable external inputs in the build planners.
+### Check declarations before evaluation
+
+Call `sources.check_declarations(&root, root_sha256)?` to authenticate the separate root bundle and check every flake's declarations against the original lock edges, including unused children and exact follows paths. Obtain `root_sha256` independently using `LockedFlakeBundle::digest` on trusted sources. This step parses the entrypoints without evaluating outputs or resolving imports.
+
+The root and all selected directories together must fit 128 files and 1 MiB of UTF-8 text. Paths use the evaluator's relative path syntax and a 512-byte limit. Checks reject symlinks in the selected trees and any `flake = false` input. Unlike Nix, a selected `dir` bounds the entire input view, even if a parent file has the same archive pin. Existing build planners still require self-contained flakes.
 
 ## Build a self-contained locked flake on Linux
 

@@ -177,3 +177,6 @@ fn limits_apply_before_hashing_and_across_repeated_bindings() {
     let result = FlakeSources::verify(&lock, digest(&lock), &inputs(&nar));
     assert!(matches!(result, Err(BuildError::Invalid(s)) if s.contains("64 MiB")));
 }
+
+#[path = "sources/declarations.rs"]
+mod declarations;

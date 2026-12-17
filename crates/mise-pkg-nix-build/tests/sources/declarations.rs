@@ -1,0 +1,187 @@
+use super::digest;
+use super::fixture::{directory, file, from_entries, symlink};
+use mise_pkg_nix_build::{BuildError, FlakeSources, LockedFlakeBundle};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+type Files = BTreeMap<String, String>;
+
+const ROOT: &str = r#"{
+    inputs.lib.url = "github:team/lib?dir=sub";
+    inputs.alias.follows = "lib";
+    outputs = args: throw "must stay lazy";
+}"#;
+const CHILD: &[u8] = b"{ outputs = { self }: { read = import ./read.nix; }; }";
+const READ: &[u8] = br#"prefix: prefix + "-" + (import ./name.nix)"#;
+const PIN: &str = "sha256-+oS3d0C5+nrMqsZgvhS5R5cMIroRT+Sr/rfiX7kZQCs=";
+
+fn root() -> Files {
+    BTreeMap::from([
+        ("flake.nix".into(), ROOT.into()),
+        ("name.nix".into(), r#""root""#.into()),
+    ])
+}
+
+fn library() -> Vec<(&'static [u8], Vec<u8>)> {
+    vec![
+        (b"flake.nix", file(CHILD)),
+        (b"name.nix", file(br#""library""#)),
+        (b"read.nix", file(READ)),
+    ]
+}
+
+fn archive(entries: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+    from_entries(&[
+        (b"name.nix", file(br#""outside""#)),
+        (b"sub", directory(entries)),
+    ])
+}
+
+fn lock(pin: &str) -> Value {
+    json!({"version":7,"root":"top","nodes":{
+        "top":{"inputs":{"lib":"child", "alias":["lib"]}},
+        "child":{
+            "original":{"type":"github","owner":"team","repo":"lib","dir":"sub"},
+            "locked":{"type":"github","owner":"team","repo":"lib","dir":"sub",
+                "rev":"a".repeat(40), "narHash":pin}
+        }
+    }})
+}
+
+fn bind<'a>(lock: &'a str, nar: &'a [u8]) -> FlakeSources<'a> {
+    let archives = BTreeMap::from([("child".into(), nar)]);
+    FlakeSources::verify(lock, digest(lock), &archives).unwrap()
+}
+
+#[test]
+fn preflight_checks_the_entire_root_bundle_without_forcing_outputs() {
+    // A symlink beside sub/ is outside the selected view despite the common prefix.
+    let nar = from_entries(&[
+        (b"name.nix", file(br#""outside""#)),
+        (b"sub", directory(&library())),
+        (b"submarine", symlink(b"sub")),
+    ]);
+    let lock = lock("sha256-Kf4LWyozeQUXfPNW3TVV24S3zyz7xhLhwt0Z61U/biY=").to_string();
+    let sources = bind(&lock, &nar);
+    let mut root = root();
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    sources.check_declarations(&root, pin).unwrap();
+    root.insert("name.nix".into(), "changed".into());
+    let err = sources.check_declarations(&root, pin).unwrap_err();
+    assert!(err.to_string().contains("digest mismatch"));
+}
+
+#[test]
+fn rejects_unrepresentable_members_even_if_an_input_never_imports_them() {
+    let mut link = library();
+    link[1].1 = symlink(b"read.nix");
+    let mut binary = library();
+    binary.push((b"unused", file(&[0xff])));
+    let mut invalid = library();
+    invalid.insert(0, (b"bad name", file(b"")));
+    let root = root();
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    for (entries, hash, reason) in [
+        (
+            link,
+            "sha256-qFDdjlZJt4A6YuM5wzGuvQafJe97i7X7ciHtGywLf+w=",
+            "symlink",
+        ),
+        (
+            binary,
+            "sha256-F3mFOq+haUlqHwT0LZiNm3PHETdHAfPVW+ZomAdkCTI=",
+            "UTF-8",
+        ),
+        (
+            invalid,
+            "sha256-3ZcJwb2E9RLKB+kX+Yp+TiJp7PYYu+PKVQEe9sssqiA=",
+            "source path",
+        ),
+    ] {
+        let nar = archive(&entries);
+        let lock = lock(hash).to_string();
+        let result = bind(&lock, &nar).check_declarations(&root, pin);
+        assert!(matches!(result, Err(BuildError::Invalid(s)) if s.contains(reason)));
+    }
+}
+
+#[test]
+fn file_and_text_limits_are_shared_by_the_root_and_selected_trees() {
+    let entries = library();
+    let nar = archive(&entries);
+    let lock = lock(PIN).to_string();
+    let sources = bind(&lock, &nar);
+    let check = |files: &Files| {
+        sources.check_declarations(files, LockedFlakeBundle::digest(files).unwrap())
+    };
+    let mut files = root();
+    let used = files.values().map(String::len).sum::<usize>()
+        + CHILD.len()
+        + READ.len()
+        + br#""library""#.len();
+    files.insert("padding".into(), " ".repeat((1 << 20) - used));
+    check(&files).unwrap();
+    files.get_mut("padding").unwrap().push(' ');
+    assert!(check(&files).unwrap_err().to_string().contains("limits"));
+    let mut files = root();
+    for i in files.len()..(128 - entries.len()) {
+        files.insert(format!("unused-{i}"), String::new());
+    }
+    check(&files).unwrap();
+    files.insert("excess".into(), String::new());
+    assert!(check(&files).unwrap_err().to_string().contains("limits"));
+}
+
+#[test]
+fn rejects_mismatched_root_declarations_and_non_flake_inputs() {
+    let nar = archive(&library());
+    let mut lock = lock(PIN);
+    let raw = lock.to_string();
+    let mut root = root();
+    root.insert("flake.nix".into(), ROOT.replace("team/lib", "team/other"));
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    assert!(bind(&raw, &nar).check_declarations(&root, pin).is_err());
+    lock["nodes"]["child"]["flake"] = json!(false);
+    root.insert(
+        "flake.nix".into(),
+        ROOT.replace("inputs.lib.url", "inputs.lib.flake = false; inputs.lib.url"),
+    );
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    let raw = lock.to_string();
+    let result = bind(&raw, &nar).check_declarations(&root, pin);
+    assert!(matches!(result, Err(BuildError::Unsupported(s)) if s.contains("non-flake")));
+}
+
+#[test]
+fn checks_unused_children_and_original_follows_paths() {
+    let mut parent = library();
+    parent[0].1 = file(br#"{ inputs.leaf.url = "github:team/leaf"; inputs.also.follows = "leaf"; outputs = args: throw "never"; }"#);
+    let child = archive(&parent);
+    let leaf = from_entries(&library());
+    let archives = BTreeMap::from([
+        ("child".into(), child.as_slice()),
+        ("last".into(), leaf.as_slice()),
+    ]);
+    let root = root();
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    let mut lock = lock("sha256-nFaMH6X53hNucZn3YVlWCx0ZUedEkGUA7haxAEx7Ahs=");
+    lock["nodes"]["last"] = json!({
+        "original":{"type":"github","owner":"team","repo":"leaf"},
+        "locked":{"type":"github","owner":"team","repo":"leaf","rev":"b".repeat(40),
+            "narHash":"sha256-wmxSoom1yTIDMuz8S9g0E1/bXAsB7oFX7pfVS+BmOmk="}
+    });
+    lock["nodes"]["child"]["inputs"] = json!({"leaf":"last","also":["lib","leaf"]});
+    let check = |lock: &Value| {
+        let raw = lock.to_string();
+        let sources = FlakeSources::verify(&raw, digest(&raw), &archives).unwrap();
+        sources.check_declarations(&root, pin)
+    };
+    check(&lock).unwrap();
+    // Both edges still resolve to the same label, but only one spelling is declared.
+    lock["nodes"]["child"]["inputs"]["also"] = json!(["alias", "leaf"]);
+    assert!(check(&lock).is_err());
+    lock["nodes"]["child"]["inputs"]["also"] = json!(["lib", "leaf"]);
+    lock["nodes"]["last"]["locked"]["repo"] = json!("other");
+    lock["nodes"]["last"]["original"]["repo"] = json!("other");
+    assert!(check(&lock).is_err());
+}
