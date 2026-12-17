@@ -2,7 +2,7 @@ use super::wire::{Input, Lock};
 use super::{Error, Forge, Graph, Source, resolve_lock, wire};
 use crate::bundle::Origin;
 use crate::parse::{self, Binding, Expr, Param, ParseState};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolve a v7 lock and check its root inputs against a literal flake in memory.
 ///
@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 /// or `gitlab:OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
 /// and an optional boolean `flake`. Every lock pin must match its original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
-/// owners, refs, overrides, implicit inputs and registry lookups are unsupported.
+/// owners, refs, implicit inputs and registry lookups are unsupported.
+/// A direct flake may override an immediate dependency with
+/// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
+/// [super::reconcile_all] also checks the replaced declaration in the child.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -29,7 +32,14 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     let urls = direct_urls(&raw, &graph)?;
     let expr = parse::parse_file(source, Some(Origin::root()), &ParseState::new())
         .map_err(Error::Flake)?;
-    check_inputs(&expr, &raw, &urls, &raw.nodes[&raw.root].inputs, &[])?;
+    check_inputs(
+        &expr,
+        &raw,
+        &urls,
+        &raw.nodes[&raw.root].inputs,
+        &[],
+        &BTreeSet::new(),
+    )?;
     Ok(graph)
 }
 
@@ -39,7 +49,9 @@ pub(super) fn check_inputs(
     urls: &BTreeMap<&str, String>,
     edges: &BTreeMap<String, Input>,
     prefix: &[&str],
-) -> Result<(), Error> {
+    overridden: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
+    let mut children = BTreeMap::new();
     let empty = BTreeMap::new();
     let inputs = declared_inputs(expr, edges)?.unwrap_or(&empty);
     for name in inputs.keys() {
@@ -53,23 +65,59 @@ pub(super) fn check_inputs(
         let declaration = fields(value(binding)?)?;
         let matches = match edge {
             Input::Direct(id) => {
-                direct_matches(declaration, &urls[id.as_str()], raw.nodes[id].flake)?
+                let flake = raw.nodes[id].flake;
+                if let Some(binding) = declaration.get("inputs") {
+                    let overrides = fields(value(binding)?)?;
+                    if !flake || overrides.is_empty() {
+                        return Err(mismatch());
+                    }
+                    for (dep, binding) in overrides {
+                        let Some(Input::Follows(path)) = raw.nodes[id].inputs.get(dep) else {
+                            return Err(mismatch());
+                        };
+                        if !follows(fields(value(binding)?)?, prefix, path)? {
+                            return Err(mismatch());
+                        }
+                    }
+                    children.insert(id.clone(), overrides.keys().cloned().collect());
+                }
+                direct_matches(declaration, &urls[id.as_str()], flake)?
             }
-            Input::Follows(path) => {
-                declaration.len() == 1
-                    && declaration.contains_key("follows")
-                    && prefix
-                        .iter()
-                        .copied()
-                        .chain(literal(declaration, "follows")?.split('/'))
-                        .eq(path.iter().map(String::as_str))
-            }
+            // The parent already checked this exact edge. Its replacement
+            // has a pin, but the child's original URL does not.
+            Input::Follows(_) if overridden.contains(name) => replaced_url(declaration)?,
+            Input::Follows(path) => follows(declaration, prefix, path)?,
         };
         if !matches {
             return Err(mismatch());
         }
     }
-    Ok(())
+    Ok(children)
+}
+
+fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
+    Ok(declaration.len() == 1
+        && declaration.contains_key("follows")
+        && prefix
+            .iter()
+            .copied()
+            .chain(literal(declaration, "follows")?.split('/'))
+            .eq(path.iter().map(String::as_str)))
+}
+
+// Only replace a plain forge URL. Do not silently discard other options,
+// nested overrides or a second follows declaration.
+fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
+    if declaration.len() != 1 {
+        return Ok(false);
+    }
+    let url = literal(declaration, "url")?;
+    let Some(("github" | "gitlab", repo)) = url.split_once(':') else {
+        return Ok(false);
+    };
+    Ok(repo.split_once('/').is_some_and(|(owner, name)| {
+        super::source::component(owner) && super::source::component(name)
+    }))
 }
 
 fn declared_inputs<'a>(
@@ -98,9 +146,9 @@ fn direct_matches(declaration: &Fields, url: &str, flake: bool) -> Result<bool, 
     }
     if declaration
         .keys()
-        .any(|k| !matches!(k.as_str(), "url" | "flake"))
+        .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
     {
-        return Err(unsupported("input override or non-URL declaration"));
+        return Err(unsupported("unsupported direct input option"));
     }
     let declared_flake = match declaration.get("flake").map(value).transpose()? {
         None => true,

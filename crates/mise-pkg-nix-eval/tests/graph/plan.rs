@@ -260,3 +260,57 @@ fn demanding_a_deep_input_chain_hits_the_evaluation_depth_limit() {
         Err(Error::Limit)
     );
 }
+
+#[test]
+fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
+    let mut lock = lock();
+    lock["nodes"]["node_1"]["inputs"]["consumer"] = json!("node_3");
+    lock["nodes"]["node_3"] = node("consumer");
+    lock["nodes"]["node_3"]["inputs"]["dep"] = json!(["helpers", "copy"]);
+    let lock = lock.to_string();
+    let graph = resolve(&lock).unwrap();
+    let app = root(&APP.replace(
+        "value = inputs.direct.value;",
+        &recipe("inputs.helpers.value"),
+    ));
+    let helpers = HELPERS.replace(
+        "outputs = { self, shared, copy }: { inherit (copy) value; };",
+        r#"inputs.consumer.url = "github:sample/consumer";
+           inputs.consumer.inputs.dep.follows = "copy";
+           outputs = { self, shared, copy, consumer }: { inherit (consumer) value; };"#,
+    );
+    let consumer = r#"{
+        inputs.dep.url = "github:sample/original";
+        outputs = { self, dep }: { inherit (dep) value; };
+    }"#;
+    let check = |parent: &str, child: &str| {
+        let mut inputs = trees(&graph);
+        inputs.get_mut("node_1").unwrap().files = root(parent);
+        inputs.insert(
+            "node_3".into(),
+            FlakeInput {
+                source: graph.nodes["node_3"].source.as_ref().unwrap(),
+                files: root(child),
+            },
+        );
+        plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default")
+    };
+    assert_eq!(check(&helpers, consumer).unwrap().args, ["ok"]);
+    for parent in [
+        helpers.replace("dep.follows = \"copy\"", "dep.follows = \"shared\""),
+        helpers.replace("dep.follows", "extra.follows"),
+        helpers.replace("dep.follows", "dep.url"),
+        helpers.replace("dep.follows", "shared.follows"),
+        helpers.replace("inputs.consumer.inputs.dep.follows = \"copy\";", ""),
+    ] {
+        assert!(matches!(check(&parent, consumer), Err(Error::Inputs(_))));
+    }
+    for child in [
+        consumer.replace("github:sample/original", "path:/outside"),
+        consumer.replace("dep.url", "dep.follows"),
+        consumer.replace("outputs =", "inputs.dep.flake = false; outputs ="),
+        consumer.replace("\"github:sample/original\"", "(throw \"computed\")"),
+    ] {
+        assert!(matches!(check(&helpers, &child), Err(Error::Inputs(_))));
+    }
+}

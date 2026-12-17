@@ -99,7 +99,7 @@ impl Source {
     }
 }
 
-fn component(part: &str) -> bool {
+pub(super) fn component(part: &str) -> bool {
     !matches!(part, "" | "." | "..")
         && part
             .bytes()
