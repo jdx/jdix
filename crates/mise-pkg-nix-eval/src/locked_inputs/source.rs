@@ -11,6 +11,7 @@ pub enum Forge {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub forge: Forge,
+    /// GitLab subgroup separators stay percent-encoded as supplied by the lock.
     pub owner: String,
     pub repo: String,
     pub rev: String,
@@ -57,7 +58,14 @@ impl Source {
         let rev = text("rev")?;
         let nar_hash = text("narHash")?;
         let dir = attrs.get("dir").map(|_| text("dir")).transpose()?;
-        if !component(owner)
+        let valid_owner = match forge {
+            Forge::Github => component(owner),
+            Forge::Gitlab => owner
+                .split("%2F")
+                .flat_map(|s| s.split("%2f"))
+                .all(component),
+        };
+        if !valid_owner
             || !component(repo)
             || rev.len() != 40
             || !rev

@@ -156,6 +156,28 @@ fn only_locked_fields_define_the_source() {
 }
 
 #[test]
+fn only_gitlab_owners_accept_encoded_subgroup_separators() {
+    let mut node = pinned(json!({}));
+    let owner = "team%2Fsub%2fproject";
+    node["locked"]["owner"] = json!(owner);
+    assert_eq!(one(node.clone()), Err(Error::InvalidSource("x".into())));
+    node["locked"]["type"] = json!("gitlab");
+    let graph = one(node.clone()).unwrap();
+    assert_eq!(graph.nodes["x"].source.as_ref().unwrap().owner, owner);
+    for bad in ["%2Fteam", "team%2F", "a%2F%2Fb", "a%2F..", "a%252Fb", "a/b"] {
+        node["locked"]["owner"] = json!(bad);
+        assert_eq!(
+            one(node.clone()),
+            Err(Error::InvalidSource("x".into())),
+            "{bad}"
+        );
+    }
+    node["locked"]["owner"] = json!("team");
+    node["locked"]["repo"] = json!(owner);
+    assert_eq!(one(node), Err(Error::InvalidSource("x".into())));
+}
+
+#[test]
 fn rejects_unimplemented_fetchers_options_and_malformed_pins() {
     let relative = json!({
         "parent": [], "locked": {"type":"path","path":"./child","narHash":NAR_HASH},
