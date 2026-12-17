@@ -1,0 +1,541 @@
+//! Convert a downloaded source tarball into the NAR that Nix hashes for a
+//! locked `github`, `gitlab` or `tarball` input. Extraction happens in memory.
+//! No host path is created, read or followed.
+
+use super::{MAX_PATH, VerifiedSource, invalid};
+use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
+use flate2::read::MultiGzDecoder;
+use lzma_rust2::XzReader;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry as Slot;
+use std::io::{self, Read, Write};
+
+/// Per-archive budgets. Both are capped at the store's own limits: 256 MiB
+/// of NAR bytes and 100,000 entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TarballLimits {
+    /// Maximum size of the resulting uncompressed NAR.
+    pub nar_bytes: usize,
+    /// Maximum number of nodes in the stripped tree, including its root.
+    pub entries: usize,
+}
+
+impl Default for TarballLimits {
+    /// The single-source limits of [VerifiedSource::verify]: 64 MiB and
+    /// 100,000 entries.
+    fn default() -> Self {
+        Self {
+            nar_bytes: super::MAX_NAR,
+            entries: nar::MAX_NODES,
+        }
+    }
+}
+
+/// A canonical NAR that matched its pinned `narHash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarballNar {
+    /// The complete, uncompressed archive. Pass it to [VerifiedSource::verify].
+    pub nar: Vec<u8>,
+    /// Nodes in the archive, including the root directory.
+    pub entries: usize,
+}
+
+/// Unpack a gzip, xz or uncompressed tar archive and serialize it as a NAR
+/// the way Nix's tarball fetchers do. Return it only if its SHA-256 matches
+/// the caller-pinned SRI `nar_hash`.
+///
+/// As in current Nix, a lone top-level directory becomes the root. Otherwise,
+/// including for a lone file, the archive root itself is kept. Directories
+/// are sorted by raw name bytes. The owner-executable bit
+/// is the only mode kept. Symlinks stay symlinks with their exact target and
+/// are never followed. A hard link becomes a copy of an earlier regular file
+/// in the same archive. PAX global headers are ignored. GNU long-name and PAX
+/// records are limited to 64 KiB each. File contents, names and link targets
+/// are charged to the NAR budget as they are read.
+///
+/// Absolute paths, `..`, duplicate non-directory entries, entries below a
+/// file or symlink, hard links to anything else and device, FIFO or sparse
+/// entries are rejected. Unknown compression formats fail with
+/// [io::ErrorKind::Unsupported]. Bound the compressed transfer separately.
+pub fn nar_from_tarball(
+    archive: &[u8],
+    nar_hash: &str,
+    limits: TarballLimits,
+) -> io::Result<TarballNar> {
+    let limits = TarballLimits {
+        nar_bytes: limits.nar_bytes.min(super::LargeSource::MAX_NAR),
+        entries: limits.entries.min(nar::MAX_NODES),
+    };
+    let decoded = Bounded {
+        inner: decompress(archive)?,
+        // Content is charged against the NAR budget. Headers, extension
+        // records and padding take at most a few blocks per entry.
+        remaining: limits
+            .nar_bytes
+            .saturating_add(limits.entries.saturating_mul(4 << 10))
+            .saturating_add(64 << 10),
+    };
+    let mut tree = Tree {
+        // Counted separately if it becomes the result's root.
+        root: BTreeMap::new(),
+        entries: 0,
+        content: 0,
+        top: None,
+        limits,
+    };
+    let mut tar = tar::Archive::new(decoded);
+    // Raw iteration keeps the tar crate from buffering GNU long names and
+    // PAX records of any size. Read them here with a cap instead.
+    let mut pending = Extensions::default();
+    for entry in tar.entries()?.raw(true) {
+        let mut entry = entry?;
+        if !pending.absorb(&mut entry)? {
+            tree.add(entry, std::mem::take(&mut pending))?;
+        }
+    }
+    if !pending.is_empty() {
+        return Err(invalid("source archive ends after an extension record"));
+    }
+    drop(tar);
+    let mut entries = tree.entries;
+    let mut top = std::mem::take(&mut tree.root);
+    let root = match top.pop_first() {
+        Some((_, Node::Directory(root))) if top.is_empty() => root,
+        first => {
+            if let Some((name, node)) = first {
+                top.insert(name, node);
+            }
+            // The archive root is an additional node.
+            entries += 1;
+            if entries > limits.entries {
+                return Err(invalid("source archive exceeds entry limit"));
+            }
+            top
+        }
+    };
+    let mut out = Limited {
+        bytes: Vec::new(),
+        max: limits.nar_bytes,
+    };
+    write_string(&mut out, MAGIC)?;
+    encode(&mut out, &Node::Directory(root))?;
+    let nar = out.bytes;
+    // Authenticate the exact bytes and re-check them with the shared decoder.
+    VerifiedSource::verify_bounded(&nar, nar_hash, limits.nar_bytes, nar.len())?;
+    Ok(TarballNar { nar, entries })
+}
+
+const XZ_MEMORY_KIB: u32 = 96 << 10;
+
+fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
+    Ok(match archive {
+        [0x1f, 0x8b, ..] => Box::new(MultiGzDecoder::new(archive)),
+        // Check each block's dictionary before allocating it. 96 MiB covers
+        // the 64 MiB dictionary of `xz -9`.
+        [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => {
+            Box::new(XzReader::new_mem_limit(archive, true, XZ_MEMORY_KIB))
+        }
+        _ if plain_tar(archive) => Box::new(archive),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported source archive format",
+            ));
+        }
+    })
+}
+
+// Accept POSIX and GNU headers, checksum-valid V7 headers and an archive
+// that starts with its zero-filled end blocks. The parser validates the rest.
+fn plain_tar(archive: &[u8]) -> bool {
+    let Some(block) = archive.get(..512) else {
+        return false;
+    };
+    if block.iter().all(|b| *b == 0) || &block[257..262] == b"ustar" {
+        return true;
+    }
+    let sum: u32 = block
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if (148..156).contains(&i) {
+                32
+            } else {
+                u32::from(*b)
+            }
+        })
+        .sum();
+    tar::Header::from_byte_slice(block).cksum().ok() == Some(sum)
+}
+
+/// GNU long names and links need at most a path and a NUL. PAX records also
+/// carry keys and other attributes.
+const MAX_EXTENSION: u64 = 64 << 10;
+
+// Extension records that describe the next real entry.
+#[derive(Default)]
+struct Extensions {
+    path: Option<Vec<u8>>,
+    link: Option<Vec<u8>>,
+    pax: Option<Vec<u8>>,
+}
+
+impl Extensions {
+    fn is_empty(&self) -> bool {
+        self.path.is_none() && self.link.is_none() && self.pax.is_none()
+    }
+
+    // Consume an extension record, or return false for a real entry.
+    fn absorb<R: Read>(&mut self, entry: &mut tar::Entry<'_, R>) -> io::Result<bool> {
+        let kind = entry.header().entry_type();
+        let slot = if kind.is_gnu_longname() {
+            &mut self.path
+        } else if kind.is_gnu_longlink() {
+            &mut self.link
+        } else if kind.is_pax_local_extensions() {
+            &mut self.pax
+        } else if kind.is_pax_global_extensions() {
+            // Like libarchive and the tar crate, ignore global attributes.
+            if !self.is_empty() {
+                return Err(invalid("misplaced source archive extension record"));
+            }
+            return Ok(true);
+        } else {
+            return Ok(false);
+        };
+        if slot.is_some() {
+            return Err(invalid("repeated source archive extension record"));
+        }
+        if entry.size() > MAX_EXTENSION {
+            return Err(invalid("oversized source archive extension record"));
+        }
+        let mut bytes = Vec::new();
+        entry.take(MAX_EXTENSION).read_to_end(&mut bytes)?;
+        *slot = Some(bytes);
+        Ok(true)
+    }
+
+    fn pax(&self, key: &[u8]) -> io::Result<Option<&[u8]>> {
+        let Some(pax) = &self.pax else {
+            return Ok(None);
+        };
+        // Each record is "<length> <key>=<value>\n", where the decimal length
+        // counts the whole record. Values may themselves contain newlines.
+        let bad = || invalid("invalid source archive PAX record");
+        let mut rest = pax.as_slice();
+        let mut found = None;
+        while !rest.is_empty() {
+            let space = rest
+                .iter()
+                .take(8)
+                .position(|b| *b == b' ')
+                .filter(|i| *i > 0 && rest[..*i].iter().all(u8::is_ascii_digit))
+                .ok_or_else(bad)?;
+            let len: usize = std::str::from_utf8(&rest[..space])
+                .ok()
+                .and_then(|digits| digits.parse().ok())
+                .filter(|len| *len > space + 1 && *len <= rest.len())
+                .ok_or_else(bad)?;
+            let record = rest[space + 1..len].strip_suffix(b"\n").ok_or_else(bad)?;
+            let eq = record.iter().position(|b| *b == b'=').ok_or_else(bad)?;
+            if &record[..eq] == key {
+                found = Some(&record[eq + 1..]);
+            }
+            rest = &rest[len..];
+        }
+        Ok(found)
+    }
+
+    // GNU names end with a NUL. PAX values take precedence over the header.
+    fn name<'a>(gnu: &'a Option<Vec<u8>>, pax: Option<&'a [u8]>) -> Option<&'a [u8]> {
+        gnu.as_deref()
+            .map(|name| name.strip_suffix(&[0]).unwrap_or(name))
+            .or(pax)
+    }
+}
+
+// Retained contents, names and link targets, checked while reading. The
+// encoded NAR has its own check with a different reason.
+fn content_limit() -> io::Error {
+    invalid("source archive content exceeds size limit")
+}
+
+// Fail, rather than truncate, once the decompressed stream exceeds its bound.
+struct Bounded<R> {
+    inner: R,
+    remaining: usize,
+}
+
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return match self.inner.read(&mut [0])? {
+                0 => Ok(0),
+                _ => Err(invalid("decompressed source archive exceeds limit")),
+            };
+        }
+        let len = buf.len().min(self.remaining);
+        let read = self.inner.read(&mut buf[..len])?;
+        self.remaining -= read;
+        Ok(read)
+    }
+}
+
+struct Limited {
+    bytes: Vec<u8>,
+    max: usize,
+}
+
+impl Write for Limited {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.bytes.len() + buf.len() > self.max {
+            return Err(invalid("source NAR exceeds size limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+enum Node {
+    Directory(BTreeMap<Vec<u8>, Node>),
+    Regular { executable: bool, contents: Vec<u8> },
+    Symlink(Vec<u8>),
+}
+
+struct Tree {
+    root: BTreeMap<Vec<u8>, Node>,
+    entries: usize,
+    content: usize,
+    // The first top-level name's length until a second one charges it.
+    top: Option<usize>,
+    limits: TarballLimits,
+}
+
+impl Tree {
+    fn add<R: Read>(&mut self, mut entry: tar::Entry<'_, R>, ext: Extensions) -> io::Result<()> {
+        let kind = entry.header().entry_type();
+        // Raw iteration reads data by the header size. Reject a PAX size
+        // that would describe a different layout.
+        if let Some(size) = ext.pax(b"size")?
+            && std::str::from_utf8(size).ok().and_then(|s| s.parse().ok()) != Some(entry.size())
+        {
+            return Err(invalid("unsupported source archive PAX size"));
+        }
+        let header_path = entry.header().path_bytes();
+        let path = Extensions::name(&ext.path, ext.pax(b"path")?)
+            .unwrap_or(&header_path)
+            .to_vec();
+        let header_link = entry.header().link_name_bytes();
+        let link = Extensions::name(&ext.link, ext.pax(b"linkpath")?)
+            .or(header_link.as_deref())
+            .map(<[u8]>::to_vec);
+        let parts = components(&path)?;
+        // Old-style archives mark a directory with a trailing slash on a
+        // regular-file type flag.
+        let legacy_directory = kind == tar::EntryType::Regular && path.ends_with(b"/");
+        if legacy_directory && entry.size() != 0 {
+            return Err(invalid("source archive directory has contents"));
+        }
+        let node = match kind {
+            tar::EntryType::Directory => Node::Directory(BTreeMap::new()),
+            _ if legacy_directory => Node::Directory(BTreeMap::new()),
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                let executable = entry.header().mode()? & 0o100 != 0;
+                let size = usize::try_from(entry.size()).map_err(|_| content_limit())?;
+                self.charge(size)?;
+                let mut contents = Vec::with_capacity(size);
+                entry.read_to_end(&mut contents)?;
+                if contents.len() != size {
+                    return Err(invalid("truncated source archive file"));
+                }
+                Node::Regular {
+                    executable,
+                    contents,
+                }
+            }
+            tar::EntryType::Symlink => {
+                let target = link.ok_or_else(|| invalid("missing source archive link target"))?;
+                if target.is_empty() || target.len() > MAX_PATH || target.contains(&0) {
+                    return Err(invalid("invalid source archive link target"));
+                }
+                self.charge(target.len())?;
+                Node::Symlink(target)
+            }
+            tar::EntryType::Link => {
+                let target = link.ok_or_else(|| invalid("missing source archive link target"))?;
+                let target = components(&target)?;
+                let len = match self.lookup(&target) {
+                    Some(Node::Regular { contents, .. }) => contents.len(),
+                    _ => return Err(invalid("hard link outside the source archive")),
+                };
+                // Charge the copy before allocating it.
+                self.charge(len)?;
+                match self.lookup(&target) {
+                    Some(Node::Regular {
+                        executable,
+                        contents,
+                    }) => Node::Regular {
+                        executable: *executable,
+                        contents: contents.clone(),
+                    },
+                    _ => return Err(invalid("hard link outside the source archive")),
+                }
+            }
+            _ => return Err(invalid("unsupported source archive entry type")),
+        };
+        self.insert(&parts, node)
+    }
+
+    fn charge(&mut self, len: usize) -> io::Result<()> {
+        self.content = self
+            .content
+            .checked_add(len)
+            .filter(|total| *total <= self.limits.nar_bytes)
+            .ok_or_else(content_limit)?;
+        Ok(())
+    }
+
+    fn lookup(&self, parts: &[&[u8]]) -> Option<&Node> {
+        let (name, parents) = parts.split_last()?;
+        let mut dir = &self.root;
+        for part in parents {
+            match dir.get(*part)? {
+                Node::Directory(children) => dir = children,
+                _ => return None,
+            }
+        }
+        dir.get(*name)
+    }
+
+    fn insert(&mut self, parts: &[&[u8]], node: Node) -> io::Result<()> {
+        let Some((name, parents)) = parts.split_last() else {
+            // The archive's own "./" entry.
+            return match node {
+                Node::Directory(_) => Ok(()),
+                _ => Err(invalid("invalid source archive path")),
+            };
+        };
+        // The top-level directory is stripped, so allow one extra level.
+        if parts.len() > MAX_DEPTH + 1 {
+            return Err(invalid("source archive exceeds depth limit"));
+        }
+        let limits = self.limits;
+        let entries = &mut self.entries;
+        let content = &mut self.content;
+        let top = &mut self.top;
+        // Each new node retains its name. Charge it with the contents. A lone
+        // top-level directory is stripped with its name, so a top-level name
+        // is only charged once a second top-level entry keeps the root.
+        let mut count = |name: &[u8], depth: usize| {
+            *entries += 1;
+            if *entries > limits.entries {
+                return Err(invalid("source archive exceeds entry limit"));
+            }
+            let charge = match (depth, *top) {
+                (0, None) => {
+                    *top = Some(name.len());
+                    0
+                }
+                (0, Some(first)) => {
+                    *top = Some(0);
+                    first + name.len()
+                }
+                _ => name.len(),
+            };
+            *content = content
+                .checked_add(charge)
+                .filter(|total| *total <= limits.nar_bytes)
+                .ok_or_else(content_limit)?;
+            Ok(())
+        };
+        let mut dir = &mut self.root;
+        for (depth, part) in parents.iter().enumerate() {
+            let child = match dir.entry(part.to_vec()) {
+                Slot::Vacant(slot) => {
+                    count(part, depth)?;
+                    slot.insert(Node::Directory(BTreeMap::new()))
+                }
+                Slot::Occupied(slot) => slot.into_mut(),
+            };
+            match child {
+                Node::Directory(children) => dir = children,
+                _ => return Err(invalid("source archive path below a non-directory")),
+            }
+        }
+        match dir.entry(name.to_vec()) {
+            Slot::Vacant(slot) => {
+                count(name, parents.len())?;
+                slot.insert(node);
+                Ok(())
+            }
+            Slot::Occupied(slot) => match (slot.get(), node) {
+                (Node::Directory(_), Node::Directory(_)) => Ok(()),
+                _ => Err(invalid("duplicate source archive entry")),
+            },
+        }
+    }
+}
+
+// Split a raw archive path. Leading "./" and repeated or trailing slashes are
+// inert. Absolute paths and parent references are rejected.
+fn components(path: &[u8]) -> io::Result<Vec<&[u8]>> {
+    if path.first() == Some(&b'/') || path.len() > MAX_PATH {
+        return Err(invalid("invalid source archive path"));
+    }
+    let mut parts = Vec::new();
+    for part in path.split(|b| *b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => return Err(invalid("source archive path traversal")),
+            _ if part.len() > 255 || part.contains(&0) => {
+                return Err(invalid("invalid source archive path"));
+            }
+            _ => parts.push(part),
+        }
+    }
+    Ok(parts)
+}
+
+fn encode(out: &mut Limited, node: &Node) -> io::Result<()> {
+    write_string(out, b"(")?;
+    write_string(out, b"type")?;
+    match node {
+        Node::Directory(children) => {
+            write_string(out, b"directory")?;
+            for (name, child) in children {
+                write_string(out, b"entry")?;
+                write_string(out, b"(")?;
+                write_string(out, b"name")?;
+                write_string(out, name)?;
+                write_string(out, b"node")?;
+                encode(out, child)?;
+                write_string(out, b")")?;
+            }
+        }
+        Node::Regular {
+            executable,
+            contents,
+        } => {
+            write_string(out, b"regular")?;
+            if *executable {
+                write_string(out, b"executable")?;
+                write_string(out, b"")?;
+            }
+            write_string(out, b"contents")?;
+            write_string(out, contents)?;
+        }
+        Node::Symlink(target) => {
+            write_string(out, b"symlink")?;
+            write_string(out, b"target")?;
+            write_string(out, target)?;
+        }
+    }
+    write_string(out, b")")
+}
+
+#[cfg(test)]
+mod tests;

@@ -1333,6 +1333,8 @@ dependencies = [
 name = "mise-pkg-nix-build"
 version = "0.0.2"
 dependencies = [
+ "base64",
+ "flate2",
  "hex",
  "memchr",
  "mise-pkg-nix-eval",
@@ -1342,6 +1344,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror",
 ]
@@ -1389,9 +1392,12 @@ version = "0.0.2"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "flate2",
+ "lzma-rust2",
  "proptest",
  "rustix",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror",
  "zstd",
