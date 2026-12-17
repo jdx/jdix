@@ -127,3 +127,44 @@ fn local_sources_cannot_satisfy_signed_runtime_references() {
     assert!(cache.requested(&path));
     assert!(!dirs.store.join(base(&path)).exists());
 }
+
+#[test]
+fn staging_needs_known_inputs_but_never_builds_the_shell_itself() {
+    let mut cache = FakeCache::new();
+    populate(
+        &mut cache,
+        b"not executed",
+        &[BUSYBOX, TOOL, STDENV, BUILDER, SRC],
+    );
+    let dirs = Dirs::new();
+    let stage = |shell: &FlakeClosure| {
+        dev_shell_inputs(
+            shell,
+            &cache.client(),
+            &dirs.store,
+            &BTreeMap::new(),
+            |key| cache.fetch(key),
+        )
+    };
+    let mut shell = closure();
+    for name in [ROOT_DRV, STDENV_DRV] {
+        let drv = &mut shell.derivations.get_mut(name).unwrap().json;
+        let attrs = drv["env"].take();
+        drv["env"] = json!({"out": attrs["out"]});
+        drv["structuredAttrs"] = attrs;
+    }
+    assert_eq!(stage(&shell).unwrap().len(), 5);
+    let mut fixed = closure();
+    fixed.derivations.get_mut(ROOT_DRV).unwrap().json["outputs"]["out"] =
+        json!({"hash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "method":"flat"});
+    assert_eq!(stage(&fixed).unwrap().len(), 5);
+    assert!(!cache.requested(OUT));
+
+    cache.requests.borrow_mut().clear();
+    shell.derivations.get_mut(ROOT_DRV).unwrap().json["inputs"]["drvs"][base(TOOL_DRV)]["dynamicOutputs"] =
+        json!({"out":{}});
+    assert!(
+        matches!(stage(&shell), Err(BuildError::Unsupported(msg)) if msg.contains("dynamic outputs") && !msg.contains("cache"))
+    );
+    assert!(cache.requests.borrow().is_empty());
+}

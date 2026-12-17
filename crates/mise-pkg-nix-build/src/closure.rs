@@ -465,7 +465,10 @@ impl<'a> Derivations<'a> {
                 "no /bin/sh for the sandbox: {root} names no stdenv with a shell in its closure"
             ))
         };
-        let env = |drv: &str| self.closure.derivations[drv].json.get("env");
+        let env = |drv: &str| {
+            let json = &self.closure.derivations[drv].json;
+            json.get("structuredAttrs").or_else(|| json.get("env"))
+        };
         let stdenv = env(root)
             .and_then(|env| env.get("stdenv"))
             .and_then(Value::as_str)

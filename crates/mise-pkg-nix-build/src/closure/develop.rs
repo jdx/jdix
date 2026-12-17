@@ -21,7 +21,9 @@ use std::path::Path;
 /// empty map to require all sources from the cache. The transport returns
 /// [io::ErrorKind::NotFound] only for definite misses.
 ///
-/// Keep the returned verified objects immutable through command execution.
+/// Staging does not check whether an executor supports the shell itself.
+/// Dynamic input paths cannot be staged. Keep the returned verified objects
+/// immutable through command execution.
 pub fn dev_shell_inputs<R: Read>(
     closure: &FlakeClosure,
     client: &Client,
@@ -32,7 +34,12 @@ pub fn dev_shell_inputs<R: Read>(
     private_dir(store)?;
     let root = closure.drv_path.as_str();
     let graph = Derivations::new(closure)?;
-    graph.check_buildable(root)?;
+    let edges = &graph.edges[root];
+    if let Some(input) = &edges.dynamic {
+        return Err(Unsupported(format!(
+            "development shell {root} requires dynamic outputs of {input}"
+        )));
+    }
     let shell = graph.shell(root)?;
     for path in sources.keys() {
         if !closure.sources.contains(path) {
@@ -46,7 +53,6 @@ pub fn dev_shell_inputs<R: Read>(
         transport: Transport::new(fetch),
         objects: BTreeMap::new(),
     };
-    let edges = &graph.edges[root];
     for (drv, outputs) in &edges.drvs {
         for output in outputs {
             let path = graph.output(drv, output)?;
