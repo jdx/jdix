@@ -136,6 +136,20 @@ new manifest digest to restart the sweep without `--after`.
 
 ## Compare pinned releases for updates
 
+To locate archived releases for reviewed nixpkgs revisions, pass their full
+hashes to the release locator. The locator starts with the official current
+channel and searches the requested release series in the public archive.
+
+```sh
+python3 -B -m catalog.discovery.release_locations "$reviewed_revision" \
+  --series 27.05 --pages 4 > "$release_locations"
+```
+
+Omit `--series` to search the current release series. The result reports
+unresolved revisions and any series whose page or revision budget ran out.
+Use the located release names with `collect init` to verify their checksums,
+Git commit and Hydra evaluation before collecting candidate jobs.
+
 Use the exact approved rows and independently pinned manifests for the old
 approved releases and the newer channel. Pass `--previous` for each snapshot
 needed to reproduce the approved pins, including disjoint snapshots of one
@@ -189,5 +203,48 @@ git fetch origin main &&
 
 If the digest changed, rerun the comparison on the current approved rows and
 submit the resulting proposal for review and native verification.
+
+### Collect missing update evidence
+
+Use `acquire_updates` with the report from the offline comparison and its
+SHA-256. The release capture must be initialized for the same release as the
+report. Use a private upstream evidence directory for each candidate release.
+
+```sh
+python3 -B -m catalog.discovery.acquire_updates \
+  "$proposal/report.json" "$report_digest" "$capture" "$update_capture"
+```
+
+The bridge limits each run to 20 jobs, 128 cache requests and 12 GitHub
+requests. `--jobs`, `--narinfos` and `--github-requests` set smaller
+budgets. The result includes a `next_job_offset` to pass as `--job-offset`
+when continuing through the same report. It points to the first incomplete
+job in the batch, or the next batch when every job completed. Use a new
+comparison or choose a later offset explicitly to work around a job that
+continues to fail. A missing or incomplete GitHub
+response stays available for retry. A previously verified response is reused,
+and a report without pending evidence makes no requests.
+
+The captured GitHub release observations describe one point in time. To
+compare against a later upstream stable release for the same channel,
+start with a new upstream evidence directory and an empty ledger. Reuse
+the release capture and candidate tree, including their Hydra and
+cache evidence. The ledger uses the exact tag's SHA-256 in the filenames
+for tag observations, so case-distinct tags retain separate evidence.
+
+To reuse an archived upstream response under the current filenames, verify
+the archived ledger against its original digest and each response against its
+recorded size and SHA-256. In a fresh private evidence directory, copy the
+verified bytes under the name returned by `collect.update_observation` for the
+recorded URL's path and query. Write a new `sources.jsonl` with the resulting
+filenames, preserving the response URLs, digests, sizes and observation times.
+Pin the new ledger digest and rerun the offline comparison to generate a
+current report before acquiring any still-missing observations.
+
+After acquiring jobs, replay the candidate capture and pass the resulting
+manifest digest to a new comparison. Use the ledger digest from acquisition
+when it returns one, or the existing digest for a jobs-only run. The new
+report may ask for the older release tag after seeing the current one.
+Each comparison produces a proposal for review and native verification.
 
 Run the offline fixtures with `python3 -B -m unittest discover -s catalog/discovery`.

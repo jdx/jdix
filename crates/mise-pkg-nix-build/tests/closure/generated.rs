@@ -29,6 +29,12 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
           packages.SYSTEM.copy = app { copy = ./.; };
           packages.SYSTEM.repeated = app { copy = builtins.path { path = "${./.}"; }; };
           packages.SYSTEM.combined = app { root = self; copy = ./.; };
+          packages.SYSTEM.subtree = app {
+            directory = ./data;
+            file = ./data/keep;
+            unused = builtins.seq "${./flake.nix}" "";
+          };
+          packages.SYSTEM.copied-module = app (import "${./.}/local.nix");
           devShells.SYSTEM.default = app { root = self; copy = ./.; shellHook = "exit 42"; };
           devShells.SYSTEM.copy = app { copy = ./.; };
         };
@@ -37,6 +43,11 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
     let input = tempfile::tempdir().unwrap();
     let root = input.path();
     fs::write(root.join("flake.nix"), flake).unwrap();
+    fs::write(
+        root.join("local.nix"),
+        "{ directory = ./data; file = ./data/keep; }",
+    )
+    .unwrap();
     fs::create_dir(root.join("data")).unwrap();
     fs::write(root.join("data/keep"), b"captured").unwrap();
     fs::write(root.join("data/drop"), b"excluded").unwrap();
@@ -61,6 +72,45 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
         &[shell],
     );
     (snapshot, closure, cache)
+}
+
+#[test]
+fn unfiltered_subpaths_are_staged_from_the_immutable_snapshot() {
+    assert_subpaths_are_staged("subtree");
+}
+
+#[test]
+fn subpaths_in_modules_imported_through_a_copied_root_are_staged() {
+    assert_subpaths_are_staged("copied-module");
+}
+
+fn assert_subpaths_are_staged(package: &str) {
+    let (snapshot, closure, cache) = resolve(package);
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    let directory = env["directory"].as_str().unwrap();
+    let file = env["file"].as_str().unwrap();
+    // The filtered source and the two declared copies are the only archives.
+    assert_eq!(closure.generated_sources.len(), 3);
+    let dirs = Dirs::new();
+    let plan = snapshot
+        .plan(
+            &closure,
+            "out",
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert_eq!(plan.builds(), [closure.drv_path.as_str()]);
+    let object = |path| plan.objects().find(|o| o.store_path == path).unwrap();
+    assert_eq!(
+        fs::read(object(directory).path.join("drop")).unwrap(),
+        b"excluded"
+    );
+    assert_eq!(fs::read(&object(file).path).unwrap(), b"captured");
+    assert!(!cache.requested(directory));
+    assert!(!cache.requested(file));
 }
 
 #[test]

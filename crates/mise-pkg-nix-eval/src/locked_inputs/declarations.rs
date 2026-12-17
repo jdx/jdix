@@ -7,12 +7,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolve a v7 lock and check its root inputs against a literal flake in memory.
 ///
+/// The outer set can be recursive. Its outputs function may reference sibling
+/// attributes, but input declarations must still be literal and non-recursive.
+///
 /// Accepts static `inputs.NAME.url` strings of the form `github:OWNER/REPO`
 /// or `gitlab:OWNER/REPO`, optionally with `/FULL_REV` and then `?dir=SUBDIR`,
 /// and an optional boolean `flake`. These pins must match their original
 /// forge, owner, repository, subdirectory and any explicit revision. Encoded
 /// owners and registry lookups are unsupported. A GitHub root can instead
-/// spell a full revision as `?rev=FULL_REV` with no other URL options.
+/// spell a full revision as `?rev=FULL_REV` or a named ref as `?ref=REF`
+/// with no other URL options.
 /// The shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
 /// GitHub also accepts a single named component in place of FULL_REV when it
@@ -75,7 +79,8 @@ pub(super) fn check_inputs(
 ) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
     let mut children = BTreeMap::new();
     let empty = BTreeMap::new();
-    let inputs = declared_inputs(expr, edges, ignored)?.unwrap_or(&empty);
+    let root = literal_fields(expr)?;
+    let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
     for name in inputs.keys() {
         if !edges.contains_key(name) {
             return Err(Error::DeclarationMismatch(name.clone()));
@@ -91,19 +96,19 @@ pub(super) fn check_inputs(
                 && matches!(edge, Input::Follows(path) if !path.is_empty())
                 && name != "self"
                 && let Some(Expr::Lambda(Param::Fields { names, .. }, _)) =
-                    fields(expr)?.get("outputs").map(value).transpose()?
+                    root.get("outputs").map(value).transpose()?
                 && matches!(names.get(name), Some((None, _)))
             {
                 continue;
             }
             return Err(mismatch());
         };
-        let declaration = fields(value(binding)?)?;
+        let declaration = nested_fields(value(binding)?)?;
         let matches = match edge {
             Input::Direct(id) => {
                 let flake = raw.nodes[id].flake;
                 if let Some(binding) = declaration.get("inputs") {
-                    let overrides = fields(value(binding)?)?;
+                    let overrides = nested_fields(value(binding)?)?;
                     if !flake || overrides.is_empty() {
                         return Err(mismatch());
                     }
@@ -111,7 +116,7 @@ pub(super) fn check_inputs(
                         let Some(Input::Follows(path)) = raw.nodes[id].inputs.get(dep) else {
                             return Err(mismatch());
                         };
-                        if !follows(fields(value(binding)?)?, prefix, path)? {
+                        if !follows(nested_fields(value(binding)?)?, prefix, path)? {
                             return Err(mismatch());
                         }
                     }
@@ -205,7 +210,7 @@ fn archive_locator(locator: &str) -> bool {
 // Do not evaluate, store or relay any of these values. Only the static
 // names are safe to expose in diagnostics, even for a verified source.
 fn ignore_cache_hints(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
-    for (name, binding) in fields(config)? {
+    for (name, binding) in nested_fields(config)? {
         let setting = match name.as_str() {
             "extra-substituters" => "extra-substituters",
             "extra-trusted-public-keys" => "extra-trusted-public-keys",
@@ -221,17 +226,16 @@ fn ignore_cache_hints(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Re
 }
 
 fn declared_inputs<'a>(
-    expr: &'a Expr,
+    root: &'a Fields,
     edges: &BTreeMap<String, Input>,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<Option<&'a Fields>, Error> {
-    let root = fields(expr)?;
     let mut inputs = None;
     for (key, binding) in root {
         match (key.as_str(), value(binding)?) {
             ("description", Expr::String(_)) => {}
             ("nixConfig", config) => ignore_cache_hints(config, ignored)?,
-            ("inputs", expr) => inputs = Some(fields(expr)?),
+            ("inputs", expr) => inputs = Some(nested_fields(expr)?),
             ("outputs", Expr::Lambda(param, _)) => check_params(param, edges)?,
             _ => return Err(unsupported("flake metadata or outputs")),
         }
@@ -258,15 +262,20 @@ fn direct_matches(declaration: &Fields, url: &str, flake: bool) -> Result<bool, 
         _ => return Err(unsupported("non-boolean input flake flag")),
     };
     let declared = literal(declaration, "url")?;
-    Ok(declared_flake == flake && (declared == url || github_revision_query(declared, url)))
+    Ok(declared_flake == flake && (declared == url || github_pin_query(declared, url)))
 }
 
-// Compare the two literal spellings of a full GitHub revision. The
+// Compare the two literal spellings of a GitHub revision or named ref. The
 // canonical URL is derived from matching original and locked fields.
 // No query decoding, duplicate options or directory suffixes.
-fn github_revision_query(declared: &str, canonical: &str) -> bool {
-    let Some((base, rev)) = declared.split_once("?rev=") else {
+fn github_pin_query(declared: &str, canonical: &str) -> bool {
+    let Some((base, query)) = declared.split_once('?') else {
         return false;
+    };
+    let pin = match query.split_once('=') {
+        Some(("rev", rev)) if revision(rev) => rev,
+        Some(("ref", name)) if github_ref(name) => name,
+        _ => return false,
     };
     // A canonical URL without a revision may itself end in a
     // 40-character hexadecimal repository name. Require OWNER/REPO
@@ -277,9 +286,7 @@ fn github_revision_query(declared: &str, canonical: &str) -> bool {
     !owner.is_empty()
         && !repo.is_empty()
         && !repo.contains('/')
-        && !base.contains('?')
-        && revision(rev)
-        && canonical.rsplit_once('/') == Some((base, rev))
+        && canonical.rsplit_once('/') == Some((base, pin))
 }
 
 fn unsupported(feature: &'static str) -> Error {
@@ -288,11 +295,21 @@ fn unsupported(feature: &'static str) -> Error {
 
 type Fields = BTreeMap<String, (Binding, Option<parse::Position>)>;
 
-fn fields(expr: &Expr) -> Result<&Fields, Error> {
-    if let Expr::Set {
-        recursive: false,
-        fields,
-    } = expr
+fn nested_fields(expr: &Expr) -> Result<&Fields, Error> {
+    if matches!(
+        expr,
+        Expr::Set {
+            recursive: true,
+            ..
+        }
+    ) {
+        return Err(unsupported("non-literal flake declaration"));
+    }
+    literal_fields(expr)
+}
+
+fn literal_fields(expr: &Expr) -> Result<&Fields, Error> {
+    if let Expr::Set { fields, .. } = expr
         && fields.sources.is_empty()
         && fields.dynamic.is_empty()
     {

@@ -7,7 +7,9 @@ import json
 import re
 import sys
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
+from urllib.parse import quote
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -145,6 +147,21 @@ def release_time(release):
         "expected a stable upstream release",
     )
     return datetime.strptime(release["published_at"], "%Y-%m-%dT%H:%M:%SZ")
+
+
+def release_tag_segment(tag):
+    require(
+        tag not in {"", ".", ".."} and all(ch not in "/\\" and ch.isprintable() for ch in tag)
+        and not re.search(r"%[0-9A-Fa-f]{2}", tag),
+        "unsupported release tag",
+    )
+    encoded = quote(tag, safe="")
+    require(len(encoded) <= 512, "oversized release tag")
+    return encoded
+
+
+def release_tag_observation(repository, tag):
+    return f"releases/{repository}/tags/{sha256(tag.encode()).hexdigest()}.json"
 
 
 def newer_release(row, version):

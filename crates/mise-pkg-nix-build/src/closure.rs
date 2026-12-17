@@ -13,8 +13,12 @@ use std::io::{self, Cursor, Read};
 use std::path::Path;
 
 mod develop;
+#[cfg(target_os = "linux")]
+mod program;
 mod receipt;
 pub use develop::dev_shell_inputs;
+#[cfg(target_os = "linux")]
+pub use program::{CachedProgram, CachedProgramReceipt};
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
 

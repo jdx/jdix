@@ -72,6 +72,17 @@ impl<'a> AppProgram<'a> {
         self.output
     }
 
+    /// The full store path of the app's selected output.
+    pub fn store_path(&self) -> &'a str {
+        self.store_path
+    }
+
+    /// The program's path within the output. Returns `None` when the output
+    /// itself is the executable file.
+    pub fn relative_executable(&self) -> Option<&'a Path> {
+        self.relative.map(Path::new)
+    }
+
     /// Locate the program after relocation at its final private prefix.
     /// Supply the trusted report returned by substitution, replay or
     /// [crate::ClosureReport::relocation]. Hold exclusive access while

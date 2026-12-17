@@ -22,6 +22,8 @@ fn signed_app_selects_bin_and_keeps_the_program_alias() {
     let resolved = fixture.app();
     let app = AppProgram::new(&resolved).unwrap();
     assert_eq!(app.output(), "bin");
+    assert_eq!(app.store_path(), resolved.closure.outputs()["bin"]);
+    assert_eq!(app.relative_executable(), Some(Path::new("file")));
 
     let tmp = tempfile::tempdir().unwrap();
     symlink(format!("{RUNTIME}/file"), tmp.path().join("file")).unwrap();
@@ -105,6 +107,11 @@ fn checks_selected_output_even_if_the_same_relative_path_is_executable() {
     assert_eq!(
         app.path(&report, &fixture.prefix).unwrap(),
         report.objects[0].path.join("file")
+    );
+    resolved.program = Some(resolved.closure.outputs()["bin"].clone());
+    assert_eq!(
+        AppProgram::new(&resolved).unwrap().relative_executable(),
+        None
     );
     for program in [
         resolved.closure.outputs()["bin"].clone(),

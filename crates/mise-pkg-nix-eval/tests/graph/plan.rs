@@ -28,6 +28,15 @@ fn plan(args: &str, leaf: &str) -> Result<PackagePlan, Error> {
 }
 
 #[test]
+fn recursive_child_outputs_capture_the_child_declarations() {
+    let leaf = r#"rec {
+        description = "leaf";
+        outputs = { self }: { value = description; };
+    }"#;
+    assert_eq!(plan("inputs.direct.value", leaf).unwrap().args, ["leaf"]);
+}
+
+#[test]
 fn path_equality_respects_graph_aliases_without_guessing_store_identity() {
     let leaf = "{ outputs = { self }: { value = ./f; }; }";
     let same = "(if inputs.direct.value == inputs.helpers.value then 1 else 0)";

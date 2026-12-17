@@ -17,6 +17,10 @@ To read a trusted project, pass its absolute root and a relative working directo
 
 Checkout access requires Linux `openat2` and Bubblewrap `--ro-bind-fd`. Symlink traversal and parent components in the supplied paths are rejected. Neither streaming method allocates a terminal or automatically evaluates the flake's `shellHook`. Check the returned status for sandbox, setup and command failures.
 
+To execute a reviewed `shellHook` for one Linux invocation, use `plan.run_trusted_with_hook(&["cc", "--version"])` for captured output, `status_trusted_with_hook` for inherited streams or `status_trusted_in_with_hook` for inherited streams and a read-only checkout. Inspect the original text with `plan.shell_hook()`. Planning, receipt replay and the ordinary command methods leave the hook inactive.
+
+Trust the hook with everything the command can access. Hook execution requires Bubblewrap `--ro-bind-data`. The prepared text is mounted read-only inside the sandbox and exported as `shellHook` during evaluation. Keep secrets out of it. The prepared `shellHook=` entry including its trailing NUL must fit in 128 KiB. Larger hooks are rejected before setup when requested. The combined environment and arguments still have to fit the host’s exec limits. Bash evaluates it after setup in the requested directory. It can read stdin, change directories, export variables, write output or exit before the command, even with status zero. Like `nix develop`, a plain `false` in the hook does not stop the command unless the hook enables errexit. Each invocation gets a fresh session.
+
 ## Build with original store paths on Linux
 
 Describe the inputs with `StoreInputs`:
@@ -399,6 +403,28 @@ let plan = saved.replay(&root, &closure, &client, &store)?;
 ```
 
 Replay checks the selected `.drv`, verifies cache signatures and rehashes installed inputs offline. The snapshot and evaluator provide the local source archives, including filtered paths. Keep objects immutable and protected from collection while using the plan. Neither operation runs setup or evaluates `shellHook`. On macOS, call `plan.run_relocated_trusted(&scratch, &argv)` to run the verified shell in a fresh private prefix.
+
+### Run a cached package at its original store paths on Linux
+
+Use `CachedProgram` for an explicit Bubblewrap invocation with the runtime closure at its original `/nix/store` paths. This preserves ELF interpreters, loader paths and links when a package requires those paths. Stage the independently selected output and relative executable with the ordered signing clients and a transport that routes each request to the corresponding cache.
+
+```rust
+let executable = Some(Path::new("bin/hello"));
+if let Some((program, receipt)) = CachedProgram::stage_recorded(
+    root, executable, &store, &[&client], |_, key| cache_get(key),
+)? {
+    let status = program.status_trusted(&["world"])?;
+    assert!(status.success());
+
+    // A later call can reauthenticate and rehash the store offline.
+    let replayed = receipt.replay(root, executable, &store, &[&client])?;
+    assert!(replayed.status_trusted(&["world"])?.success());
+}
+```
+
+For an evaluated flake app, pass `AppProgram::store_path()` and `AppProgram::relative_executable()`. An app can name the output file itself.
+
+The program gets inherited standard streams, a fresh 64 MiB scratch directory, and only its signed runtime objects mounted read-only. Bubblewrap clears the environment and isolates networking. Package and development commands close inherited descriptors above standard streams at launch. This requires Linux 5.11 or later with `close_range` permitted by the host or container policy. Keep the private verbatim store immutable through execution. Pass only trusted programs and safe streams, and impose execution limits in the caller. The receipt uses the same ordered signing clients for offline replay. Keep it private and bound its serialized size as for `SubstitutionReceipt`.
 
 ## Build a self-contained locked flake on Linux or macOS
 

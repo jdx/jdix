@@ -5,10 +5,12 @@ from collections import defaultdict
 import json
 from pathlib import Path
 import re
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 from catalog.discovery.capture import Capture, Missing, decode, digest, read
-from catalog.discovery.discover import GITHUB, NIXPKGS, SYSTEMS, release_time, require, validate_shape
+from catalog.discovery.discover import (
+    GITHUB, NIXPKGS, SYSTEMS, release_tag_observation, release_tag_segment, release_time, require, validate_shape,
+)
 from catalog.discovery.release import BASE, RELEASE
 from catalog.rows import resolution
 from tools.native_batches import CHECKER_PROGRAMS, candidates, checked
@@ -62,7 +64,7 @@ class Evidence:
             try:
                 self.decoded[name] = decode(self.capture.get(name, url, 512 << 10))
             except Missing as error:
-                if str(error) == "uncaptured":
+                if str(error) in {"uncaptured", "http_404"}:
                     self.pending[name] = url
                 raise
         return self.decoded[name]
@@ -136,8 +138,8 @@ def verify_update(evidence, repo, before, after, snapshot):
     prefix = next((value for value in prefixes if tag == value + after["version"]), None)
     require(prefix is not None, "channel version is not the latest stable upstream tag")
     old_tag = prefix + before["version"]
-    encoded = quote(old_tag, safe="")
-    earlier_release = evidence.github(f"releases/{repo}/tags/{encoded}.json", f"{base}/tags/{encoded}")
+    encoded = release_tag_segment(old_tag)
+    earlier_release = evidence.github(release_tag_observation(repo, old_tag), f"{base}/tags/{encoded}")
     require(earlier_release["tag_name"] == old_tag, "approved upstream tag mismatch")
     require(release_time(latest) > release_time(earlier_release), "upstream release is not newer")
     return dict(repository=repo, from_tag=old_tag, to_tag=tag, published_at=latest["published_at"])
