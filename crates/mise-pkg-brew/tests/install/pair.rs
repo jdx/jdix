@@ -371,3 +371,84 @@ fn missing_legacy_inventories_require_a_skip_relocation_leaf_and_valid_elf() {
     leaf.bottle.cellar = Cellar::AnySkipRelocation;
     install_pair_linux_x86_64(leaf.input(), app.input(), (2, 39), &prefix).unwrap();
 }
+
+#[test]
+fn locked_pair_requires_both_archives_and_intact_runtime_links() {
+    use mise_pkg_brew::{Index, PinnedManifest};
+    use mise_pkg_core::Availability;
+    let dep = dependency();
+    let app = Fixture::new(
+        "app",
+        "app.h",
+        &shared_library("libapp.so.1", "libdep.so.1"),
+        record(),
+    );
+    let entries = [formula(&dep.bottle), formula(&app.bottle)];
+    let index = Index::from_reader(serde_json::to_vec(&entries).unwrap().as_slice()).unwrap();
+    let requests = [request("app")];
+    let fixture = |b: &Bottle| if b.name == "dep" { &dep } else { &app };
+    let pin = |b: &Bottle| {
+        Ok(PinnedManifest {
+            sha256: &fixture(b).pin,
+            bytes: &fixture(b).index,
+        })
+    };
+    let glibc = (2, 39);
+    let Availability::Available(lock) = index.lock_linux_x86_64(&requests, glibc, pin).unwrap()
+    else {
+        panic!()
+    };
+    let dir = tempdir().unwrap();
+    let prefix = secure_prefix(&dir.path().canonicalize().unwrap());
+    let mut wrong = lock.clone();
+    wrong.bottles.remove(0);
+    assert!(
+        wrong
+            .install_linux_x86_64(
+                &index,
+                &requests,
+                glibc,
+                pin,
+                |_| panic!("unexpected archive request"),
+                &prefix
+            )
+            .is_err()
+    );
+    assert!(
+        lock.install_linux_x86_64(
+            &index,
+            &requests,
+            glibc,
+            pin,
+            |b| {
+                assert_eq!(b.name, "dep");
+                Err(io::ErrorKind::NotFound.into())
+            },
+            &prefix
+        )
+        .is_err()
+    );
+    assert!(
+        lock.install_linux_x86_64(&index, &requests, glibc, pin, |_| Ok(&dep.archive), &prefix)
+            .is_err()
+    );
+    assert!(!prefix.exists());
+    let digest = lock
+        .install_linux_x86_64(
+            &index,
+            &requests,
+            glibc,
+            pin,
+            |b| Ok(&fixture(b).archive),
+            &prefix,
+        )
+        .unwrap();
+    let validate = || lock.validate_linux_x86_64(glibc, &prefix, &digest);
+    validate().unwrap();
+    let path = prefix.join("lib/libdep.so.1");
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(validate().is_err());
+    fs::write(&path, bytes).unwrap();
+    assert!(validate().is_err());
+}

@@ -15,7 +15,11 @@ pub struct BottleInput<'a> {
 }
 
 impl BottleInput<'_> {
-    fn verify(self, glibc: (u32, u32), role: manifest::Role<'_>) -> io::Result<manifest::Tab> {
+    pub(super) fn verify(
+        self,
+        glibc: (u32, u32),
+        role: manifest::Role<'_>,
+    ) -> io::Result<manifest::Tab> {
         manifest::verify(
             self.bottle,
             self.manifest_sha256,
@@ -61,42 +65,53 @@ pub fn install_pair_linux_x86_64(
     let dep_tab = dependency.verify(glibc, manifest::Role::Dependency)?;
     let root_tab = consumer.verify(glibc, manifest::Role::Consumer(dependency.bottle))?;
     publish(prefix, |payload| {
-        let lib = payload.join("lib");
-        private_dir(&lib)?;
-        let dep = stage(payload, dependency, dep_tab, None)?;
-        let root = stage(payload, consumer, root_tab, Some(&dep.soname))?;
-        let opt = payload.join("opt");
-        check_headers(
-            &opt.join(&consumer.bottle.name).join("include"),
-            &opt.join(&dependency.bottle.name).join("include"),
-        )?;
-        let dir = prefix.join("lib");
-        let cc_args = vec![
-            "-I".into(),
-            prefix
-                .join("opt")
-                .join(&consumer.bottle.name)
-                .join("include")
-                .into(),
-            "-I".into(),
-            prefix
-                .join("opt")
-                .join(&dependency.bottle.name)
-                .join("include")
-                .into(),
-            "-Xlinker".into(),
-            "-rpath".into(),
-            "-Xlinker".into(),
-            dir.clone().into(),
-            "-Wl,--push-state,--no-as-needed".into(),
-            dir.join(root.soname).into(),
-            dir.join(dep.soname).into(),
-            "-Wl,--pop-state".into(),
-        ];
-        Ok(InstalledPair {
-            prefix: prefix.to_owned(),
-            cc_args,
-        })
+        stage_pair(payload, prefix, dependency, dep_tab, consumer, root_tab)
+    })
+}
+
+pub(super) fn stage_pair(
+    payload: &Path,
+    prefix: &Path,
+    dependency: BottleInput<'_>,
+    dep_tab: manifest::Tab,
+    consumer: BottleInput<'_>,
+    root_tab: manifest::Tab,
+) -> io::Result<InstalledPair> {
+    let lib = payload.join("lib");
+    private_dir(&lib)?;
+    let dep = stage(payload, dependency, dep_tab, None)?;
+    let root = stage(payload, consumer, root_tab, Some(&dep.soname))?;
+    let opt = payload.join("opt");
+    check_headers(
+        &opt.join(&consumer.bottle.name).join("include"),
+        &opt.join(&dependency.bottle.name).join("include"),
+    )?;
+    let dir = prefix.join("lib");
+    let cc_args = vec![
+        "-I".into(),
+        prefix
+            .join("opt")
+            .join(&consumer.bottle.name)
+            .join("include")
+            .into(),
+        "-I".into(),
+        prefix
+            .join("opt")
+            .join(&dependency.bottle.name)
+            .join("include")
+            .into(),
+        "-Xlinker".into(),
+        "-rpath".into(),
+        "-Xlinker".into(),
+        dir.clone().into(),
+        "-Wl,--push-state,--no-as-needed".into(),
+        dir.join(root.soname).into(),
+        dir.join(dep.soname).into(),
+        "-Wl,--pop-state".into(),
+    ];
+    Ok(InstalledPair {
+        prefix: prefix.to_owned(),
+        cc_args,
     })
 }
 

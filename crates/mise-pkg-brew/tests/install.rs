@@ -659,3 +659,87 @@ fn metadata_lock_requires_a_trusted_manifest_and_bounded_archive() {
         assert!(lock(&sha256(&bad), &bad).is_err());
     }
 }
+
+#[test]
+fn receipt_checks_the_locked_tree_offline_after_interrupted_publication() {
+    use mise_pkg_brew::{Index, PinnedManifest};
+    use mise_pkg_core::Availability;
+    let archive = archive("libz.a");
+    let bytes = manifest(&archive, &[], "2.39");
+    let digest = sha256(&bytes);
+    let pin = |_: &Bottle| {
+        Ok(PinnedManifest {
+            sha256: &digest,
+            bytes: &bytes,
+        })
+    };
+    let requests = [request("zlib")];
+    let index = Index::from_reader(
+        serde_json::to_vec(&[formula(&bottle(&archive))])
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    let glibc = (2, 39);
+    let Availability::Available(lock) = index.lock_linux_x86_64(&requests, glibc, pin).unwrap()
+    else {
+        panic!()
+    };
+    let dir = tempdir().unwrap();
+    let parent = dir.path().canonicalize().unwrap();
+    let prefix = secure_prefix(&parent);
+    let install = |prefix: &Path| {
+        lock.install_linux_x86_64(&index, &requests, glibc, pin, |_| Ok(&archive), prefix)
+    };
+    for bad in [
+        "./alias",
+        "private/",
+        "$ORIGIN",
+        "list:path",
+        ".mise-pkg-brew.lock",
+    ] {
+        assert!(install(&parent.join(bad)).is_err());
+    }
+    let stage = parent.join(".mise-pkg-brew-stage-0123456789abcdef");
+    fs::create_dir_all(stage.join("payload")).unwrap();
+    fs::create_dir(stage.join(".mise-pkg-brew-owner-0123456789abcdef")).unwrap();
+    let receipt = ".mise-pkg-brew-receipt.json";
+    fs::write(stage.join("payload").join(receipt), b"{").unwrap();
+    let digest = install(&prefix).unwrap();
+    assert!(!stage.exists());
+    assert!(install(&prefix).is_err());
+    let validate = || lock.validate_linux_x86_64(glibc, &prefix, &digest);
+    validate().unwrap();
+    assert!(
+        lock.validate_linux_x86_64((2, 38), &prefix, &digest)
+            .is_err()
+    );
+    assert!(lock.validate_linux_x86_64(glibc, &prefix, "wrong").is_err());
+    let mut wrong = lock.clone();
+    wrong.bottles[0].version = "2".into();
+    assert!(
+        wrong
+            .validate_linux_x86_64(glibc, &prefix, &digest)
+            .is_err()
+    );
+    let library = prefix.join("Cellar/zlib/1.4/lib/libz.a");
+    let original = fs::read(&library).unwrap();
+    fs::write(&library, vec![0; original.len()]).unwrap();
+    assert!(validate().is_err());
+    fs::write(&library, original).unwrap();
+    let extra = prefix.join("extra");
+    std::os::unix::fs::symlink(&parent, &extra).unwrap();
+    assert!(validate().is_err());
+    fs::remove_file(extra).unwrap();
+    validate().unwrap();
+    let path = prefix.join(receipt);
+    let saved = fs::read(&path).unwrap();
+    assert_eq!(sha256(&saved), digest);
+    fs::write(&path, b"{").unwrap();
+    assert!(validate().is_err());
+    fs::remove_file(&path).unwrap();
+    let outside = parent.join("outside");
+    fs::write(&outside, saved).unwrap();
+    std::os::unix::fs::symlink(outside, path).unwrap();
+    assert!(validate().is_err());
+}

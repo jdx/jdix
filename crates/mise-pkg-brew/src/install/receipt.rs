@@ -1,0 +1,209 @@
+use super::{
+    BottleInput, PinnedManifest, archive, manifest, pair, prefix_parent, prepare_keg, publish,
+    write_private,
+};
+use crate::{Bottle, GroupLock, Index, invalid};
+use mise_pkg_core::PackageRequest;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+const RECEIPT: &str = ".mise-pkg-brew-receipt.json";
+
+#[derive(Serialize)]
+struct Receipt<'a> {
+    format: u32,
+    group: &'a GroupLock,
+    glibc: (u32, u32),
+    prefix: &'a Path,
+    tree_sha256: String,
+}
+
+impl GroupLock {
+    /// Pour a locked library or linked pair from caller-supplied local inputs.
+    /// The trusted index, requests and all pinned manifests are checked before
+    /// requesting any archives. The same target and private parent requirements
+    /// as [Bottle::install_linux_x86_64] apply. Use a canonical UTF-8 prefix.
+    ///
+    /// Keep the returned receipt SHA-256 in trusted local state separately from
+    /// the prefix. The receipt and payload appear together or neither appears.
+    /// This does not activate the libraries or run package code.
+    pub fn install_linux_x86_64<'a, 'b>(
+        &self,
+        index: &Index,
+        requests: &[PackageRequest],
+        glibc: (u32, u32),
+        mut manifest: impl FnMut(&Bottle) -> io::Result<PinnedManifest<'a>>,
+        mut archive: impl FnMut(&Bottle) -> io::Result<&'b [u8]>,
+        prefix: &Path,
+    ) -> io::Result<String> {
+        check_prefix(prefix)?;
+        let mut pins = Vec::new();
+        let plan = self.verify_linux_x86_64(index, requests, glibc, |b| {
+            let pin = manifest(b)?;
+            pins.push(pin);
+            Ok(pin)
+        })?;
+        let inputs = plan
+            .iter()
+            .zip(pins)
+            .map(|(bottle, pin)| {
+                Ok(BottleInput {
+                    bottle,
+                    manifest_sha256: pin.sha256,
+                    manifest: pin.bytes,
+                    archive: archive(bottle)?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        publish(prefix, |payload| {
+            match inputs.as_slice() {
+                [single] => {
+                    let tab = single.verify(glibc, manifest::Role::Single)?;
+                    let keg = prepare_keg(payload, single.bottle)?;
+                    archive::extract(&payload.join("Cellar"), &keg, single.archive, tab, None)?;
+                }
+                [dep, root] => {
+                    let dep_tab = dep.verify(glibc, manifest::Role::Dependency)?;
+                    let root_tab = root.verify(glibc, manifest::Role::Consumer(dep.bottle))?;
+                    pair::stage_pair(payload, prefix, *dep, dep_tab, *root, root_tab)?;
+                }
+                _ => return Err(invalid("unsupported Homebrew group")),
+            }
+            let bytes = self.receipt(glibc, prefix, payload)?;
+            write_private(&payload.join(RECEIPT), &bytes)?;
+            Ok(hex::encode(Sha256::digest(bytes)))
+        })
+    }
+
+    /// Validate the complete, quiescent installation offline against a trusted
+    /// group and the digest returned by [GroupLock::install_linux_x86_64].
+    /// Never obtain the expected digest from the prefix being checked.
+    pub fn validate_linux_x86_64(
+        &self,
+        glibc: (u32, u32),
+        prefix: &Path,
+        receipt_sha256: &str,
+    ) -> io::Result<()> {
+        check_prefix(prefix)?;
+        let bytes = self.receipt(glibc, prefix, prefix)?;
+        if hex::encode(Sha256::digest(&bytes)) != receipt_sha256 {
+            return Err(invalid("Homebrew installation mismatch"));
+        }
+        let path = prefix.join(RECEIPT);
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file()
+            || meta.mode() & 0o7777 != 0o600
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.len() != bytes.len() as u64
+            || fs::read(path)? != bytes
+        {
+            return Err(invalid("invalid local Homebrew receipt"));
+        }
+        Ok(())
+    }
+
+    fn receipt(&self, glibc: (u32, u32), prefix: &Path, payload: &Path) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&Receipt {
+            format: 1,
+            group: self,
+            glibc,
+            prefix,
+            tree_sha256: tree_hash(payload)?,
+        })?)
+    }
+}
+
+fn check_prefix(prefix: &Path) -> io::Result<()> {
+    let parent = prefix_parent(prefix)?;
+    let meta = parent.symlink_metadata()?;
+    if prefix
+        .to_str()
+        .is_none_or(|s| s.contains('$') || s.contains(char::is_control))
+        || parent
+            .canonicalize()?
+            .join(prefix.file_name().unwrap())
+            .as_os_str()
+            != prefix.as_os_str()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(invalid("expected canonical prefix in a private parent"));
+    }
+    Ok(())
+}
+
+fn field(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+}
+
+// Deterministic traversal, length-framed raw names and link targets. Bind
+// hard links by first relative name, never by machine-specific inode numbers.
+fn tree_hash(root: &Path) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut pending = vec![root.to_owned()];
+    let mut links = HashMap::new();
+    // Bound the entire walk even for a replaced tree. Count the paired
+    // runtime files twice, once for each hard link.
+    let mut budget = 512_u64 << 20;
+    let mut entries_left = 100_000;
+    let mut paths_left = 64_usize << 20;
+    while let Some(path) = pending.pop() {
+        let relative = path.strip_prefix(root).unwrap();
+        let meta = path.symlink_metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(invalid("unexpected Homebrew file owner"));
+        }
+        field(&mut hash, relative.as_os_str().as_encoded_bytes());
+        hash.update(meta.mode().to_be_bytes());
+        if meta.is_dir() {
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(&path)? {
+                let entry = entry?;
+                if path == root && entry.file_name() == RECEIPT {
+                    continue;
+                }
+                if entries_left == 0 {
+                    return Err(invalid("too many Homebrew entries"));
+                }
+                entries_left -= 1;
+                let child = entry.path();
+                paths_left = paths_left
+                    .checked_sub(child.as_os_str().len())
+                    .ok_or_else(|| invalid("oversized Homebrew paths"))?;
+                entries.push(child);
+            }
+            entries.sort_unstable();
+            pending.extend(entries);
+        } else if path == root {
+            return Err(invalid("expected Homebrew prefix directory"));
+        } else if meta.is_symlink() {
+            field(
+                &mut hash,
+                fs::read_link(path)?.as_os_str().as_encoded_bytes(),
+            );
+        } else if meta.is_file() {
+            hash.update(meta.nlink().to_be_bytes());
+            let first = links
+                .entry((meta.dev(), meta.ino()))
+                .or_insert_with(|| relative.to_owned());
+            field(&mut hash, first.as_os_str().as_encoded_bytes());
+            budget = budget
+                .checked_sub(meta.len())
+                .ok_or_else(|| invalid("oversized Homebrew installation"))?;
+            hash.update(meta.len().to_be_bytes());
+            if io::copy(&mut fs::File::open(path)?.take(meta.len()), &mut hash)? != meta.len() {
+                return Err(invalid("truncated Homebrew file"));
+            }
+        } else {
+            return Err(invalid("unsupported Homebrew file type"));
+        }
+    }
+    Ok(hex::encode(hash.finalize()))
+}
