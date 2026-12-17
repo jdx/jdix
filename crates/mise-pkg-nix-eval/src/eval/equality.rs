@@ -18,8 +18,8 @@ impl<'a> Eval<'a> {
 
     fn equal_item(&mut self, left: Id, right: Id, depth: usize) -> Result<bool> {
         self.charge(32)?;
-        let lhs = self.force(left, depth)?;
-        let rhs = self.force(right, depth)?;
+        let lhs = self.inspect(left, depth)?;
+        let rhs = self.inspect(right, depth)?;
         // Nix uses identity only within a container, and only after both
         // elements have been forced. A shared throw still raises its error.
         if !matches!(

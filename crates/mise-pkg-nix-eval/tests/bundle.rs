@@ -479,3 +479,14 @@ fn sequencing_does_not_skip_deferred_recipes_or_claim_complete_flake_data() {
         );
     }
 }
+
+#[test]
+fn membership_checks_recipe_arguments_before_accepting_shared_identity() {
+    let make = |items: &str| {
+        named(&format!(
+            r#"let d = derivation (throw "attrs"); in if builtins.elem d {items} then "yes" else "no""#
+        ))
+    };
+    assert_eq!(plan(&make("[ d ]")), Err(Error::Throw("attrs".into())));
+    assert!(plan(&make("[]")).is_ok());
+}
