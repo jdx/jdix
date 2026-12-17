@@ -46,11 +46,15 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
 mod derivation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod local;
 mod output;
 mod paths;
 mod runtime;
 mod sandbox;
 mod sources;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use local::LocalFlake;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};

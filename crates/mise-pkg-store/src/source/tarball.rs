@@ -2,13 +2,13 @@
 //! locked `github`, `gitlab` or `tarball` input. Extraction happens in memory.
 //! No host path is created, read or followed.
 
-use super::{MAX_PATH, VerifiedSource, invalid};
+use super::{Limited, MAX_PATH, VerifiedSource, invalid};
 use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
 use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 /// Per-archive budgets. Both are capped at the store's own limits: 256 MiB
 /// of NAR bytes and 100,000 entries.
@@ -327,25 +327,6 @@ impl<R: Read> Read for Bounded<R> {
         let read = self.inner.read(&mut buf[..len])?;
         self.remaining -= read;
         Ok(read)
-    }
-}
-
-struct Limited {
-    bytes: Vec<u8>,
-    max: usize,
-}
-
-impl Write for Limited {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.bytes.len() + buf.len() > self.max {
-            return Err(invalid("source NAR exceeds size limit"));
-        }
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
