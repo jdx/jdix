@@ -552,14 +552,21 @@ fn enforces_limits() {
         entries: 10,
     };
     let err = nar_from_tarball(&big, ANY_HASH, limits).unwrap_err();
-    assert!(err.to_string().contains("size limit"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("archive content exceeds size limit"),
+        "{err}"
+    );
     // Content fits, but the encoded archive does not.
     let limits = TarballLimits {
         nar_bytes: 4100,
         entries: 10,
     };
     let err = nar_from_tarball(&big, ANY_HASH, limits).unwrap_err();
-    assert!(err.to_string().contains("size limit"), "{err}");
+    assert!(
+        err.to_string().contains("source NAR exceeds size limit"),
+        "{err}"
+    );
 
     let many = gzip(|t| {
         for i in 0..4 {
@@ -770,7 +777,11 @@ fn charges_link_targets_and_names() {
         entries: 10,
     };
     let err = nar_from_tarball(&archive, ANY_HASH, limits).unwrap_err();
-    assert!(err.to_string().contains("size limit"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("archive content exceeds size limit"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -850,5 +861,131 @@ fn charges_top_level_names_only_when_kept() {
         entries: 10,
     };
     let err = nar_from_tarball(&two, ANY_HASH, limits).unwrap_err();
-    assert!(err.to_string().contains("size limit"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("archive content exceeds size limit"),
+        "{err}"
+    );
+}
+
+#[test]
+fn parses_pax_records_by_length() {
+    // A record's value may contain a newline.
+    let archive = gzip(|t| {
+        raw(
+            t,
+            "PaxHeader",
+            EntryType::XHeader,
+            0o644,
+            &pax(&[("path", "top/a\nb")]),
+        );
+        raw(t, "top/bogus", EntryType::Regular, 0o644, b"x");
+    });
+    let expected = nar(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"a\nb",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"x",
+        b")",
+        b")",
+        b")",
+    ]);
+    let result = nar_from_tarball(&archive, &sri(&expected), TarballLimits::default());
+    assert_eq!(result.unwrap().nar, expected);
+
+    for record in [
+        b"99 path=top/a\n".as_slice(),
+        b"13 path=top/a\n",
+        b"14 path=top/a!",
+        b"x path=top/a\n",
+        b"10 pathtop\n",
+    ] {
+        rejects(
+            |t| {
+                raw(t, "PaxHeader", EntryType::XHeader, 0o644, record);
+                raw(t, "top/a", EntryType::Regular, 0o644, b"x");
+            },
+            "invalid source archive PAX record",
+        );
+    }
+}
+
+#[test]
+fn reads_legacy_v7_directories() {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (name, data) in [("top/", b"".as_slice()), ("top/d/", b""), ("top/d/a", b"x")] {
+        let mut header = tar::Header::new_old();
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        // A NUL type flag, as in the original V7 format.
+        header.as_old_mut().linkflag = [0];
+        header.set_mode(0o644);
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        tar.append(&header, data).unwrap();
+    }
+    let v7 = tar.into_inner().unwrap();
+    let expected = nar(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"d",
+        b"node",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"a",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"x",
+        b")",
+        b")",
+        b")",
+        b")",
+        b")",
+    ]);
+    let result = nar_from_tarball(&v7, &sri(&expected), TarballLimits::default());
+    assert_eq!(result.unwrap().nar, expected);
+
+    rejects(
+        |t| raw(t, "top/d/", EntryType::Regular, 0o644, b"x"),
+        "directory has contents",
+    );
+}
+
+#[test]
+fn charges_hard_link_copies() {
+    let archive = gzip(|t| {
+        raw(t, "top/a", EntryType::Regular, 0o644, &[0; 3000]);
+        raw_link(t, "top/b", EntryType::Link, 0o644, b"", "top/a");
+    });
+    let limits = TarballLimits {
+        nar_bytes: 5000,
+        entries: 10,
+    };
+    let err = nar_from_tarball(&archive, ANY_HASH, limits).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("archive content exceeds size limit"),
+        "{err}"
+    );
 }

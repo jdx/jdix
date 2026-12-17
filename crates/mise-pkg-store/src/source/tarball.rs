@@ -219,12 +219,29 @@ impl Extensions {
         let Some(pax) = &self.pax else {
             return Ok(None);
         };
+        // Each record is "<length> <key>=<value>\n", where the decimal length
+        // counts the whole record. Values may themselves contain newlines.
+        let bad = || invalid("invalid source archive PAX record");
+        let mut rest = pax.as_slice();
         let mut found = None;
-        for record in tar::PaxExtensions::new(pax) {
-            let record = record.map_err(|_| invalid("invalid source archive PAX record"))?;
-            if record.key_bytes() == key {
-                found = Some(record.value_bytes());
+        while !rest.is_empty() {
+            let space = rest
+                .iter()
+                .take(8)
+                .position(|b| *b == b' ')
+                .filter(|i| *i > 0 && rest[..*i].iter().all(u8::is_ascii_digit))
+                .ok_or_else(bad)?;
+            let len: usize = std::str::from_utf8(&rest[..space])
+                .ok()
+                .and_then(|digits| digits.parse().ok())
+                .filter(|len| *len > space + 1 && *len <= rest.len())
+                .ok_or_else(bad)?;
+            let record = rest[space + 1..len].strip_suffix(b"\n").ok_or_else(bad)?;
+            let eq = record.iter().position(|b| *b == b'=').ok_or_else(bad)?;
+            if &record[..eq] == key {
+                found = Some(&record[eq + 1..]);
             }
+            rest = &rest[len..];
         }
         Ok(found)
     }
@@ -235,6 +252,12 @@ impl Extensions {
             .map(|name| name.strip_suffix(&[0]).unwrap_or(name))
             .or(pax)
     }
+}
+
+// Retained contents, names and link targets, checked while reading. The
+// encoded NAR has its own check with a different reason.
+fn content_limit() -> io::Error {
+    invalid("source archive content exceeds size limit")
 }
 
 // Fail, rather than truncate, once the decompressed stream exceeds its bound.
@@ -311,12 +334,18 @@ impl Tree {
             .or(header_link.as_deref())
             .map(<[u8]>::to_vec);
         let parts = components(&path)?;
+        // Old-style archives mark a directory with a trailing slash on a
+        // regular-file type flag.
+        let legacy_directory = kind == tar::EntryType::Regular && path.ends_with(b"/");
+        if legacy_directory && entry.size() != 0 {
+            return Err(invalid("source archive directory has contents"));
+        }
         let node = match kind {
             tar::EntryType::Directory => Node::Directory(BTreeMap::new()),
+            _ if legacy_directory => Node::Directory(BTreeMap::new()),
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 let executable = entry.header().mode()? & 0o100 != 0;
-                let size = usize::try_from(entry.size())
-                    .map_err(|_| invalid("source NAR exceeds size limit"))?;
+                let size = usize::try_from(entry.size()).map_err(|_| content_limit())?;
                 self.charge(size)?;
                 let mut contents = Vec::with_capacity(size);
                 entry.read_to_end(&mut contents)?;
@@ -338,17 +367,22 @@ impl Tree {
             }
             tar::EntryType::Link => {
                 let target = link.ok_or_else(|| invalid("missing source archive link target"))?;
-                let (executable, contents) = match self.lookup(&components(&target)?) {
+                let target = components(&target)?;
+                let len = match self.lookup(&target) {
+                    Some(Node::Regular { contents, .. }) => contents.len(),
+                    _ => return Err(invalid("hard link outside the source archive")),
+                };
+                // Charge the copy before allocating it.
+                self.charge(len)?;
+                match self.lookup(&target) {
                     Some(Node::Regular {
                         executable,
                         contents,
-                    }) => (*executable, contents.clone()),
+                    }) => Node::Regular {
+                        executable: *executable,
+                        contents: contents.clone(),
+                    },
                     _ => return Err(invalid("hard link outside the source archive")),
-                };
-                self.charge(contents.len())?;
-                Node::Regular {
-                    executable,
-                    contents,
                 }
             }
             _ => return Err(invalid("unsupported source archive entry type")),
@@ -361,7 +395,7 @@ impl Tree {
             .content
             .checked_add(len)
             .filter(|total| *total <= self.limits.nar_bytes)
-            .ok_or_else(|| invalid("source NAR exceeds size limit"))?;
+            .ok_or_else(content_limit)?;
         Ok(())
     }
 
@@ -415,7 +449,7 @@ impl Tree {
             *content = content
                 .checked_add(charge)
                 .filter(|total| *total <= limits.nar_bytes)
-                .ok_or_else(|| invalid("source NAR exceeds size limit"))?;
+                .ok_or_else(content_limit)?;
             Ok(())
         };
         let mut dir = &mut self.root;
