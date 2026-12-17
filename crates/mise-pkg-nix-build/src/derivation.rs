@@ -7,9 +7,11 @@ use std::path::{Component, Path, PathBuf};
 
 mod graph;
 mod native;
+mod relocated;
 mod store;
 pub use graph::{BuildCache, BuildGraph};
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
+pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StorePlan};
 
 const STORE: &str = "/nix/store/";
@@ -73,7 +75,7 @@ fn check_name(name: &str) -> Result<(), BuildError> {
     Ok(())
 }
 
-fn host_system() -> String {
+pub(crate) fn host_system() -> String {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
         os => os,
@@ -362,10 +364,12 @@ impl BuildPlan {
         staged.sort_by_key(|i| &i.input);
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(&(
-            if isolated {
-                "mise-pkg-nix-build-bwrap-v1"
-            } else {
+            if !isolated {
                 "mise-pkg-nix-build-v2"
+            } else if cfg!(target_os = "macos") {
+                "mise-pkg-nix-build-seatbelt-v1"
+            } else {
+                "mise-pkg-nix-build-bwrap-v1"
             },
             prefix,
             staged,

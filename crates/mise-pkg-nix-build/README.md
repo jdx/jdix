@@ -5,9 +5,9 @@ Build trusted native derivations locally with one output per derivation. Evaluat
 There are two build modes:
 
 - **Store paths** (`StorePlan::from_runtime` and `BuildGraph`). Bubblewrap mounts verified, unrelocated objects read-only at their original `/nix/store/<hash>-<name>` paths, like Nix's sandbox. Builders keep the real store paths in shebangs, rpaths and wrappers. The output is relocated afterwards, like a cached object.
-- **Pre-relocated inputs** (`BuildPlan`). Inputs are relocated before the build and mounted at their private paths. The builder must be self-contained, and the output may not contain any `/nix/store/` reference. The native locked-flake builds and `BuildPlan::from_runtime` use this mode.
+- **Pre-relocated inputs** (`BuildPlan` and `RelocatedBuildGraph`). Inputs are relocated before the build and mounted at their private paths. The builder must be self-contained, and the output may not contain any `/nix/store/` reference. The native locked-flake builds and `BuildPlan::from_runtime` use this mode. It runs under Bubblewrap on Linux and Seatbelt on macOS.
 
-Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. Both modes reject structured attributes (`__structuredAttrs`), dynamic inputs, fixed-output or content-addressed builds, multiple outputs, reference constraints such as `allowedReferences`, and custom sandbox policies. Store-path builds are Linux only. There is no macOS sandbox and no seccomp filter yet.
+Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. Both modes reject structured attributes (`__structuredAttrs`), dynamic inputs, fixed-output or content-addressed builds, multiple outputs, reference constraints such as `allowedReferences`, and custom sandbox policies. Store-path builds are Linux only: on macOS, `StorePlan::from_runtime` and `BuildGraph::from_json` return `BuildError::Unsupported`, so use `RelocatedBuildGraph` there. There is no seccomp filter yet.
 
 ## Build with original store paths on Linux
 
@@ -53,21 +53,23 @@ Keep the build directory exclusively held throughout execution and retain all de
 To run the synthetic tests, point `MISE_PKG_TEST_STATIC_SH` at a trusted, statically linked BusyBox, such as `/usr/bin/busybox` on Debian and Ubuntu. The tests copy it into a disposable private directory and run it only inside Bubblewrap. The four-node graph checks scheduling and reuse. The store-path test builds a derivation whose builder script starts with a `#!/nix/store/...-busybox/bin/sh` shebang and records another input's store path. It checks the sandbox environment, the detected references and the relocated result, and that a reference outside the closure fails.
 
 ```sh
-MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --lib isolated_diamond -- --ignored
+MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --lib graph::tests::isolated_diamond -- --ignored
 MISE_PKG_TEST_STATIC_SH=/usr/bin/busybox cargo test --offline --locked -p mise-pkg-nix-build --test store -- --ignored
 ```
 
 Keep `TMPDIR` short. Relocation uses fixed-width paths, so the prefix must be shorter than the store paths it replaces.
 
-## Build with pre-relocated inputs on Linux
+## Build with pre-relocated inputs on Linux or macOS
 
-On Linux, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pkg_nix_runtime::DerivationPlan`. Bind each source or derivation output with `StagedInput::from_relocation(edge, original_store_path, &report)`. The caller must authenticate the graph, including the mapping from a derivation and output name to the original store path. Nix's top-level JSON alone cannot establish that mapping. Use a trusted `mise_pkg_relocate::Report` containing only verified dependencies of this build. Keep those private trees immutable and available for the lifetime of the result.
+On Linux or macOS, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pkg_nix_runtime::DerivationPlan`. Bind each source or derivation output with `StagedInput::from_relocation(edge, original_store_path, &report)`. The caller must authenticate the graph, including the mapping from a derivation and output name to the original store path. Nix's top-level JSON alone cannot establish that mapping. Use a trusted `mise_pkg_relocate::Report` containing only verified dependencies of this build. Keep those private trees immutable and available for the lifetime of the result.
 
-`execute_trusted()` on a runtime plan requires `/usr/bin/bwrap`. It runs the staged builder in new namespaces, including a user namespace in which it runs as uid 1000 and gid 100, with no external network, read-only input trees, a writable private build directory, and private proc and dev mounts. No host shell or system Nix is mounted. This mode requires a self-contained builder. Missing isolation fails the build. The older `from_json` entry point still requires caller-provided isolation and uses a distinct recipe identity.
+`execute_trusted()` on a runtime plan requires the host sandbox: `/usr/bin/bwrap` on Linux, `/usr/bin/sandbox-exec` on macOS. On Linux it runs the staged builder in new namespaces, including a user namespace in which it runs as uid 1000 and gid 100, with no external network, read-only input trees, a writable private build directory, and private proc and dev mounts. No host shell or system Nix is mounted. The current implementation requires a self-contained builder. Missing isolation fails the build.
+
+On macOS a Seatbelt profile denies everything by default, including network access, IPC, Mach services and every host file. It allows only reading and executing the staged inputs, reading, writing and executing the private build directory, `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` and the process's own `/dev/fd` entries. macOS has no supported static executables, so the profile also allows reading dyld and its shared cache, listing `/`, reading the metadata (never the entries) of the ancestors of the build directory and staged inputs, so the builder can call `getcwd`, and reading most sysctls (but not the process table). Nothing else from the host is readable, including `/bin/sh` and the libraries that Darwin derivations list in `__impureHostDeps`, so a builder must still be self-contained apart from the dyld shared cache. dyld strips `DYLD_*` variables from SIP-protected programs such as `sandbox-exec`, so the derivation environment travels as arguments to `/usr/bin/env -i` inside the sandbox and reaches only the builder. The launcher itself starts with an empty environment. The sandbox applies to every child of the builder and cannot be lifted. The older `from_json` entry point still requires caller-provided isolation and uses a distinct recipe identity.
 
 ## Check the sandbox
 
-Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the isolation every build uses (namespaces including a new user namespace, uid 1000, gid 100, the host name `localhost`, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`, and remembers a success for the rest of the process. This happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: user namespaces disabled by a sysctl, Docker, another container runtime, or AppArmor's restriction on unprivileged user namespaces. Hints come from marker files and sysctls, not from the control that actually denied the setup, so every hint recommends the binary cache first. The Docker hint names the options that relax its profiles only as a trade-off. A builder that fails is still reported as `BuildError::Failed`.
+Every isolated build first runs the host's `true` in the host sandbox. On macOS that is the Seatbelt profile every build starts from, plus permission to run `/usr/bin/true`. A failure that `sandbox-exec` reports itself (other than a failed `execvp` of the probe) refuses the build with `sandbox-exec`'s own message and no hint. On Linux it is a Bubblewrap sandbox with the isolation every build uses (namespaces including a new user namespace, uid 1000, gid 100, the host name `localhost`, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`. A success on either platform is remembered for the rest of the process. The check happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: user namespaces disabled by a sysctl, Docker, another container runtime, or AppArmor's restriction on unprivileged user namespaces. Hints come from marker files and sysctls, not from the control that actually denied the setup, so every hint recommends the binary cache first. The Docker hint names the options that relax its profiles only as a trade-off. A builder that fails is still reported as `BuildError::Failed`.
 
 Call `check_sandbox()` ahead of time to skip builds on a host that can't run them. An error means no build can run here, so go straight to a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when the check was inconclusive: it found no Bubblewrap setup failure but never saw the probe run. That happens when the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, those binds were refused, the probe was killed, or it couldn't be started because of a temporary resource limit (for example, running out of file descriptors or memory). Any other failure to launch Bubblewrap, such as a missing, non-executable or corrupt binary, is an error. An unverified result is not evidence that the sandbox works.
 
@@ -113,6 +115,37 @@ let module = helpers.file("module.nix")?;
 
 Each full archive must match its node's `narHash`, including files outside the selected `dir`. Reads stay inside that directory and reject symlinks. `flake_nix()` returns the selected UTF-8 entrypoint for flakes and `None` for source-only inputs. Limit downloads separately. The graph accepts at most 64 MiB of NARs, 100,000 entries and 8 MiB of indexed paths in total.
 
+### Fetch locked inputs
+
+`FetchedSources::fetch` produces those archives from the lock and a transport you supply. The transport is a closure that receives an HTTPS URL and returns a reader. The library never opens a network connection itself.
+
+```rust
+use mise_pkg_nix_build::{FetchedSources, FlakeSources};
+
+let fetched = FetchedSources::fetch(lock, lock_sha256, |url| http_get(url))?;
+let sources = FlakeSources::verify(lock, lock_sha256, &fetched.archives())?;
+```
+
+| Locked `type` | Download |
+| --- | --- |
+| `github` | `https://github.com/<owner>/<repo>/archive/<rev>.tar.gz`, or `https://<host>/api/v3/repos/<owner>/<repo>/tarball/<rev>` when `host` is set |
+| `gitlab` | `https://<host or gitlab.com>/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?sha=<rev>` |
+| `tarball` | The locked `url`, which must use HTTPS and contain no credentials |
+
+Every other type, including `git`, `path`, `indirect` and `mercurial`, fails with `BuildError::Unsupported` before any request is made. So do fetcher attributes that could change the tree, such as `submodules`.
+
+Each archive is decompressed (gzip, xz or plain tar) and unpacked in memory. Nothing is written to disk. As in current Nix, a lone top-level directory is stripped (otherwise the archive root is kept) and the tree is serialized as a NAR, with sorted entries, only the executable bit and symlinks kept as links. The NAR's SHA-256 must match the node's `narHash` before anything is returned. Absolute paths, `..`, device files, FIFOs and hard links to anything but an earlier regular file in the same archive are rejected. Xz dictionaries are limited to 96 MiB of decoder memory and each GNU long-name or PAX record to 64 KiB. File contents, names and link targets are charged to the NAR budget as they are read.
+
+Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Each transfer is bounded by the remaining budget plus a quarter and 1 MiB for archive overhead. The NARs use the same totals as `FlakeSources::verify`: 64 MiB of NARs and 100,000 entries, with each label charged. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
+
+`FlakeSources::verify` currently accepts only `github` and `gitlab` nodes on the default host. Fetched `tarball` and custom-host nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources`.
+
+An ignored test downloads two small inputs from github.com with `curl` and checks them against the `narHash` values of a real lock:
+
+```sh
+cargo test --locked -p mise-pkg-nix-build --test fetch -- --ignored
+```
+
 ### Check declarations before evaluation
 
 Call `sources.check_declarations(&root, root_sha256)?` to authenticate the separate root bundle and check every flake's declarations against the original lock edges, including unused children and exact follows paths. Obtain `root_sha256` independently using `LockedFlakeBundle::digest` on trusted sources. This step parses the entrypoints without evaluating outputs or resolving imports.
@@ -131,7 +164,7 @@ Planning includes the declaration check. No separate call is needed. If the root
 
 The returned `mise_pkg_nix_eval::PackagePlan` contains untrusted name, system, builder and argument values. It authorizes no execution. The planner makes no network requests and runs no builders.
 
-## Build a self-contained locked flake on Linux
+## Build a self-contained locked flake on Linux or macOS
 
 `BuildPlan::from_locked_flake` evaluates one package with the native evaluator. It reads the supplied strings in memory and never invokes Nix. The v7 lock must contain just the empty root. Pin both files independently because the lock does not authenticate the root source. The supported package has `name`, the host `system`, an approved `builder` and an optional `args` list. Each outer item becomes one argument. Strings, integers, booleans, null and nested lists are supported. For example, `[ 42 true false null [ "a" "b" ] ]` becomes `["42", "1", "", "", "a b"]`. Additional derivation attributes, external flake inputs and literal `/nix/store/` references in arguments are unsupported.
 
@@ -146,7 +179,7 @@ let plan = BuildPlan::from_locked_flake(&flake, &store, &builder)?;
 let output = plan.execute_trusted()?;
 ```
 
-Planning checks the file pins, selects the package, and checks the builder's path and digest. Only the explicit execution call starts the builder. It rechecks the executable and requires Bubblewrap. The builder receives `outputs=out` and `out` points to the final private output path. The private recipe ID includes both file pins, the package selection and evaluated attributes, the builder digest, staging receipt and store location.
+Planning checks the file pins, selects the package, and checks the builder's path and digest. Only the explicit execution call starts the builder. It rechecks the executable and requires the host sandbox (Bubblewrap or `sandbox-exec`). The builder receives `outputs=out` and `out` points to the final private output path. The private recipe ID includes both file pins, the package selection and evaluated attributes, the builder digest, staging receipt and store location.
 
 ### Include local imports
 
@@ -170,10 +203,32 @@ Produce `trusted_bundle_pin` with `LockedFlakeBundle::digest(&files)` when the c
 
 To reproduce the digest, hash the bytes `mise-pkg-nix-source-bundle-v1` followed by a zero byte and the file count. In ascending path order, append each path and then its exact contents, prefixing each field with its UTF-8 byte length. Encode the count and all lengths as unsigned 64-bit big-endian integers. Use SHA-256 throughout.
 
-The offline tests use a trusted static shell supplied via `MISE_PKG_TEST_STATIC_SH`. The two-file test builds `42`, rejects an edited import under the original pin, then builds `43` after explicitly pinning the changed fixture.
+On Linux the offline tests use a trusted static shell supplied via `MISE_PKG_TEST_STATIC_SH`. On macOS they run by default with an ad hoc signed copy of the host's `/bin/dash`. The two-file test builds `42`, rejects an edited import under the original pin, then builds `43` after explicitly pinning the changed fixture.
 
 ```sh
 cargo test --offline --locked -p mise-pkg-nix-build --test native -- --include-ignored
+```
+
+## Build a pre-relocated local graph on Linux or macOS
+
+`RelocatedBuildGraph` is the graph for pre-relocated inputs, and the only graph on macOS. Pass a trusted v4 JSON document containing the root and exactly the derivations to build locally. Use the bare `.drv` key for the root. Supply each external output and source once as a verified `StagedInput`. The graph executor needs no Nix executable. It requires the same host sandbox as a runtime plan.
+
+```rust
+use mise_pkg_nix_build::{RelocatedBuildCache, RelocatedBuildGraph};
+
+let graph = RelocatedBuildGraph::from_json(&json, root, &store, &staged)?;
+let mut cache = RelocatedBuildCache::default();
+let output = graph.execute_trusted(&mut cache)?;
+```
+
+`graph.order()` lists each local derivation once, dependencies first. A node sees its declared inputs and their closures. Its private recipe ID covers its own derivation, store location and staged bindings. For locally built inputs the binding includes both the child's recipe ID and its actual output digest. A change on one branch leaves independent siblings reusable.
+
+Keep the store exclusively held throughout execution and retain all dependencies while using the result. Share the in-memory `RelocatedBuildCache` between builds in that store. The executor audits each cached tree again before reuse. A failed build stops the graph and preserves successful dependencies for retry. A directory without a matching in-memory receipt remains occupied, including after a restart. These receipts have no upstream signing or substitution authority.
+
+To run the synthetic four-node graph offline on Linux, point `MISE_PKG_TEST_STATIC_SH` at a trusted statically linked shell that works when installed as `bin/sh`. The test copies it into a disposable private store and runs it only inside Bubblewrap. On macOS the test runs by default with an ad hoc signed copy of `/bin/dash` inside `sandbox-exec`.
+
+```sh
+cargo test --offline --locked -p mise-pkg-nix-build --lib relocated::tests::isolated_diamond -- --ignored
 ```
 
 ## Reproduce the offline integration test

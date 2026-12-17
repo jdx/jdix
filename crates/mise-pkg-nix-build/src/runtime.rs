@@ -33,20 +33,23 @@ pub(crate) fn document(plan: &DerivationPlan) -> Result<Vec<u8>, BuildError> {
 }
 
 impl BuildPlan {
-    /// Plan an isolated Linux build from a trusted official runtime evaluation.
-    /// The caller must authenticate the input graph and bind every direct edge.
-    /// No code runs during this step. On execution, Bubblewrap provides a
-    /// network namespace and only the staged inputs, private work/output area
-    /// and virtual devices. The builder must be self-contained (no host shell).
-    /// Unsupported hosts and missing isolation fail without a direct fallback.
+    /// Plan an isolated Linux or macOS build from a trusted official runtime
+    /// evaluation. The caller must authenticate the input graph and bind every
+    /// direct edge. No code runs during this step. On execution, Bubblewrap
+    /// (Linux) or Seatbelt (macOS) denies network access and provides only the
+    /// staged inputs, private work/output area and virtual devices. On macOS
+    /// dyld and its shared cache also stay readable. The builder must be
+    /// self-contained (no host shell, even one a Darwin derivation lists in
+    /// `__impureHostDeps`). Unsupported hosts and missing isolation fail
+    /// without a direct fallback.
     pub fn from_runtime(
         plan: &DerivationPlan,
         store: &Path,
         staged: &[StagedInput],
     ) -> Result<Self, BuildError> {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(BuildError::Unsupported(
-                "isolated builds require Linux Bubblewrap".into(),
+                "isolated builds require Linux Bubblewrap or macOS sandbox-exec".into(),
             ));
         }
         Self::prepare(&document(plan)?, store, staged, true)

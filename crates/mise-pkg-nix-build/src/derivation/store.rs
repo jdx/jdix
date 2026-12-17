@@ -54,6 +54,8 @@ pub struct StoreInputs {
 
 /// One isolated Linux build with its inputs at their original store paths.
 #[derive(Debug)]
+// Only the Bubblewrap launcher reads the build command and mounts.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub struct StorePlan {
     pub(crate) id: String,
     pub(crate) directory: PathBuf,
@@ -556,7 +558,7 @@ impl StorePlan {
         )?;
         fs::write(etc.join("hosts"), "127.0.0.1 localhost\n::1 localhost\n")?;
         let status = self
-            .isolate(&store, &build, &etc)
+            .isolate(&store, &build, &etc)?
             .stdin(std::process::Stdio::null())
             .status()
             .map_err(crate::SandboxError::Launch)?;

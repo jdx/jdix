@@ -1,6 +1,6 @@
 //! Shared canonical [Nix Archive](https://nix.dev/manual/nix/latest/protocols/nix-archive)
 //! decoder. Paths are relative, slash-separated bytes. Only the root is empty.
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -12,6 +12,14 @@ pub(crate) const MAX_DEPTH: usize = 64;
 
 pub(crate) fn padding(len: u64) -> &'static [u8] {
     &[0; 8][..(len.wrapping_neg() % 8) as usize]
+}
+
+/// Write one length-prefixed, zero-padded NAR string.
+pub(crate) fn write_string(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    let len = bytes.len() as u64;
+    out.write_all(&len.to_le_bytes())?;
+    out.write_all(bytes)?;
+    out.write_all(padding(len))
 }
 
 pub(crate) trait Sink<R> {

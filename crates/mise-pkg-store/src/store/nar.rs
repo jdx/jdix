@@ -1,6 +1,6 @@
 //! [Nix Archive format](https://nix.dev/manual/nix/latest/protocols/nix-archive)
 use super::{HashSet, PREFIX, Stage, invalid};
-use crate::nar::{self, MAGIC, MAX_DEPTH, MAX_NODES, Sink, padding};
+use crate::nar::{self, MAGIC, MAX_DEPTH, MAX_NODES, Sink, padding, write_string as string};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -177,13 +177,6 @@ pub(super) fn encode(path: &Path, out: &mut impl Write, links: &Links) -> io::Re
     string(out, MAGIC)?;
     let mut remaining = MAX_NODES - 1;
     encode_node(path, out, 0, &mut remaining, links)
-}
-
-fn string(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    let len = bytes.len() as u64;
-    out.write_all(&len.to_le_bytes())?;
-    out.write_all(bytes)?;
-    out.write_all(padding(len))
 }
 
 fn encode_node(

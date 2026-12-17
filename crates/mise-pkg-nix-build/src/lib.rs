@@ -7,22 +7,29 @@
 //! The executor maps that path to a private build directory, scans the output
 //! for references like Nix and rejects references outside the input closure.
 //! [StoreOutput::relocate] then copies the output and its runtime closure into
-//! a private prefix with `mise_pkg_relocate`.
+//! a private prefix with `mise_pkg_relocate`. This mode is Linux only.
 //!
-//! [BuildPlan] is the older mode for self-contained builders. Its inputs are
-//! relocated before the build and mounted at their private paths, and its
-//! audit rejects any literal scratch or `/nix/store/` reference. The caller owns
-//! evaluation, verification, relocation (including scripts and symlinks) and
-//! publication for pre-evaluated plans. [BuildPlan::from_locked_flake] and
-//! [BuildPlan::from_locked_flake_bundle] evaluate pinned inputs in memory.
-//! These constructors and [BuildPlan::from_runtime] require Linux Bubblewrap.
+//! [BuildPlan] and [RelocatedBuildGraph] are the older mode for self-contained
+//! builders. Their inputs are relocated before the build and mounted at their
+//! private paths, and the audit rejects any literal scratch or `/nix/store/`
+//! reference. The caller owns evaluation, verification, relocation (including
+//! scripts and symlinks) and publication for pre-evaluated plans.
+//! [BuildPlan::from_locked_flake] and [BuildPlan::from_locked_flake_bundle]
+//! evaluate pinned inputs in memory. These constructors, [BuildPlan::from_runtime]
+//! and [RelocatedBuildGraph] require the host sandbox: Bubblewrap on Linux,
+//! `sandbox-exec` (Seatbelt) on macOS.
 //! [BuildPlan::from_json] relies on caller-provided isolation.
 //!
-//! [check_sandbox] reports whether Bubblewrap works on this host and why not.
+//! [check_sandbox] reports whether the host sandbox works and why not.
 //! [FlakeSources::plan_package] inspects a package from pinned input archives
-//! offline. Its result cannot be passed to a [BuildPlan].
+//! offline. Its result cannot be passed to a [BuildPlan]. [FetchedSources]
+//! downloads those archives through a caller-supplied transport.
 //! Only execute trusted code. The caller owns resource limits. Keep input
 //! objects immutable and live for the lifetime of the output.
+//!
+//! [RelocatedBuildGraph] schedules a v4 graph on Linux or macOS from staged,
+//! pre-relocated inputs of the same verified graph. Return values describe
+//! local builds only.
 //!
 //! This subset excludes structured attributes, dynamic inputs, multiple
 //! outputs, fixed and content-addressed outputs, custom sandbox requests and
@@ -37,11 +44,11 @@ mod sandbox;
 mod sources;
 
 pub use derivation::{
-    BuildCache, BuildGraph, LocalObject, LockedFlake, LockedFlakeBundle, StagedBuilder,
-    StoreInputs, StoreOutput, StorePlan,
+    BuildCache, BuildGraph, LocalObject, LockedFlake, LockedFlakeBundle, RelocatedBuildCache,
+    RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
 };
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
-pub use sources::{BoundSource, FlakeSources};
+pub use sources::{BoundSource, FetchedSources, FlakeSources};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,6 +76,12 @@ pub enum BuildError {
     Sandbox(#[from] SandboxError),
     #[error("private build I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("fetching {url}: {source}")]
+    Fetch {
+        url: String,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Identifies the input edge in the official derivation. Use the base names

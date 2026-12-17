@@ -33,6 +33,7 @@ jobs:
           - nix_eval
           - relocate_rewrite
           - source_nar
+          - source_tarball
     steps:
       # The triggering commit, not a moving branch, so every target and any
       # rerun fuzz the same code that the artifacts and issue name.

@@ -52,7 +52,10 @@ impl BuildGraph {
         inputs: &StoreInputs,
     ) -> Result<Self, BuildError> {
         if !cfg!(target_os = "linux") {
-            return Err(Unsupported("graph builds require Linux Bubblewrap".into()));
+            return Err(Unsupported(
+                "store-path graph builds require Linux Bubblewrap; use RelocatedBuildGraph on macOS"
+                    .into(),
+            ));
         }
         let doc: Document = serde_json::from_slice(json)?;
         if doc.version != 4 {

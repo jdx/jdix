@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use mise_pkg_nix_build::{BuildError, BuildPlan, Input, LockedFlake, StagedBuilder, StagedInput};
 use sha2::{Digest, Sha256};
@@ -9,6 +9,39 @@ const SOURCE: &str = include_str!("fixtures/native/flake.nix");
 const LOCK: &str = include_str!("fixtures/native/flake.lock");
 const EXE: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool/bin/sh";
 const OBJECT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+
+/// Replace the fixtures' system with this host's.
+fn host_system(source: &str) -> String {
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    source.replace("x86_64-linux", &format!("{}-{os}", std::env::consts::ARCH))
+}
+
+/// A builder that runs in the host sandbox. On macOS that is a copy of the
+/// host's `dash`, which needs only libSystem. macOS kills a copied platform
+/// binary at exec unless it is signed again, and an ad hoc signature is part
+/// of the bytes. Linux needs a static shell, which the host rarely provides.
+fn trusted_shell() -> Vec<u8> {
+    if cfg!(target_os = "macos") {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sh");
+        fs::copy("/bin/dash", &path).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .env_clear()
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(&path)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "codesign failed");
+        fs::read(path).unwrap()
+    } else {
+        fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap()
+    }
+}
 
 struct Fixture {
     store: tempfile::TempDir,
@@ -30,7 +63,7 @@ impl Fixture {
         fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
         Self {
             store,
-            source: SOURCE.replace("x86_64-linux", &format!("{}-linux", std::env::consts::ARCH)),
+            source: host_system(SOURCE),
             input: StagedInput {
                 input: Input::Source(OBJECT.into()),
                 store_name: OBJECT.into(),
@@ -151,10 +184,12 @@ fn rejects_builder_changes_before_planning_and_execution() {
 }
 
 #[test]
-#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"
+)]
 fn locked_flake_builds_offline_without_nix() {
-    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
-    let f = Fixture::new(&shell);
+    let f = Fixture::new(&trusted_shell());
     let plan = f.plan(&f.flake(), EXE).unwrap();
     let out = plan.output_path();
     let built = plan.execute_trusted().unwrap();

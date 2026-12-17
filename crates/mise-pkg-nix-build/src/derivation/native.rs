@@ -36,20 +36,24 @@ pub struct StagedBuilder<'a> {
 }
 
 impl BuildPlan {
-    /// Evaluate one native Linux package with [mise_pkg_nix_eval::plan_locked_package].
+    /// Evaluate one package for this Linux or macOS host with
+    /// [mise_pkg_nix_eval::plan_locked_package].
     /// No package code runs here. Only the approved builder's source object
     /// and verified closure are available as inputs. Literal store references
     /// in arguments lack input context in this subset and are unsupported.
     ///
     /// Keep the private store exclusively held and the staged trees immutable
-    /// through [Self::execute_trusted]. Execution always requires Bubblewrap.
+    /// through [Self::execute_trusted]. Execution always requires the host
+    /// sandbox: Bubblewrap on Linux, `sandbox-exec` on macOS.
     pub fn from_locked_flake(
         flake: &LockedFlake<'_>,
         store: &Path,
         builder: &StagedBuilder<'_>,
     ) -> Result<Self, BuildError> {
-        if !cfg!(target_os = "linux") {
-            return Err(Unsupported("native builds require Linux Bubblewrap".into()));
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(Unsupported(
+                "native builds require Linux Bubblewrap or macOS sandbox-exec".into(),
+            ));
         }
         if Sha256::digest(flake.source)[..] != flake.source_sha256
             || Sha256::digest(flake.lock)[..] != flake.lock_sha256
@@ -57,7 +61,11 @@ impl BuildPlan {
             return Err(Invalid("flake source or lock digest mismatch".into()));
         }
         let identity = NativeIdentity {
-            policy: "mise-pkg-native-flake-bwrap-v2",
+            policy: if cfg!(target_os = "macos") {
+                "mise-pkg-native-flake-seatbelt-v1"
+            } else {
+                "mise-pkg-native-flake-bwrap-v2"
+            },
             source_sha256: flake.source_sha256,
             lock_sha256: flake.lock_sha256,
             package: flake.package,
