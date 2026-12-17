@@ -94,6 +94,7 @@ if (echo escaped > "$NIX_STORE/escape") 2>/dev/null; then exit 92; fi
 [[ ! -e marker ]]
 echo private > marker
 set -- ignored
+cd "$stdenv"
 export answer=40 PATH="$nativeBuildInputs"
 "#,
     );

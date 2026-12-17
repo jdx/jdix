@@ -164,12 +164,26 @@ impl StorePlan {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn dev_command(&self, etc: &Path) -> Command {
+    pub(crate) fn dev_command(
+        &self,
+        etc: &Path,
+        checkout: Option<std::os::fd::OwnedFd>,
+    ) -> Result<Command, BuildError> {
+        use command_fds::{CommandFdExt, FdMapping};
         let mut sandbox = Command::new(LAUNCHER);
         sandbox.env_clear().args(ISOLATION);
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
         self.mount_inputs(&mut sandbox);
-        self.command(sandbox, etc)
+        if let Some(root) = checkout {
+            sandbox
+                .fd_mappings(vec![FdMapping {
+                    parent_fd: root,
+                    child_fd: 3,
+                }])
+                .map_err(io::Error::other)?;
+            sandbox.args(["--ro-bind-fd", "3", "/workspace"]);
+        }
+        Ok(self.command(sandbox, etc))
     }
 
     fn mount_inputs(&self, sandbox: &mut Command) {

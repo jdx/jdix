@@ -74,7 +74,7 @@ impl DevShellPlan {
         let out = work.join("out");
         names.insert(&plan.output, physical(&out)?);
         let mut command = Command::new(shell);
-        command.env_clear().args(&plan.args).args(argv);
+        command.env_clear().args(&plan.args).arg(&work).args(argv);
         for (key, value) in &plan.env {
             command.env(key, rewrite(value, &names)?);
         }

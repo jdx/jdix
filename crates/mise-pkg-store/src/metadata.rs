@@ -137,6 +137,7 @@ impl Client {
         // Transport fields are unsigned. Never hand arbitrary URLs to the caller.
         let (compression, suffix) = match field("Compression")? {
             "zstd" => (Compression::Zstd, ".nar.zst"),
+            "xz" => (Compression::Xz, ".nar.xz"),
             "none" => (Compression::None, ".nar"),
             _ => return Err("unsupported compression"),
         };

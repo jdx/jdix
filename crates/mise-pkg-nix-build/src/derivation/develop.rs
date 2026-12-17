@@ -8,11 +8,14 @@ use crate::{SandboxError, check_sandbox};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
-use std::ffi::OsStr;
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::process::Output;
+use std::{
+    ffi::OsStr,
+    os::fd::OwnedFd,
+    path::{Component, PathBuf},
+    process::{Command, ExitStatus, Output},
+};
 
 #[cfg(target_os = "macos")]
 mod darwin;
@@ -22,13 +25,26 @@ mod darwin;
 const SETUP: &str = r#"
 set -e
 readonly mise_dev_home="$NIX_BUILD_TOP"
+readonly mise_dev_dir="$1"
+shift
 readonly -a mise_dev_argv=("$@")
 set --
+# Check access under the actual sandbox identity before setup runs.
+if [[ $mise_dev_dir != "$mise_dev_home" ]] &&
+   [[ ! -r /workspace || ! -x /workspace || ! -r $mise_dev_dir || ! -x $mise_dev_dir ]]; then
+    echo "development checkout or working directory is inaccessible in the sandbox" >&2
+    exit 125
+fi
 trap 'if (( $? == 0 )); then echo "stdenv setup exited before the command" >&2; exit 125; fi' EXIT
-. "$stdenv/setup" >&2
+. "$stdenv/setup" </dev/null >&2
 mise_setup_status=$?
 if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
 export HOME="$mise_dev_home"
+builtin cd -P -- "$mise_dev_dir" || exit 125
+[[ . -ef "$mise_dev_dir" ]] || exit 125
+if [[ $mise_dev_dir != "$mise_dev_home" && $PWD != /workspace && $PWD != /workspace/* ]]; then
+    exit 125
+fi
 exec -- "${mise_dev_argv[@]}"
 "#;
 
@@ -38,8 +54,9 @@ exec -- "${mise_dev_argv[@]}"
 ///
 /// Like `nix develop --command`, run the tool in the environment initialized
 /// by the shell's stdenv instead of building the shell output. This is a pure,
-/// disposable environment: no host checkout, network, credentials or shell
-/// startup files. The user shell hook is returned as data and never evaluated.
+/// disposable environment with no host network or inherited environment.
+/// Only Linux `status_trusted_in` mounts a checkout. The user shell hook
+/// is returned as data and never evaluated.
 pub struct DevShellPlan {
     plan: StorePlan,
     hook: Option<String>,
@@ -153,6 +170,44 @@ impl DevShellPlan {
     /// replace the EXIT trap or exec another program, so success alone cannot
     /// attest that the requested command ran.
     pub fn run_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
+        self.invoke(argv, None, Command::output)
+    }
+
+    /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
+    /// See [Self::run_trusted] for the trust and exit status contract. Setup
+    /// receives null stdin. This does not allocate a terminal or enable hooks.
+    pub fn status_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<ExitStatus, BuildError> {
+        self.invoke(argv, None, Command::status)
+    }
+
+    /// Like [Self::status_trusted], with an explicit read-only checkout.
+    ///
+    /// Supply an absolute checkout directory and a relative working directory
+    /// within it (use `.` for the root). Neither may traverse symlinks or
+    /// parent components. The entire checkout is visible at /workspace,
+    /// including untracked files, Git metadata, sockets and nested mounts.
+    /// Only supply a trusted tree safe to expose to setup and the command.
+    /// Keep it and its ancestors stable until the command exits. The sandbox
+    /// may lack host supplementary groups. It returns 125 before setup if
+    /// it cannot read and traverse the checkout root and working directory.
+    ///
+    /// Requires Linux openat2 and Bubblewrap --ro-bind-fd. Failure never
+    /// retries with a path-based mount or outside the sandbox.
+    pub fn status_trusted_in(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: &Path,
+        cwd: &Path,
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(argv, Some(Checkout::open(checkout, cwd)?), Command::status)
+    }
+
+    fn invoke<T>(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: Option<Checkout>,
+        run: impl FnOnce(&mut Command) -> std::io::Result<T>,
+    ) -> Result<T, BuildError> {
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();
             program.is_empty() || program.starts_with(b"-")
@@ -162,10 +217,65 @@ impl DevShellPlan {
         check_sandbox()?;
         let etc = tempfile::tempdir()?;
         StorePlan::write_etc(etc.path())?;
-        self.plan
-            .dev_command(etc.path())
-            .args(argv)
-            .output()
-            .map_err(|err| SandboxError::Launch(err).into())
+        let (root, cwd) = match checkout {
+            Some(checkout) => (Some(checkout.root), checkout.cwd),
+            None => (None, PathBuf::from("/build")),
+        };
+        let mut command = self.plan.dev_command(etc.path(), root)?;
+        run(command.arg(cwd).args(argv)).map_err(|err| SandboxError::Launch(err).into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct Checkout {
+    root: OwnedFd,
+    cwd: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Checkout {
+    fn open(root: &Path, cwd: &Path) -> Result<Self, BuildError> {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+
+        if !root.is_absolute()
+            || root.parent().is_none()
+            || root.components().any(|c| c == Component::ParentDir)
+            || ["/proc", "/sys", "/dev"]
+                .iter()
+                .any(|p| root.starts_with(p))
+        {
+            return Err(Invalid("expected an absolute checkout directory".into()));
+        }
+        let mut directory = PathBuf::from("/workspace");
+        for component in cwd.components() {
+            match component {
+                Component::Normal(name) => directory.push(name),
+                Component::CurDir => (),
+                _ => {
+                    return Err(Invalid(
+                        "expected a checkout-relative working directory".into(),
+                    ));
+                }
+            }
+        }
+
+        // Pin the mount source without following links in any component.
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let root = openat2(CWD, root, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
+            .map_err(|err| Invalid(format!("opening checkout: {err}")))?;
+        if !cwd.as_os_str().is_empty() {
+            openat2(
+                &root,
+                cwd,
+                flags,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+            .map_err(|err| Invalid(format!("opening checkout working directory: {err}")))?;
+        }
+        Ok(Self {
+            root,
+            cwd: directory,
+        })
     }
 }
