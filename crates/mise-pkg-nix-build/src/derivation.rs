@@ -140,7 +140,6 @@ impl Derivation {
                 | "__sandboxProfile"
                 | "__propagatedSandboxProfile"
                 | "__propagatedImpureHostDeps"
-                | "passAsFile"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
                 // Ordinary Darwin stdenv declares these system files even for
@@ -158,8 +157,7 @@ impl Derivation {
                                     | "/dev/urandom"
                             )
                         }) => {}
-                "passAsFile"
-                | "requiredSystemFeatures"
+                "requiredSystemFeatures"
                 | "exportReferencesGraph"
                 | "allowedReferences"
                 | "allowedRequisites"
@@ -197,6 +195,9 @@ impl Derivation {
     /// variables only.
     fn validate_relocated(&self, name: &str) -> Result<&str, BuildError> {
         let out = self.validate(name)?;
+        if self.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
+            return Err(Unsupported("passAsFile".into()));
+        }
         if self.structured_attrs.is_some() {
             return Err(Unsupported(
                 "structured attributes need original store paths; use BuildGraph".into(),
