@@ -22,7 +22,8 @@ pub struct BuildCache {
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u32,
-    derivations: BTreeMap<String, serde_json::Value>,
+    // Raw text, so typed parsing still rejects duplicate fields.
+    derivations: BTreeMap<String, Box<serde_json::value::RawValue>>,
 }
 
 /// A local node: a sandboxed build, or a fixed output realized natively.
@@ -88,10 +89,10 @@ impl BuildGraph {
         }
         let mut drvs = BTreeMap::new();
         for (name, value) in doc.derivations {
-            let recipe = if is_fixed(&value) {
-                Recipe::Fixed(Fixed::parse(&name, value)?)
+            let recipe = if is_fixed(value.get()) {
+                Recipe::Fixed(Fixed::parse(&name, value.get())?)
             } else {
-                let drv: Derivation = serde_json::from_value(value)?;
+                let drv: Derivation = serde_json::from_str(value.get())?;
                 drv.validate(&name)?;
                 Recipe::Build(drv)
             };

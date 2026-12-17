@@ -596,20 +596,118 @@ fn a_hash_mismatch_fails_closed_before_any_consumer() {
     assert!(matches!(error, BuildError::Fetch { .. }), "{error}");
     assert_eq!(s.builds.read_dir().unwrap().count(), 0);
 
-    // Credentials in a URL are never passed to the transport.
-    let (doc, _) = hello(
-        &["https://user:secret@example.invalid/a"],
-        FixedHash::Flat(sha256(b"x")),
-    );
+    // A URL with credentials is skipped like a plain HTTP mirror, in either
+    // position. With nothing else to try, the build fails.
+    let secret = "https://user:secret@example.invalid/b";
+    let public = "https://example.invalid/b";
+    for urls in [[secret, public], [public, secret]] {
+        let s = scratch();
+        let (doc, _) = hello(&urls, FixedHash::Flat(sha256(b"x")));
+        let server = Server::new(&[(public, b"x")]);
+        plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(
+                &mut BuildCache::default(),
+                &mut Fetcher::new(|url: &str| server.get(url)),
+            )
+            .unwrap();
+        assert_eq!(server.requests(), [public]);
+    }
+    let (doc, _) = hello(&[secret], FixedHash::Flat(sha256(b"x")));
     let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|_: &str| -> io::Result<&'static [u8]> { panic!("requested") }),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("no HTTPS URL")),
+        "{error}"
+    );
+    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn fetchzip_requires_one_top_level_entry() {
+    // Two top-level files hash to a valid tree, but fetchzip's script
+    // rejects the archive, so the native path does too.
+    let s = scratch();
+    let mut builder = tar::Builder::new(Vec::new());
+    for name in ["a", "b"] {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(1);
+        builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+    }
+    let archive = builder.into_inner().unwrap();
+    let file: &[&[u8]] = &[b"(", b"type", b"regular", b"contents", b"x", b")"];
+    let mut tokens: Vec<&[u8]> = vec![b"(", b"type", b"directory"];
+    for name in [b"a", b"b"] {
+        tokens.extend([b"entry".as_slice(), b"(", b"name", name, b"node"]);
+        tokens.extend(file);
+        tokens.push(b")");
+    }
+    tokens.push(b")");
+    let mut doc: Value = serde_json::from_str(GITHUB).unwrap();
+    pin(&mut doc, GITHUB_DRV, FixedHash::Nar(sha256(&nar(&tokens))));
+    let server = Server::new(&[(
+        "https://github.com/jqlang/jq/archive/jq-1.7.1.tar.gz",
+        &archive,
+    )]);
+    let error = plan(&doc, GITHUB_DRV, &s, &StoreInputs::default())
         .unwrap()
         .execute_trusted_with_fetcher(
             &mut BuildCache::default(),
             &mut Fetcher::new(|url: &str| server.get(url)),
         )
         .unwrap_err();
-    assert!(matches!(error, BuildError::Invalid(_)), "{error}");
-    assert_eq!(server.requests(), ["https://example.invalid/a"]);
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("top-level")),
+        "{error}"
+    );
+    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn repeated_fields_are_rejected() {
+    let s = scratch();
+    // A repeated structured attribute in a fixed output.
+    let text = HELLO.replacen(
+        "\"structuredAttrs\": {",
+        "\"structuredAttrs\": {\"urls\": [\"https://elsewhere.invalid/\"],",
+        1,
+    );
+    assert_ne!(text, HELLO);
+    let error = BuildGraph::from_json(
+        text.as_bytes(),
+        HELLO_DRV,
+        &s.builds,
+        &StoreInputs::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, BuildError::Json(_)), "{error}");
+    // A repeated builder in an ordinary node.
+    let (mut doc, path) = hello(
+        &["https://example.invalid/x"],
+        FixedHash::Flat(sha256(b"x")),
+    );
+    let consumer = with_consumer(&mut doc, HELLO_DRV, &path);
+    let text = serde_json::to_string(&doc).unwrap();
+    let repeated = text.replacen(
+        "\"args\":[\"-c\"",
+        "\"builder\":\"/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-other/bin/sh\",\"args\":[\"-c\"",
+        1,
+    );
+    assert_ne!(repeated, text);
+    let inputs = tool(&s, b"never run");
+    assert!(BuildGraph::from_json(text.as_bytes(), consumer, &s.builds, &inputs).is_ok());
+    let error = BuildGraph::from_json(repeated.as_bytes(), consumer, &s.builds, &inputs)
+        .err()
+        .unwrap();
+    assert!(matches!(error, BuildError::Json(_)), "{error}");
 }
 
 #[test]
@@ -687,17 +785,26 @@ struct Cache {
 
 impl Cache {
     fn new(store_path: &str, nar: Vec<u8>) -> Self {
+        Self::with_references(store_path, nar, &[])
+    }
+
+    fn with_references(store_path: &str, nar: Vec<u8>, references: &[&str]) -> Self {
         use ed25519_dalek::{Signer, SigningKey};
         let signer = SigningKey::from_bytes(&[9; 32]);
         let public = BASE64_STANDARD.encode(signer.verifying_key().as_bytes());
         let hash = nix32(&sha256(&nar));
         let size = nar.len();
-        let sig = signer.sign(format!("1;{store_path};{hash};{size};").as_bytes());
+        let mut sorted = references.to_vec();
+        sorted.sort_unstable();
+        let fingerprint = format!("1;{store_path};{hash};{size};{}", sorted.join(","));
+        let sig = signer.sign(fingerprint.as_bytes());
+        let names: Vec<_> = references.iter().map(|r| &r[11..]).collect();
         let narinfo = format!(
             "StorePath: {store_path}\nURL: nar/{}.nar\nCompression: none\n\
              FileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\n\
-             Sig: test-1:{}\n",
+             References: {}\nSig: test-1:{}\n",
             &hash[7..],
+            names.join(" "),
             BASE64_STANDARD.encode(sig.to_bytes())
         );
         Self {
@@ -783,6 +890,28 @@ fn the_binary_cache_is_consulted_before_any_download() {
         )
         .unwrap_err();
     assert!(matches!(error, BuildError::Cache(_)), "{error}");
+    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+
+    // A signed root with references stops before any other narinfo or archive.
+    let s = scratch();
+    let dependency = "/nix/store/dddddddddddddddddddddddddddddddd-dependency";
+    let referencing = Cache::with_references(&path, file_nar(data, false), &[dependency]);
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| upstream.get(url))
+                .with_binary_cache(&referencing.client, |key: &str| referencing.get(key)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("references")),
+        "{error}"
+    );
+    assert_eq!(
+        *referencing.requests.borrow(),
+        [format!("{}.narinfo", &path[11..43])]
+    );
     assert_eq!(s.builds.read_dir().unwrap().count(), 0);
 
     // A validly signed object whose contents do not match the hash fails.

@@ -38,6 +38,9 @@ pub struct TarballNar {
     pub nar: Vec<u8>,
     /// Nodes in the archive, including the root directory.
     pub entries: usize,
+    /// Entries at the top level of the archive, before a lone directory is
+    /// stripped. fetchzip with `stripRoot` requires exactly one.
+    pub top_level: usize,
 }
 
 /// Unpack a gzip, xz or uncompressed tar archive and serialize it as a NAR
@@ -99,6 +102,7 @@ pub fn nar_from_tarball(
     drop(tar);
     let mut entries = tree.entries;
     let mut top = std::mem::take(&mut tree.root);
+    let top_level = top.len();
     let root = match top.pop_first() {
         Some((_, Node::Directory(root))) if top.is_empty() => root,
         first => {
@@ -122,7 +126,11 @@ pub fn nar_from_tarball(
     let nar = out.bytes;
     // Authenticate the exact bytes and re-check them with the shared decoder.
     VerifiedSource::verify_bounded(&nar, nar_hash, limits.nar_bytes, nar.len())?;
-    Ok(TarballNar { nar, entries })
+    Ok(TarballNar {
+        nar,
+        entries,
+        top_level,
+    })
 }
 
 const XZ_MEMORY_KIB: u32 = 96 << 10;

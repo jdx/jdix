@@ -84,7 +84,7 @@ struct Json {
     inputs: Inputs,
     outputs: BTreeMap<String, JsonOutput>,
     #[serde(default)]
-    structured_attrs: Option<Map<String, Value>>,
+    structured_attrs: Option<Attrs>,
 }
 
 #[derive(Deserialize)]
@@ -143,10 +143,52 @@ pub(super) struct Fixed {
     recipe: Result<Recipe, String>,
 }
 
-pub(super) fn is_fixed(value: &Value) -> bool {
-    value["outputs"]
-        .as_object()
-        .is_some_and(|outputs| outputs.values().any(|o| o.get("hash").is_some()))
+/// Whether a derivation's outputs carry a hash. Anything that does not parse
+/// here is left to the ordinary parser to reject.
+pub(super) fn is_fixed(json: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Probe {
+        outputs: BTreeMap<String, ProbeOutput>,
+    }
+    #[derive(Deserialize)]
+    struct ProbeOutput {
+        #[serde(default)]
+        hash: Option<serde::de::IgnoredAny>,
+    }
+    serde_json::from_str::<Probe>(json)
+        .is_ok_and(|probe| probe.outputs.values().any(|o| o.hash.is_some()))
+}
+
+/// Structured attributes with each key at most once. A JSON object with a
+/// repeated key would otherwise keep only its last value.
+struct Attrs(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for Attrs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Attrs;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object of structured attributes")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Attrs, A::Error> {
+                let mut attrs = Map::new();
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    if attrs.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate attribute {key}"
+                        )));
+                    }
+                    attrs.insert(key, value);
+                }
+                Ok(Attrs(attrs))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
@@ -154,9 +196,9 @@ fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
 }
 
 impl Fixed {
-    pub(super) fn parse(drv: &str, value: Value) -> Result<Self, BuildError> {
+    pub(super) fn parse(drv: &str, text: &str) -> Result<Self, BuildError> {
         check_name(drv)?;
-        let json: Json = serde_json::from_value(value)?;
+        let json: Json = serde_json::from_str(text)?;
         if !drv.ends_with(".drv") || json.version != 4 {
             return Err(Unsupported("expected v4 .drv".into()));
         }
@@ -205,7 +247,7 @@ impl Fixed {
         let out = path[STORE.len()..].to_owned();
         let inputs = json.inputs.required()?;
         let recipe = match &json.structured_attrs {
-            Some(attrs) => recipe(attrs, method, hash, &inputs),
+            Some(Attrs(attrs)) => recipe(attrs, method, hash, &inputs),
             None => Err("unsupported fetcher without structured fetchurl attributes".into()),
         };
         Ok(Self {
@@ -303,22 +345,19 @@ impl Fixed {
                 None => urls.push(url.clone()),
             }
         }
-        // Only HTTPS goes to the transport, never plain HTTP, FTP or a file.
-        urls.retain(|url| url.starts_with("https://"));
-        for url in &urls {
-            let authority = url["https://".len()..]
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or_default();
-            if authority.is_empty()
-                || authority.contains('@')
-                || url
+        // Only HTTPS without credentials goes to the transport, never plain
+        // HTTP, FTP or a file. Like an unreachable mirror, skip the rest.
+        urls.retain(|url| {
+            let Some(rest) = url.strip_prefix("https://") else {
+                return false;
+            };
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            !authority.is_empty()
+                && !authority.contains('@')
+                && !url
                     .bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-            {
-                return Err(Invalid(format!("{}: unsupported URL {url:?}", self.drv)));
-            }
-        }
+        });
         let mut failure = None;
         for url in urls {
             // A transport failure tries the next URL, as fetchurl does. Once
@@ -354,11 +393,25 @@ impl Fixed {
         {
             let store_path = self.store_path();
             let narinfo = format!("{}.narinfo", &self.out[..32]);
-            let installed = match client.install(&store_path, directory, &mut *fetch) {
+            // A fixed output has no references. The installer resolves the
+            // whole closure before downloading any archive, so refusing any
+            // other narinfo stops a root with references before its payloads.
+            let mut root_only = |key: &str| {
+                if key.ends_with(".narinfo") && key != narinfo {
+                    return Err(io::Error::other("fixed output has references"));
+                }
+                fetch(key)
+            };
+            let installed = match client.install(&store_path, directory, &mut root_only) {
                 Err(mise_pkg_store::Error::Fetch { key, source })
                     if key == narinfo && source.kind() == io::ErrorKind::NotFound =>
                 {
                     return Ok(None);
+                }
+                Err(mise_pkg_store::Error::Fetch { key, .. })
+                    if key.ends_with(".narinfo") && key != narinfo =>
+                {
+                    return Err(self.failed("cached output has references"));
                 }
                 result => result?,
             };
@@ -465,6 +518,11 @@ impl Fixed {
                     }
                 })?;
                 drop(archive);
+                // fetchzip's script fails unless the archive has exactly one
+                // top-level entry. The decoder keeps the root otherwise.
+                if unpacked.top_level != 1 {
+                    return Err(self.failed("fetchzip requires exactly one top-level entry"));
+                }
                 let tree = LargeSource::verify(&unpacked.nar, &sri)
                     .map_err(|err| self.failed(&err.to_string()))?;
                 materialize(&tree, &path)?;

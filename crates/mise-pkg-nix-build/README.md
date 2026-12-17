@@ -65,8 +65,8 @@ let output = BuildGraph::from_json(&json, root, &builds, &inputs)?
 
 Each fixed output is realized in its own directory under `builds`:
 
-1. With a binary cache, look up the output path first. A signed object is installed with `Client::install`, must have no references and must match the pinned hash. The cache transport must return `io::ErrorKind::NotFound` for a missing `.narinfo`. That is a miss. Any other cache failure stops the build.
-2. On a miss, realize a supported fetcher natively. The derivation's URLs go to the `Fetcher`'s transport in order. A transport error tries the next URL, as `fetchurl` does. Only `https://` URLs without credentials are requested. Plain HTTP and FTP mirrors are skipped. Once a response is accepted, any failure is final.
+1. With a binary cache, look up the output path first. A signed object is installed with `Client::install` and must match the pinned hash. It must have no references: a root whose narinfo lists any fails before another narinfo or any archive is requested. The cache transport must return `io::ErrorKind::NotFound` for a missing `.narinfo`. That is a miss. Any other cache failure stops the build.
+2. On a miss, realize a supported fetcher natively. The derivation's URLs go to the `Fetcher`'s transport in order. A transport error tries the next URL, as `fetchurl` does. Only `https://` URLs without credentials are requested. Plain HTTP, FTP and URLs with credentials are skipped. Once a response is accepted, any failure is final.
 3. Check the result against the pinned hash before it becomes a `LocalObject` with no references. A mismatch fails with `BuildError::Fixed` and removes the directory, so no consumer runs.
 
 Supported fetchers are recognized from the structured attributes of nixpkgs' `fetchurl` (as of nixpkgs `dd3cfcafd3168dacca0c76edcb40f60247041ade`):
@@ -74,7 +74,7 @@ Supported fetchers are recognized from the structured attributes of nixpkgs' `fe
 | Fetcher | Attributes | Output |
 | --- | --- | --- |
 | `fetchurl` | `urls`, empty `postFetch`, `downloadToTemp = false` | The download as a file. `flat` with SHA-256 or SHA-512, or `recursive` with `executable` or `recursiveHash` |
-| `fetchzip`, `fetchFromGitHub` | `downloadToTemp = true` and fetchzip's own `postFetch` with `stripRoot = true` | The unpacked gzip, xz or plain tarball with its lone top-level directory stripped, `recursive` with SHA-256 |
+| `fetchzip`, `fetchFromGitHub` | `downloadToTemp = true` and fetchzip's own `postFetch` with `stripRoot = true` | The unpacked gzip, xz or plain tarball, which must have exactly one top-level entry. A lone directory is stripped. `recursive` with SHA-256 |
 
 `mirror://<site>/<path>` URLs are resolved with the derivation's `mirrorsListFile`, which must be bound as a source like any other input. Its `declare -a _mirror_<site>=(...)` lines are read, unknown sites are skipped as in `fetchurl`, and the `NIX_MIRRORS_*` and hashed-mirror fallbacks are not used. Downloads are limited to 1 GiB for files and 256 MiB of unpacked NAR for archives. An archive is held in memory, bounded by the unpacker's own budget: the NAR limit plus 4 KiB of tar overhead for each of up to 100,000 entries. Archives follow the unpacking rules of `FetchedSources`, and names are written as raw bytes.
 
