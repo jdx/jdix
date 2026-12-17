@@ -76,7 +76,7 @@ class Updates(unittest.TestCase):
         if tags:
             observe(capture, "releases/example/demo/latest.json",
                     "https://api.github.com/repos/example/demo/releases/latest", encode(self.latest))
-            observe(capture, "releases/example/demo/tags/v2029.100.json",
+            observe(capture, f"releases/example/demo/tags/{digest(b'v2029.100')}.json",
                     "https://api.github.com/repos/example/demo/releases/tags/v2029.100", encode(self.earlier))
         return capture, digest((capture / "sources.jsonl").read_bytes())
 
@@ -121,7 +121,7 @@ class Updates(unittest.TestCase):
         _, report = propose(self.rows, {OLD: [Snapshot(self.old, self.old_sha)]},
                             Snapshot(self.new, self.new_sha), Evidence(proof, expected))
         self.assertEqual(report["evidence_needed"], {
-            "releases/example/demo/tags/v2029.100~old%2B2.json":
+            f"releases/example/demo/tags/{digest(b'v2029.100~old+2')}.json":
                 "https://api.github.com/repos/example/demo/releases/tags/v2029.100~old%2B2",
         })
 

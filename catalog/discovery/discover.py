@@ -7,6 +7,7 @@ import json
 import re
 import sys
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from urllib.parse import quote
 
@@ -155,8 +156,12 @@ def release_tag_segment(tag):
         "unsupported release tag",
     )
     encoded = quote(tag, safe="")
-    require(len(encoded) + len(".json") <= 255, "oversized release tag filename")
+    require(len(encoded) <= 512, "oversized release tag")
     return encoded
+
+
+def release_tag_observation(repository, tag):
+    return f"releases/{repository}/tags/{sha256(tag.encode()).hexdigest()}.json"
 
 
 def newer_release(row, version):

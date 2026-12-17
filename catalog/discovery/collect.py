@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 
 from catalog.discovery.candidates import Closures, build_evidence, resolve
 from catalog.discovery.capture import Capture, LEDGER_LIMIT, Missing, decode, digest, read
-from catalog.discovery.discover import BASE32, GITHUB, HYDRA, SYSTEMS, release_tag_segment, require
+from catalog.discovery.discover import BASE32, GITHUB, HYDRA, SYSTEMS, release_tag_observation, release_tag_segment, require
 from catalog.discovery.release import (
     BASE, RELEASE, RELEASE_FILES, commit_tree, evaluation_members, package_hint, packages,
     release_inputs, release_page, release_revision, store_paths,
@@ -49,15 +49,17 @@ def update_observation(path, query):
         return f"ancestry/{compare[1]}...{compare[2]}.json"
     release = GITHUB_RELEASE.fullmatch(path)
     if release and not query and release[1].split("/")[1] not in {".", ".."}:
-        endpoint = release[2]
+        repository, endpoint = release.groups()
         if endpoint != "latest":
             encoded = endpoint[5:]
             try:
-                if release_tag_segment(unquote(encoded, errors="strict")) != encoded:
+                tag = unquote(encoded, errors="strict")
+                if release_tag_segment(tag) != encoded:
                     return None
             except ValueError:
                 return None
-        return f"releases/{release[1]}/{endpoint}.json"
+            return release_tag_observation(repository, tag)
+        return f"releases/{repository}/latest.json"
     return None
 
 

@@ -189,7 +189,8 @@ The captured GitHub release observations describe one point in time. To
 compare against a later upstream stable release for the same channel,
 start with a new upstream evidence directory and an empty ledger. Reuse
 the release capture and candidate tree, including their Hydra and
-cache evidence.
+cache evidence. The ledger uses the exact tag's SHA-256 in the filenames
+for tag observations, so case-distinct tags retain separate evidence.
 
 After acquiring jobs, replay the candidate capture and pass the resulting
 manifest digest to a new comparison. Use the ledger digest from acquisition
