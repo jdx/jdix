@@ -16,17 +16,8 @@ pub(super) fn source(id: &str, locked: &wire::Attrs) -> Result<Source, Error> {
     else {
         return Err(unsupported());
     };
-    let (owner, repo) = url
-        .strip_prefix("https://github.com/")
-        .and_then(|path| path.split_once('/'))
-        .ok_or_else(unsupported)?;
-    let name = repo.strip_suffix(".git").unwrap_or(repo);
-    if !Forge::GithubGit.valid_owner(owner)
-        || !component(name)
-        || name.len() > 100
-        || locked.contains_key("dir")
-        || locked.contains_key("allRefs")
-    {
+    let (owner, repo) = repository(&url).ok_or_else(unsupported)?;
+    if locked.contains_key("dir") || locked.contains_key("allRefs") {
         return Err(unsupported());
     }
     if rev.bytes().all(|b| b == b'0') {
@@ -83,4 +74,26 @@ pub(super) fn declaration(
         result.push_str(&format!("?{key}={text}"));
     }
     Ok(result)
+}
+
+fn repository(url: &str) -> Option<(&str, &str)> {
+    let (owner, repo) = url.strip_prefix("https://github.com/")?.split_once('/')?;
+    let name = repo.strip_suffix(".git").unwrap_or(repo);
+    (Forge::GithubGit.valid_owner(owner) && component(name) && name.len() <= 100)
+        .then_some((owner, repo))
+}
+
+// A parent follows edge replaces this URL entirely. Check the same literal
+// grammar without requiring a lock record for the discarded source.
+pub(super) fn replaced_url(url: &str) -> bool {
+    let Some((url, query)) = url.split_once('?') else {
+        return repository(url).is_some();
+    };
+    repository(url).is_some()
+        && match query.split_once('=') {
+            Some(("shallow", "1")) => true,
+            Some(("ref", name)) => declarations::github_ref(name),
+            Some(("rev", rev)) => super::source::revision(rev) && !rev.bytes().all(|b| b == b'0'),
+            _ => false,
+        }
 }

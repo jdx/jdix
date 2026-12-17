@@ -169,6 +169,9 @@ fn replaced_url(declaration: &Fields, empty_follows: bool) -> Result<bool, Error
         return Ok(false);
     }
     let url = literal(declaration, "url")?;
+    if let Some(locator) = url.strip_prefix("git+") {
+        return Ok(super::git::replaced_url(locator));
+    }
     if let Some(locator) = url.strip_prefix("https://") {
         return Ok(url.len() <= 4096 && archive_locator(locator));
     }

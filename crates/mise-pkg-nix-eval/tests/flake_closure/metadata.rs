@@ -191,17 +191,19 @@ fn locked_git_source_info_matches_nix_2_36() {
       builder = "/never";
       inherit (lib) rev shortRev revCount lastModified narHash;
       source = lib.outPath;
+      attrs = builtins.toJSON (builtins.attrNames lib.sourceInfo);
+      flag = if lib.submodules || lib.sourceInfo.submodules then "yes" else "no";
     };
   };
 }"#;
     let result = closure(root, &lock, &[("lib", &lib)], "default").unwrap();
     assert_eq!(
         result.drv_path,
-        "/nix/store/jaww95ixa9md2589mx1v3gzmiizhn7am-child.drv"
+        "/nix/store/6nnm01kqm0pgsvdz081qbd6x61dmjhwi-child.drv"
     );
     assert_eq!(
         result.outputs()["out"],
-        "/nix/store/cvgg2xs6lzdvgh2m7j2x9y20f1ckiq11-child"
+        "/nix/store/fpi72kabqam4gsdl8gi6jwg1hk5l81v7-child"
     );
     let other = archive(&[(
         "flake.nix",

@@ -404,6 +404,9 @@ fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
         ("rev", Meta::Text(pin.rev.clone())),
         ("shortRev", Meta::Text(pin.rev.chars().take(7).collect())),
     ];
+    if pin.forge == locked_inputs::Forge::GithubGit {
+        info.push(("submodules", Meta::Bool(false)));
+    }
     if let Some(time) = pin.last_modified {
         info.extend(modified_fields(time));
     }
