@@ -328,8 +328,13 @@ mod tests {
         proptest! {
             #[test]
             fn fuzz_generated_tars_round_trip(entries in entries(), pax in any::<bool>()) {
-                // Policy refuses menu entries, which the generator can spell.
-                prop_assume!(!entries.keys().any(|k| k.starts_with("menu/")));
+                // add_tar refuses keys the install policy rejects, such as
+                // menu/ and etc/conda/, which the generator can spell.
+                prop_assume!(
+                    entries
+                        .keys()
+                        .all(|k| crate::materialize::check_policy(k).is_ok())
+                );
                 let bytes = tar(&entries, pax);
                 let mut files = Files::new();
                 add_tar(&mut files, &bytes, None).unwrap();
