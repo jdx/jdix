@@ -5,7 +5,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 import re
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from catalog.discovery.capture import Capture, Missing, decode, digest, read
 from catalog.discovery.discover import GITHUB, NIXPKGS, SYSTEMS, release_time, require, validate_shape
@@ -95,7 +95,11 @@ def github_project(hint):
             return None
         version = hint["version"]
         tags = (version, f"v{version}", f"{hint['attr']}-{version}")
-        if match[2] not in {quote(tag, safe="") for tag in tags}:
+        try:
+            tag = unquote(match[2], errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if tag not in tags:
             return None
     repo = match[1].lower().removesuffix(".git")
     return repo if repo.split("/")[1] not in {"", ".", ".."} else None

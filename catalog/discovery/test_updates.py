@@ -8,7 +8,7 @@ import unittest
 from catalog.discovery.capture import digest
 from catalog.discovery.discover import NIXPKGS
 from catalog.discovery.test_candidates import encode, observe
-from catalog.discovery.updates import Evidence, Snapshot, propose, run
+from catalog.discovery.updates import Evidence, Snapshot, github_project, propose, run
 
 
 SYSTEM = "x86_64-linux"
@@ -151,6 +151,17 @@ class Updates(unittest.TestCase):
         proposed, report = self.plan()
         self.assertEqual(proposed, self.rows)
         self.assertIn("changed upstream repository", report["withheld"][0]["reason"])
+
+    def test_changelog_accepts_literal_and_percent_encoded_plus(self):
+        hint = dict(attr="demo", version="1.2.3+Build", homepage="https://example.readthedocs.io/")
+        for suffix in ("v1.2.3+Build", "v1.2.3%2BBuild", "v1.2.3%2bBuild"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(
+                    github_project(dict(hint, changelog=f"{PROJECT}/releases/tag/{suffix}")), "example/demo",
+                )
+        for suffix in ("v1.2.3+build", "v1.2.3%252BBuild", "v1.2.3%2FBuild", "v1.2.3%FFBuild"):
+            with self.subTest(suffix=suffix):
+                self.assertIsNone(github_project(dict(hint, changelog=f"{PROJECT}/releases/tag/{suffix}")))
 
     def test_rebuild_of_same_version_leaves_approved_bytes_unchanged(self):
         self.new = self.root / "rebuild"
