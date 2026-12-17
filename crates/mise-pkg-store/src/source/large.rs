@@ -43,6 +43,21 @@ impl<'a> LargeSource<'a> {
     /// `.` or `..`. They must be relative UTF-8 paths. Follow at most 40 links
     /// and limit each expanded path to 4096 bytes.
     pub fn resolve(&self, path: &str) -> io::Result<(String, &Entry<'a>)> {
+        self.resolve_metered(path, true, |_| Ok(()))
+    }
+
+    /// As [Self::resolve], but optionally leave the final symlink untouched.
+    /// Charge each index key and link expansion by its length before use.
+    /// Returning an error from the callback stops the lookup immediately.
+    /// Missing entries and non-directory parents are reported separately
+    /// from invalid input, escaping links and cycles.
+    pub fn resolve_metered(
+        &self,
+        path: &str,
+        follow_final: bool,
+        mut charge: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<(String, &Entry<'a>)> {
+        charge(path.len())?;
         let mut pending = VecDeque::new();
         if !path.is_empty() {
             validate_path(path)?;
@@ -67,15 +82,21 @@ impl<'a> LargeSource<'a> {
                 current.push('/');
             }
             current.push_str(part);
+            charge(current.len())?;
             match self.lookup(&current)? {
                 Entry::Directory => {}
                 Entry::Regular { .. } if pending.is_empty() => {}
-                Entry::Regular { .. } => return Err(invalid("expected a source directory")),
+                Entry::Regular { .. } => return Err(io::ErrorKind::NotADirectory.into()),
+                Entry::Symlink { .. } if !follow_final && pending.is_empty() => {}
                 Entry::Symlink { target } => {
                     links += 1;
                     if links > 40 {
                         return Err(invalid("too many source links"));
                     }
+                    if target.len() > MAX_PATH {
+                        return Err(invalid("invalid source link"));
+                    }
+                    charge(target.len() + pending.len())?;
                     let target =
                         std::str::from_utf8(target).map_err(|_| invalid("invalid source link"))?;
                     current.truncate(parent);
@@ -95,6 +116,7 @@ impl<'a> LargeSource<'a> {
                 }
             }
         }
+        charge(current.len())?;
         let entry = self.lookup(&current)?;
         Ok((current, entry))
     }
@@ -126,15 +148,25 @@ impl<'a> LargeSource<'a> {
             dir.push('/');
         }
         let prefix = dir.into_bytes().into_boxed_slice();
-        let len = prefix.len();
-        Ok(self
-            .0
-            .entries
-            .range(prefix.clone()..)
-            .take_while(move |(key, _)| key.starts_with(&prefix))
-            .filter_map(move |(key, entry)| {
-                let name = &key[len..];
-                (!name.is_empty() && !name.contains(&b'/')).then_some((name, entry))
-            }))
+        let entries = &self.0.entries;
+        let mut range = entries.range(prefix.clone()..);
+        Ok(std::iter::from_fn(move || {
+            loop {
+                let (key, entry) = range.next()?;
+                let name = key.strip_prefix(prefix.as_ref())?;
+                if name.is_empty() {
+                    continue; // archive root
+                }
+                let Some(slash) = name.iter().position(|&byte| byte == b'/') else {
+                    return Some((name, entry));
+                };
+                // Seek only after encountering a descendant. Siblings such
+                // as foo-file and foo.z sort between foo and foo/sub. The
+                // first possible key after foo/… is foo0 (inclusive).
+                let mut next = key[..prefix.len() + slash].to_vec();
+                next.push(b'/' + 1);
+                range = entries.range(next.into_boxed_slice()..);
+            }
+        }))
     }
 }

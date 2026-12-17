@@ -369,3 +369,76 @@ fn large_source_bounds_copied_link_targets_separately() {
     let err = LargeSource::verify(&nar, &hash).err().unwrap();
     assert_eq!(err.to_string(), "source NAR link targets exceed limit");
 }
+
+#[test]
+fn directory_iteration_skips_only_the_nested_prefix() {
+    let mut nar = pack(&[b"nix-archive-1", b"(", b"type", b"directory"]);
+    nar.extend(entry(b"foo", b"directory"));
+    nar.extend(entry(b"sub", b"directory"));
+    nar.extend(pack(&[b")", b")", b")", b")"]));
+    for name in [b"foo-file".as_slice(), b"foo.z", b"foo0", b"foo@", b"\xff"] {
+        nar.extend(entry(name, b"directory"));
+        nar.extend(pack(&[b")", b")"]));
+    }
+    nar.extend(pack(&[b")"]));
+    let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+    let list = |path| {
+        source
+            .read_dir(path)
+            .unwrap()
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        list(""),
+        [
+            b"foo".as_slice(),
+            b"foo-file",
+            b"foo.z",
+            b"foo0",
+            b"foo@",
+            b"\xff"
+        ]
+    );
+    assert_eq!(list("foo"), [b"sub".as_slice()]);
+}
+
+#[test]
+fn metered_lookup_can_leave_the_last_link_untouched() {
+    for target in [
+        b"missing".as_slice(),
+        b"alias",
+        b"../host",
+        b"/host",
+        b"\xff",
+    ] {
+        let nar = tree(true, b"payload", target);
+        let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+        let (_, entry) = source.resolve_metered("alias", false, |_| Ok(())).unwrap();
+        assert!(matches!(entry, Entry::Symlink { .. }));
+        let err = source
+            .resolve_metered("alias/child", false, |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.kind() == ErrorKind::NotFound, target == b"missing");
+    }
+    let nar = tree(true, b"payload", b"lib");
+    let source = LargeSource::verify(&nar, EXEC).unwrap();
+    let mut costs = vec![];
+    let (name, _) = source
+        .resolve_metered("alias/flake.nix", false, |cost| {
+            costs.push(cost);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(name, "lib/flake.nix");
+    assert!(costs.contains(&"alias".len()));
+    assert!(costs.contains(&name.len()));
+    let err = source
+        .resolve_metered("alias/flake.nix/child", false, |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotADirectory);
+    let err = source
+        .resolve_metered("alias", true, |_| Err(ErrorKind::Interrupted.into()))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Interrupted);
+}
