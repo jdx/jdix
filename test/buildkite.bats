@@ -7,6 +7,10 @@ setup() {
   cat > "$BATS_TEST_TMPDIR/buildkite-agent" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$@"
+if [[ $* == *cancel-and-exit* ]]; then
+  kill -TERM "$PPID"
+  exit 0
+fi
 if [[ $* == *hang* ]]; then
   sleep 60 &
   if [[ $* == *cancel* ]]; then
@@ -32,4 +36,8 @@ SH
 @test "cancelling the supervisor stops a detached uploader and its child" {
   run -143 "${save[@]}" 5 --name cancel-hang
   [[ $output != *'timed out'* ]]
+}
+
+@test "cancellation takes precedence if the agent exits successfully during wait" {
+  run -143 "${save[@]}" 5 --name cancel-and-exit
 }

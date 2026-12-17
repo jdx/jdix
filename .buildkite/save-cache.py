@@ -25,9 +25,12 @@ def save(seconds, args):
         deadline = time.monotonic() + seconds
         while not cancelled and (remaining := deadline - time.monotonic()) > 0:
             try:
-                return agent.wait(timeout=min(remaining, 0.25))
+                status = agent.wait(timeout=min(remaining, 0.25))
             except subprocess.TimeoutExpired:
-                pass
+                continue
+            # The agent is reaped. Honour a cancellation received during
+            # wait without signalling a potentially recycled process group.
+            return 128 + cancelled if cancelled else status
 
         # Only signal while the unreaped child still owns its group ID.
         # Leaving the context reaps the child in both cases.
