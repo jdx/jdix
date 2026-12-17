@@ -1,8 +1,8 @@
 use super::{ClosurePlan, Transport};
 use crate::BuildError;
 use mise_pkg_nix_eval::verified::FlakeClosure;
-use mise_pkg_relocate::Report;
-use mise_pkg_store::Client;
+use mise_pkg_relocate::{Report, StoreObject, relocate};
+use mise_pkg_store::{CacheSource, Client};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -66,6 +66,46 @@ impl SubstitutionReceipt {
         destination: &Path,
         prefix: &Path,
     ) -> Result<Report, BuildError> {
+        let objects =
+            self.verified_objects(closure, name, client, store, &[destination, prefix])?;
+        Ok(relocate(store, destination, prefix, &objects)?)
+    }
+
+    /// On Linux, authenticate an existing signed substitution at its final private
+    /// prefix without writing another copy. As in [Self::replay], supply the
+    /// trusted selection and client independently. Revalidate all narinfos
+    /// and verbatim objects, then compare the exact prefix contents against
+    /// their expected relocation. No saved relocation report is trusted.
+    ///
+    /// Hold exclusive access to the private store and prefix, including
+    /// stable ancestors and mounts. Keep the result immutable and available
+    /// throughout use. Apply [crate::AppProgram::path] separately for apps.
+    /// A damaged or unsupported result is an error. This API never repairs
+    /// or removes it. Use [Self::replay] into a new empty prefix on hosts
+    /// without mount IDs or extended attribute inspection, or with automatic
+    /// SELinux labels. See [mise_pkg_relocate::verify_relocated] for limits.
+    pub fn verify_relocated(
+        &self,
+        closure: &FlakeClosure,
+        name: &str,
+        client: &Client,
+        store: &Path,
+        prefix: &Path,
+    ) -> Result<Report, BuildError> {
+        let objects = self.verified_objects(closure, name, client, store, &[prefix])?;
+        Ok(mise_pkg_relocate::verify_relocated(
+            store, prefix, &objects,
+        )?)
+    }
+
+    fn verified_objects(
+        &self,
+        closure: &FlakeClosure,
+        name: &str,
+        client: &Client,
+        store: &Path,
+        targets: &[&Path],
+    ) -> Result<Vec<StoreObject>, BuildError> {
         let selected = closure
             .derivations
             .get(&closure.drv_path)
@@ -75,9 +115,14 @@ impl SubstitutionReceipt {
                 "receipt does not match the selected output".into(),
             ));
         }
-        ClosurePlan::substitute(closure, name, client, store, destination, prefix, |key| {
-            offline(&self.narinfos, key)
-        })?
+        let mut fetch = |key: &str| offline(&self.narinfos, key);
+        ClosurePlan::substitution_objects(
+            closure,
+            name,
+            store,
+            targets,
+            &mut [CacheSource::new(client, &mut fetch)],
+        )?
         .ok_or_else(|| BuildError::Invalid("missing offline root".into()))
     }
 }

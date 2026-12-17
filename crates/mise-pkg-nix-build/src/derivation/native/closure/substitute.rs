@@ -59,6 +59,21 @@ impl ClosurePlan {
         prefix: &Path,
         caches: &mut [CacheSource<'_, R>],
     ) -> Result<Option<Report>, BuildError> {
+        let Some(objects) =
+            Self::substitution_objects(closure, name, store, &[destination, prefix], caches)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(relocate(store, destination, prefix, &objects)?))
+    }
+
+    pub(crate) fn substitution_objects<R: Read>(
+        closure: &FlakeClosure,
+        name: &str,
+        store: &Path,
+        targets: &[&Path],
+        caches: &mut [CacheSource<'_, R>],
+    ) -> Result<Option<Vec<StoreObject>>, BuildError> {
         let drv = closure
             .drv_path
             .strip_prefix(STORE)
@@ -74,7 +89,7 @@ impl ClosurePlan {
         let path = format!("{STORE}{}", output(root, drv, name)?);
         private_dir(store)?;
         let canonical_store = store.canonicalize()?;
-        for target in [destination, prefix] {
+        for target in targets {
             private_dir(target)?;
             let target = target.canonicalize()?;
             if target.starts_with(&canonical_store) || canonical_store.starts_with(target) {
@@ -91,8 +106,8 @@ impl ClosurePlan {
                 store_path: entry.object.store_path,
                 nar_hash: entry.object.nar_hash,
             })
-            .collect::<Vec<_>>();
-        Ok(Some(relocate(store, destination, prefix, &objects)?))
+            .collect();
+        Ok(Some(objects))
     }
 }
 
