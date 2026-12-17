@@ -245,14 +245,30 @@ impl CompatibilityTarget {
     /// imported via a link. The calling expression is separate from the tree.
     /// The expression and demanded files share 1 MiB, 128 files and the
     /// usual token and work budgets. Up to 256 lookup paths are cached.
+    ///
+    /// Each call starts one scoped worker with a 16 MiB stack and waits for
+    /// it to finish. Callers should bound concurrent calls. The evaluation
+    /// depth limit is 192. Failure to start the worker returns [Error::Limit].
     #[cfg(feature = "verified-sources")]
     pub fn evaluate_archive(
         self,
         expression: &str,
         source: &mise_pkg_store::source::LargeSource<'_>,
     ) -> Result<Value> {
-        let (bundle, expr) = bundle::Bundle::from_archive(expression, source)?;
-        eval::archive(&expr, &bundle, self)
+        // Parse, evaluate and drop the syntax tree on the same stack,
+        // independently of the embedding application's thread stack size.
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let (bundle, expr) = bundle::Bundle::from_archive(expression, source)?;
+                    eval::archive(&expr, &bundle, self)
+                })
+                .map_err(|_| Error::Limit)?;
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     /// Evaluate plain data with an explicit language target. [evaluate] and

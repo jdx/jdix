@@ -1,4 +1,4 @@
-use super::{Env, Eval, Fields, Head, Id, MAX_EVAL_DEPTH, Thunk};
+use super::{Env, Eval, Fields, Head, Id, Thunk};
 use crate::parse::{Binding, Bindings, Expr, Param};
 use crate::{Error, Result};
 use std::borrow::Cow;
@@ -82,7 +82,7 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn apply(&mut self, func: Head<'a>, arg: Id, depth: usize) -> Result<Head<'a>> {
-        if depth >= MAX_EVAL_DEPTH {
+        if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
         match func {

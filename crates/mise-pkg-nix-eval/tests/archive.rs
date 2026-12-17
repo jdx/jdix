@@ -181,3 +181,30 @@ fn explicit_path_strings_use_the_complete_verified_source() {
         assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");
     }
 }
+
+#[test]
+fn archive_evaluation_is_bounded_independently_of_the_callers_stack() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = "let f = n: if n == 0 then 42 else f (n - 1); in f 64";
+    assert_eq!(Nix2_36.evaluate(expr), Err(Error::Limit));
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn_scoped(scope, || {
+                assert_eq!(Nix2_36.evaluate_archive(expr, &source), Ok(Value::Int(42)));
+                let endless = "let f = x: f x; in f 0";
+                assert_eq!(
+                    Nix2_36.evaluate_archive(endless, &source),
+                    Err(Error::Limit)
+                );
+                assert_eq!(
+                    Nix2_36.evaluate_archive("import ./lib/n", &source),
+                    Ok(Value::Int(42))
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}

@@ -1,4 +1,4 @@
-use super::{Eval, Head, Id, Kind, MAX_EVAL_DEPTH, Thunk};
+use super::{Eval, Head, Id, Kind, Thunk};
 use crate::{Error, Result};
 use std::rc::Rc;
 
@@ -383,7 +383,7 @@ impl<'a> Eval<'a> {
         depth: usize,
         mode: Coercion,
     ) -> Result<()> {
-        if depth >= MAX_EVAL_DEPTH {
+        if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
         // Covers a scalar (including any decimal i64), separators and new thunks.
