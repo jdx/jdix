@@ -116,11 +116,26 @@ let report = plan.execute_trusted(&mut BuildCache::default(), &prefix, &prefix)?
 report.origins[plan.store_path()]; // Origin::Built { recipe_id } or Origin::Cache
 ```
 
-Planning walks the closure from the package, parents first, so every consumer adds the outputs it needs before a derivation is decided. A derivation whose needed outputs all have narinfos is installed with `Client::install_verbatim`, which checks the signature, NAR hash and size of every object in each output's runtime closure. Its own inputs are never looked up. Every other derivation is built locally. That always includes the package itself, and their inputs are looked up next. The sources of local builds must be in the cache too. Builds see `/bin/sh` as the `shell` of the derivation that provides the package's `stdenv`, as Nix's `sandbox-paths` would supply it. That shell must also come from the closure and the cache. Planning installs objects and validates the `BuildGraph`, but runs no builder.
+Planning walks the closure from the package, parents first, so every consumer adds the outputs it needs before a derivation is decided. A derivation whose needed outputs all have narinfos is installed with `Client::install_verbatim`, which checks the signature, NAR hash and size of every object in each output's runtime closure. Its own inputs are never looked up. Every other derivation is built locally. By default, its sources must also be in the cache. Builds see `/bin/sh` as the `shell` of the derivation that provides the package's `stdenv`, as Nix's `sandbox-paths` would supply it. That shell must also come from the closure and the cache. Planning installs objects and validates the `BuildGraph`, but runs no builder.
+
+For a package with `src = self`, pass the same root NAR used during evaluation. Use its logical store identity as the key.
+
+```rust
+use mise_pkg_store::source::LargeSource;
+use std::collections::BTreeMap;
+
+let root = LargeSource::verify(&root_nar, root_nar_hash)?;
+let sources = BTreeMap::from([(root.source_path()?, root_nar.as_slice())]);
+let plan = ClosurePlan::with_sources(
+    &closure, "out", &Client::default(), &store, &builds, &sources, cache_get,
+)?;
+```
+
+Only supply keys in `closure.sources`. A local NAR can satisfy a direct source edge of a local build. The planner checks its recursive SHA-256 store path, seals the file or directory in the private store and rehashes the tree even on reuse. It accepts reference-free sources up to 256 MiB each with links confined to the object. Mismatches fail without a cache fallback. A cached package skips its build inputs as usual. The shell, cached outputs and all their runtime dependencies still require signed cache entries. If a signed dependency is also supplied locally, the planner verifies both and retains `Origin::Cache`.
 
 The transport receives cache keys, as for `Client::install`. Return `io::ErrorKind::NotFound` only when the cache definitely lacks a key. A missing narinfo for a needed output means "build it". Any other transport error, a missing reference of a cached object, a bad signature or a NAR mismatch stops planning. Each narinfo is requested at most once. `store` holds the verbatim objects, so dedicate it to them and never share it with `Client::install`. Both `store` and `builds` must be existing canonical private directories.
 
-`execute_trusted` builds the graph with `BuildGraph::execute_trusted` and relocates the result with `StoreOutput::relocate`. If the package itself is cached, nothing is built, and the cached output and its runtime closure are relocated. The `ClosureReport` holds the relocation report, the origin of every relocated object (`Origin::Cache`, or `Origin::Built` with its recipe ID), every cached derivation output, and every local build with its `.drv` path, output, recipe ID and local NAR hash.
+`execute_trusted` builds the graph with `BuildGraph::execute_trusted` and relocates the result with `StoreOutput::relocate`. If the package itself is cached, nothing is built, and the cached output and its runtime closure are relocated. The `ClosureReport` holds the relocation report, the origin of every relocated object (`Origin::Cache`, `Origin::LocalSource` or `Origin::Built` with its recipe ID), every cached derivation output, and every local build with its `.drv` path, output, recipe ID and local NAR hash.
 
 Uncached fixed-output derivations fail with `BuildError::Unsupported`, because the executor cannot build fetchers yet. So do uncached sources, structured attributes, multiple outputs and the other limits listed above. A package like the parity fixture's `default`, a `stdenv.mkDerivation` with a `fetchurl` source, works because its source and its whole stdenv are on cache.nixos.org.
 
