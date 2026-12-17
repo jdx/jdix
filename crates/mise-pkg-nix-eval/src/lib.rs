@@ -42,7 +42,9 @@
 //! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
 //! on individual atoms. An optional final `$` and captures containing
 //! nonempty, unescaped literal alternatives such as `(tar|gz)` are supported.
-//! Captures cannot be nested or repeated. Patterns are limited to 1024 bytes.
+//! A final capture without alternatives that requires at least one byte
+//! may repeat with `*` or `+`. It returns its last match or null for zero
+//! iterations. Nested captures are unsupported. Patterns are limited to 1024 bytes.
 //! The matching table and candidate comparisons share the work budget.
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
