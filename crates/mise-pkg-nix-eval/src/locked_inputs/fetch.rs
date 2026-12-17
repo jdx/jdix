@@ -126,10 +126,10 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
         }
         Location::Tarball { url: url.into() }
     } else {
-        let forge = if kind == "github" {
-            Forge::Github
+        let (forge, default) = if kind == "github" {
+            (Forge::Github, "github.com")
         } else {
-            Forge::Gitlab
+            (Forge::Gitlab, "gitlab.com")
         };
         if !attrs.contains_key("rev") {
             return Err(unlocked());
@@ -138,14 +138,7 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
         let repo = text("repo")?;
         let rev = text("rev")?;
         let host = attrs.get("host").map(|_| text("host")).transpose()?;
-        let valid_owner = match forge {
-            Forge::Github => component(owner),
-            Forge::Gitlab => owner
-                .split("%2F")
-                .flat_map(|s| s.split("%2f"))
-                .all(component),
-        };
-        if !valid_owner
+        if !forge.valid_owner(owner)
             || !component(repo)
             || rev.len() != 40
             || !rev
@@ -155,10 +148,6 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
         {
             return Err(invalid());
         }
-        let default = match forge {
-            Forge::Github => "github.com",
-            Forge::Gitlab => "gitlab.com",
-        };
         Location::Forge {
             forge,
             host: host.filter(|host| *host != default).map(String::from),
@@ -173,7 +162,7 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     })
 }
 
-fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error> {
+pub(super) fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error> {
     let invalid = || Error::InvalidSource(id.into());
     let unsupported = |feature| Error::UnsupportedFeature {
         node: id.into(),

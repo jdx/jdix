@@ -166,3 +166,46 @@ fn structured_metadata_does_not_enable_experimental_controls() {
         );
     }
 }
+
+#[test]
+fn locked_git_source_info_matches_nix_2_36() {
+    let lib = archive(&[(
+        "flake.nix",
+        "{ outputs = { self }: { label = \"child\"; }; }\n",
+    )]);
+    let url = "https://github.com/example/tools.git";
+    let lock = lock(
+        json!({"lib":{
+            "original":{"type":"git","url":url},
+            "locked":{"type":"git","url":url,"rev":super::REV,"narHash":lib.hash,
+                      "lastModified":1700000000,"revCount":19,"ref":"refs/heads/main"}
+        }}),
+        json!({"lib":"lib"}),
+    );
+    let root = r#"{
+  inputs.lib.url = "git+https://github.com/example/tools.git";
+  outputs = { self, lib }: {
+    packages.x86_64-linux.default = derivation {
+      name = lib.label;
+      system = "x86_64-linux";
+      builder = "/never";
+      inherit (lib) rev shortRev revCount lastModified narHash;
+      source = lib.outPath;
+    };
+  };
+}"#;
+    let result = closure(root, &lock, &[("lib", &lib)], "default").unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/jaww95ixa9md2589mx1v3gzmiizhn7am-child.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/cvgg2xs6lzdvgh2m7j2x9y20f1ckiq11-child"
+    );
+    let other = archive(&[(
+        "flake.nix",
+        "{ outputs = { self }: { label = \"child\"; }; }",
+    )]);
+    assert!(closure(root, &lock, &[("lib", &other)], "default").is_err());
+}

@@ -12,6 +12,7 @@
 
 mod declarations;
 mod fetch;
+mod git;
 mod source;
 mod trees;
 mod wire;
@@ -130,6 +131,8 @@ impl std::error::Error for Error {
 /// Accepts up to 256 KiB, 512 nodes, 4096 edges, 256 bytes per label or
 /// input name and 64 components per follows path. Only default-host GitHub
 /// and GitLab sources with a full revision and SHA-256 NAR pin are supported.
+/// This includes public GitHub smart HTTPS Git trees without submodules,
+/// Git LFS, export filtering or a subdirectory selector.
 /// The `original` reference is descriptive and never used for resolution.
 /// Resolved `follows` edges can refer to the root. Other cycles are rejected.
 ///

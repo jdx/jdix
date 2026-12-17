@@ -5,6 +5,29 @@ use super::{Error, wire};
 pub enum Forge {
     Github,
     Gitlab,
+    /// A Git tree fetched over HTTPS from GitHub, not a forge archive.
+    GithubGit,
+}
+
+impl Forge {
+    pub(super) fn valid_owner(self, owner: &str) -> bool {
+        match self {
+            Self::Github => component(owner),
+            Self::GithubGit => {
+                !owner.is_empty()
+                    && owner.len() <= 39
+                    && !owner.starts_with('-')
+                    && !owner.ends_with('-')
+                    && owner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }
+            Self::Gitlab => owner
+                .split("%2F")
+                .flat_map(|s| s.split("%2f"))
+                .all(component),
+        }
+    }
 }
 
 /// A declared pin on the default forge host, never proof of source contents.
@@ -36,9 +59,20 @@ impl Source {
                 .map(|v| v.as_u64().ok_or_else(invalid))
                 .transpose()
         };
+        // Original declarations may be indirect and never supply pin fields.
+        if node
+            .original
+            .as_ref()
+            .and_then(|a| a.get("type"))
+            .and_then(|v| v.as_str())
+            .is_none_or(str::is_empty)
+        {
+            return Err(Error::InvalidLock);
+        }
         let forge = match text("type")? {
             "github" => Forge::Github,
             "gitlab" => Forge::Gitlab,
+            "git" => return super::git::source(id, attrs),
             _ => return Err(unsupported()),
         };
         // Do not discard fetcher options that can change the source tree.
@@ -58,30 +92,13 @@ impl Source {
         let rev = text("rev")?;
         let nar_hash = text("narHash")?;
         let dir = attrs.get("dir").map(|_| text("dir")).transpose()?;
-        let valid_owner = match forge {
-            Forge::Github => component(owner),
-            Forge::Gitlab => owner
-                .split("%2F")
-                .flat_map(|s| s.split("%2f"))
-                .all(component),
-        };
-        if !valid_owner
+        if !forge.valid_owner(owner)
             || !component(repo)
             || !revision(rev)
             || !sha256_sri(nar_hash)
             || dir.is_some_and(|path| !subdirectory(path))
         {
             return Err(invalid());
-        }
-        // Original declarations may be indirect and never supply pin fields.
-        if node
-            .original
-            .as_ref()
-            .and_then(|a| a.get("type"))
-            .and_then(|v| v.as_str())
-            .is_none_or(str::is_empty)
-        {
-            return Err(Error::InvalidLock);
         }
         Ok(Self {
             forge,
