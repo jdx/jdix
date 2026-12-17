@@ -1,11 +1,12 @@
-use super::{Env, Eval, Head, Id, Thunk, validate};
+use super::{Env, Eval, Fields, Frame, Head, Id, Thunk, validate};
 use crate::bundle::{Bundle, TreeId};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 pub(super) struct Imports<'a> {
     pub(super) bundle: &'a Bundle<'a>,
-    pub(super) globals: Env<'a>,
+    globals: Env<'a>,
     modules: BTreeMap<(TreeId, &'a str), Id>,
 }
 
@@ -15,6 +16,13 @@ impl<'a> Imports<'a> {
             bundle,
             globals,
             modules: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn global_fields(&self) -> Result<&Rc<Fields<'a>>> {
+        match &self.globals.frame {
+            Frame::Shared(fields) => Ok(fields),
+            _ => Err(Error::InvalidSourcePath),
         }
     }
 }
@@ -120,9 +128,8 @@ impl<'a> Eval<'a> {
         }
         // Imported code starts with globals alone. Function arguments
         // are the only way to pass local bindings into the file.
-        let globals = imports.globals.clone();
-        let names = globals
-            .fields
+        let names = imports
+            .global_fields()?
             .iter()
             .map(|(name, _)| name.as_ref())
             .collect();
@@ -131,7 +138,8 @@ impl<'a> Eval<'a> {
         // while a recursive set can expose other fields lazily.
         let id = self.heap.len();
         imports.modules.insert(key, id);
-        self.heap.push(Thunk::Pending(expr, globals));
+        self.heap
+            .push(Thunk::Pending(expr, imports.globals.clone()));
         Ok(id)
     }
 }

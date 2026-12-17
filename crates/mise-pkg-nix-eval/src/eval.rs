@@ -56,19 +56,32 @@ pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 type Fields<'a> = Vec<(FieldName<'a>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;
 
-#[derive(Default)]
 struct Scope<'a> {
     parent: Option<Env<'a>>,
-    with_source: Option<Id>,
-    fields: Rc<Fields<'a>>,
+    frame: Frame<'a>,
+}
+
+enum Frame<'a> {
+    Shared(Rc<Fields<'a>>),
+    // A positional argument only belongs to this frame. Store its binding
+    // here instead of allocating a shared vector for a single entry.
+    Argument(&'a str, Id),
+    With(Id),
 }
 
 impl<'a> Scope<'a> {
-    fn extend(self: &Rc<Self>, fields: Rc<Fields<'a>>) -> Env<'a> {
+    fn binding(&self, index: usize) -> Option<Id> {
+        match &self.frame {
+            Frame::Shared(fields) => fields.get(index).map(|(_, id)| *id),
+            Frame::Argument(_, id) if index == 0 => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn extend(self: &Rc<Self>, frame: Frame<'a>) -> Env<'a> {
         Rc::new(Self {
             parent: Some(self.clone()),
-            with_source: None,
-            fields,
+            frame,
         })
     }
 }
@@ -398,8 +411,8 @@ impl<'a> Eval<'a> {
             .map(|(name, thunk)| (name.into(), eval.push(thunk)))
             .collect();
         let scope = Rc::new(Scope {
-            fields: Rc::new(fields),
-            ..Scope::default()
+            parent: None,
+            frame: Frame::Shared(Rc::new(fields)),
         });
         eval.imports = bundle.map(|bundle| Imports::new(bundle, scope.clone()));
         Ok((eval, scope))

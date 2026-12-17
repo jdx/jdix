@@ -1,4 +1,4 @@
-use super::{Env, Eval, FieldName, Head, Id, Scope};
+use super::{Env, Eval, FieldName, Frame, Head, Id, Scope};
 use crate::parse::LexicalSlot;
 use crate::{Error, Result};
 use std::cell::Cell;
@@ -52,11 +52,11 @@ impl<'a> Eval<'a> {
     ) -> Result<Option<Id>> {
         if let Some(slot) = cache.get() {
             self.charge(1 + slot.parents as usize)?;
-            let (_, id) = frames(env)
+            let id = frames(env)
                 .nth(slot.parents as usize)
-                .and_then(|scope| scope.fields.get(slot.index as usize))
+                .and_then(|scope| scope.binding(slot.index as usize))
                 .ok_or_else(|| Error::Undefined(name.to_owned()))?;
-            return Ok(Some(*id));
+            return Ok(Some(id));
         }
         let result = self.lexical(name, env)?;
         // Keep the standalone evaluator's comparison budget unchanged.
@@ -74,16 +74,31 @@ impl<'a> Eval<'a> {
         name: &str,
         env: &Env<'a>,
     ) -> Result<Option<(LexicalSlot, Id)>> {
-        for (parents, frame) in frames(env).enumerate() {
-            if let (index, true) = self.field_index(&frame.fields, name)? {
-                return Ok(Some((
-                    LexicalSlot {
-                        parents: parents.try_into().map_err(|_| Error::Limit)?,
-                        index: index.try_into().map_err(|_| Error::Limit)?,
-                    },
-                    frame.fields[index].1,
-                )));
-            }
+        for (parents, scope) in frames(env).enumerate() {
+            let (index, id) = match &scope.frame {
+                Frame::With(_) => continue,
+                Frame::Argument(key, id) => {
+                    // Charge the same comparison as a one-entry set.
+                    self.charge(1 + key.len().min(name.len()))?;
+                    if *key != name {
+                        continue;
+                    }
+                    (0, *id)
+                }
+                Frame::Shared(fields) => {
+                    let (index, true) = self.field_index(fields, name)? else {
+                        continue;
+                    };
+                    (index, fields[index].1)
+                }
+            };
+            return Ok(Some((
+                LexicalSlot {
+                    parents: parents.try_into().map_err(|_| Error::Limit)?,
+                    index: index.try_into().map_err(|_| Error::Limit)?,
+                },
+                id,
+            )));
         }
         Ok(None)
     }
@@ -96,7 +111,10 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         // Only consult the nearest dynamic scopes after all lexical bindings
         // have been checked, and only demand a scope as far as a set.
-        for source in frames(env).filter_map(|scope| scope.with_source) {
+        for scope in frames(env) {
+            let Frame::With(source) = scope.frame else {
+                continue;
+            };
             let set = self.force(source, depth)?;
             match set {
                 Head::Set(fields) => {
@@ -122,5 +140,24 @@ impl<'a> Eval<'a> {
             }
         }
         Err(Error::Undefined(name.into()))
+    }
+}
+
+#[test]
+fn an_argument_costs_the_same_to_search_as_one_shared_field() {
+    use std::rc::Rc;
+
+    let (expr, order) = crate::parse::parse("1").unwrap();
+    let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+    let single = env.extend(Frame::Argument("param", 0));
+    let shared = env.extend(Frame::Shared(Rc::new(vec![("param".into(), 0)])));
+    for name in ["param", "par", "parameter", "builtins"] {
+        let before = eval.budget;
+        let arg = eval.lexical(name, &single).unwrap();
+        let between = eval.budget;
+        let field = eval.lexical(name, &shared).unwrap();
+        assert_eq!(before - between, between - eval.budget);
+        let address = |(slot, id): (LexicalSlot, Id)| (slot.parents, slot.index, id);
+        assert_eq!(arg.map(address), field.map(address));
     }
 }

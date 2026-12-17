@@ -53,3 +53,20 @@ fn only_lexical_hits_can_skip_repeated_identifier_comparisons() {
         format!("let attrs = {{ {name} = 1; }}; read = x: with attrs; {name}; in {calls}0");
     assert_eq!(evaluate(&dynamic), Err(Error::Limit));
 }
+
+#[test]
+fn curried_calls_keep_captured_arguments_across_with_and_shadowing() {
+    let expr = r#"
+        let
+          make = outer: with { outer = 99; extra = outer + 1; }; inner:
+            [ outer inner extra ((outer: outer) inner) ];
+          one = make 1;
+          ten = make 10;
+        in one 2 ++ ten 3 ++ one 4
+    "#;
+    let expected = [1, 2, 2, 2, 10, 3, 11, 3, 1, 4, 2, 4];
+    assert_eq!(
+        evaluate(expr),
+        Ok(Value::List(expected.into_iter().map(Value::Int).collect()))
+    );
+}
