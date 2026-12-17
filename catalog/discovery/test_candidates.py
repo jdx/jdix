@@ -229,16 +229,25 @@ class Replay(unittest.TestCase):
         job = plan["batches"][0][0]
         self.assertEqual(job["resolution"]["tool"], "new")
         self.assertEqual(plan["remaining_jobs"], 0)
-        receipt = self.root / "receipts.json"
-        data = encode([dict(test_sha256=job["test_sha256"], expires_at=4_000_000_000, passed=False)])
-        receipt.write_bytes(data)
+        failing = self.root / "failure.json"
+        passing = self.root / "success.json"
+        expired = self.root / "expired.json"
+        for path, passed, expiry in ((failing, False, 4_000_000_000), (passing, True, 4_000_000_000), (expired, False, 1)):
+            path.write_bytes(encode([dict(test_sha256=job["test_sha256"], expires_at=expiry, passed=passed)]))
+        sources = [(path, digest(path.read_bytes())) for path in (passing, failing, expired)]
         with patch.object(collect.Transport, "get") as fetch:
-            summary = self.advance_daily("finished", receipts={self.system: (receipt, digest(data))})
+            summary = self.advance_daily("finished", receipts={self.system: sources})
         fetch.assert_not_called()
         self.assertFalse(summary["attempted"])
         plan = candidates.decode((self.root / "finished" / native_name).read_bytes())
         self.assertEqual(plan["batches"], [])
         self.assertEqual(plan["held_receipts"], 1)
+        self.assertEqual(plan["reused_passing_receipts"], 0)
+        self.advance_daily("reuse", receipts={self.system: [sources[0], sources[2]]})
+        plan = candidates.decode((self.root / "reuse" / native_name).read_bytes())
+        self.assertEqual(plan["batches"], [])
+        self.assertEqual(plan["held_receipts"], 0)
+        self.assertEqual(plan["reused_passing_receipts"], 1)
 
     def test_daily_retry_budget_preserves_unattempted_jobs(self):
         def stop(_root, jobs, _narinfos, **_options):

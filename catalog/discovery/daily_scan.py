@@ -1,6 +1,7 @@
 """Advance one bounded discovery batch and prepare isolated native work orders."""
 
 import argparse
+from collections import defaultdict
 from contextlib import redirect_stdout
 from hashlib import sha256
 import json
@@ -73,22 +74,27 @@ def native_orders(tree, sha256, approval, approval_sha256, checks, receipts, out
     known = {attr for attr, _ in approved}
     for system, policy_sha, checker_sha in checks:
         require(system in SYSTEMS, "unsupported native check system")
-        records = (
+        records = [
             row for row in native_batches.candidates(tree, sha256, system)
             if candidates.comparison(row["resolution"], approved, known, occupied) in {"new_tool", "new_platform"}
-        )
-        skipped, held = set(), set()
-        if system in receipts:
-            path, expected = receipts[system]
+        ]
+        context = native_batches.test_context(policy_sha, checker_sha)
+        keys = {native_batches.test_key(context, row) for row in records}
+        now, passed, held = int(time.time()), set(), set()
+        for path, expected in receipts.get(system, ()):
             trusted = native_batches.checked(path, expected, limit=STATE_LIMIT)
-            now = int(time.time())
-            passed = native_batches.passes(trusted, now)
-            held = {item["test_sha256"] for item in trusted if not item["passed"] and item["expires_at"] > now}
-            skipped = passed | held
-        plan = native_batches.plan(records, policy_sha, checker_sha, skipped, 10)
+            passed.update(native_batches.passes(trusted, now))
+            held.update(item["test_sha256"] for item in trusted if not item["passed"] and item["expires_at"] > now)
+        plan = native_batches.plan(records, policy_sha, checker_sha, passed | held, 10)
         plan["remaining_jobs"] = sum(map(len, plan["batches"][1:]))
-        plan["held_receipts"] = len(held)
+        plan["held_receipts"] = len(held & keys)
+        plan["reused_passing_receipts"] = len((passed - held) & keys)
         plan["batches"] = plan["batches"][:1]
+        closure = {path: record for batch in plan["batches"] for job in batch for path, record in job["closure"].items()}
+        plan["closure"] = dict(
+            objects=len(closure), archive_bytes=sum(record["file_bytes"] for record in closure.values()),
+            nar_bytes=sum(record["nar_bytes"] for record in closure.values()),
+        )
         document(output / f"native-{system}.json", plan)
 
 
@@ -195,8 +201,10 @@ def main():
     parser.add_argument("--trusted", nargs=3, action="append", default=[], metavar=("SYSTEM", "RECEIPTS", "SHA256"))
     args = parser.parse_args()
     try:
-        receipts = {system: (Path(path), sha) for system, path, sha in args.trusted}
-        require(len(receipts) == len(args.trusted) and receipts.keys() <= {item[0] for item in args.native},
+        receipts = defaultdict(list)
+        for system, path, sha in args.trusted:
+            receipts[system].append((Path(path), sha))
+        require(receipts.keys() <= {item[0] for item in args.native},
                 "trusted receipts require one native check for each supplied system")
         result = run(args.release, args.workspace, args.output, args.cli.resolve(),
                      shard=args.shard, jobs=args.jobs, narinfos=args.narinfos, checks=args.native, receipts=receipts)
