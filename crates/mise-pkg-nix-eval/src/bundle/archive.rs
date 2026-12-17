@@ -196,3 +196,44 @@ impl Archives<'_> {
         Err(Error::Limit)
     }
 }
+
+#[test]
+fn only_verified_closures_get_the_larger_file_and_source_budgets() {
+    use crate::archive::{ArchiveProfile, Limits};
+
+    const MIB: usize = 1 << 20;
+    let chunk = vec![b' '; MIB];
+    for (limits, files, mib) in [
+        (ArchiveProfile::Nixpkgs.limits(), 512, 6),
+        (Limits::verified_closure(), 1024, 7),
+    ] {
+        // The expression occupies one file and one byte. Both trees
+        // spend the remaining allowance together.
+        let archives = || {
+            Bundle::from_archives("1", &[], &limits)
+                .unwrap()
+                .0
+                .archive
+                .unwrap()
+        };
+        let slots = archives();
+        for i in 1..files {
+            slots.admit(TreeId(i % 2), i.to_string(), b"1").unwrap();
+        }
+        assert_eq!(
+            slots.admit(TreeId(0), "extra".into(), b"1"),
+            Err(Error::Limit)
+        );
+
+        let bytes = archives();
+        for i in 0..mib {
+            bytes
+                .admit(TreeId(i % 2), i.to_string(), &chunk[usize::from(i == 0)..])
+                .unwrap();
+        }
+        assert_eq!(
+            bytes.admit(TreeId(0), "extra".into(), b"1"),
+            Err(Error::Limit)
+        );
+    }
+}

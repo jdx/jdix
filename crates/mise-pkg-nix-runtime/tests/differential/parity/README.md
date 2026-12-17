@@ -270,10 +270,11 @@ These results measure evaluation only. No package was built or run.
 | `rustc` | 960 | match | match |
 
 Git, ripgrep, fd, bat, fzf and shfmt needed 541,205 to 547,421 tokens across
-their imported modules. The `Nixpkgs` profile allows 688,128 tokens.
+their imported modules. The `Nixpkgs` profile allows 589,824 tokens.
+Verified closure planning allows 688,128 tokens.
 `yq-go` reached `lib/fixed-points.nix:331:9` while loading
 `pkgs/development/haskell-modules/hackage-packages.nix`. That file alone
-exceeds both the 2 MiB module limit and the 7 MiB aggregate limit.
+exceeds the 2 MiB module limit and both aggregate limits (6 and 7 MiB).
 
 The Node.js archive
 probes reported the same `.drv` but listed the outputs of `nodejs-slim`
