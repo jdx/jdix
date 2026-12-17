@@ -14,7 +14,7 @@ mod values;
 mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
-use crate::parse::{Comparison, Expr, IdentifierOrder, Param};
+use crate::parse::{Arithmetic, Comparison, Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
@@ -111,6 +111,42 @@ fn float_sum<'a>(x: f64, y: f64) -> Result<Head<'a>> {
         return Err(Error::Unsupported("non-finite sum"));
     }
     Ok(Head::Float(sum))
+}
+
+fn numeric<'a>(left: Head<'a>, op: &Arithmetic, right: Head<'a>) -> Result<Head<'a>> {
+    // Nix forces both operands, then checks the denominator before
+    // converting the numerator. This also rejects negative floating zero.
+    if matches!(op, Arithmetic::Divide) && matches!(right, Head::Int(0) | Head::Float(0.0)) {
+        return Err(Error::DivisionByZero);
+    }
+    let (x, y) = match (left, right) {
+        (Head::Int(x), Head::Int(y)) => {
+            let value = match op {
+                Arithmetic::Add => x.checked_add(y),
+                Arithmetic::Subtract => x.checked_sub(y),
+                Arithmetic::Multiply => x.checked_mul(y),
+                Arithmetic::Divide => x.checked_div(y),
+            };
+            return value.map(Head::Int).ok_or(Error::Overflow);
+        }
+        (Head::Float(x), Head::Float(y)) => (x, y),
+        (Head::Int(x), Head::Float(y)) => (x as f64, y),
+        (Head::Float(x), Head::Int(y)) => (x, y as f64),
+        _ if matches!(op, Arithmetic::Add) => {
+            return Err(Error::Type("two numbers or two strings"));
+        }
+        _ => return Err(Error::Type("two numbers")),
+    };
+    let value = match op {
+        Arithmetic::Add => return float_sum(x, y),
+        Arithmetic::Subtract => x - y,
+        Arithmetic::Multiply => x * y,
+        Arithmetic::Divide => x / y,
+    };
+    if !value.is_finite() {
+        return Err(Error::Unsupported("non-finite arithmetic result"));
+    }
+    Ok(Head::Float(value))
 }
 
 pub(crate) fn run(
@@ -498,34 +534,31 @@ impl<'a> Eval<'a> {
                 }
                 Ok(Head::String(output.into()))
             }
-            Expr::Add(terms) => {
-                let mut sum = self.evaluate(&terms[0], env, depth + 1)?;
-                for term in &terms[1..] {
-                    sum = match (sum, self.evaluate(term, env, depth + 1)?) {
-                        (Head::Int(x), Head::Int(y)) => {
-                            Head::Int(x.checked_add(y).ok_or(Error::Overflow)?)
-                        }
-                        (Head::Float(x), Head::Float(y)) => float_sum(x, y)?,
-                        (Head::Int(x), Head::Float(y)) | (Head::Float(y), Head::Int(x)) => {
-                            float_sum(x as f64, y)?
-                        }
-                        (Head::String(x), Head::String(y)) => {
+            Expr::Arithmetic(first, rest) => {
+                let mut value = self.evaluate(first, env, depth + 1)?;
+                for (op, term) in rest {
+                    let right = self.evaluate(term, env, depth + 1)?;
+                    value = match (op, value, right) {
+                        (Arithmetic::Add, Head::String(x), Head::String(y)) => {
                             self.charge(x.len() + y.len())?;
                             Head::String(format!("{x}{y}").into())
                         }
-                        (Head::Raw(tree, _), Head::String(suffix)) => {
+                        (Arithmetic::Add, Head::Raw(tree, _), Head::String(suffix)) => {
                             self.raw_path(tree, &suffix)?
                         }
-                        (Head::RawPath(tree, path), Head::String(suffix)) if path.is_empty() => {
+                        (Arithmetic::Add, Head::RawPath(tree, path), Head::String(suffix))
+                            if path.is_empty() =>
+                        {
                             self.raw_path(tree, &suffix)?
                         }
-                        (Head::Path(_), _) | (_, Head::Path(_)) => {
+                        (Arithmetic::Add, Head::Path(_), _)
+                        | (Arithmetic::Add, _, Head::Path(_)) => {
                             return Err(Error::Unsupported("path addition"));
                         }
-                        _ => return Err(Error::Type("two numbers or two strings")),
+                        (_, left, right) => numeric(left, op, right)?,
                     };
                 }
-                Ok(sum)
+                Ok(value)
             }
             Expr::Not(value) => Ok(Head::Bool(!self.condition(value, env, depth)?)),
             Expr::And(terms) | Expr::Or(terms) | Expr::Imply(terms) => {

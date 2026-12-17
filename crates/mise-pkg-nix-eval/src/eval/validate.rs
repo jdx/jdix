@@ -98,7 +98,6 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
         | Expr::Or(terms)
         | Expr::Imply(terms)
         | Expr::Update(terms)
-        | Expr::Add(terms)
         | Expr::List(terms)
         | Expr::Concat(terms)
         | Expr::Interpolate(terms) => {
@@ -106,6 +105,12 @@ pub(super) fn validate<'a>(expr: &'a Expr, scopes: &mut Vec<BTreeSet<&'a str>>) 
                 validate(func, scopes)?;
             }
             for term in terms {
+                validate(term, scopes)?;
+            }
+        }
+        Expr::Arithmetic(first, rest) => {
+            validate(first, scopes)?;
+            for (_, term) in rest {
                 validate(term, scopes)?;
             }
         }

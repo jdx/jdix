@@ -44,6 +44,13 @@ pub(crate) enum Comparison {
     NotLess,
 }
 
+pub(crate) enum Arithmetic {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
 pub(crate) enum Expr {
     Int(i64),
     String(String),
@@ -73,7 +80,7 @@ pub(crate) enum Expr {
     },
     Lambda(Param, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
-    Add(Vec<Expr>),
+    Arithmetic(Box<Expr>, Vec<(Arithmetic, Expr)>),
     Not(Box<Expr>),
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -313,7 +320,39 @@ impl<'a> Parser<'a> {
     }
 
     fn add(&mut self, depth: usize) -> Result<Expr> {
-        self.chain(depth, "+", Self::concat, Expr::Add)
+        self.arithmetic(depth, Self::product, |op| match op {
+            "+" => Some(Arithmetic::Add),
+            "-" => Some(Arithmetic::Subtract),
+            _ => None,
+        })
+    }
+
+    fn product(&mut self, depth: usize) -> Result<Expr> {
+        self.arithmetic(depth, Self::concat, |op| match op {
+            "*" => Some(Arithmetic::Multiply),
+            "/" => Some(Arithmetic::Divide),
+            _ => None,
+        })
+    }
+
+    // Mixed runs associate to the left. Keep them flat like other infix chains.
+    fn arithmetic(
+        &mut self,
+        depth: usize,
+        operand: fn(&mut Self, usize) -> Result<Expr>,
+        operator: fn(&str) -> Option<Arithmetic>,
+    ) -> Result<Expr> {
+        let first = operand(self, depth)?;
+        let mut rest = Vec::new();
+        while let Some(op) = operator(self.peek(0)) {
+            self.take();
+            rest.push((op, operand(self, depth)?));
+        }
+        if rest.is_empty() {
+            Ok(first)
+        } else {
+            Ok(Expr::Arithmetic(Box::new(first), rest))
+        }
     }
 
     fn pattern(&mut self, depth: usize, prefix: bool) -> Result<Param> {

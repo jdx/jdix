@@ -23,7 +23,10 @@ fn starts_path(bytes: &[u8], offset: usize, scanned: &mut usize) -> bool {
     }
     let first = bytes.iter().take_while(|&&b| component_byte(b)).count();
     *scanned = offset + first;
-    bytes.get(first) == Some(&b'/') && !matches!(bytes.get(first + 1), Some(b'/' | b'*'))
+    bytes.get(first) == Some(&b'/')
+        && bytes
+            .get(first + 1)
+            .is_some_and(|&b| component_byte(b) || b == b'$')
 }
 
 pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<Token<'_>>> {
@@ -147,7 +150,15 @@ pub(super) fn tokenize(source: &str, bundle: bool, limit: usize) -> Result<Vec<T
             b'!' | b'<' | b'>' => 1,
             b'+' if rest.starts_with("++") => 2,
             b'/' if rest.starts_with("//") => 2,
-            b'?' | b'@' => 1,
+            // A slash followed by a path component starts an absolute path.
+            // Never reinterpret it as arithmetic or consult the host.
+            b'/' if bytes
+                .get(1)
+                .is_some_and(|&b| !component_byte(b) && b != b'$') =>
+            {
+                1
+            }
+            b'?' | b'@' | b'*' => 1,
             b'[' | b']' | b'(' | b')' | b'.' | b',' | b':' | b'=' | b';' | b'+' | b'-' => 1,
             _ => return Err(Error::Unsupported("token outside the supported grammar")),
         };

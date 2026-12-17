@@ -4,11 +4,15 @@
 //! and computed paths, both forms of `inherit`, updates (`//`), fallbacks (`or`),
 //! attribute tests (`?`), functions with name or set parameters (including
 //! `@` aliases, defaults and `...`), `with`, conditionals, `throw`, `assert`,
-//! boolean operators (`!`, `&&`, `||`, `->`), numeric/string addition,
+//! boolean operators (`!`, `&&`, `||`, `->`), arithmetic, string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
 //! Ordering operators (`<`, `<=`, `>`, `>=`) compare numbers, strings and lists.
 //! `builtins.lessThan` is the curried form of `<`.
 //! Paths remain opaque to ordering. List comparison stops at the first unequal pair.
+//!
+//! Arithmetic uses checked signed 64-bit integers. Multiplication and division
+//! bind more tightly than addition and subtraction. Integer division truncates
+//! toward zero. Use spaces around `/` to distinguish it from a path literal.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
@@ -17,7 +21,7 @@
 //! `builtins.fromJSON` decodes a complete string into plain data. It accepts
 //! null, booleans, signed 64-bit integers, strings, lists and objects. Later
 //! duplicate keys win after all values are checked. Finite binary64 values
-//! can be used internally for comparisons, addition, explicit `toString` and
+//! can be used internally for comparisons, arithmetic, explicit `toString` and
 //! derivation argument lists. `builtins.floor` and `builtins.ceil` round to
 //! signed 64-bit integers and reject integer inputs inexact in binary64.
 //! Returning floats as plain data, embedded NULs, the reserved key
@@ -153,6 +157,7 @@ pub enum Error {
     MissingSource(String),
     InvalidPackage(&'static str),
     Overflow,
+    DivisionByZero,
     Throw(String),
     Abort(String),
     AssertionFailed,
@@ -178,6 +183,7 @@ impl fmt::Display for Error {
                 f.write_str("expected a version 7 flake lock with only the root node")
             }
             Self::InvalidPackage(reason) => write!(f, "invalid package: {reason}"),
+            Self::DivisionByZero => f.write_str("division by zero"),
             Self::Overflow => f.write_str("integer overflow"),
             Self::Throw(message) => f.write_str(message),
             Self::Abort(message) => write!(f, "evaluation aborted: {message}"),
