@@ -61,6 +61,10 @@ struct Cache {
 
 impl Cache {
     fn new(signed: &[u8], payload: &[u8]) -> Self {
+        Self::signed(ROOT, "", signed, payload)
+    }
+
+    fn signed(path: &str, reference: &str, signed: &[u8], payload: &[u8]) -> Self {
         let signer = SigningKey::from_bytes(&[7; 32]);
         let public = BASE64_STANDARD.encode(signer.verifying_key().as_bytes());
         let client = Client::new(&format!("test:{public}")).unwrap();
@@ -68,14 +72,15 @@ impl Cache {
         let file_hash = nix_hash(&Sha256::digest(&file).into());
         let size = signed.len();
         let hash = nix_hash(&Sha256::digest(signed).into());
-        let signature = signer.sign(format!("1;{ROOT};{hash};{size};").as_bytes());
+        let signature = signer.sign(format!("1;{path};{hash};{size};{reference}").as_bytes());
         let sig = BASE64_STANDARD.encode(signature.to_bytes());
         let info = format!(
-            "StorePath: {ROOT}\nNarHash: {hash}\nNarSize: {size}\n\
+            "StorePath: {path}\nReferences: {name}\nNarHash: {hash}\nNarSize: {size}\n\
             FileSize: {}\nFileHash: {file_hash}\nCompression: zstd\n\
             URL: nar/{}.nar.zst\nSig: test:{sig}\n",
             file.len(),
-            &hash[7..]
+            &hash[7..],
+            name = reference.trim_start_matches(PREFIX)
         );
         Self { client, info, file }
     }
@@ -320,8 +325,16 @@ fn file_and_directory_stages_match_the_final_path_length() {
         nar(&["(", "type", "directory", ")"]),
     ] {
         for len in [34, 244] {
-            let (_stage, tree) =
-                nar::extract(bytes.as_slice(), store.path(), len, &mut vec![]).unwrap();
+            let (_stage, tree) = nar::extract(
+                bytes.as_slice(),
+                &nar::Links {
+                    store: store.path(),
+                    dependencies: HashSet::new(),
+                },
+                len,
+                &mut vec![],
+            )
+            .unwrap();
             assert_eq!(
                 tree.as_os_str().len(),
                 store.path().as_os_str().len() + 1 + len
@@ -340,4 +353,58 @@ fn relative_store_returns_absolute_paths() {
         installed[0].path,
         std::env::current_dir().unwrap().join(relative).join(NAME)
     );
+}
+
+#[test]
+fn dependency_links_are_relative_and_rehashed_as_signed() {
+    const DEP: &str = "/nix/store/11111111111111111111111111111111-library";
+    let dep_name = &DEP[PREFIX.len()..];
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let install = |target: &str, reference: &str| {
+        let bytes = tree("bin", target);
+        let root = Cache::signed(ROOT, reference, &bytes, &bytes);
+        root.client.install(ROOT, &store, |key| {
+            if key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n")) {
+                Ok(dep.fetch(key))
+            } else {
+                Ok(root.fetch(key))
+            }
+        })
+    };
+    let target = format!("{DEP}/file");
+    for bad in [
+        format!("{DEP}/link/file"),
+        format!("{DEP}/link"),
+        format!("{DEP}/../{dep_name}/file"),
+        format!("{DEP}//file"),
+        format!("{DEP}/./file"),
+        format!("../{dep_name}/file"),
+    ] {
+        assert!(install(&bad, DEP).is_err(), "{bad}");
+        assert!(!store.join(NAME).exists());
+    }
+    assert!(install(&target, "").is_err());
+    let installed = install(&target, DEP).unwrap();
+    assert_eq!(installed[0].object.store_path, ROOT);
+    assert_eq!(installed[1].object.store_path, DEP);
+    let root = &installed[0].path;
+    let link = root.join("link");
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        PathBuf::from(format!("../{dep_name}/file"))
+    );
+    assert_eq!(fs::read(&link).unwrap(), b"data");
+    assert_eq!(install(&target, DEP).unwrap(), installed);
+    assert!(install(&target, "").is_err());
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&target, &link).unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(install(&target, DEP).is_err());
+    for entry in installed {
+        fs::set_permissions(entry.path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }

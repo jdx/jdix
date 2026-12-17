@@ -423,3 +423,31 @@ fn check_signed_rpath(arch_flags: &[&str]) {
             .success()
     );
 }
+
+#[test]
+fn private_store_links_use_the_dependency_alias() {
+    let objects = jq();
+    let source = private();
+    let prefix = private();
+    for object in &objects {
+        fs::create_dir(input(source.path(), object)).unwrap();
+    }
+    let root = input(source.path(), &objects[0]).join("lib");
+    fs::create_dir(&root).unwrap();
+    let dep = input(source.path(), &objects[1]);
+    fs::write(dep.join("file"), b"library").unwrap();
+    symlink(
+        Path::new("../..")
+            .join(dep.file_name().unwrap())
+            .join("file"),
+        root.join("link"),
+    )
+    .unwrap();
+    let report = relocate(source.path(), prefix.path(), prefix.path(), &objects).unwrap();
+    let link = report.objects[0].path.join("lib/link");
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        report.objects[1].path.join("file")
+    );
+    assert_eq!(fs::read(link).unwrap(), b"library");
+}
