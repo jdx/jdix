@@ -6,7 +6,7 @@ use crate::{
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, fsync, open, renameat_with};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -30,12 +30,72 @@ fn sync_directory(dir: &File) -> io::Result<()> {
     Ok(())
 }
 
+// A cache key can identify only one name in a complete inventory. Compare
+// directory entries byte-for-byte even on case-insensitive filesystems.
+// Return false for missing names, but always reject a conflicting name.
+fn installed_names<'a>(store: &Path, names: impl IntoIterator<Item = &'a str>) -> io::Result<bool> {
+    let mut expected = HashMap::new();
+    for name in names {
+        let (key, _) = name
+            .split_once('-')
+            .ok_or_else(|| invalid("invalid store name"))?;
+        if expected
+            .insert(key, (name, false))
+            .is_some_and(|(old, _)| old != name)
+        {
+            return Err(invalid(Error::Ambiguous(name.to_owned())));
+        }
+    }
+    for entry in fs::read_dir(store)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(name) = filename.to_str() else {
+            continue;
+        };
+        let Some((key, _)) = name.split_once('-') else {
+            continue;
+        };
+        if let Some((wanted, found)) = expected.get_mut(key) {
+            if *wanted != name {
+                return Err(invalid(Error::Ambiguous(name.to_owned())));
+            }
+            let kind = entry.file_type()?;
+            if !kind.is_file() && !kind.is_dir() {
+                return Err(invalid("unexpected store object type"));
+            }
+            *found = true;
+        }
+    }
+    Ok(expected.values().all(|(_, found)| *found))
+}
+
+// Only opted-in stores need to serialize the name check and rename. The
+// shared store lock held by installers excludes concurrent initialization.
+pub(crate) fn lock_publication(
+    store: &Path,
+    name: &std::ffi::OsStr,
+) -> io::Result<Option<StoreLock>> {
+    let directory = match store::open_private(&store.join(DIRECTORY)) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let guard = StoreLock::exclusive(directory)?;
+    installed_names(
+        store,
+        [name.to_str().ok_or_else(|| invalid("invalid store name"))?],
+    )?;
+    Ok(Some(guard))
+}
+
 /// Persistent, additive roots in a dedicated private [crate::Client::install]
 /// store. Use a stable path under trusted parents and cooperating writers.
 /// There is no root retirement or object removal. The registry does not
 /// discover old installations or track use after a cache install returns.
 /// A durable root commits to the signed metadata of the root object. Callers
 /// still authenticate the full transitive inventory for every snapshot.
+/// In an initialized store, publication checks the new name against existing
+/// cache keys under the same lock used to register durable roots.
 pub struct Registry {
     store: PathBuf,
 }
@@ -64,9 +124,10 @@ impl Registry {
     /// Explicitly bootstrap the registry, once. Existing installations must
     /// still be supplied as external roots until reconciled. Use [Self::open]
     /// on restart so a missing registry never looks like an empty one.
+    /// Returns WouldBlock if another operation is using the store.
     pub fn initialize(store: &Path) -> io::Result<Self> {
         let store = std::path::absolute(store.components().as_path())?;
-        let dir = StoreLock::shared(store::create_private(&store)?)?;
+        let dir = StoreLock::try_exclusive(store::create_private(&store)?)?;
         fs::DirBuilder::new()
             .mode(0o700)
             .create(store.join(DIRECTORY))?;
@@ -93,23 +154,11 @@ impl Registry {
     }
 
     /// Permanently retain an authenticated offline pin and its dependencies.
-    /// The root must already be installed and match the supplied metadata.
+    /// The root must match the installed tree and every direct reference
+    /// must be installed under its exact signed name.
     pub fn pin(&self, object: &Object) -> io::Result<()> {
         self.register(object, RootKind::Pin)?;
         Ok(())
-    }
-
-    // Concurrent installers only add missing objects, never replace
-    // published trees. Check the exact retained name even on case-folding
-    // filesystems. Only a lease may precede installation.
-    fn verify_installed_root(&self, object: &Object) -> io::Result<()> {
-        let name = &object.store_path[metadata::PREFIX.len()..];
-        for entry in fs::read_dir(&self.store)? {
-            if entry?.file_name() == name {
-                return store::verify_inventory_object(&self.store, object);
-            }
-        }
-        Err(invalid("root is not installed"))
     }
 
     fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
@@ -127,11 +176,19 @@ impl Registry {
             RootKind::Lease => None,
         };
         let dir = if let Some(other) = other {
-            self.verify_installed_root(object)?;
+            let guard = StoreLock::exclusive(dir)?;
+            // A link-free NAR can still declare dependencies. Check those
+            // names too before permanently binding the signed edges.
+            let names = std::iter::once(&object.store_path)
+                .chain(&object.references)
+                .map(|path| &path[metadata::PREFIX.len()..]);
+            if !installed_names(&self.store, names)? {
+                return Err(invalid("root or direct reference is not installed"));
+            }
+            store::verify_inventory_object(&self.store, object)?;
             // A concurrent installer can have renamed the tree but not
             // yet flushed the store. Persist its name before the record.
             sync_directory(&activity.0)?;
-            let guard = StoreLock::exclusive(dir)?;
             let (name, expected) = encode(other, object)?;
             match read_record(&directory.join(name)) {
                 Ok((_, text)) if text == expected => {}

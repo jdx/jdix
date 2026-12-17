@@ -331,6 +331,12 @@ fn conflicting_pin_and_receipt_have_exactly_one_durable_winner() {
 fn a_duplicated_descriptor_does_not_extend_store_activity() {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
+    let activity = private_dir(&store).unwrap();
+    assert!(matches!(
+        Registry::initialize(&store),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock
+    ));
+    drop(activity);
     let registry = Registry::initialize(&store).unwrap();
     let activity = private_dir(&store).unwrap();
     // Model a concurrent process spawn between fork and close-on-exec.
@@ -420,4 +426,92 @@ fn conflicting_pin_racing_publication_cannot_claim_the_path() {
     }];
     let plan = registry.plan(&inventory(&entries), 1, 0).unwrap();
     assert!(plan.objects[0].is_candidate());
+}
+
+const ALIAS: &str = "/nix/store/11111111111111111111111111111111-other";
+
+#[test]
+fn a_permanent_edge_requires_its_exact_installed_name() {
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let alias = Cache::signed(ALIAS, "", &bytes, &bytes);
+    let changed = root
+        .client
+        .resolve(ROOT, |key| {
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+        .unwrap()
+        .remove(0);
+
+    for (path, cache) in [(ALIAS, &alias), (DEP, &dep)] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let registry = Registry::initialize(&store).unwrap();
+        let original = fixture().install(&store).unwrap().remove(0).object;
+        assert_eq!(original.nar_hash, changed.nar_hash);
+        assert!(registry.pin(&changed).is_err());
+        let installed = cache
+            .client
+            .install(path, &store, |key| Ok(cache.fetch(key)))
+            .unwrap()
+            .remove(0)
+            .object;
+        let lease = registry.lease(&changed).unwrap();
+        let expected = if path == DEP {
+            registry.pin(&changed).unwrap();
+            lease.record_receipt().unwrap();
+            &changed
+        } else {
+            assert!(registry.pin(&changed).is_err());
+            assert!(lease.record_receipt().is_err());
+            registry.pin(&original).unwrap();
+            &original
+        };
+        drop(lease);
+        let entries = [expected, &installed].map(|object| Entry {
+            object,
+            unreferenced_since: None,
+        });
+        let plan = Registry::open(&store)
+            .unwrap()
+            .plan(&inventory(&entries), 1, 0)
+            .unwrap();
+        assert!(!plan.objects[0].is_candidate());
+        assert_eq!(plan.objects[1].is_candidate(), path == ALIAS);
+    }
+}
+
+#[test]
+fn racing_publishers_cannot_create_ambiguous_cache_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let barrier = Barrier::new(2);
+    let publish = |path: &str| {
+        let cache = Cache::signed(path, "", &bytes, &bytes);
+        cache.client.install(path, &store, |key| {
+            if key.starts_with("nar/") {
+                barrier.wait();
+            }
+            Ok(cache.fetch(key))
+        })
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| publish(ALIAS));
+        (publish(DEP), other.join().unwrap())
+    });
+    assert_ne!(first.is_ok(), second.is_ok());
+    let winner = first.or(second).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &winner,
+        unreferenced_since: None,
+    }];
+    registry.pin(&winner).unwrap();
+    assert!(!registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate());
 }

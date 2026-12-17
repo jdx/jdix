@@ -394,6 +394,7 @@ fn install_archive<R: Read>(
         // filesystems that normalize Unicode, before exposing the final path.
         .and_then(|()| verify(&tree))
         .and_then(|()| {
+            let _publication = crate::gc::lock_publication(links.store, basename)?;
             renameat_with(CWD, &tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
         });
     if let Err(error) = published {
