@@ -54,6 +54,12 @@ client checks the pinned path and cache.nixos.org-1 signatures for every
 reachable object before signing. Missing or invalid metadata aborts staging.
 No archives or network access are needed.
 
+To designate the result for `latest`, wrap that input file's resolution in
+`{"preferred": <resolution>}`. Each tool and system may have one marked
+resolution. Other input files keep the plain resolution form. Use the same
+marks for `verify-install` and `promote-install` as for `stage-install`. The
+signature covers the preference through the shard digest.
+
 The catalog pins the exact root narinfo bytes, including transport fields
 outside the cache signature. A transport change requires a new catalog.
 Before promotion, run `verify-install CATALOG PUBLIC.key NOW CHECKPOINT CACHE ROW.json...`
