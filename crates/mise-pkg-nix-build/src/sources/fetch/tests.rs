@@ -371,3 +371,127 @@ fn evaluates_the_closure_of_a_package_from_fetched_inputs() {
         .unwrap_err();
     assert!(err.to_string().contains("legacyPackages"), "{err}");
 }
+
+#[derive(Default)]
+struct MemoryCache(RefCell<BTreeMap<String, Vec<u8>>>);
+
+impl super::SourceCache for MemoryCache {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        Ok(self
+            .0
+            .borrow()
+            .get(hash)
+            .map(|nar| Box::new(io::Cursor::new(nar.clone())) as _))
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        assert_eq!(sri(nar), hash);
+        assert!(
+            self.0
+                .borrow_mut()
+                .insert(hash.into(), nar.into())
+                .is_none()
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn verified_nars_replay_offline_across_projects_by_hash() {
+    let cache = MemoryCache::default();
+    let hash = sri(&expected_nar());
+    let first = lock(&hash);
+    let fetched = FetchedSources::fetch_cached(&first, digest(&first), &cache, |url| {
+        assert_eq!(url, URL);
+        Ok(io::Cursor::new(github_tarball(FLAKE)))
+    })
+    .unwrap();
+    assert_eq!(fetched.downloads(), 1);
+    assert_eq!(cache.0.borrow().len(), 1);
+
+    let second = first.replace("demo", "mirror");
+    let offline = || {
+        FetchedSources::fetch_cached::<&[u8]>(&second, digest(&second), &cache, |_| {
+            panic!("unexpected network")
+        })
+    };
+    let cached = offline().unwrap();
+    assert_eq!(cached.downloads(), 0);
+    assert_eq!(cached.archives(), fetched.archives());
+
+    cache.0.borrow_mut().get_mut(&hash).unwrap()[0] ^= 1;
+    assert!(matches!(offline(), Err(BuildError::Invalid(msg)) if msg.contains("cached source")));
+}
+
+#[test]
+fn failed_verification_never_populates_the_cache() {
+    let cache = MemoryCache::default();
+    let lock = lock(&sri(&expected_nar()));
+    let result = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |_| {
+        Ok(io::Cursor::new(github_tarball(b"wrong")))
+    });
+    assert!(matches!(result, Err(BuildError::Invalid(_))));
+    assert!(cache.0.borrow().is_empty());
+}
+
+#[test]
+fn cached_inputs_obey_both_remaining_budgets() {
+    let nar = expected_nar();
+    let hash = sri(&nar);
+    let check = |nar_bytes, entries| {
+        super::cache::verify(
+            nar.as_slice(),
+            &hash,
+            super::TarballLimits { nar_bytes, entries },
+            "lib",
+        )
+    };
+    let nodes = check(nar.len(), 5).unwrap().1;
+    assert_eq!(nodes, 5);
+    assert!(check(nar.len() - 1, nodes).is_err());
+    assert!(check(nar.len(), nodes - 1).is_err());
+}
+
+#[test]
+fn replay_uses_the_same_link_budget_as_tarball_downloads() {
+    // A valid tarball can exceed LargeSource's evaluator-only 8 MiB
+    // aggregate link budget. Fetch and replay must still agree.
+    fn token(buf: &mut Vec<u8>, data: &[u8]) {
+        buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        buf.extend_from_slice(data);
+        buf.resize(buf.len().next_multiple_of(8), 0);
+    }
+    let target = "a".repeat(4000);
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut nar = Vec::new();
+    for t in ["nix-archive-1", "(", "type", "directory"] {
+        token(&mut nar, t.as_bytes());
+    }
+    for i in 0..2100 {
+        let name = format!("link-{i:04}");
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_mode(0o777);
+        header.set_size(0);
+        tar.append_link(&mut header, &name, &target).unwrap();
+        for t in [
+            "entry", "(", "name", &name, "node", "(", "type", "symlink", "target", &target, ")",
+            ")",
+        ] {
+            token(&mut nar, t.as_bytes());
+        }
+    }
+    token(&mut nar, b")");
+    let archive = tar.into_inner().unwrap();
+    let cache = MemoryCache::default();
+    let lock = lock(&sri(&nar));
+    for expected in [1, 0] {
+        let inputs = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |_| {
+            assert_eq!(expected, 1);
+            Ok(archive.as_slice())
+        })
+        .unwrap();
+        assert_eq!(inputs.downloads(), expected);
+        assert_eq!(inputs.nar("lib").unwrap(), nar);
+    }
+}

@@ -64,6 +64,9 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "(a*b?)+",
         "()*",
         "(ab)**",
+        "(ab)??",
+        "(ab)?+",
+        "((ab)?)",
         "(a)+(b)+",
         "a*?",
         "?",
@@ -176,6 +179,45 @@ fn choices_are_metered_even_in_a_single_capture() {
     let text = "a".repeat(10000);
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn optional_captures_in_nixpkgs_parent_path_checks() {
+    // Compared with stock Nix 2.36.0, including greedy prefix selection.
+    let source = r#"
+        let check = builtins.match "(.*/)?\\.\\.(/.*)?";
+        in map check [ ".." "a/.." "../b" "a/../b" "a/../b/../c" "a/..." ".a/b" ]
+            == [ [null null] ["a/" null] [null "/b"] ["a/" "/b"] ["a/../b/" "/c"] null null ]
+    "#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+}
+
+#[test]
+fn skipped_and_empty_captures_are_distinct_and_greedy() {
+    for source in [
+        r#"builtins.match "(a)?(b)?" "" == [null null]"#,
+        r#"builtins.match "(a*)?(b)?" "" == ["" null]"#,
+        r#"builtins.match "(a)?a?" "a" == ["a"]"#,
+        r#"builtins.match "(a)?a" "a" == [null]"#,
+        r#"builtins.match "(a?)?a" "a" == [""]"#,
+        r#"builtins.match "(a|b)?c" "c" == [null]"#,
+        r#"builtins.match "(a|b)?c" "ac" == ["a"]"#,
+        r#"__match "(ab)?(cd)*" "cdcd" == [null "cd"]"#,
+        r#"__match "(ab)?(cd)*" "ab" == ["ab" null]"#,
+        r#"builtins.match "()?" "" == [""]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+#[test]
+fn optional_captures_charge_the_skip_rows_too() {
+    let pattern = "(a)?".repeat(200);
+    let input = "a".repeat(1600);
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "{pattern}" "{input}""#)),
         Err(Error::Limit)
     );
 }

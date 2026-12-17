@@ -1,0 +1,77 @@
+# Discover new Nix package candidates
+
+The candidate replay joins an immutable nixpkgs-unstable release with saved
+Hydra jobs and cache metadata. It can inventory any release attribute that
+passes the selection checks. The daily updater in `discover.py` continues to
+propose upstream release changes for existing mapped tools.
+
+Run from the repository root with Python 3.10+, `cryptography` and Node.js.
+Node supplies the Brotli decoder. Supply a private capture directory and a new
+output directory on a case-sensitive filesystem. The tool reads local inputs
+and writes a candidate tree that `tools/native_batches.py` can consume.
+
+```sh
+umask 077
+python3 -B -m catalog.discovery.candidates "$capture" "$candidates" \
+  --approved "$verified_rows" --approved-sha256 "$approved_digest"
+```
+
+Obtain the approved bytes with `python3 -B -m catalog.rows fetch "$cli"` or
+from a previously verified capture. Use the digest from the reviewed Git
+descriptor. The replay checks that digest before comparing the approvals.
+
+## Capture layout
+
+Each of the three capture directories can contain `sources.jsonl`. Each line
+records one observation with `file` relative to that directory, the exact
+`url`, saved `size` in bytes and the lowercase hex `sha256`
+of the saved bytes. A missing job can have `status` 404 in place of the size
+and digest. Record acquisition time in `time` if available.
+
+| Directory | Saved files |
+|---|---|
+| `inputs` | `release.html`, `git-revision`, `packages.json.br`, `store-paths.xz`, `eval-<id>` and `commit.json`. Save the HTML from the immutable channel release, the metadata from its linked files, the JSON evaluation from Hydra and the JSON commit from GitHub. This ledger is required. |
+| `hydra` | `evaluation-jobs/<attr>.<system>` with the exact `Location` from `/eval/<id>/job/<attr>.<system>` for the pinned release evaluation, then `builds/<id>.json` with the corresponding build response. |
+| `evidence` | `narinfo/<store-hash>.narinfo` with the raw cache response. |
+
+Archive the capture with independently pinned ledger digests. Store absent
+responses as absent observations and take another capture for an updated
+release. To select jobs for collection, inspect the shard rows with `stage`
+set to `job` and `reason` set to `uncaptured`. Start with a small explicit
+batch and collect Hydra and narinfo metadata only. Each root can contribute at
+most 48 signed objects. An optional `inputs/priority.txt` lists preferred
+attributes, one per line, and changes inventory order only.
+
+## What the reports establish
+
+- `inventory.json` records the package name, version, executable name hint,
+  homepage, source position and platform declarations from the channel.
+  `excluded.json` records why other attributes were skipped. The channel's
+  package metadata is evaluated on Linux, so the Apple Silicon platform
+  declarations and program names are hints until checked on that host.
+- Each candidate's recorded Hydra build must be successful, name the exact
+  job and system, and belong to the channel's nixpkgs evaluation in both
+  directions. The selected output's full store path must appear in the
+  release store list. The report records the exact build URL and response
+  digest, and the manifest binds the release revision, tree and input ledgers.
+- Only complete signed cache closures yield files under `rows/`. The upstream
+  signatures cover the store paths, NAR hashes, NAR sizes and references.
+  The stock native planner also requires the package's program hint to match
+  the executable the checker selects for its public tool name.
+  `comparison.json` separates new tools and platforms from identical
+  approvals, same-version changes and other existing-pin alternatives. It
+  compares nixpkgs attributes even when their public catalog names differ,
+  and reports an occupied public name for an unknown attribute as
+  `tool_name_conflict`. `aliases.json` shows attributes sharing the very same
+  store output on a system, which can prevent duplicate review.
+- Review upstream project identity and the intended executable for each
+  addition. A name, homepage or store-path match alone leaves identity open.
+  Require fresh independent cache evidence and authenticated native receipts
+  before using `tools/native_batches.py` to export a reviewed shortlist.
+
+The manifest digest authenticates the generated report when pinned
+independently. The candidate tree sets `approved` to false and fits the
+existing native batch planner. Keep the capture and generated reports in a
+private workspace. The tool never connects to Hydra, the Nix cache or R2.
+
+Run the offline fixtures with `python3 -B -m unittest discover -s catalog/discovery`.

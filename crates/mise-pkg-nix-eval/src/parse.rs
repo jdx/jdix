@@ -53,13 +53,21 @@ pub(crate) enum Arithmetic {
     Divide,
 }
 
+// A variable's lexical address is local to this syntax tree. The fields
+// store positions, never thunk IDs or values from a particular invocation.
+#[derive(Clone, Copy)]
+pub(crate) struct LexicalSlot {
+    pub parents: usize,
+    pub index: usize,
+}
+
 pub(crate) enum Expr {
     Int(i64),
     String(String),
     Interpolate(Vec<Expr>),
     List(Vec<Expr>),
     Concat(Vec<Expr>),
-    Var(String),
+    Var(String, Cell<Option<LexicalSlot>>),
     Path(Rc<SourcePath>),
     BlockedPath,
     FetchUrlPath,
@@ -538,7 +546,7 @@ impl<'a> Parser<'a> {
                     fields: self.bindings("}", depth)?,
                 }
             }
-            name if identifier(name) => Expr::Var(self.take().to_owned()),
+            name if identifier(name) => Expr::Var(self.take().to_owned(), Cell::default()),
             lexer::FETCH_URL => {
                 self.take();
                 Expr::FetchUrlPath
@@ -629,7 +637,7 @@ impl<'a> Parser<'a> {
                     };
                     let binding = match source {
                         Some(index) => Binding::From(index),
-                        None => Binding::Outer(Expr::Var(name.clone())),
+                        None => Binding::Outer(Expr::Var(name.clone(), Cell::default())),
                     };
                     fields.insert(name, binding, pos)?;
                 }

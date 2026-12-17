@@ -195,8 +195,16 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// A built output's NAR hash and size and the store paths it references.
+pub(super) struct Audit {
+    pub nar_sha256: [u8; 32],
+    pub nar_size: u64,
+    pub references: BTreeSet<String>,
+}
+
 struct Nar<'a> {
     hash: Sha256,
+    size: u64,
     scanner: Scanner<'a>,
     candidates: &'a BTreeMap<[u8; 32], String>,
 }
@@ -204,6 +212,7 @@ struct Nar<'a> {
 impl Nar<'_> {
     fn write(&mut self, bytes: &[u8]) {
         self.hash.update(bytes);
+        self.size += bytes.len() as u64;
         self.scanner.feed(bytes);
     }
 
@@ -482,22 +491,32 @@ impl<D: Digest> std::io::Write for DigestWriter<'_, D> {
 pub(super) fn audit_store(
     root: &Path,
     candidates: &BTreeMap<[u8; 32], String>,
-) -> Result<([u8; 32], BTreeSet<String>), BuildError> {
+) -> Result<Audit, BuildError> {
     let mut nar = Nar {
         hash: Sha256::new(),
+        size: 0,
         scanner: Scanner::new(candidates),
         candidates,
     };
     nar.string(b"nix-archive-1");
     nar.node(root, 0)?;
-    let Nar { hash, scanner, .. } = nar;
+    let Nar {
+        hash,
+        size,
+        scanner,
+        ..
+    } = nar;
     let references = scanner
         .finish()
         .map_err(|reference| BuildError::Reference {
             output: root.to_owned(),
             reference,
         })?;
-    Ok((hash.finalize().into(), references))
+    Ok(Audit {
+        nar_sha256: hash.finalize().into(),
+        nar_size: size,
+        references,
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -638,9 +657,11 @@ mod tests {
         ] {
             token(&mut nar, t.as_bytes());
         }
-        let (hash, references) = audit_store(&root, &candidates).unwrap();
+        let audit = audit_store(&root, &candidates).unwrap();
+        let hash = audit.nar_sha256;
         assert_eq!(hash, <[u8; 32]>::from(Sha256::digest(&nar)));
-        assert_eq!(references, BTreeSet::from([A.to_owned()]));
+        assert_eq!(audit.nar_size, nar.len() as u64);
+        assert_eq!(audit.references, BTreeSet::from([A.to_owned()]));
         assert_eq!(nar_digest::<Sha256>(&root).unwrap()[..], hash[..]);
         let file = root.join("bin/run");
         let mut single = Vec::new();
