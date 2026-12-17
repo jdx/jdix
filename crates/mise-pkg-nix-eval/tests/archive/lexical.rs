@@ -70,3 +70,30 @@ fn curried_calls_keep_captured_arguments_across_with_and_shadowing() {
         Ok(Value::List(expected.into_iter().map(Value::Int).collect()))
     );
 }
+
+#[test]
+fn let_closures_keep_their_own_recursive_and_inherited_bindings() {
+    let expr = r#"
+        let
+          capture = input:
+            let
+              result = first + last + input;
+              inherit (parts) first last;
+              inherit input;
+              parts.last = input + 2;
+              parts.first = input + 1;
+              unused = throw "lazy";
+            in extra: result + extra;
+          a = capture 2;
+          b = capture 10;
+        in [ (a 1) (b 2) (a 3) ]
+    "#;
+    assert_eq!(
+        evaluate(expr),
+        Ok(Value::List(vec![
+            Value::Int(10),
+            Value::Int(35),
+            Value::Int(12)
+        ]))
+    );
+}
