@@ -45,10 +45,8 @@ pub(crate) fn evaluate(
     package: &str,
     limits: &crate::archive::Limits,
 ) -> Result<Evaluated> {
-    let (mut eval, _) = Eval::new(expr, bundle.order(), true, Some(bundle))?;
-    eval.target = Some(crate::CompatibilityTarget::Nix2_36);
-    eval.depth_limit = limits.depth;
-    eval.budget = limits.work;
+    let (mut eval, _) =
+        Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
     match eval.locked_package(nodes, root, system, package) {
         Ok(found) => Ok(found),
