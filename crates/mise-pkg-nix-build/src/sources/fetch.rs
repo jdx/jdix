@@ -89,7 +89,7 @@ impl FetchedSources {
     /// and 1 MiB for archive overhead. Across all labels the limits are
     /// 1 GiB of NAR bytes and 400,000 entries. [super::FlakeSources::verify]
     /// accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
-    /// are accepted.
+    /// are accepted. Linux and macOS also support zstd.
     pub fn fetch<R: Read>(
         lock: &str,
         lock_sha256: [u8; 32],

@@ -247,6 +247,68 @@ fn uncompressed_and_implicit_roots_match() {
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn zstd_is_unsupported_without_the_decoder() {
+    assert!(matches!(
+        decompress(&[0x28, 0xb5, 0x2f, 0xfd]),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported
+    ));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn zstd_skips_metadata_frames_before_the_tar() {
+    let mut tar = tar::Builder::new(Vec::new());
+    raw(&mut tar, "top/a", EntryType::Regular, 0o644, b"x");
+    let compressed = zstd::encode_all(&tar.into_inner().unwrap()[..], 1).unwrap();
+    let expected = nar_from_files([("a", b"x".as_slice(), false)]).unwrap();
+    let hash = sri(&expected);
+    for tag in 0x50..=0x5f {
+        let mut frames = vec![tag, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 1, 2, 3];
+        assert!(nar_from_tarball(&frames, &hash, TarballLimits::default()).is_err());
+        frames.extend_from_slice(&compressed);
+        let result = nar_from_tarball(&frames, &hash, TarballLimits::default()).unwrap();
+        assert_eq!(result.archive.nar(), expected);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn zstd_limits_the_window_before_decoding_entries() {
+    let mut tar = tar::Builder::new(Vec::new());
+    raw(&mut tar, "top/a", EntryType::Regular, 0o644, b"x");
+    let tar = tar.into_inner().unwrap();
+    let expected = nar_from_files([("a", b"x".as_slice(), false)]).unwrap();
+    let hash = sri(&expected);
+    let mut encoder = zstd::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_contentsize(false).unwrap();
+    encoder.write_all(&tar).unwrap();
+    let mut zst = encoder.finish().unwrap();
+    let limits = TarballLimits::default();
+    let result = nar_from_tarball(&zst, &hash, limits).unwrap();
+    assert_eq!(result.archive.nar(), expected);
+    assert!(nar_from_tarball(&zst, ANY_HASH, limits).is_err());
+    assert!(
+        nar_from_tarball(
+            &zst,
+            &hash,
+            TarballLimits {
+                entries: 1,
+                ..limits
+            }
+        )
+        .is_err()
+    );
+    // The streaming encoder emits a window descriptor after the frame
+    // header descriptor. Change only its exponent to request 128 MiB.
+    assert_eq!(zst[4] & 0x20, 0);
+    zst[5] = (26 - 10) << 3;
+    assert!(nar_from_tarball(&zst, &hash, limits).is_ok());
+    zst[5] = (27 - 10) << 3;
+    assert!(nar_from_tarball(&zst, &hash, limits).is_err());
+}
+
 #[test]
 fn tampered_archive_fails_on_nar_hash() {
     let hash = sri(&expected_nar());

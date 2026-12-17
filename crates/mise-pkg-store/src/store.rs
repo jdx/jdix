@@ -458,7 +458,7 @@ fn install_one<R: Read>(
         let archive = match object.compression {
             Compression::Zstd => {
                 let mut decoder = zstd::Decoder::new(transfer)?;
-                decoder.window_log_max(26)?; // 64 MiB maximum decoder window.
+                decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
                 verified_file(store, decoder, object.nar_size, &object.nar_hash)?
             }
             Compression::Xz => {
