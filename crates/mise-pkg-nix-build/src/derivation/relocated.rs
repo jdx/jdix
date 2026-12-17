@@ -1,4 +1,4 @@
-use super::{Derivation, Document, rewrite, validate_staged};
+use super::{Derivation, Document, relocate, rewrite, validate_staged};
 use crate::{BuildError, BuildPlan, BuiltOutput, Input, StagedInput, output};
 use BuildError::{Invalid, Unsupported};
 use sha2::{Digest, Sha256};
@@ -116,9 +116,10 @@ impl RelocatedBuildGraph {
             // Check even the last consumer's literal references before
             // starting work. Actual private paths depend on child digests.
             rewrite(&drv.builder, &paths)?;
-            paths.insert(&drv.outputs["out"].path, "");
+            let out = &drv.outputs["out"].path;
+            paths.insert(out, "");
             for value in drv.env.values().chain(&drv.args) {
-                rewrite(value, &paths)?;
+                relocate(value, out, &paths)?;
             }
         }
         if order.len() != drvs.len() || used.len() != leaves.len() {

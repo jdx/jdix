@@ -389,7 +389,22 @@ impl OutputChecks {
         }
         let max_size = match checks.get("maxSize") {
             None => None,
-            Some(value) => Some(value.as_u64().ok_or_else(|| invalid("maxSize"))?),
+            // Nix reads a Nix float such as `1000000.0` as the same limit.
+            // Reject the fractional and negative values it would truncate
+            // or wrap.
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .or_else(|| {
+                        value
+                            .as_f64()
+                            .filter(|f| {
+                                f.fract() == 0.0 && (0.0..18446744073709551616.0).contains(f)
+                            })
+                            .map(|f| f as u64)
+                    })
+                    .ok_or_else(|| invalid("maxSize"))?,
+            ),
         };
         Ok(Some(Self {
             allowed_references: paths("allowedReferences")?,
