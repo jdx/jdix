@@ -363,21 +363,18 @@ impl Registry {
             return Err(invalid(Error::Incomplete));
         }
         let mut roots = inventory.roots.to_vec();
-        self.check_roots(
-            |path, kind| {
-                let object = graph
-                    .get(path)
-                    .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
-                    .object;
-                roots.push(Root {
-                    kind,
-                    store_path: &object.store_path,
-                    nar_hash: &object.nar_hash,
-                });
-                Ok(Some(object))
-            },
-            |_| Err(invalid("registered root disagrees with signed metadata")),
-        )?;
+        self.check_roots(|path, kind| {
+            let object = graph
+                .get(path)
+                .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
+                .object;
+            roots.push(Root {
+                kind,
+                store_path: &object.store_path,
+                nar_hash: &object.nar_hash,
+            });
+            Ok(Some(object))
+        })?;
         let registry = self.store.join(DIRECTORY);
         for entry in inventory.entries {
             inventory::check_identity(&registry, entry.object)?;
@@ -392,7 +389,6 @@ impl Registry {
     fn check_roots<'a>(
         &self,
         mut lookup: impl FnMut(&str, RootKind) -> io::Result<Option<&'a Object>>,
-        mut conflict: impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<()> {
         let directory = self.store.join(DIRECTORY);
         store::open_private(&directory)?;
@@ -446,7 +442,7 @@ impl Registry {
             };
             let (expected_name, expected) = encode(kind, object)?;
             if (!owned && name != expected_name.as_str()) || record != expected {
-                conflict(path)?;
+                return Err(invalid("registered root disagrees with signed metadata"));
             }
         }
         Ok(())

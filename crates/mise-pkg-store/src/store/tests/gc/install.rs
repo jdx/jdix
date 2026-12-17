@@ -499,3 +499,66 @@ fn concurrent_conflict_preserves_the_winner_and_the_losers_verified_dependency()
         assert!(plan.objects[1].is_candidate());
     }
 }
+
+#[test]
+fn conflicting_lease_during_fetch_prevents_publication_without_proof() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let other = identity(&Cache::signed(ROOT, ROOT, &bytes, &bytes));
+    let mut lease = None;
+    let result = registry.install(&cache.client, ROOT, |key| {
+        if key.starts_with("nar/") {
+            lease = Some(registry.lease(&other).unwrap());
+        }
+        Ok(cache.fetch(key))
+    });
+    assert!(lease.is_some() && result.is_err());
+    assert!(!store.join(ROOT.strip_prefix(PREFIX).unwrap()).exists());
+    assert!(registry.objects(&cache.client).unwrap().is_empty());
+    drop(lease);
+    drop(
+        registry
+            .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+            .unwrap(),
+    );
+    assert_eq!(registry.objects(&cache.client).unwrap(), [identity(&cache)]);
+}
+
+#[test]
+fn dependency_has_its_proof_before_the_next_transport_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let alternate = Cache::signed(DEP, DEP, &bytes, &bytes);
+    let other = alternate
+        .client
+        .resolve(DEP, |key| Ok(alternate.fetch(key)))
+        .unwrap()
+        .remove(0);
+    let mut archives = 0;
+    let install = registry
+        .install(&root.client, ROOT, |key| {
+            if key.starts_with("nar/") {
+                archives += 1;
+                if archives == 2 {
+                    assert!(registry.pin(&other).is_err());
+                    assert!(registry.lease(&other).is_err());
+                }
+            }
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+        .unwrap();
+    assert_eq!(archives, 2);
+    drop(install);
+    assert_eq!(registry.objects(&root.client).unwrap().len(), 2);
+}
