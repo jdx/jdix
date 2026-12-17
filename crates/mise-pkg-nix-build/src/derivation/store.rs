@@ -91,7 +91,7 @@ pub(crate) fn hash_part(name: &str) -> [u8; 32] {
     name.as_bytes()[..32].try_into().unwrap()
 }
 
-fn store_name(path: &str) -> Result<&str, BuildError> {
+pub(crate) fn store_name(path: &str) -> Result<&str, BuildError> {
     let name = path
         .strip_prefix(STORE)
         .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;

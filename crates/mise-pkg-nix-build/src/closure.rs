@@ -1,6 +1,6 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
-use crate::derivation::store::{private_dir, relocate_objects};
+use crate::derivation::store::{private_dir, relocate_objects, store_name};
 use crate::{BuildCache, BuildError, BuildGraph, Input, LocalObject, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -10,6 +10,11 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
 use std::path::Path;
+
+#[cfg(target_os = "linux")]
+mod develop;
+#[cfg(target_os = "linux")]
+pub use develop::dev_shell_inputs;
 
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.
@@ -214,16 +219,7 @@ impl ClosurePlan {
             let edges = &derivations.edges[drv];
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
-                if sources.contains_key(&path) {
-                    required_sources.insert(path.clone());
-                } else {
-                    if !cache.probe(&path)? {
-                        return Err(Unsupported(format!(
-                            "source {path} of {drv} is not in the binary cache"
-                        )));
-                    }
-                    cache.install(&path)?;
-                }
+                cache.source(&path, drv, sources, &mut required_sources)?;
                 bindings.insert(Input::Source(src.clone()), path);
             }
             for (input, names) in &edges.drvs {
@@ -241,36 +237,7 @@ impl ClosurePlan {
             document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
         }
         let shell = derivations.shell(root)?;
-        let shell_object = format!("{STORE}{}", object_name(&shell)?);
-        if !cache.probe(&shell_object)? {
-            return Err(Unsupported(format!(
-                "sandbox /bin/sh: {shell} is not in the binary cache"
-            )));
-        }
-        cache.install(&shell_object)?;
-
-        // Finish every signed cache lookup first. A local source must never
-        // satisfy a probe for /bin/sh, a derivation output or a cache reference.
-        let mut local_sources = BTreeSet::new();
-        for path in required_sources {
-            let installed = mise_pkg_store::install_source(store, &path, sources[&path])
-                .map_err(|e| Invalid(format!("local source {path}: {e}")))?;
-            let object = LocalObject {
-                store_path: path.clone(),
-                nar_hash: installed.nar_hash,
-                path: installed.path,
-                references: BTreeSet::new(),
-            };
-            if let Some(cached) = cache.objects.get(&path) {
-                // A signed runtime dependency retains its cache provenance.
-                if cached != &object {
-                    return Err(Invalid(format!("conflicting local source {path}")));
-                }
-            } else {
-                local_sources.insert(path.clone());
-                cache.objects.insert(path, object);
-            }
-        }
+        let local_sources = cache.finish_inputs(&shell, required_sources, sources)?;
         let inputs = StoreInputs {
             objects: cache.objects.values().cloned().collect(),
             bindings,
@@ -578,13 +545,71 @@ struct Cache<'a, F> {
 }
 
 impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
+    fn source(
+        &mut self,
+        path: &str,
+        drv: &str,
+        sources: &BTreeMap<String, &[u8]>,
+        local: &mut BTreeSet<String>,
+    ) -> Result<(), BuildError> {
+        if sources.contains_key(path) {
+            local.insert(path.to_owned());
+            return Ok(());
+        }
+        if !self.probe(path)? {
+            return Err(Unsupported(format!(
+                "source {path} of {drv} is not in the binary cache"
+            )));
+        }
+        self.install(path)
+    }
+
+    fn finish_inputs(
+        &mut self,
+        shell: &str,
+        required_sources: BTreeSet<String>,
+        sources: &BTreeMap<String, &[u8]>,
+    ) -> Result<BTreeSet<String>, BuildError> {
+        let shell_object = format!("{STORE}{}", object_name(shell)?);
+        if !self.probe(&shell_object)? {
+            return Err(Unsupported(format!(
+                "sandbox /bin/sh: {shell} is not in the binary cache"
+            )));
+        }
+        self.install(&shell_object)?;
+
+        // Finish every signed cache lookup first. A local source must never
+        // satisfy a probe for /bin/sh, a derivation output or a cache reference.
+        let mut local_sources = BTreeSet::new();
+        for path in required_sources {
+            let installed = mise_pkg_store::install_source(self.store, &path, sources[&path])
+                .map_err(|e| Invalid(format!("local source {path}: {e}")))?;
+            let object = LocalObject {
+                store_path: path.clone(),
+                nar_hash: installed.nar_hash,
+                path: installed.path,
+                references: BTreeSet::new(),
+            };
+            if let Some(cached) = self.objects.get(&path) {
+                // A signed runtime dependency retains its cache provenance.
+                if cached != &object {
+                    return Err(Invalid(format!("conflicting local source {path}")));
+                }
+            } else {
+                local_sources.insert(path.clone());
+                self.objects.insert(path, object);
+            }
+        }
+        Ok(local_sources)
+    }
+
     /// Whether the cache has a narinfo for this path. Its signature is
     /// checked when the path is installed.
     fn probe(&mut self, path: &str) -> Result<bool, BuildError> {
         if self.objects.contains_key(path) {
             return Ok(true);
         }
-        let hash = object_name(path)?
+        let hash = store_name(path)?
             .split_once('-')
             .map(|(hash, _)| hash)
             .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
