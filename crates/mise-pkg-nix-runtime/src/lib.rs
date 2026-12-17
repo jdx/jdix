@@ -23,7 +23,7 @@ mod plan;
 mod provision;
 mod sandbox;
 
-pub use plan::DerivationPlan;
+pub use plan::{DerivationClosure, DerivationPlan};
 use std::io::{self, Error, ErrorKind};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -97,29 +97,51 @@ impl NixRuntime {
     /// Only reclaim a directory once its owner and job termination are known.
     /// Tested with the version 4 format from Nix 2.35 and 2.36.
     pub fn plan(&self, source: &Path, system: &str, package: &str) -> io::Result<DerivationPlan> {
-        for component in [system, package] {
-            if component.is_empty()
-                || !component
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "invalid Nix system or package attribute",
-                ));
-            }
-        }
-        let source = source.canonicalize()?;
-        for name in ["flake.nix", "flake.lock"] {
-            if !source.join(name).symlink_metadata()?.is_file() {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("expected a regular {name} file"),
-                ));
-            }
-        }
-        sandbox::evaluate(self, &source, system, package)
+        let source = checked_source(source, system, package)?;
+        let stdout = sandbox::evaluate(self, &source, system, package, false)?;
+        DerivationPlan::parse(&stdout, system)
     }
+
+    /// Resolve the same derivation as [Self::plan] together with every
+    /// derivation in its build closure, using `nix derivation show --recursive`.
+    /// The same isolation, limits and failure conditions apply. Intended for
+    /// comparing evaluators: the closure is untrusted data and grants no
+    /// authority to build or fetch anything.
+    pub fn plan_closure(
+        &self,
+        source: &Path,
+        system: &str,
+        package: &str,
+    ) -> io::Result<DerivationClosure> {
+        let source = checked_source(source, system, package)?;
+        let stdout = sandbox::evaluate(self, &source, system, package, true)?;
+        DerivationClosure::parse(&stdout, system)
+    }
+}
+
+fn checked_source(source: &Path, system: &str, package: &str) -> io::Result<PathBuf> {
+    for component in [system, package] {
+        if component.is_empty()
+            || !component
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid Nix system or package attribute",
+            ));
+        }
+    }
+    let source = source.canonicalize()?;
+    for name in ["flake.nix", "flake.lock"] {
+        if !source.join(name).symlink_metadata()?.is_file() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("expected a regular {name} file"),
+            ));
+        }
+    }
+    Ok(source)
 }
 
 // --offline alone still permits Nix fetchers to access the network. Production
@@ -130,7 +152,8 @@ fn run_nix(
     work: &Path,
     system: &str,
     package: &str,
-) -> io::Result<DerivationPlan> {
+    recursive: bool,
+) -> io::Result<Vec<u8>> {
     command
         .env_clear()
         .env("HOME", work)
@@ -165,6 +188,7 @@ fn run_nix(
             "allow-import-from-derivation",
             "false",
         ])
+        .args(recursive.then_some("--recursive"))
         .arg(format!("path:.#.packages.{system}.{package}"));
     let output = capture::run(
         command,
@@ -178,7 +202,7 @@ fn run_nix(
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    DerivationPlan::parse(&output.stdout, system)
+    Ok(output.stdout)
 }
 
 #[cfg(all(test, unix))]

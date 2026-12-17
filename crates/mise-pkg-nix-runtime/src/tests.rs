@@ -50,7 +50,8 @@ fn plans_multiple_outputs_with_private_state_and_no_builds() {
         document()
     );
     let fake = fake_nix(&script);
-    let plan = run_nix(fake, work.path(), SYSTEM, "demo").unwrap();
+    let stdout = run_nix(fake, work.path(), SYSTEM, "demo", false).unwrap();
+    let plan = DerivationPlan::parse(&stdout, SYSTEM).unwrap();
     let args = fs::read_to_string(work.path().join("args")).unwrap();
     assert_eq!(
         args.lines().collect::<Vec<_>>(),
@@ -88,10 +89,60 @@ fn plans_multiple_outputs_with_private_state_and_no_builds() {
 }
 
 #[test]
+fn closure_requests_recursive_output_and_finds_the_unique_root() {
+    const DEP: &str = "33333333333333333333333333333333-dep.drv";
+    const DEP_OUT: &str = "44444444444444444444444444444444-dep";
+    let mut doc = document();
+    doc["derivations"][DRV]["inputs"]["drvs"] = json!({(DEP): {"outputs": ["out"]}});
+    doc["derivations"][DEP] = json!({
+        "version": 4, "system": SYSTEM, "name": "dep",
+        "builder": "/bin/sh", "args": [], "env": {},
+        "inputs": {"drvs": {}, "srcs": []},
+        "outputs": {"out": {"path": DEP_OUT}}
+    });
+    let work = tempfile::tempdir().unwrap();
+    let script = format!("printf '%s\\n' \"$@\" > \"$HOME/args\"\nprintf '%s\\n' '{doc}'");
+    let stdout = run_nix(fake_nix(&script), work.path(), SYSTEM, "demo", true).unwrap();
+    let args = fs::read_to_string(work.path().join("args")).unwrap();
+    let args: Vec<_> = args.lines().collect();
+    assert_eq!(
+        args[args.len() - 2..],
+        ["--recursive", "path:.#.packages.x86_64-linux.demo"]
+    );
+    let closure = DerivationClosure::parse(&stdout, SYSTEM).unwrap();
+    assert_eq!(closure.root.drv_path, format!("/nix/store/{DRV}"));
+    assert_eq!(closure.root.outputs["bin"], format!("/nix/store/{BIN}"));
+    assert_eq!(
+        closure.derivations.keys().collect::<Vec<_>>(),
+        [&format!("/nix/store/{DRV}"), &format!("/nix/store/{DEP}")]
+    );
+    assert_eq!(
+        closure.derivations[&format!("/nix/store/{DEP}")]["name"],
+        "dep"
+    );
+
+    // Two unrelated roots, or a cycle with none, cannot identify the package.
+    let mut two = doc.clone();
+    two["derivations"][DRV]["inputs"]["drvs"] = json!({});
+    assert!(DerivationClosure::parse(two.to_string().as_bytes(), SYSTEM).is_err());
+    let mut cycle = doc.clone();
+    cycle["derivations"][DEP]["inputs"]["drvs"] = json!({(DRV): {"outputs": ["bin"]}});
+    assert!(DerivationClosure::parse(cycle.to_string().as_bytes(), SYSTEM).is_err());
+    // A dependency named only as a plain source still has a referencing root.
+    let mut source = doc.clone();
+    source["derivations"][DRV]["inputs"]["drvs"] = json!({});
+    source["derivations"][DRV]["inputs"]["srcs"] = json!([DEP]);
+    let closure = DerivationClosure::parse(source.to_string().as_bytes(), SYSTEM).unwrap();
+    assert_eq!(closure.root.drv_path, format!("/nix/store/{DRV}"));
+    // The root is still checked like a single plan.
+    assert!(DerivationClosure::parse(doc.to_string().as_bytes(), "aarch64-darwin").is_err());
+}
+
+#[test]
 fn failed_process_cannot_supply_a_plan() {
     let work = tempfile::tempdir().unwrap();
     let script = format!("echo '{}'\necho 'stale lock' >&2\nexit 1", document());
-    let error = run_nix(fake_nix(&script), work.path(), SYSTEM, "demo").unwrap_err();
+    let error = run_nix(fake_nix(&script), work.path(), SYSTEM, "demo", false).unwrap_err();
     assert!(error.to_string().contains("stale lock"), "{error}");
 }
 
