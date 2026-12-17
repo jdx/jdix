@@ -22,7 +22,7 @@ def pin(version, rev, digit):
                 store_path="/nix/store/" + digit * 32 + "-demo-" + version, flake=dict(NIXPKGS, rev=rev))
 
 
-def snapshot(root, row, eval_id, *, homepage=PROJECT, program="demo", signed=True):
+def snapshot(root, row, eval_id, *, homepage=PROJECT, changelog=None, program="demo", signed=True):
     rev = row["flake"]["rev"]
     root.mkdir()
     files = {}
@@ -34,7 +34,7 @@ def snapshot(root, row, eval_id, *, homepage=PROJECT, program="demo", signed=Tru
         path.write_bytes(data)
         files[name] = digest(data)
 
-    write("inventory.json", [dict(attr="demo", systems=[SYSTEM], program=program, homepage=homepage,
+    write("inventory.json", [dict(attr="demo", systems=[SYSTEM], program=program, homepage=homepage, changelog=changelog,
                                   version=row["version"], output="out", paths=[row["store_path"]])])
     write("objects.json", {row["store_path"]: dict(sha256="a" * 64, references=[])})
     if signed:
@@ -128,6 +128,26 @@ class Updates(unittest.TestCase):
     def test_identity_changes_stay_out_of_proposal(self):
         self.new = self.root / "fork"
         self.new_sha = snapshot(self.new, self.after, 92, homepage="https://github.com/other/demo")
+        proposed, report = self.plan()
+        self.assertEqual(proposed, self.rows)
+        self.assertIn("changed upstream repository", report["withheld"][0]["reason"])
+
+    def test_accepts_same_repository_when_homepage_moves_to_documentation(self):
+        self.new = self.root / "docs-homepage"
+        self.new_sha = snapshot(
+            self.new, self.after, 92, homepage="https://example.readthedocs.io/",
+            changelog=f"{PROJECT}/releases/tag/vspring",
+        )
+        proposed, report = self.plan()
+        self.assertEqual(proposed[-1], dict(preferred=self.after))
+        self.assertEqual(report["withheld"], [])
+
+    def test_changelog_for_a_different_version_does_not_establish_identity(self):
+        self.new = self.root / "wrong-changelog"
+        self.new_sha = snapshot(
+            self.new, self.after, 92, homepage="https://example.readthedocs.io/",
+            changelog=f"{PROJECT}/releases/tag/v2029.100",
+        )
         proposed, report = self.plan()
         self.assertEqual(proposed, self.rows)
         self.assertIn("changed upstream repository", report["withheld"][0]["reason"])
