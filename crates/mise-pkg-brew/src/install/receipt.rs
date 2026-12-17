@@ -119,7 +119,9 @@ impl GroupLock {
     }
 }
 
-fn check_prefix(prefix: &Path) -> io::Result<()> {
+/// Check a group prefix as [`GroupLock::install_linux_x86_64`] does first,
+/// so callers can refuse it before fetching any archive.
+pub fn check_prefix(prefix: &Path) -> io::Result<()> {
     let parent = prefix_parent(prefix)?;
     let meta = parent.symlink_metadata()?;
     if prefix

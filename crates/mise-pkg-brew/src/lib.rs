@@ -18,7 +18,8 @@ mod install;
 mod metadata;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use install::{
-    BottleInput, Installed, InstalledPair, PinnedManifest, install_pair_linux_x86_64,
+    BottleInput, Installed, InstalledPair, MAX_ARCHIVE, PinnedManifest, check_prefix,
+    install_pair_linux_x86_64,
 };
 
 use Failure::{Invalid, Unsupported};

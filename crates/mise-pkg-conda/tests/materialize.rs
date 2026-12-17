@@ -106,7 +106,7 @@ fn materializes_the_full_group_and_relocates_after_verification() {
         format!("prefix={}\n", prefix.display())
     );
     assert!(!prefix.join("info").exists());
-    assert_eq!(installed.environment.runtime_dirs, [prefix.join("bin")]);
+    assert_eq!(installed.environment.runtime_dirs, [prefix.join("lib")]);
     assert_eq!(
         installed.environment.pkg_config_dirs,
         [prefix.join("lib/pkgconfig")]

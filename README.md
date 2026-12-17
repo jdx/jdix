@@ -50,3 +50,12 @@ let path = "/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin";
 let key = mise_pkg::narinfo_path(path).unwrap();
 assert_eq!(key, "m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo");
 ```
+
+To install a whole package group with one provider, configure the trusted
+sources you support in `mise_pkg::group::Sources`, call `group::lock` with a
+`GroupPolicy` and any saved `GroupLock`, then pass the selected lock to
+`group::install`. Locking replays a compatible lock after verifying its pins.
+Otherwise it tries each preferred provider in order, skipping providers that
+are unconfigured or cannot solve the group. Verification and installation
+failures stop immediately. Installation returns a `PackageEnvironment` for the
+activation and build-flag helpers in `mise-pkg-env`.

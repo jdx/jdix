@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod group;
 pub mod nix;
 
 pub use mise_pkg_core::{

@@ -114,7 +114,8 @@ impl GroupLock {
                 .collect()
         };
         let environment = PackageEnvironment {
-            runtime_dirs: dirs(&["bin"]),
+            // Runtime library search paths for rpath_args, like Homebrew's.
+            runtime_dirs: dirs(&["lib", "lib64"]),
             include_dirs: dirs(&["include"]),
             library_dirs: dirs(&["lib", "lib64"]),
             pkg_config_dirs: dirs(&["lib/pkgconfig", "lib64/pkgconfig", "share/pkgconfig"]),

@@ -1,4 +1,4 @@
-use super::manifest::{Role, valid_version, verify_metadata};
+use super::manifest::{Role, requires_newer_glibc, valid_version, verify_metadata};
 use crate::{Bottle, GroupLock, Index, LockedBottle, invalid};
 use mise_pkg_core::{Availability, PackageRequest};
 use std::io;
@@ -19,6 +19,8 @@ impl Index {
     /// newer x86-64 Linux target. The caller owns caching and authentication.
     /// Metadata verification cannot guarantee that the archives contain
     /// supported libraries. Installation still checks hashes, paths and ELF.
+    /// A pinned manifest whose bottle needs a newer glibc than `glibc` makes
+    /// the group unsupported. Every other manifest failure is an error.
     pub fn lock_linux_x86_64<'a>(
         &self,
         requests: &[PackageRequest],
@@ -34,7 +36,10 @@ impl Index {
                 "expected one unrevisioned, unrebuilt bottle or a direct dependency pair".into(),
             ));
         }
-        Ok(Availability::Available(pin(&plan, glibc, manifest)?))
+        Ok(match pin(&plan, glibc, manifest)? {
+            Ok(lock) => Availability::Available(lock),
+            Err(newer_glibc) => Availability::Unsupported(newer_glibc.to_string()),
+        })
     }
 }
 
@@ -53,7 +58,7 @@ impl GroupLock {
         let Availability::Available(plan) = index.plan(TAG, requests)? else {
             return Err(invalid("locked Homebrew group unavailable"));
         };
-        if self.tag != TAG || !supported(&plan) || pin(&plan, glibc, manifest)? != *self {
+        if self.tag != TAG || !supported(&plan) || pin(&plan, glibc, manifest)?? != *self {
             return Err(invalid("locked Homebrew group mismatch"));
         }
         Ok(plan)
@@ -69,15 +74,21 @@ fn supported(plan: &[Bottle]) -> bool {
     linked && plan.iter().all(|b| b.revision == 0 && b.rebuild == 0)
 }
 
+/// Pin every bottle's manifest. The inner error is the target verdict: every
+/// manifest is authentic and valid, but one needs a newer glibc. Errors from
+/// the lookup itself are always outer errors, whatever they carry.
 fn pin<'a>(
     plan: &[Bottle],
     glibc: (u32, u32),
     mut manifest: impl FnMut(&Bottle) -> io::Result<PinnedManifest<'a>>,
-) -> io::Result<GroupLock> {
+) -> io::Result<Result<GroupLock, io::Error>> {
     if plan.iter().any(|b| !valid_version(&b.version)) {
         return Err(invalid("invalid Homebrew bottle version"));
     }
     let mut bottles = Vec::with_capacity(plan.len());
+    // Check every bottle before reporting a newer glibc, so the target
+    // mismatch is the only reason a fresh lock can be unsupported.
+    let mut newer_glibc = None;
     for (i, bottle) in plan.iter().enumerate() {
         let role = if plan.len() == 1 {
             Role::Single
@@ -87,7 +98,13 @@ fn pin<'a>(
             Role::Consumer(&plan[0])
         };
         let input = manifest(bottle)?;
-        verify_metadata(bottle, input.sha256, input.bytes, glibc, role)?;
+        match verify_metadata(bottle, input.sha256, input.bytes, glibc, role) {
+            Err(err) if requires_newer_glibc(&err) => {
+                newer_glibc.get_or_insert(err);
+                continue;
+            }
+            result => result?,
+        };
         bottles.push(LockedBottle {
             name: bottle.name.clone(),
             version: bottle.version.clone(),
@@ -96,8 +113,42 @@ fn pin<'a>(
             manifest_sha256: input.sha256.to_owned(),
         });
     }
-    Ok(GroupLock {
+    if let Some(err) = newer_glibc {
+        return Ok(Err(err));
+    }
+    Ok(Ok(GroupLock {
         tag: TAG.into(),
         bottles,
-    })
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lookup_error_is_never_the_glibc_verdict() {
+        let sha256 = "0".repeat(64);
+        let formula = format!(
+            r#"[{{"name":"zlib","versions":{{"stable":"1.4"}},"revision":0,"disabled":false,
+            "post_install_defined":false,"dependencies":[],"uses_from_macos":[],"aliases":[],
+            "bottle":{{"stable":{{"rebuild":0,"files":{{"{TAG}":{{"cellar":":any",
+            "url":"https://ghcr.io/v2/homebrew/core/zlib/blobs/sha256:{sha256}",
+            "sha256":"{sha256}"}}}}}}}}}}]"#
+        );
+        let index = Index::from_reader(formula.as_bytes()).unwrap();
+        let request = PackageRequest {
+            name: "zlib".into(),
+            version: "*".into(),
+            outputs: vec![],
+        };
+        // A callback may forward the marker from another verification. That
+        // is a lookup failure, not this candidate's target verdict.
+        let err = index
+            .lock_linux_x86_64(&[request], (2, 39), |_| {
+                Err(super::super::manifest::newer_glibc((2, 40)))
+            })
+            .unwrap_err();
+        assert!(requires_newer_glibc(&err));
+    }
 }

@@ -117,6 +117,15 @@ impl Output<'_> {
         )?)
     }
 
+    /// Check a prefix against the signed limit without installing. Callers
+    /// that install several outputs can check every prefix before writing.
+    pub fn check_prefix(&self, prefix: &Path) -> Result<(), InstallError> {
+        if prefix.as_os_str().len() > self.0.max_prefix_bytes {
+            return Err(invalid("prefix exceeds the signed catalog limit").into());
+        }
+        Ok(())
+    }
+
     /// Install this exact output under the same path and cache requirements
     /// as [super::install]. The first reported object is the selected output.
     /// Even offline installs must provide the original raw narinfo files.
@@ -127,9 +136,7 @@ impl Output<'_> {
         prefix: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Report, InstallError> {
-        if prefix.as_os_str().len() > self.0.max_prefix_bytes {
-            return Err(invalid("prefix exceeds the signed catalog limit").into());
-        }
+        self.check_prefix(prefix)?;
         super::install(
             client,
             &self.0.resolution.store_path,

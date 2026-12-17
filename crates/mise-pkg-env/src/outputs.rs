@@ -18,9 +18,41 @@ use std::path::{Path, PathBuf};
 /// lookup. Use [`crate::activation`] and [`crate::build_flags`] on the result.
 ///
 /// Missing roots and directory links that resolve outside their output are
-/// errors. Callers remain responsible for verifying the installed contents.
+/// errors. Links to files and dangling links are ignored. Callers remain
+/// responsible for verifying the installed contents.
 pub fn from_output_roots(
     roots: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> io::Result<PackageEnvironment> {
+    discover(roots, &[])
+}
+
+/// Like [`from_output_roots`], but a directory link may also resolve into
+/// any listed object of the outputs' installed closure.
+///
+/// A Nix output can link, e.g., `lib` to a directory of a verified
+/// dependency. Pass every object the installer verified and published, as
+/// absolute paths. Directory links that resolve outside both their output
+/// and these objects remain errors. Only the roots contribute CMake prefixes.
+pub fn from_closure_roots(
+    roots: impl IntoIterator<Item = impl AsRef<Path>>,
+    closure: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> io::Result<PackageEnvironment> {
+    let closure = closure
+        .into_iter()
+        .map(|object| {
+            let object = object.as_ref();
+            if !object.is_absolute() {
+                return Err(invalid(object, "expected an absolute closure object"));
+            }
+            object.canonicalize()
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    discover(roots, &closure)
+}
+
+fn discover(
+    roots: impl IntoIterator<Item = impl AsRef<Path>>,
+    closure: &[PathBuf],
 ) -> io::Result<PackageEnvironment> {
     let mut env = PackageEnvironment::default();
     let mut seen = HashSet::new();
@@ -36,23 +68,23 @@ pub fn from_output_roots(
         if !seen.insert(root.clone()) {
             continue;
         }
-        if let Some(include) = directory(&root, &root.join("include"))? {
+        if let Some(include) = directory(&root, closure, &root.join("include"))? {
             env.include_dirs.push(include);
         }
         let mut cmake = false;
         for name in ["lib", "lib64", "share"] {
-            let Some(base) = directory(&root, &root.join(name))? else {
+            let Some(base) = directory(&root, closure, &root.join(name))? else {
                 continue;
             };
             if name != "share" && !env.library_dirs.contains(&base) {
                 env.library_dirs.push(base.clone());
             }
-            if let Some(pc) = directory(&root, &base.join("pkgconfig"))?
+            if let Some(pc) = directory(&root, closure, &base.join("pkgconfig"))?
                 && !env.pkg_config_dirs.contains(&pc)
             {
                 env.pkg_config_dirs.push(pc);
             }
-            cmake |= directory(&root, &base.join("cmake"))?.is_some();
+            cmake |= directory(&root, closure, &base.join("cmake"))?.is_some();
         }
         if cmake {
             env.cmake_prefixes.push(root);
@@ -66,7 +98,7 @@ fn invalid(path: &Path, reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("{reason}: {path:?}"))
 }
 
-fn directory(root: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+fn directory(root: &Path, closure: &[PathBuf], path: &Path) -> io::Result<Option<PathBuf>> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
@@ -75,9 +107,17 @@ fn directory(root: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
         }
         Ok(_) => {}
     }
-    let target = path.canonicalize()?;
-    if !target.starts_with(root) {
+    let target = match path.canonicalize() {
+        // A dangling link names no directory to search.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    // A link to a file is not a search directory, wherever it points.
+    if !fs::metadata(&target)?.is_dir() {
+        return Ok(None);
+    }
+    if !target.starts_with(root) && !closure.iter().any(|object| target.starts_with(object)) {
         return Err(invalid(path, "directory link escapes installed output"));
     }
-    Ok(fs::metadata(&target)?.is_dir().then_some(target))
+    Ok(Some(target))
 }

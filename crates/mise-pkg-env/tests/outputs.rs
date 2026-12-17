@@ -1,5 +1,5 @@
 use mise_pkg_core::PackageEnvironment;
-use mise_pkg_env::{activation, from_output_roots};
+use mise_pkg_env::{activation, from_closure_roots, from_output_roots};
 use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
@@ -69,6 +69,13 @@ fn internal_aliases_are_deduplicated_and_external_links_are_rejected() {
     let package = from_output_roots([&output]).unwrap();
     assert_eq!(package.library_dirs, [output.join("lib")]);
     assert_eq!(package.pkg_config_dirs, [output.join("lib/pkgconfig")]);
+    // A file link is never a search directory, even outside the output.
+    fs::write(temp.path().join("header.h"), "").unwrap();
+    symlink(temp.path().join("header.h"), output.join("include")).unwrap();
+    assert_eq!(
+        from_output_roots([&output]).unwrap().include_dirs,
+        [] as [&Path; 0]
+    );
     symlink("../..", output.join("lib/cmake")).unwrap();
     assert_eq!(
         from_output_roots([&output]).unwrap_err().kind(),
@@ -98,4 +105,47 @@ fn runtime_paths_are_literal_linker_arguments() {
             ErrorKind::InvalidInput
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn closure_links_resolve_only_into_listed_objects() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let prefix = temp.path().canonicalize().unwrap();
+    let (output, sibling, other) = (prefix.join("a"), prefix.join("b"), prefix.join("c"));
+    fs::create_dir_all(sibling.join("lib/pkgconfig")).unwrap();
+    fs::create_dir_all(other.join("include")).unwrap();
+    fs::create_dir(&output).unwrap();
+    symlink(sibling.join("lib"), output.join("lib")).unwrap();
+
+    // Plain discovery keeps every directory link inside its own output.
+    assert_eq!(
+        from_output_roots([&output]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let package = from_closure_roots([&output], [&output, &sibling]).unwrap();
+    assert_eq!(package.library_dirs, [sibling.join("lib")]);
+    assert_eq!(package.runtime_dirs, [sibling.join("lib")]);
+    assert_eq!(package.pkg_config_dirs, [sibling.join("lib/pkgconfig")]);
+    assert!(package.cmake_prefixes.is_empty());
+
+    // A dangling link names no directory.
+    symlink("missing", output.join("lib64")).unwrap();
+    assert_eq!(
+        from_closure_roots([&output], [&output, &sibling])
+            .unwrap()
+            .library_dirs,
+        [sibling.join("lib")]
+    );
+
+    // An object outside the listed closure is still refused.
+    symlink(other.join("include"), output.join("include")).unwrap();
+    assert_eq!(
+        from_closure_roots([&output], [&output, &sibling])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(from_closure_roots([&output], [Path::new("relative")]).is_err());
 }

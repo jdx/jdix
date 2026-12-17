@@ -52,7 +52,8 @@ pub(super) enum Role<'a> {
     Consumer(&'a Bottle),
 }
 
-const MAX_ARCHIVE: usize = 64 << 20;
+/// The largest bottle archive an authenticated manifest may declare.
+pub const MAX_ARCHIVE: usize = 64 << 20;
 
 pub(super) fn verify(
     bottle: &Bottle,
@@ -67,6 +68,27 @@ pub(super) fn verify(
         return Err(invalid("bottle size or digest mismatch"));
     }
     Ok(tab)
+}
+
+/// An authenticated bottle that needs a newer glibc than the target. Only a
+/// fresh lock treats this as unsupported; a pinned group still fails.
+#[derive(Debug)]
+struct NewerGlibc((u32, u32));
+
+impl std::fmt::Display for NewerGlibc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "bottle requires glibc {}.{}", self.0.0, self.0.1)
+    }
+}
+
+impl std::error::Error for NewerGlibc {}
+
+pub(super) fn newer_glibc(required: (u32, u32)) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, NewerGlibc(required))
+}
+
+pub(super) fn requires_newer_glibc(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|inner| inner.is::<NewerGlibc>())
 }
 
 pub(super) fn verify_metadata(
@@ -133,12 +155,9 @@ pub(super) fn verify_metadata(
         .and_then(|s| s.split_once('.'))
         .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
         .ok_or_else(|| invalid("invalid bottle glibc requirement"))?;
-    if glibc < required {
-        return Err(invalid(format!(
-            "bottle requires glibc {}.{}",
-            required.0, required.1
-        )));
-    }
+    // Report a newer glibc only after every other check passes, so a target
+    // mismatch never hides invalid metadata.
+    let newer_glibc = glibc < required;
     let raw: RawTab = serde_json::from_str(
         a["sh.brew.tab"]
             .as_str()
@@ -172,6 +191,9 @@ pub(super) fn verify_metadata(
         }
         _ => return Err(invalid("unsupported bottle relocation inventory")),
     };
+    if newer_glibc {
+        return Err(self::newer_glibc(required));
+    }
     Ok((
         Tab {
             changed_files: raw.changed_files,

@@ -1204,13 +1204,23 @@ dependencies = [
 name = "mise-pkg"
 version = "0.0.2"
 dependencies = [
+ "bzip2",
+ "ed25519-dalek",
  "getrandom",
+ "hex",
+ "mise-pkg-brew",
+ "mise-pkg-conda",
  "mise-pkg-core",
+ "mise-pkg-env",
  "mise-pkg-index",
  "mise-pkg-relocate",
  "mise-pkg-store",
+ "rattler_conda_types",
  "rustix",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror",
 ]
