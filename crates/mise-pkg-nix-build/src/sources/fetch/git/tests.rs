@@ -820,3 +820,65 @@ fn a_concurrent_cache_write_never_stands_in_for_git_checks() {
     .unwrap();
     assert!(err.to_string().contains("revCount mismatch"), "{err}");
 }
+
+// Counts readers that are open at the same time.
+struct CountingCache {
+    nar: Vec<u8>,
+    open: std::rc::Rc<std::cell::Cell<usize>>,
+    peak: std::cell::Cell<usize>,
+}
+
+struct Counted<'a>(&'a [u8], std::rc::Rc<std::cell::Cell<usize>>);
+
+impl io::Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.1.set(self.1.get() - 1);
+    }
+}
+
+impl crate::SourceCache for CountingCache {
+    fn open(&self, _: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        self.open.set(self.open.get() + 1);
+        self.peak.set(self.peak.get().max(self.open.get()));
+        Ok(Some(Box::new(Counted(&self.nar, self.open.clone()))))
+    }
+
+    fn store(&self, _: &str, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn opens_one_cache_reader_at_a_time() {
+    let fixture = fixture();
+    let full = deep(&fixture);
+    let mut time_only = full.clone();
+    time_only.as_object_mut().unwrap().remove("revCount");
+    let mut count_only = full.clone();
+    count_only.as_object_mut().unwrap().remove("lastModified");
+    let lock = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"a": "a", "b": "b", "c": "c"}},
+        "a": {"locked": full, "original": {"type": "git", "url": URL}},
+        "b": {"locked": time_only, "original": {"type": "git", "url": URL}},
+        "c": {"locked": count_only, "original": {"type": "git", "url": URL}},
+    }})
+    .to_string();
+    let cache = CountingCache {
+        nar: expected_nar(),
+        open: Default::default(),
+        peak: Default::default(),
+    };
+    let fetched =
+        FetchedSources::fetch_with(&lock, digest(&lock), &cache, |_| -> io::Result<&[u8]> {
+            panic!("unexpected request")
+        })
+        .unwrap();
+    assert_eq!(fetched.downloads(), 0);
+    assert_eq!((cache.peak.get(), cache.open.get()), (1, 0));
+}

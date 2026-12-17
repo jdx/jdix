@@ -29,10 +29,12 @@ pub struct FetchedSources {
 
 /// The locked metadata Nix's git fetcher puts in a `git` input's
 /// `sourceInfo`. A download checks `last_modified` and `rev_count` against
-/// the fetched commit. A hit on an entry the cache held when the fetch
-/// started takes them from the lock, as Nix does for a store path it
-/// already has. An entry stored during the fetch, by another label or
-/// another writer, never stands in for that check. Either is `None` when the lock omits it.
+/// the fetched commit. A hit takes them from the lock, as Nix does for a
+/// store path it already has, but only for an entry the cache returned when
+/// it was looked up before the fetch's first request. A NAR stored after
+/// that, by another label or another writer, never stands in for the check.
+/// The cache is trusted like the store: a writer that can publish a
+/// matching NAR can always do so before the fetch. Either is `None` when the lock omits it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GitSourceInfo {
@@ -210,11 +212,11 @@ impl FetchedSources {
         let mut downloads = 0;
         let mut nars = Vec::with_capacity(unique.len());
         let mut labels = BTreeMap::new();
-        // A cache hit skips a git pin's lastModified and revCount checks,
-        // which is only right for an entry cached before this fetch. Look
-        // those pins up before any request, so that a NAR stored meanwhile,
-        // by this call for another label or by another writer, cannot
-        // stand in for the checks.
+        // A cache hit skips a git pin's lastModified and revCount checks.
+        // Allow that only for an entry present before this fetch's first
+        // request, so that a NAR this call stores for another label cannot
+        // stand in for the checks. Record presence only: each reader is
+        // opened again when its group is processed, one at a time.
         let mut groups = Vec::with_capacity(unique.len());
         for (key, (pin, shared)) in unique {
             let claims = matches!(
@@ -222,23 +224,17 @@ impl FetchedSources {
                 Location::Git { last_modified, rev_count, .. }
                     if last_modified.is_some() || rev_count.is_some()
             );
-            let early = if claims {
-                Some(cache.open(key.1)?)
-            } else {
-                None
-            };
-            groups.push((key, pin, shared, early));
+            let absent = claims && cache.open(key.1)?.is_none();
+            groups.push((key, pin, shared, absent));
         }
-        for ((url, nar_hash), pin, shared, early) in groups {
+        for ((url, nar_hash), pin, shared, absent) in groups {
             let copies = shared.len();
             let limits = TarballLimits {
                 nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
                 entries: entries / copies,
             };
-            let cached = match early {
-                Some(early) => early,
-                None => cache.open(nar_hash)?,
-            };
+            // A group present at the start that has since gone is downloaded.
+            let cached = if absent { None } else { cache.open(nar_hash)? };
             let (nar, count) = if let Some(reader) = cached {
                 cache::verify(reader, nar_hash, limits, shared[0])?
             } else {
