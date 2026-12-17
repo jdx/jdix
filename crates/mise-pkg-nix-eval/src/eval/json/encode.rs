@@ -1,11 +1,40 @@
-//! Structured derivations store typed attributes in one compact JSON value.
+//! JSON conversion shared by toJSON and structured derivation attributes.
 //! Keep dependency contexts outside the JSON, including in nested values.
-use crate::eval::{Context, Eval, Head, MAX_DATA_DEPTH};
+use crate::eval::builtins::Coercion;
+use crate::eval::context::contextual;
+use crate::eval::{Context, Eval, Head, Id, MAX_DATA_DEPTH, StringBuffer};
 use crate::{Error, Result};
 use serde_json::Value;
 
 impl<'a> Eval<'a> {
-    pub(super) fn structured_value(
+    pub(in crate::eval) fn encode_json(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let value = self.force(arg, depth)?;
+        let mut context = Context::new();
+        let json = self.structured_value(value, &mut context, depth, 0)?;
+        let text = serde_json::to_string(&json).map_err(|_| Error::Unsupported("JSON encoding"))?;
+        Ok(contextual(text.into(), context))
+    }
+
+    fn json_string(
+        &mut self,
+        value: Head<'a>,
+        context: &mut Context,
+        depth: usize,
+    ) -> Result<Value> {
+        let mut buffer = StringBuffer::default();
+        self.stringify(
+            value,
+            &mut buffer,
+            &mut Vec::new(),
+            depth + 1,
+            Coercion::StringOnly,
+        )?;
+        self.charge(buffer.text.len().saturating_mul(8))?;
+        self.merge_context(context, &buffer.context)?;
+        Ok(Value::String(buffer.text))
+    }
+
+    pub(in crate::eval) fn structured_value(
         &mut self,
         value: Head<'a>,
         context: &mut Context,
@@ -27,7 +56,7 @@ impl<'a> Eval<'a> {
                 }
                 Ok(Value::String(s.to_string()))
             }
-            Head::Path(_) => Ok(Value::String(self.lower_string(value, context, depth)?)),
+            Head::Path(_) => self.json_string(value, context, depth),
             Head::List(items) => {
                 let mut array = Vec::new();
                 for &id in items.iter() {
@@ -37,10 +66,8 @@ impl<'a> Eval<'a> {
                 Ok(Value::Array(array))
             }
             Head::Set(fields) => {
-                // The Nix JSON conversion can call user-defined functions.
-                // Reject those until their return type and context are handled.
                 if self.lookup(&fields, "__toString")?.is_some() {
-                    return Err(Error::Unsupported("structured __toString"));
+                    return self.json_string(Head::Set(fields), context, depth);
                 }
                 if let Some(id) = self.lookup(&fields, "outPath")? {
                     let output = self.force(id, depth)?;
@@ -57,7 +84,8 @@ impl<'a> Eval<'a> {
                 }
                 Ok(Value::Object(map))
             }
-            _ => Err(Error::Unsupported("structured derivation value")),
+            Head::Float(_) => Err(Error::Unsupported("JSON float formatting")),
+            _ => Err(Error::Type("JSON-compatible value")),
         }
     }
 }

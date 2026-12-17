@@ -6,6 +6,7 @@ use crate::{Error, Result};
 pub(super) enum Primitive {
     FunctionArgs,
     FromJson,
+    ToJson,
     FromToml,
     GetEnv,
     ParseDrvName,
@@ -136,6 +137,7 @@ impl<'a> Eval<'a> {
                 self.force(arg, depth)
             }
             Primitive::FromJson => self.decode_json(arg, depth),
+            Primitive::ToJson => self.encode_json(arg, depth),
             Primitive::GetEnv => {
                 // Pure Nix still forces and type-checks the name. Never
                 // consult the process environment, even for an empty name.

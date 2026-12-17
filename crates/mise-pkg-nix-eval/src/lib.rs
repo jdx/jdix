@@ -29,6 +29,13 @@
 //! `$serde_json::private::Number` and non-finite values are unsupported. Input text is
 //! limited to 1 MiB and decoded values to 64 levels including the root.
 //!
+//! `builtins.toJSON` and `__toJSON` encode nulls, booleans, integers, strings,
+//! lists and sets as compact JSON in attribute name order. A set's
+//! `__toString` hook takes precedence over its `outPath` value. Verified archive
+//! paths use their copied store identities. The resulting string retains
+//! dependencies from nested values. Floats are unsupported because their
+//! JSON spelling can affect derivation identities.
+//!
 //! `builtins.fromTOML` parses a supplied manifest string. Tables, arrays,
 //! strings, booleans and signed 64-bit integers become plain values. Finite
 //! floats have the same restrictions as JSON numbers. Dates, times, embedded

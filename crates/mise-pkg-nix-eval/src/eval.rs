@@ -262,6 +262,7 @@ impl<'a> Eval<'a> {
                 "__addErrorContext",
                 Thunk::Done(Head::Primitive(Primitive::AddErrorContext)),
             ),
+            ("__toJSON", Thunk::Done(Head::Primitive(Primitive::ToJson))),
             ("__div", Thunk::Done(Head::Primitive(Primitive::Div(None)))),
             (
                 "__parseDrvName",
