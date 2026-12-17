@@ -1,0 +1,1 @@
+{ label = import ../label.nix; }

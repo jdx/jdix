@@ -15,22 +15,65 @@ struct Source<'a> {
     expr: OnceCell<Result<Expr>>,
 }
 
-pub(crate) struct Bundle<'a> {
+// A slot is local to this arena. It is never a lock label or a path
+// component, so a relative literal cannot name or traverse into another tree.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TreeId(usize);
+
+const ROOT_TREE: TreeId = TreeId(0);
+
+pub(crate) struct Origin {
+    tree: TreeId,
+    path: String,
+}
+
+impl Origin {
+    pub(crate) fn root() -> Self {
+        Self {
+            tree: ROOT_TREE,
+            path: ROOT.into(),
+        }
+    }
+}
+
+struct Tree<'a> {
     files: BTreeMap<&'a str, Source<'a>>,
     directories: BTreeSet<&'a str>,
+}
+
+pub(crate) struct Bundle<'a> {
+    trees: Vec<Tree<'a>>,
+    remaining_files: usize,
+    remaining_bytes: usize,
     state: parse::ParseState,
 }
 
 impl<'a> Bundle<'a> {
     pub(crate) fn new(sources: &'a BTreeMap<String, String>) -> Result<Self> {
-        if sources.len() > MAX_FILES {
-            return Err(Error::Limit);
-        }
-        let mut remaining = parse::MAX_SOURCE;
+        let mut bundle = Self {
+            trees: Vec::new(),
+            remaining_files: MAX_FILES,
+            remaining_bytes: parse::MAX_SOURCE,
+            state: parse::ParseState::new(),
+        };
+        bundle.add_tree(sources)?;
+        Ok(bundle)
+    }
+
+    // Charge every entry, including unused files. Commit the tree and
+    // both counters together only once the whole namespace is valid.
+    pub(crate) fn add_tree(&mut self, sources: &'a BTreeMap<String, String>) -> Result<TreeId> {
+        let remaining_files = self
+            .remaining_files
+            .checked_sub(sources.len())
+            .ok_or(Error::Limit)?;
+        let mut remaining_bytes = self.remaining_bytes;
         let mut files = BTreeMap::new();
         let mut directories = BTreeSet::new();
         for (path, text) in sources {
-            remaining = remaining.checked_sub(text.len()).ok_or(Error::Limit)?;
+            remaining_bytes = remaining_bytes
+                .checked_sub(text.len())
+                .ok_or(Error::Limit)?;
             if path.len() > MAX_PATH || !valid_name(path) {
                 return Err(Error::InvalidSourcePath);
             }
@@ -53,30 +96,41 @@ impl<'a> Bundle<'a> {
         if !files.contains_key(ROOT) {
             return Err(Error::MissingSource(ROOT.to_owned()));
         }
-        Ok(Self {
-            files,
-            directories,
-            state: parse::ParseState::new(),
-        })
+        let id = TreeId(self.trees.len());
+        self.trees.push(Tree { files, directories });
+        self.remaining_files = remaining_files;
+        self.remaining_bytes = remaining_bytes;
+        Ok(id)
     }
 
-    pub(crate) fn load(&self, path: &str) -> Result<(&str, &Expr)> {
+    pub(crate) fn root(&self) -> Result<&Expr> {
+        self.load(ROOT_TREE, ROOT).map(|(_, expr)| expr)
+    }
+
+    pub(crate) fn load(&self, tree: TreeId, path: &str) -> Result<(&str, &Expr)> {
+        let index = self.trees.get(tree.0).ok_or(Error::InvalidSourcePath)?;
         let default;
         let path = if path.is_empty() {
             "default.nix"
-        } else if self.directories.contains(path) {
+        } else if index.directories.contains(path) {
             default = format!("{path}/default.nix");
             &default
         } else {
             path
         };
-        let (name, source) = self
+        let (name, source) = index
             .files
             .get_key_value(path)
             .ok_or_else(|| Error::MissingSource(path.to_owned()))?;
         let expr = source
             .expr
-            .get_or_init(|| parse::parse_file(source.text, Some(name), &self.state))
+            .get_or_init(|| {
+                let origin = Origin {
+                    tree,
+                    path: (*name).into(),
+                };
+                parse::parse_file(source.text, Some(origin), &self.state)
+            })
             .as_ref()
             .map_err(Clone::clone)?;
         Ok((name, expr))
@@ -95,20 +149,20 @@ fn valid_name(path: &str) -> bool {
 // Validate the literal while parsing its file, without looking up its target.
 // Share the importer instead of copying a long directory into every path.
 pub(crate) struct SourcePath {
-    importer: Rc<str>,
+    importer: Rc<Origin>,
     prefix_len: usize,
     tail: String,
 }
 
 impl SourcePath {
-    pub(crate) fn parse(importer: Rc<str>, relative: &str) -> Result<Self> {
+    pub(crate) fn parse(importer: Rc<Origin>, relative: &str) -> Result<Self> {
         if !relative.contains('/') {
             return Err(Error::InvalidSourcePath);
         }
         // Normalize lexically before lookup. A parent first cancels a literal
         // component, then consumes a directory of the defining file. Never
         // allow even a temporary escape from the bundle.
-        let mut slashes = importer.rmatch_indices('/');
+        let mut slashes = importer.path.rmatch_indices('/');
         let mut prefix_len = slashes.next().map_or(0, |(i, _)| i + 1);
         let mut tail = String::new();
         for part in relative.split('/') {
@@ -141,7 +195,10 @@ impl SourcePath {
         })
     }
 
-    pub(crate) fn name(&self) -> String {
-        format!("{}{}", &self.importer[..self.prefix_len], self.tail)
+    pub(crate) fn target(&self) -> (TreeId, String) {
+        (
+            self.importer.tree,
+            format!("{}{}", &self.importer.path[..self.prefix_len], self.tail),
+        )
     }
 }

@@ -1,4 +1,4 @@
-use crate::bundle::{Bundle, ROOT};
+use crate::bundle::Bundle;
 use crate::parse::{Binding, Expr, Param};
 use crate::{Error, Result, Value, eval, parse};
 use serde::Deserialize;
@@ -69,8 +69,7 @@ pub fn plan_locked_package_bundle(
 ) -> Result<PackagePlan> {
     check_lock(lock)?;
     let bundle = Bundle::new(sources)?;
-    let (_, expr) = bundle.load(ROOT)?;
-    plan(expr, Some(&bundle), system, package)
+    plan(bundle.root()?, Some(&bundle), system, package)
 }
 
 fn plan(

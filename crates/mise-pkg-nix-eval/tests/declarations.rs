@@ -1,5 +1,5 @@
 use mise_pkg_nix_eval::locked_inputs::{Error, reconcile, resolve};
-use mise_pkg_nix_eval::{Error as EvalError, plan_locked_package};
+use mise_pkg_nix_eval::{Error as EvalError, plan_locked_package, plan_locked_package_bundle};
 use serde_json::{Value, json};
 
 const REV: &str = "a0324d87021b9dc57f400fd569995f67d90212fc";
@@ -37,6 +37,15 @@ fn checks_the_root_without_opening_imports_or_enabling_external_plans() {
     assert_eq!(graph.nodes["app"].inputs["lib"], "helpers_2");
     assert_eq!(
         plan_locked_package(ROOT, &lock, "x86_64-linux", "default"),
+        Err(EvalError::InvalidLock)
+    );
+    let files = [
+        ("flake.nix".into(), ROOT.into()),
+        ("lib/flake.nix".into(), "{ outputs = args: {}; }".into()),
+    ]
+    .into();
+    assert_eq!(
+        plan_locked_package_bundle(&files, &lock, "x86_64-linux", "default"),
         Err(EvalError::InvalidLock)
     );
     let empty = r#"{"version":7,"root":"app","nodes":{"app":{}}}"#;
