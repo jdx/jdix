@@ -6,6 +6,8 @@ mod context;
 #[cfg(feature = "verified-sources")]
 mod derivation;
 mod equality;
+#[cfg(feature = "verified-sources")]
+mod fetch_url;
 mod flakes;
 mod imports;
 mod inspect;
@@ -522,7 +524,7 @@ impl<'a> Eval<'a> {
         self.charge(128)?;
         match expr {
             Expr::Path(path) => Ok(Head::Path(path.clone())),
-            Expr::BlockedPath => Err(Error::InvalidSourcePath),
+            Expr::BlockedPath | Expr::FetchUrlPath => Err(Error::InvalidSourcePath),
             Expr::Int(n) => Ok(Head::Int(*n)),
             Expr::String(s) => {
                 self.charge(s.len())?;

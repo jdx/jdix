@@ -26,6 +26,20 @@ impl<'a> Imports<'a> {
 
 impl<'a> Eval<'a> {
     pub(super) fn import(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        // Only an actual import of the exact archive token can use the
+        // intrinsic. Never resolve strings, ambient search paths or files.
+        #[cfg(feature = "verified-sources")]
+        if let Thunk::Pending(crate::parse::Expr::FetchUrlPath, env) = self.heap[arg].clone()
+            && self.archive_source().is_some()
+        {
+            self.charge(128)?;
+            if self.lexical("__findFile", &env)?.is_some()
+                || self.lexical("__nixPath", &env)?.is_some()
+            {
+                return Err(Error::Unsupported("shadowed search path"));
+            }
+            return Ok(Head::Primitive(super::Primitive::FetchUrl));
+        }
         let id = match self.force(arg, depth)? {
             Head::Path(literal) => {
                 let (tree, path) = literal.target();

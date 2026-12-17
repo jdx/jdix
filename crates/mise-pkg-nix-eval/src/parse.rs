@@ -62,6 +62,7 @@ pub(crate) enum Expr {
     Var(String),
     Path(Rc<SourcePath>),
     BlockedPath,
+    FetchUrlPath,
     Let(Box<Bindings>, Box<Expr>),
     Set {
         recursive: bool,
@@ -482,6 +483,7 @@ impl<'a> Parser<'a> {
             if !identifier(next)
                 && !lexer::relative_path(next)
                 && !lexer::absolute_path(next)
+                && next != lexer::FETCH_URL
                 && !matches!(next, "rec" | "{" | "(" | "[")
                 && !next.starts_with('"')
                 && !next.starts_with("''")
@@ -527,6 +529,10 @@ impl<'a> Parser<'a> {
                 }
             }
             name if identifier(name) => Expr::Var(self.take().to_owned()),
+            lexer::FETCH_URL => {
+                self.take();
+                Expr::FetchUrlPath
+            }
             // An absolute literal never names a file in the source tree.
             // Retain no target, even if it points inside the archive's store path.
             text if lexer::absolute_path(text) => {

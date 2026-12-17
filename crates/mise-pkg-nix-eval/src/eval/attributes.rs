@@ -103,6 +103,10 @@ impl<'a> Eval<'a> {
                     return Ok(None);
                 }
                 "getEnv" if self.target == Some(CompatibilityTarget::Nix2_36) => Primitive::GetEnv,
+                #[cfg(feature = "verified-sources")]
+                "storeDir" if self.archive_source().is_some() => {
+                    return Ok(Some(Head::String("/nix/store".into())));
+                }
                 "nixVersion" if self.target == Some(CompatibilityTarget::Nix2_36) => {
                     return Ok(Some(Head::String("2.36.0".into())));
                 }
@@ -169,6 +173,8 @@ impl<'a> Eval<'a> {
                 "pathExists" if self.archive_source().is_some() => Primitive::PathExists,
                 #[cfg(feature = "verified-sources")]
                 "warn" if self.archive_source().is_some() => Primitive::Warn(None),
+                #[cfg(feature = "verified-sources")]
+                "toFile" if self.archive_source().is_some() => Primitive::ToFile(None),
                 #[cfg(feature = "verified-sources")]
                 "getContext" if self.archive_source().is_some() => Primitive::GetContext,
                 #[cfg(feature = "verified-sources")]

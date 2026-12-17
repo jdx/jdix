@@ -270,6 +270,11 @@ impl CompatibilityTarget {
     /// `unsafeDiscardStringContext` removes them. Public [Value] strings
     /// contain only the rendered text. Unsupported consumers reject strings
     /// with dependencies instead of treating them as plain text.
+    /// `builtins.toFile` calculates a logical path for text with plain source
+    /// references. It never writes a file or authorizes reads from the store.
+    /// Direct `import <nix/fetchurl.nix>` uses a native metadata helper for
+    /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
+    /// or opens a file. The angle-bracket token has no other supported use.
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"`.
     /// Only archive path values grant access to `import`, `builtins.readFile`,

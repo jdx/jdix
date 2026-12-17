@@ -51,6 +51,10 @@ pub(super) enum Primitive {
     Derivation,
     Import,
     #[cfg(feature = "verified-sources")]
+    FetchUrl,
+    #[cfg(feature = "verified-sources")]
+    FetchDefault(super::fetch_url::DefaultField),
+    #[cfg(feature = "verified-sources")]
     Placeholder,
     #[cfg(feature = "verified-sources")]
     PathExists,
@@ -58,6 +62,8 @@ pub(super) enum Primitive {
     ReadDir,
     #[cfg(feature = "verified-sources")]
     Warn(Option<Id>),
+    #[cfg(feature = "verified-sources")]
+    ToFile(Option<Id>),
     #[cfg(feature = "verified-sources")]
     GetContext,
     #[cfg(feature = "verified-sources")]
@@ -214,6 +220,10 @@ impl<'a> Eval<'a> {
                 self.force(arg, depth)
             }
             #[cfg(feature = "verified-sources")]
+            Primitive::ToFile(None) => Ok(Head::Primitive(Primitive::ToFile(Some(arg)))),
+            #[cfg(feature = "verified-sources")]
+            Primitive::ToFile(Some(name)) => self.text_path(name, arg, depth),
+            #[cfg(feature = "verified-sources")]
             Primitive::GetContext | Primitive::HasContext | Primitive::AppendContext(_) => {
                 self.string_context(op, arg, depth)
             }
@@ -239,6 +249,10 @@ impl<'a> Eval<'a> {
             Primitive::PathExists | Primitive::ReadDir => self.archive_query(op, arg, depth),
             Primitive::ReadFile => self.read_file(arg, depth),
             Primitive::Import => self.import(arg, depth),
+            #[cfg(feature = "verified-sources")]
+            Primitive::FetchUrl => self.fetch_url(arg, depth),
+            #[cfg(feature = "verified-sources")]
+            Primitive::FetchDefault(field) => self.fetch_default(field, arg, depth),
             #[cfg(feature = "verified-sources")]
             Primitive::Derivation
                 if self
