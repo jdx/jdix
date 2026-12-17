@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
-use mise_pkg_nix_build::{FetchedSources, LocalFlake};
-use mise_pkg_store::source::{nar_from_files, nar_hash};
+use mise_pkg_nix_build::{FetchedSources, Installable, LocalFlake};
+use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -60,4 +60,78 @@ fn a_broken_lock_link_is_not_an_absent_lock() {
     fs::write(root.join("flake.nix"), b"{}").unwrap();
     symlink("missing", root.join("flake.lock")).unwrap();
     assert!(LocalFlake::snapshot(root, |_| true).is_err());
+}
+
+#[test]
+fn nested_flake_selects_its_lock_and_shares_the_source_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    let lock = include_str!("fixtures/native/flake.lock");
+    let flake = r#"{
+      outputs = { self }: let package = derivation {
+        name = import ../sibling.nix;
+        system = "x86_64-linux";
+        builder = "/ignore";
+        archiveRoot = self.sourceInfo.outPath;
+        selectedDir = self.outPath;
+      }; in {
+        packages.x86_64-linux.default = package;
+        devShells.x86_64-linux.default = package;
+        apps.x86_64-linux.default = { type = "app"; program = "${package}/bin/run"; };
+      };
+    }"#;
+    for (name, contents) in [
+        ("flake.nix", "throw \"wrong flake\""),
+        ("flake.lock", "unused root lock"),
+        ("sibling.nix", "\"from-sibling\""),
+        ("sub/flake.nix", flake),
+        ("sub/flake.lock", lock),
+    ] {
+        fs::write(root.join(name), contents).unwrap();
+    }
+    let snapshot = LocalFlake::snapshot_at(root, "sub", |_| true).unwrap();
+    let verified = LargeSource::verify(snapshot.nar(), snapshot.nar_hash()).unwrap();
+    let root_path = verified.source_path().unwrap();
+    dir.close().unwrap();
+    let inputs = snapshot.fetch(no_network).unwrap();
+    assert_eq!(inputs.lock(), lock);
+    let package = snapshot
+        .closure(&inputs, "x86_64-linux", "default")
+        .unwrap();
+    assert_eq!(package.sources, [root_path.clone()].into());
+    let env = &package.derivations[&package.drv_path].json["env"];
+    assert_eq!(env["name"], "from-sibling");
+    assert_eq!(env["archiveRoot"], root_path);
+    assert_eq!(env["selectedDir"], format!("{root_path}/sub"));
+
+    let shell = snapshot
+        .installable_closure(&inputs, "x86_64-linux", Installable::DevShell(None))
+        .unwrap();
+    assert_eq!(shell.drv_path, package.drv_path);
+    let app = snapshot
+        .resolve_installable(&inputs, "x86_64-linux", Installable::App(None))
+        .unwrap();
+    assert_eq!(app.closure.drv_path, package.drv_path);
+    assert_eq!(
+        app.program,
+        Some(format!("{}/bin/run", package.outputs()["out"]))
+    );
+}
+
+#[test]
+fn nested_flake_selection_cannot_escape_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("flake.nix"), b"{}").unwrap();
+    fs::write(root.join("sub/flake.nix"), b"{}").unwrap();
+    for path in ["../", "sub/..", "sub/", "/sub", "missing"] {
+        assert!(
+            LocalFlake::snapshot_at(root, path, |_| true).is_err(),
+            "{path}"
+        );
+    }
+    symlink("missing", root.join("sub/flake.lock")).unwrap();
+    assert!(LocalFlake::snapshot_at(root, "sub", |_| true).is_err());
 }

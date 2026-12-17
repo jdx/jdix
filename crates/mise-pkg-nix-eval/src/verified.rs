@@ -177,20 +177,49 @@ pub fn resolve_installable(
     system: &str,
     installable: Installable<'_>,
 ) -> Result<ResolvedInstallable> {
+    resolve_installable_at(lock, root, "", inputs, system, installable)
+}
+
+/// Like [resolve_installable], select a flake in `root_dir` inside the complete
+/// verified source archive. `root_dir` must be a canonical slash-separated path
+/// relative to the source root, or empty. The lock is bound to the selected
+/// directory, while source identities are computed over the entire archive.
+pub fn resolve_installable_at(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+) -> Result<ResolvedInstallable> {
+    let has_lock = root
+        .read_dir(root_dir)
+        .map_err(|_| Error::InvalidSourcePath)?
+        .any(|(name, _)| name == b"flake.lock");
+    let prefix = if root_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{root_dir}/")
+    };
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
     if inputs.len() != graph.nodes.len() - 1 {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
-    match root.file("flake.lock") {
+    match root.file(&format!("{prefix}flake.lock")) {
         Ok(text) if text == lock.as_bytes() => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && graph.nodes.len() == 1 => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && !has_lock
+                && graph.nodes.len() == 1 => {}
         _ => return Err(Error::InvalidPackage("root flake.lock must equal the lock")),
     }
     // The root is the first tree. Inputs follow in label order.
     let mut sources = vec![root];
-    let mut trees =
-        BTreeMap::from([(graph.root.clone(), (TreeId::archive(0), "flake.nix".into()))]);
+    let mut trees = BTreeMap::from([(
+        graph.root.clone(),
+        (TreeId::archive(0), format!("{prefix}flake.nix")),
+    )]);
     for (label, node) in &graph.nodes {
         let Some(pin) = &node.source else { continue };
         let archive = inputs
@@ -213,20 +242,19 @@ pub fn resolve_installable(
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, _) = trees[label];
-            let info = match &node.source {
-                Some(pin) => source_info(pin),
-                None => vec![("narHash", Meta::Text(root.nar_hash().to_owned()))],
+            let (dir, info) = match &node.source {
+                Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
+                None => (
+                    root_dir,
+                    vec![("narHash", Meta::Text(root.nar_hash().to_owned()))],
+                ),
             };
             nodes.insert(
                 label.clone(),
                 LockedNode {
                     tree,
                     flake: node.flake,
-                    dir: node
-                        .source
-                        .as_ref()
-                        .and_then(|pin| pin.dir.as_deref())
-                        .unwrap_or(""),
+                    dir,
                     inputs: &node.inputs,
                     info,
                 },
