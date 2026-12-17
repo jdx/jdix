@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import acquire_updates, candidates, collect, discover
+from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, plan_jobs
 from catalog.discovery.capture import digest
 from tools import native_batches
 
@@ -197,6 +197,64 @@ class Replay(unittest.TestCase):
         acquire_updates.acquire(path, digest(raw), self.capture, self.root / "upstream",
                                 jobs_limit=jobs_limit, job_offset=job_offset, narinfos=0,
                                 github_requests=github_requests)
+
+    def advance_daily(self, name, *, jobs=2, receipts=None):
+        source, _, _, _ = collect.release_inputs(self.capture / "inputs")
+        progress = self.root / "daily-progress"
+        progress.mkdir(mode=0o700, exist_ok=True)
+        return daily_scan.advance(
+            self.capture, progress, self.root / name, self.approved, self.approved_hash,
+            source=source, shard=plan_jobs.bucket_for("new"), jobs=jobs, narinfos=0,
+            checks=[(self.system, "a" * 64, "b" * 64)], receipts=receipts or {},
+        )
+
+    def test_daily_checkpoint_resumes_exact_jobs_after_interruption(self):
+        self.narinfo(self.new, [])
+        with patch.object(daily_scan, "collect", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.advance_daily("attempt")
+        journal = self.root / "daily-progress" / "state.json"
+        checkpoint = candidates.decode(journal.read_bytes())
+        self.assertEqual(checkpoint["pending"]["jobs"], ["new.aarch64-darwin"])
+        self.assertEqual(checkpoint["pending"]["retries"], [])
+
+        with patch.object(collect.Transport, "get", side_effect=candidates.Missing("http_404")) as fetch:
+            summary = self.advance_daily("retry")
+        fetch.assert_called_once()
+        self.assertEqual(summary["attempted"], {"new.aarch64-darwin": "http_404"})
+        self.assertTrue(summary["complete"])
+        self.assertFalse(summary["approved"])
+        native_name = "native-x86_64-linux.json"
+        plan = candidates.decode((self.root / "retry" / native_name).read_bytes())
+        job = plan["batches"][0][0]
+        self.assertEqual(job["resolution"]["tool"], "new")
+        self.assertEqual(plan["remaining_jobs"], 0)
+        receipt = self.root / "receipts.json"
+        data = encode([dict(test_sha256=job["test_sha256"], expires_at=4_000_000_000, passed=False)])
+        receipt.write_bytes(data)
+        with patch.object(collect.Transport, "get") as fetch:
+            summary = self.advance_daily("finished", receipts={self.system: (receipt, digest(data))})
+        fetch.assert_not_called()
+        self.assertFalse(summary["attempted"])
+        plan = candidates.decode((self.root / "finished" / native_name).read_bytes())
+        self.assertEqual(plan["batches"], [])
+        self.assertEqual(plan["held_receipts"], 1)
+
+    def test_daily_retry_budget_preserves_unattempted_jobs(self):
+        def stop(_root, jobs, _narinfos, **_options):
+            return {job: "request_budget_cache.nixos.org" for job in jobs}
+
+        with patch.object(daily_scan, "collect", side_effect=stop):
+            first = self.advance_daily("first", jobs=1)
+            self.assertEqual(first["retry_jobs"], ["new.aarch64-darwin"])
+            second = self.advance_daily("second", jobs=1)
+            self.assertEqual(second["held"], 1)
+            self.assertFalse(second["complete"])
+            third = self.advance_daily("third", jobs=1)
+            self.assertEqual(third["retry_jobs"], ["new.x86_64-linux"])
+            fourth = self.advance_daily("fourth", jobs=1)
+        self.assertTrue(fourth["complete"])
+        self.assertEqual(fourth["held"], 2)
 
     def test_acquires_update_evidence_with_a_resumable_budget(self):
         old = "0" * 40
