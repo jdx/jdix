@@ -147,8 +147,9 @@ impl Lease<'_> {
 }
 
 impl Registry {
-    /// Explicitly bootstrap the registry. Retry interrupted initialization
-    /// without replacing existing records. Reserved staging directories are
+    /// Bootstrap under a trusted, stable, already durable parent directory.
+    /// Only the final store directory may be absent. Retry interrupted
+    /// initialization without replacing records. Reserved staging directories are
     /// left for installer recovery and prevent a plan until then.
     /// Supply existing installations as external roots until reconciled.
     /// Use [Self::open] on restart so a missing registry never looks empty.
@@ -156,7 +157,17 @@ impl Registry {
     /// unknown entries and ambiguous cache keys before enabling the registry.
     pub fn initialize(store: &Path) -> io::Result<Self> {
         let store = std::path::absolute(store.components().as_path())?;
-        let dir = StoreLock::try_exclusive(store::create_private(&store)?)?;
+        let parent = store
+            .parent()
+            .ok_or_else(|| invalid("missing store parent"))?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let parent = File::from(open(parent, flags, Mode::empty())?);
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&store)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        let dir = StoreLock::try_exclusive(store::open_private(&store)?)?;
         // A legacy store can contain two independent names with the same
         // cache key. Do not activate rules that would disable warm reuse.
         let mut keys = BTreeSet::new();
@@ -183,6 +194,9 @@ impl Registry {
                 return Err(invalid(Error::Ambiguous(path)));
             }
         }
+        // Persist the name of the store before exposing the registry.
+        // Repeat on retry even if an interrupted mkdir left a directory.
+        sync_directory(&parent)?;
         if !initialized {
             fs::DirBuilder::new()
                 .mode(0o700)

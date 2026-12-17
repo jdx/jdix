@@ -652,3 +652,21 @@ fn conflicting_dependency_names_stop_before_any_archive_is_published() {
     }];
     assert!(registry.plan(&inventory(&entries), 1, 0).is_ok());
 }
+
+#[test]
+fn bootstrap_requires_an_existing_parent_and_creates_only_the_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("missing");
+    let store = parent.join("store");
+    assert!(matches!(
+        Registry::initialize(&store),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    ));
+    assert!(!parent.exists());
+    fs::create_dir(&parent).unwrap();
+    Registry::initialize(&store).unwrap();
+    Registry::open(&store)
+        .unwrap()
+        .plan(&inventory(&[]), 0, 0)
+        .unwrap();
+}
