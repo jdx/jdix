@@ -14,6 +14,13 @@ use {
     },
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod offline;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use offline::{GoProxyInput, GoProxyLimits};
+
+const PROXY: &str = "https://proxy.golang.org/";
+
 // Verified copied store identity of the gomod2nix Go module fetch script
 // at 6df2d275f3b204b528f41ae9679b30e08e183a70. The script is never run.
 const FETCH_SCRIPT: &str = "q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh";
@@ -87,11 +94,11 @@ impl GoModule {
     }
 
     fn url(&self) -> String {
-        format!(
-            "https://proxy.golang.org/{}/@v/{}.zip",
-            escaped(&self.path),
-            escaped(&self.version),
-        )
+        format!("{PROXY}{}.zip", self.proxy_path())
+    }
+
+    fn proxy_path(&self) -> String {
+        format!("{}/@v/{}", escaped(&self.path), escaped(&self.version))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -104,17 +111,7 @@ impl GoModule {
         if zip.len() > limits.nar_bytes {
             return Err(invalid("Go module ZIP exceeds size limit"));
         }
-        let (entries, directory_start) = zip_directory(&zip, limits.entries)?;
-        let mut archive = ZipArchive::with_config(
-            Config {
-                archive_offset: ArchiveOffset::Known(0),
-            },
-            Cursor::new(&zip),
-        )?;
-        if archive.len() != entries || archive.central_directory_start() != directory_start as u64 {
-            return Err(invalid("inconsistent Go module ZIP directory"));
-        }
-        archive.validate_header_consistency()?;
+        let mut archive = open_zip(&zip, limits)?;
         let prefix = format!("{}@{}/", self.path, self.version);
         let mut files = Vec::new();
         let mut remaining = limits.nar_bytes;
@@ -177,6 +174,22 @@ impl GoModule {
         }
         Ok(nar)
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_zip(bytes: &[u8], limits: TarballLimits) -> io::Result<ZipArchive<Cursor<&[u8]>>> {
+    let (entries, directory_start) = zip_directory(bytes, limits.entries)?;
+    let mut archive = ZipArchive::with_config(
+        Config {
+            archive_offset: ArchiveOffset::Known(0),
+        },
+        Cursor::new(bytes),
+    )?;
+    if archive.len() != entries || archive.central_directory_start() != directory_start as u64 {
+        return Err(invalid("inconsistent Go module ZIP directory"));
+    }
+    archive.validate_header_consistency()?;
+    Ok(archive)
 }
 
 // Go proxy module archives use the ordinary end-of-central-directory

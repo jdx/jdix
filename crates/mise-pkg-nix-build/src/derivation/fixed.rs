@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 mod go_proxy;
 use go_proxy::GoModule;
 pub use go_proxy::PublicGoProxy;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use go_proxy::{GoProxyInput, GoProxyLimits};
 
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
