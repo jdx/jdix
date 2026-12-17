@@ -133,3 +133,24 @@ fn only_demanded_files_share_the_expression_budget() {
     imports.push_str("(import ./f127)");
     assert_eq!(eval(&format!("[ {imports} ]")), Err(Error::Limit));
 }
+
+#[test]
+fn symlink_target_is_an_archive_name_not_a_path_literal() {
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    link(&mut nar, "alias", b"folder @1/main.nix");
+    entry(&mut nar, "folder @1", b"directory");
+    file(&mut nar, "main.nix", b"import ./next.nix");
+    file(&mut nar, "next.nix", b"42");
+    tokens(&mut nar, &[b")", b")", b")"]);
+    let pin = "sha256-RjlsUqHHIn5fwO+gyjacfF62hx3GrHj0CB2/AAhEX6c=";
+    let source = LargeSource::verify(&nar, pin).unwrap();
+    assert_eq!(
+        Nix2_36.evaluate_archive("builtins.readFile ./alias", &source),
+        Ok(Value::String("import ./next.nix".into()))
+    );
+    assert_eq!(
+        Nix2_36.evaluate_archive("import ./alias", &source),
+        Ok(Value::Int(42))
+    );
+}

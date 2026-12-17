@@ -1,4 +1,4 @@
-use super::{Bundle, MAX_FILES, MAX_PATH, Origin, Source, valid_name};
+use super::{Bundle, MAX_FILES, MAX_PATH, Origin, Source};
 use crate::{Error, Result, parse};
 use mise_pkg_store::source::{Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -90,7 +90,9 @@ impl<'a> Archive<'a> {
     }
 
     fn admit(&self, name: String, contents: &'a [u8]) -> Result<usize> {
-        if name.len() > MAX_PATH || !valid_name(&name) {
+        // resolve() confines the canonical path to this archive. A symlink
+        // can name entries that cannot be spelled as a Nix path literal.
+        if name.len() > MAX_PATH {
             return Err(Error::InvalidSourcePath);
         }
         for (i, slot) in self.slots.iter().enumerate() {
