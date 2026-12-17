@@ -44,14 +44,19 @@ impl LocalFlake {
             .any(|path| !sources.contains_key(path))
         {
             let digest = Sha256::digest(self.nar()).into();
-            let root = identity::nar("source", digest, &[])?;
-            // A path literal for the entire archive is copied under the
-            // original store basename. It shares the root's exact NAR.
-            let copied = identity::nar(crate::derivation::store::store_name(&root)?, digest, &[])?;
-            for path in [root, copied] {
+            let mut path = identity::nar("source", digest, &[])?;
+            // Each unnamed copy uses the previous store basename, even
+            // when only the final copy is a direct source. The name grows
+            // by 33 bytes per copy until it exceeds Nix's 211-byte limit.
+            loop {
                 if closure.sources.contains(&path) {
-                    sources.entry(path).or_insert(self.nar());
+                    sources.entry(path.clone()).or_insert(self.nar());
                 }
+                let name = crate::derivation::store::store_name(&path)?;
+                if name.len() > 211 {
+                    break;
+                }
+                path = identity::nar(name, digest, &[])?;
             }
         }
         Ok(sources)

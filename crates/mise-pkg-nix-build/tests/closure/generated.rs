@@ -27,6 +27,7 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
           packages.SYSTEM.default = app {};
           packages.SYSTEM.both = app { root = self; };
           packages.SYSTEM.copy = app { copy = ./.; };
+          packages.SYSTEM.repeated = app { copy = builtins.path { path = "${./.}"; }; };
           packages.SYSTEM.combined = app { root = self; copy = ./.; };
           devShells.SYSTEM.default = app { root = self; copy = ./.; shellHook = "exit 42"; };
           devShells.SYSTEM.copy = app { copy = ./.; };
@@ -64,7 +65,7 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
 
 #[test]
 fn planning_uses_only_referenced_snapshot_and_filtered_sources() {
-    for package in ["default", "both", "copy", "combined"] {
+    for package in ["default", "both", "copy", "combined", "repeated"] {
         let (snapshot, closure, cache) = resolve(package);
         let root = LargeSource::verify(snapshot.nar(), snapshot.nar_hash())
             .unwrap()
@@ -97,12 +98,20 @@ fn planning_uses_only_referenced_snapshot_and_filtered_sources() {
             plan.objects().any(|o| o.store_path == root),
             matches!(package, "both" | "combined")
         );
-        let copies = matches!(package, "copy" | "combined");
+        let copies = matches!(package, "copy" | "combined" | "repeated");
         if copies {
             let copy = closure.derivations[&closure.drv_path].json["env"]["copy"]
                 .as_str()
                 .unwrap();
             assert_ne!(copy, root);
+            if package == "repeated" {
+                let (_, previous) = super::base(copy).split_once('-').unwrap();
+                let first = format!("/nix/store/{previous}");
+                assert_ne!(first, root);
+                assert!(!closure.sources.contains(&first));
+                assert!(!cache.requested(&first));
+                assert!(!dirs.store.join(previous).exists());
+            }
             assert!(!cache.requested(copy));
             let object = plan.objects().find(|o| o.store_path == copy).unwrap();
             assert_eq!(
