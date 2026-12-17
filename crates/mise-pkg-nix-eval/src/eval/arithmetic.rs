@@ -100,8 +100,12 @@ impl<'a> Eval<'a> {
             }
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.archive_mode() => {
-                self.charge(128 + base.target_len() + suffix.len())?;
-                Head::Path(Rc::new(base.append_archive_path(&suffix)?))
+                if suffix.is_empty() {
+                    Head::Path(base)
+                } else {
+                    self.charge(128 + base.target_len() + suffix.len())?;
+                    Head::Path(Rc::new(base.append_archive_path(&suffix)?))
+                }
             }
             (Arithmetic::Add, Head::Path(_), _) | (Arithmetic::Add, _, Head::Path(_)) => {
                 return Err(Error::Unsupported("path addition"));
