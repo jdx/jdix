@@ -116,3 +116,21 @@ fn derivation_guards_demand_the_argument_set_but_leave_fields_lazy() {
         Err(Error::Unsupported(_))
     ));
 }
+
+#[test]
+fn nested_derivations_are_sets_only_after_checking_the_inner_argument() {
+    for arg in [
+        "builtins",
+        "derivation {}",
+        r#"derivation { name = throw "unused"; }"#,
+    ] {
+        let expr = format!(r#"if builtins.isAttrs (derivation ({arg})) then "set" else "bad""#);
+        assert_eq!(plan(&named(&expr)).unwrap().name, "set", "{arg}");
+    }
+    let nested = r#"builtins.typeOf (derivation (derivation (throw "inner")))"#;
+    assert_eq!(plan(&named(nested)), Err(Error::Throw("inner".into())));
+    let cycle = "let a = derivation b; b = derivation a; in builtins.typeOf a";
+    assert_eq!(plan(&named(cycle)), Err(Error::Recursion));
+    let infinite = "let f = x: derivation (f x); in builtins.typeOf (f 1)";
+    assert_eq!(plan(&named(infinite)), Err(Error::Limit));
+}

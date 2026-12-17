@@ -77,6 +77,11 @@ fn guards_force_the_outer_value_and_propagate_failures() {
 #[test]
 fn only_is_null_has_an_unqualified_alias() {
     assert_eq!(evaluate("isNull null"), Ok(Value::Bool(true)));
+    let source = "let h = { isNull = _: false; }; in with h; [ (isNull null) (h.isNull null) ]";
+    assert_eq!(
+        evaluate(source),
+        Ok(Value::List(vec![Value::Bool(true), Value::Bool(false)]))
+    );
     assert_eq!(
         evaluate("let isNull = _: false; in isNull null"),
         Ok(Value::Bool(false))
