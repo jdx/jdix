@@ -6,18 +6,23 @@
 //! formula index and require a newer glibc than the host provides.
 //!
 //! On Linux and macOS, individual x86-64 Linux libraries or a linked pair can be staged
-//! from pinned OCI index and bottle bytes. No downloads or formula execution.
+//! from pinned OCI index and bottle bytes. Use `Index::lock_linux_x86_64`
+//! to validate the group against trusted OCI metadata before downloading
+//! archives. No downloads or formula execution.
 #![forbid(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;
 mod metadata;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use install::{BottleInput, Installed, InstalledPair, install_pair_linux_x86_64};
+pub use install::{
+    BottleInput, Installed, InstalledPair, PinnedManifest, install_pair_linux_x86_64,
+};
 
 use Failure::{Invalid, Unsupported};
 use metadata::{Entry, Formula, Variants};
 use mise_pkg_core::{Availability, PackageRequest};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 
@@ -37,10 +42,31 @@ pub struct Bottle {
     pub dependencies: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Cellar {
     Any,
     AnySkipRelocation,
+}
+
+/// Upstream identities only. The trusted formula index supplies download URLs.
+/// A single entry is a leaf. In a pair the second entry depends on the first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupLock {
+    pub tag: String,
+    pub bottles: Vec<LockedBottle>,
+}
+
+/// One unrevisioned, unrebuilt Homebrew core bottle and its OCI image index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedBottle {
+    pub name: String,
+    pub version: String,
+    pub cellar: Cellar,
+    pub sha256: String,
+    pub manifest_sha256: String,
 }
 
 pub struct Index {
@@ -78,7 +104,7 @@ impl Index {
         self.formulae.keys().map(String::as_str)
     }
 
-    /// Exact platform bottles only. Accept "latest" or the exact stable version.
+    /// Exact platform bottles only. Accept "*", "latest" or the exact stable version.
     /// Unsupported groups may fall through to another provider. Invalid metadata
     /// and cycles stop selection. Available plans are dependency-first candidates
     /// pending verification of per-bottle runtime versions and host requirements.
@@ -142,7 +168,7 @@ impl Solver<'_> {
         self.path.push(name.clone());
         let variants = &self.index.formulae[name];
         let formula = variants.overrides.get(self.tag).unwrap_or(&variants.base);
-        if version != "latest" && version != formula.versions.stable {
+        if !matches!(version, "*" | "latest") && version != formula.versions.stable {
             return Err(Unsupported(format!(
                 "requested {version}, stable is {}",
                 formula.versions.stable

@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 mod archive;
 mod elf;
+mod lock;
 mod manifest;
 mod pair;
+pub use lock::PinnedManifest;
 pub use pair::{BottleInput, InstalledPair, install_pair_linux_x86_64};
 
 const LOCK: &str = ".mise-pkg-brew.lock";

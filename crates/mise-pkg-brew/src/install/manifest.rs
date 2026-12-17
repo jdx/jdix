@@ -39,7 +39,7 @@ pub(super) struct Tab {
 
 const REF: &str = "org.opencontainers.image.ref.name";
 
-fn component(s: &str) -> bool {
+pub(super) fn valid_version(s: &str) -> bool {
     !matches!(s, "" | "." | "..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -52,6 +52,8 @@ pub(super) enum Role<'a> {
     Consumer(&'a Bottle),
 }
 
+const MAX_ARCHIVE: usize = 64 << 20;
+
 pub(super) fn verify(
     bottle: &Bottle,
     manifest_sha256: &str,
@@ -60,6 +62,20 @@ pub(super) fn verify(
     glibc: (u32, u32),
     role: Role,
 ) -> io::Result<Tab> {
+    let (tab, size) = verify_metadata(bottle, manifest_sha256, manifest, glibc, role)?;
+    if archive.len() != size || bottle.sha256 != hex::encode(Sha256::digest(archive)) {
+        return Err(invalid("bottle size or digest mismatch"));
+    }
+    Ok(tab)
+}
+
+pub(super) fn verify_metadata(
+    bottle: &Bottle,
+    manifest_sha256: &str,
+    manifest: &[u8],
+    glibc: (u32, u32),
+    role: Role,
+) -> io::Result<(Tab, usize)> {
     if bottle.tag != "x86_64_linux"
         || match role {
             Role::Consumer(dep) => {
@@ -69,17 +85,15 @@ pub(super) fn verify(
         }
         || bottle.revision != 0
         || bottle.rebuild != 0
-        || !component(&bottle.version)
+        || !valid_version(&bottle.version)
     {
         return Err(invalid("unexpected x86_64_linux bottle or dependency list"));
     }
-    if manifest.len() > 4 << 20 || archive.len() > 64 << 20 {
+    if manifest.len() > 4 << 20 {
         return Err(invalid("oversized bottle input"));
     }
-    let digest = hex::encode(Sha256::digest(archive));
     if manifest_sha256 != hex::encode(Sha256::digest(manifest))
-        || bottle.sha256 != digest
-        || !crate::valid_core_bottle(&bottle.name, &digest, &bottle.url)
+        || !crate::valid_core_bottle(&bottle.name, &bottle.sha256, &bottle.url)
     {
         return Err(invalid("bottle or manifest identity mismatch"));
     }
@@ -101,15 +115,16 @@ pub(super) fn verify(
         .next()
         .ok_or_else(|| invalid("missing OCI bottle"))?;
     let a = &entry["annotations"];
+    let size = a["sh.brew.bottle.size"]
+        .as_str()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|size| (1..=MAX_ARCHIVE).contains(size))
+        .ok_or_else(|| invalid("invalid or oversized OCI bottle"))?;
     if matches.next().is_some()
         || entry["platform"]["os"] != "linux"
         || entry["platform"]["architecture"] != "amd64"
         || a["sh.brew.bottle.cpu.variant"] != "core2"
-        || a["sh.brew.bottle.digest"] != digest
-        || a["sh.brew.bottle.size"]
-            .as_str()
-            .and_then(|s| s.parse::<usize>().ok())
-            != Some(archive.len())
+        || a["sh.brew.bottle.digest"] != bottle.sha256
     {
         return Err(invalid("incompatible or ambiguous OCI bottle"));
     }
@@ -157,9 +172,12 @@ pub(super) fn verify(
         }
         _ => return Err(invalid("unsupported bottle relocation inventory")),
     };
-    Ok(Tab {
-        changed_files: raw.changed_files,
-        linkage_files,
-        scan_linkage,
-    })
+    Ok((
+        Tab {
+            changed_files: raw.changed_files,
+            linkage_files,
+            scan_linkage,
+        },
+        size,
+    ))
 }
