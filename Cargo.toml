@@ -12,6 +12,9 @@ repository = "https://github.com/jdx/mise-pkg"
 mise-pkg-core = { version = "=0.0.2", path = "crates/mise-pkg-core" }
 serde = { version = "1", features = ["derive"] }
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [package]
 name = "mise-pkg"
 version.workspace = true
@@ -35,3 +38,6 @@ mise-pkg-store = { version = "=0.0.2", path = "crates/mise-pkg-store" }
 mise-pkg-relocate = { version = "=0.0.2", path = "crates/mise-pkg-relocate" }
 rustix = { version = "1", features = ["fs", "process"] }
 tempfile = "3"
+
+[lints]
+workspace = true

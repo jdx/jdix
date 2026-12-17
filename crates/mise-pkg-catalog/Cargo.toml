@@ -20,3 +20,6 @@ usage-rs = { version = "7", features = ["diagnostics"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[lints]
+workspace = true

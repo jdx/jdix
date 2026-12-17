@@ -12,7 +12,6 @@
 //! to install and reuse a verified private runtime. The caller provides the
 //! archive transport. No installer runs and no system store is needed.
 //! Darwin still requires a separately trusted executable and dependencies.
-#![forbid(unsafe_code)]
 
 #[cfg(unix)]
 mod capture;

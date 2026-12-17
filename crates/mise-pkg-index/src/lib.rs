@@ -1,6 +1,5 @@
 //! Immutable Nix package resolutions. See the crate README for the wire format.
 //! Only verified manifests can open shards. Providers decide version preference.
-#![forbid(unsafe_code)]
 
 pub mod feed;
 

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 mod args;
 mod install;
 mod promote;
