@@ -14,6 +14,8 @@ mod seatbelt;
 use seatbelt as backend;
 
 use backend::{LAUNCH_ADVICE, LAUNCHER, NAME};
+#[cfg(target_os = "linux")]
+pub(crate) use bwrap::program_command;
 
 /// The host sandbox could not provide the isolation an executable build
 /// requires: Bubblewrap on Linux, `sandbox-exec` (Seatbelt) on macOS.
@@ -188,8 +190,10 @@ impl crate::StorePlan {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use seatbelt::isolate_command;
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) use seatbelt::tests::shell as test_shell;
+pub(crate) use seatbelt::tests::{shell as test_shell, signed_copy};
 
 #[cfg(test)]
 mod tests {

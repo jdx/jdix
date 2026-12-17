@@ -1,9 +1,9 @@
 mod fetch;
 mod inputs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod plan;
 
-pub use fetch::{FetchedSources, SourceCache};
+pub use fetch::{FetchedSources, GitSourceInfo, Request, SourceCache};
 
 use crate::BuildError;
 use mise_pkg_nix_eval::locked_inputs::{self, Graph, Source};

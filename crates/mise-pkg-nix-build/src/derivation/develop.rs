@@ -2,25 +2,35 @@
 
 use super::store::{Context, LocalObject, Pool, StorePlan, check_sandbox_paths};
 use super::{Derivation, STORE};
-use crate::{BuildError, Input, SandboxError, check_sandbox};
+use crate::{BuildError, Input};
+#[cfg(target_os = "linux")]
+use crate::{SandboxError, check_sandbox};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::os::fd::OwnedFd;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::OsStr,
+    os::fd::OwnedFd,
+    path::{Component, PathBuf},
+    process::{Command, ExitStatus, Output},
+};
+
+#[cfg(target_os = "macos")]
+mod darwin;
 
 // Source at Bash top level so declarations survive. Keep the original argv
 // even if setup uses `set --`. Never interpolate user text into shell code.
 const SETUP: &str = r#"
 set -e
+readonly mise_dev_home="$NIX_BUILD_TOP"
 readonly mise_dev_dir="$1"
 shift
 readonly -a mise_dev_argv=("$@")
 set --
 # Check access under the actual sandbox identity before setup runs.
-if [[ $mise_dev_dir != /build ]] &&
+if [[ $mise_dev_dir != "$mise_dev_home" ]] &&
    [[ ! -r /workspace || ! -x /workspace || ! -r $mise_dev_dir || ! -x $mise_dev_dir ]]; then
     echo "development checkout or working directory is inaccessible in the sandbox" >&2
     exit 125
@@ -29,27 +39,49 @@ trap 'if (( $? == 0 )); then echo "stdenv setup exited before the command" >&2; 
 . "$stdenv/setup" </dev/null >&2
 mise_setup_status=$?
 if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
-export HOME=/build
+export HOME="$mise_dev_home"
 builtin cd -P -- "$mise_dev_dir" || exit 125
 [[ . -ef "$mise_dev_dir" ]] || exit 125
-if [[ $mise_dev_dir != /build && $PWD != /workspace && $PWD != /workspace/* ]]; then
+if [[ $mise_dev_dir != "$mise_dev_home" && $PWD != /workspace && $PWD != /workspace/* ]]; then
     exit 125
 fi
+"#;
+
+#[cfg(target_os = "linux")]
+const HOOK: &str = r#"
+IFS= builtin read -r -d '' shellHook < /mise-shell-hook || exit 125
+# Match nix develop: a hook may exit the session, including with 0.
+# An ordinary false command does not abort unless the hook opts in.
+trap - EXIT
+set +eu
+set +o pipefail
+# nix develop starts another Bash after capturing stdenv. Do not
+# pass setup's arguments or its glob and substitution modes to hooks.
+set --
+shopt -u nullglob
+if shopt -q inherit_errexit 2>/dev/null; then shopt -u inherit_errexit; fi
+export shellHook || exit 125
+builtin eval -- "$shellHook"
+"#;
+
+const EXEC: &str = r#"
 exec -- "${mise_dev_argv[@]}"
 "#;
 
-/// A Linux development shell for a single-output stdenv derivation using Bash.
+/// A development shell for a single-output stdenv derivation using Bash.
 /// Structured shell roots are unsupported. A structured stdenv input may
 /// still provide the shell used to run a conventional root.
 ///
 /// Like `nix develop --command`, run the tool in the environment initialized
 /// by the shell's stdenv instead of building the shell output. This is a pure,
 /// disposable environment with no host network or inherited environment.
-/// Only [Self::status_trusted_in] mounts a checkout. The user shell hook
-/// is returned as data and never evaluated.
+/// Checkout access and evaluation of the derivation's shell hook each
+/// require explicit opt-in for each Linux command.
 pub struct DevShellPlan {
     plan: StorePlan,
     hook: Option<String>,
+    #[cfg(target_os = "linux")]
+    command_hook: Option<String>,
 }
 
 impl DevShellPlan {
@@ -118,33 +150,43 @@ impl DevShellPlan {
         {
             return Err(Invalid("stdenv is not a direct input".into()));
         }
-        plan.env.remove("shellHook");
         let hook = drv.env.get("shellHook").cloned();
         plan.builder = shell;
-        plan.args = vec![
-            "--noprofile".into(),
-            "--norc".into(),
-            "-c".into(),
-            SETUP.into(),
-            "mise-develop".into(),
-        ];
-        // StorePlan already resolved output placeholders. Redirect those
-        // references along with out to the command's private build tree.
-        let output = format!("{STORE}{out}");
-        for value in plan.env.values_mut() {
-            if value.contains(&output) {
-                *value = value.replace(&output, "/build/out");
+        plan.args = vec!["--noprofile".into(), "--norc".into(), "-c".into()];
+        #[cfg(target_os = "macos")]
+        plan.args
+            .extend([format!("{SETUP}{EXEC}"), "mise-develop".into()]);
+        // On macOS the work directory is only known at execution. Rewrite
+        // the resolved output placeholders there along with the inputs.
+        #[cfg(target_os = "linux")]
+        {
+            let output = format!("{STORE}{out}");
+            for value in plan.env.values_mut() {
+                if value.contains(&output) {
+                    *value = value.replace(&output, "/build/out");
+                }
             }
         }
         plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
-        Ok(Self { plan, hook })
+        // Remove the hook before setup, after resolving output placeholders.
+        #[cfg(target_os = "macos")]
+        plan.env.remove("shellHook");
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            command_hook: plan.env.remove("shellHook"),
+            plan,
+            hook,
+        })
     }
 
     /// The derivation's original hook, for inspection only.
     pub fn shell_hook(&self) -> Option<&str> {
         self.hook.as_deref()
     }
+}
 
+#[cfg(target_os = "linux")]
+impl DevShellPlan {
     /// Run one explicit argv with null stdin and captured stdout and stderr.
     /// The caller must trust setup, all inputs and the command, keep the
     /// objects immutable and impose resource limits. Every call gets a fresh /build.
@@ -154,14 +196,14 @@ impl DevShellPlan {
     /// replace the EXIT trap or exec another program, so success alone cannot
     /// attest that the requested command ran.
     pub fn run_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
-        self.invoke(argv, None, Command::output)
+        self.invoke(argv, None, None, Command::output)
     }
 
     /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
     /// See [Self::run_trusted] for the trust and exit status contract. Setup
     /// receives null stdin. This does not allocate a terminal or enable hooks.
     pub fn status_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<ExitStatus, BuildError> {
-        self.invoke(argv, None, Command::status)
+        self.invoke(argv, None, None, Command::status)
     }
 
     /// Like [Self::status_trusted], with an explicit read-only checkout.
@@ -183,13 +225,58 @@ impl DevShellPlan {
         checkout: &Path,
         cwd: &Path,
     ) -> Result<ExitStatus, BuildError> {
-        self.invoke(argv, Some(Checkout::open(checkout, cwd)?), Command::status)
+        self.invoke(
+            argv,
+            Some(Checkout::open(checkout, cwd)?),
+            None,
+            Command::status,
+        )
+    }
+
+    /// Like [Self::run_trusted], explicitly trusting the shell hook as Bash
+    /// code for this invocation. The hook runs after setup in the same shell
+    /// that launches the command, with access to its streams and arguments.
+    /// It can export variables, change directories, replace the command or
+    /// exit early, even with status zero. A plain `false` does not abort
+    /// unless the hook enables errexit. A missing hook is a no-op.
+    /// The prepared hook is exported as `shellHook`. Its full environment
+    /// entry including the NUL terminator must fit in 128 KiB. The combined
+    /// environment and argv remain subject to the host's exec limits.
+    pub fn run_trusted_with_hook(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
+        self.invoke(argv, None, self.command_hook.as_deref(), Command::output)
+    }
+
+    /// Like [Self::run_trusted_with_hook] with inherited standard streams.
+    /// The trusted hook can read stdin before the requested command.
+    pub fn status_trusted_with_hook(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(argv, None, self.command_hook.as_deref(), Command::status)
+    }
+
+    /// Like [Self::status_trusted_in], explicitly trusting the hook with the
+    /// entire checkout and inherited streams. The hook starts in the requested
+    /// directory. See [Self::run_trusted_with_hook] for exit status semantics.
+    pub fn status_trusted_in_with_hook(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: &Path,
+        cwd: &Path,
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(
+            argv,
+            Some(Checkout::open(checkout, cwd)?),
+            self.command_hook.as_deref(),
+            Command::status,
+        )
     }
 
     fn invoke<T>(
         &self,
         argv: &[impl AsRef<OsStr>],
         checkout: Option<Checkout>,
+        hook: Option<&str>,
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
     ) -> Result<T, BuildError> {
         if argv.first().is_none_or(|arg| {
@@ -198,6 +285,15 @@ impl DevShellPlan {
         }) {
             return Err(Invalid("expected a development command".into()));
         }
+        // Linux limits each exec string to 32 pages. Enforce the 4 KiB
+        // page bound even on larger-page hosts, before any setup or hook
+        // side effects. Use the prepared text after placeholder expansion.
+        const MAX_HOOK_BYTES: usize = 128 * 1024 - b"shellHook=\0".len();
+        if hook.is_some_and(|text| text.len() > MAX_HOOK_BYTES) {
+            return Err(Unsupported(
+                "shellHook environment entry exceeds 128 KiB".into(),
+            ));
+        }
         check_sandbox()?;
         let etc = tempfile::tempdir()?;
         StorePlan::write_etc(etc.path())?;
@@ -205,16 +301,24 @@ impl DevShellPlan {
             Some(checkout) => (Some(checkout.root), checkout.cwd),
             None => (None, PathBuf::from("/build")),
         };
-        let mut command = self.plan.dev_command(etc.path(), root)?;
+        let mut command = self.plan.dev_command(etc.path(), root, hook)?;
+        // Only fixed script fragments belong in Bash source. Neither hook
+        // text nor user arguments are interpolated into it.
+        let extra = if hook.is_some() { HOOK } else { "" };
+        command
+            .arg(format!("{SETUP}{extra}{EXEC}"))
+            .arg("mise-develop");
         run(command.arg(cwd).args(argv)).map_err(|err| SandboxError::Launch(err).into())
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Checkout {
     root: OwnedFd,
     cwd: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl Checkout {
     fn open(root: &Path, cwd: &Path) -> Result<Self, BuildError> {
         use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};

@@ -39,7 +39,7 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "(a|b)*",
         "(a|b+)",
         "(a|[b])",
-        "((a|b))",
+        "((a|b)*)",
         "(a|b",
         "a$b",
         "a$$",
@@ -52,20 +52,27 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "[[.x.]]",
         "[[:unknown:]]",
         "[[:digit:]-z]",
-        r"[\\d]",
-        "a{2}",
+        "(((a)))",
+        "a{0}",
+        "a{}",
+        "a{2",
+        "a{1,2}",
+        "a{1,}",
+        "(ab){2}",
+        "a{2}{2}",
+        "a{2}+",
         "a**",
         "a^b",
         "^^a",
         "(^a)",
-        "((a))",
+        "((a))+",
         "(a?)*",
         "(a*b?)+",
         "()*",
         "(ab)**",
         "(ab)??",
         "(ab)?+",
-        "((ab)?)",
+        "((ab)+)?",
         "a*?",
         "?",
         "(ab",
@@ -351,5 +358,79 @@ fn literal_choices_decode_escaped_metacharacters_like_nix_2_36() {
             matches!(evaluate(&expr), Err(Error::Unsupported(_))),
             "{expr}"
         );
+    }
+}
+
+#[test]
+fn exact_atom_counts_preserve_byte_width_and_capture_order() {
+    // Cross-checked with Nix 2.36.0. The store-prefix check in nixpkgs
+    // requires exactly 32 bytes before the first hyphen.
+    for source in [
+        r#"builtins.match ".{32}-.+" "0123456789abcdef0123456789abcdef-name" == []"#,
+        r#"builtins.match ".{32}-.+" "abcdef-name" == null"#,
+        r#"builtins.match "^([0-9a-z]{3})-([.]{2})$" "123-.." == ["123" ".."]"#,
+        r#"builtins.match "([0-9]{2})+" "123456" == ["56"]"#,
+        r#"builtins.match "(a{2})(a*)" "aaaa" == ["aa" "aa"]"#,
+        r#"builtins.match "(\\.{2})" ".." == [".."]"#,
+        r#"builtins.match "(.{2})" "λ" == ["λ"]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+#[test]
+fn exact_counts_are_bounded_before_allocating_the_matching_table() {
+    for pattern in ["a{9999999999999999999}", ".{1025}", "a{800}b{800}"] {
+        assert_eq!(
+            evaluate(&format!(r#"builtins.match "{pattern}" (throw "unused")"#)),
+            Err(Error::Limit)
+        );
+    }
+    let subject = "x".repeat(4096);
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match ".{{512}}" "{subject}""#)),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn nested_captures_keep_opening_order_and_distinguish_skipped_groups() {
+    // Nix 2.36.0, including the epoch and release segments of Python versions.
+    for source in [
+        r#"builtins.match "(([0-9]+)!)?([^-+a-zA-Z]+)(.*)" "42!1.4+tag" == ["42!" "42" "1.4" "+tag"]"#,
+        r#"builtins.match "(([0-9]+)!)?([^-+a-zA-Z]+)(.*)" "1.2" == [null null "1.2" ""]"#,
+        r#"builtins.match "(([0-9]+)!)?([^-+a-zA-Z]+)(.*)" "2!" == [null null "2!" ""]"#,
+        r#"builtins.match "((a)?)" "" == ["" null]"#,
+        r#"builtins.match "((ab)?)" "ab" == ["ab" "ab"]"#,
+        r#"builtins.match "(!())?" "" == [null null]"#,
+        r#"builtins.match "(!())?" "!" == ["!" ""]"#,
+        r#"builtins.match "(!()?)?" "" == [null null]"#,
+        r#"builtins.match "(!()?)?" "!" == ["!" ""]"#,
+        r#"builtins.match "(!()?)?()" "" == [null null ""]"#,
+        r#"builtins.match "(!()?)?()" "!" == ["!" "" ""]"#,
+        r#"builtins.match "(!()?)?(!()?)?" "!" == ["!" "" null null]"#,
+        r#"builtins.match "(a(b))?(c(d))?" "cd" == [null null "cd" "d"]"#,
+        r#"builtins.match "((a|b))" "a" == ["a" "a"]"#,
+        r#"builtins.match "((a)(b)?)?" "a" == ["a" "a" null]"#,
+        r#"builtins.match "((a))" "a" == ["a" "a"]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+#[test]
+fn alternatives_support_dots_and_brackets_treat_backslashes_literally() {
+    for source in [
+        r#"builtins.match "([^\\+]*)\\+?(.*)" "a\\b" == ["a" "\\b"]"#,
+        r#"builtins.match "[\\d]" "d" == []"#,
+        r#"builtins.match "[\\d]" "\\" == []"#,
+        r#"builtins.match "[\\d]" "5" == null"#,
+        r#"builtins.match "^.*(tar|tar.gz|zip)" "foo.tar.gz" == ["tar.gz"]"#,
+        r#"builtins.match "(tar.gz|zip)" "tarXgz" == ["tarXgz"]"#,
+        r#"builtins.match "(tar\\.gz|zip)" "tarXgz" == null"#,
+        r#"builtins.match "(.|aa)(.*)" "aa" == ["a" "a"]"#,
+        r#"builtins.match "(...|ab)" "ab" == ["ab"]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
     }
 }

@@ -17,7 +17,7 @@ impl<'a> Eval<'a> {
         let mut ids = Fields::with_capacity(fields.named.len());
         for (name, id) in fields.named.keys().zip(self.heap.len()..) {
             self.charge(name.len())?;
-            ids.push((FieldName::Parsed(name), id));
+            ids.push((self.names.parsed(name), id));
         }
         // Only static names introduce lexical bindings, even in a recursive set.
         let ids = Rc::new(ids);
@@ -77,6 +77,8 @@ impl<'a> Eval<'a> {
         if let [term] = terms {
             return match self.evaluate(term, env, depth + 1)? {
                 Head::Set(fields) => Ok(fields),
+                #[cfg(feature = "verified-sources")]
+                Head::Builtins if self.identities.records.is_some() => self.builtin_fields(),
                 Head::Builtins | Head::Recipe(_) => {
                     Err(Error::Unsupported("updating builtins or derivations"))
                 }
@@ -110,6 +112,32 @@ impl<'a> Eval<'a> {
         // Reserve once, accounting for both slices even when keys overlap.
         self.charge(size_of_val(left) + size_of_val(right))?;
         let mut result = Fields::with_capacity(left.len() + right.len());
+        // Prefer binary searches when even their worst-case comparison
+        // count is smaller than a linear scan of the larger set.
+        let small_is_right = left.len() >= right.len();
+        let (mut large, small) = if small_is_right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        if small.len().saturating_mul(large.len().ilog2() as usize + 1) < large.len() {
+            for field in small {
+                let (index, found) = self.field_index(large, &field.0)?;
+                let (prefix, rest) = large.split_at(index);
+                // The reservation charged every field copied here. Names
+                // are shared or borrowed, so copying a run reads no bytes
+                // from the strings themselves.
+                result.extend_from_slice(prefix);
+                if !found || small_is_right {
+                    result.push(field.clone());
+                    large = &rest[usize::from(found)..];
+                } else {
+                    large = rest;
+                }
+            }
+            result.extend_from_slice(large);
+            return Ok(Rc::new(result));
+        }
         while let (Some((a, xs)), Some((b, ys))) = (left.split_first(), right.split_first()) {
             self.charge(1 + a.0.len().min(b.0.len()))?;
             let order = a.0.cmp(&b.0);
@@ -168,7 +196,10 @@ impl<'a> Eval<'a> {
     ) -> Result<Env<'a>> {
         let mut defaults = Vec::new();
         let bindings = match param {
-            Param::Name(name) => [(FieldName::Parsed(name), arg)].into(),
+            Param::Name(name) => {
+                self.charge(name.len())?;
+                [(self.names.parsed(name), arg)].into()
+            }
             Param::Fields { names, open, alias } => {
                 let fields = match self.force(arg, depth)? {
                     Head::Set(fields) => fields,
@@ -179,7 +210,7 @@ impl<'a> Eval<'a> {
                         for name in names.keys() {
                             self.charge(64 + name.len())?;
                             if let Some(id) = self.flake_field(&flake, name)? {
-                                requested.push((FieldName::Parsed(name), id));
+                                requested.push((self.names.parsed(name), id));
                             }
                         }
                         Rc::new(requested)
@@ -204,7 +235,7 @@ impl<'a> Eval<'a> {
                             id
                         }
                     };
-                    bindings.push((FieldName::Parsed(name), id));
+                    bindings.push((self.names.parsed(name), id));
                 }
                 if !open && fields.len() != names.len() - defaults.len() {
                     for (name, _) in fields.iter() {
@@ -219,7 +250,7 @@ impl<'a> Eval<'a> {
                     self.charge_insert(name, bindings.len())?;
                     let position =
                         bindings.partition_point(|(key, _)| key.as_ref() < name.as_str());
-                    bindings.insert(position, (FieldName::Parsed(name), arg));
+                    bindings.insert(position, (self.names.parsed(name), arg));
                 }
                 bindings
             }

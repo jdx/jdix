@@ -32,6 +32,8 @@ pub struct InstalledSource {
 /// complete uncompressed NAR (at most [crate::source::LargeSource::MAX_NAR]).
 /// A path alone never authorizes reading from the host. Recompute the Nix
 /// identity even on reuse and verify the sealed tree before returning it.
+/// Store entry modification times are set to one second after the Unix epoch
+/// and checked on reuse.
 ///
 /// Use an existing canonical private directory under a trusted parent, outside
 /// `/nix`. The archive may contain a directory or regular file at its root.
@@ -75,7 +77,9 @@ impl Client {
     ///
     /// Supply a dedicated, user-owned directory under a trusted parent. It will be
     /// created with mode 0700 if absent. Existing objects are rehashed without
-    /// downloading their archives. The store reserves the `.mise-pkg-stage-`
+    /// downloading their archives. Store entry modification times are set
+    /// to one second after the Unix epoch and checked on reuse.
+    /// The store reserves the `.mise-pkg-stage-`
     /// prefix. Cleanup reclaims interrupted stages and skips locked ones.
     /// No relocation or execution takes place.
     ///
@@ -459,6 +463,7 @@ fn install_archive<R: Read>(
         // after the files and children, before publishing the root.
         .try_for_each(|dir| {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
+            nar::normalize_mtime(dir)?;
             fsync(File::open(dir)?).map_err(io::Error::from)
         })
         // Check what the filesystem retained, including filename bytes on

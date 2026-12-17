@@ -4,6 +4,11 @@ use std::rc::Rc;
 
 enum Delimiter {
     Literal(String),
+    Padded(String),
+    Separated {
+        atom: char,
+        separator: char,
+    },
     Run {
         first: Class,
         rest: Option<Class>,
@@ -17,6 +22,22 @@ impl Delimiter {
     fn next<'s>(&self, text: &'s str) -> Option<(&'s str, &'s str, &'s str)> {
         let (start, length) = match self {
             Self::Literal(literal) => (text.find(literal)?, literal.len()),
+            Self::Padded(literal) => {
+                let at = text.find(literal)?;
+                let start = text[..at].trim_end_matches(' ').len();
+                let rest = text[at + literal.len()..].trim_start_matches(' ');
+                (start, text.len() - rest.len() - start)
+            }
+            Self::Separated { atom, separator } => {
+                let start = text.find(*atom)?;
+                let mut rest = text[start..].trim_start_matches(*atom);
+                while let Some(next) = rest.strip_prefix(*separator)
+                    && next.starts_with(*atom)
+                {
+                    rest = next.trim_start_matches(*atom);
+                }
+                (start, text.len() - rest.len() - start)
+            }
             Self::Run {
                 first,
                 rest,
@@ -90,14 +111,37 @@ fn run(body: &str) -> Option<Delimiter> {
     })
 }
 
+// A+(BA+)* with two distinct ASCII literals. Each separator starts a
+// new capture exactly when another run follows it. The match therefore
+// needs no backtracking and the last capture is unambiguous.
+fn separated(pattern: &str) -> Option<Delimiter> {
+    fn literal(chars: &mut std::str::Chars<'_>) -> Option<char> {
+        match chars.next()? {
+            '\\' => chars.next().filter(|&c| META.contains(c)),
+            c if c.is_ascii() && c != '\0' && !META.contains(c) => Some(c),
+            _ => None,
+        }
+    }
+    let mut chars = pattern.chars();
+    let atom = literal(&mut chars)?;
+    let mut group = chars.as_str().strip_prefix("+(")?.chars();
+    let separator = literal(&mut group)?;
+    (separator != atom && literal(&mut group)? == atom && group.as_str() == "+)*")
+        .then_some(Delimiter::Separated { atom, separator })
+}
+
 fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
     let unsupported = Error::Unsupported("split regular expression");
+    if let Some(delimiter) = separated(pattern) {
+        return Ok((delimiter, false));
+    }
     let group = pattern.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
     let body = group.unwrap_or(pattern);
     if let Some(run) = run(body) {
         return Ok((run, group.is_some()));
     }
-    let mut chars = body.chars();
+    let padded = body.strip_prefix(" *").and_then(|s| s.strip_suffix(" *"));
+    let mut chars = padded.unwrap_or(body).chars();
     let mut literal = String::new();
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -114,7 +158,15 @@ fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
     if literal.is_empty() {
         return Err(unsupported);
     }
-    Ok((Delimiter::Literal(literal), group.is_some()))
+    let delimiter = if padded.is_some() {
+        if literal.starts_with(' ') || literal.ends_with(' ') {
+            return Err(unsupported);
+        }
+        Delimiter::Padded(literal)
+    } else {
+        Delimiter::Literal(literal)
+    };
+    Ok((delimiter, group.is_some()))
 }
 
 impl<'a> Eval<'a> {
@@ -138,6 +190,14 @@ impl<'a> Eval<'a> {
             if capture {
                 self.charge(128 + matched.len())?;
                 captures.push(self.push(Thunk::Done(Head::String(matched.into()))));
+            } else if let Delimiter::Separated { separator, .. } = delimiter {
+                // A group that didn't participate is null. For a repeated
+                // group, Nix returns the final iteration including the separator.
+                self.charge(128 + matched.len())?;
+                let last = matched
+                    .rfind(separator)
+                    .map_or(Head::Null, |start| Head::String(matched[start..].into()));
+                captures.push(self.push(Thunk::Done(last)));
             }
             ids.push(self.push(Thunk::Done(Head::List(Rc::new(captures)))));
             tail = rest;

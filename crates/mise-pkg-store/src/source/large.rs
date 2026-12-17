@@ -14,6 +14,11 @@ const MAX_LINK_BYTES: usize = 8 << 20;
 /// [`VerifiedSource`] size and exact-path restrictions.
 pub struct LargeSource<'a>(VerifiedSource<'a>);
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod snapshot;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use snapshot::DirectorySnapshot;
+
 impl<'a> LargeSource<'a> {
     /// Maximum uncompressed NAR size. Bound the transfer before buffering it.
     pub const MAX_NAR: usize = 256 << 20;
@@ -58,6 +63,29 @@ impl<'a> LargeSource<'a> {
             path.rsplit('/').next().expect("nonempty source path")
         };
         self.copy_node(path, name, false, charge)
+    }
+
+    /// Serialize a regular file or directory copied from a non-root path.
+    /// Resolve parent links exactly as [Self::copied_path_metered] does and
+    /// charge for the standalone NAR before allocating it. Whole archives
+    /// already have a NAR, and final symlinks cannot root an installed
+    /// source, so neither produces a new archive here.
+    pub fn copied_nar_metered(
+        &self,
+        path: &str,
+        mut charge: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let (resolved, entry) = self.resolve_metered(path, false, &mut charge)?;
+        if resolved.is_empty() || matches!(entry, Entry::Symlink { .. }) {
+            return Ok(None);
+        }
+        let node = self.0.entries[resolved.as_bytes()].node;
+        let len = 8 + nar::MAGIC.len() + nar::padding(nar::MAGIC.len() as u64).len() + node.len();
+        charge(len)?;
+        let mut bytes = Vec::with_capacity(len);
+        nar::write_string(&mut bytes, nar::MAGIC)?;
+        bytes.extend_from_slice(node);
+        Ok(Some(bytes))
     }
 
     /// Compute the recursive copy identity with a caller-supplied store name.

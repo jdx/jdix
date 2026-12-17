@@ -14,11 +14,11 @@ import stat
 import subprocess
 from tempfile import NamedTemporaryFile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from catalog.discovery.candidates import Closures, build_evidence, resolve
 from catalog.discovery.capture import Capture, LEDGER_LIMIT, Missing, decode, digest, read
-from catalog.discovery.discover import BASE32, GITHUB, HYDRA, SYSTEMS, require
+from catalog.discovery.discover import BASE32, GITHUB, HYDRA, SYSTEMS, release_tag_observation, release_tag_segment, require
 from catalog.discovery.release import (
     BASE, RELEASE, RELEASE_FILES, commit_tree, evaluation_members, package_hint, packages,
     release_inputs, release_page, release_revision, store_paths,
@@ -28,6 +28,10 @@ CACHE = "cache.nixos.org"
 RELEASE_HOST = "releases.nixos.org"
 HYDRA_JOB = re.compile(r"/eval/[1-9][0-9]{0,10}/job/[A-Za-z0-9_+.-]+")
 HYDRA_BUILD = r"/build/[1-9][0-9]{0,10}"
+GITHUB_COMPARE = re.compile(r"/repos/NixOS/nixpkgs/compare/([a-f0-9]{40})\.\.\.([a-f0-9]{40})")
+GITHUB_RELEASE = re.compile(
+    r"/repos/([a-z0-9-]{1,39}/[a-z0-9_.-]{1,100})/releases/(latest|tags/[A-Za-z0-9_.~%-]{1,512})",
+)
 PATHS = {
     HYDRA: re.compile(rf"{HYDRA_JOB.pattern}|{HYDRA_BUILD}|/eval/[1-9][0-9]{{0,10}}"),
     GITHUB: re.compile(r"/repos/NixOS/nixpkgs/git/commits/[0-9a-f]{40}"),
@@ -36,6 +40,27 @@ PATHS = {
 }
 MAX_JOBS = 20
 MAX_NARINFO = 128
+
+
+def update_observation(path, query):
+    """Map exact public update endpoints to their observation names."""
+    compare = GITHUB_COMPARE.fullmatch(path)
+    if compare and query == "page=2&per_page=1":
+        return f"ancestry/{compare[1]}...{compare[2]}.json"
+    release = GITHUB_RELEASE.fullmatch(path)
+    if release and not query and release[1].split("/")[1] not in {".", ".."}:
+        repository, endpoint = release.groups()
+        if endpoint != "latest":
+            encoded = endpoint[5:]
+            try:
+                tag = unquote(encoded, errors="strict")
+                if release_tag_segment(tag) != encoded:
+                    return None
+            except ValueError:
+                return None
+            return release_tag_observation(repository, tag)
+        return f"releases/{repository}/latest.json"
+    return None
 
 
 class Transport:
@@ -47,9 +72,12 @@ class Transport:
     def get(self, url, limit):
         target = urlsplit(url)
         host = target.netloc
+        route = PATHS.get(host)
+        allowed = route and route.fullmatch(target.path) and not target.query
+        if host == GITHUB:
+            allowed = allowed or update_observation(target.path, target.query)
         require(
-            target.scheme == "https" and host in PATHS and PATHS[host].fullmatch(target.path)
-            and not target.query and not target.fragment,
+            target.scheme == "https" and not target.fragment and allowed,
             "unsupported metadata URL",
         )
         now = time.monotonic()
@@ -62,7 +90,8 @@ class Transport:
 
         conn = http.client.HTTPSConnection(host, timeout=20)
         try:
-            conn.request("GET", target.path, headers={
+            path = target.path + ("?" + target.query if target.query else "")
+            conn.request("GET", path, headers={
                 "User-Agent": "mise-pkg-candidate-metadata",
                 "Accept": "application/json" if host in (HYDRA, GITHUB) else "*/*",
             })
@@ -252,10 +281,11 @@ def initialize(root, name):
     print(json.dumps(source, sort_keys=True))
 
 
-def collect(root, jobs, narinfos):
+def collect(root, jobs, narinfos, *, expected_source=None):
     require(0 < len(jobs) == len(set(jobs)) <= MAX_JOBS, f"expected up to {MAX_JOBS} distinct jobs")
     require(0 <= narinfos <= MAX_NARINFO, f"narinfo budget must be at most {MAX_NARINFO}")
     source, members, blobs, _ = release_inputs(root / "inputs")
+    require(expected_source is None or source == expected_source, "update report does not match release capture")
     names = packages(blobs["packages.json.br"])
     paths = store_paths(blobs["store-paths.xz"])
     batch = []
@@ -269,6 +299,7 @@ def collect(root, jobs, narinfos):
     transport = Transport({HYDRA: 2 * len(jobs), CACHE: narinfos})
     builds = Recorder(root / "hydra", transport)
     cache = Closures(Recorder(root / "evidence", transport))
+    results = {}
     for job, system, hint in batch:
         try:
             with builds.transaction():
@@ -278,7 +309,9 @@ def collect(root, jobs, narinfos):
             observe = "signed_closure"
         except (KeyError, TypeError, ValueError, Missing) as error:
             observe = str(error)
+        results[job] = observe
         print(json.dumps(dict(job=job, result=observe), sort_keys=True))
+    return results
 
 
 def main():

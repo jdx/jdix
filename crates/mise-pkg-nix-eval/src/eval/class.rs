@@ -3,7 +3,7 @@ use std::str::Bytes;
 
 // Only ASCII bytes occur in the pattern. Negation complements the result
 // for every input byte, including bytes above 127.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Class {
     mask: u128,
     negated: bool,
@@ -27,8 +27,8 @@ impl Class {
     }
 
     // The opening bracket was consumed by the caller. Refuse collating
-    // symbols, equivalence classes and backslashes rather than interpreting
-    // them as escapes from a different regex dialect.
+    // symbols and equivalence classes. In a bracket expression a backslash
+    // is a literal member, so [\d] matches a backslash or d.
     pub(super) fn parse(bytes: &mut Peekable<Bytes<'_>>) -> Option<Self> {
         let mut class = Self {
             negated: bytes.next_if_eq(&b'^').is_some(),
@@ -43,7 +43,6 @@ impl Class {
                     continue;
                 }
                 b'[' if matches!(bytes.peek(), Some(b'.' | b'=')) => return None,
-                b'\\' => return None,
                 b'-' if class.mask != 0 && bytes.peek() != Some(&b']') => return None,
                 _ => {}
             }
@@ -55,7 +54,6 @@ impl Class {
                         return Some(class);
                     }
                     b'[' if matches!(bytes.peek(), Some(b':' | b'.' | b'=')) => return None,
-                    b'\\' => return None,
                     end if end >= first => end,
                     _ => return None,
                 }

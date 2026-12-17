@@ -231,11 +231,7 @@ fn append_argument(value: Value, text: &mut String) -> Result<()> {
 }
 
 fn check_flake(expr: &Expr) -> Result<()> {
-    let Expr::Set {
-        recursive: false,
-        fields,
-    } = expr
-    else {
+    let Expr::Set { fields, .. } = expr else {
         return Err(Error::Unsupported("non-literal flake root"));
     };
     if !fields.dynamic.is_empty() || !fields.sources.is_empty() {

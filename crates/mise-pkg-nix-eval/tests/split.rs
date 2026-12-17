@@ -133,3 +133,66 @@ fn run_alternatives_reject_nullable_or_partial_character_matches() {
         Err(Error::Limit)
     );
 }
+
+#[test]
+fn repeated_groups_record_only_the_last_capture_in_match_order() {
+    // Offline Nix 2.36.0. In a delimiter with no repeated group the
+    // capture is null, and an incomplete final group stays in the field.
+    for expr in [
+        r#"builtins.split "/+(\\./+)*" "/usr///bin/.///.//lib/././end/." == ["" [null] "usr" [null] "bin" [".//"] "lib" ["./"] "end" [null] "."]"#,
+        r#"builtins.split "a+(ba+)*" "xxaababaaYbaaazaaabba" == ["xx" ["baa"] "Yb" [null] "z" [null] "bb" [null] ""]"#,
+        r#"builtins.split "/+(\\./+)*" "λ/.././ζ///.//z" == ["λ" [null] ".." ["./"] "ζ" [".//"] "z"]"#,
+        r#"builtins.split "\\++(x\\++)*" "a+x+++x++" == ["a" ["x++"] ""]"#,
+        r#"builtins.split "a+(ba+)*" "b" == ["b"]"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+}
+
+#[test]
+fn repeated_delimiters_require_distinct_literals_and_bounded_matches() {
+    for pattern in [
+        "a+(aa+)*",
+        "a+(ba+)+",
+        "a+(.a+)*",
+        "a+(bc+)*",
+        "λ+(bλ+)*",
+        "(a+(ba+)*)",
+    ] {
+        assert_eq!(
+            evaluate(&format!(r#"builtins.split "{pattern}" (throw "unused")"#)),
+            Err(Error::Unsupported("split regular expression")),
+            "{pattern}"
+        );
+    }
+    assert_eq!(
+        evaluate(&format!(
+            r#"builtins.length (builtins.split "a+(ba+)*" "{}")"#,
+            "ac".repeat(30000)
+        )),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn space_padded_literals_consume_and_capture_only_adjacent_spaces() {
+    // Cross-checked against Nix 2.36.0.
+    for expr in [
+        r#"builtins.split " *, *" " a, b ,c " == [" a" [] "b" [] "c "]"#,
+        r#"builtins.split "( *\\|\\| *)" " a  ||   b" == [" a" ["  ||   "] "b"]"#,
+        r#"builtins.split "( *\\|\\| *)" " ||   ||  z " == ["" [" ||   "] "" ["||  "] "z "]"#,
+        r#"builtins.split "( *\\|\\| *)" " x\t||\ty " == [" x\t" ["||"] "\ty "]"#,
+        r#"builtins.split " *, *" "   " == ["   "]"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    for pattern in [" * *", " *a* *", " * x *", " *x  *"] {
+        assert!(
+            matches!(
+                evaluate(&format!(r#"builtins.split "{pattern}" (throw "unused")"#)),
+                Err(Error::Unsupported(_))
+            ),
+            "{pattern}"
+        );
+    }
+}
