@@ -254,20 +254,30 @@ class Replay(unittest.TestCase):
             self.advance_daily("unverified", receipts={self.system: [(passing, "0" * 64)]})
 
     def test_daily_retry_budget_preserves_unattempted_jobs(self):
-        def stop(_root, jobs, _narinfos, **_options):
-            return {job: "request_budget_cache.nixos.org" for job in jobs}
-
-        with patch.object(daily_scan, "collect", side_effect=stop):
-            first = self.advance_daily("first", jobs=1)
-            self.assertEqual(first["retry_jobs"], ["new.aarch64-darwin"])
-            second = self.advance_daily("second", jobs=1)
-            self.assertEqual(second["held"], 1)
-            self.assertFalse(second["complete"])
-            third = self.advance_daily("third", jobs=1)
-            self.assertEqual(third["retry_jobs"], ["new.x86_64-linux"])
-            fourth = self.advance_daily("fourth", jobs=1)
+        darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"
+        budget = "request_budget_cache.nixos.org"
+        outcomes = [
+            {darwin: "http_503", linux: budget},
+            {darwin: budget, linux: budget},
+            {darwin: "http_503", linux: "http_503"},
+            {linux: "signed_closure"},
+        ]
+        with patch.object(daily_scan, "collect", side_effect=outcomes) as collect_batch:
+            for step in ("first", "second"):
+                summary = self.advance_daily(step)
+                self.assertEqual(summary["pending_jobs"], [darwin, linux])
+                self.assertEqual(summary["retry_jobs"], [darwin])
+                self.assertEqual(summary["held"], 0)
+                self.assertFalse(summary["complete"])
+            third = self.advance_daily("third")
+            self.assertEqual(third["pending_jobs"], [linux])
+            self.assertEqual(third["retry_jobs"], [linux])
+            self.assertEqual(third["held"], 1)
+            self.assertFalse(third["complete"])
+            fourth = self.advance_daily("fourth")
+        self.assertEqual([call.args[1] for call in collect_batch.call_args_list], [[darwin, linux]] * 3 + [[linux]])
         self.assertTrue(fourth["complete"])
-        self.assertEqual(fourth["held"], 2)
+        self.assertEqual(fourth["held"], 1)
 
     def test_recreated_capture_gets_its_own_daily_progress(self):
         generation = daily_scan.capture_generation(self.capture)

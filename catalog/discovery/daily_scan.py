@@ -28,7 +28,7 @@ from tools import native_batches
 
 FORMAT = "mise-pkg-daily-progress-v1"
 STATE_LIMIT = 16 << 20
-RETRYABLE = ("request_budget_", "transport_failure_", "http_5")
+RETRYABLE = ("transport_failure_", "http_5")
 
 
 def document(path, value):
@@ -131,17 +131,21 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
         batch = pending["jobs"][:jobs]
         with redirect_stdout(sys.stderr):
             attempted = collect(capture, batch, narinfos, expected_source=source)
-        retry, previous_retries = [], set(pending["retries"])
+        deferred, retries = [], set(pending["retries"])
         for job, result in attempted.items():
+            if result.startswith("request_budget_"):
+                deferred.append(job)
+                continue
             transient = result.startswith(RETRYABLE) or result in {"http_403", "http_429", "unsuccessful_build"}
-            if job not in previous_retries and transient:
-                retry.append(job)
+            if job not in retries and transient:
+                deferred.append(job)
+                retries.add(job)
             elif result != "signed_closure":
                 state["held"][job] = result
-        remaining = pending["jobs"][len(batch):]
-        if retry or remaining:
+        remaining = deferred + pending["jobs"][len(batch):]
+        if remaining:
             state["pending"] = dict(
-                pending, jobs=retry + remaining, retries=retry + [job for job in remaining if job in previous_retries],
+                pending, jobs=remaining, retries=[job for job in remaining if job in retries],
             )
         else:
             state["after"] = pending["next_cursor"]

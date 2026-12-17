@@ -148,7 +148,8 @@ directory for each run. The scan verifies the checkout's reviewed rows,
 collects one bounded page and checkpoints progress for the release,
 approval digest, scope and capture generation. On interruption, rerun with
 the same workspace and scope to resume the recorded page. The summary
-reports remaining retries and held jobs. A completed sweep makes no further
+reports pending jobs, retries and held jobs. An exhausted request budget keeps
+the job pending without consuming its retry. A completed sweep makes no further
 collection requests. For a whole-release sweep, omit `--shard`.
 
 Repeat `--native` for Apple Silicon with that worker's policy and installer
