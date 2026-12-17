@@ -134,7 +134,14 @@ pub fn nar_from_files<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a [u8], bool)>,
 ) -> io::Result<Vec<u8>> {
     let mut root = BTreeMap::new();
+    // Bound copies before making them. Encoding checks the framing.
+    let mut size = 0usize;
     for (path, contents, executable) in files {
+        size = size
+            .checked_add(path.len())
+            .and_then(|size| size.checked_add(contents.len()))
+            .filter(|size| *size <= super::LargeSource::MAX_NAR)
+            .ok_or_else(|| invalid("source files exceed the archive size limit"))?;
         let parts = components(path.as_bytes())?;
         let (name, parents) = parts
             .split_last()

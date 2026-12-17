@@ -285,9 +285,17 @@ impl SourcePath {
     }
 
     /// A path inside an archive tree, named by a verified store path string.
+    /// Unlike a path literal, any name the store accepts can be spelled,
+    /// such as `hello world.nix`. Parent components are still rejected.
     #[cfg(feature = "verified-sources")]
     pub(crate) fn archive_entry(tree: TreeId, path: &str) -> Result<Self> {
-        if path.len() > MAX_PATH || !(path.is_empty() || valid_name(path)) {
+        let invalid = path.len() > MAX_PATH
+            || path.contains(['\0', '\\', ':'])
+            || (!path.is_empty()
+                && path
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | "..") || part.len() > 255));
+        if invalid {
             return Err(Error::InvalidSourcePath);
         }
         Ok(Self {

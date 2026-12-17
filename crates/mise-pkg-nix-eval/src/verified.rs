@@ -62,8 +62,9 @@ impl FlakeClosure {
     }
 
     /// A version 4 derivation graph document, keyed by `.drv` base names,
-    /// as `nix derivation show --recursive` prints it and `BuildGraph`
-    /// accepts it.
+    /// as `nix derivation show --recursive` prints it. It covers the whole
+    /// closure, including fixed-output and structured-attribute
+    /// derivations that a local build graph may not accept.
     pub fn to_json(&self) -> serde_json::Value {
         let derivations: serde_json::Map<String, serde_json::Value> = self
             .derivations

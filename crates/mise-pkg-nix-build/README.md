@@ -156,12 +156,12 @@ The root and all selected directories together must fit 128 files and 1 MiB of U
 
 ```rust
 let closure = fetched.closure(&root_nar, root_nar_hash, "x86_64-linux", "default")?;
-let json = closure.to_json().to_string(); // the document BuildGraph::from_json takes
+let json = closure.to_json(); // the whole closure, in Nix's v4 format
 ```
 
 `closure` evaluates `packages.<system>.<name>` of the root flake, falling back to `legacyPackages.<system>.<name>` like `nix build`. `root_nar` is the root flake directory as an uncompressed NAR and `root_nar_hash` an independently trusted SHA-256 SRI of it. A `flake.lock` in the root must equal the fetched lock. The evaluator reads each input from its verified NAR (up to 256 MiB, enough for nixpkgs) and calls each flake the way Nix does, with `self`, `inputs`, `follows` edges and source metadata from the lock (`outPath`, `narHash`, `rev`, `shortRev`, `lastModified`, `lastModifiedDate`). Both `nixpkgs.legacyPackages.${system}` and `import nixpkgs { inherit system; }` work.
 
-The result lists every derivation in the closure with its `.drv` path, output paths and version 4 JSON, plus every source store path. It matches `nix derivation show --recursive` from Nix 2.36. Unsupported built-ins and features fail closed. Errors name the file, line and column of the binding being evaluated. The closure is an untrusted description: it grants no permission to run its builders. Evaluation makes no network requests and runs no builders.
+The result lists every derivation in the closure with its `.drv` path, output paths and version 4 JSON, plus every source store path. It matches `nix derivation show --recursive` from Nix 2.36. It is not a build graph as is: `BuildGraph::from_json` takes only the derivations to build locally and rejects fixed-output and structured-attribute derivations. Substitute or fetch those first and bind their outputs as external inputs. Unsupported built-ins and features fail closed. Errors name the file, line and column of the binding being evaluated. The closure is an untrusted description: it grants no permission to run its builders. Evaluation makes no network requests and runs no builders.
 
 An input declared with `flake = false` supplies files without evaluating its `flake.nix`. For example, `builtins.readFile "${inputs.data}/version"` reads the exact text and `import (inputs.data + "/module.nix")` evaluates a module inside that verified tree. Only strings derived from the evaluator's own `outPath` grant access; a matching plain string does not.
 
