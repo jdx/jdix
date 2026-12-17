@@ -10,7 +10,9 @@
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
 mod fetch_tree;
+mod plan;
 pub use fetch_tree::{GitHubTree, SourceOptions};
+pub use plan::{EvaluationStep, plan_installable_at};
 
 use crate::archive::{Limits, on_worker};
 use crate::bundle::{Bundle, TreeId};
@@ -148,7 +150,8 @@ pub struct ClosureDerivation {
 /// nothing here authorizes running a builder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlakeClosure {
-    /// The attribute that was evaluated, such as `packages.x86_64-linux.default`.
+    /// The selected attribute, such as `packages.x86_64-linux.default`,
+    /// or `<drv-path>^<output>` for an intermediate import producer.
     pub attribute: String,
     /// The package's `.drv` store path.
     pub drv_path: String,
@@ -340,6 +343,21 @@ pub fn resolve_installable_at_with_sources(
     installable: Installable<'_>,
     options: SourceOptions<'_>,
 ) -> Result<ResolvedInstallable> {
+    match evaluate_at::<false>(lock, root, root_dir, inputs, system, installable, options)? {
+        EvaluationStep::Resolved(found) => Ok(found),
+        EvaluationStep::NeedsOutput { reason, .. } => Err(reason),
+    }
+}
+
+fn evaluate_at<const PLAN_IMPORTS: bool>(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+    options: SourceOptions<'_>,
+) -> Result<EvaluationStep> {
     let (resolved, _) = root
         .resolve(root_dir)
         .map_err(|_| Error::InvalidSourcePath)?;
@@ -435,26 +453,11 @@ pub fn resolve_installable_at_with_sources(
             system,
             installable,
             &limits,
+            PLAN_IMPORTS,
         )?;
         Ok((result, ignored))
     })?;
-    let closure = FlakeClosure {
-        attribute: found.attribute,
-        drv_path: found.drv_path,
-        output_name: found.output_name,
-        derivations: found
-            .derivations
-            .into_iter()
-            .map(|(path, (outputs, json))| (path, ClosureDerivation { outputs, json }))
-            .collect(),
-        sources: found.sources,
-        generated_sources: found.generated_sources,
-    };
-    Ok(ResolvedInstallable {
-        closure,
-        program: found.program,
-        ignored_nix_config,
-    })
+    Ok(EvaluationStep::from_selection(found, ignored_nix_config))
 }
 
 // Revision metadata for a locked input.

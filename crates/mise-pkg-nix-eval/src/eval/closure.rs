@@ -57,6 +57,11 @@ pub(crate) struct Inputs<'s> {
     pub extras: &'s [crate::verified::GitHubTree<'s>],
 }
 
+pub(crate) enum Selection {
+    Ready(Evaluated),
+    NeedsOutput { producer: Evaluated, reason: Error },
+}
+
 pub(crate) fn evaluate<'a>(
     bundle: &'a Bundle<'a>,
     expr: &crate::parse::Expr,
@@ -64,7 +69,8 @@ pub(crate) fn evaluate<'a>(
     system: &str,
     installable: Installable<'_>,
     limits: &crate::archive::Limits,
-) -> Result<Evaluated> {
+    plan_imports: bool,
+) -> Result<Selection> {
     let (mut eval, _) =
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
@@ -80,8 +86,25 @@ pub(crate) fn evaluate<'a>(
         )?;
     }
     match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
-        Ok(found) => Ok(found),
-        Err(error) => Err(eval.located(error)),
+        Ok(found) => Ok(Selection::Ready(found)),
+        Err(error) => {
+            let reason = eval.located(error);
+            let Error::UnrealizedOutput { drv_path, output } = reason.root() else {
+                return Err(reason);
+            };
+            if !plan_imports {
+                return Err(reason);
+            }
+            // Keep only the demanded producer and its reachable inputs. A
+            // dependency forced earlier need not belong to this closure.
+            let producer = eval.closure(
+                format!("{drv_path}^{output}"),
+                drv_path.clone(),
+                Some(output.clone()),
+                None,
+            )?;
+            Ok(Selection::NeedsOutput { producer, reason })
+        }
     }
 }
 

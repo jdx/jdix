@@ -1,0 +1,78 @@
+//! Demand-driven planning. Both variants describe logical paths only.
+use super::{
+    ClosureDerivation, FlakeClosure, Installable, ResolvedInstallable, SourceOptions, evaluate_at,
+};
+use crate::eval::closure::{Evaluated, Selection};
+use crate::{Error, Result};
+use mise_pkg_store::source::LargeSource;
+use std::collections::BTreeMap;
+
+/// The first action needed when evaluating a locked flake. Neither
+/// variant authorizes a build, substitution or access to the host store.
+#[derive(Debug, PartialEq)]
+pub enum EvaluationStep {
+    /// The selected installable evaluated without needing an intermediate output.
+    Resolved(ResolvedInstallable),
+    /// Evaluation stopped at a read of a derivation output. This is not
+    /// the requested installable, even when both use the same derivation.
+    NeedsOutput {
+        /// The producer graph. Its `output_name` identifies the demanded output.
+        producer: FlakeClosure,
+        /// The original [Error::UnrealizedOutput] with any source location.
+        reason: Error,
+        /// Untrusted settings, as in [ResolvedInstallable::ignored_nix_config].
+        ignored_nix_config: Vec<&'static str>,
+    },
+}
+
+/// Like [super::resolve_installable_at_with_sources], but return the build
+/// graph for the first derivation output the evaluator needs to read. The
+/// caller must authenticate the root, lock and supplied sources as for that
+/// function. No outputs are read, built or fetched. Other errors propagate.
+pub fn plan_installable_at(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+    options: SourceOptions<'_>,
+) -> Result<EvaluationStep> {
+    evaluate_at::<true>(lock, root, root_dir, inputs, system, installable, options)
+}
+
+impl EvaluationStep {
+    pub(super) fn from_selection(found: Selection, ignored_nix_config: Vec<&'static str>) -> Self {
+        match found {
+            Selection::Ready(found) => {
+                let (closure, program) = unpack(found);
+                Self::Resolved(ResolvedInstallable {
+                    closure,
+                    program,
+                    ignored_nix_config,
+                })
+            }
+            Selection::NeedsOutput { producer, reason } => Self::NeedsOutput {
+                producer: unpack(producer).0,
+                reason,
+                ignored_nix_config,
+            },
+        }
+    }
+}
+
+fn unpack(found: Evaluated) -> (FlakeClosure, Option<String>) {
+    let closure = FlakeClosure {
+        attribute: found.attribute,
+        drv_path: found.drv_path,
+        output_name: found.output_name,
+        derivations: found
+            .derivations
+            .into_iter()
+            .map(|(path, (outputs, json))| (path, ClosureDerivation { outputs, json }))
+            .collect(),
+        sources: found.sources,
+        generated_sources: found.generated_sources,
+    };
+    (closure, found.program)
+}
