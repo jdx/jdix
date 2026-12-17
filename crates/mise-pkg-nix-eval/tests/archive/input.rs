@@ -124,3 +124,39 @@ fn issued_root_strings_reach_paths_inside_the_verified_root_like_nix() {
         assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");
     }
 }
+
+#[test]
+fn rebuilt_archive_root_matches_the_source_without_granting_access() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    // dirOf three times gives /., the base used by lib.path.append.
+    let bindings = r#"let
+        root = dirOf (dirOf (dirOf ./.));
+        p = root + ("/." + toString ./.);
+        in "#;
+    let eval = |body: &str| Nix2_36.evaluate_archive(&format!("{bindings}{body}"), &source);
+    assert_eq!(
+        eval(
+            r#"p == ./. && ./. == p && p != ./sub && p == root + toString ./.
+            && builtins.isPath p && toString p == toString ./.
+            && dirOf p == dirOf ./. && !(builtins.hasContext (toString p))"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    for expr in [
+        "import p",
+        "builtins.readDir p",
+        "builtins.readFile p",
+        "builtins.pathExists p",
+        "builtins.path { path = p; }",
+        r#""${p}""#,
+        r#"import (p + "/sub")"#,
+        r#"toString (root + "/etc")"#,
+        r#"toString (root + "/nix/store/unverified")"#,
+        r#"toString (root + (toString ./. + "/sub"))"#,
+        r#"toString (root + (toString ./. + "/../"))"#,
+        r#"toString (root + "${./.}")"#,
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
+}

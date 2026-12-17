@@ -376,6 +376,9 @@ impl CompatibilityTarget {
     /// `./dir/${name}` and `/${base}/${name}` can extend a verified path
     /// with plain strings. An absolute literal or string cannot supply a base,
     /// even if it spells a store path. Unused interpolations still parse.
+    /// Adding an exact verified archive name to the lexical filesystem root,
+    /// optionally with a leading `/.`, reconstructs a path for comparison only.
+    /// It grants no authority to import, read or copy archive entries.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete
     /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when
