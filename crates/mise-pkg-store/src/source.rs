@@ -17,6 +17,8 @@ mod directory;
 pub use directory::{nar_from_directory, nar_from_directory_with_empty_dirs};
 mod large;
 mod tarball;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use large::DirectorySnapshot;
 pub use large::LargeSource;
 pub use tarball::{TarballLimits, TarballNar, nar_from_files, nar_from_tarball};
 
@@ -105,6 +107,11 @@ impl<'a> VerifiedSource<'a> {
         if nar_hash.strip_prefix("sha256-") != Some(&actual) {
             return Err(invalid("source NAR SHA-256 mismatch"));
         }
+        Self::index(nar, digest.into(), link_bytes)
+    }
+
+    // Only after checking the size and computing the digest over these exact bytes.
+    fn index(nar: &'a [u8], digest: [u8; 32], link_bytes: usize) -> io::Result<Self> {
         let index = nar::decode(nar, |root| match root {
             Root::Directory => Ok(Index {
                 entries: BTreeMap::new(),
@@ -115,8 +122,8 @@ impl<'a> VerifiedSource<'a> {
             Root::File => Err(invalid("expected a source directory")),
         })?;
         Ok(Self {
-            nar_hash: format!("sha256-{actual}"),
-            digest: digest.into(),
+            nar_hash: format!("sha256-{}", BASE64_STANDARD.encode(digest)),
+            digest,
             nar_size: nar.len(),
             entries: index.entries,
         })

@@ -1,7 +1,7 @@
 //! Bind the local root and its lock to one immutable, in-memory snapshot.
 use crate::{BuildError, FetchedSources, Installable, ResolvedInstallable};
 use mise_pkg_nix_eval::verified::{FlakeClosure, LocalGitRevision};
-use mise_pkg_store::source::{LargeSource, nar_from_directory_with_empty_dirs, nar_hash};
+use mise_pkg_store::source::{DirectorySnapshot, LargeSource};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
@@ -12,8 +12,7 @@ const EMPTY_LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs"
 /// A local path flake. The snapshot owns the contents of selected files,
 /// including the lock. It does not grant network or build permissions.
 pub struct LocalFlake {
-    nar: Vec<u8>,
-    hash: String,
+    snapshot: DirectorySnapshot,
     lock: String,
     flake_dir: String,
     git: Option<LocalGitRevision>,
@@ -53,9 +52,8 @@ impl LocalFlake {
         include: impl FnMut(&Path) -> bool,
         gitlinks: &BTreeSet<PathBuf>,
     ) -> Result<Self, BuildError> {
-        let nar = nar_from_directory_with_empty_dirs(root, include, gitlinks)?;
-        let hash = nar_hash(&nar);
-        let source = LargeSource::verify(&nar, &hash)?;
+        let snapshot = DirectorySnapshot::capture(root, include, gitlinks)?;
+        let source = snapshot.index()?;
         let (resolved, _) = source.resolve(flake_dir)?;
         if resolved != flake_dir {
             return Err(BuildError::Invalid(
@@ -87,8 +85,7 @@ impl LocalFlake {
         }
         .to_owned();
         Ok(Self {
-            nar,
-            hash,
+            snapshot,
             lock,
             flake_dir: flake_dir.to_owned(),
             git: None,
@@ -128,12 +125,18 @@ impl LocalFlake {
 
     /// SHA-256 SRI of the root. Compare with any saved pin before fetching.
     pub fn nar_hash(&self) -> &str {
-        &self.hash
+        self.snapshot.nar_hash()
     }
 
     /// Exact bytes for replay or source materialization.
     pub fn nar(&self) -> &[u8] {
-        &self.nar
+        self.snapshot.nar()
+    }
+
+    /// Read the same snapshot to compare Git trees without reading worktree
+    /// files or computing the NAR digest a second time.
+    pub fn source(&self) -> io::Result<LargeSource<'_>> {
+        self.snapshot.index()
     }
 
     /// Resolve the snapshot's own lock. The caller must authorize the root
@@ -204,8 +207,7 @@ impl LocalFlake {
             ));
         }
         inputs.resolve_installable_at(
-            &self.nar,
-            &self.hash,
+            &self.source()?,
             &self.flake_dir,
             system,
             installable,
