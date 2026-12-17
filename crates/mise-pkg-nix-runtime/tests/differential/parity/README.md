@@ -65,8 +65,7 @@ input.
 
 `fixture/flake.nix` declares `inputs.nixpkgs.url = "github:NixOS/nixpkgs/<rev>"`
 and uses `pkgs = nixpkgs.legacyPackages.${system}`. That is the most common
-idiom in real flakes, and it is what the native evaluator would have to
-handle in production. It defines two packages:
+idiom in real flakes. The fixture defines two packages:
 
 - `default` is a `pkgs.stdenv.mkDerivation` with `pname`, `version`, custom
   `buildPhase` and `installPhase`, and `dontConfigure`. Its `src` is
@@ -138,47 +137,43 @@ such as a builder path or a script. It lists such inputs under
 Reconstructing the environment relies on the evaluator's own coercion rules.
 It covers plain and structured attributes, but not `passAsFile` contents.
 
-## Current result (2026-12-17, main at 7778877)
+## Current result (2026-12-17)
+
+The archive evaluator matches the official root derivation and output paths
+for both packages with the original nixpkgs overlay lookup. The substituted
+run is a control. Closure sizes below come from official Nix.
 
 | Package | Official Nix | `locked-graph` | `archive` | `archive-substituted` |
 |---|---|---|---|---|
-| `default` | `gfif54n1…-hello-parity-1.drv` → `61jcw0gs…-hello-parity-1`, 620 derivations, 2.8 s | rejected: source NAR exceeds size limit | rejected: `search paths` | **match**, 0.24 s |
-| `script` | `qsf1lf6r…-hello-parity-script.drv` → `fzcy6pqg…-hello-parity-script`, 579 derivations, 2.7 s | rejected: source NAR exceeds size limit | rejected: `search paths` | **match**, 0.22 s |
+| `default` | `gfif54n1…-hello-parity-1.drv` → `61jcw0gs…-hello-parity-1`, 620 derivations | source NAR exceeds size limit | **match** | **match** |
+| `script` | `qsf1lf6r…-hello-parity-script.drv` → `fzcy6pqg…-hello-parity-script`, 579 derivations | source NAR exceeds size limit | **match** | **match** |
 
-Probes:
+All six native probes produce their expected values.
 
-| Probe | Official Nix (pure) | Native |
-|---|---|---|
-| `import ./. { system; config = {}; overlays = []; }` hello `.drvPath` | `.drv` path | ok |
-| nixpkgs `flake.nix` `lib.trivial.release` | `"26.11"` | ok |
-| `import ./pkgs/top-level/impure-overlays.nix` | `[ ]` | `search paths`, raised by the lexer at `<nixpkgs-overlays>` (16:32). The same file uses `builtins.tryEval` at 10:13, which is unsupported. |
-| `builtins.pathExists "/.config/nixpkgs/overlays.nix"` | `false` | `expected an archive path` |
-| `import { outPath = "${./.}"; } { … }` (the `import nixpkgs { … }` idiom) | imports `default.nix` | `import requires a relative path value` |
-| nixpkgs `flake.nix` `legacyPackages.x86_64-linux.hello.name` | `"hello-2.12.3"` | `search paths` |
+| Probe | Native result |
+|---|---|
+| `import ./. { … }` hello `.drvPath` | `cndmmlpr…-hello-2.12.3.drv` |
+| nixpkgs `flake.nix` `lib.trivial.release` | `"26.11"` |
+| `import ./pkgs/top-level/impure-overlays.nix` | `[ ]` |
+| `builtins.pathExists "/.config/nixpkgs/overlays.nix"` | `false` |
+| `(import { outPath = "${./.}"; } { … }).hello.name` | `"hello-2.12.3"` |
+| nixpkgs `flake.nix` `legacyPackages.x86_64-linux.hello.name` | `"hello-2.12.3"` |
 
-In this order, the gaps block evaluating the fixture as written:
+The scan still flags `<nixpkgs-overlays>` in `impure-overlays.nix`. In pure
+evaluation the lookup fails inside `builtins.tryEval`, and nixpkgs falls
+back to an empty list. Check the probe's `native` value when interpreting
+these static warnings.
 
-1. **The nixpkgs flake's `legacyPackages` under pure evaluation.**
-   `pkgs/top-level/impure-overlays.nix` needs three things. First, a lookup
-   path `<nixpkgs-overlays>` that lexes and then fails catchably, since pure
-   mode has no `NIX_PATH`. Second, `builtins.tryEval` to catch it. Third,
-   `builtins.pathExists` on absolute strings outside the archive returning
-   `false` (`HOME` is empty, so the file probes `/.config/nixpkgs/…`). This is
-   the only thing between the native evaluator and a match on both packages.
-   Any flake that uses `nixpkgs.legacyPackages` hits it.
-2. **`import` of a flake input.** `import nixpkgs { … }` coerces the input
-   set through `outPath`. The native evaluator only accepts relative path
-   values. This is the second most common idiom.
-3. **The locked-graph planner cannot take nixpkgs.** `VerifiedSource` caps
-   NARs at 64 MiB (nixpkgs is 210 MiB, about 95,000 entries). The graph
-   budget allows 128 files and 1 MiB of text across all selected trees. In
-   graph mode `derivation` returns an opaque recipe with only name, system,
-   builder and args, with no `drvPath` or `outPath`. Today only the archive
-   evaluator computes store identities. Joining the two means a graph
-   planner that reads nixpkgs from a `LargeSource` with the `Nixpkgs`
-   profile, and exposes derivation metadata.
-4. **Errors without positions.** Native errors name no file or line, and
-   unsupported built-ins don't name the built-in (`Unsupported("built-in")`).
-   The probe works around this with targeted scans, but evaluator errors
-   that carry the file, the offset and the built-in name would make failures
-   on real flakes much quicker to diagnose.
+The `import nixpkgs { … }` probe exercises a set whose `outPath` comes from
+the verified archive root. A matching string or a context constructed with
+`builtins.appendContext` cannot grant access to a source.
+
+## Remaining limits
+
+The locked-graph planner rejects this 210 MiB snapshot at the 64 MiB
+`VerifiedSource` limit. The archive strategy uses a separate `LargeSource`
+with the `Nixpkgs` profile. Its success does not imply that a locked flake
+can load nixpkgs through the graph planner.
+
+Native errors still lack file and line information. The scan can help narrow
+down a failure when several built-ins occur in the same expression.

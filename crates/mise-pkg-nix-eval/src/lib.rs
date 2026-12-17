@@ -303,9 +303,12 @@ impl CompatibilityTarget {
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"`.
-    /// Only archive path values grant access to `import`, `builtins.readFile`,
-    /// `builtins.readDir` and `builtins.pathExists`. Strings and sets are
-    /// rejected, except that `pathExists` returns false for a plain absolute
+    /// `import` accepts archive paths and flake input sets whose `outPath`
+    /// is the verified archive root (`./.` or its interpolation `"${./.}"`).
+    /// Sets with custom `__toString` hooks are unsupported. Plain strings and
+    /// reconstructed contexts cannot authorize imports.
+    /// `builtins.readFile`, `builtins.readDir` and `builtins.pathExists` require
+    /// archive paths, except that `pathExists` returns false for a plain absolute
     /// string outside the store, as pure evaluation does, without checking
     /// the host. Strings for the store, its parents or the archive fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
