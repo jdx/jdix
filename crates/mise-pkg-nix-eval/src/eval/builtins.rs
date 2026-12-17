@@ -94,6 +94,7 @@ pub(super) enum Primitive {
     Partition(Option<Id>),
     GroupBy(Option<Id>),
     Filter(Option<Id>),
+    Sort(Option<Id>),
     ConcatLists,
     ConcatStringsSep(Option<Id>),
     AttrNames,
@@ -306,6 +307,8 @@ impl<'a> Eval<'a> {
             Primitive::GroupBy(Some(key)) => self.group_by(key, arg, depth),
             Primitive::Filter(None) => Ok(Head::Primitive(Primitive::Filter(Some(arg)))),
             Primitive::Filter(Some(predicate)) => self.filter(predicate, arg, depth),
+            Primitive::Sort(None) => Ok(Head::Primitive(Primitive::Sort(Some(arg)))),
+            Primitive::Sort(Some(compare)) => self.sort(compare, arg, depth),
             Primitive::ConcatLists => self.concat_lists(arg, depth),
             Primitive::ConcatStringsSep(None) => {
                 Ok(Head::Primitive(Primitive::ConcatStringsSep(Some(arg))))

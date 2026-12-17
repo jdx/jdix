@@ -98,6 +98,8 @@
 //! and `removeAttrs`. `genList` delays each application to a zero-based index.
 //! `foldl'` applies a curried function from left to right, forcing each step's
 //! result only to its outer value. The initial value and items stay lazy.
+//! `sort` is stable. Nonempty lists demand a comparator and force the outer
+//! value of each item before comparing any pair.
 //! `any` and `all` stop at the first decisive result. `partition` visits
 //! each item before applying the predicate, collecting matches under
 //! `right` and the remaining items under `wrong`. `groupBy` groups items
