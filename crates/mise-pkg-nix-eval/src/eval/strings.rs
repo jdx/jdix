@@ -262,7 +262,7 @@ impl<'a> Eval<'a> {
                     self.identities
                         .copied_subpaths
                         .entry(copied.clone())
-                        .or_insert(literal);
+                        .or_insert_with(|| Rc::clone(&literal));
                 }
                 output.text.push_str(&copied);
                 let deps = output.context.entry(copied.into()).or_default();
