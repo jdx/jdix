@@ -28,6 +28,15 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn resume(source: &'a str, position: Position) -> Self {
+        Self {
+            source: source.as_bytes(),
+            offset: 0,
+            position,
+        }
+    }
+
     pub(super) fn at(&mut self, offset: usize) -> Position {
         for index in self.offset..offset {
             match self.source[index] {

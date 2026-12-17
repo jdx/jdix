@@ -1,10 +1,11 @@
 //! Bind the local root and its lock to one immutable, in-memory snapshot.
 use crate::{BuildError, FetchedSources, Installable, ResolvedInstallable};
 use mise_pkg_nix_eval::verified::{FlakeClosure, LocalGitRevision};
-use mise_pkg_store::source::{LargeSource, nar_from_directory, nar_hash};
+use mise_pkg_store::source::{LargeSource, nar_from_directory_with_empty_dirs, nar_hash};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const EMPTY_LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#;
 
@@ -19,8 +20,8 @@ pub struct LocalFlake {
 }
 
 impl LocalFlake {
-    /// Snapshot a trusted local source. See [nar_from_directory] for path
-    /// selection. An input-free flake can omit its lock, in which case no
+    /// Snapshot a trusted local source. See [mise_pkg_store::source::nar_from_directory]
+    /// for path selection. An input-free flake can omit its lock, in which case no
     /// synthetic file is added to the source tree. A present lock must be
     /// readable inside that tree. No host paths are read during evaluation.
     pub fn snapshot(root: &Path, include: impl FnMut(&Path) -> bool) -> Result<Self, BuildError> {
@@ -37,7 +38,22 @@ impl LocalFlake {
         flake_dir: &str,
         include: impl FnMut(&Path) -> bool,
     ) -> Result<Self, BuildError> {
-        let nar = nar_from_directory(root, include)?;
+        Self::snapshot_at_with_gitlinks(root, flake_dir, include, &BTreeSet::new())
+    }
+
+    /// Like [Self::snapshot_at] for a Git worktree with submodule fetching
+    /// disabled. Supply Git index paths with mode 160000 relative to `root`.
+    /// Select the gitlinks and their parents with `include`. A selected,
+    /// present gitlink becomes an empty directory, even when replaced by
+    /// a file or symlink. Missing gitlinks are omitted. The caller determines
+    /// the revision and dirty state separately.
+    pub fn snapshot_at_with_gitlinks(
+        root: &Path,
+        flake_dir: &str,
+        include: impl FnMut(&Path) -> bool,
+        gitlinks: &BTreeSet<PathBuf>,
+    ) -> Result<Self, BuildError> {
+        let nar = nar_from_directory_with_empty_dirs(root, include, gitlinks)?;
         let hash = nar_hash(&nar);
         let source = LargeSource::verify(&nar, &hash)?;
         let (resolved, _) = source.resolve(flake_dir)?;

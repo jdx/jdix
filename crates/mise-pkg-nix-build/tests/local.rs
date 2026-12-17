@@ -292,3 +292,52 @@ fn local_git_metadata_requires_a_full_revision() {
         assert!(snapshot.with_dirty_git_revision(rev, 1).is_err());
     }
 }
+
+#[test]
+fn gitlinks_obey_root_relative_selection_for_nested_flakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("app")).unwrap();
+    fs::write(
+        root.join("app/flake.nix"),
+        include_bytes!("fixtures/native/flake.nix"),
+    )
+    .unwrap();
+    fs::write(root.join("app/module"), "ordinary file").unwrap();
+    let gitlinks = ["module".into(), "missing/child".into()].into();
+    let snapshot = |include_module| {
+        LocalFlake::snapshot_at_with_gitlinks(
+            root,
+            "app",
+            |path| include_module || path != Path::new("module"),
+            &gitlinks,
+        )
+        .unwrap()
+    };
+    let missing = LocalFlake::snapshot_at(root, "app", |_| true).unwrap();
+    assert_eq!(snapshot(true).nar(), missing.nar());
+    fs::create_dir(root.join("module")).unwrap();
+    let expected = LocalFlake::snapshot_at(root, "app", |_| true).unwrap();
+    fs::remove_dir(root.join("module")).unwrap();
+    fs::write(root.join("module"), "replacement").unwrap();
+    assert_ne!(
+        LocalFlake::snapshot_at(root, "app", |_| true)
+            .unwrap()
+            .nar(),
+        expected.nar()
+    );
+    assert_eq!(snapshot(false).nar(), missing.nar());
+    assert_eq!(snapshot(true).nar(), expected.nar());
+    fs::remove_file(root.join("module")).unwrap();
+    symlink("app", root.join("module")).unwrap();
+    let selected = snapshot(true);
+    assert_eq!(selected.nar(), expected.nar());
+    assert!(LocalFlake::snapshot_at_with_gitlinks(root, "module", |_| true, &gitlinks).is_err());
+    selected
+        .closure(
+            &selected.fetch(no_network).unwrap(),
+            "x86_64-linux",
+            "default",
+        )
+        .unwrap();
+}

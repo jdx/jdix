@@ -25,7 +25,10 @@ impl<'a> Eval<'a> {
                         name = Some(text);
                     }
                 }
-                "path" => literal = Some(self.source_argument(*id, depth)?),
+                "path" => {
+                    let filtered = self.lookup(&args, "filter")?.is_some();
+                    literal = Some(self.source_argument(*id, depth, filtered)?);
+                }
                 "filter" => filter = Some(self.source_filter(*id, depth)?),
                 "recursive" => match self.force(*id, depth)? {
                     Head::Bool(true) => {}
@@ -47,14 +50,38 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         // Nix coerces the second argument before forcing the predicate.
-        let literal = self.source_argument(path, depth)?;
+        let literal = self.source_argument(path, depth, true)?;
         let filter = self.source_filter(filter, depth)?;
         self.copy_archive_path(&literal, None, Some(filter), depth)
     }
 
-    fn source_argument(&mut self, id: Id, depth: usize) -> Result<Rc<SourcePath>> {
+    fn source_argument(&mut self, id: Id, depth: usize, filtered: bool) -> Result<Rc<SourcePath>> {
         match self.force(id, depth)? {
             Head::Path(path) => Ok(path),
+            // LLVM patch lists in nixpkgs use toString and interpolation.
+            // Permit only hashing an exact file in a verified closure.
+            // Neither filtering API may use plain strings to walk a tree.
+            Head::String(text) if !filtered && self.identities.records.is_some() => {
+                self.charge(128 + text.len())?;
+                let (tree, path) = self
+                    .archive_tree_of(&text)
+                    .ok_or(Error::InvalidSourcePath)?;
+                let literal = SourcePath::archive_entry(tree, path)?;
+                let (source, _) = self.archive(tree)?;
+                let (resolved, entry) = source
+                    .resolve_metered(path, false, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })
+                    .map_err(|err| match err.kind() {
+                        ErrorKind::QuotaExceeded => Error::Limit,
+                        _ => Error::InvalidSourcePath,
+                    })?;
+                if resolved != path || !matches!(entry, Entry::Regular { .. }) {
+                    return Err(Error::InvalidSourcePath);
+                }
+                Ok(literal.into())
+            }
             value => self
                 .archive_string_path(value, depth)?
                 .ok_or(Error::Type("verified archive path")),
@@ -151,11 +178,7 @@ impl<'a> Eval<'a> {
         self.charge(384 + root.len() + 2 * child.len())?;
         let child = std::str::from_utf8(child)
             .map_err(|_| Error::Unsupported("non-UTF-8 path filter entry"))?;
-        let kind = match entry {
-            Entry::Directory => "directory",
-            Entry::Regular { .. } => "regular",
-            Entry::Symlink { .. } => "symlink",
-        };
+        let kind = super::directory::entry_kind(entry);
         let path = self.push(Thunk::Done(Head::String(format!("{root}/{child}").into())));
         let kind = self.push(Thunk::Done(Head::String(kind.into())));
         let step = self.apply(filter.clone(), path, depth + 1)?;

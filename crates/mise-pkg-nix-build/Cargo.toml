@@ -22,6 +22,8 @@ thiserror = "2"
 mise-pkg-relocate = { version = "=0.0.2", path = "../mise-pkg-relocate" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+command-fds = "0.3"
+rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 
 [dev-dependencies]

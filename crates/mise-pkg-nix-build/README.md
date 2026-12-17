@@ -9,6 +9,14 @@ There are two build modes:
 
 Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. `BuildGraph` realizes [fixed-output derivations](#fixed-output-derivations) natively, without running their builders. Otherwise both modes reject dynamic inputs, fixed-output or content-addressed builds, multiple outputs, the reference constraints of ordinary derivations such as `allowedReferences`, and custom sandbox policies. Store-path builds support structured attributes (`__structuredAttrs`), including their `outputChecks`. Pre-relocated builds reject them. Store-path builds are Linux only: on macOS, `StorePlan::from_runtime` and `BuildGraph::from_json` return `BuildError::Unsupported`, so use `RelocatedBuildGraph` there. There is no seccomp filter yet.
 
+## Stream an explicit development command on Linux
+
+After staging verified inputs with `dev_shell_inputs` and creating a `DevShellPlan`, use `plan.status_trusted(&["cc", "--version"])` to inherit standard input, output and error. The command gets a private `/build` and no checkout. The existing `run_trusted` captures output with null stdin.
+
+To read a trusted project, pass its absolute root and a relative working directory to `plan.status_trusted_in(&["jq", ".version", "package.json"], checkout, Path::new("frontend"))`. This runs in `/workspace/frontend` after stdenv setup. Use `Path::new(".")` for the checkout root. The entire checkout is available read-only, including untracked files and Git metadata. Only expose a tree whose contents and sockets you trust the command and setup to access. Keep the tree stable throughout execution.
+
+Checkout access requires Linux `openat2` and Bubblewrap `--ro-bind-fd`. Symlink traversal and parent components in the supplied paths are rejected. Neither streaming method allocates a terminal or automatically evaluates the flake's `shellHook`. Check the returned status for sandbox, setup and command failures.
+
 ## Build with original store paths on Linux
 
 Describe the inputs with `StoreInputs`:
@@ -325,6 +333,20 @@ if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
 ```
 
 `SubstitutionReceipt` supports Serde for storage between runs. Keep raw narinfos private, bound the serialized input size and supply the trusted selection and signing key independently. Replay verifies the signatures and rehashes the original trees before relocating again. Missing or damaged data stops the install. A receipt does not keep objects alive for garbage collection or cache the flake inputs needed to repeat evaluation.
+
+### Replay a development shell on Linux
+
+For a shell selected with `Installable::DevShell`, record its inputs once. Later, supply the same authenticated snapshot, evaluated closure and trusted cache client.
+
+```rust,ignore
+let (plan, receipt) = root.dev_shell_recorded(&closure, &client, &store, fetch)?;
+let bytes = serde_json::to_vec(&receipt)?;
+// In a later process, after limiting the size of the private receipt file
+let saved: DevShellReceipt = serde_json::from_slice(&bytes)?;
+let plan = saved.replay(&root, &closure, &client, &store)?;
+```
+
+Replay checks the selected `.drv`, verifies cache signatures and rehashes installed inputs offline. The snapshot and evaluator provide the local source archives, including filtered paths. Keep objects immutable and protected from collection while using the plan. Neither operation runs setup or evaluates `shellHook`.
 
 ## Build a self-contained locked flake on Linux or macOS
 

@@ -99,6 +99,22 @@ impl<'a> Eval<'a> {
                 self.raw_path(tree, &suffix)?
             }
             #[cfg(feature = "verified-sources")]
+            (Arithmetic::Add, Head::ArchiveAncestor("/"), Head::String(suffix)) => {
+                // lib.fileset rebuilds a common base from the filesystem root
+                // and a plain subpath. Keep only the logical name, never the
+                // tree ID that would authorize reads or imports.
+                self.charge(128 + suffix.len())?;
+                let name = suffix.strip_prefix("/.").unwrap_or(&suffix);
+                let Some((tree, "")) = self.archive_tree_of(name) else {
+                    return Err(Error::InvalidSourcePath);
+                };
+                let (_, root) = self.archive(tree)?;
+                if root != name {
+                    return Err(Error::InvalidSourcePath);
+                }
+                Head::ArchiveAncestor(root)
+            }
+            #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.archive_mode() => {
                 if suffix.is_empty() {
                     Head::Path(base)

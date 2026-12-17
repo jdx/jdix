@@ -1,4 +1,8 @@
+#[cfg(feature = "verified-sources")]
+pub(crate) mod large;
 mod lexer;
+mod validate;
+pub(crate) use validate::validate;
 mod position;
 pub(crate) use position::Position;
 mod strings;
@@ -80,6 +84,8 @@ pub(crate) enum Expr {
         recursive: bool,
         fields: Box<Bindings>,
     },
+    #[cfg(feature = "verified-sources")]
+    Compact(Box<large::Part>),
     Select {
         set: Box<Expr>,
         path: Vec<Name>,
@@ -111,14 +117,19 @@ pub(crate) const MAX_TOKENS: usize = 131_072;
 pub(crate) struct IdentifierOrder(RefCell<HashMap<String, usize>>);
 
 impl IdentifierOrder {
-    fn record(&self, tokens: &[Token<'_>]) {
+    fn record(&self, tokens: &[Token<'_>], max_new: usize) -> Result<()> {
         let mut order = self.0.borrow_mut();
+        let initial = order.len();
         for token in tokens {
             if identifier(token.text) {
                 let next = order.len();
                 order.entry(token.text.to_owned()).or_insert(next);
+                if order.len() - initial > max_new {
+                    return Err(Error::Limit);
+                }
             }
         }
+        Ok(())
     }
 
     pub(crate) fn rank(&self, name: &str) -> usize {
@@ -127,6 +138,8 @@ impl IdentifierOrder {
 }
 
 pub(crate) struct ParseState {
+    #[cfg(feature = "verified-sources")]
+    pub(crate) large_set: bool,
     archive: bool,
     module_bytes: usize,
     remaining: Cell<usize>,
@@ -146,6 +159,8 @@ impl ParseState {
 
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "verified-sources")]
+            large_set: false,
             archive: false,
             module_bytes: MAX_SOURCE,
             remaining: Cell::new(MAX_TOKENS),
@@ -175,6 +190,12 @@ pub(crate) fn parse_module(
         MAX_SOURCE
     };
     if source.len() > limit {
+        #[cfg(feature = "verified-sources")]
+        if state.large_set
+            && let (Some(origin), Some(file)) = (origin, file)
+        {
+            return large::parse(source, origin, file, &state.order);
+        }
         return Err(Error::Limit);
     }
     let tokens = tokenize(source, origin.is_some(), state)?;
@@ -185,8 +206,9 @@ pub(crate) fn parse_module(
     // Set equality can be reached through a dynamically selected
     // lessThan even without an operator in the source. Record identifier
     // order across all demanded files, never in source map order.
-    state.order.record(&tokens);
+    state.order.record(&tokens, tokens.len())?;
     let mut parser = Parser {
+        stop: 0,
         tokens: &tokens,
         cursor: file
             .filter(|_| state.archive)
@@ -199,6 +221,9 @@ pub(crate) fn parse_module(
 }
 
 struct Parser<'a> {
+    // Large-set headers and fields each have a token window. Ordinary
+    // parsing keeps zero tokens in reserve.
+    stop: usize,
     cursor: Option<position::Cursor<'a>>,
     origin: Option<Rc<Origin>>,
     tokens: &'a [Token<'a>],
@@ -212,7 +237,11 @@ impl<'a> Parser<'a> {
     }
 
     fn peek(&self, n: usize) -> &'a str {
-        self.tokens.get(n).map_or("", |token| token.text)
+        if n < self.tokens.len().saturating_sub(self.stop) {
+            self.tokens[n].text
+        } else {
+            ""
+        }
     }
 
     fn take(&mut self) -> &'a str {
@@ -231,6 +260,9 @@ impl<'a> Parser<'a> {
     }
 
     fn syntax(&self, expected: &'static str) -> Error {
+        if self.tokens.len() <= self.stop {
+            return Error::Limit;
+        }
         Error::Syntax {
             offset: self.tokens[0].offset,
             expected,
@@ -279,13 +311,17 @@ impl<'a> Parser<'a> {
             let no = self.expression(depth + 1)?;
             return Ok(Expr::If(Box::new(test), Box::new(yes), Box::new(no)));
         }
+        if let Some(param) = self.parameter(depth)? {
+            return Ok(Expr::Lambda(param, Box::new(self.expression(depth + 1)?)));
+        }
+        self.chain(depth, "->", Self::disjunction, Expr::Imply)
+    }
+
+    fn parameter(&mut self, depth: usize) -> Result<Option<Param>> {
         if identifier(self.peek(0)) && self.peek(1) == ":" {
             let name = self.take().to_owned();
             self.take();
-            return Ok(Expr::Lambda(
-                Param::Name(name),
-                Box::new(self.expression(depth + 1)?),
-            ));
+            return Ok(Some(Param::Name(name)));
         }
         // Distinguish a field pattern from a set before consuming its opening brace.
         let prefix = identifier(self.peek(0)) && self.peek(1) == "@";
@@ -295,10 +331,9 @@ impl<'a> Parser<'a> {
                     || (self.peek(1) == "}" && matches!(self.peek(2), ":" | "@"))
                     || (identifier(self.peek(1)) && matches!(self.peek(2), "," | "}" | "?"))))
         {
-            let pattern = self.pattern(depth, prefix)?;
-            return Ok(Expr::Lambda(pattern, Box::new(self.expression(depth + 1)?)));
+            return self.pattern(depth, prefix).map(Some);
         }
-        self.chain(depth, "->", Self::disjunction, Expr::Imply)
+        Ok(None)
     }
 
     // Keep infix runs flat so a long chain cannot exhaust the call stack
