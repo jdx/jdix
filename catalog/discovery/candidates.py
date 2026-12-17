@@ -17,26 +17,41 @@ def approved_rows(path, expected):
     require(digest(raw) == expected, "approved rows digest mismatch")
     rows = decode(raw)
     require(isinstance(rows, list), "approved rows must be an array")
-    grouped, keys = defaultdict(list), set()
+    grouped, keys, tool_names = defaultdict(list), set(), set()
     for row in rows:
         validate_shape(row)
         pair = row["tool"], row["system"]
         key = (*pair, row["attr"], row["version"], row["output"])
         require(key not in keys, "duplicate approved resolution")
         keys.add(key)
-        grouped[pair].append(row)
-    return grouped
+        tool_names.add(row["tool"])
+        flake = row["flake"]
+        require(
+            set(flake) == NIXPKGS.keys() | {"rev"} and all(isinstance(value, str) for value in flake.values()),
+            "unexpected approved flake fields",
+        )
+        if all(flake[field].lower() == value.lower() for field, value in NIXPKGS.items()):
+            grouped[row["attr"], row["system"]].append(row)
+    return grouped, tool_names
 
 
-def comparison(pin, approved, known_tools):
-    existing = approved.get((pin["tool"], pin["system"]), ())
-    if pin in existing:
+def comparison(pin, approved, known_attrs, tool_names):
+    existing = approved.get((pin["attr"], pin["system"]), ())
+    same_version = [
+        row for row in existing if row["version"] == pin["version"] and row["output"] == pin["output"]
+    ]
+    if any(
+        row["store_path"] == pin["store_path"] and row["flake"]["rev"].lower() == pin["flake"]["rev"]
+        for row in same_version
+    ):
         return "approved_pin"
-    if any(r["version"] == pin["version"] and r["output"] == pin["output"] for r in existing):
+    if same_version:
         return "same_version_change"
     if existing:
         return "other_pin"
-    return "new_platform" if pin["tool"] in known_tools else "new_tool"
+    if pin["tool"] in tool_names and pin["attr"] not in known_attrs:
+        return "tool_name_conflict"
+    return "new_platform" if pin["attr"] in known_attrs else "new_tool"
 
 
 def build_evidence(capture, job):
@@ -106,8 +121,8 @@ class Closures:
         )
 
 
-def candidates(hints, jobs, closures, source, members, approved):
-    known_tools = {tool for tool, _ in approved}
+def candidates(hints, jobs, closures, source, members, approved, tool_names):
+    known_attrs = {attr for attr, _ in approved}
     for hint in hints:
         for system in hint["systems"]:
             row = dict(
@@ -118,7 +133,7 @@ def candidates(hints, jobs, closures, source, members, approved):
                 build, evidence = build_evidence(jobs, f"{hint['attr']}.{system}")
                 row.update(stage="mapping", build_id=build["id"], evidence=evidence)
                 pin = resolve(hint, system, build, source, members)
-                row.update(stage="cache", resolution=pin, comparison=comparison(pin, approved, known_tools))
+                row.update(stage="cache", resolution=pin, comparison=comparison(pin, approved, known_attrs, tool_names))
                 root = closures.get(pin["store_path"])
                 row.update(stage="closure", narinfo_sha256=root["sha256"])
                 row.update(stage="signed_closure", closure=closures.resolve(pin["store_path"]))
@@ -180,7 +195,7 @@ def export(dest, source, inputs, hints, excluded, rows, objects):
 
 def run(root, dest, approved, expected):
     require(not dest.exists(), "destination exists")
-    baseline = approved_rows(approved, expected)
+    baseline, tool_names = approved_rows(approved, expected)
     source, members, blobs, ledger = release_inputs(root / "inputs")
     priorities = root / "inputs" / "priority.txt"
     priority_bytes = read(priorities, 1 << 20) if priorities.exists() else b""
@@ -196,7 +211,7 @@ def run(root, dest, approved, expected):
     jobs = Capture(root / "hydra")
     cache = Capture(root / "evidence")
     closures = Closures(cache)
-    rows = list(candidates(hints, jobs, closures, source, members, baseline))
+    rows = list(candidates(hints, jobs, closures, source, members, baseline, tool_names))
     inputs = {
         "approved_sha256": expected, "inputs/sources.jsonl": ledger,
         "inputs/priority.txt": digest(priority_bytes),

@@ -160,6 +160,25 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different_evaluation"):
             candidates.resolve(hint, self.system, build, {"revision": self.revision, "evaluation": 8}, {92})
 
+    def test_approved_alias_is_matched_by_upstream_attribute(self):
+        alias = dict(self.demo_row, tool="public-demo", flake=dict(self.demo_row["flake"], owner="nixos"))
+        same_name_other_source = dict(
+            self.demo_row, tool="new", attr="new", flake=dict(self.demo_row["flake"], owner="external"),
+        )
+        self.approved.write_bytes(encode([alias, same_name_other_source]))
+        approved, names = candidates.approved_rows(self.approved, digest(self.approved.read_bytes()))
+        attrs = {attr for attr, _ in approved}
+        cases = [
+            (self.demo_row, "approved_pin"),
+            (dict(self.demo_row, store_path=self.new), "same_version_change"),
+            (dict(self.demo_row, version="other"), "other_pin"),
+            (dict(self.demo_row, system="aarch64-darwin"), "new_platform"),
+            (dict(self.demo_row, tool="new", attr="new", store_path=self.new), "tool_name_conflict"),
+        ]
+        for row, result in cases:
+            with self.subTest(result=result):
+                self.assertEqual(candidates.comparison(row, approved, attrs, names), result)
+
     def test_observation_and_approval_digests_fail_closed(self):
         self.approved.write_text("[]")
         with self.assertRaisesRegex(ValueError, "approved rows digest mismatch"):

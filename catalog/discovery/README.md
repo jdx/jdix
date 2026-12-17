@@ -58,8 +58,10 @@ attributes, one per line, and changes inventory order only.
   signatures cover the store paths, NAR hashes, NAR sizes and references.
   `comparison.json` separates new tools and platforms from identical
   approvals, same-version changes and other existing-pin alternatives. It
-  leaves every approved pin intact. `aliases.json` shows attributes sharing
-  the very same store output on a system, which can prevent duplicate review.
+  compares nixpkgs attributes even when their public catalog names differ,
+  and reports an occupied public name for an unknown attribute as
+  `tool_name_conflict`. `aliases.json` shows attributes sharing the very same
+  store output on a system, which can prevent duplicate review.
 - Review upstream project identity and the intended executable for each
   addition. A name, homepage or store-path match alone leaves identity open.
   Require fresh independent cache evidence and authenticated native receipts
