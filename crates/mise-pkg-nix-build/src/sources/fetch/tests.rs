@@ -555,6 +555,10 @@ fn replay_uses_the_same_link_budget_as_tarball_downloads() {
         })
         .unwrap();
         assert_eq!(inputs.downloads(), expected);
+        // Fetch and replay admit the archive, while evaluation still
+        // charges every link, including ones outside the selected dir.
+        let err = inputs.nars[0].index().err().unwrap();
+        assert!(err.to_string().contains("link targets exceed limit"));
         assert_eq!(inputs.nar("lib").unwrap(), nar);
     }
 }

@@ -4,7 +4,7 @@
 
 use super::Request;
 use crate::BuildError;
-use mise_pkg_store::source::TarballLimits;
+use mise_pkg_store::source::{PinnedArchive, TarballLimits};
 use std::collections::HashSet;
 use std::io::{self, Read};
 
@@ -69,7 +69,7 @@ pub(super) fn download<R: Read>(
     nar_hash: &str,
     limits: TarballLimits,
     label: &str,
-) -> Result<(Vec<u8>, usize), BuildError> {
+) -> Result<(PinnedArchive, usize), BuildError> {
     let fail = |err: io::Error| {
         let message = format!("source node {label:?}: {err}");
         match err.kind() {
@@ -145,16 +145,10 @@ pub(super) fn download<R: Read>(
         },
     )
     .map_err(fail)?;
-    let actual = mise_pkg_store::source::nar_hash(&nar);
-    if actual != nar_hash {
-        return Err(BuildError::Invalid(format!(
-            "source node {label:?}: NAR hash mismatch: locked {nar_hash}, fetched {actual}"
-        )));
-    }
-    let entries = limits
-        .verify_nar(&nar, nar_hash)
-        .map_err(fail)?
-        .max(entries);
+    let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
+        BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
+    })?;
+    let entries = archive.entries().max(entries);
     // Without shallow support, the tree fetch already holds the history.
     let counted = (pin.rev_count.is_some() && !tree_fetch.deepen)
         .then(|| rev_count(&objects, rev))
@@ -193,7 +187,7 @@ pub(super) fn download<R: Read>(
             )));
         }
     }
-    Ok((nar, entries))
+    Ok((archive, entries))
 }
 
 // Read one response with a byte limit.
