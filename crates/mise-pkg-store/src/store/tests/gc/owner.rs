@@ -384,3 +384,124 @@ fn retirement_history_is_only_read_for_the_requested_generation() {
     assert!(registry.start_application(&object).is_err());
     assert!(second.finish().is_err());
 }
+
+#[test]
+fn interrupted_journal_process() {
+    let Some(when) = std::env::var_os("MISE_PKG_TEST_JOURNAL_CHILD") else {
+        return;
+    };
+    let registry = Registry::open(Path::new("store")).unwrap();
+    let object = identity(&fixture());
+    let _lease = registry.lease(&object).unwrap();
+    registry
+        .record_installation_with(&object, |id| {
+            if when == "before" {
+                std::process::exit(19);
+            }
+            let mut file = File::create_new("receipt")?;
+            file.write_all(id.as_bytes())?;
+            file.sync_all()?;
+            File::open(".")?.sync_all()?;
+            if when == "during" {
+                std::process::exit(19);
+            }
+            Ok(())
+        })
+        .unwrap();
+    std::process::exit(19);
+}
+
+#[test]
+fn interrupted_journal_never_creates_an_unidentifiable_owner() {
+    for when in ["before", "during", "after"] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        Registry::initialize(&store).unwrap();
+        let object = fixture().install(&store).unwrap().remove(0).object;
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::gc::owner::interrupted_journal_process",
+            ])
+            .current_dir(temp.path())
+            .env_clear()
+            .env("MISE_PKG_TEST_JOURNAL_CHILD", when)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(19));
+        let registry = Registry::open(&store).unwrap();
+        let entries = [Entry {
+            object: &object,
+            unreferenced_since: None,
+        }];
+        let eligible =
+            || registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate();
+        assert_eq!(eligible(), when != "after");
+        if when != "before" {
+            let id = fs::read_to_string(temp.path().join("receipt")).unwrap();
+            registry.retire_installation(&object, &id).unwrap();
+            assert!(eligible());
+            let next = registry.record_installation(&object).unwrap();
+            assert_ne!(id, next);
+            registry.retire_installation(&object, &id).unwrap();
+            assert!(!eligible());
+        }
+    }
+}
+
+#[test]
+fn failed_journal_write_leaves_only_an_inactive_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let mut saved = String::new();
+    let error = registry
+        .record_installation_with(&object, |id| {
+            saved = id.to_owned();
+            assert_eq!(
+                registry.plan(&inventory(&[]), 1, 0).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Err(io::Error::other("failed to sync receipt"))
+        })
+        .unwrap_err();
+    error.cancel().unwrap();
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    assert!(registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate());
+    registry.retire_installation(&object, &saved).unwrap();
+}
+
+#[test]
+fn checking_a_generation_never_retires_it_and_allows_cleanup_retries() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let eligible = || registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate();
+    let id = registry.record_installation(&object).unwrap();
+    let mut other = object.clone();
+    other.references.push(ROOT.into());
+    registry.check_installation(&object, &id).unwrap();
+    assert!(registry.check_installation(&object, "").is_err());
+    assert!(
+        registry
+            .check_installation(&object, "validbutnotfound")
+            .is_err()
+    );
+    assert!(registry.check_installation(&other, &id).is_err());
+    assert!(!eligible());
+    registry.retire_installation(&object, &id).unwrap();
+    registry.check_installation(&object, &id).unwrap();
+    assert!(registry.check_installation(&other, &id).is_err());
+    assert!(eligible());
+}
