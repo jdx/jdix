@@ -19,6 +19,8 @@ mod interpolation;
 mod lexical;
 #[path = "archive/path.rs"]
 mod path;
+#[path = "archive/path_interpolation.rs"]
+mod path_interpolation;
 #[path = "archive/positions.rs"]
 mod positions;
 #[path = "archive/toml.rs"]
@@ -267,7 +269,7 @@ fn absolute_literals_are_inert_until_demanded() {
 }
 
 #[test]
-fn absolute_path_tokens_are_static_and_distinct_from_division_and_updates() {
+fn absolute_path_tokens_are_distinct_from_division_and_updates() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
     let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
@@ -276,8 +278,8 @@ fn absolute_path_tokens_are_static_and_distinct_from_division_and_updates() {
         "/foo/",
         "/x//y",
         "/foo/*comment*/",
-        r#"/x${"y"}"#,
-        r#"/${"y"}"#,
+        r#"/${"y"}/"#,
+        r#"/${"y"}$bad"#,
     ] {
         assert!(
             eval(&format!("if true then 42 else {path}")).is_err(),
@@ -330,15 +332,7 @@ fn joins_remain_paths_inside_the_verified_tree() {
         eval(r#"builtins.readFile (./. + "/lib/version")"#),
         Ok(Value::String("test".into()))
     );
-    for suffix in [
-        "/../secret",
-        "/./n",
-        "/dir//n",
-        "n",
-        "/",
-        "/escape",
-        "/../lib/n",
-    ] {
+    for suffix in ["/../secret", "/./n", "/dir//n", "/", "/escape", "/../lib/n"] {
         assert!(eval(&format!(r#"import (./lib + "{suffix}")"#)).is_err());
     }
     let long = "x".repeat(510);
@@ -367,8 +361,47 @@ fn lexical_names_do_not_use_the_copied_path_hash() {
         Nix2_36.evaluate_archive(expr, &source),
         Ok(Value::Bool(true))
     );
+}
+
+#[test]
+fn archive_ancestors_are_lexical_paths_up_to_the_filesystem_root() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+      let
+        store = dirOf ./.;
+        nix = builtins.dirOf store;
+        root = dirOf nix;
+        ascend = p: if p == dirOf p then [] else [ (baseNameOf p) ] ++ ascend (dirOf p);
+      in builtins.isPath store && builtins.typeOf root == "path"
+        && !builtins.isString store && store != builtins.storeDir
+        && toString store == builtins.storeDir && toString nix == "/nix"
+        && toString root == "/" && dirOf root == root && root != nix
+        && !(builtins.hasContext (toString store))
+        && dirOf (dirOf ./lib) == store && store != ./.
+        && ascend ./lib == [ "lib" (baseNameOf ./.) "store" "nix" ]
+    "#;
     assert_eq!(
-        Nix2_36.evaluate_archive("dirOf ./.", &source),
-        Err(Error::InvalidSourcePath)
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::Bool(true))
     );
+}
+
+#[test]
+fn archive_ancestors_cannot_grant_source_access() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    for op in [
+        "import p",
+        "builtins.readFile p",
+        "builtins.readDir p",
+        "builtins.pathExists p",
+        "builtins.path { path = p; }",
+        r#""${p}""#,
+        r#"toString (p + ("/" + baseNameOf ./.))"#,
+        r#"builtins.readFile (toString p + "/" + baseNameOf ./. + "/lib/version")"#,
+    ] {
+        let expr = format!("let p = dirOf ./.; in {op}");
+        assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{op}");
+    }
 }

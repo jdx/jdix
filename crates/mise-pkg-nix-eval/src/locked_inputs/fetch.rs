@@ -247,7 +247,7 @@ fn parse_git(id: &str, attrs: &wire::Attrs) -> Result<FetchPin, Error> {
     })
 }
 
-fn hostname(host: &str) -> bool {
+pub(super) fn hostname(host: &str) -> bool {
     host.len() <= 253
         && host.split('.').all(|label| {
             !label.is_empty()

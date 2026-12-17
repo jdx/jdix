@@ -315,7 +315,8 @@ pub fn evaluate(source: &str) -> Result<Value> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CompatibilityTarget {
-    /// Report Nix 2.36.0. `builtins.getEnv` returns an empty string, and
+    /// Report Nix 2.36.0 and `builtins.langVersion` 6.
+    /// `builtins.getEnv` returns an empty string, and
     /// `builtins.currentTime` and `builtins.currentSystem` are absent.
     /// No host environment, clock or platform information is read.
     Nix2_36,
@@ -347,12 +348,15 @@ impl CompatibilityTarget {
     /// `builtins.path` computes a recursive source identity for an archive
     /// path, optionally with a new name or a predicate over child paths and
     /// types. Hash assertions and flat copies are unsupported. Its result
-    /// cannot be used to open a file.
+    /// cannot be used to open a file. `builtins.filterSource predicate path`
+    /// uses the same archive filter and takes its name from the input path,
+    /// including the store hash when filtering a whole archive.
     /// Direct `import <nix/fetchurl.nix>` uses a native metadata helper for
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
     /// Relative path literals can be extended by canonical suffixes such as
-    /// `./pkgs + "/by-name"`.
+    /// `./pkgs + "/by-name"` or `./patch- + version + ".diff"`. A suffix
+    /// cannot rename the root of the verified archive.
     /// `import`, `builtins.readFile`, `builtins.readDir` and
     /// `builtins.pathExists` accept archive paths. They also accept a string,
     /// or a set's `outPath`, made from the verified root's interpolation
@@ -365,13 +369,14 @@ impl CompatibilityTarget {
     /// strings for the store, its parents or the archive fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
-    /// Static absolute path literals can occur in unused expressions. Forcing
-    /// one returns [Error::InvalidSourcePath], even for a path inside the archive.
+    /// `./dir/${name}` and `/${base}/${name}` can extend a verified path
+    /// with plain strings. An absolute literal or string cannot supply a base,
+    /// even if it spells a store path. Unused interpolations still parse.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete
     /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when
     /// imported via a link. The calling expression is separate from the tree.
-    /// `builtins.unsafeGetAttrPos` reports the resolved logical source filename
+    /// `__curPos` and `builtins.unsafeGetAttrPos` report the resolved logical source filename
     /// and one-based line and byte column. Expression-only bindings and fields
     /// without positions yield null. Internal derivation positions are unsupported.
     /// The expression and demanded files share 1 MiB, 128 files and the

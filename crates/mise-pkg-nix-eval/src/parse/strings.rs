@@ -89,6 +89,51 @@ fn dedent(mut text: String, first: bool, indent: usize) -> String {
 }
 
 impl Parser<'_> {
+    pub(super) fn path_literal(&mut self, depth: usize) -> Result<Expr> {
+        let first = self.take();
+        let relative = |text: &str| -> Result<Expr> {
+            let origin = self.origin.clone().ok_or(Error::Unsupported("paths"))?;
+            Ok(super::SourcePath::parse(origin, text)?
+                .map(std::rc::Rc::new)
+                .map_or(Expr::BlockedPath, Expr::Path))
+        };
+        let Some(prefix) = first.strip_suffix("${") else {
+            return if first.starts_with('/') {
+                Ok(Expr::BlockedPath)
+            } else {
+                relative(first)
+            };
+        };
+        // Only /${base} or a relative directory can supply the path.
+        // Preserve all embedded expressions for lexical validation.
+        let mut parts = Vec::new();
+        if prefix.starts_with('/') {
+            if prefix != "/" {
+                parts.push(Expr::BlockedPath);
+            }
+        } else {
+            let slash = prefix.rfind('/').ok_or(Error::InvalidSourcePath)?;
+            parts.push(relative(&format!("{}.", &prefix[..=slash]))?);
+            parts.push(Expr::String(prefix[slash..].into()));
+        }
+        loop {
+            parts.push(self.expression(depth + 1)?);
+            let tail = self
+                .peek(0)
+                .strip_prefix('}')
+                .ok_or_else(|| self.syntax("closing path interpolation brace"))?;
+            self.take();
+            let next = tail.strip_suffix("${");
+            let literal = next.unwrap_or(tail);
+            if !literal.is_empty() {
+                parts.push(Expr::String(literal.into()));
+            }
+            if next.is_none() {
+                return Ok(Expr::InterpolatedPath(parts));
+            }
+        }
+    }
+
     pub(super) fn string(&mut self, depth: usize) -> Result<Expr> {
         let mut parts = Vec::new();
         loop {

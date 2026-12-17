@@ -159,6 +159,27 @@ fn a_url_and_a_follows_declaration_are_not_interchangeable() {
 }
 
 #[test]
+fn an_https_archive_still_requires_a_parent_follows_override() {
+    let lock = lock();
+    let url = "https://example.org/helpers.tar.zst";
+    let source = flake(&format!(r#"lib.url = "{url}";"#));
+    assert_eq!(
+        reconcile(&source, &lock.to_string()),
+        Err(Error::DeclarationMismatch("lib".into()))
+    );
+
+    let mut tarball_lock = lock;
+    let pin = &mut tarball_lock["nodes"]["helpers_2"];
+    let hash = pin["locked"]["narHash"].clone();
+    pin["original"] = json!({"type": "tarball", "url": url});
+    pin["locked"] = json!({"type": "tarball", "url": url, "narHash": hash});
+    assert_eq!(
+        reconcile(&source, &tarball_lock.to_string()),
+        Err(Error::UnsupportedSource("helpers_2".into()))
+    );
+}
+
+#[test]
 fn distinct_names_may_share_pins_but_only_follows_may_share_nodes() {
     let mut lock = lock();
     let nodes = &mut lock["nodes"];

@@ -29,6 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
 /// must reproduce the exact root-relative input path in the lock.
+/// At the root, an empty follows string names the root itself and can
+/// replace a source-only dependency with a literal `flake = false` flag.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. Relative literals in the outputs body are parsed in a virtual root.
@@ -96,7 +98,9 @@ pub(super) fn check_inputs(
             }
             // The parent already checked this exact edge. Its replacement
             // has a pin, but the child's original URL does not.
-            Input::Follows(_) if overridden.contains(name) => replaced_url(declaration)?,
+            Input::Follows(path) if overridden.contains(name) => {
+                replaced_url(declaration, path.is_empty())?
+            }
             Input::Follows(path) => follows(declaration, prefix, path)?,
         };
         if !matches {
@@ -107,22 +111,37 @@ pub(super) fn check_inputs(
 }
 
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
-    Ok(declaration.len() == 1
-        && declaration.contains_key("follows")
-        && prefix
-            .iter()
-            .copied()
-            .chain(literal(declaration, "follows")?.split('/'))
-            .eq(path.iter().map(String::as_str)))
+    if declaration.len() != 1 || !declaration.contains_key("follows") {
+        return Ok(false);
+    }
+    let path = path.iter().map(String::as_str);
+    let prefix = prefix.iter().copied();
+    let value = literal(declaration, "follows")?;
+    Ok(if value.is_empty() {
+        prefix.eq(path)
+    } else {
+        prefix.chain(value.split('/')).eq(path)
+    })
 }
 
 // The parent already validated the exact replacement edge. The child's
 // original URL has no corresponding pin, so check its syntax alone.
-fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
-    if declaration.len() != 1 {
+fn replaced_url(declaration: &Fields, empty_follows: bool) -> Result<bool, Error> {
+    // Nix accepts replacing a source-only dependency with an explicit
+    // reference to the root. The original flake flag does not apply to it.
+    let original_flag = empty_follows
+        && declaration.len() == 2
+        && matches!(
+            declaration.get("flake").map(value).transpose()?,
+            Some(Expr::Var(flag, _)) if flag == "true" || flag == "false"
+        );
+    if declaration.len() != 1 && !original_flag {
         return Ok(false);
     }
     let url = literal(declaration, "url")?;
+    if let Some(locator) = url.strip_prefix("https://") {
+        return Ok(url.len() <= 4096 && archive_locator(locator));
+    }
     let Some((forge @ ("github" | "gitlab"), locator)) = url.split_once(':') else {
         return Ok(false);
     };
@@ -140,6 +159,24 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         && components.next().is_none_or(|reference| {
             revision(reference) || (forge == "github" && github_ref(reference))
         }))
+}
+
+fn archive_locator(locator: &str) -> bool {
+    let address = match locator.split_once('?') {
+        Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
+        Some(_) => return false,
+        None => locator,
+    };
+    let Some((host, path)) = address.split_once('/') else {
+        return false;
+    };
+    super::fetch::hostname(host)
+        && subdirectory(path)
+        && [
+            ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
+        ]
+        .iter()
+        .any(|extension| path.ends_with(extension))
 }
 
 fn declared_inputs<'a>(
@@ -337,4 +374,26 @@ fn github_ref(name: &str) -> bool {
         && !name.ends_with('.')
         && !name.ends_with(".lock")
         && !name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::archive_locator;
+
+    #[test]
+    fn overwritten_https_archives_allow_only_simple_locators() {
+        assert!(archive_locator(
+            "example.org/archives/lib.tar.gz?dir=flakes/library"
+        ));
+        for locator in [
+            "user@example.org/lib.tar.gz",
+            "example.org/../lib.tar.gz",
+            "example.org/lib.tar.gz?dir=../library",
+            "example.org/lib.tar.gz?token=secret",
+            "example.org/lib.tar.gz#fragment",
+            "example.org/lib.git",
+        ] {
+            assert!(!archive_locator(locator), "{locator}");
+        }
+    }
 }

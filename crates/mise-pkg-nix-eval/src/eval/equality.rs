@@ -120,6 +120,8 @@ impl<'a> Eval<'a> {
             (Head::FlakeSelf(_), _) | (_, Head::FlakeSelf(_)) => {
                 Err(Error::Unsupported("flake self comparison"))
             }
+            #[cfg(feature = "verified-sources")]
+            (Head::ArchiveAncestor(a), Head::ArchiveAncestor(b)) => Ok(a == b),
             (Head::Path(a), Head::Path(b)) => {
                 self.charge(128 + a.target_len() + b.target_len())?;
                 let (left_tree, left) = a.target();

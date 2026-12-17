@@ -1,5 +1,6 @@
 //! Inspect a version 7 [flake lock](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake#lock-files)
-//! in memory. This accepts a bounded, acyclic subset. It never opens a file,
+//! in memory. The graph is bounded and allows a `follows` alias to refer
+//! back to the root. It never opens a file,
 //! contacts a forge, evaluates a flake or authenticates source bytes.
 //!
 //! [resolve] inspects only the graph. [reconcile] additionally checks root input
@@ -130,6 +131,7 @@ impl std::error::Error for Error {
 /// input name and 64 components per follows path. Only default-host GitHub
 /// and GitLab sources with a full revision and SHA-256 NAR pin are supported.
 /// The `original` reference is descriptive and never used for resolution.
+/// Resolved `follows` edges can refer to the root. Other cycles are rejected.
 ///
 /// ```
 /// use mise_pkg_nix_eval::locked_inputs::resolve;
@@ -170,7 +172,7 @@ fn resolve_lock(raw: &wire::Lock) -> Result<Graph, Error> {
         root: raw.root.clone(),
         nodes,
     };
-    graph.check_connected()?;
+    graph.check_connected(raw)?;
     Ok(graph)
 }
 
@@ -231,9 +233,22 @@ fn resolve_edge<'a>(
 
 impl Graph {
     // Alias loops above are distinct from cycles in the resulting graph.
-    fn check_connected(&self) -> Result<(), Error> {
+    fn check_connected(&self, raw: &wire::Lock) -> Result<(), Error> {
+        // A follows path ending at the root reuses its lazy value. Keep such
+        // edges in the graph for evaluation, but omit them from cycle checking.
+        let edges = |id: &str| {
+            let node = &raw.nodes[id];
+            self.nodes[id]
+                .inputs
+                .iter()
+                .filter_map(move |(name, target)| {
+                    let root_alias = target == &self.root
+                        && matches!(&node.inputs[name], wire::Input::Follows(_));
+                    (!root_alias).then_some(target)
+                })
+        };
         let mut incoming: BTreeMap<_, usize> = self.nodes.keys().map(|id| (id, 0)).collect();
-        for edge in self.nodes.values().flat_map(|node| node.inputs.values()) {
+        for edge in self.nodes.keys().flat_map(|id| edges(id)) {
             *incoming.get_mut(edge).unwrap() += 1;
         }
         let mut pending = Vec::new();
@@ -248,7 +263,7 @@ impl Graph {
         let mut count = 0;
         while let Some(id) = pending.pop() {
             count += 1;
-            for target in self.nodes[id].inputs.values() {
+            for target in edges(id) {
                 let n = incoming.get_mut(target).unwrap();
                 *n -= 1;
                 if *n == 0 {

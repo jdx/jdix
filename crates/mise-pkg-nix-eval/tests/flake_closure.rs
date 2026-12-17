@@ -180,6 +180,80 @@ fn darwin_sandbox_metadata_matches_nix_2_36() {
 }
 
 #[test]
+fn copying_a_flake_root_keeps_its_store_basename_and_its_verified_contents() {
+    // Nix 2.36.0, offline derivation show on this three-file flake.
+    let flake = r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = derivation {
+      name = "root-copy";
+      system = "x86_64-linux";
+      builder = "/never";
+      original = self.outPath;
+      lexical = toString ./.;
+      src = ./.;
+      interpolated = "${./.}";
+      message = builtins.readFile "${./.}/data";
+      fromOriginal = import ./where.nix;
+      fromCopy = import "${./.}/where.nix";
+      repeated = builtins.path { path = "${./.}"; };
+      explicit = builtins.path { path = "${./.}"; name = "named"; };
+    };
+  };
+}
+"#;
+    let files = archive(&[
+        ("flake.nix", flake),
+        ("data", "example"),
+        ("where.nix", "toString ./.\n"),
+    ]);
+    let root = LargeSource::verify(&files.nar, &files.hash).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let plan = flake_closure(&lock, &root, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let original = "/nix/store/r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source";
+    let copied =
+        "/nix/store/inqnss4366g60248fskvzqkh9y11jl9b-r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source";
+    assert_eq!(
+        plan.drv_path,
+        "/nix/store/dyj526zk07izybfk57p58mgl4jsc0b8p-root-copy.drv"
+    );
+    let env = &plan.derivations[&plan.drv_path].json["env"];
+    assert_eq!(env["original"], original);
+    assert_eq!(env["lexical"], original);
+    assert_eq!(env["src"], copied);
+    assert_eq!(env["interpolated"], copied);
+    assert_eq!(env["message"], "example");
+    assert_eq!(env["fromOriginal"], original);
+    assert_eq!(env["fromCopy"], copied);
+    assert_eq!(
+        env["explicit"],
+        "/nix/store/s94s63fhvpnkn9rrrkg7y6q7i2m0rci6-named"
+    );
+    assert_eq!(
+        env["repeated"],
+        "/nix/store/bjnvyz914lfyfi76y0fc0ccsmhvp0imh-inqnss4366g60248fskvzqkh9y11jl9b-r56pp6hkvn9bxhbmc6yfsgv8c1x6ll8n-source"
+    );
+    assert!(plan.sources.contains(copied) && plan.sources.contains(original));
+}
+
+#[test]
+fn a_copied_root_cannot_authorize_other_names_or_parent_components() {
+    let lock = lock(json!({}), json!({}));
+    for expr in [
+        r#"builtins.unsafeDiscardStringContext "${./.}/flake.nix""#,
+        r#""${./.}/../flake.nix""#,
+        r#""${./.}suffix/flake.nix""#,
+        r#""${./.}${self.outPath}/flake.nix""#,
+    ] {
+        let flake = r#"{ outputs = { self }: { packages.x86_64-linux.default = derivation {
+            name = "no-read"; system = "x86_64-linux"; builder = "/never";
+            value = builtins.readFile (EXPR);
+        }; }; }"#
+            .replace("EXPR", expr);
+        assert!(closure(&flake, &lock, &[], "default").is_err(), "{expr}");
+    }
+}
+
+#[test]
 fn closure_exports_only_referenced_filtered_nars() {
     let flake = r#"{
       outputs = { self }: let
@@ -436,6 +510,71 @@ fn follows_and_source_only_inputs() {
 }
 
 #[test]
+fn empty_follows_uses_the_root_and_rejects_demanded_recursion() {
+    let child = archive(&[(
+        "flake.nix",
+        r#"{
+          inputs.dep = { url = "github:rust-lang/rust-analyzer/nightly"; flake = false; };
+          outputs = { self, dep }: {
+            value = dep.marker;
+            cyclic = dep.cyclic;
+          };
+        }"#,
+    )]);
+    let mut node = github("child", &child.hash);
+    node["inputs"] = json!({ "dep": [] });
+    let lock = lock(
+        json!({ "child": node }),
+        json!({
+            "child": "child", "alias": ["child", "dep"]
+        }),
+    );
+    let flake = r#"{
+      inputs.child.url = "github:example/child";
+      inputs.child.inputs.dep.follows = "";
+      inputs.alias.follows = "child/dep";
+      outputs = { self, child, alias }: {
+        marker = "root marker";
+        cyclic = child.cyclic;
+        packages.x86_64-linux.default = derivation {
+          name = "follows-root";
+          system = "x86_64-linux";
+          builder = "/ignore";
+          args = [ child.value alias.marker ];
+        };
+        packages.x86_64-linux.loop = derivation {
+          name = "loop";
+          system = "x86_64-linux";
+          builder = "/ignore";
+          args = [ self.cyclic ];
+        };
+      };
+    }"#;
+    let inputs = [("child", &child)];
+    let result = closure(flake, &lock, &inputs, "default").unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/am60haik4zjh962xdc8nmj627va63x64-follows-root.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/0gnd74as6nvgkg6bqvg58ci84rrlyasq-follows-root"
+    );
+    assert_eq!(
+        result.derivations[&result.drv_path].json["args"],
+        json!(["root marker", "root marker"])
+    );
+
+    let error = closure(flake, &lock, &inputs, "loop").unwrap_err();
+    assert!(error.to_string().contains("infinite recursion"), "{error}");
+    let mismatch = flake.replace("follows = \"\"", "follows = \"/\"");
+    assert!(matches!(
+        closure(&mismatch, &lock, &inputs, "default"),
+        Err(Error::Inputs(_))
+    ));
+}
+
+#[test]
 fn rejects_mismatched_archives_locks_and_declarations() {
     let pkgs = nixpkgs();
     let other = archive(&[("flake.nix", PKGS_FLAKE)]);
@@ -482,4 +621,30 @@ fn unsupported_features_name_the_builtin_and_position() {
         message.contains("builtins.fetchGit") && message.contains("flake.nix:4:"),
         "{message}"
     );
+}
+
+#[test]
+fn filter_source_captures_the_named_nar_with_executable_metadata() {
+    let flake = r#"{
+      outputs = { self }: { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = builtins.filterSource (p: t: builtins.baseNameOf p == "keep") ./data;
+      }; };
+    }"#;
+    let root = nar_from_files([
+        ("flake.nix", flake.as_bytes(), false),
+        ("data/keep", b"one", true),
+        ("data/drop", b"two", false),
+    ])
+    .unwrap();
+    let verified = LargeSource::verify(&root, &nar_hash(&root)).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    // Independently evaluated with Nix 2.36.
+    let path = "/nix/store/j78p613av05f1g4s86xq1820za66h3ir-data";
+    let nar = nar_from_files([("keep", b"one".as_slice(), true)]).unwrap();
+    assert_eq!(result.sources, [path.to_owned()].into());
+    assert_eq!(result.generated_sources, [(path.to_owned(), nar)].into());
 }

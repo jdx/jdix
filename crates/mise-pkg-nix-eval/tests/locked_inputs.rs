@@ -94,8 +94,11 @@ fn rejects_follows_loops_and_resolved_graph_cycles() {
             }),
         ),
         (
-            "empty follows to root",
-            json!({"root": {"inputs": {"back": []}}}),
+            "follows to a non-root self cycle",
+            json!({
+                "root": {"inputs": {"dep": "child"}},
+                "child": pinned(json!({"back": ["dep"]})),
+            }),
         ),
         (
             "mixed cycle",
@@ -111,6 +114,20 @@ fn rejects_follows_loops_and_resolved_graph_cycles() {
             "{description}"
         );
     }
+}
+
+#[test]
+fn resolves_empty_follows_and_aliases_through_it_to_the_root() {
+    let input = lock(
+        "entry",
+        json!({
+            "entry": { "inputs": { "dep": "child", "alias": ["dep", "back"] } },
+            "child": pinned(json!({"back": []})),
+        }),
+    );
+    let graph = resolve(&input).unwrap();
+    assert_eq!(graph.nodes["child"].inputs["back"], "entry");
+    assert_eq!(graph.nodes["entry"].inputs["alias"], "entry");
 }
 
 #[test]
