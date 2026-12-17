@@ -247,7 +247,8 @@ impl CompatibilityTarget {
     /// `derivation` and `builtins.derivation` expose lazy attributes and
     /// named outputs. This never runs a builder or computes `drvPath` or
     /// `outPath`. Reading metadata does not validate a build plan.
-    /// Only relative path literals grant access to `import` and `builtins.readFile`.
+    /// Relative path literals can be extended by canonical suffixes such as
+    /// `./pkgs + "/by-name"`. Strings alone cannot grant filesystem access.
     /// Static absolute path literals can occur in unused expressions. Forcing
     /// one returns [Error::InvalidSourcePath], even for a path inside the archive.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete

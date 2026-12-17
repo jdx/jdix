@@ -58,7 +58,7 @@ pub(crate) enum Expr {
     List(Vec<Expr>),
     Concat(Vec<Expr>),
     Var(String),
-    Path(SourcePath),
+    Path(Rc<SourcePath>),
     BlockedPath,
     Let(Box<Bindings>, Box<Expr>),
     Set {
@@ -515,6 +515,7 @@ impl<'a> Parser<'a> {
                 self.origin.clone().ok_or(Error::Unsupported("paths"))?,
                 self.take(),
             )?
+            .map(Rc::new)
             .map_or(Expr::BlockedPath, Expr::Path),
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,

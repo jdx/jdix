@@ -286,3 +286,39 @@ fn nixpkgs_profile_expands_only_the_selected_call() {
     assert_eq!(large("import ./escape"), Err(Error::InvalidSourcePath));
     assert!(large("builtins.readFile /etc/passwd").is_err());
 }
+
+#[test]
+fn joins_remain_paths_inside_the_verified_tree() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    assert_eq!(
+        eval(r#"let child = "n"; in import (./. + "/lib" + ("/" + child))"#),
+        Ok(Value::Int(42))
+    );
+    assert_eq!(
+        eval(r#"(./lib + "/version") == ./lib/version"#),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        eval(r#"builtins.readFile (./. + "/lib/version")"#),
+        Ok(Value::String("test".into()))
+    );
+    for suffix in [
+        "/../secret",
+        "/./n",
+        "/dir//n",
+        "n",
+        "/",
+        "/escape",
+        "/../lib/n",
+    ] {
+        assert!(eval(&format!(r#"import (./lib + "{suffix}")"#)).is_err());
+    }
+    let long = "x".repeat(510);
+    assert_eq!(
+        eval(&format!(r#"toString (./lib + "/{long}")"#)),
+        Err(Error::InvalidSourcePath)
+    );
+    assert!(eval(r#"builtins.readFile (./. + "/escape")"#).is_err());
+}

@@ -91,7 +91,7 @@ enum Head<'a> {
     Int(i64),
     Float(f64),
     String(Rc<str>),
-    Path(&'a SourcePath),
+    Path(Rc<SourcePath>),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
@@ -484,7 +484,7 @@ impl<'a> Eval<'a> {
         }
         self.charge(128)?;
         match expr {
-            Expr::Path(path) => Ok(Head::Path(path)),
+            Expr::Path(path) => Ok(Head::Path(path.clone())),
             Expr::BlockedPath => Err(Error::InvalidSourcePath),
             Expr::Int(n) => Ok(Head::Int(*n)),
             Expr::String(s) => {
@@ -598,6 +598,17 @@ impl<'a> Eval<'a> {
                             if path.is_empty() =>
                         {
                             self.raw_path(tree, &suffix)?
+                        }
+                        #[cfg(feature = "verified-sources")]
+                        (Arithmetic::Add, Head::Path(base), Head::String(suffix))
+                            if self
+                                .imports
+                                .as_ref()
+                                .and_then(Imports::archive_root)
+                                .is_some() =>
+                        {
+                            self.charge(128 + base.target_len() + suffix.len())?;
+                            Head::Path(Rc::new(base.append_archive_path(&suffix)?))
                         }
                         (Arithmetic::Add, Head::Path(_), _)
                         | (Arithmetic::Add, _, Head::Path(_)) => {

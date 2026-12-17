@@ -252,6 +252,26 @@ impl SourcePath {
         }))
     }
 
+    // Only grant access beneath an existing path value. Strings cannot
+    // select a tree, introduce parent components or replace the root.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn append_archive_path(&self, suffix: &str) -> Result<Self> {
+        let child = source_suffix(suffix)?;
+        let (_, mut tail) = self.target();
+        if !tail.is_empty() {
+            tail.push('/');
+        }
+        if tail.len() + child.len() > MAX_PATH {
+            return Err(Error::InvalidSourcePath);
+        }
+        tail.push_str(child);
+        Ok(Self {
+            importer: self.importer.clone(),
+            prefix_len: 0,
+            tail,
+        })
+    }
+
     pub(crate) fn target_len(&self) -> usize {
         self.prefix_len + self.tail.len()
     }
