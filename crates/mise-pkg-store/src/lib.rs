@@ -25,6 +25,7 @@
 //! # }
 //! ```
 
+pub mod derivation;
 pub mod gc;
 pub mod identity;
 mod metadata;
