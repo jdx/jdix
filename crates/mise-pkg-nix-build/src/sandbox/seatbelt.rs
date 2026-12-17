@@ -189,15 +189,20 @@ pub(crate) mod tests {
     pub(crate) fn signed_copy(source: &str) -> Vec<u8> {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sh");
-        fs::copy(source, &path).unwrap();
-        let status = Command::new("/usr/bin/codesign")
+        // Only the bytes belong in the fixture. Do not copy the host's
+        // extended attributes or permissions into the signing input.
+        fs::write(&path, fs::read(source).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new("/usr/bin/codesign")
             .env_clear()
             .args(["--force", "--sign", "-", "--timestamp=none"])
             .arg(&path)
-            .stderr(Stdio::null())
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "codesign failed");
+        assert!(
+            output.status.success(),
+            "codesign {source} failed: {output:?}"
+        );
         fs::read(path).unwrap()
     }
 
