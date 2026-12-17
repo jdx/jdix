@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 impl DevShellPlan {
@@ -26,6 +26,8 @@ impl DevShellPlan {
     /// command, impose resource limits, and ensure they wait for children.
     /// The status describes the whole sandbox, including setup. No host
     /// shell, original store mount or unsandboxed fallback is provided.
+    /// [BuildError::DevShellCleanup] preserves the outcome and scratch
+    /// directory if removal fails after attempting the command.
     pub fn run_relocated_trusted(
         &self,
         scratch: &Path,
@@ -89,9 +91,42 @@ impl DevShellPlan {
             .output();
         // Setup and the command can leave populated read-only directories.
         // Use the build cleaner even when collecting the output failed.
-        remove_tree(&temp.keep())?;
-        Ok(output.map_err(SandboxError::Launch)?)
+        finish(temp.keep(), output)
     }
+}
+
+fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output, BuildError> {
+    if let Err(source) = remove_tree(&directory) {
+        return Err(BuildError::DevShellCleanup(Box::new(
+            crate::DevShellCleanup {
+                directory,
+                outcome,
+                source,
+            },
+        )));
+    }
+    Ok(outcome.map_err(SandboxError::Launch)?)
+}
+
+#[test]
+fn cleanup_failure_preserves_the_command_result_without_logging_it() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // An ordinary file makes remove_dir_all fail deterministically.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let output = Output {
+        status: std::process::ExitStatus::from_raw(7 << 8),
+        stdout: b"private stdout".to_vec(),
+        stderr: b"private stderr".to_vec(),
+    };
+    let error = finish(file.path().to_owned(), Ok(output.clone())).unwrap_err();
+    let message = format!("{error} {error:?}");
+    assert!(!message.contains("private stdout") && !message.contains("private stderr"));
+    let BuildError::DevShellCleanup(cleanup) = error else {
+        panic!("{error}");
+    };
+    assert_eq!(cleanup.directory, file.path());
+    assert_eq!(cleanup.outcome.unwrap(), output);
 }
 
 // The shell environment can also contain plain text mentioning the store

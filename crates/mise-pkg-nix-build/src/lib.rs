@@ -84,8 +84,34 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
+/// Cleanup failed after attempting a development command. Inspect the
+/// captured result before retrying a command that may have completed.
+#[cfg(target_os = "macos")]
+#[derive(thiserror::Error)]
+#[error("could not remove development shell directory {directory}: {source}")]
+pub struct DevShellCleanup {
+    pub directory: PathBuf,
+    pub outcome: std::io::Result<std::process::Output>,
+    #[source]
+    pub source: std::io::Error,
+}
+
+// Captured output can contain private data. Keep it out of error logs.
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for DevShellCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevShellCleanup")
+            .field("directory", &self.directory)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
+    #[cfg(target_os = "macos")]
+    #[error(transparent)]
+    DevShellCleanup(Box<DevShellCleanup>),
     #[error("invalid or unsupported derivation JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid or unsupported derivation JSON in {drv}: {source}")]

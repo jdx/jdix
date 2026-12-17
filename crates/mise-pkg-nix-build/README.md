@@ -210,7 +210,7 @@ let output = plan.run_relocated_trusted(&scratch, &["tool", "--version"])?;
 
 Keep the verified objects immutable and live. Each call relocates the selected input closure into a new private directory below `scratch`. Use a short canonical directory outside the inputs. The generated prefix needs ten bytes beyond the scratch path plus room for a slash and an alias in the shortest store path. The writable work tree is separate. Seatbelt denies network and checkout access to setup, the command and their children.
 
-The shell must provide Bash and a self-contained `stdenv/setup`. The shell derivation's builder and `shellHook` never run. Pass a command name on the setup PATH and literal arguments. The call captures stdout and stderr with null stdin. Check the returned status, which includes setup. Structured shell roots, host interpreters such as `/bin/sh`, and inputs the relocator cannot rewrite are unsupported. There is no fallback to host Nix or an unsandboxed shell.
+The shell must provide Bash and a self-contained `stdenv/setup`. The shell derivation's builder and `shellHook` never run. Pass a command name on the setup PATH and literal arguments. The call captures stdout and stderr with null stdin. Check the returned status, which includes setup. If final cleanup fails, inspect the command result and remaining directory in `BuildError::DevShellCleanup` before retrying. Structured shell roots, host interpreters such as `/bin/sh`, and inputs the relocator cannot rewrite are unsupported. There is no fallback to host Nix or an unsandboxed shell.
 
 ## Check the sandbox
 
