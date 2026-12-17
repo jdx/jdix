@@ -1,5 +1,5 @@
 use crate::BuildError;
-use mise_pkg_store::source::{Entry, LargeSource, TarballLimits};
+use mise_pkg_store::source::TarballLimits;
 use std::io::{self, Read};
 
 /// Optional storage for immutable, uncompressed flake input NARs. Keys are
@@ -41,14 +41,8 @@ pub(super) fn verify(
     if nar.len() > limits.nar_bytes {
         return Err(invalid("exceeds the remaining byte budget"));
     }
-    let tree = LargeSource::verify(&nar, hash).map_err(|err| invalid(&err.to_string()))?;
-    let mut nodes = tree.entries();
-    if !matches!(nodes.next(), Some((b"", Entry::Directory))) {
-        return Err(invalid("expected a directory root"));
-    }
-    let count = 1 + nodes.count();
-    if count > limits.entries {
-        return Err(invalid("exceeds the remaining entry budget"));
-    }
+    let count = limits
+        .verify_nar(&nar, hash)
+        .map_err(|err| invalid(&err.to_string()))?;
     Ok((nar, count))
 }

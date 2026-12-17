@@ -20,6 +20,21 @@ pub struct TarballLimits {
     pub entries: usize,
 }
 
+impl TarballLimits {
+    /// Check a cached tarball's canonical directory NAR against the same
+    /// hash and size limits as [nar_from_tarball]. Return the number of
+    /// nodes, including the root, to charge an aggregate input budget.
+    pub fn verify_nar(self, nar: &[u8], nar_hash: &str) -> io::Result<usize> {
+        let max = self.nar_bytes.min(super::LargeSource::MAX_NAR);
+        let source = VerifiedSource::verify_bounded(nar, nar_hash, max, nar.len())?;
+        let count = source.entries.len();
+        if count > self.entries.min(nar::MAX_NODES) {
+            return Err(invalid("source archive exceeds entry limit"));
+        }
+        Ok(count)
+    }
+}
+
 impl Default for TarballLimits {
     /// The single-source limits of [VerifiedSource::verify]: 64 MiB and
     /// 100,000 entries.
@@ -100,7 +115,6 @@ pub fn nar_from_tarball(
         return Err(invalid("source archive ends after an extension record"));
     }
     drop(tar);
-    let mut entries = tree.entries;
     let mut top = std::mem::take(&mut tree.root);
     let top_level = top.len();
     let root = match top.pop_first() {
@@ -110,8 +124,7 @@ pub fn nar_from_tarball(
                 top.insert(name, node);
             }
             // The archive root is an additional node.
-            entries += 1;
-            if entries > limits.entries {
+            if tree.entries >= limits.entries {
                 return Err(invalid("source archive exceeds entry limit"));
             }
             top
@@ -125,7 +138,7 @@ pub fn nar_from_tarball(
     encode(&mut out, &Node::Directory(root))?;
     let nar = out.bytes;
     // Authenticate the exact bytes and re-check them with the shared decoder.
-    VerifiedSource::verify_bounded(&nar, nar_hash, limits.nar_bytes, nar.len())?;
+    let entries = limits.verify_nar(&nar, nar_hash)?;
     Ok(TarballNar {
         nar,
         entries,

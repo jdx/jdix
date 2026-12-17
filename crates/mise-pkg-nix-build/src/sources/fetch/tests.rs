@@ -451,3 +451,47 @@ fn cached_inputs_obey_both_remaining_budgets() {
     assert!(check(nar.len() - 1, nodes).is_err());
     assert!(check(nar.len(), nodes - 1).is_err());
 }
+
+#[test]
+fn replay_uses_the_same_link_budget_as_tarball_downloads() {
+    // A valid tarball can exceed LargeSource's evaluator-only 8 MiB
+    // aggregate link budget. Fetch and replay must still agree.
+    fn token(buf: &mut Vec<u8>, data: &[u8]) {
+        buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        buf.extend_from_slice(data);
+        buf.resize(buf.len().next_multiple_of(8), 0);
+    }
+    let target = "a".repeat(4000);
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut nar = Vec::new();
+    for t in ["nix-archive-1", "(", "type", "directory"] {
+        token(&mut nar, t.as_bytes());
+    }
+    for i in 0..2100 {
+        let name = format!("link-{i:04}");
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_mode(0o777);
+        header.set_size(0);
+        tar.append_link(&mut header, &name, &target).unwrap();
+        for t in [
+            "entry", "(", "name", &name, "node", "(", "type", "symlink", "target", &target, ")",
+            ")",
+        ] {
+            token(&mut nar, t.as_bytes());
+        }
+    }
+    token(&mut nar, b")");
+    let archive = tar.into_inner().unwrap();
+    let cache = MemoryCache::default();
+    let lock = lock(&sri(&nar));
+    for expected in [1, 0] {
+        let inputs = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |_| {
+            assert_eq!(expected, 1);
+            Ok(archive.as_slice())
+        })
+        .unwrap();
+        assert_eq!(inputs.downloads(), expected);
+        assert_eq!(inputs.nar("lib").unwrap(), nar);
+    }
+}
