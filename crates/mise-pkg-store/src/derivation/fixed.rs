@@ -5,7 +5,7 @@ use base64::prelude::*;
 impl FixedHash {
     /// Parse outputHash, outputHashAlgo and outputHashMode for a fixed `out`.
     /// Only canonical SHA-256 SRI may omit the algorithm or leave it empty.
-    /// Bare Nix base32 and lowercase hex require an explicit `sha256`.
+    /// Bare base64, Nix base32 and lowercase hex require an explicit `sha256`.
     pub fn parse_sha256(hash: &str, algo: Option<&str>, mode: Option<&str>) -> Result<Self> {
         match algo {
             Some("sha256") => {}
@@ -23,7 +23,8 @@ impl FixedHash {
 
 fn decode(hash: &str) -> Option<[u8; 32]> {
     let mut digest = [0; 32];
-    if let Some(encoded) = hash.strip_prefix("sha256-") {
+    if hash.starts_with("sha256-") || hash.len() == 44 {
+        let encoded = hash.strip_prefix("sha256-").unwrap_or(hash);
         // Standard base64 enforces canonical padding and zero trailing bits.
         if encoded.len() != 44 || BASE64_STANDARD.decode_slice(encoded, &mut digest).ok()? != 32 {
             return None;
@@ -55,6 +56,7 @@ mod tests {
     use super::*;
 
     const SRI: &str = "sha256-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    const BASE64: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     const NIX: &str = "07qy3lf1n6hr30bic58l2c91240g1q6hq2qa1440f1h50h1h4080";
     const HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const ALGO: Option<&str> = Some("sha256");
@@ -62,7 +64,7 @@ mod tests {
     #[test]
     fn canonical_fixed_hashes() {
         let bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
-        for hash in [SRI, NIX, HEX] {
+        for hash in [SRI, BASE64, NIX, HEX] {
             assert!(
                 matches!(FixedHash::parse_sha256(hash, ALGO, None), Ok(FixedHash::Flat(h)) if h == bytes)
             );
@@ -74,7 +76,7 @@ mod tests {
             assert!(
                 matches!(FixedHash::parse_sha256(SRI, algo, Some("flat")), Ok(FixedHash::Flat(h)) if h == bytes)
             );
-            for hash in [HEX, NIX] {
+            for hash in [HEX, NIX, BASE64] {
                 assert!(FixedHash::parse_sha256(hash, algo, None).is_err());
             }
         }
@@ -91,7 +93,10 @@ mod tests {
             SRI.replace("8=", "9="),   // nonzero padding bits
             SRI.replace("h8=", "Q=="), // only 31 bytes
             SRI.replace("sha256-", "sha512-"),
-            SRI[7..].to_owned(),
+            BASE64.trim_end_matches('=').to_owned(),
+            BASE64.replace("8=", "9="),
+            BASE64.replace("h8=", "Q=="),
+            BASE64.replace('A', "_"),
             format!("2{}", &NIX[1..]),
             NIX.replace('0', "e"),
             NIX[1..].to_owned(),

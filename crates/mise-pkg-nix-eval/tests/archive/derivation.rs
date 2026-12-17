@@ -390,3 +390,28 @@ fn outputs_replace_environment_values_after_evaluation() {
     );
     assert!(eval(r#"name="reserved.drv";"#).is_err());
 }
+
+#[test]
+fn bare_base64_keeps_the_original_derivation_environment() {
+    // Stock Nix 2.36 uses the same fixed output for both spellings,
+    // but the builder receives the original outputHash verbatim.
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+        let mk = outputHash: derivation {
+              name = "test"; builder = "/none"; system = "x86_64-linux";
+              inherit outputHash; outputHashAlgo = "sha256"; outputHashMode = "flat";
+            };
+            hash = "zvncoRkQx3AwPx52ehjA2vcFroF+yDC2MQR5uS6DATs=";
+            bare = mk hash;
+            sri = mk ("sha256-" + hash);
+        in bare.drvPath == "/nix/store/mk4klf2zzg96jx3cxa12gsrqnaip8wi5-test.drv"
+          && sri.drvPath == "/nix/store/5n6p04zk61abfcca21ikkdhpivr2malz-test.drv"
+          && bare.outPath == "/nix/store/qrgfpw9ap8rka3pmzf8hc39fdgai6myv-test"
+          && bare.outPath == sri.outPath
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::Bool(true))
+    );
+}
