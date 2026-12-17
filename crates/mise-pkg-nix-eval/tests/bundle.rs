@@ -490,3 +490,21 @@ fn membership_checks_recipe_arguments_before_accepting_shared_identity() {
     assert_eq!(plan(&make("[ d ]")), Err(Error::Throw("attrs".into())));
     assert!(plan(&make("[]")).is_ok());
 }
+
+#[test]
+fn shared_recipes_demand_explicit_output_names_but_leave_other_fields_lazy() {
+    for check in [
+        "builtins.elem d [ d ]",
+        "[ d ] == [ d ]",
+        "{ a = d; } == { a = d; }",
+        "builtins.lessThan [ d 1 ] [ d 2 ]",
+    ] {
+        let expr = format!(
+            r#"let d = derivation {{ outputs = [ "out" "dev" ]; name = throw "unused"; }};
+               in if {check} then "yes" else "no""#
+        );
+        assert_eq!(plan(&named(&expr)).unwrap().name, "yes", "{check}");
+        let bad = expr.replace("\"dev\"", "(throw \"output\")");
+        assert_eq!(plan(&named(&bad)), Err(Error::Throw("output".into())));
+    }
+}

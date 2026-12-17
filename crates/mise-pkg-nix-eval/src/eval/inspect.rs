@@ -43,7 +43,9 @@ impl<'a> Eval<'a> {
             // succeed. A cached recipe can refer back to itself.
             let mut seen = Vec::new();
             loop {
-                if depth + seen.len() >= MAX_EVAL_DEPTH {
+                // Bound this iterative walk separately. force checks the
+                // call depth if it actually needs to evaluate a thunk.
+                if seen.len() >= MAX_EVAL_DEPTH {
                     return Err(Error::Limit);
                 }
                 self.charge(32 + seen.len())?;
@@ -55,8 +57,8 @@ impl<'a> Eval<'a> {
                     Head::Builtins => break,
                     Head::Recipe(inner) => attrs = inner,
                     Head::Set(fields) => {
-                        if self.lookup(&fields, "outputs")?.is_some() {
-                            return Err(Error::Unsupported("explicit derivation outputs"));
+                        if let Some(outputs) = self.lookup(&fields, "outputs")? {
+                            self.inspect_outputs(outputs, depth + seen.len())?;
                         }
                         break;
                     }
@@ -65,6 +67,24 @@ impl<'a> Eval<'a> {
             }
         }
         Ok(value)
+    }
+
+    // Inspecting the outer set only needs the output names. Materializing
+    // a package plan still requires the planner's supported output shape.
+    fn inspect_outputs(&mut self, outputs: Id, depth: usize) -> Result<()> {
+        let Head::List(names) = self.force(outputs, depth)? else {
+            return Err(Error::Type("derivation outputs list"));
+        };
+        if names.is_empty() {
+            return Err(Error::Unsupported("empty derivation outputs"));
+        }
+        for &name in names.iter() {
+            self.charge(32)?;
+            if !matches!(self.force(name, depth)?, Head::String(_)) {
+                return Err(Error::Type("string derivation output name"));
+            }
+        }
+        Ok(())
     }
 
     // A recursive container may already have a head even when one of

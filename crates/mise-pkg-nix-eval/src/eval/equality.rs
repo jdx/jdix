@@ -199,3 +199,23 @@ impl<'a> Eval<'a> {
         Ok(matches!(self.force(id, depth)?, Head::String(tag) if &*tag == "derivation"))
     }
 }
+
+#[test]
+fn shared_cached_recipe_at_comparison_limit_needs_no_recursive_evaluation() {
+    use super::{Expr, IdentifierOrder, Thunk};
+    let order = IdentifierOrder::default();
+    let (mut eval, _) = Eval::new(&Expr::Int(0), &order, true, None).unwrap();
+    let attrs = eval.push(Thunk::Done(Head::Set(Default::default())));
+    let recipe = eval.push(Thunk::Done(Head::Recipe(attrs)));
+    assert!(
+        eval.equal_item(recipe, recipe, super::MAX_EVAL_DEPTH)
+            .unwrap()
+    );
+
+    let pending = eval.push(Thunk::Inherited(attrs, "not_cached"));
+    let recipe = eval.push(Thunk::Done(Head::Recipe(pending)));
+    assert_eq!(
+        eval.equal_item(recipe, recipe, super::MAX_EVAL_DEPTH),
+        Err(Error::Limit)
+    );
+}
