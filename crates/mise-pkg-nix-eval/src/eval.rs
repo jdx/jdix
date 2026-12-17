@@ -101,6 +101,10 @@ enum Thunk<'a> {
         key: FieldName<'a>,
         argument: u32,
     },
+    Generated {
+        function: Id,
+        index: i64,
+    },
     Mapped {
         function: Id,
         argument: Id,
@@ -474,6 +478,21 @@ impl<'a> Eval<'a> {
         }
     }
 
+    fn force_mapped(
+        &mut self,
+        id: Id,
+        function: Id,
+        argument: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        if depth >= self.depth_limit {
+            return Err(Error::Limit);
+        }
+        self.busy(id);
+        let func = self.force(function, depth + 1)?;
+        self.apply(func, argument, depth + 1)
+    }
+
     fn force_thunk(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
         let thunk = self.heap[id].clone();
         // A compact field may be a bare variable. Expand it before dispatch
@@ -539,13 +558,15 @@ impl<'a> Eval<'a> {
                 let partial = self.apply(func, key, depth + 2)?;
                 self.apply(partial, argument as usize, depth + 1)?
             }
+            Thunk::Generated { function, index } => {
+                // genList already paid for this argument. Publish the mapping
+                // before busy() logs it so tryEval retries reuse the same slot.
+                let argument = self.push(Thunk::Done(Head::Int(index)));
+                self.heap[id] = Thunk::Mapped { function, argument };
+                self.force_mapped(id, function, argument, depth)?
+            }
             Thunk::Mapped { function, argument } => {
-                if depth >= self.depth_limit {
-                    return Err(Error::Limit);
-                }
-                self.busy(id);
-                let func = self.force(function, depth + 1)?;
-                self.apply(func, argument, depth + 1)?
+                self.force_mapped(id, function, argument, depth)?
             }
             Thunk::Flake(node) => {
                 self.busy(id);
