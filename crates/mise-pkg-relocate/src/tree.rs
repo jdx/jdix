@@ -88,8 +88,15 @@ pub fn copy(
             )));
         }
         let mut data = fs::read(input)?;
-        let sign = binary::rewrite(&mut data, paths, report)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
+        let sign = if !executable && depth == 4 && crate::terminfo::candidate(input, &data) {
+            crate::terminfo::rewrite(input, &mut data, paths).map(|()| {
+                report.terminfo_files_changed += 1;
+                false
+            })
+        } else {
+            binary::rewrite(&mut data, paths, report)
+        }
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let mut file = File::create_new(output)?;
         file.write_all(&data)?;
         file.set_permissions(Permissions::from_mode(if executable {
