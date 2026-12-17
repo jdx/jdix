@@ -643,3 +643,43 @@ fn kept_outputs_need_their_whole_closure_before_planning() {
     }
     assert!(plan(&[]).is_ok());
 }
+
+#[test]
+fn replay_authenticates_every_output_in_order_including_unused_siblings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"unused");
+    let graph = graph(&builds, &three(), MULTI, &inputs);
+    let mut cache = BuildCache::recording();
+    let initial = graph
+        .run(&mut cache, None, |plan| {
+            write(
+                plan,
+                &[
+                    ("out", "program".into()),
+                    ("dev", "unused".into()),
+                    ("lib", "lib".into()),
+                ],
+            )
+        })
+        .unwrap();
+    let records = cache.recording.unwrap();
+    assert_eq!(records.len(), 3);
+    let (replayed, effective) = graph.replay(&records, &[]).unwrap();
+    assert_eq!(effective, records);
+    assert_eq!(initial["out"].object, replayed["out"].object);
+    assert!(graph.replay(&records[..2], &[]).is_err());
+    for field in ["reordered", "duplicate", "extra", "recipe", "hash"] {
+        let mut changed = records.clone();
+        match field {
+            "reordered" => changed.swap(1, 2),
+            "duplicate" => changed[1] = changed[0].clone(),
+            "extra" => changed.push(records[0].clone()),
+            "recipe" => changed[1].recipe_id.clear(),
+            _ => changed[1].nar_hash.clear(),
+        }
+        assert!(graph.replay(&changed, &[]).is_err(), "{field}");
+    }
+    let path = &initial["dev"].object.path;
+    fs::remove_file(path).unwrap();
+    assert!(matches!(graph.replay(&records,&[]),Err(BuildError::Output(p)) if p == *path));
+}
