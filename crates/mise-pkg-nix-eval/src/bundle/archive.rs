@@ -24,11 +24,13 @@ impl<'a> Bundle<'a> {
     pub(crate) fn from_archive(
         expression: &str,
         source: &'a LargeSource<'a>,
+        limits: &crate::archive::Limits,
     ) -> Result<(Self, parse::Expr)> {
-        let bytes = parse::MAX_SOURCE
+        let bytes = limits
+            .bytes
             .checked_sub(expression.len())
             .ok_or(Error::Limit)?;
-        let state = parse::ParseState::archive();
+        let state = parse::ParseState::archive(limits.tokens);
         let expr = parse::parse_file(expression, Some(Origin::root()), &state)?;
         Ok((
             Self {

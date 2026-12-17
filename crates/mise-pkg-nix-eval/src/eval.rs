@@ -36,6 +36,7 @@ use validate::validate;
 // thunk arena. Even mutually recursive closures are released with the arena.
 type Id = usize;
 const MAX_DATA_DEPTH: usize = 64;
+pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 // Sorted for metered binary search. Only computed names need owned storage.
 type Fields<'a> = Vec<(Cow<'a, str>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;
@@ -186,11 +187,13 @@ pub(crate) fn archive(
     expr: &Expr,
     bundle: &Bundle<'_>,
     target: crate::CompatibilityTarget,
+    limits: &crate::archive::Limits,
 ) -> Result<Value> {
     let (mut eval, globals) = Eval::new(expr, bundle.order(), true, Some(bundle))?;
     eval.target = Some(target);
     // The archive entry point supplies a dedicated stack for deeper imports.
-    eval.depth_limit = 192;
+    eval.depth_limit = limits.depth;
+    eval.budget = limits.work;
     let head = eval.evaluate(expr, &globals, 0)?;
     eval.materialize(head, &mut Vec::new())
 }
@@ -235,7 +238,7 @@ impl<'a> Eval<'a> {
         let mut eval = Self {
             heap: Vec::new(),
             order,
-            budget: 8 * 1024 * 1024,
+            budget: WORK_BUDGET,
             depth_limit: 96,
             derivations,
             target: None,

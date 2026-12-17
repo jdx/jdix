@@ -90,7 +90,7 @@ pub(crate) enum Expr {
 }
 
 pub(crate) const MAX_SOURCE: usize = 1024 * 1024;
-const MAX_TOKENS: usize = 131_072;
+pub(crate) const MAX_TOKENS: usize = 131_072;
 
 #[derive(Default)]
 pub(crate) struct IdentifierOrder(RefCell<HashMap<String, usize>>);
@@ -119,9 +119,10 @@ pub(crate) struct ParseState {
 
 impl ParseState {
     #[cfg(feature = "verified-sources")]
-    pub(crate) fn archive() -> Self {
+    pub(crate) fn archive(tokens: usize) -> Self {
         Self {
             archive: true,
+            remaining: Cell::new(tokens),
             ..Self::new()
         }
     }

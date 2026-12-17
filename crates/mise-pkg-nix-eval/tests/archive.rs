@@ -267,3 +267,22 @@ fn absolute_path_tokens_are_static_and_distinct_from_division_and_updates() {
     assert_eq!(eval("builtins.length [ 7/2 ]"), Ok(Value::Int(1)));
     assert!(eval("7 /2").is_err());
 }
+
+#[test]
+fn nixpkgs_profile_expands_only_the_selected_call() {
+    use mise_pkg_nix_eval::ArchiveProfile;
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let large =
+        |expr: &str| Nix2_36.evaluate_archive_with_profile(expr, &source, ArchiveProfile::Nixpkgs);
+    let deep = "let f = n: if n == 0 then 2 else f (n - 1); in f 140";
+    for expr in [deep, "import ./big + import ./more"] {
+        assert_eq!(Nix2_36.evaluate_archive(expr, &source), Err(Error::Limit));
+        assert_eq!(large(expr), Ok(Value::Int(2)));
+        assert_eq!(Nix2_36.evaluate_archive(expr, &source), Err(Error::Limit));
+    }
+    assert_eq!(large("let f = n: f n; in f 0"), Err(Error::Limit));
+    assert_eq!(large(&" ".repeat((1 << 20) + 1)), Err(Error::Limit));
+    assert_eq!(large("import ./escape"), Err(Error::InvalidSourcePath));
+    assert!(large("builtins.readFile /etc/passwd").is_err());
+}

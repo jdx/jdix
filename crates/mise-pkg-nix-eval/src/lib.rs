@@ -122,6 +122,10 @@
 //! [operators](https://nix.dev/manual/nix/2.35/language/operators.html) and
 //! [evaluation](https://nix.dev/manual/nix/2.35/language/evaluation.html).
 
+#[cfg(feature = "verified-sources")]
+mod archive;
+#[cfg(feature = "verified-sources")]
+pub use archive::ArchiveProfile;
 mod bundle;
 mod eval;
 pub mod locked_inputs;
@@ -262,20 +266,7 @@ impl CompatibilityTarget {
         expression: &str,
         source: &mise_pkg_store::source::LargeSource<'_>,
     ) -> Result<Value> {
-        // Parse, evaluate and drop the syntax tree on the same stack,
-        // independently of the embedding application's thread stack size.
-        std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(scope, || {
-                    let (bundle, expr) = bundle::Bundle::from_archive(expression, source)?;
-                    eval::archive(&expr, &bundle, self)
-                })
-                .map_err(|_| Error::Limit)?;
-            worker
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        })
+        self.evaluate_archive_with_profile(expression, source, ArchiveProfile::Standard)
     }
 
     /// Evaluate plain data with an explicit language target. [evaluate] and
