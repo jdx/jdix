@@ -318,13 +318,13 @@ impl SourcePath {
     }
 
     #[cfg(feature = "verified-sources")]
-    pub(crate) fn archive_parent(&self) -> Result<Self> {
+    pub(crate) fn archive_parent(&self) -> Option<Self> {
         let (_, mut tail) = self.target();
         if tail.is_empty() {
-            return Err(Error::InvalidSourcePath);
+            return None;
         }
         tail.truncate(tail.rfind('/').unwrap_or(0));
-        Ok(Self {
+        Some(Self {
             importer: self.importer.clone(),
             prefix_len: 0,
             tail,

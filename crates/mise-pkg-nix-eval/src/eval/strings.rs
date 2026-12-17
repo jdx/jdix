@@ -169,6 +169,13 @@ impl<'a> Eval<'a> {
             }
             Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
             #[cfg(feature = "verified-sources")]
+            Head::ArchiveAncestor(path)
+                if matches!(mode, Coercion::Explicit | Coercion::PathName) =>
+            {
+                self.charge(path.len())?;
+                output.text.push_str(path);
+            }
+            #[cfg(feature = "verified-sources")]
             Head::Path(literal) if matches!(mode, Coercion::Explicit | Coercion::PathName) => {
                 // toString preserves the lexical suffix, even for a symlink
                 // or missing file. The string grants no import authority.
