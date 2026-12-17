@@ -1,19 +1,27 @@
-//! Install a pinned Nix output without invoking Nix or running the package.
-pub use mise_pkg_relocate::Report;
-pub use mise_pkg_store::Client;
+//! Select signed Nix catalog outputs on any platform. Linux and macOS
+//! also support installation without invoking Nix or running the package.
 
 pub mod catalog;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod paths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod stage;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
-use mise_pkg_relocate::{StoreObject, relocate};
-use paths::{same_dir, validate_paths, verify_names};
-use stage::{Stage, recover_stage};
-use std::io::{self, Read};
-use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use {mise_pkg_relocate::Report, mise_pkg_store::Client};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {
+    mise_pkg_relocate::{StoreObject, relocate},
+    paths::{same_dir, validate_paths, verify_names},
+    stage::{Stage, recover_stage},
+    std::io::{self, Read},
+    std::path::Path,
+};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
     #[error(transparent)]
@@ -43,6 +51,7 @@ pub enum InstallError {
 /// On error the reserved prefix stays empty and verified upstream objects
 /// remain reusable. Publication is atomic for readers, not crash-durable.
 /// Keep the returned report local. Its paths and digests describe the copy.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn install<R: Read>(
     client: &Client,
     root: &str,
@@ -84,6 +93,7 @@ pub fn install<R: Read>(
     Ok(report)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }

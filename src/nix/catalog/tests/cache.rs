@@ -1,8 +1,6 @@
 //! Tiny, deterministic cache fixture for offline catalog bridge tests.
 //! The Ed25519 test seed is `[7; 32]`.
 
-pub(super) const ROOT: &str = "/nix/store/00000000000000000000000000000000-demo";
-
 pub(super) const KEY: &str = "test:6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
 
 pub(super) const INFO: &str = "StorePath: /nix/store/00000000000000000000000000000000-demo\n\
