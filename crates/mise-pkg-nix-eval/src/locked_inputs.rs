@@ -3,12 +3,13 @@
 //! contacts a forge, evaluates a flake or authenticates source bytes.
 //!
 //! [resolve] inspects only the graph. [reconcile] additionally checks root input
-//! declarations. Callers must independently authenticate the lock and root,
-//! verify each source tree and check child declarations before using inputs.
+//! declarations. [reconcile_all] checks all supplied flake trees. Callers must
+//! independently authenticate the lock and root and verify each source tree.
 //! The existing package planners still require root-only locks.
 
 mod declarations;
 mod source;
+mod trees;
 mod wire;
 
 use std::collections::BTreeMap;
@@ -16,6 +17,7 @@ use std::fmt;
 
 pub use declarations::reconcile;
 pub use source::{Forge, Source};
+pub use trees::{FlakeInput, reconcile_all};
 
 /// Labels are local to this lock. Two edges to one label share a single node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +43,8 @@ pub enum Error {
     Flake(crate::Error),
     DeclarationMismatch(String),
     SharedNode(String),
+    SourceSet,
+    AtNode { node: String, error: Box<Error> },
     UnsupportedVersion(u64),
     MissingNode(String),
     MissingInput { node: String, input: String },
@@ -59,6 +63,8 @@ impl fmt::Display for Error {
             Self::DeclarationMismatch(name) => {
                 write!(f, "input {name:?} does not match its lock declaration")
             }
+            Self::SourceSet => f.write_str("expected one source per non-root lock node"),
+            Self::AtNode { node, error } => write!(f, "flake node {node:?}: {error}"),
             Self::SharedNode(id) => write!(f, "multiple direct inputs share node {id:?}"),
             Self::InvalidLock => f.write_str("invalid flake lock structure"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported flake lock version {v}"),
@@ -80,6 +86,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Flake(error) => Some(error),
+            Self::AtNode { error, .. } => Some(error.as_ref()),
             _ => None,
         }
     }

@@ -20,7 +20,7 @@ struct Source<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TreeId(usize);
 
-const ROOT_TREE: TreeId = TreeId(0);
+pub(crate) const ROOT_TREE: TreeId = TreeId(0);
 
 pub(crate) struct Origin {
     tree: TreeId,

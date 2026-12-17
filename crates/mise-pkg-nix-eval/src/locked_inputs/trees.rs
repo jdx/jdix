@@ -1,0 +1,116 @@
+use super::declarations::{check_inputs, direct_urls};
+use super::{Error, Graph, Source, resolve_lock, wire};
+use crate::bundle::{Bundle, ROOT, ROOT_TREE, TreeId};
+use std::collections::BTreeMap;
+
+/// A caller-authenticated source tree for one non-root lock node.
+///
+/// The caller must verify the complete NAR against the trusted pin before
+/// selecting `source.dir`. Supply regular UTF-8 files relative to that
+/// directory, including `flake.nix`, without following symlinks. The
+/// evaluator checks descriptor agreement but cannot authenticate these bytes.
+/// The selected directory is a hard boundary. Even an unused path literal
+/// in a parsed file cannot reference its parent outside this view.
+pub struct FlakeInput<'a> {
+    pub source: &'a Source,
+    pub files: BTreeMap<String, String>,
+}
+
+/// Check the declarations of every flake before any outputs are evaluated.
+///
+/// Supply exactly one [FlakeInput] per non-root node, keyed by its lock
+/// label. The root and lock must be independently authenticated. Equal pins
+/// with distinct labels need separate entries. Source-only inputs and
+/// overrides are unsupported. A child's `follows` starts at that child,
+/// whereas the corresponding lock path starts at the graph root.
+///
+/// Uses the [same declaration subset](super::reconcile) and the
+/// [bundle limits](crate::plan_locked_package_bundle) across all trees
+/// together. A successful check establishes neither authenticity nor
+/// permission to execute a package.
+pub fn reconcile_all(
+    root: &BTreeMap<String, String>,
+    lock: &str,
+    inputs: &BTreeMap<String, FlakeInput<'_>>,
+) -> Result<Graph, Error> {
+    Ok(Prepared::new(root, lock, inputs)?.graph)
+}
+
+pub(crate) struct Prepared<'a> {
+    pub graph: Graph,
+    pub bundle: Bundle<'a>,
+    pub trees: BTreeMap<String, TreeId>,
+}
+
+impl<'a> Prepared<'a> {
+    pub(crate) fn new(
+        root: &'a BTreeMap<String, String>,
+        lock: &str,
+        inputs: &'a BTreeMap<String, FlakeInput<'_>>,
+    ) -> Result<Self, Error> {
+        let raw = wire::parse(lock)?;
+        let graph = resolve_lock(&raw)?;
+        if inputs.len() != graph.nodes.len() - 1 {
+            return Err(Error::SourceSet);
+        }
+        let urls = direct_urls(&raw, &graph)?;
+        let mut bundle = Bundle::new(root).map_err(Error::Flake)?;
+        let mut trees = BTreeMap::from([(graph.root.clone(), ROOT_TREE)]);
+        for (id, node) in &graph.nodes {
+            let Some(pin) = &node.source else { continue };
+            if !node.flake {
+                return Err(Error::UnsupportedSource(id.clone()));
+            }
+            let input = inputs.get(id).ok_or(Error::SourceSet)?;
+            if input.source != pin {
+                return Err(Error::InvalidSource(id.clone()));
+            }
+            let tree = bundle
+                .add_tree(&input.files)
+                .map_err(|e| at_node(id, Error::Flake(e)))?;
+            trees.insert(id.clone(), tree);
+        }
+        let prepared = Self {
+            graph,
+            bundle,
+            trees,
+        };
+        prepared.check(&raw, &urls)?;
+        Ok(prepared)
+    }
+
+    fn check(&self, raw: &wire::Lock, urls: &BTreeMap<&str, String>) -> Result<(), Error> {
+        // direct_urls rejected repeated direct targets. Visit each label
+        // along its unique declaration path, never along an alias. Carry
+        // input names, not labels, to compare root-relative lock paths.
+        let mut pending = vec![(&raw.root, Vec::new())];
+        let mut visited = 0;
+        while let Some((id, prefix)) = pending.pop() {
+            let (_, expr) = self
+                .bundle
+                .load(self.trees[id], ROOT)
+                .map_err(|e| at_node(id, Error::Flake(e)))?;
+            let edges = &raw.nodes[id].inputs;
+            check_inputs(expr, raw, urls, edges, &prefix).map_err(|e| at_node(id, e))?;
+            visited += 1;
+            for (name, edge) in edges {
+                if let wire::Input::Direct(child) = edge {
+                    let mut path = prefix.clone();
+                    path.push(name.as_str());
+                    pending.push((child, path));
+                }
+            }
+        }
+        if visited != self.graph.nodes.len() {
+            return Err(Error::Unreachable);
+        }
+        Ok(())
+    }
+}
+
+fn at_node(id: &str, error: Error) -> Error {
+    Error::AtNode {
+        node: id.into(),
+        error: Box::new(error),
+    }
+}
