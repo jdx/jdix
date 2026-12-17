@@ -224,3 +224,160 @@ fn fresh_process() {
     assert!(matches!(replay(), Err(BuildError::Output(_))));
     assert_eq!(dest.read_dir().unwrap().count(), 0);
 }
+
+#[test]
+fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
+    use super::{SRC_DRV, SRC_TEXT, SRC_URL, src};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::symlink;
+
+    let (root, _) = package("root\n");
+    let mut closure = super::closure();
+    closure.drv_path = SRC_DRV.into();
+    let cache = FakeCache::new();
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let plan = || {
+        root.plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |key| {
+            cache.fetch(key)
+        })
+        .unwrap()
+    };
+    let planned = plan();
+    assert_eq!(planned.plan().fetches(), [SRC_DRV]);
+    assert!(planned.plan().builds().is_empty());
+    assert!(matches!(
+        planned.execute_trusted(&dirs.prefix, &dirs.prefix),
+        Err(BuildError::Unsupported(_))
+    ));
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+    let bad = plan().execute_trusted_with_downloads(
+        |_| Ok(b"wrong".as_slice()),
+        &dirs.prefix,
+        &dirs.prefix,
+    );
+    assert!(matches!(bad, Err(BuildError::Fixed { .. })));
+    let (first, receipt) = plan()
+        .execute_trusted_with_downloads(
+            |url| {
+                assert_eq!(url, SRC_URL);
+                Ok(SRC_TEXT)
+            },
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    let dir = dirs.builds.parent().unwrap();
+    let path = dir.join("receipt");
+    let pin = receipt.publish(&path).unwrap();
+    let saved = LocalBuildReceipt::open(&path, pin).unwrap();
+    let replay = |r: &LocalBuildReceipt, dst: &Dirs| {
+        r.replay(
+            &root,
+            &closure,
+            &client,
+            &dirs.store,
+            &dirs.builds,
+            (&dst.prefix, &dst.prefix),
+        )
+    };
+    let dst = Dirs::new();
+    let next = replay(&saved, &dst).unwrap();
+    assert_eq!(next.fetched, first.fetched);
+    assert_eq!(next.origins[src()], Origin::Fetched);
+    assert!(next.built.is_empty() && next.cached.is_empty());
+    assert_eq!(
+        fs::read(&next.relocation.objects[0].path).unwrap(),
+        SRC_TEXT
+    );
+    // Supply a matching test pin to reach the checks past authentication.
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["version"], 3);
+    let mut downgraded = json.clone();
+    downgraded["version"] = 2.into();
+    let bytes = serde_json::to_vec(&downgraded).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        LocalBuildReceipt::open(&path, Sha256::digest(&bytes).into()),
+        Err(BuildError::Unsupported(_))
+    ));
+    for field in ["drv", "store_path", "nar_hash"] {
+        let mut changed = json.clone();
+        changed["fetched"][0][field] = "wrong".into();
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let forged = LocalBuildReceipt::open(&path, Sha256::digest(&bytes).into()).unwrap();
+        assert!(replay(&forged, &Dirs::new()).is_err());
+    }
+    let original = dirs
+        .builds
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let file = original.join(base(src()));
+    let other = dir.join("other");
+    fs::rename(&original, &other).unwrap();
+    assert!(replay(&saved, &Dirs::new()).is_err());
+    symlink(&other, &original).unwrap();
+    assert!(replay(&saved, &Dirs::new()).is_err());
+    fs::remove_file(&original).unwrap();
+    fs::rename(other, &original).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, b"tampered").unwrap();
+    assert!(matches!(
+        replay(&saved, &Dirs::new()),
+        Err(BuildError::Fixed { .. })
+    ));
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to trusted static BusyBox"]
+fn mixed_downloads_replay() {
+    use super::{BUILDER, BUSYBOX, ROOT_DRV, SRC_DRV, SRC_TEXT, SRC_URL, STDENV, src};
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    super::populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV]);
+    let mut closure = super::with_second_source();
+    closure.derivations.get_mut(ROOT_DRV).unwrap().json["env"]["keep_src"] = "1".into();
+    let (root, _) = package("mixed\n");
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let plan = || {
+        root.plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |key| {
+            cache.fetch(key)
+        })
+        .unwrap()
+    };
+    let recorded = plan();
+    assert_eq!(recorded.plan().builds().len(), 2);
+    assert_eq!(recorded.plan().fetches(), [SRC_DRV]);
+    assert!(matches!(
+        recorded.execute_trusted(&dirs.prefix, &dirs.prefix),
+        Err(BuildError::Unsupported(_))
+    ));
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+    let upstream = super::Upstream::new(SRC_URL, SRC_TEXT);
+    let (report, receipt) = plan()
+        .execute_trusted_with_downloads(|url| upstream.get(url), &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    assert_eq!(upstream.requested(), [SRC_URL]);
+    let dst = Dirs::new();
+    let again = receipt
+        .replay(
+            &root,
+            &closure,
+            &client,
+            &dirs.store,
+            &dirs.builds,
+            (&dst.prefix, &dst.prefix),
+        )
+        .unwrap();
+    assert_eq!(again.origins[src()], Origin::Fetched);
+    assert_eq!(report.origins, again.origins);
+    assert_eq!(report.built, again.built);
+    assert_eq!(report.fetched, again.fetched);
+    assert_eq!(report.cached, again.cached);
+}

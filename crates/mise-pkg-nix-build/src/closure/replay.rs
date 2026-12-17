@@ -1,6 +1,8 @@
 //! Offline reuse of an explicitly authorized local build.
 use super::{Body, Transport, private_dir};
-use crate::{BuildCache, BuildError, ClosurePlan, ClosureReport, LocalBuild, LocalFlake};
+use crate::{
+    BuildCache, BuildError, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, LocalFlake,
+};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::Client;
@@ -26,11 +28,7 @@ struct Inputs {
     narinfos: BTreeMap<String, Option<String>>,
 }
 
-/// The receipt format. Version 2 records each build's output name. A
-/// receipt of another version is refused before its fields are read, so
-/// each release rejects the other's receipts as unknown rather than
-/// malformed. Replay never rebuilds, so such a build must be redone.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// Only the version, read before the rest of a receipt.
 #[derive(Deserialize)]
@@ -44,6 +42,7 @@ struct Record {
     version: u32,
     inputs: Inputs,
     built: Vec<LocalBuild>,
+    fetched: Vec<FetchedOutput>,
 }
 
 /// A plan with the cache responses needed to verify its inputs again.
@@ -60,9 +59,10 @@ pub struct LocalBuildReceipt(Record);
 
 impl LocalFlake {
     /// Like [Self::plan] for a local `out` build, retaining signed metadata and
-    /// definite cache misses for offline replay. Only ordinary single-output
-    /// builds with no uncached fixed outputs are supported. For a fully cached
-    /// package use [ClosurePlan::substitute_recorded].
+    /// definite cache misses for offline replay. Supports single-output
+    /// builds and native fixed-output downloads. Inspect [ClosurePlan::fetches]
+    /// before authorizing downloads via [RecordedPlan::execute_trusted_with_downloads].
+    /// For fully cached packages use [ClosurePlan::substitute_recorded].
     pub fn plan_recorded<R: Read>(
         &self,
         closure: &FlakeClosure,
@@ -85,9 +85,9 @@ impl LocalFlake {
                 .ok_or_else(|| io::Error::other("local receipt too large"))?;
             body
         })?;
-        if plan.builds().is_empty() || !plan.fetches().is_empty() {
+        if plan.builds().is_empty() && plan.fetches().is_empty() {
             return Err(Unsupported(
-                "recording requires ordinary single-output local builds".into(),
+                "fully cached packages use substitution receipts".into(),
             ));
         }
         let mut narinfos = BTreeMap::new();
@@ -127,10 +127,20 @@ impl LocalFlake {
                 nar_hash: crate::derivation::store::nix32(&[0; 32]),
             });
         }
+        let fetched: Vec<_> = plan
+            .fetches()
+            .iter()
+            .map(|drv| FetchedOutput {
+                drv: drv.clone(),
+                store_path: closure.derivations[drv].outputs["out"].clone(),
+                nar_hash: crate::derivation::store::nix32(&[0; 32]),
+            })
+            .collect();
         let preview = Record {
             version: VERSION,
             inputs,
             built,
+            fetched,
         };
         preview.write_to(io::sink())?;
         Ok(RecordedPlan {
@@ -149,21 +159,41 @@ impl RecordedPlan {
     /// Run [ClosurePlan::execute_trusted] with fresh private build state.
     /// The caller must authorize the entire plan and keep all objects immutable
     /// and exclusively held through use. Publish only after success.
+    /// Rejects a plan requiring downloads before starting any builder.
     pub fn execute_trusted(
         self,
         output: &Path,
         prefix: &Path,
     ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
-        let report = self.plan.execute_trusted(
-            &mut BuildCache::default(),
+        if !self.plan.fetches().is_empty() {
+            return Err(Unsupported(
+                "local plan requires explicit fixed-output downloads".into(),
+            ));
+        }
+        self.execute_trusted_with_downloads(
             |_| Err::<io::Empty, _>(io::Error::other("unexpected download")),
             output,
             prefix,
-        )?;
+        )
+    }
+
+    /// As [Self::execute_trusted], also authorizing the plan's native
+    /// fixed-output downloads. Follow [crate::Fetcher::new] for the upstream
+    /// transport. Downloaded objects must be retained with the build outputs.
+    pub fn execute_trusted_with_downloads<R: Read>(
+        self,
+        upstream: impl FnMut(&str) -> io::Result<R>,
+        output: &Path,
+        prefix: &Path,
+    ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
+        let report =
+            self.plan
+                .execute_trusted(&mut BuildCache::default(), upstream, output, prefix)?;
         let receipt = LocalBuildReceipt(Record {
             version: VERSION,
             inputs: self.inputs,
             built: report.built.clone(),
+            fetched: report.fetched.clone(),
         });
         Ok((report, receipt))
     }
@@ -252,14 +282,14 @@ impl LocalBuildReceipt {
             .graph
             .as_ref()
             .ok_or_else(|| Invalid("missing local graph".into()))?;
-        let mut root = graph.replay(&self.0.built)?;
+        let mut root = graph.replay(&self.0.built, &self.0.fetched)?;
         let root = root
             .remove("out")
             .ok_or_else(|| Invalid("missing local root output".into()))?;
         plan.relocate(
             &root.runtime_closure,
             plan.cached.clone(),
-            Vec::new(),
+            self.0.fetched.clone(),
             self.0.built.clone(),
             destination.0,
             destination.1,
@@ -333,6 +363,7 @@ mod tests {
                 narinfos: BTreeMap::new(),
             },
             built: Vec::new(),
+            fetched: Vec::new(),
         })
     }
 
@@ -361,6 +392,9 @@ mod tests {
         let (winner, pin) = winners[0];
         let loaded = LocalBuildReceipt::open(&path, pin).unwrap();
         assert_eq!(loaded.0.inputs.snapshot, winner.to_string());
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["version"], VERSION);
+        assert_eq!(json["fetched"], serde_json::json!([]));
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         assert!(LocalBuildReceipt::open(&path, [0; 32]).is_err());
         let link = path.with_extension("link");
@@ -379,6 +413,21 @@ mod tests {
         assert!(matches!(
             LocalBuildReceipt::open(&path, pin),
             Err(BuildError::Unsupported(m)) if m.contains("version 1")
+        ));
+    }
+
+    #[test]
+    fn missing_download_list_is_invalid_even_without_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("receipt");
+        let mut json = serde_json::to_value(receipt(String::new()).0).unwrap();
+        json.as_object_mut().unwrap().remove("fetched");
+        let bytes = serde_json::to_vec(&json).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let pin = Sha256::digest(&bytes).into();
+        assert!(matches!(
+            LocalBuildReceipt::open(&path, pin),
+            Err(BuildError::Json(_))
         ));
     }
 
