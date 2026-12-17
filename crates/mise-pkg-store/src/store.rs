@@ -70,6 +70,11 @@ pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<
     Ok(InstalledSource { path, nar_hash })
 }
 
+pub(crate) enum InstallEvent<'a> {
+    Selected(&'a [crate::CachedObject]),
+    Verified(&'a Object),
+}
+
 impl Client {
     /// Resolve the complete closure, then verify and publish immutable objects
     /// one by one. Returns the root first. An error may leave complete verified
@@ -134,7 +139,7 @@ impl Client {
         store: &Path,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
         verbatim: bool,
-        check: impl FnOnce(&[crate::CachedObject]) -> io::Result<()>,
+        check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
     ) -> Result<Vec<Installed>, Error> {
         let mut caches = [CacheSource::new(self, &mut fetch)];
         require_root(
@@ -165,7 +170,7 @@ impl Client {
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
         verbatim: bool,
-        check: impl FnOnce(&[crate::CachedObject]) -> io::Result<()>,
+        mut check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
     ) -> Result<Option<Vec<Installed>>, Error> {
         // Anchor before any callback can change the working directory. Trim
         // trailing slashes and /. without resolving the final symlink.
@@ -193,7 +198,7 @@ impl Client {
             path: store.display().to_string(),
             source,
         })?;
-        check(&objects).map_err(|source| Error::Store {
+        check(InstallEvent::Selected(&objects)).map_err(|source| Error::Store {
             path: store.display().to_string(),
             source,
         })?;
@@ -243,6 +248,7 @@ impl Client {
                 // alone cannot distinguish a case-folded path alias.
                 crate::gc::check_reuse(&store, name).map_err(local)?;
             }
+            check(InstallEvent::Verified(object)).map_err(local)?;
             verified.insert(object.store_path.as_str());
         }
         let installed = objects

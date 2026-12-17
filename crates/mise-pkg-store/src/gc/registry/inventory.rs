@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{Client, Error, Installed, MAX_INFO, Object};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -115,7 +115,9 @@ impl Registry {
         root: &str,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
+        use store::InstallEvent;
         let mut infos = HashMap::new();
+        let mut verified = Vec::new();
         let installed = client.install_roots(
             &[root],
             &self.store,
@@ -130,20 +132,26 @@ impl Registry {
                 Ok(Box::new(Cursor::new(data)))
             },
             false,
-            |selection| {
-                self.check_selection(client, selection.iter().map(|item| &item.object), None)
+            |event| match event {
+                InstallEvent::Selected(selection) => {
+                    self.check_selection(client, selection.iter().map(|item| &item.object), None)
+                }
+                InstallEvent::Verified(object) => {
+                    verified.push(object.clone());
+                    Ok(())
+                }
             },
-        )?;
-        self.check_selection(
-            client,
-            installed.iter().map(|item| &item.object),
-            Some(&infos),
-        )
-        .map_err(|source| Error::Store {
-            path: self.store.display().to_string(),
-            source,
-        })?;
-        Ok(installed)
+        );
+        // Trees are published in dependency order. Even if verification
+        // of a later tree failed, retain evidence for every verified tree.
+        if !verified.is_empty() {
+            self.check_selection(client, verified.iter(), Some(&infos))
+                .map_err(|source| Error::Store {
+                    path: self.store.display().to_string(),
+                    source,
+                })?;
+        }
+        installed
     }
 
     // Reject known conflicts before downloading or publishing any archive.
@@ -173,28 +181,41 @@ impl Registry {
         let objects: HashMap<_, _> = selected
             .map(|object| (object.store_path.as_str(), object))
             .collect();
-        self.check_roots(|path, _| Ok(objects.get(path).copied()))?;
-        let mut missing = Vec::new();
+        let mut conflicts = HashSet::new();
+        self.check_roots(
+            |path, _| Ok(objects.get(path).copied()),
+            |path| {
+                conflicts.insert(path.to_owned());
+                Ok(())
+            },
+        )?;
+        // A concurrent writer can win after admission. Reject this install
+        // without withholding proofs for unrelated verified dependencies.
+        let mut error = (!conflicts.is_empty())
+            .then(|| invalid("registered root disagrees with signed metadata"));
         for object in objects.into_values() {
+            if conflicts.contains(&object.store_path) {
+                continue;
+            }
             let key = key(&object.store_path)?;
             let path = directory.join(&key);
             match read_record(&path) {
+                // Recompression or another mirror does not change the
+                // signed identity. Never silently replace signed edges.
                 Ok(text) => {
-                    // Recompression or another mirror does not change the
-                    // signed identity. Never silently replace signed edges.
-                    check_header(&text, object)?;
-                    parse(&text, client, &object.store_path)?;
+                    if let Err(err) = check_header(&text, object)
+                        .and_then(|()| parse(&text, client, &object.store_path))
+                    {
+                        error.get_or_insert(err);
+                    }
+                    continue;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    missing.push((object, key, path));
-                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-        }
-        let Some(infos) = infos else {
-            return Ok(());
-        };
-        for (object, key, path) in missing {
+            let Some(infos) = infos else {
+                continue;
+            };
             let mut file = pending_record(&directory)?;
             file.write_all(header(object)?.as_bytes())?;
             file.write_all(infos.get(&key).ok_or_else(|| invalid("missing narinfo"))?)?;
@@ -202,6 +223,9 @@ impl Registry {
             renameat_with(CWD, file.path(), CWD, &path, RenameFlags::NOREPLACE)?;
             file.disable_cleanup(true);
         }
-        sync_directory(&dir)
+        if infos.is_some() {
+            sync_directory(&dir)?;
+        }
+        error.map_or(Ok(()), Err)
     }
 }

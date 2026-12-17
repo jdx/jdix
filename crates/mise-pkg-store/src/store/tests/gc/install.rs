@@ -319,7 +319,7 @@ fn signed_inventory_and_durable_owners_reject_conflicting_edges_in_both_orders()
 }
 
 #[test]
-fn partial_archive_failure_never_looks_like_an_empty_or_complete_inventory() {
+fn partial_archive_failure_keeps_evidence_only_for_verified_dependencies() {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
@@ -342,7 +342,15 @@ fn partial_archive_failure_never_looks_like_an_empty_or_complete_inventory() {
     });
     assert!(install.is_err());
     assert!(store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
-    assert!(registry.objects(&root.client).is_err());
+    assert_eq!(
+        registry
+            .objects(&root.client)
+            .unwrap()
+            .iter()
+            .map(|o| o.store_path.as_str())
+            .collect::<Vec<_>>(),
+        [DEP]
+    );
     assert!(registry.observe(&inventory(&[]), 1, 0).is_err());
     let mut downloads = 0;
     drop(
@@ -435,4 +443,59 @@ fn known_conflict_never_publishes_an_unrecorded_dependency() {
     assert!(result.is_err());
     assert!(!store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
     assert_eq!(registry.objects(&original.client).unwrap(), before);
+}
+
+#[test]
+fn concurrent_conflict_preserves_the_winner_and_the_losers_verified_dependency() {
+    for (same_bytes, pin) in [(true, false), (true, true), (false, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let registry = Registry::initialize(&store).unwrap();
+        let original = fixture();
+        let bytes = nar(&[
+            "(",
+            "type",
+            "regular",
+            "contents",
+            if same_bytes { "data" } else { "other" },
+            ")",
+        ]);
+        let changed = Cache::signed(ROOT, DEP, &bytes, &bytes);
+        let dep = Cache::signed(DEP, "", &bytes, &bytes);
+        let mut admitted = false;
+        let result = registry.install(&changed.client, ROOT, |key| {
+            if key.starts_with("nar/") {
+                // Deterministically finish another install after admission
+                // but before the losing writer publishes its dependency.
+                assert!(!admitted);
+                admitted = true;
+                let winner = registry
+                    .install(&original.client, ROOT, |key| Ok(original.fetch(key)))
+                    .unwrap();
+                if pin {
+                    registry.pin(winner.root()).unwrap();
+                }
+            }
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                changed.fetch(key)
+            })
+        });
+        assert!(admitted && result.is_err());
+        let objects = registry.objects(&original.client).unwrap();
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[0], identity(&original));
+        assert_eq!(objects[1].store_path, DEP);
+        let entries = objects
+            .iter()
+            .map(|object| Entry {
+                object,
+                unreferenced_since: None,
+            })
+            .collect::<Vec<_>>();
+        let plan = registry.observe(&inventory(&entries), 1, 0).unwrap();
+        assert_eq!(plan.objects[0].is_candidate(), !pin);
+        assert!(plan.objects[1].is_candidate());
+    }
 }
