@@ -46,7 +46,7 @@ fn plan(
 ) -> Result<ClosurePlan, BuildError> {
     ClosurePlan::with_public_go_proxy(
         closure,
-        "out",
+        Some("out"),
         &cache.client(),
         (&dirs.store, &dirs.builds),
         &BTreeMap::new(),

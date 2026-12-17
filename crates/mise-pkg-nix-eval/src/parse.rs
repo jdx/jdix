@@ -158,7 +158,6 @@ pub(crate) struct ParseState {
 }
 
 impl ParseState {
-    #[cfg(feature = "verified-sources")]
     pub(crate) fn archive(tokens: usize, module_bytes: usize) -> Self {
         Self {
             archive: true,

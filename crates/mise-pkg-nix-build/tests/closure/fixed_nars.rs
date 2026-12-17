@@ -39,7 +39,7 @@ fn plan(
 ) -> Result<ClosurePlan, BuildError> {
     ClosurePlan::with_fixed_nars(
         closure,
-        "out",
+        Some("out"),
         &cache.client(),
         (&dirs.store, &dirs.builds),
         &BTreeMap::new(),

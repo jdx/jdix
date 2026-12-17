@@ -1,4 +1,4 @@
-use super::{Env, Eval, FieldName, Fields, Head, Id, Thunk};
+use super::{Env, Eval, FieldName, Fields, Frame, Head, Id, Thunk};
 use crate::parse::{Binding, Bindings, Expr, Param};
 use crate::{Error, Result};
 use std::cmp::Ordering;
@@ -22,7 +22,7 @@ impl<'a> Eval<'a> {
         // Only static names introduce lexical bindings, even in a recursive set.
         let ids = Rc::new(ids);
         let scope = if recursive {
-            env.extend(ids.clone())
+            env.extend(Frame::Shared(ids.clone()))
         } else {
             env.clone()
         };
@@ -198,7 +198,7 @@ impl<'a> Eval<'a> {
         let bindings = match param {
             Param::Name(name) => {
                 self.charge(name.len())?;
-                [(self.names.parsed(name), arg)].into()
+                return Ok(env.extend(Frame::Argument(name, arg)));
             }
             Param::Fields { names, open, alias } => {
                 let fields = match self.force(arg, depth)? {
@@ -257,7 +257,7 @@ impl<'a> Eval<'a> {
         };
         // Install all parameters before capturing the scope for defaults.
         // A missing field can refer to any sibling, including a later default.
-        let scope = env.extend(Rc::new(bindings));
+        let scope = env.extend(Frame::Shared(Rc::new(bindings)));
         self.heap.extend(
             defaults
                 .into_iter()

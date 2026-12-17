@@ -12,8 +12,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 // v2: placeholders resolve to the output path, and structured attributes
-// reach the builder through files.
-const POLICY: &str = "mise-pkg-nix-build-store-v2";
+// reach the builder through files. v3: every output of a derivation.
+const POLICY: &str = "mise-pkg-nix-build-store-v3";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// Sandbox locations that the executor provides itself.
@@ -63,28 +63,50 @@ pub struct StoreInputs {
 pub struct StorePlan {
     pub(crate) id: String,
     pub(crate) directory: PathBuf,
-    pub(crate) output: String,
+    /// Every output name and its store base name.
+    pub(crate) outputs: BTreeMap<String, String>,
     pub(crate) builder: String,
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
     /// Structured attributes or ordinary `passAsFile` values, relative to /build.
     pub(crate) build_files: Vec<(String, String)>,
-    pub(crate) checks: Option<OutputChecks>,
+    /// `outputChecks` of structured attributes, by output name.
+    pub(crate) checks: BTreeMap<String, OutputChecks>,
     /// Mounted objects by base name, closed under references.
     pub(crate) closure: BTreeMap<String, LocalObject>,
     /// Sandbox path and the resolved private source.
     pub(crate) sandbox_paths: Vec<(String, PathBuf)>,
+    /// Outputs that are already valid, such as a cached `dev` of a
+    /// derivation whose `out` is missing. The builder still creates them,
+    /// but like Nix, the result keeps the existing objects. Their closures,
+    /// by base name, are never mounted.
+    pub(crate) kept: BTreeSet<String>,
+    pub(crate) kept_closure: BTreeMap<String, LocalObject>,
 }
 
-/// A successful build, still at its original store path internally.
+/// One output of a successful build, still at its original store path
+/// internally.
 #[derive(Debug, Clone)]
 pub struct StoreOutput {
     /// The private output tree, its NAR hash and the references found in it.
     /// The path is `<build directory>/<hash>-<name>`.
     pub object: LocalObject,
     pub recipe_id: String,
-    /// The output first, then every object reachable from its references.
+    /// The output first, then every object reachable from its references,
+    /// including other outputs of the same derivation.
     pub runtime_closure: Vec<LocalObject>,
+}
+
+/// Every output of one build, by output name.
+pub type StoreOutputs = BTreeMap<String, StoreOutput>;
+
+/// The audited outputs of one build.
+#[derive(Debug)]
+pub(crate) struct Built {
+    /// The NAR hash of every output the builder created, kept ones included.
+    pub(crate) nar_hashes: BTreeMap<String, String>,
+    /// Every output except the kept ones, by name.
+    pub(crate) outputs: StoreOutputs,
 }
 
 pub(crate) fn hash_part(name: &str) -> [u8; 32] {
@@ -186,7 +208,7 @@ pub(super) fn check_references(
 ) -> Result<(), BuildError> {
     let builder = drv.builder.strip_prefix(STORE).unwrap_or_default();
     let object = builder.split('/').next().unwrap_or_default();
-    if object == drv.outputs["out"].path || !allowed(object) {
+    if drv.outputs.values().any(|o| o.path == object) || !allowed(object) {
         return Err(Invalid(format!(
             "builder outside the closure: {}",
             drv.builder
@@ -435,7 +457,7 @@ impl StorePlan {
     /// Plan an isolated Linux build from a trusted official runtime evaluation.
     /// Bind every direct edge in `inputs` and supply the verified objects of
     /// their closures. The builder sees each object read-only at its original
-    /// store path, and creates its output at the original output path. The
+    /// store path, and creates each output at its original path. The
     /// output appears under `builds`, an existing canonical private directory.
     /// No code runs during this step.
     pub fn from_runtime(
@@ -449,7 +471,13 @@ impl StorePlan {
             ));
         }
         let json = crate::runtime::document(plan)?;
-        let doc: Document = serde_json::from_slice(&json)?;
+        let doc: Document =
+            serde_json::from_slice(&json).map_err(|error| {
+                match Derivation::parse(&plan.drv_path, &plan.derivation.to_string()) {
+                    Err(unsupported @ Unsupported(_)) => unsupported,
+                    _ => error.into(),
+                }
+            })?;
         let (name, drv) = doc.derivations.into_iter().next().unwrap();
         drv.validate(&name)?;
         private_dir(builds)?;
@@ -469,7 +497,11 @@ impl StorePlan {
         context: &Context<'_>,
         bindings: &BTreeMap<Input, String>,
     ) -> Result<Self, BuildError> {
-        let out = drv.outputs["out"].path.as_str();
+        let outputs: BTreeMap<&str, &str> = drv
+            .outputs
+            .iter()
+            .map(|(name, output)| (name.as_str(), output.path.as_str()))
+            .collect();
         let required = drv.inputs.required()?;
         if !bindings.keys().eq(required.iter()) {
             let missing = required.iter().find(|i| !bindings.contains_key(i));
@@ -490,10 +522,12 @@ impl StorePlan {
             roots.push(split_source(source)?.0);
         }
         let closure = context.pool.closure(roots)?;
-        if closure.contains_key(out) {
+        if let Some(out) = outputs.values().find(|out| closure.contains_key(**out)) {
             return Err(Invalid(format!("output {STORE}{out} is also an input")));
         }
-        check_references(drv, |name| name == out || closure.contains_key(name))?;
+        check_references(drv, |name| {
+            outputs.values().any(|out| *out == name) || closure.contains_key(name)
+        })?;
         let mut sandbox_paths = Vec::new();
         for (target, source) in context.sandbox_paths {
             sandbox_paths.push((target.clone(), resolve(source, &closure)?));
@@ -534,17 +568,32 @@ impl StorePlan {
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
-        // Nix resolves the output placeholder in everything the builder sees,
-        // but the recipe identity keeps the derivation as written.
-        let (placeholder, path) = (placeholder("out"), format!("{STORE}{out}"));
-        let resolve = |s: &str| s.replace(&placeholder, &path);
+        // Nix resolves each output's placeholder in everything the builder
+        // sees, but the recipe identity keeps the derivation as written.
+        let placeholders: Vec<_> = outputs
+            .iter()
+            .map(|(name, path)| (placeholder(name), format!("{STORE}{path}")))
+            .collect();
+        let resolve = |s: &str| {
+            let mut s = s.to_owned();
+            for (placeholder, path) in &placeholders {
+                if s.contains(placeholder.as_str()) {
+                    s = s.replace(placeholder.as_str(), path);
+                }
+            }
+            s
+        };
+        let owned: BTreeMap<String, String> = outputs
+            .iter()
+            .map(|(name, path)| ((*name).to_owned(), (*path).to_owned()))
+            .collect();
         // Structured attributes reach the builder only through the two files.
         let mut build_files = Vec::new();
         let checks = match &drv.structured_attrs {
             Some(attrs) => {
                 // Like Nix, render first and rewrite the text, so keys
                 // keep the order of the attributes as written.
-                let (json, sh) = structured::files(attrs, out);
+                let (json, sh) = structured::files(attrs, &owned);
                 for (name, file, text) in [
                     ("NIX_ATTRS_JSON_FILE", structured::JSON_FILE, json),
                     ("NIX_ATTRS_SH_FILE", structured::SH_FILE, sh),
@@ -552,7 +601,7 @@ impl StorePlan {
                     env.insert(name.into(), format!("/build/{file}"));
                     build_files.push((file.into(), resolve(&text)));
                 }
-                OutputChecks::parse(attrs, out)?
+                OutputChecks::parse(attrs, &outputs)?
             }
             None => {
                 let names: BTreeSet<_> = drv
@@ -574,7 +623,7 @@ impl StorePlan {
                         env.insert(key.clone(), resolve(value));
                     }
                 }
-                None
+                BTreeMap::new()
             }
         };
         for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
@@ -586,7 +635,7 @@ impl StorePlan {
         Ok(Self {
             directory: context.builds.join(hex::encode(place)),
             id,
-            output: out.to_owned(),
+            outputs: owned,
             builder: drv.builder.clone(),
             args: drv.args.iter().map(|a| resolve(a)).collect(),
             env,
@@ -594,7 +643,41 @@ impl StorePlan {
             checks,
             closure,
             sandbox_paths,
+            kept: BTreeSet::new(),
+            kept_closure: BTreeMap::new(),
         })
+    }
+
+    /// Keep these already valid outputs, which `pool` holds along with
+    /// their closures, instead of the builder's copies. At least one output
+    /// must remain to build.
+    pub(super) fn keep(&mut self, kept: BTreeSet<String>, pool: &Pool) -> Result<(), BuildError> {
+        if kept.is_empty() {
+            return Ok(());
+        }
+        if kept.len() >= self.outputs.len() {
+            return Err(Invalid("every output is already valid".into()));
+        }
+        let mut roots = Vec::new();
+        for name in &kept {
+            let path = self
+                .outputs
+                .get(name)
+                .ok_or_else(|| Invalid(format!("no output {name} to keep")))?;
+            roots.push(path.as_str());
+        }
+        let closure = pool.closure(roots)?;
+        // A kept output that needs a rebuilt one could not be valid.
+        if let Some((name, _)) = self
+            .outputs
+            .iter()
+            .find(|(name, path)| !kept.contains(*name) && closure.contains_key(*path))
+        {
+            return Err(Invalid(format!("a kept output refers to output {name}")));
+        }
+        self.kept_closure = closure;
+        self.kept = kept;
+        Ok(())
     }
 
     /// SHA-256 over the executor policy, the derivation, its bindings, sandbox
@@ -606,14 +689,21 @@ impl StorePlan {
         &self.id
     }
 
-    /// The original output path the builder creates.
-    pub fn store_path(&self) -> String {
-        format!("{STORE}{}", self.output)
+    /// The original path of every output the builder creates, by output name.
+    pub fn store_paths(&self) -> BTreeMap<String, String> {
+        self.outputs
+            .iter()
+            .map(|(name, path)| (name.clone(), format!("{STORE}{path}")))
+            .collect()
     }
 
-    /// The private output after a successful build.
-    pub fn output_path(&self) -> PathBuf {
-        self.directory.join(&self.output)
+    /// Where each private output will be after a successful build, by
+    /// output name.
+    pub fn output_paths(&self) -> BTreeMap<String, PathBuf> {
+        self.outputs
+            .iter()
+            .map(|(name, path)| (name.clone(), self.directory.join(path)))
+            .collect()
     }
 
     /// Run synchronously under Bubblewrap, inheriting stdout and stderr. The
@@ -621,10 +711,16 @@ impl StorePlan {
     /// the build directory exclusively. Builders must wait for their children.
     ///
     /// An existing build directory is never reused or deleted. After the build,
-    /// the output must be a regular file or directory. Its NAR is scanned for the
-    /// hash parts of the mounted closure and the output itself, as Nix does. Any
-    /// other complete store reference fails the build.
-    pub fn execute_trusted(self) -> Result<StoreOutput, BuildError> {
+    /// every output must be a regular file or directory. Each one's NAR is
+    /// scanned for the hash parts of the mounted closure and of every output,
+    /// as Nix does. Any other complete store reference fails the build, and
+    /// so do references that make outputs refer to each other in a cycle.
+    /// Returns each output by name.
+    pub fn execute_trusted(self) -> Result<StoreOutputs, BuildError> {
+        Ok(self.execute_built()?.outputs)
+    }
+
+    pub(crate) fn execute_built(self) -> Result<Built, BuildError> {
         check_sandbox()?;
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -655,7 +751,7 @@ impl StorePlan {
         fs::write(etc.join("hosts"), "127.0.0.1 localhost\n::1 localhost\n")
     }
 
-    fn run(&self) -> Result<StoreOutput, BuildError> {
+    fn run(&self) -> Result<Built, BuildError> {
         let store = self.directory.join("store");
         let build = self.directory.join("build");
         let etc = self.directory.join("etc");
@@ -683,11 +779,12 @@ impl StorePlan {
         remove_tree(&build)?;
         remove_tree(&etc)?;
         // Bubblewrap leaves an empty mount point for every mounted object.
-        // Anything else besides the output was written by the builder.
+        // Anything else besides the outputs was written by the builder.
+        let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
         for entry in fs::read_dir(&store)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name.to_str() == Some(&self.output) {
+            if name.to_str().is_some_and(|n| outputs.contains(n)) {
                 continue;
             }
             let path = entry.path();
@@ -703,48 +800,157 @@ impl StorePlan {
                 fs::remove_file(path)?;
             }
         }
-        let path = self.output_path();
-        fs::rename(store.join(&self.output), &path)
-            .map_err(|_| BuildError::Output(self.directory.join(&self.output)))?;
+        for output in &outputs {
+            let path = self.directory.join(output);
+            fs::rename(store.join(output), &path).map_err(|_| BuildError::Output(path.clone()))?;
+            output::canonicalize(&path, 0)?;
+        }
         fs::remove_dir(&store)?;
-        output::canonicalize(&path, 0)?;
         self.audit()
     }
 
-    /// Hash and scan the output, then apply the derivation's output checks.
-    pub(crate) fn audit(&self) -> Result<StoreOutput, BuildError> {
+    /// Hash and scan every output, reject reference cycles between them,
+    /// then apply the derivation's output checks.
+    pub(crate) fn audit(&self) -> Result<Built, BuildError> {
         let mut candidates = BTreeMap::new();
-        for name in self.closure.keys().chain([&self.output]) {
+        for name in self.closure.keys().chain(self.outputs.values()) {
             candidates.insert(hash_part(name), format!("{STORE}{name}"));
         }
-        let audit = output::audit_store(&self.output_path(), &candidates)?;
-        let output = self.finish(audit.nar_sha256, audit.references);
-        if let Some(checks) = &self.checks {
-            checks.check(&output, audit.nar_size)?;
+        let mut audits = BTreeMap::new();
+        for (name, path) in &self.outputs {
+            // Like Nix, every output must exist, even one already valid.
+            let path = self.directory.join(path);
+            if path.symlink_metadata().is_err() {
+                return Err(BuildError::Output(path));
+            }
+            let audit = output::audit_store(&path, &candidates)?;
+            audits.insert(name.as_str(), audit);
         }
-        Ok(output)
+        self.check_cycles(&audits)?;
+        let nar_hashes = audits
+            .iter()
+            .map(|(name, audit)| ((*name).to_owned(), nix32(&audit.nar_sha256)))
+            .collect();
+        let objects: BTreeMap<&str, LocalObject> = audits
+            .iter()
+            .map(|(name, audit)| {
+                let path = &self.outputs[*name];
+                let object = match self.kept_closure.get(path) {
+                    Some(kept) if self.kept.contains(*name) => kept.clone(),
+                    _ => LocalObject {
+                        store_path: format!("{STORE}{path}"),
+                        nar_hash: nix32(&audit.nar_sha256),
+                        path: self.directory.join(path),
+                        references: audit.references.clone(),
+                    },
+                };
+                (path.as_str(), object)
+            })
+            .collect();
+        let mut outputs = BTreeMap::new();
+        for (name, audit) in &audits {
+            let path = self.outputs[*name].as_str();
+            let output = self.finish(&objects, path);
+            if self.kept.contains(*name) {
+                // Both the rebuilt copy and the valid object kept in its
+                // place must pass the output's checks.
+                if let Some(checks) = self.checks.get(*name) {
+                    let mut rebuilt = objects.clone();
+                    rebuilt.insert(
+                        path,
+                        LocalObject {
+                            store_path: format!("{STORE}{path}"),
+                            nar_hash: nix32(&audit.nar_sha256),
+                            path: self.directory.join(path),
+                            references: audit.references.clone(),
+                        },
+                    );
+                    checks.check(&self.finish(&rebuilt, path), audit.nar_size)?;
+                    checks.check(&output, output::nar_size(&output.object.path)?)?;
+                }
+                continue;
+            }
+            if let Some(checks) = self.checks.get(*name) {
+                checks.check(&output, audit.nar_size)?;
+            }
+            outputs.insert((*name).to_owned(), output);
+        }
+        Ok(Built {
+            nar_hashes,
+            outputs,
+        })
     }
 
-    fn finish(&self, nar_sha256: [u8; 32], references: BTreeSet<String>) -> StoreOutput {
-        let object = LocalObject {
-            store_path: self.store_path(),
-            nar_hash: nix32(&nar_sha256),
-            path: self.output_path(),
-            references,
+    /// Nix registers the outputs of one build in dependency order and fails
+    /// when the outputs refer to each other in a cycle. A self-reference is
+    /// fine.
+    fn check_cycles(&self, audits: &BTreeMap<&str, output::Audit>) -> Result<(), BuildError> {
+        let by_path: BTreeMap<String, &str> = self
+            .outputs
+            .iter()
+            .map(|(name, path)| (format!("{STORE}{path}"), name.as_str()))
+            .collect();
+        let edges = |name: &str| -> Vec<&str> {
+            audits[name]
+                .references
+                .iter()
+                .filter_map(|r| by_path.get(r).copied())
+                .filter(|other| *other != name)
+                .collect()
         };
+        // Iterative depth-first search: grey on the stack, black when done.
+        let mut done = BTreeSet::new();
+        for &start in audits.keys() {
+            if done.contains(start) {
+                continue;
+            }
+            let mut stack = vec![(start, edges(start), 0)];
+            let mut grey = BTreeSet::from([start]);
+            while let Some((name, next, index)) = stack.last_mut() {
+                let Some(&child) = next.get(*index) else {
+                    grey.remove(*name);
+                    done.insert(*name);
+                    stack.pop();
+                    continue;
+                };
+                *index += 1;
+                if grey.contains(child) {
+                    return Err(BuildError::OutputCycle {
+                        output: child.to_owned(),
+                        from: (*name).to_owned(),
+                    });
+                }
+                if !done.contains(child) {
+                    grey.insert(child);
+                    stack.push((child, edges(child), 0));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One output's object and runtime closure. Sibling outputs come from
+    /// `objects`, the rest from the mounted or kept closures.
+    fn finish(&self, objects: &BTreeMap<&str, LocalObject>, path: &str) -> StoreOutput {
+        let object = objects[path].clone();
         let mut pending: Vec<_> = object
             .references
             .iter()
             .map(|r| r[STORE.len()..].to_owned())
             .collect();
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeSet::from([path.to_owned()]);
         let mut runtime_closure = vec![object.clone()];
         while let Some(name) = pending.pop() {
-            if name == self.output || !seen.insert(name.clone()) {
+            if !seen.insert(name.clone()) {
                 continue;
             }
-            // Audited references and closure members are always mounted.
-            let dependency = &self.closure[&name];
+            // Audited references and closure members are always mounted,
+            // outputs of this build or kept.
+            let dependency = objects
+                .get(name.as_str())
+                .or_else(|| self.closure.get(&name))
+                .or_else(|| self.kept_closure.get(&name))
+                .expect("audited references are known objects");
             pending.extend(
                 dependency
                     .references

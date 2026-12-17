@@ -125,7 +125,7 @@ pub struct ResolvedInstallable {
     /// Only present for [Installable::App]. An untrusted logical store path,
     /// with no guarantee that the file exists or is safe to run.
     pub program: Option<String>,
-    /// Untrusted cache suggestions in `nixConfig` across the locked flakes.
+    /// Untrusted settings in `nixConfig` across the locked flakes.
     /// Only recognized setting names are reported, once each in sorted order.
     /// The values are never applied. Callers may warn about the ignored names.
     pub ignored_nix_config: Vec<&'static str>,
@@ -149,6 +149,12 @@ pub struct FlakeClosure {
     pub attribute: String,
     /// The package's `.drv` store path.
     pub drv_path: String,
+    /// The output `nix build` selects: the package's `outputName`, `out`
+    /// when it has none, or for an app the output that holds its program.
+    /// `None` when `outputName` is not a string or throws, so only a caller
+    /// that names the output itself can use the package, as with Nix's
+    /// `^out`. Also `None` for a development shell, which never reads it.
+    pub output_name: Option<String>,
     /// Every derivation in the closure, including the package, by full
     /// `.drv` store path.
     pub derivations: BTreeMap<String, ClosureDerivation>,
@@ -390,6 +396,7 @@ pub fn resolve_installable_at_with_git(
     let closure = FlakeClosure {
         attribute: found.attribute,
         drv_path: found.drv_path,
+        output_name: found.output_name,
         derivations: found
             .derivations
             .into_iter()
@@ -412,6 +419,9 @@ fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
         ("rev", Meta::Text(pin.rev.clone())),
         ("shortRev", Meta::Text(pin.rev.chars().take(7).collect())),
     ];
+    if pin.forge == locked_inputs::Forge::GithubGit {
+        info.push(("submodules", Meta::Bool(false)));
+    }
     if let Some(time) = pin.last_modified {
         info.extend(modified_fields(time));
     }

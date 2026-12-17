@@ -45,6 +45,7 @@ pub(crate) struct Evaluated {
     pub attribute: String,
     pub program: Option<String>,
     pub drv_path: String,
+    pub output_name: Option<String>,
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
     pub generated_sources: BTreeMap<String, Vec<u8>>,
@@ -90,11 +91,37 @@ impl<'a> Eval<'a> {
         let flake = self.force(ids[root], 0)?;
         let (attribute, value) = self.installable(flake, system, installable)?;
         if matches!(installable, Installable::App(_)) {
-            let (drv_path, program) = self.app(&attribute, value)?;
-            return self.closure(attribute, drv_path, Some(program));
+            let (drv_path, program, output) = self.app(&attribute, value)?;
+            return self.closure(attribute, drv_path, Some(output), Some(program));
         }
         let drv_path = self.package_drv(&value)?;
-        self.closure(attribute, drv_path, None)
+        // `nix develop` uses the derivation itself, never its outputName.
+        let output = match installable {
+            Installable::DevShell(_) => None,
+            _ => self.package_output(&value)?,
+        };
+        self.closure(attribute, drv_path, output, None)
+    }
+
+    /// The package's `outputName`, the output `nix build` selects when
+    /// `meta.outputsToInstall` does not list others. `out` when absent.
+    /// `None` when it is not a string or fails as `builtins.tryEval` would
+    /// catch: like Nix, that fails only once the default output is needed,
+    /// not for a caller that names the output.
+    fn package_output(&mut self, value: &Head<'a>) -> Result<Option<String>> {
+        let name = self.recover(|eval| {
+            Ok(
+                match eval
+                    .try_select(value, "outputName", 0)?
+                    .map(Head::without_context)
+                {
+                    None => Some("out".into()),
+                    Some(Head::String(name)) => Some(name.to_string()),
+                    Some(_) => None,
+                },
+            )
+        })?;
+        Ok(name.flatten())
     }
 
     fn package_drv(&mut self, value: &Head<'a>) -> Result<String> {
@@ -230,6 +257,7 @@ impl<'a> Eval<'a> {
         &mut self,
         attribute: String,
         drv_path: String,
+        output_name: Option<String>,
         program: Option<String>,
     ) -> Result<Evaluated> {
         let mut records = self.identities.records.take().unwrap_or_default();
@@ -272,6 +300,7 @@ impl<'a> Eval<'a> {
             attribute,
             program,
             drv_path,
+            output_name,
             derivations,
             sources,
             generated_sources,

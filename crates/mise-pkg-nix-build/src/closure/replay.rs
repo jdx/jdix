@@ -28,6 +28,18 @@ struct Inputs {
     narinfos: BTreeMap<String, Option<String>>,
 }
 
+/// Version 2 records each build's output name. Version 3 adds downloads.
+/// Check the version before decoding the rest of the receipt so an older
+/// format with missing fields is reported as unsupported.
+const VERSION: u32 = 2;
+const DOWNLOAD_VERSION: u32 = 3;
+
+/// Only the version, read before the rest of a receipt.
+#[derive(Deserialize)]
+struct Version {
+    version: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -66,7 +78,7 @@ impl LocalFlake {
     ) -> Result<RecordedPlan, BuildError> {
         let mut transport = Transport::new(fetch);
         let mut remaining = LIMIT;
-        let plan = self.plan(closure, "out", client, store, builds, |key| {
+        let plan = self.plan(closure, Some("out"), client, store, builds, |key| {
             let body = transport.get(key);
             let size = match &body {
                 Ok(Body::Live(_)) => return body,
@@ -114,6 +126,7 @@ impl LocalFlake {
             }
             built.push(LocalBuild {
                 drv: drv.clone(),
+                output: name.clone(),
                 store_path: path.clone(),
                 recipe_id: hex::encode([0; 32]),
                 nar_hash: crate::derivation::store::nix32(&[0; 32]),
@@ -223,9 +236,17 @@ impl LocalBuildReceipt {
         if bytes.len() > LIMIT || Sha256::digest(&bytes)[..] != pin {
             return Err(Invalid("local build receipt digest mismatch".into()));
         }
+        let Version { version } = serde_json::from_slice(&bytes)?;
+        if !matches!(version, VERSION | DOWNLOAD_VERSION) {
+            return Err(Unsupported(format!(
+                "unknown local build receipt version {version}"
+            )));
+        }
         let record: Record = serde_json::from_slice(&bytes)?;
-        if record.version != Record::version(&record.fetched) {
-            return Err(Unsupported("unknown local build receipt version".into()));
+        if version != Record::version(&record.fetched) {
+            return Err(Unsupported(
+                "inconsistent local build receipt version".into(),
+            ));
         }
         Ok(Self(record))
     }
@@ -272,7 +293,10 @@ impl LocalBuildReceipt {
             .graph
             .as_ref()
             .ok_or_else(|| Invalid("missing local graph".into()))?;
-        let root = graph.replay(&self.0.built, &self.0.fetched)?;
+        let mut root = graph.replay(&self.0.built, &self.0.fetched)?;
+        let root = root
+            .remove("out")
+            .ok_or_else(|| Invalid("missing local root output".into()))?;
         plan.relocate(
             &root.runtime_closure,
             plan.cached.clone(),
@@ -295,7 +319,11 @@ fn directory(path: &Path) -> Result<&Path, BuildError> {
 impl Record {
     // Keep the original format for graphs without native downloads.
     fn version(fetched: &[FetchedOutput]) -> u32 {
-        if fetched.is_empty() { 1 } else { 2 }
+        if fetched.is_empty() {
+            VERSION
+        } else {
+            DOWNLOAD_VERSION
+        }
     }
 
     fn write_to(&self, file: impl Write) -> Result<[u8; 32], BuildError> {
@@ -346,7 +374,7 @@ mod tests {
 
     fn receipt(snapshot: String) -> LocalBuildReceipt {
         LocalBuildReceipt(Record {
-            version: 1,
+            version: VERSION,
             inputs: Inputs {
                 snapshot,
                 attribute: String::new(),
@@ -385,7 +413,7 @@ mod tests {
         let loaded = LocalBuildReceipt::open(&path, pin).unwrap();
         assert_eq!(loaded.0.inputs.snapshot, winner.to_string());
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(json["version"], 1);
+        assert_eq!(json["version"], VERSION);
         assert!(json.get("fetched").is_none());
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         assert!(LocalBuildReceipt::open(&path, [0; 32]).is_err());
@@ -396,7 +424,16 @@ mod tests {
         fs::write(&path, b"{").unwrap();
         assert!(LocalBuildReceipt::open(&path, pin).is_err());
         assert!(loaded.publish(&path).is_err());
-        assert_eq!(fs::read(path).unwrap(), b"{");
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        // A receipt of another version is unknown, not malformed, even
+        // though its records lack fields this version requires.
+        let old = br#"{"version":1,"inputs":{},"built":[{"drv":"x"}]}"#;
+        fs::write(&path, old).unwrap();
+        let pin = Sha256::digest(old).into();
+        assert!(matches!(
+            LocalBuildReceipt::open(&path, pin),
+            Err(BuildError::Unsupported(m)) if m.contains("version 1")
+        ));
     }
 
     #[test]

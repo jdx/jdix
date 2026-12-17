@@ -1,6 +1,6 @@
 #[cfg(feature = "verified-sources")]
 use super::builtins;
-use super::{Env, Eval, Head, Scope, StringBuffer, Thunk, attributes::Access};
+use super::{Env, Eval, Frame, Head, StringBuffer, Thunk, attributes::Access};
 use crate::parse::{Comparison, Expr};
 use crate::{Error, Result};
 use std::rc::Rc;
@@ -74,11 +74,8 @@ impl<'a> Eval<'a> {
                     None => self.resolve_with(name, env, depth),
                 },
                 Expr::With(source, body) => {
-                    scope = Some(Rc::new(Scope {
-                        parent: Some(env.clone()),
-                        with_source: Some(self.push(Thunk::Pending(source, env.clone()))),
-                        ..Scope::default()
-                    }));
+                    let id = self.push(Thunk::Pending(source, env.clone()));
+                    scope = Some(env.extend(Frame::With(id)));
                     expr = body;
                     continue;
                 }
@@ -99,7 +96,7 @@ impl<'a> Eval<'a> {
                 }
                 Expr::Let(fields, body) => {
                     let bindings = self.bind(fields, env, true, depth)?;
-                    scope = Some(env.extend(bindings));
+                    scope = Some(env.extend(Frame::Shared(bindings)));
                     expr = body;
                     continue;
                 }

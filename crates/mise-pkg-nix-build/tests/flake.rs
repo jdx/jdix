@@ -19,6 +19,11 @@ const FIXTURE: &str = concat!(
 );
 const NIXPKGS: &str =
     "https://github.com/NixOS/nixpkgs/archive/dd3cfcafd3168dacca0c76edcb40f60247041ade.tar.gz";
+/// The stdenv package's source is in the cache, so nothing is downloaded.
+fn no_downloads(url: &str) -> io::Result<fs::File> {
+    panic!("unexpected download of {url}")
+}
+
 // Official Nix 2.36 agrees with the native evaluator on these paths.
 const DRV: &str = "/nix/store/gfif54n164q3hawavr44skyyqgs7ib8f-hello-parity-1.drv";
 const OUT: &str = "/nix/store/61jcw0gsahpvgxbwnhii756siqy261bp-hello-parity-1";
@@ -118,8 +123,21 @@ fn plan(
     out: &str,
     fetch_source: bool,
 ) -> (Scratch, PathBuf, ClosurePlan) {
+    let flake = fs::read(Path::new(FIXTURE).join("flake.nix")).unwrap();
+    plan_flake(&flake, package, drv, out, None, fetch_source)
+}
+
+/// Like [plan], for a flake with the fixture's lock, and relocating
+/// `output` instead of the package's default.
+fn plan_flake(
+    flake: &[u8],
+    package: &str,
+    drv: &str,
+    out: &str,
+    output: Option<&str>,
+    fetch_source: bool,
+) -> (Scratch, PathBuf, ClosurePlan) {
     let fixture = Path::new(FIXTURE);
-    let flake = fs::read(fixture.join("flake.nix")).unwrap();
     let lock = fs::read_to_string(fixture.join("flake.lock")).unwrap();
     let tarball = setting("MISE_PKG_TEST_NIXPKGS_TARBALL");
     let sources = FetchedSources::fetch(&lock, Sha256::digest(&lock).into(), |url| {
@@ -129,7 +147,7 @@ fn plan(
     .unwrap();
     let root = nar_from_files([
         ("flake.lock", lock.as_bytes(), false),
-        ("flake.nix", &flake[..], false),
+        ("flake.nix", flake, false),
     ])
     .unwrap();
     let closure = sources
@@ -154,7 +172,7 @@ fn plan(
     let hidden = format!("{}.narinfo", &SOURCE["/nix/store/".len()..][..32]);
     let plan = ClosurePlan::new(
         &closure,
-        "out",
+        output,
         &Client::default(),
         &dir.join("store"),
         &dir.join("builds"),
@@ -302,4 +320,102 @@ fn builds_and_runs_the_parity_script() {
     let text = fs::read_to_string(&script).unwrap();
     let bash = text.lines().next().unwrap().strip_prefix("#!").unwrap();
     assert!(Path::new(bash).starts_with(dir.join("p")), "{text}");
+}
+
+/// A `stdenv.mkDerivation` with two outputs. stdenv's multiple-outputs
+/// setup moves the header to `dev` and records `out` in `dev`'s
+/// `nix-support`, so `dev` refers to its sibling.
+const MULTI_FLAKE: &str = r#"{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/dd3cfcafd3168dacca0c76edcb40f60247041ade";
+  outputs = { self, nixpkgs }: {
+    packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.stdenv.mkDerivation {
+      pname = "multi-parity";
+      version = "1";
+      outputs = [ "out" "dev" ];
+      dontUnpack = true;
+      buildPhase = ''
+        printf 'hello from %s\n' "$pname" > greeting
+      '';
+      installPhase = ''
+        install -Dm644 greeting "$out/share/multi-parity/greeting"
+        mkdir -p "$out/include"
+        printf '#define GREETING "%s/share/multi-parity/greeting"\n' "$out" > "$out/include/multi.h"
+      '';
+    };
+  };
+}
+"#;
+// Official Nix 2.36 agrees with the native evaluator on these paths.
+const MULTI_DRV: &str = "/nix/store/f1w5xb414z363739ak92w7qssywvzq2c-multi-parity-1.drv";
+const MULTI_OUT: &str = "/nix/store/67c8ypy9mh9qhhp4bkq7b4n770h5q6j6-multi-parity-1";
+const MULTI_DEV: &str = "/nix/store/s5vjmwx7akfa9mvgbxiplb5jm6mjr67q-multi-parity-1-dev";
+
+#[test]
+#[ignore = "requires Bubblewrap, the pinned nixpkgs tarball and a cache.nixos.org mirror (see README)"]
+fn builds_and_relocates_both_outputs_of_a_stdenv_package() {
+    let (_scratch, dir, plan) = plan_flake(
+        MULTI_FLAKE.as_bytes(),
+        "default",
+        MULTI_DRV,
+        MULTI_OUT,
+        None,
+        false,
+    );
+    assert_eq!(plan.output(), "out");
+    let prefix = dir.join("p");
+    let report = plan
+        .execute_trusted(&mut BuildCache::default(), no_downloads, &prefix, &prefix)
+        .unwrap();
+    let built: Vec<_> = report
+        .built
+        .iter()
+        .map(|b| (b.drv.as_str(), b.output.as_str(), b.store_path.as_str()))
+        .collect();
+    assert_eq!(
+        built,
+        [(MULTI_DRV, "dev", MULTI_DEV), (MULTI_DRV, "out", MULTI_OUT)]
+    );
+    let out = &report.relocation.objects[0];
+    assert_eq!(out.source.store_path, MULTI_OUT);
+    assert_eq!(
+        fs::read_to_string(out.path.join("share/multi-parity/greeting")).unwrap(),
+        "hello from multi-parity\n"
+    );
+    // `out` never refers to `dev`.
+    assert!(
+        !report
+            .relocation
+            .objects
+            .iter()
+            .any(|o| o.source.store_path == MULTI_DEV)
+    );
+
+    // Relocate `dev` from a separate plan into its own prefix.
+    let flake = MULTI_FLAKE.as_bytes();
+    let (_scratch, dir, plan) =
+        plan_flake(flake, "default", MULTI_DRV, MULTI_OUT, Some("dev"), false);
+    let prefix = dir.join("p");
+    let report = plan
+        .execute_trusted(&mut BuildCache::default(), no_downloads, &prefix, &prefix)
+        .unwrap();
+    let local = |store_path: &str| {
+        let objects = report.relocation.objects.iter();
+        let mut found = objects.filter(|o| o.source.store_path == store_path);
+        found.next().unwrap().path.clone()
+    };
+    assert_eq!(report.relocation.objects[0].source.store_path, MULTI_DEV);
+    let (dev, out) = (local(MULTI_DEV), local(MULTI_OUT));
+    assert!(dev.starts_with(&prefix) && out.starts_with(&prefix));
+    // stdenv moved the header to `dev`, which points into the relocated `out`.
+    let header = fs::read_to_string(dev.join("include/multi.h")).unwrap();
+    assert_eq!(
+        header,
+        format!(
+            "#define GREETING \"{}/share/multi-parity/greeting\"\n",
+            out.display()
+        )
+    );
+    let propagated = fs::read_to_string(dev.join("nix-support/propagated-build-inputs")).unwrap();
+    assert!(propagated.contains(out.to_str().unwrap()), "{propagated}");
+    assert!(!out.join("include").exists());
 }
