@@ -483,6 +483,41 @@ fn mixed_cache_builds_only_what_it_cannot_substitute() {
 }
 
 #[test]
+fn dynamic_outputs_matter_only_for_local_builds() {
+    let with_dynamic = || {
+        let mut closure = closure();
+        let tool = closure.derivations.get_mut(TOOL_DRV).unwrap();
+        tool.json["inputs"]["drvs"][base(BUSYBOX_DRV)]["dynamicOutputs"] =
+            json!({ "out": { "outputs": ["bin"], "dynamicOutputs": {} } });
+        closure
+    };
+    let plan = |cache: &FakeCache, dirs: &Dirs| {
+        ClosurePlan::new(
+            &with_dynamic(),
+            "out",
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
+    };
+    // The tool is cached, so its dynamic input never matters.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, SRC, TOOL]);
+    let dirs = Dirs::new();
+    assert_eq!(plan(&cache, &dirs).unwrap().builds(), [ROOT_DRV]);
+    // Building it locally is unsupported.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, SRC]);
+    let dirs = Dirs::new();
+    let error = plan(&cache, &dirs).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("dynamic outputs") && m.contains(TOOL_DRV)),
+        "{error}"
+    );
+}
+
+#[test]
 fn cache_failures_fail_closed() {
     let everything = [BUSYBOX, BUILDER, BOOT, STDENV, SRC, TOOL, OUT];
     let dirs = Dirs::new();
@@ -499,6 +534,28 @@ fn cache_failures_fail_closed() {
         |key| match key.ends_with(".narinfo") {
             true => Err(io::Error::from(io::ErrorKind::TimedOut)),
             false => cache.fetch(key),
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, BuildError::Fetch { .. }), "{error}");
+
+    // So is a NotFound while reading a narinfo the transport returned.
+    struct Broken;
+    impl io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    }
+    let error = ClosurePlan::new(
+        &closure(),
+        "out",
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        |key| match key.ends_with(".narinfo") {
+            true => Ok(Box::new(Broken) as Box<dyn io::Read>),
+            false => Ok(Box::new(cache.fetch(key)?)),
         },
     )
     .err()

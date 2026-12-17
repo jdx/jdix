@@ -46,6 +46,11 @@ fn mirror(cache: &Path, key: &str) -> io::Result<fs::File> {
             .args(["-w", "%{http_code}"])
             .arg(format!("{}/{key}", upstream.to_str().unwrap()))
             .output()?;
+        // curl prints the status code even when the transfer fails.
+        if !status.status.success() {
+            let _ = fs::remove_file(&partial);
+            return Err(io::Error::other(format!("{key}: curl {}", status.status)));
+        }
         match String::from_utf8_lossy(&status.stdout).as_ref() {
             "200" => fs::rename(&partial, &path)?,
             "404" => {

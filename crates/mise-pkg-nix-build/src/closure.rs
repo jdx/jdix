@@ -330,6 +330,8 @@ fn object_name(path: &str) -> Result<&str, BuildError> {
 struct Edges {
     drvs: BTreeMap<String, Vec<String>>,
     srcs: Vec<String>,
+    /// The first input with dynamic outputs. Only a local build rejects it.
+    dynamic: Option<String>,
 }
 
 struct Derivations<'a> {
@@ -393,6 +395,11 @@ impl<'a> Derivations<'a> {
     /// Reject what the executor cannot build with a clear reason, before
     /// anything is built.
     fn check_buildable(&self, drv: &str) -> Result<(), BuildError> {
+        if let Some(input) = &self.edges[drv].dynamic {
+            return Err(Unsupported(format!(
+                "{drv} uses dynamic outputs of {input} and is not in the binary cache"
+            )));
+        }
         let json = &self.closure.derivations[drv].json;
         let outputs = json.get("outputs").and_then(Value::as_object);
         if outputs.is_some_and(|o| o.values().any(|o| o.get("hash").is_some())) {
@@ -476,7 +483,7 @@ fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {
             .and_then(Value::as_object)
             .is_some_and(|d| !d.is_empty())
         {
-            return Err(Unsupported(format!("dynamic outputs of {input} in {path}")));
+            edges.dynamic.get_or_insert_with(|| input.clone());
         }
         let mut names = Vec::new();
         for name in dependency
@@ -578,17 +585,22 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
                 None => Err(io::ErrorKind::NotFound.into()),
             };
         }
-        let mut bytes = Vec::new();
-        match (self.fetch)(key).and_then(|r| r.take(MAX_NARINFO).read_to_end(&mut bytes)) {
-            Ok(_) => {
-                self.narinfos.insert(key.to_owned(), Some(bytes.clone()));
-                Ok(Body::Memo(Cursor::new(bytes)))
-            }
+        // Only the transport's own answer can be a definite miss. A failure
+        // while reading the body is a transfer error, whatever its kind.
+        let reader = match (self.fetch)(key) {
+            Ok(reader) => reader,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.narinfos.insert(key.to_owned(), None);
-                Err(e)
+                return Err(e);
             }
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_NARINFO)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
+        self.narinfos.insert(key.to_owned(), Some(bytes.clone()));
+        Ok(Body::Memo(Cursor::new(bytes)))
     }
 }
