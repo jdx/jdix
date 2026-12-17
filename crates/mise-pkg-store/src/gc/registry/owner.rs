@@ -120,6 +120,30 @@ impl Registry {
         Ok(())
     }
 
+    /// Check an exact installation generation without changing any records.
+    /// Accept a matching inactive or already retired generation for recovery.
+    /// Check before unpublishing or removing a prefix, while holding its
+    /// reservation. This does not establish that the caller owns the prefix.
+    pub fn check_installation(&self, object: &Object, id: &str) -> io::Result<()> {
+        let (_, root) = encode(RootKind::Receipt, object)?;
+        let owner = Owner::new(id, &root)?;
+        let _activity = StoreLock::shared(store::open_private(&self.store)?)?;
+        let directory = self.store.join(DIRECTORY);
+        let _guard = StoreLock::shared(store::open_private(&directory)?)?;
+        match read_record(&directory.join(owner.active())) {
+            Ok((_, record)) if record == owner.record => Ok(()),
+            Ok(_) => Err(invalid("owner record changed")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if retired_record(&directory, &owner)?.as_deref() == Some(&owner.record) {
+                    Ok(())
+                } else {
+                    Err(invalid("missing or changed retirement record"))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Retire only the specified receipt. Serialize with prefix publication,
     /// ensure the prefix is durably unpublished and protect remaining users
     /// with their own leases first. Retrying the same retirement is safe.

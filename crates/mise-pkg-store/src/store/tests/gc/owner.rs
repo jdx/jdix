@@ -476,3 +476,32 @@ fn failed_journal_write_leaves_only_an_inactive_generation() {
     assert!(registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate());
     registry.retire_installation(&object, &saved).unwrap();
 }
+
+#[test]
+fn checking_a_generation_never_retires_it_and_allows_cleanup_retries() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let eligible = || registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate();
+    let id = registry.record_installation(&object).unwrap();
+    let mut other = object.clone();
+    other.references.push(ROOT.into());
+    registry.check_installation(&object, &id).unwrap();
+    assert!(registry.check_installation(&object, "").is_err());
+    assert!(
+        registry
+            .check_installation(&object, "validbutnotfound")
+            .is_err()
+    );
+    assert!(registry.check_installation(&other, &id).is_err());
+    assert!(!eligible());
+    registry.retire_installation(&object, &id).unwrap();
+    registry.check_installation(&object, &id).unwrap();
+    assert!(registry.check_installation(&other, &id).is_err());
+    assert!(eligible());
+}
