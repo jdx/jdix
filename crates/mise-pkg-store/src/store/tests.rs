@@ -179,6 +179,58 @@ fn a_cache_cannot_use_another_cache_key_for_its_response() {
 }
 
 #[test]
+fn a_recovered_cache_cannot_replace_a_conflicting_fallback_object() {
+    use std::cell::Cell;
+
+    let primary_nar = nar(&["(", "type", "regular", "contents", "primary", ")"]);
+    let fallback_nar = nar(&["(", "type", "regular", "contents", "back-up", ")"]);
+    let primary = Cache::new(&primary_nar, &primary_nar);
+    let fallback = Cache::signed_by(ROOT, "", &fallback_nar, &fallback_nar, 8);
+    let recovered = Cell::new(false);
+    let primary_archive_requests = Cell::new(0);
+    let mut fetch_primary = |key: &str| {
+        if key.starts_with("nar/") {
+            primary_archive_requests.set(primary_archive_requests.get() + 1);
+        }
+        if recovered.get() {
+            Ok(primary.fetch(key))
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
+    };
+    let mut fetch_fallback = |key: &str| {
+        assert!(
+            !recovered.get(),
+            "conflicting content must stop substitution"
+        );
+        Ok(fallback.fetch(key))
+    };
+    let mut caches = [
+        CacheSource::new(&primary.client, &mut fetch_primary),
+        CacheSource::new(&fallback.client, &mut fetch_fallback),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    Client::install_verbatim_from_caches(ROOT, &store, &mut caches)
+        .unwrap()
+        .unwrap();
+
+    recovered.set(true);
+    let result = Client::install_verbatim_from_caches(ROOT, &store, &mut caches);
+    assert!(matches!(result, Err(Error::Store { path, source })
+        if path == ROOT && source.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(fs::read(store.join(NAME)).unwrap(), b"back-up");
+    assert_eq!(primary_archive_requests.get(), 0);
+
+    let separate = temp.path().join("separate");
+    Client::install_verbatim_from_caches(ROOT, &separate, &mut caches)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(separate.join(NAME)).unwrap(), b"primary");
+    assert_eq!(primary_archive_requests.get(), 1);
+}
+
+#[test]
 fn only_definite_narinfo_misses_advance_to_the_next_cache() {
     struct Unreadable;
     impl Read for Unreadable {

@@ -142,6 +142,11 @@ impl Client {
     /// Each archive is fetched from the cache that authenticated its narinfo.
     /// A root narinfo miss on every cache returns `Ok(None)`. A missing
     /// dependency or any other metadata or archive error is fatal.
+    ///
+    /// Each cache can sign any path it is asked for. Cache order only sets
+    /// lookup precedence. If a later lookup selects a different signed NAR
+    /// for an installed path, verification fails and preserves the existing
+    /// object. Use a separate private verbatim store for the conflicting NAR.
     pub fn install_verbatim_from_caches<R: Read>(
         root: &str,
         store: &Path,

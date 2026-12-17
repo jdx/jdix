@@ -49,6 +49,8 @@ impl ClosurePlan {
     /// Like [Self::substitute], using explicitly trusted cache sources in order.
     /// Only a definite narinfo miss advances to the next cache. The archive
     /// for each authenticated narinfo stays on that cache's transport.
+    /// A conflict with an existing store object fails verification. Use a
+    /// separate private verbatim store to substitute the conflicting object.
     pub fn substitute_from_caches<R: Read>(
         closure: &FlakeClosure,
         name: &str,
