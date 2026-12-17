@@ -408,3 +408,31 @@ fn conflicting_inventory_cannot_block_an_existing_lease_handoff() {
     );
     assert_eq!(registry.objects(&first.client).unwrap()[0], object);
 }
+
+#[test]
+fn known_conflict_never_publishes_an_unrecorded_dependency() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let original = fixture();
+    drop(
+        registry
+            .install(&original.client, ROOT, |key| Ok(original.fetch(key)))
+            .unwrap(),
+    );
+    let before = registry.objects(&original.client).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let changed = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let result = registry.install(&changed.client, ROOT, |key| {
+        assert!(key.ends_with(".narinfo"), "unexpected archive fetch");
+        Ok(if key.starts_with('1') {
+            dep.fetch(key)
+        } else {
+            changed.fetch(key)
+        })
+    });
+    assert!(result.is_err());
+    assert!(!store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
+    assert_eq!(registry.objects(&original.client).unwrap(), before);
+}

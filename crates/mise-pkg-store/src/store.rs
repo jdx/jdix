@@ -95,7 +95,7 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_roots(&[root], store, fetch, false)
+        self.install_roots(&[root], store, fetch, false, |_| Ok(()))
     }
 
     /// Like [Self::install], but keep every symlink target exactly as
@@ -125,20 +125,21 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_roots(roots, store, fetch, true)
+        self.install_roots(roots, store, fetch, true, |_| Ok(()))
     }
 
-    fn install_roots<R: Read>(
+    pub(crate) fn install_roots<R: Read>(
         &self,
         roots: &[&str],
         store: &Path,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
         verbatim: bool,
+        check: impl FnOnce(&[crate::CachedObject]) -> io::Result<()>,
     ) -> Result<Vec<Installed>, Error> {
         let mut caches = [CacheSource::new(self, &mut fetch)];
         require_root(
             roots.first().copied().unwrap_or_default(),
-            Self::install_with(roots, store, &mut caches, verbatim)?,
+            Self::install_with(roots, store, &mut caches, verbatim, check)?,
         )
     }
 
@@ -156,7 +157,7 @@ impl Client {
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
     ) -> Result<Option<Vec<Installed>>, Error> {
-        Self::install_with(&[root], store, caches, true)
+        Self::install_with(&[root], store, caches, true, |_| Ok(()))
     }
 
     fn install_with<R: Read>(
@@ -164,6 +165,7 @@ impl Client {
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
         verbatim: bool,
+        check: impl FnOnce(&[crate::CachedObject]) -> io::Result<()>,
     ) -> Result<Option<Vec<Installed>>, Error> {
         // Anchor before any callback can change the working directory. Trim
         // trailing slashes and /. without resolving the final symlink.
@@ -188,6 +190,10 @@ impl Client {
                 .map(|record| &record.object.store_path[PREFIX.len()..]),
         )
         .map_err(|source| Error::Store {
+            path: store.display().to_string(),
+            source,
+        })?;
+        check(&objects).map_err(|source| Error::Store {
             path: store.display().to_string(),
             source,
         })?;

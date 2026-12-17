@@ -116,8 +116,10 @@ impl Registry {
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
         let mut infos = HashMap::new();
-        let installed =
-            client.install(root, &self.store, |key| -> io::Result<Box<dyn Read + '_>> {
+        let installed = client.install_roots(
+            &[root],
+            &self.store,
+            |key| -> io::Result<Box<dyn Read + '_>> {
                 let input = fetch(key)?;
                 if !key.ends_with(".narinfo") {
                     return Ok(Box::new(input));
@@ -126,22 +128,32 @@ impl Registry {
                 input.take(MAX_INFO + 1).read_to_end(&mut data)?;
                 infos.insert(key.to_owned(), data.clone());
                 Ok(Box::new(Cursor::new(data)))
-            })?;
-        self.record(client, &installed, &infos)
-            .map_err(|source| Error::Store {
-                path: self.store.display().to_string(),
-                source,
-            })?;
+            },
+            false,
+            |selection| {
+                self.check_selection(client, selection.iter().map(|item| &item.object), None)
+            },
+        )?;
+        self.check_selection(
+            client,
+            installed.iter().map(|item| &item.object),
+            Some(&infos),
+        )
+        .map_err(|source| Error::Store {
+            path: self.store.display().to_string(),
+            source,
+        })?;
         Ok(installed)
     }
 
-    // Caller holds the store activity lock. Serialize with other registrars
-    // only after all transport callbacks and tree verification have finished.
-    fn record(
+    // Reject known conflicts before downloading or publishing any archive.
+    // Recheck after tree verification under the same lock as the proof writes
+    // because another registrar can commit during the transport callbacks.
+    fn check_selection<'a>(
         &self,
         client: &Client,
-        installed: &[Installed],
-        infos: &HashMap<String, Vec<u8>>,
+        selected: impl Iterator<Item = &'a Object>,
+        infos: Option<&HashMap<String, Vec<u8>>>,
     ) -> io::Result<()> {
         let registry = self.store.join(super::DIRECTORY);
         let guard = StoreLock::exclusive(store::open_private(&registry)?)?;
@@ -152,18 +164,18 @@ impl Registry {
             return Err(err);
         }
         let dir = store::open_private(&directory)?;
-        sync_directory(&guard.0)?;
+        if infos.is_some() {
+            sync_directory(&guard.0)?;
+        }
         // A caller may already hold a lease for another signed version
         // of the same bytes. Never commit a record that could block its
         // receipt handoff, even if a later file write fails.
-        let objects: HashMap<_, _> = installed
-            .iter()
-            .map(|item| (item.object.store_path.as_str(), &item.object))
+        let objects: HashMap<_, _> = selected
+            .map(|object| (object.store_path.as_str(), object))
             .collect();
         self.check_roots(|path, _| Ok(objects.get(path).copied()))?;
         let mut missing = Vec::new();
-        for item in installed {
-            let object = &item.object;
+        for object in objects.into_values() {
             let key = key(&object.store_path)?;
             let path = directory.join(&key);
             match read_record(&path) {
@@ -179,6 +191,9 @@ impl Registry {
                 Err(e) => return Err(e),
             }
         }
+        let Some(infos) = infos else {
+            return Ok(());
+        };
         for (object, key, path) in missing {
             let mut file = pending_record(&directory)?;
             file.write_all(header(object)?.as_bytes())?;
