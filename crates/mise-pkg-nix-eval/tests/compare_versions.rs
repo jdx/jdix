@@ -110,6 +110,36 @@ fn version_gates_are_explicit_and_report_unmet_requirements() {
 }
 
 #[test]
+fn only_the_explicit_target_reports_the_language_version() {
+    // Nix 2.36.0 reports the integer 6. Nixpkgs checks the language
+    // version before constructing closure metadata.
+    let target = CompatibilityTarget::Nix2_36;
+    for expr in [
+        "assert builtins.langVersion >= 5; builtins.langVersion",
+        r#"builtins.getAttr "langVersion" builtins"#,
+        "with builtins; langVersion",
+        "(builtins.tryEval builtins.langVersion).value",
+    ] {
+        assert_eq!(target.evaluate(expr), Ok(Value::Int(6)), "{expr}");
+    }
+    assert_eq!(
+        target.evaluate("builtins ? langVersion"),
+        Ok(Value::Bool(true))
+    );
+    assert!(target.evaluate("langVersion").is_err());
+    for expr in [
+        "builtins.langVersion",
+        "builtins.langVersion or 0",
+        "builtins ? langVersion",
+    ] {
+        assert!(
+            matches!(evaluate(expr), Err(Error::UnsupportedBuiltin(name)) if name == "langVersion"),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
 fn abort_is_distinct_from_throw_and_does_not_coerce_scalars() {
     assert_eq!(
         evaluate(r#"builtins.abort { __toString = _: "stop"; }"#),

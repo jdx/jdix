@@ -107,6 +107,9 @@ impl<'a> Eval<'a> {
                 "storeDir" if self.archive_mode() => {
                     return Ok(Some(Head::String("/nix/store".into())));
                 }
+                "langVersion" if self.target == Some(CompatibilityTarget::Nix2_36) => {
+                    return Ok(Some(Head::Int(6)));
+                }
                 "nixVersion" if self.target == Some(CompatibilityTarget::Nix2_36) => {
                     return Ok(Some(Head::String("2.36.0".into())));
                 }
