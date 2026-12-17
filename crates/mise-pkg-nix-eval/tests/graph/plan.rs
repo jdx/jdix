@@ -366,6 +366,43 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     }
 }
 
+#[test]
+fn follows_to_the_root_reuses_the_lazy_flake_value() {
+    let mut library = node("library");
+    library["inputs"] = json!({"back":[]});
+    let lock = json!({"version":7,"root":"app","nodes":{
+        "app":{"inputs":{"lib":"library"}}, "library":library
+    }})
+    .to_string();
+    let graph = resolve(&lock).unwrap();
+    let library = FlakeInput {
+        source: graph.nodes["library"].source.as_ref().unwrap(),
+        files: root(
+            r#"{
+          inputs.back.url = "github:sample/original";
+          outputs = { self, back }: { value = back.marker; };
+        }"#,
+        ),
+    };
+    let app = root(&format!(
+        r#"{{
+          inputs.lib.url = "github:sample/library";
+          inputs.lib.inputs.back.follows = "";
+          outputs = inputs: {{ marker = "root marker"; {} }};
+        }}"#,
+        recipe("inputs.lib.value")
+    ));
+    let result = plan_locked_package_graph(
+        &app,
+        &lock,
+        &[("library".into(), library)].into(),
+        SYSTEM,
+        "default",
+    )
+    .unwrap();
+    assert_eq!(result.args, ["root marker"]);
+}
+
 fn raw(args: &str, files: super::Files) -> Result<PackagePlan, Error> {
     let mut data = node("data");
     data["flake"] = json!(false);

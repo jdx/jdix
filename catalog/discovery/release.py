@@ -13,6 +13,7 @@ from catalog.discovery.discover import HYDRA, STORE, SYSTEMS, require
 BASE = "https://releases.nixos.org/nixpkgs/"
 RELEASE = re.compile(r"nixpkgs-[0-9.]+pre[0-9]+\.[a-f0-9]{12}")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.-]{0,127}")
+RELEASE_FILES = {"git-revision": 40, "packages.json.br": 32 << 20, "store-paths.xz": 32 << 20}
 
 
 def commit_tree(commit, revision):
@@ -34,29 +35,30 @@ def commit_tree(commit, revision):
     raise ValueError("wrong nixpkgs commit identity")
 
 
-def release_inputs(root):
-    capture = Capture(root, required=True)
-    url = capture.records["release.html"]["url"]
-    name = url.removeprefix(BASE)
-    require(RELEASE.fullmatch(name), "unexpected release URL")
-    html = capture.get("release.html", BASE + name, 128 << 10).decode()
+def release_page(html, name):
     require(f"<title>nixpkgs-unstable release {name}</title>" in html, "wrong release title")
     evaluations = re.findall(r"https://hydra\.nixos\.org/eval/([1-9][0-9]{0,10})'", html)
     require(len(evaluations) == 1, "expected one channel evaluation")
-    eid = int(evaluations[0])
-    blobs = {}
-    for file, limit in (("git-revision", 40), ("packages.json.br", 32 << 20), ("store-paths.xz", 32 << 20)):
+    expected = {}
+    for file in RELEASE_FILES:
         link = re.escape(f"href='/nixpkgs/{name}/{file}'>{file}</a>")
         hashes = re.findall(link + r"[^\n]*?<tt>([0-9a-f]{64})</tt>", html)
         require(len(hashes) == 1, f"missing release digest for {file}")
-        blobs[file] = capture.get(file, f"{url}/{file}", limit)
-        require(digest(blobs[file]) == hashes[0], f"bad release digest for {file}")
-    revision = blobs["git-revision"].decode("ascii")
+        expected[file] = hashes[0]
+    return int(evaluations[0]), expected
+
+
+def release_revision(raw, name):
+    revision = raw.decode("ascii")
     require(
         re.fullmatch("[0-9a-f]{40}", revision) and name.endswith("." + revision[:12]),
         "wrong release revision",
     )
-    evaluation = decode(capture.get(f"eval-{eid}", f"https://{HYDRA}/eval/{eid}", 4 << 20))
+    return revision
+
+
+def evaluation_members(raw, eid, revision):
+    evaluation = decode(raw)
     source = evaluation["jobsetevalinputs"]["nixpkgs"]
     require(
         type(evaluation["id"]) is int and evaluation["id"] == eid
@@ -66,13 +68,31 @@ def release_inputs(root):
         "evaluation does not match the release",
     )
     require(all(type(i) is int and i > 0 for i in evaluation["builds"]), "invalid evaluation build IDs")
+    return set(evaluation["builds"])
+
+
+def release_inputs(root):
+    capture = Capture(root, required=True)
+    url = capture.records["release.html"]["url"]
+    name = url.removeprefix(BASE)
+    require(RELEASE.fullmatch(name), "unexpected release URL")
+    html = capture.get("release.html", BASE + name, 128 << 10).decode()
+    eid, expected = release_page(html, name)
+    blobs = {}
+    for file, limit in RELEASE_FILES.items():
+        blobs[file] = capture.get(file, f"{url}/{file}", limit)
+        require(digest(blobs[file]) == expected[file], f"bad release digest for {file}")
+    revision = release_revision(blobs["git-revision"], name)
+    members = evaluation_members(
+        capture.get(f"eval-{eid}", f"https://{HYDRA}/eval/{eid}", 4 << 20), eid, revision,
+    )
     commit = decode(capture.get(
         "commit.json", "https://api.github.com/repos/NixOS/nixpkgs/git/commits/" + revision,
         128 << 10,
     ))
     return (
         dict(release=url, evaluation=eid, revision=revision, tree=commit_tree(commit, revision)),
-        set(evaluation["builds"]),
+        members,
         blobs,
         capture.ledger,
     )
@@ -87,12 +107,16 @@ def packages(blob):
     )
     document = decode(raw)
     require(document["version"] == "2", "unsupported package metadata")
+    require(isinstance(document["packages"], dict), "invalid release package map")
     return document["packages"]
 
 
 def store_paths(blob):
     decoder = lzma.LZMADecompressor(memlimit=128 << 20)
-    raw = decoder.decompress(blob, max_length=128 << 20)
+    try:
+        raw = decoder.decompress(blob, max_length=128 << 20)
+    except lzma.LZMAError as error:
+        raise ValueError("invalid release store list") from error
     require(decoder.eof and not decoder.unused_data, "invalid release store list")
     paths = defaultdict(set)
     for path in raw.decode("ascii").splitlines():

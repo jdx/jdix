@@ -87,3 +87,58 @@ fn distinguish_absent_and_unavailable_positions() {
         Ok(Value::Bool(true))
     );
 }
+
+#[test]
+fn current_position_is_lexical_and_grants_no_path_authority() {
+    use mise_pkg_store::source::nar_hash;
+    // Nix 2.36 uses one-based byte columns. The source file is plain text.
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    link(&mut nar, "alias", b"mod.nix");
+    file(
+        &mut nar,
+        "mod.nix",
+        "let label = \"é\"; in __curPos".as_bytes(),
+    );
+    file(
+        &mut nar,
+        "nested",
+        b"let __curPos = 42;\r\nin [ __curPos {inherit __curPos;} ]",
+    );
+    file(&mut nar, "text", br#""foo ${toString __curPos.column}""#);
+    tokens(&mut nar, &[b")"]);
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    let position = |file: &str, line, column| {
+        Value::Attrs(
+            [
+                (
+                    "file".into(),
+                    Value::String(format!("{}/{file}", source.source_path().unwrap())),
+                ),
+                ("line".into(), Value::Int(line)),
+                ("column".into(), Value::Int(column)),
+            ]
+            .into(),
+        )
+    };
+    assert_eq!(eval("__curPos"), Ok(Value::Null));
+    assert_eq!(eval("import ./alias"), Ok(position("mod.nix", 1, 22)));
+    assert_eq!(eval("import ./text"), Ok(Value::String("foo 17".into())));
+    assert_eq!(
+        eval("import ./nested"),
+        Ok(Value::List(vec![
+            position("nested", 2, 6),
+            Value::Attrs([("__curPos".into(), Value::Int(42))].into()),
+        ]))
+    );
+    assert_eq!(
+        eval("builtins.getContext (import ./alias).file"),
+        Ok(Value::Attrs(Default::default()))
+    );
+    assert_eq!(
+        eval(r#"builtins.unsafeGetAttrPos "file" (import ./alias)"#),
+        Ok(Value::Null)
+    );
+    assert!(eval("builtins.readFile (import ./alias).file").is_err());
+}

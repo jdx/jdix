@@ -102,8 +102,13 @@ class Closures:
     def get(self, path):
         if path not in self.objects:
             name = STORE.fullmatch(path)[1] + ".narinfo"
-            raw = self.capture.get(f"narinfo/{name}", "https://cache.nixos.org/" + name, 65536)
-            self.objects[path] = dict(cache_record(raw.decode("ascii"), path), sha256=digest(raw))
+
+            def checked_record(raw):
+                return dict(cache_record(raw.decode("ascii"), path), sha256=digest(raw))
+
+            self.objects[path] = self.capture.get(
+                f"narinfo/{name}", "https://cache.nixos.org/" + name, 65536, parse=checked_record,
+            )
         return self.objects[path]
 
     def resolve(self, path):

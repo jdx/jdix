@@ -126,22 +126,20 @@ unchanged. A [control](shell-control.nix) uses the same lock with a smaller
 isolated Bubblewrap. The probe fails on setup or reference errors. Check
 each row for native rejections or mismatches even if the command succeeds.
 
-On 2026-12-17 at `2085068`, all three standalone selections matched, as did
-the control (653 native derivations). The real project uses `inputsFrom`
-and Python tooling. Official Nix returned
-`aw17gmgxckl7vacxy81dlwp1m2psh8f4-nix-shell.drv` and
-`lnm2h6m1k8sgn8a9xpllvksxqv3k8cgz-nix-shell`. The native evaluator reported
-`invalid virtual source path` at `lib/path/default.nix:354:7` in nixpkgs'
-`lib.path.removePrefix`. That location identifies the failing binding.
+On 2026-12-17 all five selections matched. The control returned 653
+derivations and nix-update returned 2,312. A separate comparison with
+`nix derivation show --recursive` also matched all 2,312 paths and JSON
+records. The nix-update shell has the following store identities.
 
-A reduction with the same lock reproduces that location by setting a
-derivation attribute to `nixpkgs.lib.path.removePrefix ./. ./flake.nix`.
-Nix returns `"./flake.nix"`. The path library repeatedly takes the parent
-until it reaches the filesystem root. Even in the standalone flake,
-`toString (dirOf ./.)` yields `"/nix/store"` in Nix and the same path error
-natively, whereas `toString (dirOf ./flake.nix)` agrees. This isolates a
-difference in path values. Reading files outside the verified archive
-must still be prohibited.
+- `/nix/store/aw17gmgxckl7vacxy81dlwp1m2psh8f4-nix-shell.drv`
+- `/nix/store/lnm2h6m1k8sgn8a9xpllvksxqv3k8cgz-nix-shell`
+
+Two path operations matter here. Nixpkgs' `lib.path.removePrefix` walks
+parents all the way to `/`. Above a verified root, `dirOf` returns path
+values without granting filesystem access. The shell also interpolates
+`pkgs.path` into `NIX_PATH`. Copying an entire flake root uses its store
+basename, including the original hash. Its copied path therefore differs
+from `self.outPath` and `toString ./.`.
 
 ## The fixture
 
@@ -273,9 +271,10 @@ These results measure evaluation only. No package was built or run.
 
 Git, ripgrep, fd, bat, fzf and shfmt needed 541,205 to 547,421 tokens across
 their imported modules. The `Nixpkgs` profile allows 589,824 tokens.
+Verified closure planning allows 688,128 tokens.
 `yq-go` reached `lib/fixed-points.nix:331:9` while loading
 `pkgs/development/haskell-modules/hackage-packages.nix`. That file alone
-exceeds both the 2 MiB module limit and the 6 MiB aggregate limit.
+exceeds the 2 MiB module limit and both aggregate limits (6 and 7 MiB).
 
 The Node.js archive
 probes reported the same `.drv` but listed the outputs of `nodejs-slim`

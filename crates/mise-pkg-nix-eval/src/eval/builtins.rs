@@ -63,6 +63,8 @@ pub(super) enum Primitive {
     #[cfg(feature = "verified-sources")]
     Path,
     #[cfg(feature = "verified-sources")]
+    FilterSource(Option<Id>),
+    #[cfg(feature = "verified-sources")]
     PathExists,
     #[cfg(feature = "verified-sources")]
     ReadDir,
@@ -113,6 +115,14 @@ pub(super) enum Coercion {
     Explicit,
     StringOnly,
     PathName,
+}
+
+fn dir_of(text: &str) -> &str {
+    match text.rsplit_once('/') {
+        None => ".",
+        Some(("", _)) => "/",
+        Some((parent, _)) => parent,
+    }
 }
 
 impl<'a> Eval<'a> {
@@ -267,6 +277,12 @@ impl<'a> Eval<'a> {
             #[cfg(feature = "verified-sources")]
             Primitive::Path => self.archive_path(arg, depth),
             #[cfg(feature = "verified-sources")]
+            Primitive::FilterSource(None) => {
+                Ok(Head::Primitive(Primitive::FilterSource(Some(arg))))
+            }
+            #[cfg(feature = "verified-sources")]
+            Primitive::FilterSource(Some(filter)) => self.filter_source(filter, arg, depth),
+            #[cfg(feature = "verified-sources")]
             Primitive::PathExists | Primitive::ReadDir => self.archive_query(op, arg, depth),
             Primitive::ReadFile => self.read_file(arg, depth),
             Primitive::Import => self.import(arg, depth),
@@ -355,12 +371,20 @@ impl<'a> Eval<'a> {
             Primitive::StringLength | Primitive::BaseNameOf | Primitive::DirOf => {
                 let value = self.force(arg, depth)?;
                 #[cfg(feature = "verified-sources")]
-                if matches!(op, Primitive::DirOf)
-                    && self.archive_mode()
-                    && let Head::Path(path) = &value
-                {
-                    self.charge(128 + path.target_len())?;
-                    return Ok(Head::Path(path.archive_parent()?.into()));
+                if matches!(op, Primitive::DirOf) && self.archive_mode() {
+                    match &value {
+                        Head::Path(path) => {
+                            self.charge(128 + path.target_len())?;
+                            return Ok(match path.archive_parent() {
+                                Some(parent) => Head::Path(parent.into()),
+                                None => Head::ArchiveAncestor("/nix/store"),
+                            });
+                        }
+                        Head::ArchiveAncestor(path) => {
+                            return Ok(Head::ArchiveAncestor(dir_of(path)));
+                        }
+                        _ => {}
+                    }
                 }
                 let mut text = StringBuffer::default();
                 self.stringify(
@@ -385,11 +409,7 @@ impl<'a> Eval<'a> {
                     let trimmed = text.strip_suffix('/').unwrap_or(&text);
                     trimmed.rsplit_once('/').map_or(trimmed, |(_, name)| name)
                 } else {
-                    match text.rsplit_once('/') {
-                        None => ".",
-                        Some(("", _)) => "/",
-                        Some((parent, _)) => parent,
-                    }
+                    dir_of(&text)
                 };
                 Ok(contextual(part.into(), context))
             }

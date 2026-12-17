@@ -44,6 +44,9 @@ if __name__ == "__main__":
         Path(sys.argv[2]).write_text(json.dumps(rows) + "\n")
         print(checker)
     elif len(sys.argv) == 1:
-        print(executable(build(), "bin", "mise-pkg"))
+        # Each signing and verification pass checks every row's full closure
+        # within 60 seconds. Optimize the signature arithmetic in the dev CLI.
+        artifacts = build("--config", "profile.dev.package.curve25519-dalek.opt-level=3")
+        print(executable(artifacts, "bin", "mise-pkg"))
     else:
         sys.exit("usage: python3 -m catalog.build [--check ROWS]")

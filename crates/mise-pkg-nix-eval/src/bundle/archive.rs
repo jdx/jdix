@@ -9,16 +9,18 @@ use std::io::ErrorKind;
 // slots on demand, never copy or UTF-8 decode the rest of an archive. All
 // trees of one evaluation share the file slots and the byte budget.
 pub(super) struct Archives<'a> {
-    trees: Vec<Archive<'a>>,
+    sources: Vec<&'a LargeSource<'a>>,
+    trees: Vec<OnceCell<Archive>>,
     slots: Vec<OnceCell<(TreeId, String, Source<String>)>>,
     bytes: Cell<usize>,
     // Lookup paths cached across all trees, including directories.
     cached: Cell<usize>,
 }
 
-struct Archive<'a> {
-    source: &'a LargeSource<'a>,
+struct Archive {
+    source: usize,
     root: String,
+    copied: Cell<bool>,
     // Cache link traversal too. A directory has no file slot.
     paths: RefCell<BTreeMap<String, Option<usize>>>,
 }
@@ -31,8 +33,36 @@ impl<'a> Bundle<'a> {
 
     /// The verified source and logical store path of an archive tree.
     pub(crate) fn archive(&self, tree: TreeId) -> Option<(&'a LargeSource<'a>, &str)> {
-        let archive = self.archive.as_ref()?.trees.get(tree.0)?;
-        Some((archive.source, archive.root.as_str()))
+        let archives = self.archive.as_ref()?;
+        let archive = archives.trees.get(tree.0)?.get()?;
+        Some((archives.sources[archive.source], archive.root.as_str()))
+    }
+
+    /// A complete root copy has a deterministic new store name. Give it
+    /// its own module cache and source positions, backed by the same
+    /// verified bytes. Never register arbitrary strings or partial copies.
+    pub(crate) fn register_root_copy(&self, tree: TreeId, root: &str) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let trees = &archives.trees;
+        let original = trees
+            .get(tree.0)
+            .and_then(OnceCell::get)
+            .ok_or(Error::InvalidSourcePath)?;
+        if !original.copied.get() {
+            let index = trees.partition_point(|slot| slot.get().is_some());
+            trees
+                .get(index)
+                .ok_or(Error::Limit)?
+                .set(Archive {
+                    source: original.source,
+                    root: root.into(),
+                    copied: Cell::new(false),
+                    paths: RefCell::default(),
+                })
+                .map_err(|_| Error::Limit)?;
+            original.copied.set(true);
+        }
+        Ok(())
     }
 
     /// Find the archive whose logical store path is `text` or a parent of
@@ -40,15 +70,20 @@ impl<'a> Bundle<'a> {
     /// their own identities and are never resolved here.
     pub(crate) fn archive_tree<'t>(&self, text: &'t str) -> Option<(TreeId, &'t str)> {
         let archives = self.archive.as_ref()?;
-        archives.trees.iter().enumerate().find_map(|(i, archive)| {
-            let rest = text.strip_prefix(archive.root.as_str())?;
-            let rest = match rest.strip_prefix('/') {
-                Some(rest) => rest,
-                None if rest.is_empty() => rest,
-                None => return None,
-            };
-            Some((TreeId(i), rest))
-        })
+        archives
+            .trees
+            .iter()
+            .map_while(OnceCell::get)
+            .enumerate()
+            .find_map(|(i, archive)| {
+                let rest = text.strip_prefix(archive.root.as_str())?;
+                let rest = match rest.strip_prefix('/') {
+                    Some(rest) => rest,
+                    None if rest.is_empty() => rest,
+                    None => return None,
+                };
+                Some((TreeId(i), rest))
+            })
     }
 
     pub(crate) fn from_archive(
@@ -74,12 +109,16 @@ impl<'a> Bundle<'a> {
         let expr = parse::parse_file(expression, Some(Origin::root()), &state)?;
         let mut trees = Vec::new();
         for source in sources {
-            trees.push(Archive {
-                source,
+            trees.push(OnceCell::from(Archive {
+                copied: Cell::new(false),
+                source: trees.len(),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
                 paths: RefCell::default(),
-            });
+            }));
         }
+        // One bounded arena for additional lexical roots. Each alias
+        // shares its source bytes and spends the same import budgets.
+        trees.resize_with(sources.len() + limits.files, OnceCell::new);
         Ok((
             Self {
                 trees: Vec::new(),
@@ -87,6 +126,7 @@ impl<'a> Bundle<'a> {
                 remaining_bytes: 0,
                 state,
                 archive: Some(Archives {
+                    sources: sources.to_vec(),
                     trees,
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),
@@ -124,6 +164,7 @@ impl Archives<'_> {
     pub(super) fn root(&self, tree: TreeId) -> Result<&str> {
         self.trees
             .get(tree.0)
+            .and_then(OnceCell::get)
             .map(|archive| archive.root.as_str())
             .ok_or(Error::InvalidSourcePath)
     }
@@ -132,7 +173,11 @@ impl Archives<'_> {
         if path.len() > MAX_PATH {
             return Err(Error::InvalidSourcePath);
         }
-        let archive = self.trees.get(tree.0).ok_or(Error::InvalidSourcePath)?;
+        let archive = self
+            .trees
+            .get(tree.0)
+            .and_then(OnceCell::get)
+            .ok_or(Error::InvalidSourcePath)?;
         let mut paths = archive.paths.borrow_mut();
         let index = match paths.get(path) {
             Some(index) => *index,
@@ -140,10 +185,13 @@ impl Archives<'_> {
                 if self.cached.get() >= 2 * (self.slots.len() + 1) {
                     return Err(Error::Limit);
                 }
-                let (name, entry) = archive.source.resolve(path).map_err(|e| match e.kind() {
-                    ErrorKind::NotFound => Error::MissingSource(path.into()),
-                    _ => Error::InvalidSourcePath,
-                })?;
+                let (name, entry) =
+                    self.sources[archive.source]
+                        .resolve(path)
+                        .map_err(|e| match e.kind() {
+                            ErrorKind::NotFound => Error::MissingSource(path.into()),
+                            _ => Error::InvalidSourcePath,
+                        })?;
                 let index = match entry {
                     Entry::Directory => None,
                     Entry::Regular { contents, .. } => Some(self.admit(tree, name, contents)?),
@@ -194,5 +242,46 @@ impl Archives<'_> {
             return Ok(i);
         }
         Err(Error::Limit)
+    }
+}
+
+#[test]
+fn only_verified_closures_get_the_larger_file_and_source_budgets() {
+    use crate::archive::{ArchiveProfile, Limits};
+
+    const MIB: usize = 1 << 20;
+    let chunk = vec![b' '; MIB];
+    for (limits, files, mib) in [
+        (ArchiveProfile::Nixpkgs.limits(), 512, 6),
+        (Limits::verified_closure(), 1024, 7),
+    ] {
+        // The expression occupies one file and one byte. Both trees
+        // spend the remaining allowance together.
+        let archives = || {
+            Bundle::from_archives("1", &[], &limits)
+                .unwrap()
+                .0
+                .archive
+                .unwrap()
+        };
+        let slots = archives();
+        for i in 1..files {
+            slots.admit(TreeId(i % 2), i.to_string(), b"1").unwrap();
+        }
+        assert_eq!(
+            slots.admit(TreeId(0), "extra".into(), b"1"),
+            Err(Error::Limit)
+        );
+
+        let bytes = archives();
+        for i in 0..mib {
+            bytes
+                .admit(TreeId(i % 2), i.to_string(), &chunk[usize::from(i == 0)..])
+                .unwrap();
+        }
+        assert_eq!(
+            bytes.admit(TreeId(0), "extra".into(), b"1"),
+            Err(Error::Limit)
+        );
     }
 }
