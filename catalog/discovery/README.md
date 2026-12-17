@@ -192,6 +192,15 @@ the release capture and candidate tree, including their Hydra and
 cache evidence. The ledger uses the exact tag's SHA-256 in the filenames
 for tag observations, so case-distinct tags retain separate evidence.
 
+To reuse an archived upstream response under the current filenames, verify
+the archived ledger against its original digest and each response against its
+recorded size and SHA-256. In a fresh private evidence directory, copy the
+verified bytes under the name returned by `collect.update_observation` for the
+recorded URL's path and query. Write a new `sources.jsonl` with the resulting
+filenames, preserving the response URLs, digests, sizes and observation times.
+Pin the new ledger digest and rerun the offline comparison to generate a
+current report before acquiring any still-missing observations.
+
 After acquiring jobs, replay the candidate capture and pass the resulting
 manifest digest to a new comparison. Use the ledger digest from acquisition
 when it returns one, or the existing digest for a jobs-only run. The new
