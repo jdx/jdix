@@ -54,7 +54,9 @@
 //! (ranges, negation and POSIX named classes), greedy `*`, `+`, `?` and exact positive counts `{n}`
 //! on individual atoms. Optional leading `^` and trailing `$` anchors and
 //! captures containing nonempty alternatives of literals and single-byte dots such as
-//! `(tar|gz)` are supported.
+//! `(tar|gz)` are supported. In an unquantified capture such as
+//! `($|/.*)`, a leading end-of-input branch returns an empty string
+//! at the end of the subject. Otherwise the remaining pattern must match.
 //! A capture without alternatives that requires at least one byte
 //! may repeat with `*` or `+`. It returns its last match or null for zero
 //! iterations. A capture followed by `?` returns null when skipped and the

@@ -34,6 +34,12 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
     for pattern in [
         "a|ab",
         "(a|)",
+        "($|)",
+        "($|a|b)",
+        "($|a)?",
+        "($|x)*",
+        "(x|$)",
+        "($|((a)))",
         "(|b)",
         "(a||b)",
         "(a|b)*",
@@ -433,4 +439,41 @@ fn alternatives_support_dots_and_brackets_treat_backslashes_literally() {
     ] {
         assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
     }
+}
+
+#[test]
+fn end_branch_distinguishes_root_from_children_and_partial_components() {
+    // Compared with Nix 2.36.0. At the root only the outer capture
+    // participates. A direct child has a participating empty suffix.
+    let source = r#"
+        let check = builtins.match "^core($|/(bin|src)($|/.*))";
+        in map check [ "core" "core/" "core/src" "core/src/ui" "core/etc" "coredevel" ]
+          == [ ["" null null] null ["/src" "src" ""] ["/src/ui" "src" "/ui"] null null ]
+    "#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+}
+
+#[test]
+fn end_branch_wins_at_the_end_and_uses_the_second_branch_elsewhere() {
+    for source in [
+        r#"builtins.match "($|())" "" == ["" null]"#,
+        r#"builtins.match "($|(x)?)x" "x" == ["" null]"#,
+        r#"builtins.match "($|(x)?)x" "xx" == ["x" "x"]"#,
+        r#"builtins.match "(x)($|x)" "x" == ["x" ""]"#,
+        r#"__match "($|x)(y)?" "y" == null"#,
+        r#"builtins.match "($|.)(.*)" "xy" == ["x" "y"]"#,
+        r#"builtins.match "(\\$|x)" "$" == ["$"]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+#[test]
+fn end_branch_charges_both_rows_even_when_the_first_would_succeed() {
+    let pattern = format!("x*{}", "($|x)".repeat(200));
+    let text = "x".repeat(1600);
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
+        Err(Error::Limit)
+    );
 }
