@@ -189,7 +189,11 @@ fn rejects_builder_changes_before_planning_and_execution() {
     ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"
 )]
 fn locked_flake_builds_offline_without_nix() {
-    let f = Fixture::new(&trusted_shell());
+    let mut f = Fixture::new(&trusted_shell());
+    f.source = f.source.replace(
+        "test ! -e /bin/sh",
+        "test ! -e /proc/self/fd/9; test ! -e /proc/self/fd/117; test ! -e /bin/sh",
+    );
     let plan = f.plan(&f.flake(), EXE).unwrap();
     let out = plan.output_path();
     let built = plan.execute_trusted().unwrap();
