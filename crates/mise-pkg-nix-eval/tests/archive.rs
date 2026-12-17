@@ -15,6 +15,8 @@ mod fetch_url;
 mod input;
 #[path = "archive/interpolation.rs"]
 mod interpolation;
+#[path = "archive/lexical.rs"]
+mod lexical;
 #[path = "archive/path.rs"]
 mod path;
 #[path = "archive/positions.rs"]
