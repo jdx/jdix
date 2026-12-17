@@ -66,29 +66,35 @@ fn replay_checks_every_recipe_and_output_in_dependency_order() {
     let result = graph
         .run(&mut BuildCache::default(), None, |plan| {
             fs::create_dir(&plan.directory)?;
-            let path = plan.output_path();
+            let path = plan.output_paths()["out"].clone();
             fs::write(&path, b"local")?;
             crate::output::canonicalize(&path, 0)?;
             paths.push(path);
-            let output = plan.audit()?;
+            let built = plan.audit()?;
+            let output = &built.outputs["out"];
             records.push(crate::LocalBuild {
                 drv: format!("{STORE}{}", names.next().unwrap()),
+                output: "out".into(),
                 store_path: output.object.store_path.clone(),
                 recipe_id: output.recipe_id.clone(),
                 nar_hash: output.object.nar_hash.clone(),
             });
-            Ok(output)
+            Ok(built)
         })
         .unwrap();
-    assert_eq!(graph.replay(&records).unwrap().object, result.object);
+    assert_eq!(
+        graph.replay(&records).unwrap()["out"].object,
+        result["out"].object
+    );
     assert!(graph.replay(&records[1..]).is_err());
     records.swap(1, 2);
     assert!(graph.replay(&records).is_err());
     records.swap(1, 2);
-    for field in ["recipe", "path", "hash"] {
+    for field in ["recipe", "output", "path", "hash"] {
         let mut bad = records.clone();
         match field {
             "recipe" => bad[1].recipe_id.clear(),
+            "output" => bad[1].output = "dev".into(),
             "path" => bad[1].store_path.clear(),
             _ => bad[1].nar_hash.clear(),
         }
@@ -145,7 +151,10 @@ fn pass_as_file_matches_nix_and_keeps_references_checked() {
     assert_eq!(
         plan.build_files,
         [
-            (command.into(), format!("echo {}\n\n", plan.store_path())),
+            (
+                command.into(),
+                format!("echo {}\n\n", plan.store_paths()["out"])
+            ),
             (foo.into(), "value".into()),
         ]
     );
@@ -206,8 +215,9 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
     let error = graph
         .run(&mut BuildCache::default(), None, |plan: StorePlan| {
             fs::create_dir(&plan.directory)?;
-            fs::write(plan.output_path(), "")?;
-            crate::output::canonicalize(&plan.output_path(), 0)?;
+            let path = &plan.output_paths()["out"];
+            fs::write(path, "")?;
+            crate::output::canonicalize(path, 0)?;
             plan.audit()
         })
         .unwrap_err();
@@ -257,7 +267,11 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
     ));
     // Only the successfully built seed remains.
     assert_eq!(builds.read_dir().unwrap().count(), 1);
-    let output = graph.execute_trusted(&mut cache).unwrap();
+    let output = graph
+        .execute_trusted(&mut cache)
+        .unwrap()
+        .remove("out")
+        .unwrap();
     assert_eq!(fs::read_to_string(&output.object.path).unwrap(), "42\n");
     assert_eq!(
         output.object.store_path,
@@ -265,7 +279,11 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
     );
     assert!(output.object.references.is_empty());
     assert_eq!(builds.read_dir().unwrap().count(), 4);
-    let again = graph.execute_trusted(&mut cache).unwrap();
+    let again = graph
+        .execute_trusted(&mut cache)
+        .unwrap()
+        .remove("out")
+        .unwrap();
     assert_eq!(again.object, output.object);
     assert!(matches!(
         graph.execute_trusted(&mut BuildCache::default()),
@@ -273,7 +291,11 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
     ));
     let mut changed = document();
     changed["derivations"][LEFT]["args"][2] = json!("printf '22\\n' > \"$out\"");
-    let next = plan(&changed).execute_trusted(&mut cache).unwrap();
+    let next = plan(&changed)
+        .execute_trusted(&mut cache)
+        .unwrap()
+        .remove("out")
+        .unwrap();
     assert_eq!(fs::read_to_string(&next.object.path).unwrap(), "43\n");
     assert_ne!(output.recipe_id, next.recipe_id);
     assert_eq!(builds.read_dir().unwrap().count(), 6);
@@ -308,20 +330,21 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
                 _ => unreachable!(),
             }
         );
-        assert_eq!(plan.env["out"], plan.store_path());
+        assert_eq!(plan.env["out"], plan.store_paths()["out"]);
         assert_eq!(plan.env["TMPDIR"], "/build");
-        let path = plan.output_path();
+        let path = plan.output_paths()["out"].clone();
         calls.push((name.clone(), path.clone()));
         fs::create_dir(&plan.directory)?;
         // Each output refers to the tool, so it stays in the closure.
         fs::write(&path, format!("{name} {TOOL}/bin/sh"))?;
         crate::output::canonicalize(&path, 0)?;
-        let output = plan.audit()?;
+        let built = plan.audit()?;
+        let output = &built.outputs["out"];
         assert_eq!(output.object.references, BTreeSet::from([TOOL.to_owned()]));
-        Ok(output)
+        Ok(built)
     };
     let graph = plan(&inputs);
-    let first = graph.run(&mut cache, None, &mut execute).unwrap();
+    let first = graph.run(&mut cache, None, &mut execute).unwrap()["out"].clone();
     assert_eq!(
         first
             .runtime_closure
@@ -332,7 +355,8 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
     );
     let second = graph
         .run(&mut cache, None, |_| panic!("cache miss"))
-        .unwrap();
+        .unwrap()["out"]
+        .clone();
     assert_eq!(first.recipe_id, second.recipe_id);
     // A copy with the same NAR hash keeps the recipe ID but can look
     // different to a builder. Every node mounts the tool, so each one builds
@@ -342,12 +366,12 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
     fs::write(copy.join("bin/sh"), b"not executed").unwrap();
     let mut moved = inputs.clone();
     moved.objects[0].path = copy;
-    let elsewhere = plan(&moved).run(&mut cache, None, &mut execute).unwrap();
+    let elsewhere = plan(&moved).run(&mut cache, None, &mut execute).unwrap()["out"].clone();
     assert_eq!(elsewhere.recipe_id, first.recipe_id);
     assert_ne!(elsewhere.object.path, first.object.path);
     assert_eq!(builds.read_dir().unwrap().count(), 8);
     inputs.objects[0].nar_hash = nix32(&[1; 32]);
-    let changed = plan(&inputs).run(&mut cache, None, execute).unwrap();
+    let changed = plan(&inputs).run(&mut cache, None, execute).unwrap()["out"].clone();
     assert_ne!(changed.recipe_id, first.recipe_id);
     assert_eq!(calls.len(), 12);
     assert_eq!(calls[0].0, "seed");
@@ -359,3 +383,5 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
         Err(BuildError::Output(path)) if path == calls[0].1
     ));
 }
+
+mod multi;

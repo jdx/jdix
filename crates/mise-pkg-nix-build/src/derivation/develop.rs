@@ -109,7 +109,10 @@ impl DevShellPlan {
         #[cfg(target_os = "macos")]
         let out = drv.validate_without_build_files(name)?;
         #[cfg(target_os = "linux")]
-        let out = drv.validate(name)?;
+        let out = {
+            drv.validate(name)?;
+            drv.single_out()?
+        };
         if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
             return Err(Invalid(format!("inconsistent shell output {out}")));
         }

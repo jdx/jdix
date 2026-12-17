@@ -467,6 +467,33 @@ impl<'a> Eval<'a> {
         }
     }
 
+    /// Run `f` as `builtins.tryEval` would: `None` for an error Nix documents
+    /// as catchable, a throw or failed assertion. A lookup path fails the
+    /// same way under pure evaluation. Everything else, including abort,
+    /// limits and unsupported features, still propagates.
+    fn recover<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+        let start = self.unwind.len();
+        let located = self.error_at;
+        self.catching += 1;
+        let result = f(self);
+        self.catching -= 1;
+        // After success no thunk forced here is still Busy. After an
+        // error, put each one back, latest first.
+        for (id, previous) in self.unwind.drain(start..).rev() {
+            if matches!(self.heap[id], Thunk::Busy) {
+                self.heap[id] = previous;
+            }
+        }
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::Throw(_) | Error::AssertionFailed | Error::LookupPath(_)) => {
+                self.error_at = located;
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     fn force(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
         let result = self.force_thunk(id, depth);
         if result.is_err() && self.error_at.is_none() {

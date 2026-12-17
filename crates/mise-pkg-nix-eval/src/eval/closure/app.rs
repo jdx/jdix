@@ -4,7 +4,12 @@ use crate::eval::versions::split_drv_name;
 use std::rc::Rc;
 
 impl<'a> Eval<'a> {
-    pub(super) fn app(&mut self, attribute: &str, value: Head<'a>) -> Result<(String, String)> {
+    /// The derivation, the program path and the output that holds it.
+    pub(super) fn app(
+        &mut self,
+        attribute: &str,
+        value: Head<'a>,
+    ) -> Result<(String, String, String)> {
         // The selected attribute determines the required type, even when
         // the caller explicitly bypassed the system prefixes.
         if matches!(attribute.split('.').next(), Some("apps" | "defaultApp")) {
@@ -22,13 +27,17 @@ impl<'a> Eval<'a> {
         let Head::String(output_name) = self.select(value.clone(), "outputName", 0)? else {
             return Err(Error::Type("derivation output name string"));
         };
-        let (path, output) = self.program_output(out, Some((&drv, &output_name)))?;
+        let (path, output, _) = self.program_output(out, Some((&drv, &output_name)))?;
         let name = self.program_name(&value)?;
         self.charge(name.len() + output.len() + 5)?;
         if !valid_segment(&name) {
             return Err(Error::Unsupported("package program name"));
         }
-        Ok((path, format!("{output}/bin/{name}")))
+        Ok((
+            path,
+            format!("{output}/bin/{name}"),
+            output_name.to_string(),
+        ))
     }
 
     fn program_name(&mut self, value: &Head<'a>) -> Result<Rc<str>> {
@@ -53,7 +62,7 @@ impl<'a> Eval<'a> {
         &mut self,
         value: Head<'a>,
         expected: Option<(&str, &str)>,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, String)> {
         let Head::ContextString(text, context) = value else {
             return Err(Error::Unsupported(
                 "app program requires a derivation output",
@@ -67,7 +76,11 @@ impl<'a> Eval<'a> {
         {
             return Err(INVALID);
         }
-        Ok((reference.drv.to_string(), text.to_string()))
+        Ok((
+            reference.drv.to_string(),
+            text.to_string(),
+            reference.output.to_string(),
+        ))
     }
 }
 

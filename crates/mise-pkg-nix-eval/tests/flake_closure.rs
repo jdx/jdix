@@ -6,7 +6,7 @@
 mod builtins;
 
 use mise_pkg_nix_eval::Error;
-use mise_pkg_nix_eval::verified::{FlakeClosure, flake_closure};
+use mise_pkg_nix_eval::verified::{FlakeClosure, Installable, flake_closure, installable_closure};
 use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -548,6 +548,71 @@ fn unsupported_features_name_the_builtin_and_position() {
     assert!(
         message.contains("builtins.fetchGit") && message.contains("flake.nix:4:"),
         "{message}"
+    );
+}
+
+#[test]
+fn the_closure_records_the_selected_output_name() {
+    let flake = r#"{
+      outputs = { self }:
+        let
+          drv = derivation {
+            name = "multi";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+            outputs = [ "out" "dev" ];
+          };
+        in {
+          packages.x86_64-linux = {
+            default = drv;
+            dev = drv.dev;
+            bare = builtins.removeAttrs drv [ "outputName" ];
+            odd = drv // { outputName = 1; };
+            thrown = drv // { outputName = throw "unused"; };
+            asserted = drv // { outputName = assert false; "out"; };
+            aborted = drv // { outputName = abort "fatal"; };
+          };
+          # nix develop never reads outputName, so even abort is unused.
+          devShells.x86_64-linux.default = drv // { outputName = abort "unused"; };
+        };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let default = closure(flake, &lock, &[], "default").unwrap();
+    assert_eq!(default.output_name.as_deref(), Some("out"));
+    assert_eq!(default.outputs().keys().collect::<Vec<_>>(), ["dev", "out"]);
+    let dev = closure(flake, &lock, &[], "dev").unwrap();
+    assert_eq!(
+        (dev.drv_path.as_str(), dev.output_name.as_deref()),
+        (default.drv_path.as_str(), Some("dev"))
+    );
+    let bare = closure(flake, &lock, &[], "bare").unwrap();
+    assert_eq!(bare.output_name.as_deref(), Some("out"));
+    // Like Nix, a non-string outputName fails only once the default output
+    // is needed, so the closure still evaluates.
+    // So does one that fails as builtins.tryEval would catch.
+    for name in ["odd", "thrown", "asserted"] {
+        let odd = closure(flake, &lock, &[], name).unwrap();
+        assert_eq!(
+            (odd.drv_path.as_str(), odd.output_name),
+            (default.drv_path.as_str(), None),
+            "{name}"
+        );
+    }
+    let error = closure(flake, &lock, &[], "aborted").unwrap_err();
+    assert!(error.to_string().contains("fatal"), "{error}");
+    let root = archive(&[("flake.nix", flake), ("flake.lock", &lock)]);
+    let root = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let shell = installable_closure(
+        &lock,
+        &root,
+        &BTreeMap::new(),
+        SYSTEM,
+        Installable::DevShell(None),
+    )
+    .unwrap();
+    assert_eq!(
+        (shell.drv_path, shell.output_name),
+        (default.drv_path, None)
     );
 }
 
