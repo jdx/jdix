@@ -218,6 +218,7 @@ impl Bottle {
         target: Target,
         prefix: &Path,
     ) -> io::Result<Installed> {
+        supported_host(target)?;
         let tab = manifest::verify(
             self,
             manifest_sha256,
@@ -279,6 +280,15 @@ fn prefix_parent(prefix: &Path) -> io::Result<&Path> {
         return Err(invalid("reserved staging name"));
     }
     Ok(parent)
+}
+
+/// Refuse a target this host cannot stage before anything is written. Locking
+/// stays host-independent.
+fn supported_host(target: Target) -> io::Result<()> {
+    if matches!(target, Target::MacOsArm64 { .. }) && !cfg!(target_os = "macos") {
+        return Err(macho::unsupported_host());
+    }
+    Ok(())
 }
 
 fn publish<T>(prefix: &Path, stage_contents: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {

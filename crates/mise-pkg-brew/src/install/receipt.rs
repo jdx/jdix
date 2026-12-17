@@ -1,6 +1,6 @@
 use super::{
     BottleInput, PinnedManifest, archive, manifest, pair, prefix_parent, prepare_keg, publish,
-    write_private,
+    supported_host, write_private,
 };
 use crate::{Bottle, GroupLock, Index, Target, invalid};
 use mise_pkg_core::PackageRequest;
@@ -60,6 +60,7 @@ impl GroupLock {
         mut archive: impl FnMut(&Bottle) -> io::Result<&'b [u8]>,
         prefix: &Path,
     ) -> io::Result<String> {
+        supported_host(target)?;
         check_prefix(prefix)?;
         let mut pins = Vec::new();
         let plan = self.verify(index, requests, target, |b| {

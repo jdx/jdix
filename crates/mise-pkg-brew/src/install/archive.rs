@@ -30,9 +30,7 @@ pub(super) fn extract(
     mut tab: Tab,
     mut pair: Option<&mut super::pair::Library<'_>>,
 ) -> io::Result<()> {
-    if matches!(tab.target, Target::MacOsArm64 { .. }) && !cfg!(target_os = "macos") {
-        return Err(macho::unsupported_host());
-    }
+    super::supported_host(tab.target)?;
     // Consume the gzip trailer (including CRC) and reject extra gzip members.
     let mut decoder = GzDecoder::new(archive);
     let mut bytes = Vec::new();

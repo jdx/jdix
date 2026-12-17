@@ -875,4 +875,21 @@ fn brew_install_reuses_the_manifests_it_verified() {
     ));
     // One lookup per bottle, during verification. The installer reuses it.
     assert_eq!(lookups.get(), 1);
+
+    // On another bottle tag the saved lock is a different target, so the
+    // group solves again instead of failing to verify. This index has no
+    // Apple silicon bottle, so Homebrew is skipped.
+    let sequoia = Sources {
+        brew: Some(BrewSource {
+            index: &index,
+            target: mise_pkg_brew::Target::MacOsArm64 { major: 15 },
+            manifest: &lookup,
+        }),
+        ..Sources::default()
+    };
+    let (reason, selection) =
+        group::lock(&[request("zlib", "*")], &policy, Some(lock), &sequoia).unwrap();
+    assert_eq!(reason, SelectionReason::Preference);
+    assert!(selection.selected.is_none());
+    assert_eq!(selection.skipped[0].0, Provider::Brew);
 }

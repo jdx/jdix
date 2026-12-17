@@ -191,7 +191,8 @@ fn installation_requires_a_macos_host() {
         .install(&sha256(&manifest), &manifest, &archive, SEQUOIA, &prefix)
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-    assert!(!prefix.exists());
+    // Refused before publication: no lock or stage in the parent either.
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -406,12 +406,14 @@ fn compatible(
             }
             first.is_none_or(|system| system == source.system)
         }
-        Pins::Brew(_) => {
-            sources
+        Pins::Brew(pins) => {
+            let source = sources
                 .brew
                 .as_ref()
                 .ok_or(Error::MissingSource(Provider::Brew))?;
-            true
+            // A lock for another bottle tag is a different target. Pins for
+            // this tag must still verify exactly.
+            source.target.tag().as_deref() == Some(pins.tag.as_str())
         }
         Pins::Conda(pins) => {
             let source = sources

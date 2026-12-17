@@ -1,4 +1,4 @@
-use super::{archive, macho, manifest, prepare_keg, private_dir, publish};
+use super::{archive, macho, manifest, prepare_keg, private_dir, publish, supported_host};
 use crate::{Bottle, Target, invalid};
 use std::ffi::OsString;
 use std::io;
@@ -64,6 +64,7 @@ pub fn install_pair(
     {
         return Err(invalid("duplicate formula or loader token in prefix"));
     }
+    supported_host(target)?;
     let dep_tab = dependency.verify(target, manifest::Role::Dependency)?;
     let root_tab = consumer.verify(target, manifest::Role::Consumer(dependency.bottle))?;
     publish(prefix, |payload| {
