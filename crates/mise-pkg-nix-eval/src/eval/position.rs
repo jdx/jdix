@@ -1,4 +1,4 @@
-use super::{Eval, Id, Thunk};
+use super::{Eval, Head, Id, Thunk};
 use crate::Result;
 use crate::parse::Position;
 
@@ -32,9 +32,7 @@ impl<'a> Eval<'a> {
         set: Id,
         depth: usize,
     ) -> Result<super::Head<'a>> {
-        use super::Head;
         use crate::Error;
-        use std::rc::Rc;
 
         let Head::String(name) = self.force(name, depth)? else {
             return Err(Error::Type("string attribute name"));
@@ -54,7 +52,13 @@ impl<'a> Eval<'a> {
         let pos = self.positions[index]
             .1
             .ok_or(Error::Unsupported("internal derivation position"))?;
-        // Archive modules record their logical store path as the file.
+        self.position_value(pos)
+    }
+
+    pub(super) fn position_value(&mut self, pos: &Position) -> Result<Head<'a>> {
+        use std::rc::Rc;
+
+        // A logical filename is plain text, without source path authority.
         self.charge(3 * 128 + 2 * pos.file.len())?;
         let file = pos.file.clone();
         Ok(Head::Set(Rc::new(vec![
