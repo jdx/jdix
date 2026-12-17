@@ -1,0 +1,241 @@
+#![cfg(target_os = "linux")]
+
+use mise_pkg_nix_build::{BuildError, DevShellPlan, LocalObject};
+use mise_pkg_nix_eval::verified::{FlakeClosure, Installable, installable_closure};
+use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+const HOOK: &str = "echo should-not-run; exit 42";
+
+fn fixture(dir: &Path) -> (FlakeClosure, Vec<LocalObject>) {
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }:
+        let
+          system = "SYSTEM";
+          boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+          shell = "${boot}/bin/sh";
+          stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+          tool = derivation { name = "tool"; inherit system; builder = shell; };
+        in {
+          devShells.SYSTEM.default = derivation {
+            name = "dev"; inherit system stdenv;
+            builder = shell;
+            args = [ "-c" "exit 99" ];
+            nativeBuildInputs = [ tool ];
+            shellHook = "echo should-not-run; exit 42";
+            INSTALL_PREFIX = builtins.placeholder "out";
+            BIN_DIR = "${builtins.placeholder "out"}/bin";
+            MESSAGE = "literal $(exit 77)";
+          };
+        };
+    }"#
+    .replace("SYSTEM", &system);
+    let nar = nar_from_files([("flake.nix", flake.as_bytes(), false)]).unwrap();
+    let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let closure = installable_closure(
+        r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
+        &root,
+        &BTreeMap::new(),
+        &system,
+        Installable::DevShell(None),
+    )
+    .unwrap();
+    let objects: Vec<_> = ["stdenv", "boot", "tool"]
+        .into_iter()
+        .map(|name| {
+            let drv = closure
+                .derivations
+                .values()
+                .find(|drv| drv.json["name"] == name)
+                .unwrap();
+            let path = dir.join(name);
+            fs::create_dir_all(path.join("bin")).unwrap();
+            LocalObject {
+                store_path: drv.outputs["out"].clone(),
+                nar_hash: format!("sha256:{}", "0".repeat(52)),
+                path,
+                references: Default::default(),
+            }
+        })
+        .collect();
+    fs::write(objects[1].path.join("bin/sh"), "").unwrap();
+    (closure, objects)
+}
+
+#[test]
+fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    assert_eq!(plan.shell_hook(), Some(HOOK));
+    assert!(matches!(
+        plan.run_trusted(&[""]),
+        Err(BuildError::Invalid(_))
+    ));
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects[..2]),
+        Err(BuildError::Invalid(_))
+    ));
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["BASH_ENV"] =
+        json!("startup");
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(BuildError::Unsupported(_))
+    ));
+    closure.derivations.remove(&closure.drv_path);
+    assert!(matches!(
+        DevShellPlan::new(&closure, &objects),
+        Err(BuildError::Invalid(_))
+    ));
+}
+
+#[test]
+fn structured_shells_cannot_bypass_hook_and_startup_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    let stdenv = closure
+        .derivations
+        .values_mut()
+        .find(|drv| drv.json["name"] == "stdenv")
+        .unwrap();
+    stdenv.json["structuredAttrs"] = stdenv.json["env"].take();
+    stdenv.json["env"] = json!({"out": stdenv.outputs["out"]});
+    assert_eq!(
+        DevShellPlan::new(&closure, &objects).unwrap().shell_hook(),
+        Some(HOOK)
+    );
+
+    let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+    root.json["structuredAttrs"] = root.json["env"].take();
+    root.json["env"] = json!({"out": root.outputs["out"]});
+    root.json["structuredAttrs"]["BASH_ENV"] = json!("/build/untrusted");
+    assert!(
+        matches!(DevShellPlan::new(&closure, &objects), Err(BuildError::Unsupported(msg)) if msg.contains("structured development shell"))
+    );
+}
+
+// Run the host Bash as a synthetic store object. A static shell starts
+// its loader inside the sandbox, with just Bash's libraries in the object.
+// No host library directory is mounted or searched by the sandbox.
+fn stage_bash(object: &LocalObject) {
+    let root = &object.path;
+    let store = &object.store_path;
+    fs::copy(
+        std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap(),
+        root.join("bin/ash"),
+    )
+    .unwrap();
+    fs::copy("/bin/bash", root.join("bash")).unwrap();
+    let ldd = Command::new("/usr/bin/ldd")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("/bin/bash")
+        .output()
+        .unwrap();
+    assert!(ldd.status.success());
+    let mut loader = None;
+    for path in std::str::from_utf8(&ldd.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter(|path| path.starts_with('/'))
+    {
+        let name = Path::new(path).file_name().unwrap();
+        fs::copy(path, root.join(name)).unwrap();
+        if name.as_encoded_bytes().starts_with(b"ld-") {
+            loader = name.to_str();
+        }
+    }
+    let loader = loader.unwrap();
+    let sh = root.join("bin/sh");
+    fs::write(
+        &sh,
+        format!(
+            "#!{store}/bin/ash\nexec {store}/{loader} --library-path {store} {store}/bash \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(sh, fs::Permissions::from_mode(0o555)).unwrap();
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn runs_only_setup_and_the_explicit_command_in_a_fresh_sandbox() {
+    let temp = tempfile::tempdir().unwrap();
+    let (closure, objects) = fixture(temp.path());
+    stage_bash(&objects[1]);
+    let setup = objects[0].path.join("setup");
+    fs::write(
+        &setup,
+        r#"
+test -z "${shellHook+x}"
+test "$INSTALL_PREFIX" = "$out"
+test "$BIN_DIR" = "$out/bin"
+test -z "${MISE_PKG_TEST_STATIC_SH+x}"
+test ! -e "$HOME"
+test ! -e /usr/bin
+test ! -e /etc/shadow
+[[ $(</etc/passwd) == *nixbld:x:1000:100:* ]]
+[[ $(</etc/group) == *nixbld:!:100:* ]]
+[[ $(</etc/hosts) == *"127.0.0.1 localhost"* ]]
+test ! -e /build/marker
+: > /build/marker
+echo setup-diagnostic
+export PATH="$nativeBuildInputs/bin"
+declare -x FROM_SETUP="$MESSAGE"
+set -- ignored
+"#,
+    )
+    .unwrap();
+    let tool = objects[2].path.join("bin/greet");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+printf '%s\n' "$IN_NIX_SHELL" "$FROM_SETUP" "$HOME" "$PWD" "$out" "$#" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    for _ in 0..2 {
+        let output = plan
+            .run_trusted(&["greet", "two words", "$(exit 88)", ""])
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stderr, b"setup-diagnostic\n");
+        assert_eq!(
+            output.stdout,
+            b"pure\nliteral $(exit 77)\n/build\n/build\n/build/out\n3\ntwo words\n$(exit 88)\n\n"
+        );
+    }
+    assert_eq!(
+        plan.run_trusted(&["/bin/sh", "-c", "exit 23"])
+            .unwrap()
+            .status
+            .code(),
+        Some(23)
+    );
+    drop(plan);
+    fs::write(&setup, "set +e; return 31\n").unwrap();
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    assert_eq!(
+        plan.run_trusted(&["/bin/sh", "-c", "exit 0"])
+            .unwrap()
+            .status
+            .code(),
+        Some(31)
+    );
+    drop(plan);
+    fs::write(setup, "exit 0\n").unwrap();
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let output = plan
+        .run_trusted(&["/bin/sh", "-c", "echo unexpected"])
+        .unwrap();
+    assert_eq!(output.status.code(), Some(125));
+    assert!(output.stdout.is_empty());
+}
