@@ -2,7 +2,7 @@
 //! locked `github`, `gitlab` or `tarball` input. Extraction happens in memory.
 //! No host path is created, read or followed.
 
-use super::{Limited, MAX_PATH, VerifiedSource, invalid};
+use super::{Limited, MAX_PATH, invalid};
 use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
 use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
@@ -21,23 +21,8 @@ pub struct TarballLimits {
     pub entries: usize,
 }
 
-impl TarballLimits {
-    /// Check a cached tarball's canonical directory NAR against the same
-    /// hash and size limits as [nar_from_tarball]. Return the number of
-    /// nodes, including the root, to charge an aggregate input budget.
-    pub fn verify_nar(self, nar: &[u8], nar_hash: &str) -> io::Result<usize> {
-        let max = self.nar_bytes.min(super::LargeSource::MAX_NAR);
-        let source = VerifiedSource::verify_bounded(nar, nar_hash, max, nar.len())?;
-        let count = source.entries.len();
-        if count > self.entries.min(nar::MAX_NODES) {
-            return Err(invalid("source archive exceeds entry limit"));
-        }
-        Ok(count)
-    }
-}
-
 impl Default for TarballLimits {
-    /// The single-source limits of [VerifiedSource::verify]: 64 MiB and
+    /// The single-source limits of [super::VerifiedSource::verify]: 64 MiB and
     /// 100,000 entries.
     fn default() -> Self {
         Self {
@@ -50,10 +35,8 @@ impl Default for TarballLimits {
 /// A canonical NAR that matched its pinned `narHash`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TarballNar {
-    /// The complete, uncompressed archive. Pass it to [VerifiedSource::verify].
-    pub nar: Vec<u8>,
-    /// Nodes in the archive, including the root directory.
-    pub entries: usize,
+    /// The complete, authenticated archive and its node count.
+    pub archive: super::PinnedArchive,
     /// Entries at the top level of the archive, before a lone directory is
     /// stripped. fetchzip with `stripRoot` requires exactly one.
     pub top_level: usize,
@@ -141,10 +124,8 @@ pub fn nar_from_tarball(
     drop(tree.data);
     let nar = out.bytes;
     // Authenticate the exact bytes and re-check them with the shared decoder.
-    let entries = limits.verify_nar(&nar, nar_hash)?;
     Ok(TarballNar {
-        nar,
-        entries,
+        archive: limits.verify_nar(nar, nar_hash)?,
         top_level,
     })
 }

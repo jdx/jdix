@@ -19,7 +19,7 @@ mod large;
 mod tarball;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::DirectorySnapshot;
-pub use large::LargeSource;
+pub use large::{LargeSource, PinnedArchive};
 pub use tarball::{TarballLimits, TarballNar, nar_from_files, nar_from_tarball};
 
 use crate::nar::{self, Root, Sink, invalid};
@@ -105,7 +105,10 @@ impl<'a> VerifiedSource<'a> {
         let digest = Sha256::digest(nar);
         let actual = BASE64_STANDARD.encode(digest);
         if nar_hash.strip_prefix("sha256-") != Some(&actual) {
-            return Err(invalid("source NAR SHA-256 mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source NAR SHA-256 mismatch: got sha256-{actual}"),
+            ));
         }
         Self::index(nar, digest.into(), link_bytes)
     }

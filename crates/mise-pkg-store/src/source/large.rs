@@ -14,6 +14,9 @@ const MAX_LINK_BYTES: usize = 8 << 20;
 /// [`VerifiedSource`] size and exact-path restrictions.
 pub struct LargeSource<'a>(VerifiedSource<'a>);
 
+mod pinned;
+pub use pinned::PinnedArchive;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
