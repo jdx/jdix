@@ -5,6 +5,7 @@ use std::rc::Rc;
 #[derive(Clone, Copy)]
 pub(super) enum Primitive {
     FunctionArgs,
+    FromJson,
     IntersectAttrs(Option<Id>),
     TypeOf,
     Is(Kind),
@@ -53,6 +54,7 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            Primitive::FromJson => self.decode_json(arg, depth),
             Primitive::FunctionArgs => self.function_args(arg, depth),
             Primitive::IntersectAttrs(None) => {
                 Ok(Head::Primitive(Primitive::IntersectAttrs(Some(arg))))

@@ -11,6 +11,13 @@
 //! Callable sets retain their set type. `builtins.isFunction` returns false
 //! and `builtins.functionArgs` requires an actual function.
 //!
+//! `builtins.fromJSON` decodes a complete string into plain data. It accepts
+//! null, booleans, signed 64-bit integers, strings, lists and objects. Later
+//! duplicate keys win after all values are checked. Floats (including `-0.0`),
+//! embedded NULs, the reserved key `$serde_json::private::Number` and
+//! numbers outside the integer range are unsupported. Input text is
+//! limited to 1 MiB and decoded values to 64 levels including the root.
+//!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
 //! `map`, `filter`, `foldl'`, `genList`, `concatMap`, `concatLists`, `concatStringsSep`,
 //! `attrNames`, `attrValues`, `catAttrs`, `zipAttrsWith`, `hasAttr`, `getAttr`,

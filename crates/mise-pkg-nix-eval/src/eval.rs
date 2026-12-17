@@ -5,6 +5,7 @@ mod equality;
 mod flakes;
 mod imports;
 mod inspect;
+mod json;
 mod lists;
 mod sets;
 mod validate;
@@ -28,6 +29,7 @@ use validate::validate;
 // thunk arena. Even mutually recursive closures are released with the arena.
 type Id = usize;
 const MAX_EVAL_DEPTH: usize = 96;
+const MAX_DATA_DEPTH: usize = 64;
 // Sorted for metered binary search. Only computed names need owned storage.
 type Fields<'a> = Vec<(Cow<'a, str>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;

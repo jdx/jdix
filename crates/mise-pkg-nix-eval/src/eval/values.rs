@@ -1,4 +1,4 @@
-use super::{Eval, Fields, Head, Thunk};
+use super::{Eval, Fields, Head, MAX_DATA_DEPTH, Thunk};
 use crate::{Error, Result, Value};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -9,7 +9,7 @@ impl<'a> Eval<'a> {
         input: &'a BTreeMap<String, Value>,
         depth: usize,
     ) -> Result<Head<'a>> {
-        if depth >= 64 {
+        if depth >= MAX_DATA_DEPTH {
             return Err(Error::Limit);
         }
         let mut fields = Fields::new();
@@ -22,7 +22,7 @@ impl<'a> Eval<'a> {
     }
 
     fn input(&mut self, value: &'a Value, depth: usize) -> Result<Head<'a>> {
-        if depth >= 64 {
+        if depth >= MAX_DATA_DEPTH {
             return Err(Error::Limit);
         }
         Ok(match value {
@@ -52,7 +52,7 @@ impl<'a> Eval<'a> {
         ancestors: &mut Vec<Head<'a>>,
     ) -> Result<Value> {
         let depth = ancestors.len();
-        if depth >= 64 {
+        if depth >= MAX_DATA_DEPTH {
             return Err(Error::Limit);
         }
         match head {
