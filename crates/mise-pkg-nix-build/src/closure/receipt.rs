@@ -16,8 +16,8 @@ use std::path::Path;
 /// up to 16 MiB of raw narinfos before JSON escaping and framing.
 #[derive(Serialize, Deserialize)]
 pub struct SubstitutionReceipt {
-    root: String,
-    narinfos: BTreeMap<String, String>,
+    pub(super) root: String,
+    pub(super) narinfos: BTreeMap<String, String>,
 }
 
 impl ClosurePlan {

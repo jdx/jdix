@@ -13,6 +13,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 
+mod substitution;
+
 /// A selected executable and its authenticated, verbatim runtime closure.
 pub struct CachedProgram {
     executable: PathBuf,
