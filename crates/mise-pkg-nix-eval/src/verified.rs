@@ -153,8 +153,8 @@ pub struct FlakeClosure {
     /// Every source store path an input derivation references, such as
     /// copied files, `builtins.toFile` text and whole flake inputs.
     pub sources: BTreeSet<String>,
-    /// Canonical NARs from `builtins.filterSource` or filtered `builtins.path` referenced
-    /// by this closure, keyed by their full logical source store path.
+    /// Canonical NARs from filtered sources or typed copies of subpaths in the
+    /// root flake snapshot, keyed by their full referenced store paths.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 

@@ -17,6 +17,10 @@ To read a trusted project, pass its absolute root and a relative working directo
 
 Checkout access requires Linux `openat2` and Bubblewrap `--ro-bind-fd`. Symlink traversal and parent components in the supplied paths are rejected. Neither streaming method allocates a terminal or automatically evaluates the flake's `shellHook`. Check the returned status for sandbox, setup and command failures.
 
+To execute a reviewed `shellHook` for one Linux invocation, use `plan.run_trusted_with_hook(&["cc", "--version"])` for captured output, `status_trusted_with_hook` for inherited streams or `status_trusted_in_with_hook` for inherited streams and a read-only checkout. Inspect the original text with `plan.shell_hook()`. Planning, receipt replay and the ordinary command methods leave the hook inactive.
+
+Trust the hook with everything the command can access. Hook execution requires Bubblewrap `--ro-bind-data`. The prepared text is mounted read-only inside the sandbox and exported as `shellHook` during evaluation. Keep secrets out of it. The prepared `shellHook=` entry including its trailing NUL must fit in 128 KiB. Larger hooks are rejected before setup when requested. The combined environment and arguments still have to fit the host’s exec limits. Bash evaluates it after setup in the requested directory. It can read stdin, change directories, export variables, write output or exit before the command, even with status zero. Like `nix develop`, a plain `false` in the hook does not stop the command unless the hook enables errexit. Each invocation gets a fresh session.
+
 ## Build with original store paths on Linux
 
 Describe the inputs with `StoreInputs`:

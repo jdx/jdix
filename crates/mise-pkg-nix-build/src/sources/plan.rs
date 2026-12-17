@@ -17,7 +17,7 @@ impl LocalFlake {
     /// Plan a Linux build from the unchanged [FlakeClosure] evaluated from
     /// this snapshot. The caller must authenticate the snapshot and closure.
     ///
-    /// Reuse the evaluator's filtered `builtins.path` NARs and the whole
+    /// Reuse the evaluator's filtered and copied subpath NARs and the whole
     /// snapshot for `src = self` or a copy of the whole root (`src = ./.`).
     /// No source files are reopened.
     /// [ClosurePlan::with_sources] verifies each needed archive against its
