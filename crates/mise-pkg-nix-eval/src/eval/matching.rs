@@ -5,9 +5,11 @@ use std::ops::Range;
 use std::rc::Rc;
 
 enum Atom {
-    // An extra table row chooses between taking a capture and jumping to
-    // the first atom after it. A taken capture can itself match zero bytes.
-    Optional(usize),
+    // Separate a quantified capture's start offset from the preceding
+    // capture's end. An optional capture can jump over its entire body.
+    Enter { skip: Option<usize> },
+    // A loop always passes a mandatory byte before it can return here.
+    Repeat { start: usize, required: usize },
     Single(Single),
     Alternatives(Vec<Vec<u8>>),
 }
@@ -18,32 +20,10 @@ struct Single {
     repeat: bool,
 }
 
-struct Tail {
-    start: usize,
-    required: usize,
-    optional: bool,
-}
-
-impl Tail {
-    fn new(atoms: &[Atom], start: usize, op: u8) -> Result<Self> {
-        // Each iteration must consume a byte. A nullable group has different
-        // capture semantics, including a possible final empty iteration.
-        let required = (start..atoms.len())
-            .find(|&i| matches!(&atoms[i], Atom::Single(single) if !single.optional))
-            .ok_or(Error::Unsupported("match regular expression"))?;
-        Ok(Self {
-            start,
-            required,
-            optional: op == b'*',
-        })
-    }
-}
-
 struct Pattern {
     atoms: Vec<Atom>,
     alternative_bytes: usize,
     captures: Vec<Range<usize>>,
-    tail: Option<Tail>,
 }
 
 const META: &[u8] = br"\[{()^$?*+|.";
@@ -81,7 +61,6 @@ impl Pattern {
         let mut captures = Vec::new();
         let mut atoms = Vec::with_capacity(pattern.len());
         let mut open = None;
-        let mut tail = None;
         let mut alternative_bytes = 0;
         while let Some(byte) = bytes.next() {
             let class = match byte {
@@ -103,17 +82,21 @@ impl Pattern {
                     let Some(start) = open.take() else {
                         return Err(unsupported);
                     };
-                    if let Some(op) = bytes.next_if(|b| matches!(b, b'*' | b'+')) {
-                        let rest = &pattern[pattern.len() - bytes.len()..];
-                        if !matches!(rest, "" | "$") {
-                            return Err(unsupported);
+                    if let Some(op) = bytes.next_if(|b| matches!(b, b'*' | b'+' | b'?')) {
+                        let repeat = op != b'?';
+                        let end = atoms.len() + 1;
+                        let skip = (op != b'+').then_some(end + usize::from(repeat));
+                        atoms.insert(start, Atom::Enter { skip });
+                        captures.push(start + 1..end);
+                        if repeat {
+                            // Reject nullable bodies. Their final iteration
+                            // can be empty and would create a zero-byte cycle.
+                            let start = start + 1;
+                            let required = (start..end).find(|&i| {
+                                matches!(&atoms[i], Atom::Single(single) if !single.optional)
+                            }).ok_or(unsupported.clone())?;
+                            atoms.push(Atom::Repeat { start, required });
                         }
-                        tail = Some(Tail::new(&atoms, start, op)?);
-                        break;
-                    }
-                    if bytes.next_if_eq(&b'?').is_some() {
-                        atoms.insert(start, Atom::Optional(atoms.len() + 1));
-                        captures.push(start + 1..atoms.len());
                     } else {
                         captures.push(start..atoms.len());
                     }
@@ -144,7 +127,6 @@ impl Pattern {
         Ok(Self {
             atoms,
             captures,
-            tail,
             alternative_bytes,
         })
     }
@@ -155,73 +137,53 @@ impl Pattern {
         let width = text.len() + 1;
         let mut ends = vec![None; cells];
         ends[cells - 1] = Some(text.len());
-        let prefix = self
-            .tail
-            .as_ref()
-            .map_or(self.atoms.len(), |tail| tail.start);
-        if let Some(tail) = &self.tail {
-            // Start each column at a mandatory atom. It only depends on
-            // later columns because it must consume a byte. Work backwards
-            // through the group, wrapping at its start so trailing optional
-            // atoms can skip straight to a new iteration at the same byte.
-            for j in (0..width).rev() {
-                for i in (prefix..=tail.required).rev() {
-                    let pos = i * width + j;
-                    ends[pos] = self.atoms[i].end(text, j, &ends, pos);
+        let mut row = self.atoms.len();
+        while row > 0 {
+            row -= 1;
+            if let Atom::Repeat { start, required } = self.atoms[row] {
+                // The suffix after the loop is already known. At each byte
+                // compute the mandatory atom first, using only later columns.
+                // Its entry then determines whether the loop can repeat,
+                // even if the body ends with optional atoms.
+                for j in (0..width).rev() {
+                    for i in (start..=required).rev().chain((required + 1..=row).rev()) {
+                        let pos = i * width + j;
+                        ends[pos] = self.atoms[i].end(text, j, &ends, pos);
+                    }
                 }
-                if j < text.len() {
-                    ends[self.atoms.len() * width + j] = ends[prefix * width + j];
+                row = start;
+            } else {
+                for j in (0..width).rev() {
+                    let pos = row * width + j;
+                    ends[pos] = self.atoms[row].end(text, j, &ends, pos);
                 }
-                for i in (tail.required + 1..self.atoms.len()).rev() {
-                    let pos = i * width + j;
-                    ends[pos] = self.atoms[i].end(text, j, &ends, pos);
-                }
-            }
-            // Allow zero iterations only at the entry to a star, never
-            // partway through a mandatory atom of the repeated group.
-            if tail.optional {
-                ends[prefix * width + text.len()] = Some(text.len());
-            }
-        }
-        for (i, atom) in self.atoms[..prefix].iter().enumerate().rev() {
-            for j in (0..width).rev() {
-                let pos = i * width + j;
-                ends[pos] = atom.end(text, j, &ends, pos);
             }
         }
         ends[0]?;
         let mut offsets = vec![Some(0)];
-        while offsets.len() <= prefix {
+        while offsets.len() <= self.atoms.len() {
             let i = offsets.len() - 1;
             let j = offsets[i]?;
-            if let Atom::Optional(end) = self.atoms[i]
-                && ends[(i + 1) * width + j].is_none()
-            {
-                // Prefer participation, even an empty match. Only a skipped
-                // group lacks a start offset and produces a null capture.
-                offsets.resize(end, None);
+            match self.atoms[i] {
+                Atom::Enter { skip: Some(end) } if ends[(i + 1) * width + j].is_none() => {
+                    // Skipping differs from participating with an empty match.
+                    offsets.resize(end, None);
+                }
+                Atom::Repeat { start, .. } if ends[start * width + j].is_some() => {
+                    // Prefer another iteration to the suffix whenever both
+                    // can finish. Keep offsets only for the final iteration.
+                    offsets.truncate(start);
+                }
+                _ => {}
             }
             offsets.push(Some(ends[i * width + j]?));
         }
-        let mut captures: Vec<_> = self
-            .captures
-            .iter()
-            .map(|range| Some(offsets[range.start]?..offsets[range.end]?))
-            .collect();
-        if self.tail.is_some() {
-            let mut j = offsets[prefix]?;
-            let mut last = None;
-            while j < text.len() {
-                let start = j;
-                for i in prefix..self.atoms.len() {
-                    j = ends[i * width + j]?;
-                }
-                debug_assert!(j > start);
-                last = Some(start..j);
-            }
-            captures.push(last);
-        }
-        Some(captures)
+        Some(
+            self.captures
+                .iter()
+                .map(|range| Some(offsets[range.start]?..offsets[range.end]?))
+                .collect(),
+        )
     }
 }
 
@@ -229,8 +191,13 @@ impl Atom {
     fn end(&self, text: &[u8], j: usize, ends: &[Option<usize>], pos: usize) -> Option<usize> {
         let width = text.len() + 1;
         let atom = match self {
-            Self::Optional(end) => {
-                return (ends[pos + width].is_some() || ends[end * width + j].is_some())
+            Self::Enter { skip } => {
+                return (ends[pos + width].is_some()
+                    || skip.is_some_and(|end| ends[end * width + j].is_some()))
+                .then_some(j);
+            }
+            Self::Repeat { start, .. } => {
+                return (ends[start * width + j].is_some() || ends[pos + width].is_some())
                     .then_some(j);
             }
             Self::Single(atom) => atom,

@@ -675,6 +675,12 @@ impl<'a> Derivations<'a> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn dev_shell(closure: &FlakeClosure) -> Result<String, BuildError> {
+    let graph = Derivations::new(closure)?;
+    graph.shell(&closure.drv_path)
+}
+
 fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {
     let malformed = || Invalid(format!("malformed inputs in {path}"));
     let Some(inputs) = json.get("inputs") else {

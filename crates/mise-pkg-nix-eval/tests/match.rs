@@ -59,7 +59,6 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "^^a",
         "(^a)",
         "((a))",
-        "(ab)+c",
         "(a?)*",
         "(a*b?)+",
         "()*",
@@ -67,7 +66,6 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "(ab)??",
         "(ab)?+",
         "((ab)?)",
-        "(a)+(b)+",
         "a*?",
         "?",
         "(ab",
@@ -292,6 +290,47 @@ fn leading_anchors_preserve_whole_matches_and_capture_offsets() {
         evaluate(&format!(r#"builtins.match "{pattern}" """#)),
         Err(Error::Limit)
     );
+}
+
+#[test]
+fn repeated_captures_can_leave_a_suffix_or_another_capture() {
+    // Checked against Nix 2.36. The first case is the OpenJDK version
+    // expression in nixpkgs. The plus after the closing parenthesis repeats
+    // the capture, so the first group receives all but the last byte.
+    for expr in [
+        r#"builtins.match "(.+)+(.+)" "21.3+7" == ["21.3+" "7"]"#,
+        r#"builtins.match "(.+)+(.+)" "a" == null"#,
+        r#"builtins.match "(.+)*(.+)" "a" == [null "a"]"#,
+        r#"builtins.match "(ab)+c" "ababc" == ["ab"]"#,
+        r#"builtins.match "(a)+(b)+" "aaabb" == ["a" "b"]"#,
+        r#"builtins.match "(.)+(.+)" "ababa" == ["b" "a"]"#,
+        r#"builtins.match "(a?b)*b" "abbbb" == ["b"]"#,
+        r#"builtins.match "(a+)+(a+)?" "aaaa" == ["aaaa" null]"#,
+        r#"builtins.match "([a-z]+)+([a-z]+)+" "abc" == ["ab" "c"]"#,
+        r#"builtins.match "(a)(bc)*(d)" "abcbcd" == ["a" "bc" "d"]"#,
+        r#"builtins.match "(a)(bc)*(d)" "ad" == ["a" null "d"]"#,
+        r#"builtins.match "(.+)+(a|b)" "000a" == ["000" "a"]"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+}
+
+#[test]
+fn repeated_groups_charge_loop_rows_and_require_progress() {
+    // The entry and repeat markers each require a table row.
+    let pattern = "(a)+".repeat(100);
+    let input = "a".repeat(1800);
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "{pattern}" "{input}""#)),
+        Err(Error::Limit)
+    );
+    for re in ["(a?)*b", "(a*)+(b)+", "(a)+(b?)*c", "(a|b)+c"] {
+        let expr = format!(r#"builtins.match "{re}" (throw "unused")"#);
+        assert!(
+            matches!(evaluate(&expr), Err(Error::Unsupported(_))),
+            "{expr}"
+        );
+    }
 }
 
 #[test]

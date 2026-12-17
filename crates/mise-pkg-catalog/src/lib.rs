@@ -9,7 +9,7 @@ use mise_pkg_index::{
     feed::{Snapshot, encode_snapshot},
     generate, generate_install_with_preference,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::error::Error;
@@ -133,11 +133,23 @@ fn verify(dir: &Path, key: &[u8; 32], now: u64, previous: &str) -> Result<Verifi
     })
 }
 
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Deserialize, Serialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a resolution or a preferred resolution marker"
+)]
 enum InputRow {
     Preferred { preferred: Resolution },
     Plain(Resolution),
+}
+
+impl InputRow {
+    fn resolution(&self) -> &Resolution {
+        match self {
+            Self::Preferred { preferred } | Self::Plain(preferred) => preferred,
+        }
+    }
 }
 
 fn build(cache: Option<&Path>, compare: Option<&Path>, files: &[PathBuf]) -> Result<Bundle> {
