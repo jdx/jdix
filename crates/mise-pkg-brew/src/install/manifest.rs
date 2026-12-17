@@ -52,7 +52,8 @@ pub(super) enum Role<'a> {
     Consumer(&'a Bottle),
 }
 
-const MAX_ARCHIVE: usize = 64 << 20;
+/// The largest bottle archive an authenticated manifest may declare.
+pub const MAX_ARCHIVE: usize = 64 << 20;
 
 pub(super) fn verify(
     bottle: &Bottle,

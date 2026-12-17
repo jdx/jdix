@@ -130,6 +130,15 @@ fn closure_links_resolve_only_into_listed_objects() {
     assert_eq!(package.pkg_config_dirs, [sibling.join("lib/pkgconfig")]);
     assert!(package.cmake_prefixes.is_empty());
 
+    // A dangling link names no directory.
+    symlink("missing", output.join("lib64")).unwrap();
+    assert_eq!(
+        from_closure_roots([&output], [&output, &sibling])
+            .unwrap()
+            .library_dirs,
+        [sibling.join("lib")]
+    );
+
     // An object outside the listed closure is still refused.
     symlink(other.join("include"), output.join("include")).unwrap();
     assert_eq!(

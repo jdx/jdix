@@ -13,7 +13,9 @@ mod manifest;
 mod pair;
 mod receipt;
 pub use lock::PinnedManifest;
+pub use manifest::MAX_ARCHIVE;
 pub use pair::{BottleInput, InstalledPair, install_pair_linux_x86_64};
+pub use receipt::check_prefix;
 
 const LOCK: &str = ".mise-pkg-brew.lock";
 const STAGE: &str = ".mise-pkg-brew-stage-";

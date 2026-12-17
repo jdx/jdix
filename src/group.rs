@@ -117,8 +117,9 @@ pub trait Artifacts {
         Err(missing_artifacts(Provider::Nix, key))
     }
 
-    /// Return the gzipped bottle tarball. Its SHA-256 is checked before use.
-    fn brew(&mut self, bottle: &brew::Bottle) -> io::Result<Vec<u8>> {
+    /// Read the gzipped bottle tarball. Its SHA-256 is checked before use, and
+    /// at most [`brew::MAX_ARCHIVE`] bytes are read before it is refused.
+    fn brew(&mut self, bottle: &brew::Bottle) -> io::Result<Box<dyn Read>> {
         Err(missing_artifacts(Provider::Brew, &bottle.name))
     }
 
@@ -248,9 +249,17 @@ pub fn install(
                     artifacts.nix(key)
                 })?);
             }
-            // Outputs may link search directories into their verified closure.
+            // A file output has no search directories. Directory outputs may
+            // link search directories into their verified closure.
+            let mut roots = Vec::with_capacity(reports.len());
+            for report in &reports {
+                let output = &report.objects[0].path;
+                if fs::metadata(output).map_err(Error::Local)?.is_dir() {
+                    roots.push(output);
+                }
+            }
             let environment = mise_pkg_env::from_closure_roots(
-                reports.iter().map(|r| &r.objects[0].path),
+                roots,
                 reports.iter().flat_map(|r| &r.objects).map(|o| &o.path),
             )
             .map_err(Error::Local)?;
@@ -264,12 +273,14 @@ pub fn install(
                 .brew
                 .as_ref()
                 .ok_or(Error::MissingSource(Provider::Brew))?;
+            // Refuse the prefix before fetching anything, as the installer would.
+            let prefix = root.join("brew");
+            brew::check_prefix(&prefix).map_err(Error::Brew)?;
             let archives = plan
                 .iter()
-                .map(|bottle| Ok((bottle.name.as_str(), artifacts.brew(bottle)?)))
+                .map(|bottle| Ok((bottle.name.as_str(), read_bottle(artifacts, bottle)?)))
                 .collect::<io::Result<HashMap<_, _>>>()
                 .map_err(Error::Brew)?;
-            let prefix = root.join("brew");
             let receipt_sha256 = pins
                 .install_linux_x86_64(
                     source.index,
@@ -318,6 +329,22 @@ pub fn install(
         }
         _ => unreachable!("verification follows the pinned provider"),
     }
+}
+
+/// Buffer one bottle, refusing more bytes than any manifest may declare.
+fn read_bottle(artifacts: &mut dyn Artifacts, bottle: &brew::Bottle) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    artifacts
+        .brew(bottle)?
+        .take(brew::MAX_ARCHIVE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > brew::MAX_ARCHIVE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("oversized Homebrew bottle {}", bottle.name),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn check_root(root: &Path) -> io::Result<()> {
@@ -562,5 +589,40 @@ impl<T> MapAvailable<T> for Availability<T> {
             Availability::Available(value) => Availability::Available(f(value)),
             Availability::Unsupported(reason) => Availability::Unsupported(reason),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Bottles(u64);
+
+    impl Artifacts for Bottles {
+        fn brew(&mut self, _: &brew::Bottle) -> io::Result<Box<dyn Read>> {
+            Ok(Box::new(io::repeat(0).take(self.0)))
+        }
+    }
+
+    #[test]
+    fn bottle_reads_stop_at_the_archive_limit() {
+        let bottle = brew::Bottle {
+            name: "zlib".into(),
+            version: "1.3.1".into(),
+            revision: 0,
+            rebuild: 0,
+            tag: "x86_64_linux".into(),
+            url: String::new(),
+            sha256: String::new(),
+            cellar: brew::Cellar::Any,
+            dependencies: Vec::new(),
+        };
+        let limit = brew::MAX_ARCHIVE as u64;
+        assert_eq!(
+            read_bottle(&mut Bottles(limit), &bottle).unwrap().len(),
+            brew::MAX_ARCHIVE
+        );
+        let err = read_bottle(&mut Bottles(u64::MAX), &bottle).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

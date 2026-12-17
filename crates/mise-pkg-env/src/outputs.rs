@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 /// lookup. Use [`crate::activation`] and [`crate::build_flags`] on the result.
 ///
 /// Missing roots and directory links that resolve outside their output are
-/// errors. Links to files are ignored. Callers remain responsible for
-/// verifying the installed contents.
+/// errors. Links to files and dangling links are ignored. Callers remain
+/// responsible for verifying the installed contents.
 pub fn from_output_roots(
     roots: impl IntoIterator<Item = impl AsRef<Path>>,
 ) -> io::Result<PackageEnvironment> {
@@ -107,7 +107,11 @@ fn directory(root: &Path, closure: &[PathBuf], path: &Path) -> io::Result<Option
         }
         Ok(_) => {}
     }
-    let target = path.canonicalize()?;
+    let target = match path.canonicalize() {
+        // A dangling link names no directory to search.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
     // A link to a file is not a search directory, wherever it points.
     if !fs::metadata(&target)?.is_dir() {
         return Ok(None);

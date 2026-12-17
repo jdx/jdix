@@ -735,3 +735,54 @@ fn nix_prefixes_are_all_checked_before_any_output_is_installed() {
     assert!(matches!(err, Error::NixInstall(_)), "{err:?}");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }
+
+#[test]
+fn nix_file_outputs_and_dangling_links_have_no_search_directories() {
+    let install = |nar: Vec<u8>| {
+        let fixture = nix_closure_fixture(&[(STORE_PATH, nar, &[])]);
+        let parent = private_dir();
+        let root = fresh_root(&parent.path().canonicalize().unwrap(), "r");
+        let store = parent.path().canonicalize().unwrap().join("store");
+        let sources = Sources {
+            nix: Some(nix_sources(&fixture, &store)),
+            ..Sources::default()
+        };
+        let policy = GroupPolicy {
+            explicit: None,
+            preference: &[Provider::Nix],
+        };
+        let (_, selection) =
+            group::lock(&[request("demo", "1.0")], &policy, None, &sources).unwrap();
+        let (_, lock) = selection.selected.unwrap();
+        let mut fixtures = Fixtures {
+            nix: fixture.cache.clone(),
+            ..Fixtures::default()
+        };
+        let installed = group::install(&lock, &sources, &mut fixtures, &root).unwrap();
+        (parent, installed)
+    };
+
+    // An output that is a single file still installs and reports.
+    let file = nar_tokens(&[
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        b"#!/bin/sh\n",
+        b")",
+    ]);
+    let (_parent, installed) = install(file);
+    let Local::Nix(reports) = &installed.local else {
+        panic!("expected a Nix installation")
+    };
+    assert_eq!(
+        fs::read(&reports[0].objects[0].path).unwrap(),
+        b"#!/bin/sh\n"
+    );
+    assert_eq!(installed.environment, PackageEnvironment::default());
+
+    // So does an output whose `lib` is a dangling link inside it.
+    let (_parent, installed) = install(link_nar("missing"));
+    assert_eq!(installed.environment, PackageEnvironment::default());
+}
