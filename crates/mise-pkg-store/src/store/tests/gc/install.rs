@@ -98,3 +98,49 @@ fn failures_on_either_side_of_receipt_commit_are_conservative() {
         BTreeSet::from([reason(&object, RootKind::Receipt)])
     );
 }
+
+#[test]
+fn interrupted_publish_process() {
+    if std::env::var_os("MISE_PKG_TEST_PUBLISH_CHILD").is_none() {
+        return;
+    }
+    let registry = Registry::open(Path::new("store")).unwrap();
+    let cache = fixture();
+    let install = registry
+        .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+        .unwrap();
+    install.publish::<()>(|| std::process::exit(17)).unwrap();
+}
+
+#[test]
+fn exit_during_publication_leaves_a_receipt_without_a_live_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    Registry::initialize(&store).unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::tests::gc::install::interrupted_publish_process",
+        ])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("MISE_PKG_TEST_PUBLISH_CHILD", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(17));
+    let object = identity(&fixture());
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    let snapshot = Registry::open(&store)
+        .unwrap()
+        .plan(&inventory(&entries), 1, 0)
+        .unwrap();
+    assert_eq!(
+        snapshot.objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Receipt)])
+    );
+}

@@ -52,7 +52,9 @@ impl LeasedInstall<'_> {
         &self.objects
     }
 
-    /// Commit a durable receipt, then publish while still holding the lease.
+    /// Commit a permanent receipt, then publish while still holding the lease.
+    /// As with [super::Lease::record_receipt], all installs of this root
+    /// share the receipt. Use this only for indefinite retention.
     /// If the callback fails or the process exits, the extra receipt stays
     /// live. A receipt is evidence for retention, never proof of publication.
     pub fn publish<T>(self, publish: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
