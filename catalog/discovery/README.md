@@ -127,7 +127,9 @@ against the same release capture. Resume unfinished jobs in the batch.
 Pass `next_cursor` as `--after` to continue the sweep, or use `--shard`
 with a two-digit hexadecimal bucket to plan within that shard. The
 cursor stays tied to one release evaluation and approval baseline even
-after replaying fresh observations. A null cursor marks the end of the sweep.
+after replaying fresh observations. If rebuilding a capture without its old
+observations, restart the sweep without `--after`. A null cursor marks the
+end of the sweep.
 
 ## Compare pinned releases for updates
 
