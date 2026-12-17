@@ -26,7 +26,11 @@ const SIGNATURE: [u8; 64] = [
 ];
 
 fn shard() -> Shard {
-    let records = ["lts/edge", "2024.01"].map(|version| InstallRecord {
+    signed_shard(&["lts/edge", "2024.01"], &SIGNATURE)
+}
+
+fn signed_shard(versions: &[&str], signature: &[u8; 64]) -> Shard {
+    let records = versions.iter().map(|&version| InstallRecord {
         resolution: Resolution {
             tool: "demo".into(),
             version: version.into(),
@@ -43,8 +47,8 @@ fn shard() -> Shard {
         narinfo_sha256: "2cef4657a912fea76ef3b281c7ea0404dde4ea5fa4262d2e1ba6779151190525".into(),
         max_prefix_bytes: 36,
     });
-    let bundle = generate_install(records.into()).unwrap();
-    let manifest = Manifest::verify(&bundle.manifest, &SIGNATURE, &PUBLIC).unwrap();
+    let bundle = generate_install(records.collect()).unwrap();
+    let manifest = Manifest::verify(&bundle.manifest, signature, &PUBLIC).unwrap();
     let bytes = bundle.shards.values().next().unwrap();
     manifest.open("demo", "x86_64-linux", bytes).unwrap()
 }
@@ -59,6 +63,65 @@ fn selected(shard: &Shard) -> Output<'_> {
         "out",
     )
     .unwrap()
+}
+
+#[test]
+fn refresh_honors_a_retained_lock_without_using_provider_preference() {
+    // The same synthetic publisher before adding lts/edge.
+    let previous = signed_shard(
+        &["2024.01"],
+        &[
+            1, 130, 202, 86, 18, 245, 166, 76, 48, 27, 26, 42, 167, 110, 188, 171, 219, 48, 49, 3,
+            42, 25, 155, 17, 144, 209, 3, 148, 209, 35, 216, 71, 237, 123, 196, 71, 208, 70, 45,
+            42, 136, 197, 22, 251, 155, 149, 153, 132, 50, 21, 94, 167, 167, 209, 44, 235, 49, 181,
+            238, 226, 139, 85, 193, 13,
+        ],
+    );
+    let locked = selected(&previous).record().clone();
+    let current = shard();
+    let preferred = selected(&current);
+    assert_eq!(preferred.record().resolution.version, "lts/edge");
+    let restore = |pin: &InstallRecord| {
+        select_locked(
+            &current,
+            "demo",
+            "x86_64-linux",
+            "pkgs.demo",
+            "2024.01",
+            "out",
+            pin,
+        )
+    };
+    let restored = restore(&locked).unwrap();
+    assert_eq!(restored.record(), &locked);
+    assert!(!std::ptr::eq(restored.record(), &locked));
+    assert!(restore(preferred.record()).is_err());
+    assert!(
+        select_locked(
+            &previous,
+            "demo",
+            "x86_64-linux",
+            "pkgs.demo",
+            "lts/edge",
+            "out",
+            preferred.record()
+        )
+        .is_err()
+    );
+
+    let mut changed = locked.clone();
+    changed.narinfo_sha256 = "b".repeat(64);
+    assert!(restore(&changed).is_err());
+    let mut changed = locked.clone();
+    changed.max_prefix_bytes += 1;
+    assert!(restore(&changed).is_err());
+    let mut changed = locked.clone();
+    changed.resolution.store_path.push_str("-other");
+    assert!(restore(&changed).is_err());
+    let mut changed = locked;
+    let Flake::Github { rev, .. } = &mut changed.resolution.flake;
+    *rev = "b".repeat(40);
+    assert!(restore(&changed).is_err());
 }
 
 #[test]
