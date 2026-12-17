@@ -641,19 +641,19 @@ fn install_refuses_a_lock_without_requests() {
 }
 
 #[test]
-fn nix_outputs_link_only_files_into_other_objects() {
-    // Discovery accepts only directories inside the requested output. That is
-    // the whole closure boundary: the store refuses any link into another
-    // object unless it names a regular file in a signed dependency.
+fn nix_outputs_may_link_search_directories_into_their_closure() {
     const LIB_PATH: &str = "/nix/store/22222222222222222222222222222222-demo-lib-1.0";
-    for target in [format!("{LIB_PATH}/lib"), LIB_PATH.to_owned()] {
+    // Install `demo`, whose `lib` links to `target`, with `demo-lib` in its
+    // signed closure when `referenced`.
+    let install = |target: &str, referenced: bool| {
+        let references: &[&str] = if referenced { &[LIB_PATH] } else { &[] };
         let fixture = nix_closure_fixture(&[
-            (STORE_PATH, link_nar(&target), &[LIB_PATH]),
+            (STORE_PATH, link_nar(target), references),
             (LIB_PATH, nar(), &[]),
         ]);
         let parent = private_dir();
-        let parent = parent.path().canonicalize().unwrap();
-        let store = parent.join("store");
+        let root = fresh_root(&parent.path().canonicalize().unwrap(), "r");
+        let store = parent.path().canonicalize().unwrap().join("store");
         let sources = Sources {
             nix: Some(nix_sources(&fixture, &store)),
             ..Sources::default()
@@ -665,55 +665,45 @@ fn nix_outputs_link_only_files_into_other_objects() {
         let (_, selection) =
             group::lock(&[request("demo", "1.0")], &policy, None, &sources).unwrap();
         let (_, lock) = selection.selected.unwrap();
-
-        let root = fresh_root(&parent, "r");
         let mut fixtures = Fixtures {
             nix: fixture.cache.clone(),
             ..Fixtures::default()
         };
-        let err = group::install(&lock, &sources, &mut fixtures, &root).unwrap_err();
-        assert!(matches!(err, Error::NixInstall(_)), "{target}: {err:?}");
-        assert!(
-            !root.join("0").read_dir().unwrap().any(|_| true),
-            "{target}"
-        );
-    }
+        let result = group::install(&lock, &sources, &mut fixtures, &root);
+        (parent, result)
+    };
 
-    // A link to a dependency's file is allowed and is not a search directory.
-    let fixture = nix_closure_fixture(&[
-        (
-            STORE_PATH,
-            link_nar(&format!("{LIB_PATH}/lib/libdemo.a")),
-            &[LIB_PATH],
-        ),
-        (LIB_PATH, nar(), &[]),
-    ]);
-    let parent = private_dir();
-    let parent = parent.path().canonicalize().unwrap();
-    let store = parent.join("store");
-    let sources = Sources {
-        nix: Some(nix_sources(&fixture, &store)),
-        ..Sources::default()
-    };
-    let policy = GroupPolicy {
-        explicit: None,
-        preference: &[Provider::Nix],
-    };
-    let (_, selection) = group::lock(&[request("demo", "1.0")], &policy, None, &sources).unwrap();
-    let (_, lock) = selection.selected.unwrap();
-    let root = fresh_root(&parent, "r");
-    let mut fixtures = Fixtures {
-        nix: fixture.cache.clone(),
-        ..Fixtures::default()
-    };
-    let installed = group::install(&lock, &sources, &mut fixtures, &root).unwrap();
+    // A directory of a verified dependency becomes a search directory.
+    let (_parent, installed) = install(&format!("{LIB_PATH}/lib"), true);
+    let installed = installed.unwrap();
     let Local::Nix(reports) = &installed.local else {
         panic!("expected a Nix installation")
     };
-    assert_eq!(reports[0].objects.len(), 2);
-    let output = &reports[0].objects[0].path;
-    assert_eq!(fs::read(output.join("lib")).unwrap(), b"!<arch>\n");
+    let objects = &reports[0].objects;
+    assert_eq!(objects.len(), 2);
+    let library = objects[1].path.join("lib");
+    assert_eq!(objects[0].path.join("lib").canonicalize().unwrap(), library);
+    assert_eq!(
+        installed.environment.library_dirs,
+        std::slice::from_ref(&library)
+    );
+    assert_eq!(installed.environment.runtime_dirs, [library]);
+
+    // A file of a verified dependency is never a search directory.
+    let (_parent, installed) = install(&format!("{LIB_PATH}/lib/libdemo.a"), true);
+    let installed = installed.unwrap();
+    let Local::Nix(reports) = &installed.local else {
+        panic!("expected a Nix installation")
+    };
+    assert_eq!(
+        fs::read(reports[0].objects[0].path.join("lib")).unwrap(),
+        b"!<arch>\n"
+    );
     assert_eq!(installed.environment, PackageEnvironment::default());
+
+    // The store refuses a link into an object outside the signed closure.
+    let (_parent, err) = install(&format!("{LIB_PATH}/lib"), false);
+    assert!(matches!(err.unwrap_err(), Error::NixInstall(_)));
 }
 
 #[test]

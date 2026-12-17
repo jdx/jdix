@@ -248,9 +248,12 @@ pub fn install(
                     artifacts.nix(key)
                 })?);
             }
-            let environment =
-                mise_pkg_env::from_output_roots(reports.iter().map(|r| &r.objects[0].path))
-                    .map_err(Error::Local)?;
+            // Outputs may link search directories into their verified closure.
+            let environment = mise_pkg_env::from_closure_roots(
+                reports.iter().map(|r| &r.objects[0].path),
+                reports.iter().flat_map(|r| &r.objects).map(|o| &o.path),
+            )
+            .map_err(Error::Local)?;
             Ok(Installed {
                 environment,
                 local: Local::Nix(reports),

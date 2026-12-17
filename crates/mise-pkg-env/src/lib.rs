@@ -8,7 +8,7 @@
 
 mod outputs;
 
-pub use outputs::from_output_roots;
+pub use outputs::{from_closure_roots, from_output_roots};
 
 use mise_pkg_core::PackageEnvironment;
 use std::collections::{BTreeMap, HashSet};
