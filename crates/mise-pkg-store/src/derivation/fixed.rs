@@ -22,7 +22,8 @@ impl FixedHash {
     }
 
     /// Parse canonical SHA-256 and SHA-512 hashes for a fixed `out`.
-    /// Bare base64, Nix base32 and lowercase hex require an explicit algorithm.
+    /// SRI supports padded and unpadded Base64. Bare Base64, Nix base32 and
+    /// lowercase hex require an explicit algorithm.
     pub fn parse(hash: &str, algo: Option<&str>, mode: Option<&str>) -> Result<Self> {
         let algorithm = match algo {
             None | Some("") => hash.split_once('-').map(|(prefix, _)| prefix),
@@ -44,7 +45,7 @@ impl FixedHash {
     }
 
     /// Parse outputHash, outputHashAlgo and outputHashMode for a fixed `out`.
-    /// Only canonical SHA-256 SRI may omit the algorithm or leave it empty.
+    /// SHA-256 SRI with padded or unpadded Base64 may omit the algorithm.
     /// Bare base64, Nix base32 and lowercase hex require an explicit `sha256`.
     pub fn parse_sha256(hash: &str, algo: Option<&str>, mode: Option<&str>) -> Result<Self> {
         match algo {
@@ -65,12 +66,18 @@ impl FixedHash {
 fn decode<const N: usize>(hash: &str, prefix: &str) -> Option<[u8; N]> {
     let mut digest = [0; N];
     let base64_len = N.div_ceil(3) * 4;
-    if hash.starts_with(prefix) || hash.len() == base64_len {
-        let encoded = hash.strip_prefix(prefix).unwrap_or(hash);
-        // Standard base64 enforces canonical padding and zero trailing bits.
-        if encoded.len() != base64_len
-            || BASE64_STANDARD.decode_slice(encoded, &mut digest).ok()? != N
-        {
+    let sri = hash.strip_prefix(prefix);
+    if sri.is_some() || hash.len() == base64_len {
+        let encoded = sri.unwrap_or(hash);
+        let engine = if encoded.len() == base64_len {
+            &BASE64_STANDARD
+        } else if sri.is_some() && encoded.len() == (N * 8).div_ceil(6) {
+            &BASE64_STANDARD_NO_PAD
+        } else {
+            return None;
+        };
+        // Both engines enforce zero trailing bits and their padding mode.
+        if engine.decode_slice(encoded, &mut digest).ok()? != N {
             return None;
         }
     } else if hash.len() == (N * 8).div_ceil(5) {
@@ -110,7 +117,7 @@ mod tests {
     #[test]
     fn canonical_fixed_hashes() {
         let bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
-        for hash in [SRI, BASE64, NIX, HEX] {
+        for hash in [SRI, SRI.trim_end_matches('='), BASE64, NIX, HEX] {
             assert!(
                 matches!(FixedHash::parse_sha256(hash, ALGO, None), Ok(FixedHash::Flat(h)) if h == bytes)
             );
@@ -119,9 +126,11 @@ mod tests {
             );
         }
         for algo in [None, Some("")] {
-            assert!(
-                matches!(FixedHash::parse_sha256(SRI, algo, Some("flat")), Ok(FixedHash::Flat(h)) if h == bytes)
-            );
+            for hash in [SRI, SRI.trim_end_matches('=')] {
+                assert!(
+                    matches!(FixedHash::parse_sha256(hash, algo, Some("flat")), Ok(FixedHash::Flat(h)) if h == bytes)
+                );
+            }
             for hash in [HEX, NIX, BASE64] {
                 assert!(FixedHash::parse_sha256(hash, algo, None).is_err());
             }
@@ -135,9 +144,12 @@ mod tests {
     #[test]
     fn reject_noncanonical_or_unsupported_hashes() {
         for hash in [
-            SRI.trim_end_matches('=').to_owned(),
-            SRI.replace("8=", "9="),   // nonzero padding bits
+            SRI.replace("8=", "9="), // nonzero padding bits
+            SRI.replace("8=", "9"),
             SRI.replace("h8=", "Q=="), // only 31 bytes
+            SRI.trim_end_matches("8=").to_owned(),
+            SRI.replace("-A", "-?"),
+            format!("{SRI}="),
             SRI.replace("sha256-", "sha512-"),
             BASE64.trim_end_matches('=').to_owned(),
             BASE64.replace("8=", "9="),
@@ -169,7 +181,7 @@ mod tests {
         let sri = format!("sha512-{base64}");
         let nix = format!("3{}", "z".repeat(102));
         let hex = "ff".repeat(64);
-        for hash in [&sri, &base64, &nix, &hex] {
+        for hash in [sri.as_str(), sri.trim_end_matches('='), &base64, &nix, &hex] {
             assert!(matches!(
                 FixedHash::parse(hash, algo, None),
                 Ok(FixedHash::FlatSha512(bytes)) if bytes == [255; 64]
@@ -180,16 +192,21 @@ mod tests {
             ));
         }
         for algo in [None, Some("")] {
-            assert!(matches!(
-                FixedHash::parse(&sri, algo, Some("flat")),
-                Ok(FixedHash::FlatSha512(bytes)) if bytes == [255; 64]
-            ));
+            for hash in [sri.as_str(), sri.trim_end_matches('=')] {
+                assert!(matches!(
+                    FixedHash::parse(hash, algo, Some("flat")),
+                    Ok(FixedHash::FlatSha512(bytes)) if bytes == [255; 64]
+                ));
+            }
             assert!(FixedHash::parse(&base64, algo, None).is_err());
         }
         for hash in [
             format!("4{}", &nix[1..]),
             sri.replace("w==", "x=="),
-            sri.trim_end_matches('=').to_owned(),
+            sri.replace("w==", "x"),
+            sri.trim_end_matches("w==").to_owned(),
+            sri.strip_suffix('=').unwrap().to_owned(),
+            base64.trim_end_matches('=').to_owned(),
             SRI.to_owned(),
             BASE64.to_owned(),
         ] {
