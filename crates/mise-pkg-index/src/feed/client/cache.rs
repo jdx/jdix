@@ -45,9 +45,7 @@ impl Cache {
         fs::create_dir(&self.0)?;
         File::create_new(self.0.join("lock"))?;
         self.save(minimum)?;
-        #[cfg(unix)]
-        File::open(self.0.parent().unwrap())?.sync_all()?;
-        Ok(())
+        self.sync()
     }
 
     pub(super) fn checkpoint(&self) -> Result<Checkpoint> {
@@ -102,16 +100,26 @@ impl Cache {
         if target != &saved {
             self.save(target)?;
         }
-        Ok(())
+        // Also cover object-only fills and retries after a rename succeeded
+        // but a previous directory sync failed. Visibility alone is insufficient.
+        self.sync()
     }
 
     fn save(&self, checkpoint: &Checkpoint) -> io::Result<()> {
         self.replace(
             &self.0.join("checkpoint"),
             checkpoint.to_string().as_bytes(),
-        )?;
+        )
+    }
+
+    pub(super) fn sync(&self) -> Result<()> {
         #[cfg(unix)]
-        File::open(&self.0)?.sync_all()?;
+        {
+            File::open(&self.0)?.sync_all()?;
+            // Initialization may have exposed the namespace before syncing
+            // its parent. Confirm that entry on retries as well.
+            File::open(self.0.parent().unwrap())?.sync_all()?;
+        }
         Ok(())
     }
 

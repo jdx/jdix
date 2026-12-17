@@ -55,6 +55,12 @@ impl Client {
     /// The effective rollback floor, including any newer independently
     /// provisioned minimum. A conflicting hash at the same sequence fails.
     pub fn checkpoint(&self) -> Result<Checkpoint> {
+        let floor = self.floor()?;
+        self.cache.sync()?;
+        Ok(floor)
+    }
+
+    fn floor(&self) -> Result<Checkpoint> {
         let saved = self.cache.checkpoint()?;
         if saved.sequence() < self.minimum.sequence() {
             return Ok(self.minimum.clone());
@@ -105,7 +111,7 @@ impl Client {
         refresh: bool,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Shard> {
-        let previous = self.checkpoint()?;
+        let previous = self.floor()?;
         let target = if refresh {
             let reader = fetch(&format!("{}/stable.json", self.prefix))?;
             let next = Checkpoint::from_pointer(&bounded(reader, 256)?)?;
