@@ -17,7 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// owners and registry lookups are unsupported. A GitHub root can instead
 /// spell a full revision as `?rev=FULL_REV` or a named ref as `?ref=REF`
 /// with no other URL options.
-/// The shorthand `nixpkgs/REF` requires an indirect original with that
+/// The unstable channels `nixos-unstable` and `nixpkgs-unstable` may also
+/// pin an official nixexprs release tarball. A literal channels.nixos.org
+/// URL must match the locked channel and compression. An indirect
+/// `nixpkgs/CHANNEL` must match the original ID and channel.
+/// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
 /// GitHub also accepts a single named component in place of FULL_REV when it
 /// exactly matches `original.ref`. Names must begin with a lowercase ASCII
@@ -388,6 +392,11 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
 // Construct the canonical spelling from validated components. Never
 // decode, normalize, follow a redirect or interpret arbitrary URL options.
 fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<String, Error> {
+    let forge = match source.forge {
+        Forge::Github => "github",
+        Forge::Gitlab => "gitlab",
+        Forge::NixosReleases => return super::release::declaration(id, source, original),
+    };
     // Recognize a pinned shorthand without resolving a registry entry.
     if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
         if original
@@ -403,10 +412,6 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
         }
         return Ok(format!("nixpkgs/{}", named_ref(id, source, original)?));
     }
-    let forge = match source.forge {
-        Forge::Github => "github",
-        Forge::Gitlab => "gitlab",
-    };
     if source.owner.contains('%')
         || original.keys().any(|k| {
             !matches!(
