@@ -685,6 +685,18 @@ fn malformed_fixed_output_inputs_name_the_derivation() {
 }
 
 #[test]
+fn unparsable_fixed_output_fields_name_the_derivation() {
+    let closure = with_source(|drv| drv["outputs"]["out"]["hash"] = json!(1));
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.contains(base(SRC_DRV))),
+        "{error}"
+    );
+}
+
+#[test]
 fn unsupported_fixed_output_fetchers_name_the_derivation() {
     let unsupported: [fn(&mut Value); 3] = [
         // Not a fetchurl at all.
@@ -889,7 +901,11 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
     let http_only: fn(&mut Value) = |drv| {
         drv["structuredAttrs"]["urls"] = json!(["http://example.invalid/src.txt"]);
     };
-    for edit in [unsupported, uncached_mirrors, http_only] {
+    // A port must be decimal, as a URL parser would reject the request.
+    let bad_port: fn(&mut Value) = |drv| {
+        drv["structuredAttrs"]["urls"] = json!(["https://example.invalid:abc/src.txt"]);
+    };
+    for edit in [unsupported, uncached_mirrors, http_only, bad_port] {
         let dirs = Dirs::new();
         let plan = dirs.plan_closure(&with_first(edit), &cache).unwrap();
         assert_eq!(plan.fetches(), [SRC2_DRV]);
@@ -988,6 +1004,27 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
         assert_eq!(plan.fetches(), [SRC2_DRV]);
     }
 
+    // With none fetchable, BuildGraph picks a sibling whose inputs are bound,
+    // here the unsupported one a binary cache can still supply, not one
+    // whose mirrors list is missing.
+    let mut closure = with_first(uncached_mirrors);
+    unsupported(&mut closure.derivations.get_mut(SRC2_DRV).unwrap().json);
+    let document = json!({
+        "version": 4,
+        "derivations": {
+            base(SRC_DRV): closure.derivations[SRC_DRV].json,
+            base(SRC2_DRV): closure.derivations[SRC2_DRV].json,
+        },
+    });
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &Dirs::new().builds,
+        &StoreInputs::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
+
     // With no usable sibling, the first reason is reported.
     let mut closure = with_first(unsupported);
     unsupported(&mut closure.derivations.get_mut(SRC2_DRV).unwrap().json);
@@ -1014,15 +1051,16 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
 
 #[test]
 fn a_source_for_another_build_does_not_change_the_chosen_sibling() {
-    use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
     // The package also reads a local source, and the first sibling names that
     // same source as its mirrors list. Planning skipped that sibling, as the
-    // list is not in the cache, so the graph must not fetch through it.
-    let nar = nar_from_files([("message", &b"not a mirrors list\n"[..], false)]).unwrap();
-    let list = LargeSource::verify(&nar, &nar_hash(&nar))
-        .unwrap()
-        .source_path()
-        .unwrap();
+    // list is not in the cache, so the graph must not fetch through it, even
+    // though the bound list would make it usable.
+    let text = b"declare -a _mirror_demo=(https://mirror.invalid/pub/)\n";
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    encode(&mut nar, &Node::File(text.to_vec(), false));
+    let list =
+        mise_pkg_store::identity::nar("mirrors-list", Sha256::digest(&nar).into(), &[]).unwrap();
     let mut closure = with_second_source();
     let first = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
     first["inputs"]["srcs"] = json!([base(&list)]);

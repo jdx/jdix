@@ -135,14 +135,18 @@ impl BuildGraph {
         let mut aliases: BTreeMap<String, String> = BTreeMap::new();
         let mut aliased = Vec::new();
         for names in by_out.into_values().filter(|names| names.len() > 1) {
-            let fetchable =
-                |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.fetchable());
             let ready = |name: &String| matches!(&drvs[name], Recipe::Fixed(f) if f.ready(inputs));
+            // With none ready, only a binary cache can realize the output, so
+            // pick one whose inputs are all bound.
+            let bound = |name: &String| {
+                matches!(&drvs[name], Recipe::Fixed(f)
+                    if f.mirrors().is_none_or(|m| inputs.bindings.contains_key(&m)))
+            };
             let canonical = names
                 .iter()
                 .find(|n| preferred.contains(*n))
                 .or_else(|| names.iter().find(|n| ready(n)))
-                .or_else(|| names.iter().find(|n| fetchable(n)))
+                .or_else(|| names.iter().find(|n| bound(n)))
                 .unwrap_or(&names[0])
                 .clone();
             for name in names.into_iter().filter(|n| *n != canonical) {

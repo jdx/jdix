@@ -178,7 +178,10 @@ pub(super) fn is_fixed(json: &str) -> bool {
 /// [BuildGraph]: super::BuildGraph
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn fetch_input(drv: &str, json: &str) -> Result<Result<Download, String>, BuildError> {
-    let fixed = Fixed::parse(drv, json)?;
+    let fixed = Fixed::parse(drv, json).map_err(|e| match e {
+        BuildError::Json(e) => Invalid(format!("{drv}: {e}")),
+        e => e,
+    })?;
     Ok(match fixed.recipe {
         Ok(recipe) => Ok(Download {
             drv: drv.to_owned(),
@@ -355,11 +358,6 @@ impl Fixed {
             inputs,
             recipe,
         })
-    }
-
-    /// Whether a supported fetcher can realize it without a binary cache.
-    pub(super) fn fetchable(&self) -> bool {
-        self.recipe.is_ok()
     }
 
     /// The input this realization reads, if any.
@@ -663,11 +661,45 @@ fn downloadable(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty()
-        && !authority.contains('@')
+    valid_authority(authority)
         && !url
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+/// A host name or bracketed IP address, then an optional decimal port. User
+/// information (credentials) is not allowed.
+fn valid_authority(authority: &str) -> bool {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((ip, port)) => (
+                !ip.is_empty()
+                    && ip
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || b":.".contains(&b)),
+                port,
+            ),
+            None => return false,
+        },
+        None => {
+            let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            (
+                !host.is_empty()
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)),
+                port,
+            )
+        }
+    };
+    let port = match port.strip_prefix(':') {
+        None => port.is_empty(),
+        Some(digits) => {
+            digits.bytes().all(|b| b.is_ascii_digit())
+                && digits.parse::<u16>().is_ok_and(|port| port > 0)
+        }
+    };
+    host && port
 }
 
 fn reserve(directory: &Path) -> Result<(), BuildError> {
