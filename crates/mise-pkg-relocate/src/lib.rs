@@ -64,6 +64,37 @@ pub struct Report {
     pub links_changed: usize,
 }
 
+impl Report {
+    /// Check a completed relocation at its final private prefix against
+    /// this trusted report. Recompute aliases and hash every reported tree
+    /// without following symlinks. Hold exclusive access throughout.
+    /// The caller authenticates the report and the original selection.
+    pub fn verify_at(&self, prefix: &Path) -> io::Result<()> {
+        if self.transform_version != TRANSFORM_VERSION {
+            return Err(invalid("unexpected relocation version"));
+        }
+        tree::check_prefix(prefix)?;
+        let sources = self
+            .objects
+            .iter()
+            .map(|object| object.source.clone())
+            .collect::<Vec<_>>();
+        let paths = paths::Paths::new(prefix, &sources)?;
+        for object in &self.objects {
+            let path = &paths.by_source[&object.source.store_path];
+            if object.path.as_os_str() != path.as_os_str()
+                || tree::digest(path, 0)? != object.tree_sha256
+            {
+                return Err(invalid(format!(
+                    "relocation mismatch for {}",
+                    object.source.store_path
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Copy each `extracted/<hash>-<name>` to `output/<local name>`, embedding
 /// `prefix/<local name>` in files and symlinks. Pass the same directory for
 /// `output` and `prefix` to install directly into an unpublished private tree.
