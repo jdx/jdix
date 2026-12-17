@@ -14,7 +14,7 @@ fuzzing = []
 data-encoding = "2"
 memchr = "2"
 object = { version = "0.41", default-features = false, features = ["read_core", "unaligned", "elf", "macho"] }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 sha2 = "0.10"
 
 [dev-dependencies]

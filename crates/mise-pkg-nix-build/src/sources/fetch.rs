@@ -306,8 +306,10 @@ impl FetchedSources {
     /// archive is indexed here as a [mise_pkg_store::source::LargeSource],
     /// whose limits can reject an archive that [Self::fetch] accepted: in
     /// particular, symlink targets across the whole archive may total at
-    /// most 8 MiB, even outside the selected `dir`. Only GitHub and GitLab inputs on their
-    /// default hosts can be evaluated. See [verified::flake_closure] for
+    /// most 8 MiB, even outside the selected `dir`. Evaluation supports GitHub and GitLab
+    /// inputs on their default hosts and pinned official unstable-channel
+    /// nixexprs archives. A supported pin still needs a verified NAR or a
+    /// supported archive decoder. See [verified::flake_closure] for
     /// the evaluation, its limits and errors. The closure is an untrusted
     /// description: it grants no permission to run its builders.
     pub fn closure(
@@ -400,6 +402,20 @@ impl FetchedSources {
             .iter()
             .map(|(label, index)| (label.clone(), self.nars[*index].nar()))
             .collect()
+    }
+
+    /// Index a complete, verified input archive for direct evaluation
+    /// (for example, a pinned nixpkgs tree). This does not select a flake
+    /// subdirectory. The root and unknown labels have no fetched archive.
+    /// As in [Self::closure], indexing enforces the evaluation link budget.
+    pub fn source(&self, label: &str) -> Result<LargeSource<'_>, BuildError> {
+        let index = self
+            .labels
+            .get(label)
+            .ok_or_else(|| BuildError::Invalid(format!("missing source node {label:?}")))?;
+        self.nars[*index]
+            .index()
+            .map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))
     }
 
     /// The verified NAR of one node label.

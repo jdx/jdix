@@ -125,7 +125,7 @@ impl<'a> Eval<'a> {
                         .map_or(Access::Required, Access::Fallback);
                     self.access(head, path, mode, env, depth)
                 }
-                Expr::Lambda(param, body) => Ok(Head::Closure(param, body, env.clone())),
+                Expr::Lambda(lambda) => Ok(Head::Closure(&lambda.param, &lambda.body, env.clone())),
                 Expr::Call(func, args) => {
                     let mut head = self.evaluate(func, env, depth + 1)?;
                     for arg in args {

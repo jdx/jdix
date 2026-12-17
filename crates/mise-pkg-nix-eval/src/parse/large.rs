@@ -102,7 +102,10 @@ pub(super) fn parse(
         fields,
     };
     for param in params.into_iter().rev() {
-        result = Expr::Lambda(param, Box::new(result));
+        result = Expr::Lambda(Box::new(super::Lambda {
+            param,
+            body: result,
+        }));
     }
     Ok(result)
 }

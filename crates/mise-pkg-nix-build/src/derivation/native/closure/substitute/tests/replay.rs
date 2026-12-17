@@ -2,7 +2,7 @@ use super::*;
 use crate::SubstitutionReceipt;
 
 impl Fixture {
-    fn record(&self) -> Result<Option<(Report, SubstitutionReceipt)>, BuildError> {
+    pub(super) fn record(&self) -> Result<Option<(Report, SubstitutionReceipt)>, BuildError> {
         ClosurePlan::substitute_recorded(
             &self.closure,
             "bin",
@@ -14,6 +14,20 @@ impl Fixture {
         )
     }
 
+    pub(super) fn supports_reuse(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{AtFlags, CWD, StatxFlags, llistxattr, statx};
+
+            let id = StatxFlags::MNT_ID;
+            statx(CWD, &self.prefix, AtFlags::SYMLINK_NOFOLLOW, id)
+                .is_ok_and(|info| info.stx_mask & id.bits() != 0)
+                && llistxattr(&self.prefix, &mut [0; 1][..]) == Ok(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     fn replay(&self, receipt: &SubstitutionReceipt) -> Result<Report, BuildError> {
         receipt.replay(
             &self.closure,
@@ -21,6 +35,17 @@ impl Fixture {
             &self.client,
             &self.store,
             &self.prefix,
+            &self.prefix,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify(&self, receipt: &SubstitutionReceipt) -> Result<Report, BuildError> {
+        receipt.verify_relocated(
+            &self.closure,
+            "bin",
+            &self.client,
+            &self.store,
             &self.prefix,
         )
     }
@@ -119,4 +144,61 @@ fn missing_or_corrupt_tree_cannot_be_replaced_by_a_receipt() {
         Err(BuildError::Cache(_))
     ));
     assert!(fixture.prefix.read_dir().unwrap().next().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn existing_substitution_requires_the_selection_signed_metadata_and_original_trees() {
+    let mut fixture = Fixture::new();
+    fixture.add_root(RUNTIME.as_bytes(), false);
+    fixture.add(RUNTIME, "", b"42", false);
+    let (report, receipt) = fixture.record().unwrap().unwrap();
+    fixture.files.clear();
+    let encoded = serde_json::to_vec(&receipt).unwrap();
+    let receipt = serde_json::from_slice(&encoded).unwrap();
+    let verified = fixture.verify(&receipt);
+    if fixture.supports_reuse() {
+        assert_eq!(verified.unwrap(), report);
+    } else {
+        assert!(verified.is_err());
+    }
+    assert!(fixture.replay(&receipt).is_err());
+    let verify = |name, client: &Client, prefix: &Path| {
+        receipt.verify_relocated(&fixture.closure, name, client, &fixture.store, prefix)
+    };
+    assert!(matches!(
+        verify("out", &fixture.client, &fixture.prefix),
+        Err(Invalid(_))
+    ));
+    assert!(verify("bin", &Client::default(), &fixture.prefix).is_err());
+    assert!(verify("bin", &fixture.client, &fixture.store).is_err());
+    let mut raw = serde_json::to_value(&receipt).unwrap();
+    let key = format!("{}.narinfo", &RUNTIME[STORE.len()..][..32]);
+    raw["narinfos"][&key] = raw["narinfos"][&key]
+        .as_str()
+        .unwrap()
+        .replace("Sig: test:", "Sig: other:")
+        .into();
+    assert!(matches!(
+        fixture.verify(&serde_json::from_value(raw).unwrap()),
+        Err(BuildError::Cache(_))
+    ));
+
+    let runtime = fixture.store.join(RUNTIME.trim_start_matches(STORE));
+    let file = runtime.join("file");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&file, "43").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(matches!(
+        fixture.verify(&receipt),
+        Err(BuildError::Cache(_))
+    ));
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(&runtime).unwrap();
+    assert!(matches!(
+        fixture.verify(&receipt),
+        Err(BuildError::Cache(_))
+    ));
+    assert!(!runtime.exists());
+    report.verify_at(&fixture.prefix).unwrap();
 }
