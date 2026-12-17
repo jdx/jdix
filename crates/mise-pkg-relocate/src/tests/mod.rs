@@ -440,15 +440,15 @@ fn private_store_links_use_the_dependency_alias() {
     symlink(
         Path::new("../..")
             .join(dep.file_name().unwrap())
-            .join("file"),
+            .join("./file"),
         root.join("link"),
     )
     .unwrap();
     let report = relocate(source.path(), prefix.path(), prefix.path(), &objects).unwrap();
     let link = report.objects[0].path.join("lib/link");
     assert_eq!(
-        fs::read_link(&link).unwrap(),
-        report.objects[1].path.join("file")
+        fs::read_link(&link).unwrap().as_os_str(),
+        report.objects[1].path.join("./file").as_os_str()
     );
     assert_eq!(fs::read(link).unwrap(), b"library");
 }

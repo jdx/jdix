@@ -39,17 +39,33 @@ impl Links<'_> {
         if !self.dependencies.contains(name) {
             return Err(invalid("unverified symlink dependency"));
         }
+        // Interior "." components are inert after checking the preceding
+        // directory. Keep their exact spelling for signed NAR re-encoding.
+        if suffix.ends_with("/.") || suffix == "." {
+            return Err(invalid("invalid dependency leaf"));
+        }
         let mut local = self.store.join(name);
         for component in suffix.split('/') {
-            if matches!(component, "" | "." | "..") || !local.symlink_metadata()?.is_dir() {
+            if matches!(component, "" | "..") || !local.symlink_metadata()?.is_dir() {
                 return Err(invalid("invalid dependency directory"));
             }
             local.push(component);
         }
-        if !local.symlink_metadata()?.is_file() {
-            return Err(invalid("expected regular dependency file"));
+        let meta = local.symlink_metadata()?;
+        if meta.is_file() || meta.is_dir() {
+            return Ok(());
         }
-        Ok(())
+        // Library aliases such as libdl.so -> libdl.so.2 may name a
+        // regular sibling. Never follow an arbitrary link or a chain.
+        if meta.is_symlink() {
+            let alias = fs::read_link(&local)?;
+            if alias.file_name() == Some(alias.as_os_str())
+                && local.with_file_name(alias).symlink_metadata()?.is_file()
+            {
+                return Ok(());
+            }
+        }
+        Err(invalid("unsupported dependency symlink target"))
     }
 
     fn local(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
