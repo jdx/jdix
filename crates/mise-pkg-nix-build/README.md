@@ -10,20 +10,20 @@ Only run code you trust. The caller remains responsible for time and resource li
 
 ## Check the sandbox
 
-Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the same namespaces and mounts, plus read-only `/usr`, `/bin`, `/lib` and `/lib64`, and remembers a success for the rest of the process. This happens before the build directory is reserved. If that run fails, a second run requests only the build's own namespaces and mounts. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: Docker, another container runtime, AppArmor's restriction on unprivileged user namespaces, or user namespaces disabled by a sysctl. A builder that fails is still reported as `BuildError::Failed`.
+Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the isolation every build uses (namespaces, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`, and remembers a success for the rest of the process. This happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: Docker, another container runtime, AppArmor's restriction on unprivileged user namespaces, or user namespaces disabled by a sysctl. A builder that fails is still reported as `BuildError::Failed`.
 
-Call `check_sandbox()` ahead of time to choose between building and installing from a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when Bubblewrap set up the build's own namespaces and mounts but the probe didn't run: the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, or those binds were refused. An unverified check doesn't refuse a build, and the build still fails closed if the sandbox doesn't work.
+Call `check_sandbox()` ahead of time to skip builds on a host that can't run them. An error means no build can run here, so go straight to a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when Bubblewrap set up the isolation every build uses but the probe didn't run: the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, or those binds were refused.
+
+Both success results describe the host, not a particular build. The check never mounts a build's staged inputs or private build directory, so a build can still fail with `BuildError::Failed` if the host denies one of those binds. Treat a failed build as a possible reason to use the cache too:
 
 ```rust
-use mise_pkg_nix_build::{SandboxCheck, check_sandbox};
+use mise_pkg_nix_build::check_sandbox;
 
-match check_sandbox() {
-    Ok(SandboxCheck::Verified) => { /* build */ }
-    Ok(SandboxCheck::Unverified) => { /* try to build; fall back to the cache on failure */ }
-    Err(error) => {
-        eprintln!("{error}");
-        // Install a cached output instead of building it.
-    }
+if let Err(error) = check_sandbox() {
+    eprintln!("{error}");
+    // Install a cached output instead of building it.
+} else {
+    // Build, and fall back to the cache if the build fails.
 }
 ```
 

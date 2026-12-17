@@ -111,27 +111,34 @@ impl SandboxHint {
 }
 
 /// The outcome of a [check_sandbox] that found no reason to refuse a build.
+///
+/// Both results describe the host, not a particular build. The check never
+/// sees a build's staged inputs or private build directory, so a build can
+/// still fail with [BuildError::Failed] if the host denies one of those binds.
+/// Handle that failure as well when deciding whether to use a binary cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxCheck {
-    /// The host's `true` ran inside a sandbox with the build's namespaces
-    /// and mounts plus read-only system directories.
+    /// The host's `true` ran inside a sandbox with the namespaces, `/dev`,
+    /// `/proc` and read-only root that every build uses, plus read-only
+    /// system directories.
     Verified,
-    /// Bubblewrap is installed and its own setup with the build's namespaces
-    /// and mounts did not fail, but the probe program did not run: no host
+    /// Bubblewrap set up the namespaces, `/dev`, `/proc` and read-only root
+    /// that every build uses, but the probe program did not run: no host
     /// `true`, or it could not run with the system directories (or those
-    /// binds were refused). A build still fails closed if its sandbox fails.
+    /// binds were refused).
     Unverified,
 }
 
 /// Check that Bubblewrap can create the build sandbox on this host.
 ///
-/// Runs the host's `true` with the same namespaces and mounts as a build,
-/// plus read-only system directories. If that fails, a second run requests
-/// only the build's own namespaces and mounts, and only a Bubblewrap setup
-/// failure there is an error. Executable builds run this check before
-/// reserving their directory and refuse only on an error. Call it in advance
-/// to choose between building and installing from a binary cache.
-/// A verified result is remembered for the process.
+/// Runs the host's `true` with the isolation every build uses, plus
+/// read-only system directories. If that fails, a second run requests only
+/// the isolation every build uses, and only a Bubblewrap setup failure there
+/// is an error. Executable builds run this check before reserving their
+/// directory and refuse only on an error. An error means no build can run
+/// here, so a caller can go straight to a binary cache. A success is a
+/// host-level diagnostic: see [SandboxCheck]. A verified result is
+/// remembered for the process.
 pub fn check_sandbox() -> Result<SandboxCheck, SandboxError> {
     static VERIFIED: OnceLock<()> = OnceLock::new();
     if VERIFIED.get().is_some() {
