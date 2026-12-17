@@ -121,7 +121,12 @@ fn publishes_four_leaves_with_relocated_modules_and_a_single_receipt() {
         Leaf::new("gamma", TAG, None),
         Leaf::new("delta", TAG, None),
     ];
-    install(&leaves, linux(39), &secure_prefix(dir.path())).unwrap();
+    install(
+        &leaves,
+        linux(39),
+        &secure_prefix(&dir.path().canonicalize().unwrap()),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -152,7 +157,8 @@ fn apple_silicon_leaves_replay_an_older_bottle_tag() {
 #[test]
 fn no_partial_prefix_on_collision_or_invalid_last_archive() {
     let dir = tempdir().unwrap();
-    let prefix = secure_prefix(dir.path());
+    let prefix = secure_prefix(&dir.path().canonicalize().unwrap());
+    mise_pkg_brew::check_prefix(&prefix).unwrap();
     let wrong = pair::shared_library("libmissing.so.1", "libc.so.6");
     for (path, data) in [
         ("include/common/alpha.h", b"collision".as_slice()),
@@ -172,7 +178,12 @@ fn no_partial_prefix_on_collision_or_invalid_last_archive() {
     }
     let mut leaves = ["alpha", "beta"].map(|name| Leaf::new(name, TAG, None));
     leaves[1].archive[0] ^= 1;
-    assert!(install(&leaves, linux(39), &prefix).is_err());
+    assert_eq!(
+        install(&leaves, linux(39), &prefix)
+            .unwrap_err()
+            .to_string(),
+        "bottle size or digest mismatch"
+    );
     assert!(!prefix.exists());
 }
 
