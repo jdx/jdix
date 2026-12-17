@@ -191,6 +191,17 @@ impl FetchedSources {
         system: &str,
         installable: Installable<'_>,
     ) -> Result<ResolvedInstallable, BuildError> {
+        self.resolve_installable_at(root_nar, root_nar_hash, "", system, installable)
+    }
+
+    pub(crate) fn resolve_installable_at(
+        &self,
+        root_nar: &[u8],
+        root_nar_hash: &str,
+        root_dir: &str,
+        system: &str,
+        installable: Installable<'_>,
+    ) -> Result<ResolvedInstallable, BuildError> {
         let invalid = |what: &str, err: io::Error| BuildError::Invalid(format!("{what}: {err}"));
         let root = LargeSource::verify(root_nar, root_nar_hash)
             .map_err(|err| invalid("root source", err))?;
@@ -209,7 +220,7 @@ impl FetchedSources {
             Installable::App(_) => "app",
             _ => "installable",
         };
-        verified::resolve_installable(&self.lock, &root, &sources, system, installable)
+        verified::resolve_installable_at(&self.lock, &root, root_dir, &sources, system, installable)
             .map_err(|err| BuildError::Invalid(format!("flake {kind}: {err}")))
     }
 

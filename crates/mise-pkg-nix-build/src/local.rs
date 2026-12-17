@@ -1,5 +1,5 @@
 //! Bind the local root and its lock to one immutable, in-memory snapshot.
-use crate::{BuildError, FetchedSources};
+use crate::{BuildError, FetchedSources, Installable, ResolvedInstallable};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::source::{LargeSource, nar_from_directory, nar_hash};
 use sha2::{Digest, Sha256};
@@ -14,6 +14,7 @@ pub struct LocalFlake {
     nar: Vec<u8>,
     hash: String,
     lock: String,
+    flake_dir: String,
 }
 
 impl LocalFlake {
@@ -22,15 +23,42 @@ impl LocalFlake {
     /// synthetic file is added to the source tree. A present lock must be
     /// readable inside that tree. No host paths are read during evaluation.
     pub fn snapshot(root: &Path, include: impl FnMut(&Path) -> bool) -> Result<Self, BuildError> {
+        Self::snapshot_at(root, "", include)
+    }
+
+    /// Snapshot an entire source tree and select a flake within it. `flake_dir`
+    /// is a canonical slash-separated path relative to `root`, or empty.
+    /// Each component names a directory in the snapshot.
+    /// The selected flake and its adjacent lock are read from the complete
+    /// snapshot, which also preserves any files the flake imports from siblings.
+    pub fn snapshot_at(
+        root: &Path,
+        flake_dir: &str,
+        include: impl FnMut(&Path) -> bool,
+    ) -> Result<Self, BuildError> {
         let nar = nar_from_directory(root, include)?;
         let hash = nar_hash(&nar);
         let source = LargeSource::verify(&nar, &hash)?;
+        let (resolved, _) = source.resolve(flake_dir)?;
+        if resolved != flake_dir {
+            return Err(BuildError::Invalid(
+                "expected an exact local flake directory".into(),
+            ));
+        }
+        let has_lock = source
+            .read_dir(flake_dir)?
+            .any(|(name, _)| name == b"flake.lock");
+        let prefix = if flake_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{flake_dir}/")
+        };
         source
-            .file("flake.nix")
+            .file(&format!("{prefix}flake.nix"))
             .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))?;
-        let lock = if source.read_dir("")?.any(|(name, _)| name == b"flake.lock") {
+        let lock = if has_lock {
             let bytes = source
-                .file("flake.lock")
+                .file(&format!("{prefix}flake.lock"))
                 .map_err(|err| BuildError::Invalid(format!("local flake.lock: {err}")))?;
             if bytes.len() > 256 * 1024 {
                 return Err(BuildError::Invalid("flake lock exceeds 256 KiB".into()));
@@ -41,7 +69,12 @@ impl LocalFlake {
             EMPTY_LOCK
         }
         .to_owned();
-        Ok(Self { nar, hash, lock })
+        Ok(Self {
+            nar,
+            hash,
+            lock,
+            flake_dir: flake_dir.to_owned(),
+        })
     }
 
     /// SHA-256 SRI of the root. Compare with any saved pin before fetching.
@@ -81,11 +114,35 @@ impl LocalFlake {
         system: &str,
         package: &str,
     ) -> Result<FlakeClosure, BuildError> {
+        self.installable_closure(inputs, system, Installable::Package(package))
+    }
+
+    /// Evaluate a package, development shell or app from this snapshot.
+    /// The result contains build metadata and does not execute anything.
+    pub fn installable_closure(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+    ) -> Result<FlakeClosure, BuildError> {
+        Ok(self
+            .resolve_installable(inputs, system, installable)?
+            .closure)
+    }
+
+    /// Evaluate an installable and retain its untrusted logical program path
+    /// when selecting an app. The result does not authorize running a program.
+    pub fn resolve_installable(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+    ) -> Result<ResolvedInstallable, BuildError> {
         if self.lock != inputs.lock() {
             return Err(BuildError::Invalid(
                 "local flake lock does not match fetched inputs".into(),
             ));
         }
-        inputs.closure(&self.nar, &self.hash, system, package)
+        inputs.resolve_installable_at(&self.nar, &self.hash, &self.flake_dir, system, installable)
     }
 }
