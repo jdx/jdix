@@ -11,7 +11,7 @@ enum Atom {
     // A loop always passes a mandatory byte before it can return here.
     Repeat { start: usize, required: usize },
     Single(Single),
-    Alternatives(Vec<Vec<u8>>),
+    Alternatives(Vec<Choice>),
 }
 
 struct Single {
@@ -29,22 +29,26 @@ struct Pattern {
 const MAX_PATTERN: usize = 1024;
 const META: &[u8] = br"\[{()^$?*+|.";
 
-// Recognize only complete choices of nonempty literal strings. Leave other
-// groups to the normal parser, including brackets containing a literal pipe.
-fn literal_choices(rest: &str) -> Option<(usize, Vec<Vec<u8>>)> {
+// A branch is a nonempty sequence of literal bytes and single-byte
+// wildcards (None). Leave other groups to the normal parser, including
+// brackets containing a literal pipe.
+type Choice = Vec<Option<u8>>;
+
+fn choices(rest: &str) -> Option<(usize, Vec<Choice>)> {
     let mut bytes = rest.bytes();
     let mut choices = Vec::new();
     let mut choice = Vec::new();
     loop {
         match bytes.next()? {
-            b'\\' => choice.push(bytes.next().filter(|b| META.contains(b))?),
+            b'\\' => choice.push(Some(bytes.next().filter(|b| META.contains(b))?)),
             b'|' if !choice.is_empty() => choices.push(std::mem::take(&mut choice)),
             b')' if !choices.is_empty() && !choice.is_empty() => {
                 choices.push(choice);
                 return Some((rest.len() - bytes.len() - 1, choices));
             }
+            b'.' => choice.push(None),
             b if META.contains(&b) => return None,
-            b => choice.push(b),
+            b => choice.push(Some(b)),
         }
     }
 }
@@ -64,34 +68,51 @@ impl Pattern {
         let mut bytes = pattern.bytes().peekable();
         let mut captures = Vec::new();
         let mut atoms = Vec::with_capacity(pattern.len());
-        let mut open = None;
+        let mut open = Vec::new();
         let mut alternative_bytes = 0;
         while let Some(byte) = bytes.next() {
             let class = match byte {
                 // A final unescaped anchor is redundant for a whole match.
-                b'$' if open.is_none() && bytes.len() == 0 => break,
-                b'(' if open.is_none() => {
+                b'$' if open.is_empty() && bytes.len() == 0 => break,
+                b'(' if open.len() < 2 => {
                     let start = atoms.len();
+                    // Number captures by opening parenthesis. Reserve an
+                    // entry row before any child so an optional parent
+                    // can skip its body without moving child jumps.
+                    open.push((start, captures.len()));
+                    captures.push(start..start);
+                    atoms.push(Atom::Enter { skip: None });
                     let rest = &pattern[pattern.len() - bytes.len()..];
-                    if let Some((length, choices)) = literal_choices(rest) {
+                    if let Some((length, choices)) = choices(rest) {
                         alternative_bytes += length;
                         atoms.push(Atom::Alternatives(choices));
                         // Let the usual closing parenthesis handle the capture.
                         bytes.nth(length - 1);
                     }
-                    open = Some(start);
                     continue;
                 }
                 b')' => {
-                    let Some(start) = open.take() else {
+                    let Some((start, index)) = open.pop() else {
                         return Err(unsupported);
                     };
                     if let Some(op) = bytes.next_if(|b| matches!(b, b'*' | b'+' | b'?')) {
                         let repeat = op != b'?';
-                        let end = atoms.len() + 1;
+                        // The loop solver needs a flat body. In particular
+                        // it cannot infer a mandatory byte inside a group.
+                        if repeat && (!open.is_empty() || index + 1 != captures.len()) {
+                            return Err(unsupported);
+                        }
+                        let end = atoms.len();
                         let skip = (op != b'+').then_some(end + usize::from(repeat));
-                        atoms.insert(start, Atom::Enter { skip });
-                        captures.push(start + 1..end);
+                        atoms[start] = Atom::Enter { skip };
+                        // An empty optional body always participates when
+                        // reached. Keep its entry offset: the endpoint can
+                        // also be the target of a skipped enclosing group.
+                        captures[index] = if start + 1 == end {
+                            start..end
+                        } else {
+                            start + 1..end
+                        };
                         if repeat {
                             // Reject nullable bodies. Their final iteration
                             // can be empty and would create a zero-byte cycle.
@@ -102,7 +123,14 @@ impl Pattern {
                             atoms.push(Atom::Repeat { start, required });
                         }
                     } else {
-                        captures.push(start..atoms.len());
+                        // Avoid another table row for ordinary flat captures.
+                        // A nested capture needs its own entry even when
+                        // empty, to distinguish a skipped parent from a
+                        // successful zero-length match.
+                        if open.is_empty() && index + 1 == captures.len() {
+                            atoms.remove(start);
+                        }
+                        captures[index] = start..atoms.len();
                     }
                     continue;
                 }
@@ -147,7 +175,7 @@ impl Pattern {
                 repeat: matches!(quantifier, Some(b'+' | b'*')),
             }));
         }
-        if open.is_some() {
+        if !open.is_empty() {
             return Err(unsupported);
         }
         Ok(Self {
@@ -230,8 +258,13 @@ impl Atom {
             Self::Alternatives(choices) => {
                 // Keep declaration order for ties.
                 return choices.iter().find_map(|choice| {
-                    (text[j..].starts_with(choice) && ends[pos + width + choice.len()].is_some())
-                        .then_some(j + choice.len())
+                    (text[j..]
+                        .get(..choice.len())?
+                        .iter()
+                        .zip(choice)
+                        .all(|(byte, expected)| expected.is_none_or(|c| c == *byte))
+                        && ends[pos + width + choice.len()].is_some())
+                    .then_some(j + choice.len())
                 });
             }
         };
