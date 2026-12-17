@@ -411,8 +411,12 @@ fn compatible(
                 .brew
                 .as_ref()
                 .ok_or(Error::MissingSource(Provider::Brew))?;
-            // A lock for another bottle tag is a different target. Pins for
-            // this tag must still verify exactly.
+            // A lock for another supported bottle tag is a different target.
+            // An unknown tag is a broken lock, and pins for this tag must
+            // still verify exactly.
+            if !brew::Target::is_supported_tag(&pins.tag) {
+                return Err(Error::LockMismatch(Provider::Brew));
+            }
             source.target.tag().as_deref() == Some(pins.tag.as_str())
         }
         Pins::Conda(pins) => {

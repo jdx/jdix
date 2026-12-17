@@ -887,9 +887,32 @@ fn brew_install_reuses_the_manifests_it_verified() {
         }),
         ..Sources::default()
     };
-    let (reason, selection) =
-        group::lock(&[request("zlib", "*")], &policy, Some(lock), &sequoia).unwrap();
+    let replay = |lock| group::lock(&[request("zlib", "*")], &policy, Some(lock), &sequoia);
+    let (reason, selection) = replay(lock.clone()).unwrap();
     assert_eq!(reason, SelectionReason::Preference);
     assert!(selection.selected.is_none());
     assert_eq!(selection.skipped[0].0, Provider::Brew);
+
+    // An unknown tag is a broken lock, never a reason to solve again.
+    let mut text = serde_json::to_value(&lock).unwrap();
+    let mut retagged = false;
+    replace_tag(&mut text, &mut retagged);
+    assert!(retagged);
+    let broken: GroupLock = serde_json::from_value(text).unwrap();
+    assert!(matches!(
+        replay(broken),
+        Err(Error::LockMismatch(Provider::Brew))
+    ));
+}
+
+fn replace_tag(value: &mut serde_json::Value, done: &mut bool) {
+    match value {
+        serde_json::Value::String(s) if s == "x86_64_linux" => {
+            *s = "arm64_unknown".into();
+            *done = true;
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| replace_tag(v, done)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|v| replace_tag(v, done)),
+        _ => {}
+    }
 }

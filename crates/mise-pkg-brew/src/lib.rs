@@ -44,6 +44,13 @@ impl Target {
         }
     }
 
+    /// Whether `tag` is the exact bottle tag of some supported target, as a
+    /// saved [GroupLock] must name. Use it to tell a lock for another target
+    /// from a corrupt one.
+    pub fn is_supported_tag(tag: &str) -> bool {
+        tag == "x86_64_linux" || arm64_macos_major(tag).is_some()
+    }
+
     /// Acceptable bottle tags, most preferred first. Like Homebrew, macOS
     /// falls back to the newest bottle built for an older release. A target
     /// without a tag of its own accepts none, so installation agrees with
