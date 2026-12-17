@@ -655,3 +655,38 @@ fn fails_closed_on_server_problems() {
         .unwrap();
     assert!(err.to_string().contains("budget"), "{err}");
 }
+
+#[test]
+fn checks_every_label_sharing_a_commit() {
+    let fixture = fixture();
+    let base = deep(&fixture);
+    let mut unchecked = base.clone();
+    unchecked.as_object_mut().unwrap().remove("revCount");
+    let two = |second: Value| {
+        json!({"version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {"a": "a", "b": "b"}},
+            "a": {"locked": unchecked, "original": {"type": "git", "url": URL}},
+            "b": {"locked": second, "original": {"type": "git", "url": URL}},
+        }})
+        .to_string()
+    };
+    let server = Server::new(fixture.repo);
+
+    // Identical claims share one download.
+    let lock = two(unchecked.clone());
+    assert_eq!(fetch(&server, &lock).unwrap().downloads(), 1);
+
+    // A sibling's revCount is checked even when another label omits it.
+    let lock = two(base.clone());
+    let fetched = fetch(&server, &lock).unwrap();
+    assert_eq!(fetched.downloads(), 2);
+    assert_eq!(fetched.git_source_info("b").unwrap().rev_count, Some(4));
+    let mut wrong = base.clone();
+    wrong["revCount"] = json!(9);
+    let err = fetch(&server, &two(wrong)).err().unwrap();
+    assert!(err.to_string().contains("revCount mismatch"), "{err}");
+    let mut wrong = unchecked.clone();
+    wrong["lastModified"] = json!(1);
+    let err = fetch(&server, &two(wrong)).err().unwrap();
+    assert!(err.to_string().contains("lastModified mismatch"), "{err}");
+}

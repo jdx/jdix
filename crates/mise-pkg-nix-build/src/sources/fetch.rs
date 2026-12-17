@@ -459,10 +459,18 @@ fn url(label: &str, pin: &FetchPin) -> Result<String, BuildError> {
             host.as_deref().unwrap_or("gitlab.com")
         ),
         Location::Tarball { url } => url.clone(),
-        // A grouping key only. Requests go to the repository URL.
+        // A grouping key only. Requests go to the repository URL. Labels
+        // share a download only when every checked claim is identical, so
+        // each label's lastModified and revCount are verified.
         Location::Git {
-            url, rev, shallow, ..
-        } => format!("git+{url}?rev={rev}&shallow={shallow}"),
+            url,
+            rev,
+            shallow,
+            last_modified,
+            rev_count,
+        } => format!(
+            "git+{url}?rev={rev}&shallow={shallow}&lastModified={last_modified:?}&revCount={rev_count:?}"
+        ),
         // Forge and Location are non-exhaustive.
         _ => {
             return Err(BuildError::Unsupported(format!(
