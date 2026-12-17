@@ -49,12 +49,13 @@ fn map_checks_the_list_before_the_mapper_and_propagates_list_failures() {
 }
 
 #[test]
-fn map_checks_arguments_and_keeps_unsupported_callables_explicit() {
+fn map_accepts_callable_sets_and_rejects_plain_sets() {
     assert!(matches!(evaluate("map (x: x) null"), Err(Error::Type(_))));
-    assert!(matches!(
+    assert!(matches!(evaluate("map {} [1]"), Err(Error::Type(_))));
+    assert_eq!(
         evaluate("map { __functor = self: x: x; } [1]"),
-        Err(Error::Unsupported(_))
-    ));
+        Ok(Value::List(vec![Value::Int(1)]))
+    );
     assert_eq!(
         evaluate("map (builtins.elemAt [2 3]) [1 0]"),
         Ok(Value::List(vec![Value::Int(3), Value::Int(2)]))

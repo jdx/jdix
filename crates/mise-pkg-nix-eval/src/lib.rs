@@ -7,6 +7,10 @@
 //! boolean operators (`!`, `&&`, `||`, `->`), integer/string addition,
 //! equality (`==` and `!=`), double-quoted and indented strings, interpolation, lists and `++`.
 //!
+//! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
+//! Callable sets retain their set type. `builtins.isFunction` returns false
+//! and `builtins.functionArgs` requires an actual function.
+//!
 //! Supported list and attribute operations include `builtins.length`, `elemAt`,
 //! `map`, `filter`, `foldl'`, `genList`, `concatMap`, `concatLists`, `concatStringsSep`,
 //! `attrNames`, `attrValues`, `catAttrs`, `zipAttrsWith`, `hasAttr`, `getAttr`,
