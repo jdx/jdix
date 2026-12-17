@@ -74,6 +74,11 @@ impl<'a> Eval<'a> {
             }
             Head::RawPath(tree, path) => self.read_text(tree, &path),
             #[cfg(feature = "verified-sources")]
+            Head::String(text) if text.origin.is_some() => {
+                let (tree, path) = self.lexical_source_path(&text)?.target();
+                self.read_text(tree, &path)
+            }
+            #[cfg(feature = "verified-sources")]
             value => match self.archive_string_path(value, depth)? {
                 Some(literal) => {
                     let (tree, path) = literal.target();

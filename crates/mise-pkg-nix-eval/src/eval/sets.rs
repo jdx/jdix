@@ -57,7 +57,7 @@ impl<'a> Eval<'a> {
                 return Err(Error::Type("string name in removeAttrs"));
             };
             self.charge_insert(&name, removed.len())?;
-            removed.insert(name);
+            removed.insert(name.text);
         }
         if removed.is_empty() {
             return Ok(Head::Set(fields));

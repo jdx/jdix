@@ -161,7 +161,8 @@ impl<'a> Eval<'a> {
         self.charge(pattern.len())?;
         let (delimiter, capture) = delimiter(&pattern)?;
         let input = self.force(arg, depth)?;
-        let (Head::String(text) | Head::ContextString(text, _)) = &input else {
+        let (Head::String(super::Plain { text, .. }) | Head::ContextString(text, _)) = &input
+        else {
             return Err(Error::Type("string argument to split"));
         };
         self.charge(text.len())?;

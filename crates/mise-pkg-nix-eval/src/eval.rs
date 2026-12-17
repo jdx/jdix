@@ -18,6 +18,7 @@ mod inspect;
 mod json;
 mod lists;
 mod matching;
+mod plain;
 mod position;
 mod replace;
 mod sets;
@@ -39,6 +40,7 @@ use field_name::FieldName;
 pub(crate) use flakes::graph_package;
 use imports::Imports;
 use inspect::Kind;
+use plain::Plain;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -115,7 +117,7 @@ enum Head<'a> {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(Rc<str>),
+    String(Plain),
     ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
     // Lexical archive root or one of its parents. No tree ID or file access.

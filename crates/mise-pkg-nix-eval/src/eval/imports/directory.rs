@@ -96,6 +96,9 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         let literal = match self.force(arg, depth)? {
             Head::Path(literal) => literal,
+            Head::String(text) if matches!(op, Primitive::PathExists) && text.origin.is_some() => {
+                self.lexical_source_path(&text)?
+            }
             value => match self.archive_string_path(value.clone(), depth)? {
                 Some(literal) => literal,
                 None => match value {

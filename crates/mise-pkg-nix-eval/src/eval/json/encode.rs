@@ -44,7 +44,8 @@ impl<'a> Eval<'a> {
             Head::Null => Ok(Value::Null),
             Head::Bool(b) => Ok(Value::Bool(b)),
             Head::Int(n) => Ok(n.into()),
-            Head::String(ref s) | Head::ContextString(ref s, _) => {
+            Head::String(crate::eval::Plain { text: ref s, .. })
+            | Head::ContextString(ref s, _) => {
                 self.charge(s.len().saturating_mul(16))?;
                 if let Head::ContextString(_, deps) = &value {
                     self.merge_context(context, deps)?;

@@ -231,7 +231,7 @@ fn filter_source_forces_the_path_first_and_keeps_archive_authority() {
 }
 
 #[test]
-fn closure_hashes_lexical_patch_names_without_granting_read_authority() {
+fn closure_hashes_lexical_patch_names_without_authorizing_new_reads() {
     use mise_pkg_nix_eval::verified::flake_closure;
     use mise_pkg_store::source::nar_hash;
     use std::collections::BTreeMap;
@@ -303,13 +303,14 @@ fn closure_hashes_lexical_patch_names_without_granting_read_authority() {
             "(toString ./flake.nix)",
             "(builtins.path { path = toString ./flake.nix; })",
         ] {
-            // Both operations would succeed on the typed file. Force the
-            // operation without depending on its return type.
+            // Only the issued lexical string permits readFile. Hashing a
+            // patch never extends that permission to the resulting path.
             let input = flake.replace(
                 "dir + \"/\" + file",
                 &format!("builtins.seq ({op} {value}) ./flake.nix"),
             );
-            assert!(plan(&input).is_err(), "{op} {value}");
+            let lexical_read = op == "builtins.readFile" && value == "(toString ./flake.nix)";
+            assert_eq!(plan(&input).is_ok(), lexical_read, "{op} {value}");
         }
     }
 }
