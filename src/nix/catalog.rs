@@ -48,8 +48,8 @@ pub enum SelectError {
 #[derive(Debug)]
 pub struct Output<'a>(&'a InstallRecord);
 
-/// Try opaque concrete versions in provider order. For a lock, supply just
-/// its version. Installation failures never cause another selection.
+/// Try opaque concrete versions in provider order. For a full installer lock,
+/// use [select_locked]. Installation failures never cause another selection.
 pub fn select<'a, 'v>(
     shard: &'a Shard,
     tool: &str,
@@ -65,6 +65,29 @@ pub fn select<'a, 'v>(
         return Err(SelectError::WrongTarget);
     }
     Ok(Output(record))
+}
+
+/// Resolve one concrete request against an exact record saved from [Output::record].
+/// The caller supplies a currently authorized shard and the expected request
+/// independently of the lock. The returned output borrows only the shard.
+///
+/// Publishers must retain supported historical rows in fresh catalogs. If a
+/// row disappears or changes, this returns [SelectError::NoMatch] instead of
+/// trying a different version or falling back to an expired snapshot.
+pub fn select_locked<'a>(
+    shard: &'a Shard,
+    tool: &str,
+    system: &str,
+    attr: &str,
+    version: &str,
+    output: &str,
+    locked: &InstallRecord,
+) -> Result<Output<'a>, SelectError> {
+    let selected = select(shard, tool, system, attr, [version], output)?;
+    if selected.record() != locked {
+        return Err(SelectError::NoMatch);
+    }
+    Ok(selected)
 }
 
 impl Output<'_> {
