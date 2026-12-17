@@ -9,20 +9,12 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-/// A recursive SHA-256 fixed output or source tree. Pass the hash of the
-/// uncompressed NAR. References are full store paths, treated as a set.
-/// A self-reference is a separate marker, never a guessed store path.
-pub fn nar(
-    name: &str,
-    nar_sha256: [u8; 32],
-    references: &[&str],
-    self_reference: bool,
-) -> Result<String, Error> {
-    let mut kind = referenced("source", references)?;
-    if self_reference {
-        kind.update(b":self");
-    }
-    finish(kind, name, nar_sha256)
+/// A recursive SHA-256 fixed output or source tree without self-references.
+/// Pass the hash of the uncompressed NAR and the full store paths it
+/// references, treated as a set. The caller must exclude self-referencing
+/// objects because their digest cannot be computed from the raw NAR alone.
+pub fn nar(name: &str, nar_sha256: [u8; 32], references: &[&str]) -> Result<String, Error> {
+    finish(referenced("source", references)?, name, nar_sha256)
 }
 
 /// Text object, including any referenced paths from the string context.
@@ -120,7 +112,7 @@ mod tests {
             "/nix/store/93d9n0r8mz8dm8q2a66n38aw4wfgxd1j-demo"
         );
         assert_eq!(
-            nar("demo", hash, &[], false).unwrap(),
+            nar("demo", hash, &[]).unwrap(),
             "/nix/store/q1bjr16r5p69iq3kbgfwynfnb6mcyxgw-demo"
         );
     }
@@ -135,7 +127,7 @@ mod tests {
         // a single non-executable file named sample with bytes "synthetic\n".
         let hash = digest("a63c07935db77778031e9d9bd50cd48bf9e8da04d713c8d9e50ab97126308d6b");
         assert_eq!(
-            nar("sample-tree", hash, &[], false).unwrap(),
+            nar("sample-tree", hash, &[]).unwrap(),
             "/nix/store/8rsq1zfi96lh9brm2qc86dxmbwl5nh0j-sample-tree"
         );
     }
@@ -158,9 +150,9 @@ mod tests {
         let a = "/nix/store/bgx7nx44cfl4yl5cqgmq9vnszn9xmk2q-a";
         let b = "/nix/store/8b478wsg6sg4nf9dyii1r7vcgqz9hmpk-b";
         let hash = digest("f4a9264d2373d51110709cde485862cdb78ee5261995ccfbada0a058a59e95cc");
-        let joined = nar("joined", hash, &[a, b], false).unwrap();
+        let joined = nar("joined", hash, &[a, b]).unwrap();
         assert_eq!(joined, "/nix/store/kxldldj9ri6d7axn6v7s051grf5xkh1h-joined");
-        assert_ne!(joined, nar("joined", hash, &[a, b], true).unwrap());
+        assert_eq!(joined, nar("joined", hash, &[b, a, b]).unwrap());
     }
 
     #[test]
@@ -205,7 +197,7 @@ mod tests {
             "/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a/sub",
         ] {
             assert!(text("a", b"", &[path]).is_err());
-            assert!(nar("a", [0; 32], &[path], false).is_err());
+            assert!(nar("a", [0; 32], &[path]).is_err());
         }
     }
 }
