@@ -11,7 +11,8 @@ impl LocalFlake {
     /// this snapshot. The caller must authenticate the snapshot and closure.
     ///
     /// Reuse the evaluator's filtered `builtins.path` NARs and the whole
-    /// snapshot for `src = self` when referenced. No source files are reopened.
+    /// snapshot for `src = self` or a copy of the whole root (`src = ./.`).
+    /// No source files are reopened.
     /// [ClosurePlan::with_sources] verifies each needed archive against its
     /// declared store identity and handles cache lookups for the other inputs.
     /// Its directory and transport requirements apply. No builder runs here.
@@ -42,9 +43,15 @@ impl LocalFlake {
             .iter()
             .any(|path| !sources.contains_key(path))
         {
-            let root = identity::nar("source", Sha256::digest(self.nar()).into(), &[])?;
-            if closure.sources.contains(&root) {
-                sources.entry(root).or_insert(self.nar());
+            let digest = Sha256::digest(self.nar()).into();
+            let root = identity::nar("source", digest, &[])?;
+            // A path literal for the entire archive is copied under the
+            // original store basename. It shares the root's exact NAR.
+            let copied = identity::nar(crate::derivation::store::store_name(&root)?, digest, &[])?;
+            for path in [root, copied] {
+                if closure.sources.contains(&path) {
+                    sources.entry(path).or_insert(self.nar());
+                }
             }
         }
         Ok(sources)
