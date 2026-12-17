@@ -142,6 +142,14 @@ for a rotation. Never silently fall back to an older feed on failure.
 
 ### R2 publication contract
 
+Use one trusted publication journal shared by all publishers, independent of
+the public bucket. Serialize sequence allocation and record each issued
+sequence against its signing key before signing. Never reuse a reservation.
+Before attempting the channel write, durably record the exact candidate
+pointer and verified checkpoint in that journal. Keep pending attempts
+distinct from confirmed commits. Without this independent evidence an
+unobserved advance can expire before another writer can verify it.
+
 - Preserve the mirror between runs. A local writer holds `DEST/.publish.lock`.
   Upload only the named objects under `v1/`. Leave existing preview URLs alone.
   Create the immutable objects first, conditionally on absence. Reuse an
@@ -167,6 +175,26 @@ for a rotation. Never silently fall back to an older feed on failure.
   intact. Never reset the checkpoint to `new` to recover an existing channel.
   If initial preparation of a fresh mirror stops before its first pointer,
   another fresh DEST is safe with the same confirmed checkpoint.
+
+#### Recovery after an unconfirmed remote advance expires
+
+Read the current pointer and ETag directly from the authenticated origin.
+If it differs from the durable confirmed checkpoint, match its exact bytes
+to a previously verified attempt for this key in the trusted journal.
+Reject a lower sequence or a different hash at the same sequence. With an
+exact match, record that observed remote write as confirmed under the
+publisher lock, even if its validity period has since ended. This supplies
+only a publisher rollback floor. It never authorizes installation, resets
+client state or changes the verification clock. From a fresh DEST, prepare
+a currently valid higher sequence against this floor, then condition the
+replacement on that observed ETag. Restart reconciliation on a lost race.
+
+If the journal is missing or the pointer cannot be matched, stop automated
+promotion. Restore the independent journal or obtain the exact checkpoint
+and highest reserved sequence through the signing authority's trusted
+recovery process. If that evidence is irrecoverable, provision a new key
+and bootstrap floor through the independent rotation channel. Never infer
+trust from the public pointer or use a backdated clock.
 - The printed checkpoint describes **local** success. Commit the publisher's
   trusted checkpoint only after confirming the remote update. Retain immutable
   history. Renew before expiry even if the manifest is unchanged, and use a
