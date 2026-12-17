@@ -28,11 +28,7 @@ struct Inputs {
     narinfos: BTreeMap<String, Option<String>>,
 }
 
-/// Version 2 records each build's output name. Version 3 adds downloads.
-/// Check the version before decoding the rest of the receipt so an older
-/// format with missing fields is reported as unsupported.
-const VERSION: u32 = 2;
-const DOWNLOAD_VERSION: u32 = 3;
+const VERSION: u32 = 3;
 
 /// Only the version, read before the rest of a receipt.
 #[derive(Deserialize)]
@@ -46,7 +42,6 @@ struct Record {
     version: u32,
     inputs: Inputs,
     built: Vec<LocalBuild>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fetched: Vec<FetchedOutput>,
 }
 
@@ -142,7 +137,7 @@ impl LocalFlake {
             })
             .collect();
         let preview = Record {
-            version: Record::version(&fetched),
+            version: VERSION,
             inputs,
             built,
             fetched,
@@ -195,7 +190,7 @@ impl RecordedPlan {
             self.plan
                 .execute_trusted(&mut BuildCache::default(), upstream, output, prefix)?;
         let receipt = LocalBuildReceipt(Record {
-            version: Record::version(&report.fetched),
+            version: VERSION,
             inputs: self.inputs,
             built: report.built.clone(),
             fetched: report.fetched.clone(),
@@ -237,18 +232,12 @@ impl LocalBuildReceipt {
             return Err(Invalid("local build receipt digest mismatch".into()));
         }
         let Version { version } = serde_json::from_slice(&bytes)?;
-        if !matches!(version, VERSION | DOWNLOAD_VERSION) {
+        if version != VERSION {
             return Err(Unsupported(format!(
                 "unknown local build receipt version {version}"
             )));
         }
-        let record: Record = serde_json::from_slice(&bytes)?;
-        if version != Record::version(&record.fetched) {
-            return Err(Unsupported(
-                "inconsistent local build receipt version".into(),
-            ));
-        }
-        Ok(Self(record))
+        Ok(Self(serde_json::from_slice(&bytes)?))
     }
 
     /// Re-plan offline with the independently authenticated snapshot, closure
@@ -317,15 +306,6 @@ fn directory(path: &Path) -> Result<&Path, BuildError> {
 }
 
 impl Record {
-    // Keep the original format for graphs without native downloads.
-    fn version(fetched: &[FetchedOutput]) -> u32 {
-        if fetched.is_empty() {
-            VERSION
-        } else {
-            DOWNLOAD_VERSION
-        }
-    }
-
     fn write_to(&self, file: impl Write) -> Result<[u8; 32], BuildError> {
         let mut writer = Writer {
             file,
@@ -414,7 +394,7 @@ mod tests {
         assert_eq!(loaded.0.inputs.snapshot, winner.to_string());
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(json["version"], VERSION);
-        assert!(json.get("fetched").is_none());
+        assert_eq!(json["fetched"], serde_json::json!([]));
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         assert!(LocalBuildReceipt::open(&path, [0; 32]).is_err());
         let link = path.with_extension("link");
@@ -433,6 +413,21 @@ mod tests {
         assert!(matches!(
             LocalBuildReceipt::open(&path, pin),
             Err(BuildError::Unsupported(m)) if m.contains("version 1")
+        ));
+    }
+
+    #[test]
+    fn missing_download_list_is_invalid_even_without_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("receipt");
+        let mut json = serde_json::to_value(receipt(String::new()).0).unwrap();
+        json.as_object_mut().unwrap().remove("fetched");
+        let bytes = serde_json::to_vec(&json).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let pin = Sha256::digest(&bytes).into();
+        assert!(matches!(
+            LocalBuildReceipt::open(&path, pin),
+            Err(BuildError::Json(_))
         ));
     }
 
