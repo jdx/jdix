@@ -108,6 +108,8 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
 mod files;
 #[path = "develop/hooks.rs"]
 mod hooks;
+#[path = "develop/snapshot.rs"]
+mod snapshot;
 
 #[test]
 fn structured_shells_cannot_bypass_hook_and_startup_checks() {
