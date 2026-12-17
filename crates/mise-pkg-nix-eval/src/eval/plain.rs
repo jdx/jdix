@@ -49,7 +49,7 @@ impl PartialOrd for Plain {
 impl super::Eval<'_> {
     // Recover only the issued prefix and a validated descendant. Never
     // re-select an archive by text, even if two roots share a store path.
-    // Only readFile and pathExists consume this private provenance.
+    // Only import, readFile and pathExists consume this private provenance.
     pub(super) fn lexical_source_path(
         &mut self,
         text: &Plain,

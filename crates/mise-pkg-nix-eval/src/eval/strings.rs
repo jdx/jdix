@@ -220,7 +220,7 @@ impl<'a> Eval<'a> {
             #[cfg(feature = "verified-sources")]
             Head::Path(literal) if matches!(mode, Coercion::Explicit | Coercion::PathName) => {
                 // toString preserves the lexical suffix, even for a symlink
-                // or missing file. The string grants no import authority.
+                // or missing file. Plain text alone grants no import authority.
                 self.charge(literal.target_len() + 128)?;
                 let (tree, path) = literal.target();
                 let (_, root) = self
