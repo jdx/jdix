@@ -34,8 +34,10 @@
 //! `__toString` hook takes precedence over its `outPath` value. Verified archive
 //! paths use their copied store identities unless returned from a hook,
 //! where they keep their lexical path. The resulting string retains
-//! dependencies from nested values. Floats are unsupported because their
-//! JSON spelling can affect derivation identities.
+//! dependencies from nested values. Floats in JSON and structured
+//! derivation attributes must round-trip exactly through hundredths below
+//! magnitude 10^13, tenths below 10^14 or whole units below 10^15. Other
+//! spellings can change derivation identities and remain unsupported.
 //!
 //! `builtins.fromTOML` parses a supplied manifest string. Tables, arrays,
 //! strings, booleans and signed 64-bit integers become plain values. Finite
