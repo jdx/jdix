@@ -335,6 +335,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     };
     for url in [
         "github:sample/original",
+        "git+https://github.com/sample/original",
+        "git+https://github.com/sample/original.git?shallow=1",
+        "git+https://github.com/sample/original?ref=main",
+        "git+https://github.com/sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original/release-26.05?dir=flakes/library",
         "github:sample/original?dir=flakes/library",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
@@ -365,6 +369,14 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         assert!(matches!(check(&parent, implicit), Err(Error::Inputs(_))));
     }
     for child in [
+        consumer.replace(
+            "github:sample/original",
+            "git+https://example.org/sample/original",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "git+https://github.com/sample/original?shallow=1&ref=main",
+        ),
         consumer.replace("github:sample/original", "path:/outside"),
         consumer.replace(
             "github:sample/original",

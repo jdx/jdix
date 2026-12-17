@@ -293,7 +293,7 @@ Each archive is decompressed (gzip, xz or plain tar) and unpacked in memory. Not
 
 Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Each archive may hold 256 MiB of NAR bytes and 100,000 entries, which fits nixpkgs. Across all downloads the limits are 1 GiB and 400,000 entries. Each transfer is bounded by its NAR limit plus a quarter and 1 MiB for archive overhead. `FlakeSources::verify` still accepts only 64 MiB in total, so pass nixpkgs-sized inputs to `FetchedSources::closure` instead. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
 
-`FlakeSources::verify` currently accepts only `github` and `gitlab` nodes on the default host. Fetched `tarball`, `git` and custom-host nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
+`FlakeSources::verify` currently accepts `github` and `gitlab` nodes on the default host, pinned official unstable-channel nixexprs release archives and pinned `git+https://github.com/OWNER/REPO[.git]` inputs. Git declarations can include a single matching `?shallow=1`, `?rev=FULL_REV` or simple `?ref=NAME`. The evaluator keeps Git trees distinct from forge archives and rejects Git subdirectory selectors. Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
 #### Git inputs
 
