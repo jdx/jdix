@@ -38,7 +38,7 @@ fn signed_app_selects_bin_and_keeps_the_program_alias() {
             &fixture.prefix,
         )
     };
-    if cfg!(target_os = "linux") {
+    if fixture.supports_reuse() {
         let reused = verify().unwrap();
         assert_eq!(reused, report);
         report = reused;

@@ -60,9 +60,10 @@ fn only_the_two_path_fields_change() {
     let report = relocate(source.path(), output.path(), output.path(), &objects).unwrap();
     assert_eq!(report.terminfo_files_changed, 2);
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        crate::verify_relocated(source.path(), output.path(), &objects).unwrap(),
-        report
+    super::existing::check_reuse(
+        output.path(),
+        crate::verify_relocated(source.path(), output.path(), &objects),
+        &report,
     );
     let target = &report.objects[0].path;
     for ext in [false, true] {

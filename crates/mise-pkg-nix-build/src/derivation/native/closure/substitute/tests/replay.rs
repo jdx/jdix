@@ -14,6 +14,20 @@ impl Fixture {
         )
     }
 
+    pub(super) fn supports_reuse(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{AtFlags, CWD, StatxFlags, llistxattr, statx};
+
+            let id = StatxFlags::MNT_ID;
+            statx(CWD, &self.prefix, AtFlags::SYMLINK_NOFOLLOW, id)
+                .is_ok_and(|info| info.stx_mask & id.bits() != 0)
+                && llistxattr(&self.prefix, &mut [0; 1][..]) == Ok(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     fn replay(&self, receipt: &SubstitutionReceipt) -> Result<Report, BuildError> {
         receipt.replay(
             &self.closure,
@@ -142,7 +156,12 @@ fn existing_substitution_requires_the_selection_signed_metadata_and_original_tre
     fixture.files.clear();
     let encoded = serde_json::to_vec(&receipt).unwrap();
     let receipt = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(fixture.verify(&receipt).unwrap(), report);
+    let verified = fixture.verify(&receipt);
+    if fixture.supports_reuse() {
+        assert_eq!(verified.unwrap(), report);
+    } else {
+        assert!(verified.is_err());
+    }
     assert!(fixture.replay(&receipt).is_err());
     let verify = |name, client: &Client, prefix: &Path| {
         receipt.verify_relocated(&fixture.closure, name, client, &fixture.store, prefix)
