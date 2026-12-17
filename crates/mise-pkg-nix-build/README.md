@@ -136,7 +136,7 @@ Every other type, including `git`, `path`, `indirect` and `mercurial`, fails wit
 
 Each archive is decompressed (gzip, xz or plain tar) and unpacked in memory. Nothing is written to disk. As in current Nix, a lone top-level directory is stripped (otherwise the archive root is kept) and the tree is serialized as a NAR, with sorted entries, only the executable bit and symlinks kept as links. The NAR's SHA-256 must match the node's `narHash` before anything is returned. Absolute paths, `..`, device files, FIFOs and hard links to anything but an earlier regular file in the same archive are rejected. Xz dictionaries are limited to 96 MiB of decoder memory and each GNU long-name or PAX record to 64 KiB. File contents, names and link targets are charged to the NAR budget as they are read.
 
-Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Each transfer is bounded by the remaining budget plus a quarter and 1 MiB for archive overhead. The NARs use the same totals as `FlakeSources::verify`: 64 MiB of NARs and 100,000 entries, with each label charged. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
+Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Each archive may hold 256 MiB of NAR bytes and 100,000 entries, which fits nixpkgs. Across all downloads the limits are 1 GiB and 400,000 entries. Each transfer is bounded by its NAR limit plus a quarter and 1 MiB for archive overhead. `FlakeSources::verify` still accepts only 64 MiB in total, so pass nixpkgs-sized inputs to `FetchedSources::closure` instead. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
 
 `FlakeSources::verify` currently accepts only `github` and `gitlab` nodes on the default host. Fetched `tarball` and custom-host nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources`.
 
@@ -152,17 +152,18 @@ Call `sources.check_declarations(&root, root_sha256)?` to authenticate the separ
 
 The root and all selected directories together must fit 128 files and 1 MiB of UTF-8 text. Paths use the evaluator's relative path syntax and a 512-byte limit. Checks reject symlinks in the selected trees. Unlike Nix, a selected `dir` bounds the entire input view, even if a parent file has the same archive pin. The executable `BuildPlan` constructors for locked flakes still require self-contained sources.
 
-### Plan a package from verified inputs
+### Evaluate a package's derivation closure
 
 ```rust
-let plan = sources.plan_package(&root, root_sha256, "x86_64-linux", "default")?;
+let closure = fetched.closure(&root_nar, root_nar_hash, "x86_64-linux", "default")?;
+let json = closure.to_json().to_string(); // the document BuildGraph::from_json takes
 ```
 
-An input declared with `flake = false` supplies files without evaluating its `flake.nix`. For example, `builtins.readFile (inputs.data.outPath + "/version")` reads the exact text and `import (inputs.data + "/module.nix")` evaluates a module inside that verified tree. Append a single canonical suffix starting with `/`. The path cannot be passed to a builder or converted to plain text. Other source metadata is unavailable.
+`closure` evaluates `packages.<system>.<name>` of the root flake, falling back to `legacyPackages.<system>.<name>` like `nix build`. `root_nar` is the root flake directory as an uncompressed NAR and `root_nar_hash` an independently trusted SHA-256 SRI of it. A `flake.lock` in the root must equal the fetched lock. The evaluator reads each input from its verified NAR (up to 256 MiB, enough for nixpkgs) and calls each flake the way Nix does, with `self`, `inputs`, `follows` edges and source metadata from the lock (`outPath`, `narHash`, `rev`, `shortRev`, `lastModified`, `lastModifiedDate`). Both `nixpkgs.legacyPackages.${system}` and `import nixpkgs { inherit system; }` work.
 
-Planning includes the declaration check. No separate call is needed. If the root and library each provide a `name.nix`, a function imported from the library reads its own file even when called by the root. A missing file cannot fall back to the root or the host.
+The result lists every derivation in the closure with its `.drv` path, output paths and version 4 JSON, plus every source store path. It matches `nix derivation show --recursive` from Nix 2.36. Unsupported built-ins and features fail closed. Errors name the file, line and column of the binding being evaluated. The closure is an untrusted description: it grants no permission to run its builders. Evaluation makes no network requests and runs no builders.
 
-The returned `mise_pkg_nix_eval::PackagePlan` contains untrusted name, system, builder and argument values. It authorizes no execution. The planner makes no network requests and runs no builders.
+An input declared with `flake = false` supplies files without evaluating its `flake.nix`. For example, `builtins.readFile "${inputs.data}/version"` reads the exact text and `import (inputs.data + "/module.nix")` evaluates a module inside that verified tree. Only strings derived from the evaluator's own `outPath` grant access; a matching plain string does not.
 
 ## Build a self-contained locked flake on Linux or macOS
 

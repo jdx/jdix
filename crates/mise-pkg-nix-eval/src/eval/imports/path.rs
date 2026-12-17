@@ -1,5 +1,4 @@
 use super::{Eval, Head, Id};
-use crate::bundle::ROOT_TREE;
 use crate::eval::StringBuffer;
 use crate::{Error, Result};
 use std::io::ErrorKind;
@@ -40,21 +39,10 @@ impl<'a> Eval<'a> {
         let literal = literal.ok_or_else(|| Error::Missing("path".into()))?;
         self.charge(512 + literal.target_len())?;
         let (tree, path) = literal.target();
-        if tree != ROOT_TREE {
-            return Err(Error::InvalidSourcePath);
-        }
-
-        let source = self.archive_source().ok_or(Error::InvalidSourcePath)?;
+        let (source, root) = self.archive(tree)?;
         // The root has no relative basename. Nix uses the last component
         // of the logical source path, including its hash.
-        let basename = if path.is_empty() {
-            self.imports
-                .as_ref()
-                .and_then(|i| i.archive_root())
-                .ok_or(Error::InvalidSourcePath)?
-        } else {
-            &path
-        };
+        let basename = if path.is_empty() { root } else { &path };
         let name = name
             .as_deref()
             .unwrap_or_else(|| basename.rsplit('/').next().unwrap());

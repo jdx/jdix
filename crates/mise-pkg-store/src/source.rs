@@ -13,7 +13,7 @@
 mod large;
 mod tarball;
 pub use large::LargeSource;
-pub use tarball::{TarballLimits, TarballNar, nar_from_tarball};
+pub use tarball::{TarballLimits, TarballNar, nar_from_files, nar_from_tarball};
 
 use crate::nar::{self, Root, Sink, invalid};
 use base64::prelude::*;
@@ -133,6 +133,12 @@ impl<'a> VerifiedSource<'a> {
             .iter()
             .map(|(path, entry)| (path.as_ref(), &entry.entry))
     }
+}
+
+/// The SHA-256 SRI of an uncompressed NAR, as a lock's `narHash` records
+/// it. This only hashes bytes. Verify the archive before trusting it.
+pub fn nar_hash(nar: &[u8]) -> String {
+    format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(nar)))
 }
 
 fn validate_path(path: &str) -> io::Result<()> {

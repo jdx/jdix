@@ -4,6 +4,8 @@ mod fixture;
 use fixture::{LINK_PIN, PIN, archive, linked_flake};
 use mise_pkg_nix_build::{BuildError, FlakeSources};
 use mise_pkg_nix_eval::locked_inputs::reconcile;
+use mise_pkg_nix_eval::verified::{FlakeClosure, flake_closure};
+use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -31,6 +33,36 @@ fn inputs(nar: &[u8]) -> BTreeMap<String, &[u8]> {
 
 fn digest(lock: &str) -> [u8; 32] {
     Sha256::digest(lock).into()
+}
+
+/// Evaluate a package as `FetchedSources::closure` does: the root files
+/// with the lock as their `flake.lock`, and one archive per lock label.
+fn closure(
+    lock: &str,
+    root: &BTreeMap<String, String>,
+    archives: &BTreeMap<String, &[u8]>,
+    package: &str,
+) -> Result<FlakeClosure, mise_pkg_nix_eval::Error> {
+    let mut files: Vec<(&str, &[u8], bool)> = root
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_bytes(), false))
+        .collect();
+    files.push(("flake.lock", lock.as_bytes(), false));
+    let nar = nar_from_files(files).unwrap();
+    let root = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let hashes: BTreeMap<&String, String> =
+        archives.iter().map(|(k, v)| (k, nar_hash(v))).collect();
+    let sources: BTreeMap<String, LargeSource<'_>> = archives
+        .iter()
+        .map(|(k, v)| (k.clone(), LargeSource::verify(v, &hashes[k]).unwrap()))
+        .collect();
+    let inputs = sources.iter().map(|(k, v)| (k.clone(), v)).collect();
+    flake_closure(lock, &root, &inputs, "x86_64-linux", package)
+}
+
+/// The package derivation's version 4 JSON.
+fn package(closure: &FlakeClosure) -> &Value {
+    &closure.derivations[&closure.drv_path].json
 }
 
 #[test]

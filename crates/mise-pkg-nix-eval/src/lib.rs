@@ -203,6 +203,26 @@ pub enum Error {
     AssertionFailed,
     Recursion,
     Limit,
+    /// A `builtins` attribute this evaluator does not implement, by name.
+    UnsupportedBuiltin(String),
+    /// An error raised while evaluating the binding defined at a source
+    /// position. `file` is the module's logical store path.
+    At {
+        file: String,
+        line: u32,
+        column: u32,
+        error: Box<Error>,
+    },
+}
+
+impl Error {
+    /// The underlying error, without any source position.
+    pub fn root(&self) -> &Error {
+        match self {
+            Self::At { error, .. } => error.root(),
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -236,6 +256,16 @@ impl fmt::Display for Error {
             Self::AssertionFailed => f.write_str("assertion failed"),
             Self::Recursion => f.write_str("infinite recursion"),
             Self::Limit => f.write_str("Nix expression exceeds evaluator limits"),
+            Self::UnsupportedBuiltin(name) => write!(f, "unsupported Nix built-in builtins.{name}"),
+            Self::At {
+                file,
+                line,
+                column,
+                error,
+            } => write!(
+                f,
+                "{error}\n  while evaluating the binding at {file}:{line}:{column}"
+            ),
         }
     }
 }
@@ -244,6 +274,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Inputs(error) => Some(error.as_ref()),
+            Self::At { error, .. } => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -303,14 +334,16 @@ impl CompatibilityTarget {
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"`.
-    /// `import` accepts archive paths and flake input sets whose `outPath`
-    /// is the verified archive root (`./.` or its interpolation `"${./.}"`).
-    /// Sets with custom `__toString` hooks are unsupported. Plain strings and
-    /// reconstructed contexts cannot authorize imports.
-    /// `builtins.readFile`, `builtins.readDir` and `builtins.pathExists` require
-    /// archive paths, except that `pathExists` returns false for a plain absolute
-    /// string outside the store, as pure evaluation does, without checking
-    /// the host. Strings for the store, its parents or the archive fail.
+    /// `import`, `builtins.readFile`, `builtins.readDir` and
+    /// `builtins.pathExists` accept archive paths. They also accept a string,
+    /// or a set's `outPath`, made from the verified root's interpolation
+    /// `"${./.}"` and an optional canonical suffix, such as
+    /// `import nixpkgs { … }` or `"${./.}/sub"`. Sets with custom
+    /// `__toString` hooks are unsupported. Plain strings, reconstructed
+    /// contexts and copies of subpaths grant no access, except that
+    /// `pathExists` returns false for a plain absolute string outside the
+    /// store, as pure evaluation does, without checking the host. Other
+    /// strings for the store, its parents or the archive fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// Static absolute path literals can occur in unused expressions. Forcing

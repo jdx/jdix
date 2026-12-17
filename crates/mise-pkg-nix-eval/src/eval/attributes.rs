@@ -104,7 +104,7 @@ impl<'a> Eval<'a> {
                 }
                 "getEnv" if self.target == Some(CompatibilityTarget::Nix2_36) => Primitive::GetEnv,
                 #[cfg(feature = "verified-sources")]
-                "storeDir" if self.archive_source().is_some() => {
+                "storeDir" if self.archive_mode() => {
                     return Ok(Some(Head::String("/nix/store".into())));
                 }
                 "nixVersion" if self.target == Some(CompatibilityTarget::Nix2_36) => {
@@ -171,37 +171,33 @@ impl<'a> Eval<'a> {
                 "listToAttrs" => Primitive::ListToAttrs,
                 "tryEval" => Primitive::TryEval,
                 #[cfg(feature = "verified-sources")]
-                "placeholder" if self.archive_source().is_some() => Primitive::Placeholder,
+                "placeholder" if self.archive_mode() => Primitive::Placeholder,
                 #[cfg(feature = "verified-sources")]
-                "path" if self.archive_source().is_some() => Primitive::Path,
+                "path" if self.archive_mode() => Primitive::Path,
                 #[cfg(feature = "verified-sources")]
-                "pathExists" if self.archive_source().is_some() => Primitive::PathExists,
+                "pathExists" if self.archive_mode() => Primitive::PathExists,
                 #[cfg(feature = "verified-sources")]
-                "warn" if self.archive_source().is_some() => Primitive::Warn(None),
+                "warn" if self.archive_mode() => Primitive::Warn(None),
                 #[cfg(feature = "verified-sources")]
-                "toFile" if self.archive_source().is_some() => Primitive::ToFile(None),
+                "toFile" if self.archive_mode() => Primitive::ToFile(None),
                 #[cfg(feature = "verified-sources")]
-                "getContext" if self.archive_source().is_some() => Primitive::GetContext,
+                "getContext" if self.archive_mode() => Primitive::GetContext,
                 #[cfg(feature = "verified-sources")]
-                "hasContext" if self.archive_source().is_some() => Primitive::HasContext,
+                "hasContext" if self.archive_mode() => Primitive::HasContext,
                 #[cfg(feature = "verified-sources")]
-                "appendContext" if self.archive_source().is_some() => {
-                    Primitive::AppendContext(None)
-                }
+                "appendContext" if self.archive_mode() => Primitive::AppendContext(None),
                 #[cfg(feature = "verified-sources")]
-                "unsafeDiscardStringContext" if self.archive_source().is_some() => {
+                "unsafeDiscardStringContext" if self.archive_mode() => {
                     Primitive::DiscardStringContext
                 }
                 #[cfg(feature = "verified-sources")]
-                "unsafeGetAttrPos" if self.archive_source().is_some() => {
-                    Primitive::UnsafeGetAttrPos(None)
-                }
+                "unsafeGetAttrPos" if self.archive_mode() => Primitive::UnsafeGetAttrPos(None),
                 #[cfg(feature = "verified-sources")]
-                "readDir" if self.archive_source().is_some() => Primitive::ReadDir,
+                "readDir" if self.archive_mode() => Primitive::ReadDir,
                 "readFile" if self.imports.is_some() => Primitive::ReadFile,
                 "import" if self.imports.is_some() => Primitive::Import,
                 "derivation" if self.derivations => Primitive::Derivation,
-                _ => return Err(Error::Unsupported("built-in")),
+                _ => return Err(Error::UnsupportedBuiltin(name.into())),
             }))),
             Head::Recipe(_) => Err(Error::Unsupported("derivation attribute selection")),
             Head::Set(fields) => self

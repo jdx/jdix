@@ -1,0 +1,109 @@
+{
+  "/nix/store/bxiv0i0kz2qglydh2p68kbysx84782g2-structured.drv": {
+    "args": [
+      "-c",
+      "true"
+    ],
+    "builder": "/bin/sh",
+    "env": {
+      "doc": "/nix/store/315wf92z40xcz0ypncss1q3f151v6jjw-structured-doc",
+      "out": "/nix/store/hlzz7gsg3vzh58g2d6kf2nx7h80ajggv-structured"
+    },
+    "inputs": {
+      "drvs": {
+        "r3f9l9f32qpzwmdgizjpbwn3ff2n6ny7-hello.drv": {
+          "dynamicOutputs": {},
+          "outputs": [
+            "out"
+          ]
+        },
+        "ry2a1jhbsw403wa7qzs0p8mk1zd60b52-fetched.txt.drv": {
+          "dynamicOutputs": {},
+          "outputs": [
+            "out"
+          ]
+        }
+      },
+      "srcs": []
+    },
+    "name": "structured",
+    "outputs": {
+      "doc": {
+        "path": "315wf92z40xcz0ypncss1q3f151v6jjw-structured-doc"
+      },
+      "out": {
+        "path": "hlzz7gsg3vzh58g2d6kf2nx7h80ajggv-structured"
+      }
+    },
+    "structuredAttrs": {
+      "builder": "/bin/sh",
+      "deps": [
+        "/nix/store/fvchbymk0m4jvldpb9m5hy0bjy2lf30k-hello",
+        "/nix/store/2qn45bdlmw5qpzxjng0mbjqld7x9na0f-fetched.txt"
+      ],
+      "flags": {
+        "level": 2,
+        "strip": true
+      },
+      "name": "structured",
+      "outputs": [
+        "out",
+        "doc"
+      ],
+      "system": "x86_64-linux"
+    },
+    "system": "x86_64-linux",
+    "version": 4
+  },
+  "/nix/store/r3f9l9f32qpzwmdgizjpbwn3ff2n6ny7-hello.drv": {
+    "args": [
+      "-c",
+      "echo hello > $out"
+    ],
+    "builder": "/bin/sh",
+    "env": {
+      "builder": "/bin/sh",
+      "name": "hello",
+      "out": "/nix/store/fvchbymk0m4jvldpb9m5hy0bjy2lf30k-hello",
+      "system": "x86_64-linux"
+    },
+    "inputs": {
+      "drvs": {},
+      "srcs": []
+    },
+    "name": "hello",
+    "outputs": {
+      "out": {
+        "path": "fvchbymk0m4jvldpb9m5hy0bjy2lf30k-hello"
+      }
+    },
+    "system": "x86_64-linux",
+    "version": 4
+  },
+  "/nix/store/ry2a1jhbsw403wa7qzs0p8mk1zd60b52-fetched.txt.drv": {
+    "args": [],
+    "builder": "builtin:fetchurl",
+    "env": {
+      "builder": "builtin:fetchurl",
+      "name": "fetched.txt",
+      "out": "/nix/store/2qn45bdlmw5qpzxjng0mbjqld7x9na0f-fetched.txt",
+      "outputHash": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+      "outputHashMode": "flat",
+      "system": "x86_64-linux",
+      "url": "https://example.invalid/fetched.txt"
+    },
+    "inputs": {
+      "drvs": {},
+      "srcs": []
+    },
+    "name": "fetched.txt",
+    "outputs": {
+      "out": {
+        "hash": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+        "method": "flat"
+      }
+    },
+    "system": "x86_64-linux",
+    "version": 4
+  }
+}

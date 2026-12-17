@@ -60,11 +60,11 @@ fn interpolation_still_requires_strings_and_never_reads_from_the_host() {
     assert!(matches!(evaluate(r#""${42}""#), Err(Error::Type(_))));
     assert!(matches!(
         evaluate(r#""${{ outPath = "text"; }}""#),
-        Err(Error::Unsupported(_))
+        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
     ));
     assert!(matches!(
         evaluate(r#"toString { outPath = builtins.readFile "file"; }"#),
-        Err(Error::Unsupported(_))
+        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
     ));
 }
 
@@ -110,7 +110,10 @@ fn plan_explicitly_converted_arguments_without_coercing_derivations() {
     };
     assert_eq!(plan(source).unwrap().args, ["42", "1", "", "1 2"]);
     let unsupported = source.replace("42 true", "(builtins.derivation {}) true");
-    assert!(matches!(plan(&unsupported), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        plan(&unsupported),
+        Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
+    ));
 }
 
 #[test]

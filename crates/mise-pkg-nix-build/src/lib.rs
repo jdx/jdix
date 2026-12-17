@@ -21,9 +21,10 @@
 //! [BuildPlan::from_json] relies on caller-provided isolation.
 //!
 //! [check_sandbox] reports whether the host sandbox works and why not.
-//! [FlakeSources::plan_package] inspects a package from pinned input archives
-//! offline. Its result cannot be passed to a [BuildPlan]. [FetchedSources]
-//! downloads those archives through a caller-supplied transport.
+//! [FetchedSources] downloads pinned flake inputs through a caller-supplied
+//! transport, and [FetchedSources::closure] evaluates a package from them
+//! offline into the complete derivation closure that [BuildGraph] schedules.
+//! [FlakeSources] checks the declarations of smaller input sets.
 //! Only execute trusted code. The caller owns resource limits. Keep input
 //! objects immutable and live for the lifetime of the output.
 //!

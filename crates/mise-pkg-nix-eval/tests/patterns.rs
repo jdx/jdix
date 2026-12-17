@@ -182,7 +182,10 @@ fn aliases_are_lexical_and_do_not_enable_new_builtins() {
         r#"builtins.getAttr "readFile" builtins"#,
         "builtins ? readFile",
     ] {
-        assert!(matches!(evaluate(expr), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            evaluate(expr),
+            Err(Error::Unsupported(_) | Error::UnsupportedBuiltin(_))
+        ));
     }
 }
 

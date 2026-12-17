@@ -22,6 +22,8 @@ pub use declarations::reconcile;
 pub use fetch::{FetchPin, Location, fetch_pins};
 pub use source::{Forge, Source};
 pub(crate) use trees::Prepared;
+#[cfg(feature = "verified-sources")]
+pub(crate) use trees::check_archives;
 pub use trees::{FlakeInput, reconcile_all};
 
 /// Labels are local to this lock. Two edges to one label share a single node.

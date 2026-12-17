@@ -1,0 +1,96 @@
+{
+  "/nix/store/fvpznrcgiiwhs1rs3chr4fr2cl3mq0dn-greet.drv": {
+    "args": [
+      "-c",
+      "/nix/store/fvchbymk0m4jvldpb9m5hy0bjy2lf30k-hello > $out"
+    ],
+    "builder": "/bin/sh",
+    "env": {
+      "builder": "/bin/sh",
+      "data": "/nix/store/srin73ikx2lqnmhc6qj87bg91z6fsc4l-data",
+      "name": "greet",
+      "out": "/nix/store/7vwqqlhx23zhg47v2ia60x9w13wwdq4c-greet",
+      "setup": "/nix/store/w5hvhx103xz0za1pid5d29g5fvjwvvi3-setup",
+      "system": "x86_64-linux"
+    },
+    "inputs": {
+      "drvs": {
+        "g6xr4ymb8pf0cwa7n5iqfq52vwqflla2-setup.drv": {
+          "dynamicOutputs": {},
+          "outputs": [
+            "out"
+          ]
+        },
+        "r3f9l9f32qpzwmdgizjpbwn3ff2n6ny7-hello.drv": {
+          "dynamicOutputs": {},
+          "outputs": [
+            "out"
+          ]
+        }
+      },
+      "srcs": [
+        "srin73ikx2lqnmhc6qj87bg91z6fsc4l-data"
+      ]
+    },
+    "name": "greet",
+    "outputs": {
+      "out": {
+        "path": "7vwqqlhx23zhg47v2ia60x9w13wwdq4c-greet"
+      }
+    },
+    "system": "x86_64-linux",
+    "version": 4
+  },
+  "/nix/store/g6xr4ymb8pf0cwa7n5iqfq52vwqflla2-setup.drv": {
+    "args": [
+      "-c",
+      "cp /nix/store/r57bqgzndlsbcn84d6nyjw98f7zsrpv2-setup.sh $out"
+    ],
+    "builder": "/bin/sh",
+    "env": {
+      "builder": "/bin/sh",
+      "name": "setup",
+      "out": "/nix/store/w5hvhx103xz0za1pid5d29g5fvjwvvi3-setup",
+      "system": "x86_64-linux"
+    },
+    "inputs": {
+      "drvs": {},
+      "srcs": [
+        "r57bqgzndlsbcn84d6nyjw98f7zsrpv2-setup.sh"
+      ]
+    },
+    "name": "setup",
+    "outputs": {
+      "out": {
+        "path": "w5hvhx103xz0za1pid5d29g5fvjwvvi3-setup"
+      }
+    },
+    "system": "x86_64-linux",
+    "version": 4
+  },
+  "/nix/store/r3f9l9f32qpzwmdgizjpbwn3ff2n6ny7-hello.drv": {
+    "args": [
+      "-c",
+      "echo hello > $out"
+    ],
+    "builder": "/bin/sh",
+    "env": {
+      "builder": "/bin/sh",
+      "name": "hello",
+      "out": "/nix/store/fvchbymk0m4jvldpb9m5hy0bjy2lf30k-hello",
+      "system": "x86_64-linux"
+    },
+    "inputs": {
+      "drvs": {},
+      "srcs": []
+    },
+    "name": "hello",
+    "outputs": {
+      "out": {
+        "path": "fvchbymk0m4jvldpb9m5hy0bjy2lf30k-hello"
+      }
+    },
+    "system": "x86_64-linux",
+    "version": 4
+  }
+}

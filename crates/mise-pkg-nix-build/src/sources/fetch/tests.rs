@@ -298,3 +298,76 @@ fn fails_closed_before_or_during_transfer() {
         .unwrap();
     assert!(err.to_string().contains("budget"), "{err}");
 }
+
+fn flake_tarball(flake: &[u8]) -> Vec<u8> {
+    use tar::EntryType::*;
+    let top = format!("lib-{REV}");
+    let mut tar = tar::Builder::new(Vec::new());
+    entry(&mut tar, &format!("{top}/"), Directory, 0o775, b"", "");
+    entry(
+        &mut tar,
+        &format!("{top}/flake.nix"),
+        Regular,
+        0o664,
+        flake,
+        "",
+    );
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&tar.into_inner().unwrap()).unwrap();
+    gz.finish().unwrap()
+}
+
+#[test]
+fn evaluates_the_closure_of_a_package_from_fetched_inputs() {
+    use mise_pkg_store::source::{nar_from_files, nar_hash};
+    let library: &[u8] = br#"{
+      outputs = { self }: {
+        lib.mk = name: derivation {
+          inherit name;
+          system = "x86_64-linux";
+          builder = "/bin/sh";
+          args = [ "-c" "echo ${self.shortRev} > $out" ];
+        };
+      };
+    }"#;
+    let nar = nar_from_files([("flake.nix", library, false)]).unwrap();
+    let lock = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"lib": "lib"}},
+        "lib": github(&nar_hash(&nar), json!({})),
+    }})
+    .to_string();
+    let archive = flake_tarball(library);
+    let fetched = FetchedSources::fetch(&lock, digest(&lock), |_| Ok(archive.as_slice())).unwrap();
+    assert_eq!(fetched.lock(), lock);
+
+    let flake = br#"{
+      inputs.lib.url = "github:demo/lib";
+      outputs = { self, lib }: {
+        packages.x86_64-linux.default = lib.lib.mk "demo";
+      };
+    }"#;
+    let root = nar_from_files([
+        ("flake.lock", lock.as_bytes(), false),
+        ("flake.nix", flake.as_slice(), false),
+    ])
+    .unwrap();
+    let closure = fetched
+        .closure(&root, &nar_hash(&root), "x86_64-linux", "default")
+        .unwrap();
+    assert_eq!(closure.attribute, "packages.x86_64-linux.default");
+    assert_eq!(closure.derivations.len(), 1);
+    let drv = &closure.derivations[&closure.drv_path].json;
+    assert_eq!(drv["args"], json!(["-c", "echo 0123456 > $out"]));
+    let name = closure.drv_path.strip_prefix("/nix/store/").unwrap();
+    assert_eq!(closure.to_json()["derivations"][name], *drv);
+
+    let wrong = sri(b"other");
+    let err = fetched
+        .closure(&root, &wrong, "x86_64-linux", "default")
+        .unwrap_err();
+    assert!(err.to_string().contains("root source"), "{err}");
+    let err = fetched
+        .closure(&root, &nar_hash(&root), "x86_64-linux", "missing")
+        .unwrap_err();
+    assert!(err.to_string().contains("legacyPackages"), "{err}");
+}

@@ -37,6 +37,15 @@
         script = pkgs.writeShellScriptBin "hello-parity-script" ''
           echo "hello from ${self.packages.${system}.default.pname}"
         '';
+
+        # The other common idiom: import the input as a nixpkgs function.
+        imported =
+          let
+            imported = import nixpkgs { inherit system; };
+          in
+          imported.writeShellScriptBin "hello-parity-imported" ''
+            exec ${imported.hello}/bin/hello
+          '';
       };
     };
 }
