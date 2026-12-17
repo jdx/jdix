@@ -572,3 +572,46 @@ fn warm_install_checks_every_name_in_a_closure() {
     fs::copy(&installed[1].path, store.join(&ALIAS[PREFIX.len()..])).unwrap();
     assert!(install().is_err());
 }
+
+#[test]
+fn opt_in_tolerates_a_reserved_stage_but_planning_waits_for_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    create_private(&store).unwrap();
+    let stage = store.join(format!("{STAGE_PREFIX}{}", "a".repeat(32)));
+    fs::create_dir(&stage).unwrap();
+    let registry = Registry::initialize(&store).unwrap();
+    assert!(stage.is_dir());
+    assert!(registry.plan(&inventory(&[]), 1, 0).is_err());
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    assert!(!stage.exists());
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    assert!(registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate());
+}
+
+#[test]
+fn bootstrap_retry_preserves_committed_records_and_rejects_redirection() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let object = fixture().install(&store).unwrap().remove(0).object;
+    let directory = store.join(".mise-pkg-roots-v1");
+    // Simulate an interrupted bootstrap between mkdir and directory sync.
+    create_private(&directory).unwrap();
+    Registry::initialize(&store).unwrap().pin(&object).unwrap();
+    let reopened = Registry::initialize(&store).unwrap();
+    let entries = [Entry {
+        object: &object,
+        unreferenced_since: None,
+    }];
+    assert_eq!(
+        reopened.plan(&inventory(&entries), 1, 0).unwrap().objects[0].reasons,
+        BTreeSet::from([reason(&object, RootKind::Pin)])
+    );
+    let outside = temp.path().join("outside");
+    fs::rename(&directory, &outside).unwrap();
+    symlink(outside, directory).unwrap();
+    assert!(Registry::initialize(&store).is_err());
+}

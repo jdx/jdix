@@ -136,9 +136,11 @@ impl Lease<'_> {
 }
 
 impl Registry {
-    /// Explicitly bootstrap the registry, once. Existing installations must
-    /// still be supplied as external roots until reconciled. Use [Self::open]
-    /// on restart so a missing registry never looks like an empty one.
+    /// Explicitly bootstrap the registry. Retry interrupted initialization
+    /// without replacing existing records. Reserved staging directories are
+    /// left for installer recovery and prevent a plan until then.
+    /// Supply existing installations as external roots until reconciled.
+    /// Use [Self::open] on restart so a missing registry never looks empty.
     /// Returns WouldBlock if another operation is using the store. Refuses
     /// unknown entries and ambiguous cache keys before enabling the registry.
     pub fn initialize(store: &Path) -> io::Result<Self> {
@@ -147,6 +149,7 @@ impl Registry {
         // A legacy store can contain two independent names with the same
         // cache key. Do not activate rules that would disable warm reuse.
         let mut keys = BTreeSet::new();
+        let mut initialized = false;
         for entry in fs::read_dir(&store)? {
             let entry = entry?;
             let kind = entry.file_type()?;
@@ -154,6 +157,14 @@ impl Registry {
                 return Err(invalid(Error::Incomplete));
             }
             let name = entry.file_name();
+            if name == DIRECTORY {
+                store::open_private(&entry.path())?;
+                initialized = true;
+                continue;
+            }
+            if kind.is_dir() && store::is_stage_name(&name) {
+                continue;
+            }
             let name = name.to_str().ok_or_else(|| invalid(Error::Incomplete))?;
             let path = format!("{}{name}", metadata::PREFIX);
             let key = metadata::path_hash(&path).ok_or_else(|| invalid(Error::Incomplete))?;
@@ -161,9 +172,11 @@ impl Registry {
                 return Err(invalid(Error::Ambiguous(path)));
             }
         }
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(store.join(DIRECTORY))?;
+        if !initialized {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(store.join(DIRECTORY))?;
+        }
         sync_directory(&dir.0)?;
         Ok(Self { store })
     }

@@ -255,19 +255,19 @@ impl Drop for StoreLock {
     }
 }
 
+pub(crate) fn is_stage_name(name: &std::ffi::OsStr) -> bool {
+    (34 - nar::FILE_SUFFIX_LEN..=244).contains(&name.len())
+        && name
+            .as_encoded_bytes()
+            .strip_prefix(STAGE_PREFIX.as_bytes())
+            .is_some_and(|random| random.iter().all(u8::is_ascii_alphanumeric))
+}
+
 fn private_dir(path: &Path) -> io::Result<StoreLock> {
     let activity = StoreLock::shared(create_private(path)?)?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some(random) = name
-            .as_encoded_bytes()
-            .strip_prefix(STAGE_PREFIX.as_bytes())
-        else {
-            continue;
-        };
-        if (34 - nar::FILE_SUFFIX_LEN..=244).contains(&name.len())
-            && random.iter().all(u8::is_ascii_alphanumeric)
+        if is_stage_name(&entry.file_name())
             && let Some(_lock) = try_lock_stage(&entry.path())?
         {
             let stage = entry.path();
