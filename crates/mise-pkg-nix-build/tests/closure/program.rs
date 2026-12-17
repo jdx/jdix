@@ -14,7 +14,7 @@ fn cached_program_replays_signed_metadata_and_verifies_each_object() {
     );
     fallback.add(SRC, Node::File(b"actual".to_vec(), false), &[]);
     let keys = [&primary.client(), &fallback.client()];
-    let exe = Path::new("hello");
+    let exe = Some(Path::new("hello"));
     let (_, receipt) = CachedProgram::stage_recorded(OUT, exe, &dirs.store, &keys, |index, key| {
         [&primary, &fallback][index].fetch(key)
     })
@@ -54,7 +54,7 @@ fn cached_program_rejects_out_of_root_paths_before_fetch() {
     for path in ["", ".", "../hello", "/bin/sh"] {
         let result = CachedProgram::stage_recorded::<io::Empty>(
             OUT,
-            Path::new(path),
+            Some(Path::new(path)),
             &dirs.store,
             &[&client],
             |_, _| panic!("invalid executable reached the cache"),
@@ -113,7 +113,7 @@ exit 37
         &[BUSYBOX, SRC],
     );
     let client = cache.client();
-    let exe = Path::new("hello");
+    let exe = Some(Path::new("hello"));
     let (program, receipt) =
         CachedProgram::stage_recorded(OUT, exe, &dirs.store, &[&client], |_, key| cache.fetch(key))
             .unwrap()
@@ -127,4 +127,18 @@ exit 37
         fs::read(dirs.store.join(base(STDENV)).join("file")).unwrap(),
         b"dependency\n"
     );
+
+    cache.add(
+        BOOT,
+        Node::File(format!("#!{BUSYBOX}/bin/sh\nexit 41\n").into_bytes(), true),
+        &[BUSYBOX],
+    );
+    let (direct, _) =
+        CachedProgram::stage_recorded(BOOT, None, &dirs.store, &[&client], |_, key| {
+            cache.fetch(key)
+        })
+        .unwrap()
+        .unwrap();
+    let args: &[&str] = &[];
+    assert_eq!(direct.status_trusted(args).unwrap().code(), Some(41));
 }

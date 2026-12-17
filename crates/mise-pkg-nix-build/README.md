@@ -357,7 +357,7 @@ Replay checks the selected `.drv`, verifies cache signatures and rehashes instal
 Use `CachedProgram` for an explicit Bubblewrap invocation with the runtime closure at its original `/nix/store` paths. This preserves ELF interpreters, loader paths and links when a package requires those paths. Stage the independently selected output and relative executable with the ordered signing clients and a transport that routes each request to the corresponding cache.
 
 ```rust
-let executable = Path::new("bin/hello");
+let executable = Some(Path::new("bin/hello"));
 if let Some((program, receipt)) = CachedProgram::stage_recorded(
     root, executable, &store, &[&client], |_, key| cache_get(key),
 )? {
@@ -369,6 +369,8 @@ if let Some((program, receipt)) = CachedProgram::stage_recorded(
     assert!(replayed.status_trusted(&["world"])?.success());
 }
 ```
+
+For an evaluated flake app, pass `AppProgram::store_path()` and `AppProgram::relative_executable()`. An app can name the output file itself.
 
 The program gets inherited standard streams, a fresh 64 MiB scratch directory, and only its signed runtime objects mounted read-only. Bubblewrap clears the environment and isolates networking. Package and development commands close inherited descriptors above standard streams at launch. This requires Linux 5.11 or later with `close_range` permitted by the host or container policy. Keep the private verbatim store immutable through execution. Pass only trusted programs and safe streams, and impose execution limits in the caller. The receipt uses the same ordered signing clients for offline replay. Keep it private and bound its serialized size as for `SubstitutionReceipt`.
 

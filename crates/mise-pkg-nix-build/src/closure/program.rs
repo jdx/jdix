@@ -36,6 +36,7 @@ struct Narinfo {
 impl CachedProgram {
     /// Authenticate and stage a complete runtime closure at its original
     /// store paths. `executable` is relative to the selected store object.
+    /// Pass `None` when the object itself is the executable file.
     /// The transport receives the position of the independently trusted
     /// client and the relative key. Only a definite root miss on every
     /// cache returns `Ok(None)`.
@@ -46,7 +47,7 @@ impl CachedProgram {
     /// no package code.
     pub fn stage_recorded<R: Read>(
         root: &str,
-        executable: &Path,
+        executable: Option<&Path>,
         store: &Path,
         clients: &[&Client],
         fetch: impl FnMut(usize, &str) -> io::Result<R>,
@@ -124,7 +125,7 @@ impl CachedProgramReceipt {
     pub fn replay(
         &self,
         root: &str,
-        executable: &Path,
+        executable: Option<&Path>,
         store: &Path,
         clients: &[&Client],
     ) -> Result<CachedProgram, BuildError> {
@@ -170,8 +171,12 @@ impl CachedProgramReceipt {
     }
 }
 
-fn executable_path(root: &str, executable: &Path) -> Result<PathBuf, BuildError> {
+fn executable_path(root: &str, executable: Option<&Path>) -> Result<PathBuf, BuildError> {
     store_name(root)?;
+    let root = Path::new(root);
+    let Some(executable) = executable else {
+        return Ok(root.to_owned());
+    };
     if executable.as_os_str().is_empty()
         || !executable
             .components()
@@ -181,5 +186,5 @@ fn executable_path(root: &str, executable: &Path) -> Result<PathBuf, BuildError>
             "expected an executable path relative to the selected object".into(),
         ));
     }
-    Ok(Path::new(root).join(executable))
+    Ok(root.join(executable))
 }
