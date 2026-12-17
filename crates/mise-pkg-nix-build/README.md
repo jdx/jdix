@@ -67,24 +67,30 @@ On Linux, call `BuildPlan::from_runtime(&plan, &store, &staged)` with a `mise_pk
 
 ## Check the sandbox
 
-Every isolated build first starts Bubblewrap with the same namespaces and mounts and a program that does not exist in the sandbox, and remembers a success for the rest of the process. Bubblewrap only tries to run the program once the whole sandbox is set up, so its `execvp` failure shows the setup works without depending on any host program. This happens before the build directory is reserved. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: Docker, another container runtime, AppArmor's restriction on unprivileged user namespaces, or user namespaces disabled by a sysctl. A builder that fails is still reported as `BuildError::Failed`.
+Every isolated build first runs the host's `true` in a Bubblewrap sandbox with the isolation every build uses (namespaces, `/dev`, `/proc` and a read-only root), plus read-only `/usr`, `/bin`, `/lib` and `/lib64`, and remembers a success for the rest of the process. This happens before the build directory is reserved. If that run fails, a second run requests only the isolation every build uses. Only a Bubblewrap setup failure in that second run refuses the build, so a host that blocks just the system directory binds can still build. If the check fails, the build returns `BuildError::Sandbox` with Bubblewrap's own message and a hint for the likely cause: user namespaces disabled by a sysctl, Docker, another container runtime, or AppArmor's restriction on unprivileged user namespaces. Hints come from marker files and sysctls, not from the control that actually denied the setup, so every hint recommends the binary cache first. The Docker hint names the options that relax its profiles only as a trade-off. A builder that fails is still reported as `BuildError::Failed`.
 
-Call `check_sandbox()` ahead of time to choose between building and installing from a binary cache:
+Call `check_sandbox()` ahead of time to skip builds on a host that can't run them. An error means no build can run here, so go straight to a binary cache. It returns `SandboxCheck::Verified` when the probe ran inside the sandbox. It returns `SandboxCheck::Unverified` when the check was inconclusive: it found no Bubblewrap setup failure but never saw the probe run. That happens when the host has no `/usr/bin/true` or `/bin/true`, it couldn't execute with only the system directories mounted, those binds were refused, the probe was killed, or it couldn't be started because of a temporary resource limit (for example, running out of file descriptors or memory). Any other failure to launch Bubblewrap, such as a missing, non-executable or corrupt binary, is an error. An unverified result is not evidence that the sandbox works.
+
+Both success results describe the host, not a particular build. The check never mounts a build's staged inputs or private build directory, so a build can still fail with `BuildError::Failed` if the host denies one of those binds. Treat a failed build as a possible reason to use the cache too:
 
 ```rust
-if let Err(error) = mise_pkg_nix_build::check_sandbox() {
+use mise_pkg_nix_build::check_sandbox;
+
+if let Err(error) = check_sandbox() {
     eprintln!("{error}");
     // Install a cached output instead of building it.
+} else {
+    // Build, and fall back to the cache if the build fails.
 }
 ```
 
-Docker's default seccomp and AppArmor profiles, along with its masked `/proc` paths, block the sandbox. A container needs all three of these options:
+Docker's default seccomp and AppArmor profiles, along with its masked `/proc` paths, block the sandbox. If you accept weaker isolation between the container and its host, and user namespaces aren't disabled on the host, a container needs all three of these options:
 
 ```sh
 docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined …
 ```
 
-`--privileged` also works. Each option weakens the container's isolation from its host. To check a host by hand:
+`--privileged` also works. Each option weakens the container's isolation from its host. To check a host by hand (an unverified check fails this test):
 
 ```sh
 cargo test -p mise-pkg-nix-build --lib host_sandbox -- --ignored --nocapture

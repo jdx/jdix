@@ -40,7 +40,7 @@ pub use derivation::{
     BuildCache, BuildGraph, LocalObject, LockedFlake, LockedFlakeBundle, StagedBuilder,
     StoreInputs, StoreOutput, StorePlan,
 };
-pub use sandbox::{SandboxError, SandboxHint, check_sandbox};
+pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FlakeSources};
 
 use serde::Serialize;

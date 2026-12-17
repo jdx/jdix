@@ -37,10 +37,15 @@ pub enum SandboxError {
 }
 
 /// A likely cause of a failed sandbox setup, detected from the host.
+///
+/// Detection reads marker files and sysctls; it does not establish which
+/// control denied the setup. Each hint therefore leads with the binary cache,
+/// and presents any change to host or container policy as a trade-off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SandboxHint {
-    /// Docker's default seccomp, AppArmor and `/proc` masking block it.
+    /// Running in Docker, whose default seccomp, AppArmor and `/proc`
+    /// masking block Bubblewrap.
     Docker,
     /// Another container runtime, such as Podman.
     Container,
@@ -55,26 +60,28 @@ impl fmt::Display for SandboxHint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             Self::Docker => {
-                "Docker's default profiles block the namespaces and mounts it needs. \
-                 Start the container with --security-opt seccomp=unconfined \
-                 --security-opt apparmor=unconfined --security-opt systempaths=unconfined, \
-                 or install from a binary cache instead of building"
+                "Install from a binary cache instead of building. This is a Docker \
+                 container, and Docker's default seccomp and AppArmor profiles and \
+                 masked /proc paths block Bubblewrap. Relaxing them with \
+                 --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+                 --security-opt systempaths=unconfined weakens the isolation between \
+                 the container and its host"
             }
             Self::Container => {
-                "Container runtimes usually block the namespaces and mounts it needs. \
-                 Allow unprivileged user namespaces, mounts and a new /proc in the \
-                 container, or install from a binary cache instead of building"
+                "Install from a binary cache instead of building. This is a container, \
+                 and its runtime may block the user namespaces, mounts or new /proc \
+                 that Bubblewrap needs"
             }
             Self::AppArmor => {
-                "This kernel restricts unprivileged user namespaces through AppArmor \
-                 (kernel.apparmor_restrict_unprivileged_userns = 1). Allow them for \
-                 /usr/bin/bwrap with an AppArmor profile, or install from a binary \
-                 cache instead of building"
+                "Install from a binary cache instead of building. This kernel restricts \
+                 unprivileged user namespaces through AppArmor \
+                 (kernel.apparmor_restrict_unprivileged_userns = 1). An AppArmor profile \
+                 for /usr/bin/bwrap can allow them"
             }
             Self::UserNamespacesDisabled => {
-                "Unprivileged user namespaces are disabled (kernel.unprivileged_userns_clone \
-                 or user.max_user_namespaces). Enable them, or install from a binary cache \
-                 instead of building"
+                "Install from a binary cache instead of building. Unprivileged user \
+                 namespaces are disabled (kernel.unprivileged_userns_clone or \
+                 user.max_user_namespaces), and no container setting changes that"
             }
             Self::Unknown => return Ok(()),
         };
@@ -92,7 +99,13 @@ impl SandboxHint {
 
     fn classify(exists: impl Fn(&str) -> bool, read: impl Fn(&str) -> Option<String>) -> Self {
         let sysctl = |path| read(path).map(|value| value.trim().to_owned());
-        if exists("/.dockerenv") {
+        // A disabled namespace sysctl blocks Bubblewrap whatever the container
+        // allows, so it takes precedence over container markers.
+        if sysctl("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0")
+            || sysctl("/proc/sys/user/max_user_namespaces").as_deref() == Some("0")
+        {
+            Self::UserNamespacesDisabled
+        } else if exists("/.dockerenv") {
             Self::Docker
         } else if exists("/run/.containerenv") {
             Self::Container
@@ -100,68 +113,136 @@ impl SandboxHint {
             == Some("1")
         {
             Self::AppArmor
-        } else if sysctl("/proc/sys/kernel/unprivileged_userns_clone").as_deref() == Some("0")
-            || sysctl("/proc/sys/user/max_user_namespaces").as_deref() == Some("0")
-        {
-            Self::UserNamespacesDisabled
         } else {
             Self::Unknown
         }
     }
 }
 
-/// A path that never exists in the empty sandbox root.
-const PROBE: &str = "/mise-pkg-sandbox-probe";
+/// The outcome of a [check_sandbox] that found no reason to refuse a build.
+///
+/// Both results describe the host, not a particular build. The check never
+/// sees a build's staged inputs or private build directory, so a build can
+/// still fail with [BuildError::Failed] if the host denies one of those binds.
+/// Handle that failure as well when deciding whether to use a binary cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxCheck {
+    /// The host's `true` ran inside a sandbox with the namespaces, `/dev`,
+    /// `/proc` and read-only root that every build uses, plus read-only
+    /// system directories.
+    Verified,
+    /// The check was inconclusive. It found no Bubblewrap setup failure but
+    /// never saw the probe run: no host `true`, it could not run with the
+    /// system directories (or those binds were refused), the probe was killed
+    /// by a signal, or it could not be started because of a temporary resource
+    /// limit, such as running out of file descriptors or memory. This is not
+    /// evidence that the sandbox works.
+    Unverified,
+}
 
 /// Check that Bubblewrap can create the build sandbox on this host.
 ///
-/// Starts Bubblewrap with the same namespaces and mounts as a build, and a
-/// program that does not exist in the sandbox. Bubblewrap only tries to run
-/// it after the whole sandbox is set up, so its `execvp` failure shows that
-/// the setup worked, without depending on any host program. Executable builds
-/// run this check before reserving their directory. Call it in advance to
-/// choose between building and installing from a binary cache. A success is
+/// Runs the host's `true` with the isolation every build uses, plus
+/// read-only system directories. If that fails, a second run requests only
+/// the isolation every build uses. A Bubblewrap setup failure there, or any
+/// failure to launch Bubblewrap other than a temporary resource limit, is an
+/// error. Executable builds run
+/// this check before reserving their directory and refuse only on an error.
+/// An error means no build can run here, so a caller can go straight to a
+/// binary cache. A success is a
+/// host-level diagnostic: see [SandboxCheck]. A verified result is
 /// remembered for the process.
-pub fn check_sandbox() -> Result<(), SandboxError> {
-    static WORKS: OnceLock<()> = OnceLock::new();
-    if WORKS.get().is_none() {
-        probe()?;
-        let _ = WORKS.set(());
+pub fn check_sandbox() -> Result<SandboxCheck, SandboxError> {
+    static VERIFIED: OnceLock<()> = OnceLock::new();
+    if VERIFIED.get().is_some() {
+        return Ok(SandboxCheck::Verified);
     }
-    Ok(())
+    let check = probe()?;
+    if check == SandboxCheck::Verified {
+        let _ = VERIFIED.set(());
+    }
+    Ok(check)
 }
 
-fn probe() -> Result<(), SandboxError> {
-    let output = Command::new(BWRAP)
-        .env_clear()
-        .args(ISOLATION)
-        .args(["--remount-ro", "/", "--", PROBE])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(SandboxError::Launch)?;
-    probe_result(&output.stderr, output.status)
-}
-
-fn probe_result(stderr: &[u8], status: std::process::ExitStatus) -> Result<(), SandboxError> {
-    let stderr = String::from_utf8_lossy(stderr);
-    if stderr.starts_with(&format!("bwrap: execvp {PROBE}: ")) {
-        return Ok(());
+/// Bubblewrap exits with status 1 for its own failures, including a failed
+/// `execvp` of the command after setup. Any other status comes from the
+/// command itself, for example 127 from a dynamic loader.
+fn setup_failure(code: Option<i32>, stderr: &str) -> Option<String> {
+    if code != Some(1) || stderr.contains("bwrap: execvp ") {
+        return None;
     }
-    let mut message: String = stderr
+    let message: String = stderr
         .trim()
         .trim_end_matches('.')
         .chars()
         .take(1024)
         .collect();
-    if message.is_empty() {
-        message = format!("bwrap exited with {status}");
-    }
-    Err(SandboxError::Setup {
-        message,
-        hint: SandboxHint::detect(),
+    Some(if message.is_empty() {
+        "bwrap exited with status 1".into()
+    } else {
+        message
     })
+}
+
+fn probe() -> Result<SandboxCheck, SandboxError> {
+    let host_true = ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file());
+    if let Some(program) = host_true
+        && let Ok(output) = run_probe(true, program)
+        && output.status.success()
+    {
+        return Ok(SandboxCheck::Verified);
+    }
+    // Nothing is mounted at this path, so a working sandbox reaches a failed
+    // `execvp`. Only a failure before that point refuses a build.
+    let output = match run_probe(false, "/usr/bin/true") {
+        Ok(output) => output,
+        Err(error) => return launch_failure(error),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match setup_failure(output.status.code(), &stderr) {
+        Some(message) => Err(SandboxError::Setup {
+            message,
+            hint: SandboxHint::detect(),
+        }),
+        None => Ok(SandboxCheck::Unverified),
+    }
+}
+
+/// Most launch failures, such as a missing, non-executable, corrupt or
+/// wrong-architecture Bubblewrap, would stop every build as well. Only a
+/// temporary resource limit, such as running out of file descriptors for the
+/// probe's stderr pipe, says nothing about the sandbox.
+fn launch_failure(error: io::Error) -> Result<SandboxCheck, SandboxError> {
+    // ENFILE and EMFILE have these values on both Linux and macOS.
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    let temporary = matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory | io::ErrorKind::Interrupted
+    ) || matches!(error.raw_os_error(), Some(ENFILE | EMFILE));
+    if temporary {
+        Ok(SandboxCheck::Unverified)
+    } else {
+        Err(SandboxError::Launch(error))
+    }
+}
+
+fn run_probe(system: bool, program: &str) -> io::Result<std::process::Output> {
+    let mut command = Command::new(BWRAP);
+    command.env_clear().args(ISOLATION);
+    if system {
+        for dir in ["/usr", "/bin", "/lib", "/lib64"] {
+            command.args(["--ro-bind-try", dir, dir]);
+        }
+    }
+    command
+        .args(["--remount-ro", "/", "--", program])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
 }
 
 impl BuildPlan {
@@ -343,33 +424,6 @@ mod tests {
         ]));
     }
 
-    #[test]
-    fn probe_succeeds_only_once_bwrap_reaches_exec() {
-        use std::os::unix::process::ExitStatusExt;
-        let failed = std::process::ExitStatus::from_raw(1 << 8);
-        let missing = format!("bwrap: execvp {PROBE}: No such file or directory\n");
-        assert!(probe_result(missing.as_bytes(), failed).is_ok());
-        let setup = b"bwrap: Can't mount proc on /newroot/proc: Operation not permitted\n";
-        match probe_result(setup, failed) {
-            Err(SandboxError::Setup { message, .. }) => {
-                assert_eq!(
-                    message,
-                    "bwrap: Can't mount proc on /newroot/proc: Operation not permitted"
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-        // A program with that name elsewhere does not count.
-        let other = b"bwrap: execvp /other: No such file or directory\n";
-        assert!(probe_result(other, failed).is_err());
-        match probe_result(b"", failed) {
-            Err(SandboxError::Setup { message, .. }) => {
-                assert!(message.starts_with("bwrap exited with"))
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
     fn classify(files: &[(&str, &str)]) -> SandboxHint {
         SandboxHint::classify(
             |path| files.iter().any(|(p, _)| *p == path),
@@ -417,6 +471,14 @@ mod tests {
             classify(&[("/proc/sys/user/max_user_namespaces", "63000\n")]),
             SandboxHint::Unknown
         );
+        // Relaxing Docker's profiles cannot lift a disabled sysctl.
+        assert_eq!(
+            classify(&[
+                ("/.dockerenv", ""),
+                ("/proc/sys/user/max_user_namespaces", "0\n")
+            ]),
+            SandboxHint::UserNamespacesDisabled
+        );
     }
 
     #[test]
@@ -434,6 +496,18 @@ mod tests {
         ] {
             assert!(text.contains(flag), "{text}");
         }
+        for hint in [
+            SandboxHint::Docker,
+            SandboxHint::Container,
+            SandboxHint::AppArmor,
+            SandboxHint::UserNamespacesDisabled,
+        ] {
+            let text = hint.to_string();
+            assert!(
+                text.starts_with(". Install from a binary cache instead of building."),
+                "{text}"
+            );
+        }
         let plain = SandboxError::Setup {
             message: "bwrap exited with exit status: 1".into(),
             hint: SandboxHint::Unknown,
@@ -449,8 +523,74 @@ mod tests {
     #[test]
     #[ignore = "depends on the host's Bubblewrap and namespace policy"]
     fn host_sandbox_works() {
-        if let Err(error) = check_sandbox() {
-            panic!("{error}");
+        match check_sandbox() {
+            Ok(SandboxCheck::Verified) => {}
+            Ok(SandboxCheck::Unverified) => {
+                panic!("not verified: the probe program could not run inside the sandbox")
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn only_bwrap_setup_failures_refuse_builds() {
+        assert_eq!(
+            setup_failure(
+                Some(1),
+                "bwrap: Can't mount proc on /newroot/proc: Operation not permitted\n"
+            ),
+            Some("bwrap: Can't mount proc on /newroot/proc: Operation not permitted".into())
+        );
+        assert_eq!(
+            setup_failure(Some(1), ""),
+            Some("bwrap exited with status 1".into())
+        );
+        // The sandbox was set up, but the command could not run in it.
+        assert_eq!(
+            setup_failure(
+                Some(1),
+                "bwrap: execvp /usr/bin/true: No such file or directory\n"
+            ),
+            None
+        );
+        assert_eq!(setup_failure(Some(0), ""), None);
+        assert_eq!(
+            setup_failure(Some(127), "true: error while loading shared libraries\n"),
+            None
+        );
+        assert_eq!(setup_failure(None, ""), None);
+    }
+
+    #[test]
+    fn only_temporary_launch_failures_are_unverified() {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut fatal = vec![
+            io::Error::from(io::ErrorKind::NotFound),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        ];
+        // ENOEXEC (corrupt or wrong-architecture binary), ELOOP and ENOTDIR.
+        #[cfg(target_os = "linux")]
+        fatal.extend([8, 40, 20].map(io::Error::from_raw_os_error));
+        for error in fatal {
+            assert!(matches!(
+                launch_failure(error),
+                Err(SandboxError::Launch(_))
+            ));
+        }
+        // ENFILE and EMFILE (same values on Linux and macOS), EAGAIN, ENOMEM
+        // and EINTR.
+        let temporary = [
+            io::Error::from_raw_os_error(23),
+            io::Error::from_raw_os_error(24),
+            io::Error::from(io::ErrorKind::WouldBlock),
+            io::Error::from(io::ErrorKind::OutOfMemory),
+            io::Error::from(io::ErrorKind::Interrupted),
+        ];
+        for error in temporary {
+            assert!(matches!(
+                launch_failure(error),
+                Ok(SandboxCheck::Unverified)
+            ));
         }
     }
 }
