@@ -1,6 +1,6 @@
 mod fetch;
 mod inputs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod plan;
 
 pub use fetch::{FetchedSources, GitSourceInfo, Request, SourceCache};

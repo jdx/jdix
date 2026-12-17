@@ -24,9 +24,11 @@ thiserror = "2"
 mise-pkg-relocate = { version = "=0.0.2", path = "../mise-pkg-relocate" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-agent-bridle-fdguard = "=0.8.0-rc.8"
 command-fds = "0.3"
 rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+agent-bridle-fdguard = "=0.8.0-rc.8"
 tempfile = "3"
 
 [dev-dependencies]

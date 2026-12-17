@@ -109,7 +109,5 @@ fn offline<'a>(narinfos: &'a BTreeMap<String, String>, key: &str) -> io::Result<
         .ok_or_else(|| io::Error::other(format!("missing offline metadata for {key}")))
 }
 
-#[cfg(target_os = "linux")]
 mod develop;
-#[cfg(target_os = "linux")]
 pub use develop::DevShellReceipt;

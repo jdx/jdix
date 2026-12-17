@@ -19,7 +19,7 @@ pub struct DevShellReceipt {
 }
 
 impl LocalFlake {
-    /// Stage a Linux development shell and record its signed cache metadata.
+    /// Stage a development shell on Linux or macOS and record its signed cache metadata.
     /// Supply an authenticated snapshot and its unchanged evaluated closure.
     /// The directory and transport requirements of [crate::dev_shell_inputs]
     /// apply. Keep staged objects immutable while using the plan. Neither the
