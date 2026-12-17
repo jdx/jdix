@@ -1,6 +1,7 @@
 mod args;
 mod install;
 mod promote;
+mod rows;
 
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg_index::{
@@ -16,7 +17,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-pub use args::{PromoteInstall, Stage, StageInstall, Verify, VerifyInstall};
+pub use args::{
+    BundleRows, PromoteInstall, Stage, StageInstall, Verify, VerifyInstall, VerifyRows,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const LIMIT: u64 = 16 << 20; // Match mise-pkg lookup's manifest and shard limits.
