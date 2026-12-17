@@ -13,7 +13,7 @@ pub(crate) mod store;
 mod structured;
 pub use fixed::Fetcher;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use fixed::{FixedSource, fetch_input};
+pub(crate) use fixed::{Download, FixedSource, fetch_input};
 pub use graph::{BuildCache, BuildGraph};
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};

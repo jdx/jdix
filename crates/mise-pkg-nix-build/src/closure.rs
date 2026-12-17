@@ -1,7 +1,7 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_name};
-use crate::derivation::{FixedSource, fetch_input};
+use crate::derivation::{Download, FixedSource, fetch_input};
 use crate::{BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -190,7 +190,7 @@ impl ClosurePlan {
         // Uncached fixed outputs, with the mirrors list each one reads, or
         // why its fetcher is unsupported. A sibling with the same output may
         // still be fetchable, so that is decided per output path below.
-        let mut fixed: BTreeMap<&str, Result<Option<String>, String>> = BTreeMap::new();
+        let mut fixed: BTreeMap<&str, Result<Download, String>> = BTreeMap::new();
         for &drv in derivations.order.iter().rev() {
             let Some(outputs) = wanted.remove(drv) else {
                 continue;
@@ -264,9 +264,9 @@ impl ClosurePlan {
         let mut bindings = BTreeMap::new();
         let mut document = serde_json::Map::new();
         // Derivations with the same fixed output path are fetched once. Pick
-        // the first, by .drv path, with a supported fetcher and, for mirror://
-        // URLs, a cached mirrors list. BuildGraph makes the same choice, as
-        // only the chosen list is bound. Fail with the first reason if none.
+        // the first, by .drv path, with a supported fetcher and a URL it may
+        // download, after expanding mirror:// URLs with a cached mirrors list.
+        // BuildGraph is told the choice. Fail with the first reason if none.
         let mut by_out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for &drv in fixed.keys() {
             by_out
@@ -281,23 +281,48 @@ impl ClosurePlan {
             let mut reason = None;
             let mut chosen = false;
             for drv in siblings {
-                let mirrors = match &fixed[drv] {
-                    Ok(mirrors) => mirrors,
+                let download = match &fixed[drv] {
+                    Ok(download) => download,
                     Err(e) => {
                         reason.get_or_insert_with(|| e.clone());
                         continue;
                     }
                 };
-                if let Some(src) = mirrors {
-                    let path = format!("{STORE}{src}");
-                    if !cache.probe(&path)? {
+                let list = match download.mirrors() {
+                    None => None,
+                    Some(src) => {
+                        let path = format!("{STORE}{src}");
+                        if !cache.probe(&path)? {
+                            reason.get_or_insert_with(|| {
+                                format!("mirrors list {path} of {drv} is not in the binary cache")
+                            });
+                            continue;
+                        }
+                        cache.install(&path)?;
+                        Some((src, path))
+                    }
+                };
+                let file = list
+                    .as_ref()
+                    .map(|(_, path)| cache.objects[path].path.as_path());
+                // An unusable mirrors list leaves the choice to a sibling, as
+                // the download is hash-checked whichever one is used.
+                match download.has_url(file) {
+                    Ok(true) => {}
+                    Ok(false) => {
                         reason.get_or_insert_with(|| {
-                            format!("mirrors list {path} of {drv} is not in the binary cache")
+                            format!("{drv} has no HTTPS URL to download after expanding mirrors")
                         });
                         continue;
                     }
-                    cache.install(&path)?;
-                    bindings.insert(Input::Source(src.clone()), path);
+                    Err(Invalid(e)) => {
+                        reason.get_or_insert(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+                if let Some((src, path)) = list {
+                    bindings.insert(Input::Source(src.to_owned()), path);
                 }
                 preferred.insert(base(drv).to_owned());
                 chosen = true;

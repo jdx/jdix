@@ -2,7 +2,7 @@
 //! giving any sandbox network access. The output is pinned by its hash, so
 //! any procedure that reproduces the pinned bytes is a valid realization.
 
-use super::store::{LocalObject, Pool, StoreOutput, nix32, remove_tree};
+use super::store::{LocalObject, Pool, StoreInputs, StoreOutput, nix32, remove_tree};
 use super::{Inputs, STORE, check_name};
 use crate::output::{DigestWriter, nar_digest};
 use crate::{BuildError, Input};
@@ -171,21 +171,86 @@ pub(super) fn is_fixed(json: &str) -> bool {
 
 /// Check that the fixed-output derivation `drv` (a bare `.drv` name) can be
 /// realized natively, before anything runs. A derivation [BuildGraph] cannot
-/// parse fails here. Otherwise return the source it reads, a mirrors list, if
-/// any, or why its fetcher is unsupported, naming the derivation. A cache hit,
-/// or a sibling with the same output path, can still realize that one.
+/// parse fails here. Otherwise return its download, or why its fetcher is
+/// unsupported, naming the derivation. A cache hit, or a sibling with the
+/// same output path, can still realize that one.
 ///
 /// [BuildGraph]: super::BuildGraph
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn fetch_input(
-    drv: &str,
-    json: &str,
-) -> Result<Result<Option<String>, String>, BuildError> {
+pub(crate) fn fetch_input(drv: &str, json: &str) -> Result<Result<Download, String>, BuildError> {
     let fixed = Fixed::parse(drv, json)?;
     Ok(match fixed.recipe {
-        Ok(recipe) => Ok(recipe.mirrors),
+        Ok(recipe) => Ok(Download {
+            drv: drv.to_owned(),
+            recipe,
+        }),
         Err(reason) => Err(format!("fixed-output derivation {drv}: {reason}")),
     })
+}
+
+/// A supported fetcher's download, before its mirrors list is known.
+pub(crate) struct Download {
+    drv: String,
+    recipe: Recipe,
+}
+
+impl Download {
+    /// Base name of the mirrors list its `mirror://` URLs need, if any.
+    pub(crate) fn mirrors(&self) -> Option<&str> {
+        self.recipe.mirrors.as_deref()
+    }
+
+    /// Whether it has a URL the transport may be asked for, once `mirror://`
+    /// URLs are expanded with the mirrors list at `list`.
+    pub(crate) fn has_url(&self, list: Option<&Path>) -> Result<bool, BuildError> {
+        self.recipe.has_url(&self.drv, list)
+    }
+}
+
+impl Recipe {
+    /// The URLs the transport may be asked for, in order, with `mirror://`
+    /// URLs expanded from `mirrors`. Fetching, planning and BuildGraph's
+    /// choice among siblings all use this.
+    fn urls<'a>(
+        &'a self,
+        drv: &str,
+        mirrors: &'a BTreeMap<String, Vec<String>>,
+    ) -> Result<impl Iterator<Item = String> + 'a, BuildError> {
+        // Check every URL up front, then expand mirrors lazily: the first
+        // usable URL never needs the whole product of URLs and mirror bases.
+        let mut sources = Vec::with_capacity(self.urls.len());
+        for url in &self.urls {
+            sources.push(match url.strip_prefix("mirror://") {
+                Some(rest) => {
+                    let (site, file) = rest
+                        .split_once('/')
+                        .filter(|(site, file)| !site.is_empty() && !file.is_empty())
+                        .ok_or_else(|| Invalid(format!("{drv}: bad URL {url}")))?;
+                    // Like fetchurl, skip an unknown site.
+                    (
+                        mirrors.get(site).map(Vec::as_slice).unwrap_or_default(),
+                        file,
+                    )
+                }
+                None => (std::slice::from_ref(url), ""),
+            });
+        }
+        // Only HTTPS without credentials goes to the transport, never plain
+        // HTTP, FTP or a file. Like an unreachable mirror, skip the rest.
+        Ok(sources
+            .into_iter()
+            .flat_map(|(bases, file)| bases.iter().map(move |base| format!("{base}{file}")))
+            .filter(|url| downloadable(url)))
+    }
+
+    /// Whether [Self::urls] is nonempty with the mirrors list at `list`.
+    fn has_url(&self, drv: &str, list: Option<&Path>) -> Result<bool, BuildError> {
+        let mirrors = match (&self.mirrors, list) {
+            (Some(name), Some(path)) => read_mirrors(path, name)?,
+            _ => BTreeMap::new(),
+        };
+        Ok(self.urls(drv, &mirrors)?.next().is_some())
+    }
 }
 
 /// Structured attributes with each key at most once. A JSON object with a
@@ -303,6 +368,28 @@ impl Fixed {
         recipe.mirrors.clone().map(Input::Source)
     }
 
+    /// Whether it can be fetched with `inputs`: its fetcher is supported and
+    /// it has a URL to download once its bound mirrors list is expanded.
+    pub(super) fn ready(&self, inputs: &StoreInputs) -> bool {
+        let Ok(recipe) = &self.recipe else {
+            return false;
+        };
+        let list = match &recipe.mirrors {
+            None => None,
+            Some(name) => {
+                let object = inputs
+                    .bindings
+                    .get(&Input::Source(name.clone()))
+                    .and_then(|path| inputs.objects.iter().find(|o| &o.store_path == path));
+                match object {
+                    Some(object) => Some(object.path.as_path()),
+                    None => return false,
+                }
+            }
+        };
+        recipe.has_url(&self.drv, list).unwrap_or(false)
+    }
+
     fn store_path(&self) -> String {
         format!("{STORE}{}", self.out)
     }
@@ -367,31 +454,7 @@ impl Fixed {
             Some(name) => mirror_list(pool, name)?,
             None => BTreeMap::new(),
         };
-        // Check every URL up front, then expand mirrors lazily: the first
-        // usable URL never needs the whole product of URLs and mirror bases.
-        let mut sources = Vec::with_capacity(recipe.urls.len());
-        for url in &recipe.urls {
-            sources.push(match url.strip_prefix("mirror://") {
-                Some(rest) => {
-                    let (site, file) = rest
-                        .split_once('/')
-                        .filter(|(site, file)| !site.is_empty() && !file.is_empty())
-                        .ok_or_else(|| Invalid(format!("{}: bad URL {url}", self.drv)))?;
-                    // Like fetchurl, skip an unknown site.
-                    (
-                        mirrors.get(site).map(Vec::as_slice).unwrap_or_default(),
-                        file,
-                    )
-                }
-                None => (std::slice::from_ref(url), ""),
-            });
-        }
-        // Only HTTPS without credentials goes to the transport, never plain
-        // HTTP, FTP or a file. Like an unreachable mirror, skip the rest.
-        let urls = sources
-            .into_iter()
-            .flat_map(|(bases, file)| bases.iter().map(move |base| format!("{base}{file}")))
-            .filter(|url| downloadable(url));
+        let urls = recipe.urls(&self.drv, &mirrors)?;
         let mut failure = None;
         for url in urls {
             // A transport failure tries the next URL, as fetchurl does. Once
@@ -703,8 +766,13 @@ fn mirror_list(pool: &Pool, name: &str) -> Result<BTreeMap<String, Vec<String>>,
     let object = pool
         .get(name)
         .ok_or_else(|| Invalid(format!("missing mirrors list {STORE}{name}")))?;
+    read_mirrors(&object.path, name)
+}
+
+/// Parse the mirrors list `name` at `path`, as nixpkgs writes it.
+fn read_mirrors(path: &Path, name: &str) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
     let mut text = String::new();
-    fs::File::open(&object.path)?
+    fs::File::open(path)?
         .take(MAX_MIRRORS + 1)
         .read_to_string(&mut text)?;
     let bad = || Invalid(format!("unsupported mirrors list {STORE}{name}"));

@@ -927,6 +927,52 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
     .unwrap();
     assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
 
+    // A cached mirrors list that expands only to plain HTTP leaves the first
+    // sibling with nothing to download, so planning and BuildGraph both use
+    // the second.
+    let mut http_cache = FakeCache::new();
+    populate(&mut http_cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let list = b"declare -a _mirror_demo=(http://mirror.invalid/pub/)\n";
+    http_cache.add(MIRRORS, Node::File(list.to_vec(), false), &[]);
+    let dirs = Dirs::new();
+    let plan = dirs
+        .plan_closure(&with_first(uncached_mirrors), &http_cache)
+        .unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    let upstream = Upstream::new(SRC2_URL, b"tampered source\n");
+    let error = plan
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| upstream.get(url),
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(&error, BuildError::Fixed { .. }), "{error}");
+    assert_eq!(upstream.requested(), [SRC2_URL]);
+    let inputs = StoreInputs {
+        objects: plan
+            .objects()
+            .filter(|o| o.store_path == MIRRORS)
+            .cloned()
+            .collect(),
+        bindings: BTreeMap::from([(
+            mise_pkg_nix_build::Input::Source(base(MIRRORS).into()),
+            MIRRORS.into(),
+        )]),
+        sandbox_paths: Default::default(),
+    };
+    assert_eq!(inputs.objects.len(), 1);
+    let graph = BuildGraph::from_json(
+        &serde_json::to_vec(&document).unwrap(),
+        base(SRC_DRV),
+        &dirs.builds,
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!(graph.order().collect::<Vec<_>>(), [base(SRC2_DRV)]);
+
     // With no usable sibling, the first reason is reported.
     let mut closure = with_first(unsupported);
     unsupported(&mut closure.derivations.get_mut(SRC2_DRV).unwrap().json);
