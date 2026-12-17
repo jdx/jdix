@@ -533,3 +533,18 @@ fn named_copies_share_the_nar_digest_but_include_the_requested_name() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Interrupted);
 }
+
+#[test]
+fn named_copy_of_a_link_to_the_root_uses_the_complete_archive_digest() {
+    for target in [b".".as_slice(), b"lib/.."] {
+        let nar = tree(true, b"payload", target);
+        let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+        let named = |path: &str| {
+            source
+                .named_path_metered(path, "alias", |_| Ok(()))
+                .unwrap()
+        };
+        assert_eq!(named("alias"), named(""));
+        assert_ne!(named("alias"), source.copied_path("alias").unwrap());
+    }
+}

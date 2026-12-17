@@ -80,11 +80,13 @@ impl<'a> LargeSource<'a> {
         follow_final: bool,
         mut charge: impl FnMut(usize) -> io::Result<()>,
     ) -> io::Result<String> {
-        if path.is_empty() {
+        let (resolved, _) = self.resolve_metered(path, follow_final, &mut charge)?;
+        // A confined symlink can also resolve to the root. Its index
+        // entry has no node bytes, so reuse the verified archive digest.
+        if resolved.is_empty() {
             return crate::identity::nar(name, self.0.digest, &[])
                 .map_err(|_| invalid("invalid source identity"));
         }
-        let (resolved, _) = self.resolve_metered(path, follow_final, &mut charge)?;
         let node = self.0.entries[resolved.as_bytes()].node;
         let len = nar::MAGIC.len() as u64;
         let padding = nar::padding(len);
