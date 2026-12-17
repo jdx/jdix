@@ -6,6 +6,7 @@ fn type_names_and_predicates_agree_without_coercion() {
         ("null", "null", "isNull"),
         ("false", "bool", "isBool"),
         ("1", "int", "isInt"),
+        ("1.5", "float", "isFloat"),
         (r#""1""#, "string", "isString"),
         ("[ (throw \"item\") ]", "list", "isList"),
         ("{ __functor = throw \"call\"; }", "set", "isAttrs"),
@@ -68,10 +69,6 @@ fn guards_force_the_outer_value_and_propagate_failures() {
         evaluate("builtins.isAttrs (rec { x = x; })"),
         Ok(Value::Bool(true))
     );
-    assert!(matches!(
-        evaluate("builtins.isFloat 1.5"),
-        Err(Error::Unsupported(_))
-    ));
 }
 
 #[test]

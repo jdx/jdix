@@ -64,6 +64,7 @@ impl<'a> Eval<'a> {
                 Expr::CurrentPosition(Some(pos)) => self.position_value(pos),
                 Expr::CurrentPosition(None) => Ok(Head::Null),
                 Expr::Int(n) => Ok(Head::Int(*n)),
+                Expr::Float(n) => Ok(Head::Float(*n)),
                 Expr::String(s) => {
                     self.charge(s.len())?;
                     Ok(Head::String(s.as_str().into()))

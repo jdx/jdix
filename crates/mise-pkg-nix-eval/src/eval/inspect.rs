@@ -7,7 +7,6 @@ use std::rc::Rc;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Bool,
-    // isFloat is meaningful even though float literals are unsupported.
     Float,
     Int,
     Lambda,
