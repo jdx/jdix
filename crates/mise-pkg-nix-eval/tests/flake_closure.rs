@@ -561,20 +561,25 @@ fn the_closure_records_the_selected_output_name() {
             default = drv;
             dev = drv.dev;
             bare = builtins.removeAttrs drv [ "outputName" ];
+            odd = drv // { outputName = 1; };
           };
         };
     }"#;
     let lock = lock(json!({}), json!({}));
     let default = closure(flake, &lock, &[], "default").unwrap();
-    assert_eq!(default.output_name, "out");
+    assert_eq!(default.output_name.as_deref(), Some("out"));
     assert_eq!(default.outputs().keys().collect::<Vec<_>>(), ["dev", "out"]);
     let dev = closure(flake, &lock, &[], "dev").unwrap();
     assert_eq!(
-        (dev.drv_path.as_str(), dev.output_name.as_str()),
-        (default.drv_path.as_str(), "dev")
+        (dev.drv_path.as_str(), dev.output_name.as_deref()),
+        (default.drv_path.as_str(), Some("dev"))
     );
     let bare = closure(flake, &lock, &[], "bare").unwrap();
-    assert_eq!(bare.output_name, "out");
+    assert_eq!(bare.output_name.as_deref(), Some("out"));
+    // Like Nix, a non-string outputName fails only once the default output
+    // is needed, so the closure still evaluates.
+    let odd = closure(flake, &lock, &[], "odd").unwrap();
+    assert_eq!((odd.drv_path, odd.output_name), (default.drv_path, None));
 }
 
 #[test]

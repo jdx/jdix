@@ -154,9 +154,17 @@ fn a_cached_dev_output_substitutes_with_its_sibling() {
     let doc = plan_multi(&closure, Some("doc"), &cache, &dirs).unwrap();
     assert_eq!(doc.store_path(), APP_DOC);
     let mut named = closure.clone();
-    named.output_name = "doc".into();
+    named.output_name = Some("doc".into());
     let doc = plan_multi(&named, None, &cache, &dirs).unwrap();
     assert_eq!((doc.output(), doc.store_path()), ("doc", APP_DOC));
+    // Without a usable outputName, only a named output plans.
+    named.output_name = None;
+    assert!(matches!(
+        plan_multi(&named, None, &cache, &dirs),
+        Err(BuildError::Unsupported(m)) if m.contains("outputName")
+    ));
+    let out = plan_multi(&named, Some("out"), &cache, &dirs).unwrap();
+    assert_eq!(out.store_path(), APP);
     assert!(plan_multi(&closure, Some("man"), &cache, &dirs).is_err());
 }
 
@@ -194,6 +202,24 @@ fn a_partially_cached_derivation_builds_and_keeps_its_cached_outputs() {
         matches!(&error, BuildError::Unsupported(m) if m.contains("content-addressed")),
         "{error}"
     );
+}
+
+#[test]
+fn a_cached_output_reached_through_another_closure_is_reported() {
+    // Only lib's missing `dev` is needed, so lib is built. Its cached `out`
+    // comes in stdenv's closure, is kept, and is reported as cached once.
+    let mut cache = FakeCache::new();
+    populate_multi(&mut cache, b"", &[BUSYBOX, STDENV, SCRIPT2, LIB]);
+    let setup = Node::File(b"stdenv setup\n".to_vec(), false);
+    cache.add(STDENV, Node::Dir(vec![("setup", setup)]), &[BUSYBOX, LIB]);
+    let dirs = Dirs::new();
+    let plan = plan_multi(&multi_closure(&["dev"]), None, &cache, &dirs).unwrap();
+    assert_eq!(plan.builds(), [LIB_DRV, APP_DRV]);
+    let lib: Vec<_> = cached(&plan)
+        .into_iter()
+        .filter(|(drv, _, _)| *drv == LIB_DRV)
+        .collect();
+    assert_eq!(lib, [(LIB_DRV, "out", LIB)]);
 }
 
 #[test]

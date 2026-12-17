@@ -368,7 +368,7 @@ fn closure() -> FlakeClosure {
     FlakeClosure {
         attribute: "packages.x86_64-linux.default".into(),
         drv_path: ROOT_DRV.into(),
-        output_name: "out".into(),
+        output_name: Some("out".into()),
         derivations,
         sources: [BUILDER, BOOT].map(String::from).into(),
         generated_sources: BTreeMap::new(),

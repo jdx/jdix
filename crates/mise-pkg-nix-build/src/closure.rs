@@ -127,7 +127,8 @@ impl ClosurePlan {
     /// the closure and the cache.
     ///
     /// `output` names the package output to relocate later, by default the
-    /// closure's [FlakeClosure::output_name]. `store` and `builds` must be existing, canonical,
+    /// closure's [FlakeClosure::output_name], which a package whose
+    /// `outputName` is not a string lacks. `store` and `builds` must be existing, canonical,
     /// private directories. Dedicate `store` to verbatim objects. `fetch`
     /// gets cache keys as for [Client::install]. It must return [io::ErrorKind::NotFound] only for
     /// a key the cache definitely does not have, such as an HTTP 404. A
@@ -187,7 +188,12 @@ impl ClosurePlan {
         }
         private_dir(store)?;
         private_dir(builds)?;
-        let output = output.unwrap_or(&closure.output_name);
+        let Some(output) = output.or(closure.output_name.as_deref()) else {
+            return Err(Unsupported(format!(
+                "{}: outputName is not a string, so name the output to relocate",
+                closure.attribute
+            )));
+        };
         let root = closure.drv_path.as_str();
         let derivations = Derivations::new(closure)?;
         let mut cache = Cache {
@@ -399,6 +405,14 @@ impl ClosurePlan {
                         output: name.clone(),
                     };
                     bindings.insert(edge, path.clone());
+                    // One that came in another object's closure is cached too.
+                    if !cached.iter().any(|c| c.store_path == *path) {
+                        cached.push(CachedOutput {
+                            drv: drv.to_owned(),
+                            output: name.clone(),
+                            store_path: path.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -439,7 +453,9 @@ impl ClosurePlan {
         &self.store_path
     }
 
-    /// Every needed derivation output found in the cache, parents first.
+    /// Every needed derivation output found in the cache, parents first, then
+    /// every other output of a locally built derivation that the cache
+    /// supplied in another object's closure and the build keeps.
     pub fn cached(&self) -> &[CachedOutput] {
         &self.cached
     }
