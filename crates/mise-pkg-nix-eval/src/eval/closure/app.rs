@@ -95,7 +95,7 @@ fn program_string(value: Head<'_>) -> Result<Rc<str>> {
     // Only this single filename component uses the text alone. The
     // program root must still match the recorded output and its context.
     match value.without_context() {
-        Head::String(name) => Ok(name),
+        Head::String(name) => Ok(name.text),
         _ => Err(Error::Type("program name string")),
     }
 }

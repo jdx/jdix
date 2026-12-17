@@ -402,7 +402,7 @@ impl<'a> Eval<'a> {
                         Coercion::PathName
                     },
                 )?;
-                let StringBuffer { text, context } = text;
+                let StringBuffer { text, context, .. } = text;
                 if matches!(op, Primitive::StringLength) {
                     return Ok(Head::Int(text.len() as i64));
                 }
@@ -420,6 +420,12 @@ impl<'a> Eval<'a> {
             Primitive::ToString => {
                 let value = self.force(arg, depth)?;
                 let mut output = StringBuffer::default();
+                #[cfg(feature = "verified-sources")]
+                if self.identities.records.is_some()
+                    && let Head::Path(path) = &value
+                {
+                    output.origin = Some(path.clone());
+                }
                 self.stringify(
                     value,
                     &mut output,
