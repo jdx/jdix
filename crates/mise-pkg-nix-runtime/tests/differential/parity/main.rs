@@ -277,12 +277,25 @@ impl Walk<'_> {
         let diffs = compare(&info, nix);
         let mut unpaired = Vec::new();
         let mut children = Vec::new();
+        // Text of each side's fields, to spot a shared input whose outputs
+        // the native side renders differently despite the same .drv path.
+        let official_text = nix.to_string();
+        let native_text = json!([info.env, info.json, info.builder, info.args]).to_string();
         if let Some(drvs) = nix["inputs"]["drvs"].as_object() {
             for child in drvs.keys().map(|d| full(d)) {
+                let consistent = || {
+                    let outputs = nix_outputs(&self.closure.derivations[&child]);
+                    outputs.values().flatten().all(|path| {
+                        !official_text.contains(path.as_str())
+                            || native_text.contains(path.as_str())
+                    })
+                };
                 // Inputs already walked matched, or the walk would have
                 // stopped. Mark an input only once it can be followed, so a
                 // later parent that holds it in an attribute can still pair it.
-                if info.input_drvs.contains(&child) || self.visited.contains(&child) {
+                if (info.input_drvs.contains(&child) && consistent())
+                    || self.visited.contains(&child)
+                {
                     continue;
                 }
                 match self.pair(&info, nix, node, &child) {
@@ -691,5 +704,43 @@ mod tests {
         assert_eq!(report["status"], "mismatch");
         assert_eq!(report["divergence"]["chain"].as_array().unwrap().len(), 1);
         assert_eq!(report["divergence"]["differences"][0]["field"], "outputs");
+
+        // An input with the official .drv path but another output path is
+        // still visited and reported, not skipped as shared.
+        let root = native.package("default", false).unwrap();
+        let a_other = fake("a-other");
+        let (root_drv, root_out) = (
+            format!("/nix/store/{}-root.drv", "y".repeat(32)),
+            fake("root"),
+        );
+        let derivations = BTreeMap::from([
+            (
+                a.drv_path.clone(),
+                drv("a", &[], json!({ "name": "a" }), &a_other),
+            ),
+            (
+                root_drv.clone(),
+                drv(
+                    "root",
+                    &[&a.drv_path],
+                    json!({ "name": "root", "nativeBuildInputs": format!("{a_other} {}", fake("b")) }),
+                    &root_out,
+                ),
+            ),
+        ]);
+        let closure = DerivationClosure {
+            root: DerivationPlan {
+                drv_path: root_drv.clone(),
+                outputs: BTreeMap::from([("out".into(), root_out)]),
+                derivation: derivations[&root_drv].clone(),
+            },
+            derivations,
+        };
+        let report = verdict(&native, &closure, "default", false, Ok(root)).unwrap();
+        assert_eq!(
+            report["divergence"]["nix_drv"],
+            a.drv_path.as_str(),
+            "{report:#}"
+        );
     }
 }
