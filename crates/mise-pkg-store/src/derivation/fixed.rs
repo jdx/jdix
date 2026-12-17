@@ -23,17 +23,18 @@ impl FixedHash {
 
     /// Parse canonical SHA-256 and SHA-512 hashes for a fixed `out`.
     /// SRI supports padded and unpadded Base64. Bare Base64, Nix base32 and
-    /// lowercase hex require an explicit algorithm.
+    /// lowercase hex require an explicit algorithm, either in outputHashAlgo
+    /// or as a matching `sha256:` or `sha512:` prefix.
     pub fn parse(hash: &str, algo: Option<&str>, mode: Option<&str>) -> Result<Self> {
         let algorithm = match algo {
-            None | Some("") => hash.split_once('-').map(|(prefix, _)| prefix),
+            None | Some("") => hash.split_once(['-', ':']).map(|(prefix, _)| prefix),
             explicit => explicit,
         };
         match algorithm {
             Some("sha256") => Self::parse_sha256(hash, algo, mode),
             Some("sha512") => {
-                let digest = decode(hash, "sha512-")
-                    .ok_or_else(|| invalid("invalid SHA-512 output hash"))?;
+                let digest =
+                    decode(hash, "sha512").ok_or_else(|| invalid("invalid SHA-512 output hash"))?;
                 match mode {
                     None | Some("flat") => Ok(Self::FlatSha512(digest)),
                     Some("recursive") => Ok(Self::NarSha512(digest)),
@@ -46,15 +47,16 @@ impl FixedHash {
 
     /// Parse outputHash, outputHashAlgo and outputHashMode for a fixed `out`.
     /// SHA-256 SRI with padded or unpadded Base64 may omit the algorithm.
-    /// Bare base64, Nix base32 and lowercase hex require an explicit `sha256`.
+    /// Base64, Nix base32 and lowercase hex require outputHashAlgo = `sha256`
+    /// or a `sha256:` prefix.
     pub fn parse_sha256(hash: &str, algo: Option<&str>, mode: Option<&str>) -> Result<Self> {
         match algo {
             Some("sha256") => {}
-            None | Some("") if hash.starts_with("sha256-") => {}
+            None | Some("") if hash.starts_with("sha256-") || hash.starts_with("sha256:") => {}
             _ => return Err(invalid("expected SHA-256 output hash algorithm")),
         }
         let digest =
-            decode(hash, "sha256-").ok_or_else(|| invalid("invalid SHA-256 output hash"))?;
+            decode(hash, "sha256").ok_or_else(|| invalid("invalid SHA-256 output hash"))?;
         match mode {
             None | Some("flat") => Ok(Self::Flat(digest)),
             Some("recursive") => Ok(Self::Nar(digest)),
@@ -66,7 +68,14 @@ impl FixedHash {
 fn decode<const N: usize>(hash: &str, prefix: &str) -> Option<[u8; N]> {
     let mut digest = [0; N];
     let base64_len = N.div_ceil(3) * 4;
-    let sri = hash.strip_prefix(prefix);
+    // Only the dash form is SRI. A colon supplies the algorithm for an
+    // ordinary digest, so it must keep the bare encoding's length rules.
+    let sri = hash.strip_prefix(prefix).and_then(|s| s.strip_prefix('-'));
+    let hash = match hash.split_once(':') {
+        Some((name, encoded)) if name == prefix => encoded,
+        Some(_) => return None,
+        None => hash,
+    };
     if sri.is_some() || hash.len() == base64_len {
         let encoded = sri.unwrap_or(hash);
         let engine = if encoded.len() == base64_len {
@@ -138,6 +147,34 @@ mod tests {
     }
 
     #[test]
+    fn typed_digests_preserve_the_bare_encoding_rules() {
+        let bytes = std::array::from_fn(|i| i as u8);
+        for algo in [None, Some(""), ALGO] {
+            for encoding in [HEX, NIX, BASE64] {
+                let hash = format!("sha256:{encoding}");
+                assert!(
+                    matches!(FixedHash::parse(&hash, algo, None), Ok(FixedHash::Flat(h)) if h == bytes)
+                );
+                assert!(
+                    matches!(FixedHash::parse_sha256(&hash, algo, Some("recursive")), Ok(FixedHash::Nar(h)) if h == bytes)
+                );
+            }
+            for hash in [
+                format!("sha512:{HEX}"),
+                format!("sha256:sha256:{HEX}"),
+                format!("sha256:{SRI}"),
+                format!("sha256:{}", BASE64.trim_end_matches('=')),
+                format!("sha256:{}", HEX.to_uppercase()),
+                format!("sha256:{}", BASE64.replace("8=", "9=")),
+                format!("sha256:2{}", &NIX[1..]),
+            ] {
+                assert!(FixedHash::parse(&hash, algo, None).is_err(), "{hash}");
+            }
+        }
+        assert!(FixedHash::parse(&format!("sha256:{HEX}"), Some("sha512"), None).is_err());
+    }
+
+    #[test]
     fn reject_noncanonical_or_unsupported_hashes() {
         for hash in [
             SRI.replace("8=", "9="), // nonzero padding bits
@@ -177,6 +214,15 @@ mod tests {
         let sri = format!("sha512-{base64}");
         let nix = format!("3{}", "z".repeat(102));
         let hex = "ff".repeat(64);
+        for encoding in [&base64, &nix, &hex] {
+            let hash = format!("sha512:{encoding}");
+            for supplied in [None, Some(""), algo] {
+                assert!(
+                    matches!(FixedHash::parse(&hash, supplied, None), Ok(FixedHash::FlatSha512(bytes)) if bytes == [255; 64])
+                );
+            }
+            assert!(FixedHash::parse(&hash, ALGO, None).is_err());
+        }
         for hash in [sri.as_str(), sri.trim_end_matches('='), &base64, &nix, &hex] {
             assert!(matches!(
                 FixedHash::parse(hash, algo, None),
