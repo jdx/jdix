@@ -1,3 +1,5 @@
+mod collect;
+
 use super::{Eval, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
 use std::borrow::Cow;
@@ -20,22 +22,27 @@ impl<'a> Eval<'a> {
         let fields = self.ordinary_fields(set, depth)?;
         let mut mapped = Fields::new();
         for (name, value) in fields.iter() {
-            // Cover three thunks, the name argument and a possibly owned key.
-            self.charge(3 * 128 + 2 * name.len())?;
-            let key = self.push(Thunk::Done(Head::String(name.as_ref().into())));
-            // Even checking whether the callback is a function waits until
-            // this field is selected. Share the original value thunk.
-            let partial = self.push(Thunk::Mapped {
-                function,
-                argument: key,
-            });
-            let result = self.push(Thunk::Mapped {
-                function: partial,
-                argument: *value,
-            });
+            // mapAttrs defers even the callback type check until selection.
+            self.charge(name.len())?;
+            let result = self.mapped_field(function, name, *value)?;
             mapped.push((name.clone(), result));
         }
         Ok(Head::Set(Rc::new(mapped)))
+    }
+
+    // Both mapAttrs and zipAttrsWith delay the two callback applications
+    // until this field is selected. Share the original argument thunk.
+    fn mapped_field(&mut self, function: Id, name: &str, value: Id) -> Result<Id> {
+        self.charge(3 * 128 + name.len())?;
+        let key = self.push(Thunk::Done(Head::String(name.into())));
+        let partial = self.push(Thunk::Mapped {
+            function,
+            argument: key,
+        });
+        Ok(self.push(Thunk::Mapped {
+            function: partial,
+            argument: value,
+        }))
     }
 
     pub(super) fn remove_attrs(&mut self, set: Id, names: Id, depth: usize) -> Result<Head<'a>> {

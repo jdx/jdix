@@ -27,6 +27,9 @@ pub(super) enum Primitive {
     ConcatLists,
     ConcatStringsSep(Option<Id>),
     AttrNames,
+    AttrValues,
+    CatAttrs(Option<Id>),
+    ZipAttrsWith(Option<Id>),
     HasAttr(Option<Id>),
     GetAttr(Option<Id>),
     ListToAttrs,
@@ -104,6 +107,13 @@ impl<'a> Eval<'a> {
                 Ok(Head::Bool(self.has_field(&set, &key, depth)?))
             }
             Primitive::AttrNames => self.attr_names(arg, depth),
+            Primitive::AttrValues => self.attr_values(arg, depth),
+            Primitive::CatAttrs(None) => Ok(Head::Primitive(Primitive::CatAttrs(Some(arg)))),
+            Primitive::CatAttrs(Some(name)) => self.cat_attrs(name, arg, depth),
+            Primitive::ZipAttrsWith(None) => {
+                Ok(Head::Primitive(Primitive::ZipAttrsWith(Some(arg))))
+            }
+            Primitive::ZipAttrsWith(Some(function)) => self.zip_attrs_with(function, arg, depth),
             Primitive::ListToAttrs => self.list_to_attrs(arg, depth),
             Primitive::ToString => {
                 let value = self.force(arg, depth)?;
