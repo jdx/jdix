@@ -476,33 +476,40 @@ fn kept_outputs_pass_their_output_checks() {
         for entry in builds.read_dir().unwrap() {
             crate::derivation::store::remove_tree(&entry.unwrap().path()).unwrap();
         }
-        let graph = graph(&builds, &doc, MULTI, &inputs);
-        graph.run(&mut BuildCache::default(), None, |plan| {
-            write(
-                plan,
-                &[
-                    ("out", "".into()),
-                    ("dev", "".into()),
-                    ("lib", rebuilt.clone()),
-                ],
-            )
-        })
+        // Report whether planning failed, before any builder ran.
+        let mut doc = doc.clone();
+        doc["derivations"].as_object_mut().unwrap().remove(USER);
+        let json = serde_json::to_vec(&doc).unwrap();
+        let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).map_err(|e| (true, e))?;
+        graph
+            .run(&mut BuildCache::default(), None, |plan| {
+                write(
+                    plan,
+                    &[
+                        ("out", "".into()),
+                        ("dev", "".into()),
+                        ("lib", rebuilt.clone()),
+                    ],
+                )
+            })
+            .map_err(|e| (false, e))
     };
     let outputs = run("cached", &[], "rebuilt".into()).unwrap();
     assert_eq!(outputs.keys().collect::<Vec<_>>(), ["dev", "out"]);
     let large = "x".repeat(2048);
-    for (cached, references, rebuilt) in [
-        // The rebuilt copy.
-        ("cached", &[][..], large.clone()),
-        ("cached", &[][..], TOOL.to_owned()),
-        // The kept object.
-        (large.as_str(), &[][..], "rebuilt".to_owned()),
-        ("cached", &[TOOL][..], "rebuilt".to_owned()),
+    for (cached, references, rebuilt, planning) in [
+        // The rebuilt copy fails its build.
+        ("cached", &[][..], large.clone(), false),
+        ("cached", &[][..], TOOL.to_owned(), false),
+        // The kept object fails planning, so no consumer can mount it first.
+        (large.as_str(), &[][..], "rebuilt".to_owned(), true),
+        ("cached", &[TOOL][..], "rebuilt".to_owned(), true),
     ] {
         match run(cached, references, rebuilt) {
-            Err(BuildError::TooLarge { output, .. } | BuildError::Disallowed { output, .. }) => {
-                assert_eq!(output, LIB)
-            }
+            Err((
+                stage,
+                BuildError::TooLarge { output, .. } | BuildError::Disallowed { output, .. },
+            )) => assert_eq!((stage, output.as_str()), (planning, LIB)),
             other => panic!("{other:?}"),
         }
     }

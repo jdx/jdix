@@ -1,7 +1,10 @@
 use super::fixed::{Fetcher, Fixed, FixedSource, is_fixed};
 use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
+use super::structured::OutputChecks;
 use super::{Derivation, STORE};
+use crate::StoreOutput;
+use crate::output::nar_size;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
 use serde::Deserialize;
@@ -233,6 +236,33 @@ impl BuildGraph {
                 if (pool.contains(out) && !kept_paths.contains(out)) || !names.insert(out) {
                     return Err(Invalid(format!("ambiguous output {out}")));
                 }
+            }
+        }
+        // A kept output is a leaf, so a consumer may mount it, directly or
+        // in another object's closure, before its own derivation is built and
+        // audited. Hold the valid object to the output's checks now.
+        for (drv, names) in &kept {
+            let Some(Recipe::Build(build)) = drvs.get(drv) else {
+                continue;
+            };
+            let Some(attrs) = &build.structured_attrs else {
+                continue;
+            };
+            let outputs = drvs[drv].outputs();
+            let checks = OutputChecks::parse(attrs, &outputs)?;
+            for name in names {
+                let Some(checks) = checks.get(name) else {
+                    continue;
+                };
+                let path = outputs[name.as_str()];
+                let object = pool.get(path).expect("kept outputs are bound").clone();
+                let size = nar_size(&object.path)?;
+                let output = StoreOutput {
+                    runtime_closure: pool.closure([path])?.into_values().collect(),
+                    object,
+                    recipe_id: String::new(),
+                };
+                checks.check(&output, size)?;
             }
         }
 
