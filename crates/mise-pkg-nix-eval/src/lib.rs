@@ -355,7 +355,8 @@ impl CompatibilityTarget {
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
     /// Relative path literals can be extended by canonical suffixes such as
-    /// `./pkgs + "/by-name"`.
+    /// `./pkgs + "/by-name"` or `./patch- + version + ".diff"`. A suffix
+    /// cannot rename the root of the verified archive.
     /// `import`, `builtins.readFile`, `builtins.readDir` and
     /// `builtins.pathExists` accept archive paths. They also accept a string,
     /// or a set's `outPath`, made from the verified root's interpolation
