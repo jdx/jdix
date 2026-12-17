@@ -74,11 +74,9 @@ impl<'a> Scope<'a> {
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
     Inherited(Id, &'a str),
-    Flake {
-        entry: Id,
-        inputs: Rc<Fields<'a>>,
-        nar_hash: Option<Id>,
-    },
+    // A flake has a single call per lock node. Keep this uncommon payload
+    // and the corresponding flake self view out of every arena slot.
+    Flake(Rc<flakes::Call<'a>>),
     #[cfg(feature = "verified-sources")]
     Output {
         fields: Rc<Fields<'a>>,
@@ -92,16 +90,13 @@ enum Thunk<'a> {
     },
     // A locked flake from a verified archive, called on first use.
     #[cfg(feature = "verified-sources")]
-    LockedFlake {
-        tree: TreeId,
-        path: Rc<str>,
-        inputs: Rc<Fields<'a>>,
-        overlay: Rc<Fields<'a>>,
-    },
+    LockedFlake(Rc<closure::Call<'a>>),
+    // Two checked indices share one word on 64-bit targets. Even a
+    // deferred mapping should fit in the same slot as a forced value.
     MappedField {
-        function: Id,
+        function: u32,
         key: FieldName<'a>,
-        argument: Id,
+        argument: u32,
     },
     Mapped {
         function: Id,
@@ -134,7 +129,7 @@ enum Head<'a> {
     Raw(TreeId, Option<Id>),
     RawPath(TreeId, Rc<str>),
     // A partial flake view must not masquerade as an ordinary attribute set.
-    FlakeSelf(flakes::Flake<'a>),
+    FlakeSelf(Rc<flakes::Flake<'a>>),
     Primitive(Primitive),
     Recipe(Id),
     Closure(&'a Param, &'a Expr, Env<'a>),
@@ -515,9 +510,9 @@ impl<'a> Eval<'a> {
                 // from the shared field name to a Nix string.
                 self.charge(128 + key.len())?;
                 let key = self.push(Thunk::Done(Head::String(key.as_ref().into())));
-                let func = self.force(function, depth + 2)?;
+                let func = self.force(function as usize, depth + 2)?;
                 let partial = self.apply(func, key, depth + 2)?;
-                self.apply(partial, argument, depth + 1)?
+                self.apply(partial, argument as usize, depth + 1)?
             }
             Thunk::Mapped { function, argument } => {
                 if depth >= self.depth_limit {
@@ -527,23 +522,14 @@ impl<'a> Eval<'a> {
                 let func = self.force(function, depth + 1)?;
                 self.apply(func, argument, depth + 1)?
             }
-            Thunk::Flake {
-                entry,
-                inputs,
-                nar_hash,
-            } => {
+            Thunk::Flake(node) => {
                 self.busy(id);
-                self.apply_flake(id, entry, inputs, nar_hash, depth)?
+                self.apply_flake(id, &node, depth)?
             }
             #[cfg(feature = "verified-sources")]
-            Thunk::LockedFlake {
-                tree,
-                path,
-                inputs,
-                overlay,
-            } => {
+            Thunk::LockedFlake(node) => {
                 self.busy(id);
-                self.apply_locked_flake(id, (tree, &path), &inputs, &overlay, depth)?
+                self.apply_locked_flake(id, &node, depth)?
             }
             Thunk::Inherited(source, name) => {
                 if depth >= self.depth_limit {
