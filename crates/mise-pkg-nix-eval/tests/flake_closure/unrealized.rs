@@ -58,10 +58,16 @@ fn ignores_lazy_imports_and_does_not_infer_dependencies_from_text() {
 }
 
 use super::{LargeSource, SYSTEM, archive};
-use mise_pkg_nix_eval::verified::{EvaluationStep, Installable, plan_installable_at};
+use mise_pkg_nix_eval::verified::{
+    EvaluationStep, ImportedOutput, Installable, plan_installable_at,
+};
 use std::collections::BTreeMap;
 
 fn step(expression: &str) -> Result<EvaluationStep, Error> {
+    with_imports(expression, &[])
+}
+
+fn with_imports(expression: &str, imports: &[ImportedOutput<'_>]) -> Result<EvaluationStep, Error> {
     let flake = r#"{
       nixConfig.extra-substituters = [ "https://ignored.invalid" ];
       outputs = { self }: let
@@ -96,7 +102,10 @@ fn step(expression: &str) -> Result<EvaluationStep, Error> {
         &BTreeMap::new(),
         SYSTEM,
         Installable::Package(""),
-        Default::default(),
+        mise_pkg_nix_eval::verified::SourceOptions {
+            imports,
+            ..Default::default()
+        },
     )
 }
 
@@ -146,4 +155,98 @@ fn planning_respects_laziness_and_does_not_promote_unrelated_errors() {
     ));
     let err = step("import (builtins.unsafeDiscardStringContext generated.outPath)").unwrap_err();
     assert!(matches!(err.root(), Error::Unsupported(_)), "{err}");
+}
+
+#[test]
+fn replays_a_directory_import_with_the_producer_output_as_its_logical_root() {
+    let expr = "mk (import generated.dev)";
+    let EvaluationStep::NeedsOutput { producer, .. } = step(expr).unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    let nar = archive(&[
+        ("default.nix", "if builtins.baseNameOf (toString ./.) == \"EXPECTED\" then import ./name.nix else abort \"bad origin\"".replace("EXPECTED",path.rsplit('/').next().unwrap()).as_str()),
+        ("name.nix", "\"generated-package\""),
+        ("data", "generated-package")
+    ]);
+    let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
+    let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+    let inputs = &[bound];
+    let expected = step(r#"mk "generated-package""#).unwrap();
+    assert_eq!(with_imports(expr, inputs).unwrap(), expected);
+    assert_eq!(
+        with_imports(r#"mk (builtins.readFile "${generated.dev}/data")"#, inputs).unwrap(),
+        expected
+    );
+    assert_eq!(
+        with_imports(r#"mk (import "${generated.dev}/name.nix")"#, inputs).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn never_exposes_the_archive_to_plain_strings_or_another_output() {
+    let EvaluationStep::NeedsOutput { producer, .. } = step("import generated.dev").unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    let nar = archive(&[("default.nix", "abort \"do not read this\"")]);
+    let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
+    let bind = || ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+    assert!(
+        ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &source)
+            .is_err()
+    );
+    assert!(matches!(
+        with_imports("import generated.dev", &[bind(), bind()]),
+        Err(Error::InvalidPackage(_))
+    ));
+    for expr in ["import generated", "import (mk \"other\")"] {
+        assert!(matches!(
+            with_imports(expr, &[bind()]),
+            Ok(EvaluationStep::NeedsOutput { .. })
+        ));
+    }
+    for expr in [
+        format!("import \"{path}/default.nix\""),
+        "import (builtins.unsafeDiscardStringContext generated.dev.outPath)".into(),
+        r#"import "${generated.dev}/../default.nix""#.into(),
+    ] {
+        let err = with_imports(&expr, &[bind()]).unwrap_err();
+        assert!(
+            matches!(err.root(), Error::Unsupported(_) | Error::InvalidSourcePath),
+            "{expr}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_second_demand_uses_a_distinct_graph_and_archive() {
+    let expr = r#"mk (import (mk (import generated.dev)))"#;
+    let EvaluationStep::NeedsOutput {
+        producer: first, ..
+    } = step(expr).unwrap()
+    else {
+        panic!()
+    };
+    let name = archive(&[("default.nix", "\"second\"")]);
+    let value = archive(&[("default.nix", "\"answer\"")]);
+    let source = LargeSource::verify(&name.nar, &name.hash).unwrap();
+    let answer = LargeSource::verify(&value.nar, &value.hash).unwrap();
+    let first_import =
+        ImportedOutput::from_trusted_output(&first, &first.outputs()["dev"], &source).unwrap();
+    let EvaluationStep::NeedsOutput {
+        producer: second, ..
+    } = with_imports(expr, std::slice::from_ref(&first_import)).unwrap()
+    else {
+        panic!()
+    };
+    assert_ne!(first.drv_path, second.drv_path);
+    assert_eq!(second.derivations.len(), 1);
+    let second_import =
+        ImportedOutput::from_trusted_output(&second, &second.outputs()["out"], &answer).unwrap();
+    assert_eq!(
+        with_imports(expr, &[second_import, first_import]).unwrap(),
+        step(r#"mk "answer""#).unwrap()
+    );
 }

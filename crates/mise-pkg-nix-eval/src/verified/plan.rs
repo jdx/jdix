@@ -28,7 +28,9 @@ pub enum EvaluationStep {
 /// Like [super::resolve_installable_at_with_sources], but return the build
 /// graph for the first derivation output the evaluator needs to read. The
 /// caller must authenticate the root, lock and supplied sources as for that
-/// function. No outputs are read, built or fetched. Other errors propagate.
+/// function. Only caller-supplied imported outputs are readable. Pass the
+/// same inputs with the additional authenticated output to retry. Nothing
+/// is built or fetched here. Other errors propagate.
 pub fn plan_installable_at(
     lock: &str,
     root: &LargeSource<'_>,

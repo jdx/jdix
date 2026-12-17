@@ -16,6 +16,7 @@ pub(super) struct Archives<'a> {
     trees: Vec<OnceCell<Archive<'a>>>,
     // Plain path lookup must never reveal extra fetchTree inputs or their copies.
     visible_sources: usize,
+    imports: BTreeMap<(&'a str, &'a str), TreeId>,
     copy_index: Cell<usize>,
     slots: Vec<OnceCell<(Rc<str>, Source<'a>)>>,
     // Symlinks to one canonical path share a slot. A copied root has
@@ -83,6 +84,34 @@ impl<'a> Bundle<'a> {
         Some((archive.storage.source(), archive.root.as_str()))
     }
 
+    // This lookup is reserved for context strings whose complete path and
+    // output were checked against a freshly evaluated derivation.
+    pub(crate) fn imported_output<'t>(
+        &self,
+        drv: &str,
+        name: &str,
+        text: &'t str,
+    ) -> Result<Option<(TreeId, &'t str)>> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let Some(&tree) = archives.imports.get(&(drv, name)) else {
+            return Ok(None);
+        };
+        let root = &archives.tree(tree)?.root;
+        let rest = text
+            .strip_prefix(root)
+            .and_then(|suffix| {
+                if suffix.is_empty() {
+                    Some("")
+                } else {
+                    suffix.strip_prefix('/')
+                }
+            })
+            .ok_or(Error::InvalidPackage(
+                "incorrect import from derivation path",
+            ))?;
+        Ok(Some((tree, rest)))
+    }
+
     /// Find the archive whose logical store path is `text` or a parent of
     /// it, and return the remaining relative path.
     pub(crate) fn archive_tree<'t>(&self, text: &'t str) -> Option<(TreeId, &'t str)> {
@@ -121,13 +150,14 @@ impl<'a> Bundle<'a> {
         sources: &[&'a LargeSource<'a>],
         limits: &crate::archive::Limits,
     ) -> Result<(Self, parse::Expr)> {
-        Self::from_archives_with_extras(expression, sources, std::iter::empty(), limits)
+        Self::from_archives_with_extras(expression, sources, std::iter::empty(), &[], limits)
     }
 
     pub(crate) fn from_archives_with_extras(
         expression: &str,
         sources: &[&'a LargeSource<'a>],
         extras: impl Iterator<Item = &'a LargeSource<'a>>,
+        outputs: &[crate::verified::ImportedOutput<'a>],
         limits: &crate::archive::Limits,
     ) -> Result<(Self, parse::Expr)> {
         let bytes = limits
@@ -144,6 +174,25 @@ impl<'a> Bundle<'a> {
                 source: trees.len(),
                 storage: Storage::Input(source),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
+                paths: RefCell::default(),
+            }));
+        }
+        let mut imports = BTreeMap::new();
+        for output in outputs {
+            let index = trees.len();
+            if imports
+                .insert((output.drv, output.name), TreeId::archive(index))
+                .is_some()
+            {
+                return Err(Error::InvalidPackage(
+                    "duplicate import from derivation output",
+                ));
+            }
+            trees.push(OnceCell::from(Archive {
+                copied: Cell::new(false),
+                source: index,
+                storage: Storage::Input(output.archive),
+                root: output.path.to_owned(),
                 paths: RefCell::default(),
             }));
         }
@@ -165,6 +214,7 @@ impl<'a> Bundle<'a> {
                     copy_index: Cell::new(16 << 20),
                     trees,
                     visible_sources: sources.len(),
+                    imports,
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),

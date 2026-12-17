@@ -10,8 +10,10 @@
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
 mod fetch_tree;
+mod import;
 mod plan;
 pub use fetch_tree::{GitHubTree, SourceOptions};
+pub use import::ImportedOutput;
 pub use plan::{EvaluationStep, plan_installable_at};
 
 use crate::archive::{Limits, on_worker};
@@ -333,7 +335,9 @@ pub fn resolve_installable_at_with_git(
 /// An exact `fetchTree` request can read its entire archive, including from
 /// transitive code. Extra trees cannot replace lock inputs, overlap an
 /// existing GitHub pin, or be selected by a plain store path. The root,
-/// locked nodes and additional trees together may number at most 512.
+/// locked nodes, additional trees and imported outputs together may number
+/// at most 512. Supplying an [ImportedOutput] explicitly authorizes the
+/// evaluator to read that output for an exact derivation reference.
 pub fn resolve_installable_at_with_sources(
     lock: &str,
     root: &LargeSource<'_>,
@@ -414,6 +418,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
             "null",
             &sources,
             options.fetch_trees.iter().map(|tree| tree.archive),
+            options.imports,
             &limits,
         )?;
         let ignored = locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
