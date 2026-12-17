@@ -44,8 +44,9 @@
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.
-//! `builtins.split` accepts nonempty literal delimiters, escaped ERE
-//! metacharacters, and an optional capture around the whole delimiter.
+//! `builtins.split` accepts nonempty literal delimiters with escaped ERE
+//! metacharacters, or a single ASCII bracket set repeated with `+`. Either
+//! delimiter can be enclosed in a capture.
 //!
 //! `builtins.splitVersion` splits a string at dots, hyphens and transitions
 //! between ASCII digits and other characters. It preserves leading zeros

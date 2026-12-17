@@ -1,14 +1,52 @@
-use super::{Eval, Head, Id, Thunk};
+use super::{Eval, Head, Id, Thunk, class::Class};
 use crate::{Error, Result};
 use std::rc::Rc;
 
-// Only accept EREs with a single nonempty literal match. This avoids
-// approximating POSIX leftmost-longest semantics with a different dialect.
-fn delimiter(pattern: &str) -> Result<(String, bool)> {
+enum Delimiter {
+    Literal(String),
+    Run(Class),
+}
+
+impl Delimiter {
+    // Each supported delimiter is nonempty and has a unique longest
+    // match at the first matching position.
+    fn next<'s>(&self, text: &'s str) -> Option<(&'s str, &'s str, &'s str)> {
+        let (start, length) = match self {
+            Self::Literal(literal) => (text.find(literal)?, literal.len()),
+            Self::Run(class) => {
+                let start = text.bytes().position(|byte| class.contains(byte))?;
+                // An ASCII class either matches all bytes of a non-ASCII
+                // character (negated set) or none, so runs cannot split UTF-8.
+                let length = text[start..]
+                    .bytes()
+                    .take_while(|&byte| class.contains(byte))
+                    .count();
+                (start, length)
+            }
+        };
+        let (field, rest) = text.split_at(start);
+        let (matched, tail) = rest.split_at(length);
+        Some((field, matched, tail))
+    }
+}
+
+fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
     const META: &str = r"\[{()^$?*+|.";
     let unsupported = Error::Unsupported("split regular expression");
     let group = pattern.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
-    let mut chars = group.unwrap_or(pattern).chars();
+    let body = group.unwrap_or(pattern);
+    if let Some(bracket) = body.strip_prefix('[') {
+        if !body.is_ascii() || body.contains('\0') || body.len() > 1024 {
+            return Err(unsupported);
+        }
+        let mut bytes = bracket.bytes().peekable();
+        let class = Class::parse(&mut bytes).ok_or(unsupported.clone())?;
+        if bytes.next() != Some(b'+') || bytes.next().is_some() {
+            return Err(unsupported);
+        }
+        return Ok((Delimiter::Run(class), group.is_some()));
+    }
+    let mut chars = body.chars();
     let mut literal = String::new();
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -25,7 +63,7 @@ fn delimiter(pattern: &str) -> Result<(String, bool)> {
     if literal.is_empty() {
         return Err(unsupported);
     }
-    Ok((literal, group.is_some()))
+    Ok((Delimiter::Literal(literal), group.is_some()))
 }
 
 impl<'a> Eval<'a> {
@@ -34,32 +72,33 @@ impl<'a> Eval<'a> {
             return Err(Error::Type("string pattern for split"));
         };
         self.charge(pattern.len())?;
-        let (literal, capture) = delimiter(&pattern)?;
+        let (delimiter, capture) = delimiter(&pattern)?;
         let input = self.force(arg, depth)?;
         let (Head::String(text) | Head::ContextString(text, _)) = &input else {
             return Err(Error::Type("string argument to split"));
         };
         self.charge(text.len())?;
+        let mut ids = Vec::new();
+        let mut tail = text.as_ref();
+        while let Some((field, matched, rest)) = delimiter.next(tail) {
+            self.charge(256 + field.len())?;
+            ids.push(self.push(Thunk::Done(Head::String(field.into()))));
+            let mut captures = Vec::new();
+            if capture {
+                self.charge(128 + matched.len())?;
+                captures.push(self.push(Thunk::Done(Head::String(matched.into()))));
+            }
+            ids.push(self.push(Thunk::Done(Head::List(Rc::new(captures)))));
+            tail = rest;
+        }
         // An unmatched split retains the input itself. After a match the
         // fragments and captures are new context-free strings.
-        if matches!(input, Head::ContextString(..)) && !text.contains(&literal) {
+        if ids.is_empty() && matches!(input, Head::ContextString(..)) {
             self.charge(128)?;
             return Ok(Head::List(Rc::new(vec![arg])));
         }
-        let mut ids = Vec::new();
-        for part in text.split(&literal) {
-            if !ids.is_empty() {
-                self.charge(128)?;
-                let mut captures = Vec::new();
-                if capture {
-                    self.charge(128 + literal.len())?;
-                    captures.push(self.push(Thunk::Done(Head::String(literal.as_str().into()))));
-                }
-                ids.push(self.push(Thunk::Done(Head::List(Rc::new(captures)))));
-            }
-            self.charge(128 + part.len())?;
-            ids.push(self.push(Thunk::Done(Head::String(part.into()))));
-        }
+        self.charge(128 + tail.len())?;
+        ids.push(self.push(Thunk::Done(Head::String(tail.into()))));
         Ok(Head::List(Rc::new(ids)))
     }
 }

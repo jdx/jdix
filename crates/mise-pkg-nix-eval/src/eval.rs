@@ -2,6 +2,7 @@ mod arithmetic;
 mod attributes;
 mod bindings;
 mod builtins;
+mod class;
 mod context;
 #[cfg(feature = "verified-sources")]
 mod derivation;

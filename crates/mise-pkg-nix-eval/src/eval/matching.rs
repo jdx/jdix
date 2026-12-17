@@ -1,8 +1,6 @@
-mod class;
-
+use super::class::Class;
 use super::{Eval, Head, Id, Thunk};
 use crate::{Error, Result};
-use class::Class;
 use std::ops::Range;
 use std::rc::Rc;
 
