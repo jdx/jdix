@@ -4,6 +4,7 @@ use crate::{Error, Result};
 
 #[derive(Clone, Copy)]
 pub(super) enum Primitive {
+    SourceFetcher(&'static str),
     FunctionArgs,
     FromJson,
     FromToml,
@@ -120,6 +121,9 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            // Resolving a function value is pure. Applying it would need an
+            // authenticated input supplied by the caller. Never fetch here.
+            Primitive::SourceFetcher(name) => Err(Error::UnsupportedBuiltin(name.into())),
             // The public result carries only the primary error. Nix uses the
             // first argument solely for trace rendering. Even a failing
             // context leaves the original error intact.
