@@ -443,6 +443,23 @@ impl<'a> Eval<'a> {
                 ancestors.pop();
             }
             Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
+            #[cfg(feature = "verified-sources")]
+            Head::Path(literal) if mode == Coercion::Explicit => {
+                // toString preserves the lexical suffix, even for a symlink
+                // or missing file. The string grants no import authority.
+                self.charge(literal.target_len() + 128)?;
+                let root = self
+                    .imports
+                    .as_ref()
+                    .and_then(|i| i.archive_root())
+                    .ok_or(Error::Unsupported("path string coercion"))?;
+                let (_, path) = literal.target();
+                output.push_str(root);
+                if !path.is_empty() {
+                    output.push('/');
+                    output.push_str(&path);
+                }
+            }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),
             Head::Builtins => return Err(Error::Unsupported("builtins attribute set")),

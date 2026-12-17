@@ -27,6 +27,12 @@ impl<'a> LargeSource<'a> {
         self.0.nar_hash()
     }
 
+    /// Logical path of the complete archive with Nix's default fetchTree name.
+    /// This computes an identity without writing to the host store.
+    pub fn source_path(&self) -> Result<String, crate::Error> {
+        crate::identity::nar("source", self.0.digest, &[])
+    }
+
     /// Uncompressed bytes charged to a caller's aggregate archive budget.
     pub fn nar_size(&self) -> usize {
         self.0.nar_size()

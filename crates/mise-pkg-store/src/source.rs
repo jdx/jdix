@@ -41,6 +41,7 @@ pub enum Entry<'a> {
 /// borrow the input and retain their original bytes, including NULs.
 pub struct VerifiedSource<'a> {
     nar_hash: String,
+    digest: [u8; 32],
     nar_size: usize,
     entries: BTreeMap<Box<[u8]>, Entry<'a>>,
 }
@@ -67,7 +68,8 @@ impl<'a> VerifiedSource<'a> {
         if nar.len() > max_nar {
             return Err(invalid("source NAR exceeds size limit"));
         }
-        let actual = BASE64_STANDARD.encode(Sha256::digest(nar));
+        let digest = Sha256::digest(nar);
+        let actual = BASE64_STANDARD.encode(digest);
         if nar_hash.strip_prefix("sha256-") != Some(&actual) {
             return Err(invalid("source NAR SHA-256 mismatch"));
         }
@@ -81,6 +83,7 @@ impl<'a> VerifiedSource<'a> {
         })?;
         Ok(Self {
             nar_hash: format!("sha256-{actual}"),
+            digest: digest.into(),
             nar_size: nar.len(),
             entries: index.entries,
         })

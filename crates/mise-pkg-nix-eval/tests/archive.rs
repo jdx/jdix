@@ -154,3 +154,30 @@ fn symlink_target_is_an_archive_name_not_a_path_literal() {
         Ok(Value::Int(42))
     );
 }
+
+#[test]
+fn explicit_path_strings_use_the_complete_verified_source() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    // Nix 2.36 fetchTree on the restored fixture, with the default name.
+    let root = "/nix/store/p9v9mhmxjzjyq54pvqf4d41182axa4vv-source";
+    for (expr, suffix) in [
+        ("toString ./.", ""),
+        ("toString ./.version", "/.version"),
+        ("builtins.toString ./lib/../missing", "/missing"),
+        ("toString ./lib/version", "/lib/version"),
+    ] {
+        assert_eq!(
+            Nix2_36.evaluate_archive(expr, &source),
+            Ok(Value::String(format!("{root}{suffix}")))
+        );
+    }
+    for expr in [
+        "builtins.readFile (toString ./.version)",
+        "import (toString ./lib)",
+        r#""${./lib}""#,
+        "toString ../escape",
+    ] {
+        assert!(Nix2_36.evaluate_archive(expr, &source).is_err(), "{expr}");
+    }
+}

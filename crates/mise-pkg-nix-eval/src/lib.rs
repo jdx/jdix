@@ -239,6 +239,8 @@ pub enum CompatibilityTarget {
 impl CompatibilityTarget {
     /// Evaluate an expression at the root of a caller-verified archive.
     /// Only relative path literals grant access to `import` and `builtins.readFile`.
+    /// Explicit `toString` uses the logical `fetchTree` path for the complete
+    /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when
     /// imported via a link. The calling expression is separate from the tree.
     /// The expression and demanded files share 1 MiB, 128 files and the

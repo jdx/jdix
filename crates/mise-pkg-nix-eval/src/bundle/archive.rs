@@ -9,6 +9,7 @@ use std::io::ErrorKind;
 // slots on demand, never copy or UTF-8 decode the rest of the archive.
 pub(super) struct Archive<'a> {
     source: &'a LargeSource<'a>,
+    root: String,
     slots: Vec<OnceCell<(String, Source<String>)>>,
     bytes: Cell<usize>,
     // Cache link traversal too. A directory has no file slot.
@@ -16,6 +17,10 @@ pub(super) struct Archive<'a> {
 }
 
 impl<'a> Bundle<'a> {
+    pub(crate) fn archive_root(&self) -> Option<&str> {
+        self.archive.as_ref().map(|archive| archive.root.as_str())
+    }
+
     pub(crate) fn from_archive(
         expression: &str,
         source: &'a LargeSource<'a>,
@@ -33,6 +38,7 @@ impl<'a> Bundle<'a> {
                 state,
                 archive: Some(Archive {
                     source,
+                    root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
                     slots: (1..MAX_FILES).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),
                     paths: RefCell::default(),
