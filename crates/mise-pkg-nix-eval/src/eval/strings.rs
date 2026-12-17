@@ -169,6 +169,13 @@ impl<'a> Eval<'a> {
             }
             Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
             #[cfg(feature = "verified-sources")]
+            Head::ArchiveAncestor(path)
+                if matches!(mode, Coercion::Explicit | Coercion::PathName) =>
+            {
+                self.charge(path.len())?;
+                output.text.push_str(path);
+            }
+            #[cfg(feature = "verified-sources")]
             Head::Path(literal) if matches!(mode, Coercion::Explicit | Coercion::PathName) => {
                 // toString preserves the lexical suffix, even for a symlink
                 // or missing file. The string grants no import authority.
@@ -188,22 +195,37 @@ impl<'a> Eval<'a> {
                 use std::io::ErrorKind;
                 self.charge(512 + literal.target_len())?;
                 let (tree, path) = literal.target();
-                let (source, _) = self.archive(tree)?;
-                let root_copy = path.is_empty();
-                let copied = source
-                    .copied_path_metered(&path, |bytes| {
-                        self.charge(bytes + 32)
-                            .map_err(|_| ErrorKind::QuotaExceeded.into())
-                    })
-                    .map_err(|err| match err.kind() {
-                        ErrorKind::QuotaExceeded => Error::Limit,
-                        ErrorKind::NotFound => Error::MissingSource(path),
-                        _ => Error::InvalidSourcePath,
-                    })?;
+                let (source, root) = self.archive(tree)?;
+                // A locked flake already resides at <hash>-source. Copying
+                // its root keeps that complete basename, unlike the first
+                // import of a standalone archive named "source".
+                let flake_root = path.is_empty() && self.identities.records.is_some();
+                let charge = |bytes| {
+                    self.charge(bytes + 32)
+                        .map_err(|_| ErrorKind::QuotaExceeded.into())
+                };
+                let copied = if flake_root {
+                    let name = root.rsplit('/').next().unwrap();
+                    source.named_path_metered("", name, charge)
+                } else {
+                    source.copied_path_metered(&path, charge)
+                }
+                .map_err(|err| match err.kind() {
+                    ErrorKind::QuotaExceeded => Error::Limit,
+                    ErrorKind::NotFound => Error::MissingSource(path.clone()),
+                    _ => Error::InvalidSourcePath,
+                })?;
+                if flake_root {
+                    self.imports
+                        .as_ref()
+                        .ok_or(Error::InvalidSourcePath)?
+                        .bundle
+                        .register_root_copy(tree, &copied)?;
+                }
                 output.text.push_str(&copied);
                 let deps = output.context.entry(copied.into()).or_default();
                 deps.path = true;
-                deps.archive_root_copy |= root_copy;
+                deps.archive_root_copy |= path.is_empty();
             }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),

@@ -124,6 +124,9 @@ enum Head<'a> {
     String(Rc<str>),
     ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
+    // Lexical parents above a verified source. No tree ID or file access.
+    #[cfg(feature = "verified-sources")]
+    ArchiveAncestor(&'static str),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,

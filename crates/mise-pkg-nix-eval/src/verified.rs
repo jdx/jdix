@@ -203,8 +203,9 @@ impl FlakeClosure {
 /// `readDir` accept an input, its `outPath` or a string below it.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
-/// except for work. Planning the entire closure allows 288 times the usual
-/// work budget, shared across all trees on one scoped worker. Large closures
+/// with larger shared budgets of 1,024 files, 2,048 lookup paths, 7 MiB
+/// of source, 688,128 tokens and 288 times the usual work budget across
+/// all trees on one scoped worker. Large closures
 /// can require over 1 GiB of memory. Bound concurrent calls independently.
 /// Unsupported built-ins and features fail
 /// with an error naming them, wrapped in [Error::At] with the position of
