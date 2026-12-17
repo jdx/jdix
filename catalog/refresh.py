@@ -1,6 +1,8 @@
 """Renew the signed feed for reviewed resolutions. No package execution."""
 
 import base64
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from hashlib import sha256
 from http.client import HTTPSConnection
 import json
@@ -17,6 +19,11 @@ from catalog.rows import approved, resolution
 
 ROOT = Path(__file__).resolve().parents[1]
 TTL = 7 * 86400
+# Bound the union across reviewed rows separately from Rust's per-closure
+# checks. Keep the previous 1,024 × 64 KiB worst-case metadata budget.
+MAX_OBJECTS = 8192
+MAX_METADATA = 64 << 20
+CAPTURE_WORKERS = 4
 OBJECT = re.compile(
     r"([0123456789abcdfghijklmnpqrsvwxyz]{32})-[a-zA-Z0-9+._?=-]{1,211}"
 )
@@ -51,29 +58,59 @@ def fetch(name):
     raise RuntimeError(f"could not fetch {name}")
 
 
+def _references(name, data):
+    refs = [
+        line[11:].strip()
+        for line in data.decode().splitlines()
+        if line.startswith("References:")
+    ]
+    if len(refs) > 1:
+        raise ValueError(f"invalid references for {name}")
+    return refs[0].split() if refs else []
+
+
 def capture(rows, dest):
     """Only discover object names here. Rust verifies the complete signed closure."""
     dest.mkdir()
-    remaining = {row["store_path"].removeprefix("/nix/store/") for row in rows}
-    seen = set()
-    while remaining:
-        item = remaining.pop()
+    remaining = deque()
+    seen = {}
+
+    def enqueue(item):
         match = OBJECT.fullmatch(item)
-        if not match or len(seen) >= 1024:
-            raise ValueError("invalid or oversized reference set")
-        seen.add(item)
+        if not match:
+            raise ValueError("invalid reference")
         name = match[1] + ".narinfo"
-        data = fetch(name)
-        (dest / name).write_bytes(data)
-        refs = [
-            line[11:].strip()
-            for line in data.decode().splitlines()
-            if line.startswith("References:")
-        ]
-        if len(refs) > 1:
-            raise ValueError(f"invalid references for {name}")
-        if refs:
-            remaining.update(set(refs[0].split()) - seen)
+        if name in seen:
+            if seen[name] != item:
+                raise ValueError(f"conflicting store paths for {name}")
+            return
+        if len(seen) >= MAX_OBJECTS:
+            raise ValueError(f"catalog capture exceeds {MAX_OBJECTS} objects")
+        seen[name] = item
+        remaining.append(name)
+
+    for row in rows:
+        enqueue(row["store_path"].removeprefix("/nix/store/"))
+
+    # Only the coordinator expands the graph and writes files. Count queued
+    # names against the limit before issuing any requests for them.
+    total = 0
+    active = {}
+    with ThreadPoolExecutor(max_workers=CAPTURE_WORKERS) as pool:
+        while remaining or active:
+            while remaining and len(active) < CAPTURE_WORKERS:
+                name = remaining.popleft()
+                active[pool.submit(fetch, name)] = name
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                name = active.pop(future)
+                data = future.result()
+                total += len(data)
+                if total > MAX_METADATA:
+                    raise ValueError(f"catalog capture exceeds {MAX_METADATA} metadata bytes")
+                for item in _references(name, data):
+                    enqueue(item)
+                (dest / name).write_bytes(data)
 
 
 def check_build():
