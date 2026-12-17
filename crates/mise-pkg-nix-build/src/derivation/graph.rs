@@ -374,6 +374,35 @@ impl BuildGraph {
             .collect())
     }
 
+    // Only the authenticated receipt reader can reach this path. Recompute
+    // each recipe with the same graph walk, with no executor or fetcher.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replay(&self, records: &[crate::LocalBuild]) -> Result<StoreOutput, BuildError> {
+        if self.nodes.len() != records.len()
+            || self.nodes.iter().zip(records).any(|(node, record)| {
+                !matches!(node.recipe, Recipe::Build(_))
+                    || record.drv.strip_prefix(STORE) != Some(node.name.as_str())
+            })
+        {
+            return Err(Invalid("unexpected local build graph".into()));
+        }
+        let mut records = records.iter();
+        self.run(&mut BuildCache::default(), None, |plan| {
+            let record = records
+                .next()
+                .ok_or_else(|| Invalid("missing local build".into()))?;
+            if plan.recipe_id() != record.recipe_id || plan.store_path() != record.store_path {
+                return Err(Invalid("changed local recipe or output".into()));
+            }
+            private_dir(&plan.directory)?;
+            let output = plan.audit()?;
+            if output.object.nar_hash != record.nar_hash {
+                return Err(BuildError::Output(plan.output_path()));
+            }
+            Ok(output)
+        })
+    }
+
     fn run(
         &self,
         cache: &mut BuildCache,
