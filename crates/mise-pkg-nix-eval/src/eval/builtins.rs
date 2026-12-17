@@ -15,6 +15,8 @@ pub(super) enum Primitive {
     Slice { start: Id, length: Id },
     CompareVersions(Option<Id>),
     LessThan(Option<Id>),
+    AddErrorContext,
+    ContextBody,
     Seq(Option<Id>),
     DeepSeq(Option<Id>),
     Abort,
@@ -77,6 +79,11 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
+            // The public result carries only the primary error. Nix uses the
+            // first argument solely for trace rendering. Even a failing
+            // context leaves the original error intact.
+            Primitive::AddErrorContext => Ok(Head::Primitive(Primitive::ContextBody)),
+            Primitive::ContextBody => self.force(arg, depth),
             Primitive::Seq(None) => Ok(Head::Primitive(Primitive::Seq(Some(arg)))),
             Primitive::DeepSeq(None) => Ok(Head::Primitive(Primitive::DeepSeq(Some(arg)))),
             Primitive::Seq(Some(first)) => {

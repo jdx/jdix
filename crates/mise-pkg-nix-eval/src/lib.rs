@@ -52,6 +52,8 @@
 //! returns -1, 0 or 1 using Nix component order. The optional [CompatibilityTarget]
 //! enables version and pure environment queries. Other unsupported built-ins still fail closed.
 //! `abort` and `builtins.abort` return [Error::Abort] when demanded.
+//! `builtins.addErrorContext` preserves the primary error. Trace messages
+//! are not rendered, so the context expression remains unevaluated.
 //!
 //! `builtins.head` forces only the first element. `builtins.tail` returns the
 //! remaining elements without forcing any of them. Both require nonempty lists.

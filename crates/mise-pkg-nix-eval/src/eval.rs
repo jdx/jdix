@@ -247,6 +247,10 @@ impl<'a> Eval<'a> {
                 "__genericClosure",
                 Thunk::Done(Head::Primitive(Primitive::GenericClosure)),
             ),
+            (
+                "__addErrorContext",
+                Thunk::Done(Head::Primitive(Primitive::AddErrorContext)),
+            ),
             ("__seq", Thunk::Done(Head::Primitive(Primitive::Seq(None)))),
             (
                 "__deepSeq",
