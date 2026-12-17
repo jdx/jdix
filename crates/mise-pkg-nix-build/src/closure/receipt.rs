@@ -81,7 +81,9 @@ impl SubstitutionReceipt {
     /// stable ancestors and mounts. Keep the result immutable and available
     /// throughout use. Apply [crate::AppProgram::path] separately for apps.
     /// A damaged or unsupported result is an error. This API never repairs
-    /// or removes it. See [mise_pkg_relocate::verify_relocated] for limits.
+    /// or removes it. Use [Self::replay] into a new empty prefix on hosts
+    /// without mount IDs or extended attribute inspection, or with automatic
+    /// SELinux labels. See [mise_pkg_relocate::verify_relocated] for limits.
     pub fn verify_relocated(
         &self,
         closure: &FlakeClosure,

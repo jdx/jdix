@@ -113,6 +113,6 @@ fn rejects_additional_file_metadata() {
         verify_relocated(source.path(), prefix, &objects)
             .unwrap_err()
             .kind(),
-        std::io::ErrorKind::Unsupported
+        std::io::ErrorKind::InvalidData
     );
 }

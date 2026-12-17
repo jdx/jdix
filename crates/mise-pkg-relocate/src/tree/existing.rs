@@ -12,14 +12,14 @@ use std::path::Path;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Existing {
-    device: u64,
+    mount: u64,
 }
 
 impl Existing {
     pub(crate) fn open(prefix: &Path, paths: &Paths) -> io::Result<Self> {
         super::check_prefix(prefix)?;
         let target = Self {
-            device: prefix.symlink_metadata()?.dev(),
+            mount: checked_mount(prefix)?,
         };
         target.directory(prefix)?;
         names(
@@ -32,12 +32,11 @@ impl Existing {
     fn metadata(self, path: &Path) -> io::Result<fs::Metadata> {
         let meta = path.symlink_metadata()?;
         if meta.uid() != rustix::process::geteuid().as_raw()
-            || meta.dev() != self.device
+            || checked_mount(path)? != self.mount
             || (!meta.is_dir() && meta.nlink() != 1)
         {
             return Err(mismatch(path));
         }
-        check_attributes(path)?;
         Ok(meta)
     }
 
@@ -97,22 +96,66 @@ pub(super) fn names<'a>(dir: &Path, expected: impl Iterator<Item = &'a OsStr>) -
     Ok(())
 }
 
-// Recreating the bytes alone does not authenticate capabilities or ACLs.
+// OverlayFS files and their parent can have different device numbers.
+// Check the actual mount instead, which also rejects same-device bind mounts.
 #[cfg(target_os = "linux")]
-fn check_attributes(path: &Path) -> io::Result<()> {
-    // A single byte suffices to distinguish an empty list from a
-    // nonempty one without allocating based on candidate metadata.
-    match rustix::fs::llistxattr(path, &mut [0; 1][..]) {
-        Ok(0) => Ok(()),
-        Ok(_) | Err(rustix::io::Errno::RANGE) => {
-            Err(unsupported("cannot verify relocated extended attributes"))
-        }
+fn checked_mount(path: &Path) -> io::Result<u64> {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+
+    let id = StatxFlags::MNT_ID;
+    let info = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, id)?;
+    if info.stx_mask & id.bits() == 0 {
+        return Err(unsupported("cannot determine relocation mount ID"));
+    }
+    let mut buf = [0; SELINUX.len()];
+    let names = rustix::fs::llistxattr(path, &mut buf[..]).map(|size| &buf[..size]);
+    check_attributes(names)?;
+    Ok(info.stx_mnt_id)
+}
+
+#[cfg(target_os = "linux")]
+const SELINUX: &[u8] = b"security.selinux\0";
+
+// NARs have no labels. An inherited SELinux label is indistinguishable
+// from a later edit without a trusted policy for this prefix. Distinguish
+// that limitation from unexpected metadata such as capabilities or ACLs.
+#[cfg(target_os = "linux")]
+fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<()> {
+    use rustix::io::Errno;
+    match names {
+        Ok([]) => Ok(()),
+        Ok(SELINUX) => Err(unsupported("cannot authenticate SELinux labels for reuse")),
+        Err(Errno::NOTSUP) => Err(unsupported("reuse requires extended attribute inspection")),
+        Ok(_) | Err(Errno::RANGE) => Err(invalid("unexpected relocated extended attributes")),
         Err(e) => Err(e.into()),
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn distinguishes_platform_limits_from_unexpected_metadata() {
+    use rustix::io::Errno;
+    use std::io::ErrorKind;
+    for result in [Ok(SELINUX), Err(Errno::NOTSUP)] {
+        assert_eq!(
+            check_attributes(result).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+    for result in [Ok(b"security.capability\0".as_slice()), Err(Errno::RANGE)] {
+        assert_eq!(
+            check_attributes(result).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    assert_eq!(
+        check_attributes(Err(Errno::ACCESS)).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+}
+
 #[cfg(not(target_os = "linux"))]
-fn check_attributes(_: &Path) -> io::Result<()> {
+fn checked_mount(_: &Path) -> io::Result<u64> {
     Err(unsupported(
         "cannot verify relocated metadata on this platform",
     ))

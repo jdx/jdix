@@ -142,8 +142,11 @@ pub fn relocate(
 /// using it. The caller authenticates the complete ordered closure and its
 /// source trees, and ensures stable, trusted mounts. Checks every alias,
 /// directory entry, link target, file mode and byte against the transformation
-/// for this exact prefix. Additional links to files, extended attributes and
-/// images requiring ad hoc signing are unsupported. A mismatch is an error.
+/// for this exact prefix. Requires Linux statx mount IDs and inspectable
+/// extended attributes. Nested mounts, additional links to files, extended
+/// attributes and images requiring ad hoc signing are rejected. This includes
+/// automatically assigned SELinux labels, which a NAR cannot authenticate.
+/// Use fresh [relocate] into a separate empty prefix on unsupported hosts.
 pub fn verify_relocated(
     extracted: &Path,
     prefix: &Path,
