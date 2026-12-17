@@ -13,7 +13,7 @@ use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure}
 use crate::{BuildError, BuildPlan};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub(super) const LAUNCHER: &str = "/usr/bin/sandbox-exec";
@@ -57,11 +57,18 @@ fn setup_failure(success: bool, stderr: &str) -> Option<String> {
     Some(diagnostic(stderr, "sandbox-exec failed"))
 }
 
+// Seatbelt file rules do not revoke access to already open handles.
+fn sandbox_command() -> Command {
+    let mut command = Command::new(LAUNCHER);
+    command.env_clear();
+    agent_bridle_fdguard::deny_inherited_fds(&mut command);
+    command
+}
+
 pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     let program = "/usr/bin/true";
     let profile = format!("{BASE}(allow process-exec file-read* (literal \"{program}\"))\n");
-    let output = match Command::new(LAUNCHER)
-        .env_clear()
+    let output = match sandbox_command()
         .arg("-p")
         .arg(profile)
         .arg(program)
@@ -104,25 +111,21 @@ impl Profile {
     }
 }
 
-fn profile(plan: &BuildPlan) -> Profile {
+fn profile(inputs: &[PathBuf], directory: &Path) -> Profile {
     let mut profile = Profile {
         text: format!("{BASE}(allow process-exec file-read* (literal \"{ENV}\"))\n"),
         params: Vec::new(),
     };
-    for path in &plan.inputs {
+    for path in inputs {
         profile.allow("process-exec file-read*", "subpath", path);
     }
-    profile.allow(
-        "process-exec file-read* file-write*",
-        "subpath",
-        &plan.directory,
-    );
+    profile.allow("process-exec file-read* file-write*", "subpath", directory);
     // Programs such as shells call getcwd, which needs to stat every ancestor
     // of the build directory. Metadata never includes a directory's entries.
-    let ancestors: BTreeSet<_> = plan
-        .inputs
+    let ancestors: BTreeSet<_> = inputs
         .iter()
-        .chain([&plan.directory])
+        .map(PathBuf::as_path)
+        .chain([directory])
         .flat_map(|path| path.ancestors().skip(1))
         .filter(|path| path.parent().is_some())
         .collect();
@@ -133,6 +136,14 @@ fn profile(plan: &BuildPlan) -> Profile {
 }
 
 pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, BuildError> {
+    isolate_command(&plan.inputs, &plan.directory, builder)
+}
+
+pub(crate) fn isolate_command(
+    inputs: &[PathBuf],
+    directory: &Path,
+    builder: &Command,
+) -> Result<Command, BuildError> {
     let program = builder.get_program();
     let assignment =
         |key: &std::ffi::OsStr| key.is_empty() || key.as_encoded_bytes().contains(&b'=');
@@ -143,9 +154,9 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
             "builder path or environment name for sandbox-exec".into(),
         ));
     }
-    let Profile { text, params } = profile(plan);
-    let mut sandbox = Command::new(LAUNCHER);
-    sandbox.env_clear().current_dir(plan.directory.join("work"));
+    let Profile { text, params } = profile(inputs, directory);
+    let mut sandbox = sandbox_command();
+    sandbox.current_dir(directory.join("work"));
     for param in params {
         sandbox.arg("-D").arg(param);
     }
@@ -167,23 +178,31 @@ pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
     /// copied platform binary at exec unless it is signed again, and an ad
     /// hoc signature is part of the bytes, so the copy can move anywhere.
     pub(crate) fn shell() -> Vec<u8> {
+        signed_copy("/bin/dash")
+    }
+
+    pub(crate) fn signed_copy(source: &str) -> Vec<u8> {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sh");
-        fs::copy("/bin/dash", &path).unwrap();
-        let status = Command::new("/usr/bin/codesign")
+        // Only the bytes belong in the fixture. Do not copy the host's
+        // extended attributes or permissions into the signing input.
+        fs::write(&path, fs::read(source).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new("/usr/bin/codesign")
             .env_clear()
             .args(["--force", "--sign", "-", "--timestamp=none"])
             .arg(&path)
-            .stderr(Stdio::null())
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "codesign failed");
+        assert!(
+            output.status.success(),
+            "codesign {source} failed: {output:?}"
+        );
         fs::read(path).unwrap()
     }
 

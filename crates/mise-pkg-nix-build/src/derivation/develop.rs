@@ -2,25 +2,35 @@
 
 use super::store::{Context, LocalObject, Pool, StorePlan, check_sandbox_paths};
 use super::{Derivation, STORE};
-use crate::{BuildError, Input, SandboxError, check_sandbox};
+use crate::{BuildError, Input};
+#[cfg(target_os = "linux")]
+use crate::{SandboxError, check_sandbox};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::os::fd::OwnedFd;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::OsStr,
+    os::fd::OwnedFd,
+    path::{Component, PathBuf},
+    process::{Command, ExitStatus, Output},
+};
+
+#[cfg(target_os = "macos")]
+mod darwin;
 
 // Source at Bash top level so declarations survive. Keep the original argv
 // even if setup uses `set --`. Never interpolate user text into shell code.
 const SETUP: &str = r#"
 set -e
+readonly mise_dev_home="$NIX_BUILD_TOP"
 readonly mise_dev_dir="$1"
 shift
 readonly -a mise_dev_argv=("$@")
 set --
 # Check access under the actual sandbox identity before setup runs.
-if [[ $mise_dev_dir != /build ]] &&
+if [[ $mise_dev_dir != "$mise_dev_home" ]] &&
    [[ ! -r /workspace || ! -x /workspace || ! -r $mise_dev_dir || ! -x $mise_dev_dir ]]; then
     echo "development checkout or working directory is inaccessible in the sandbox" >&2
     exit 125
@@ -29,23 +39,23 @@ trap 'if (( $? == 0 )); then echo "stdenv setup exited before the command" >&2; 
 . "$stdenv/setup" </dev/null >&2
 mise_setup_status=$?
 if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
-export HOME=/build
+export HOME="$mise_dev_home"
 builtin cd -P -- "$mise_dev_dir" || exit 125
 [[ . -ef "$mise_dev_dir" ]] || exit 125
-if [[ $mise_dev_dir != /build && $PWD != /workspace && $PWD != /workspace/* ]]; then
+if [[ $mise_dev_dir != "$mise_dev_home" && $PWD != /workspace && $PWD != /workspace/* ]]; then
     exit 125
 fi
 exec -- "${mise_dev_argv[@]}"
 "#;
 
-/// A Linux development shell for a single-output stdenv derivation using Bash.
+/// A development shell for a single-output stdenv derivation using Bash.
 /// Structured shell roots are unsupported. A structured stdenv input may
 /// still provide the shell used to run a conventional root.
 ///
 /// Like `nix develop --command`, run the tool in the environment initialized
 /// by the shell's stdenv instead of building the shell output. This is a pure,
 /// disposable environment with no host network or inherited environment.
-/// Only [Self::status_trusted_in] mounts a checkout. The user shell hook
+/// Only Linux `status_trusted_in` mounts a checkout. The user shell hook
 /// is returned as data and never evaluated.
 pub struct DevShellPlan {
     plan: StorePlan,
@@ -128,12 +138,15 @@ impl DevShellPlan {
             SETUP.into(),
             "mise-develop".into(),
         ];
-        // StorePlan already resolved output placeholders. Redirect those
-        // references along with out to the command's private build tree.
-        let output = format!("{STORE}{out}");
-        for value in plan.env.values_mut() {
-            if value.contains(&output) {
-                *value = value.replace(&output, "/build/out");
+        // On macOS the work directory is only known at execution. Rewrite
+        // the resolved output placeholders there along with the inputs.
+        #[cfg(target_os = "linux")]
+        {
+            let output = format!("{STORE}{out}");
+            for value in plan.env.values_mut() {
+                if value.contains(&output) {
+                    *value = value.replace(&output, "/build/out");
+                }
             }
         }
         plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
@@ -144,7 +157,10 @@ impl DevShellPlan {
     pub fn shell_hook(&self) -> Option<&str> {
         self.hook.as_deref()
     }
+}
 
+#[cfg(target_os = "linux")]
+impl DevShellPlan {
     /// Run one explicit argv with null stdin and captured stdout and stderr.
     /// The caller must trust setup, all inputs and the command, keep the
     /// objects immutable and impose resource limits. Every call gets a fresh /build.
@@ -210,11 +226,13 @@ impl DevShellPlan {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Checkout {
     root: OwnedFd,
     cwd: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl Checkout {
     fn open(root: &Path, cwd: &Path) -> Result<Self, BuildError> {
         use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};

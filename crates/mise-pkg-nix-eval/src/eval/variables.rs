@@ -14,11 +14,17 @@ impl<'a> Eval<'a> {
         fields: &[(FieldName<'_>, Id)],
         name: &str,
     ) -> Result<Option<Id>> {
-        Ok(self.field_index(fields, name)?.map(|i| fields[i].1))
+        let (index, found) = self.field_index(fields, name)?;
+        Ok(found.then(|| fields[index].1))
     }
 
     // Charge before each comparison, including repeated long common prefixes.
-    fn field_index(&mut self, fields: &[(FieldName<'_>, Id)], name: &str) -> Result<Option<usize>> {
+    // Return the insertion index and whether the key exists.
+    pub(super) fn field_index(
+        &mut self,
+        fields: &[(FieldName<'_>, Id)],
+        name: &str,
+    ) -> Result<(usize, bool)> {
         let mut start = 0;
         let mut end = fields.len();
         while start < end {
@@ -26,12 +32,12 @@ impl<'a> Eval<'a> {
             let key = &fields[mid].0;
             self.charge(1 + key.len().min(name.len()))?;
             match name.cmp(key) {
-                Ordering::Equal => return Ok(Some(mid)),
+                Ordering::Equal => return Ok((mid, true)),
                 Ordering::Less => end = mid,
                 Ordering::Greater => start = mid + 1,
             }
         }
-        Ok(None)
+        Ok((start, false))
     }
 
     // Every call of a lambda binds the same sorted parameter names, including
@@ -69,7 +75,7 @@ impl<'a> Eval<'a> {
         env: &Env<'a>,
     ) -> Result<Option<(LexicalSlot, Id)>> {
         for (parents, frame) in frames(env).enumerate() {
-            if let Some(index) = self.field_index(&frame.fields, name)? {
+            if let (index, true) = self.field_index(&frame.fields, name)? {
                 return Ok(Some((
                     LexicalSlot { parents, index },
                     frame.fields[index].1,

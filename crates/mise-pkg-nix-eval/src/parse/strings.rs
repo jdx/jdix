@@ -100,7 +100,9 @@ impl Parser<'_> {
                 .map_or(Expr::BlockedPath, Expr::Path))
         };
         let Some(prefix) = first.strip_suffix("${") else {
-            return if first.starts_with('/') {
+            return if first == "/." {
+                Ok(Expr::FilesystemRoot)
+            } else if first.starts_with('/') {
                 Ok(Expr::BlockedPath)
             } else {
                 relative(first)

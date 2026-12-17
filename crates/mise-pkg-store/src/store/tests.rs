@@ -181,6 +181,52 @@ fn a_cache_cannot_use_another_cache_key_for_its_response() {
 }
 
 #[test]
+fn source_mtimes_are_normalized_and_verified_on_reuse() {
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().canonicalize().unwrap().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let source = tree("bin", "bin");
+    let identity = crate::identity::nar("source", Sha256::digest(&source).into(), &[]).unwrap();
+    let installed = install_source(&store, &identity, &source).unwrap();
+    let file = installed.path.join("bin");
+    let link = installed.path.join("link");
+    for path in [&installed.path, &file, &link] {
+        let meta = path.symlink_metadata().unwrap();
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (1, 0));
+        utimensat(
+            CWD,
+            path,
+            &Timestamps {
+                last_access: Timespec {
+                    tv_sec: 0,
+                    tv_nsec: UTIME_OMIT,
+                },
+                last_modification: Timespec {
+                    tv_sec: 2,
+                    tv_nsec: 0,
+                },
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+        let error = install_source(&store, &identity, &source).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("modification time"));
+        assert_eq!(path.symlink_metadata().unwrap().mtime(), 2);
+        nar::normalize_mtime(path).unwrap();
+    }
+    assert_eq!(
+        install_source(&store, &identity, &source).unwrap(),
+        installed
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"data");
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("bin"));
+    fs::set_permissions(&installed.path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
 fn a_recovered_cache_cannot_replace_a_conflicting_fallback_object() {
     use std::cell::Cell;
 
@@ -294,6 +340,7 @@ fn concurrent_publish_and_warm_verification() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&file, b"edit").unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+    nar::normalize_mtime(&file).unwrap();
     let err = cache.install(&store).unwrap_err();
     assert!(err.to_string().contains("SHA-256 mismatch"));
     assert_eq!(fs::read(file).unwrap(), b"edit");

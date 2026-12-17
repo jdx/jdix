@@ -1,12 +1,35 @@
 //! [Nix Archive format](https://nix.dev/manual/nix/latest/protocols/nix-archive)
 use super::{HashSet, PREFIX, Stage, invalid};
 use crate::nar::{self, MAGIC, MAX_DEPTH, MAX_NODES, Sink, padding, write_string as string};
+use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+
+// Normalize the metadata omitted by the NAR that builders can observe.
+const STORE_MTIME: Timespec = Timespec {
+    tv_sec: 1,
+    tv_nsec: 0,
+};
+
+pub(super) fn normalize_mtime(path: &Path) -> io::Result<()> {
+    utimensat(
+        CWD,
+        path,
+        &Timestamps {
+            last_access: Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_OMIT,
+            },
+            last_modification: STORE_MTIME,
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(io::Error::from)
+}
 
 fn check_link(target: &Path, depth: usize) -> io::Result<()> {
     // Permit leading .. within this object. After a named component, .. is
@@ -173,18 +196,22 @@ impl<R: Read> Sink<R> for Extraction<'_> {
     }
 
     fn file(&mut self, path: &[u8], executable: bool, input: &mut R, len: u64) -> io::Result<()> {
-        let mut file = File::create_new(self.path(path))?;
+        let path = self.path(path);
+        let mut file = File::create_new(&path)?;
         if io::copy(&mut input.take(len), &mut file)? != len {
             return Err(invalid("truncated NAR file"));
         }
         let mode = if executable { 0o555 } else { 0o444 };
         file.set_permissions(fs::Permissions::from_mode(mode))?;
+        normalize_mtime(&path)?;
         file.sync_all()
     }
 
     fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize) -> io::Result<()> {
         let target = Path::new(OsStr::from_bytes(&target));
-        symlink(self.links.local(target, depth)?, self.path(path))
+        let path = self.path(path);
+        symlink(self.links.local(target, depth)?, &path)?;
+        normalize_mtime(&path)
     }
 }
 
@@ -207,6 +234,9 @@ fn encode_node(
         return Err(invalid("stored tree exceeds depth limit"));
     }
     let meta = path.symlink_metadata()?;
+    if meta.mtime() != STORE_MTIME.tv_sec || meta.mtime_nsec() != STORE_MTIME.tv_nsec {
+        return Err(invalid("noncanonical store modification time"));
+    }
     let mode = meta.mode() & 0o7777;
     string(out, b"(")?;
     string(out, b"type")?;

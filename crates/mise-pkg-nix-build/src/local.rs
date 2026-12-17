@@ -155,6 +155,17 @@ impl LocalFlake {
         FetchedSources::fetch_cached(&self.lock, Sha256::digest(&self.lock).into(), cache, fetch)
     }
 
+    /// Resolve the lock with a transport that can also fetch `git` inputs,
+    /// as described by [FetchedSources::fetch_with]. As for [Self::fetch],
+    /// the caller must authorize this root first.
+    pub fn fetch_with<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+    ) -> Result<FetchedSources, BuildError> {
+        FetchedSources::fetch_with(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
+    }
+
     /// Evaluate one package from this snapshot and its verified inputs.
     /// Multiple packages can reuse the same downloads.
     pub fn closure(

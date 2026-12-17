@@ -3,7 +3,7 @@ use std::str::Bytes;
 
 // Only ASCII bytes occur in the pattern. Negation complements the result
 // for every input byte, including bytes above 127.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Class {
     mask: u128,
     negated: bool,

@@ -72,11 +72,10 @@ and digest. Record acquisition time in `time` if available.
 
 Archive the capture with independently pinned ledger digests. Store absent
 responses as absent observations and take another capture for an updated
-release. To select jobs for collection, inspect the shard rows with `stage`
-set to `job` and `reason` set to `uncaptured`. Start with a small explicit
-batch and collect Hydra and narinfo metadata only. Each root can contribute at
-most 48 signed objects. An optional `inputs/priority.txt` lists preferred
-attributes, one per line, and changes inventory order only.
+release. To select jobs from pinned candidate shards, use the batch planner
+below. Each root can contribute at most 48 signed objects. An optional
+`inputs/priority.txt` lists preferred attributes, one per line, and
+changes inventory order only.
 
 ## What the reports establish
 
@@ -109,6 +108,31 @@ The manifest digest authenticates the generated report when pinned
 independently. The candidate tree sets `approved` to false and fits the
 existing native batch planner. Keep the capture and generated reports in a
 private workspace. The replay itself runs offline.
+
+## Plan collection across shards
+
+Use the candidate manifest and the approved rows bound to it to plan up to
+20 jobs for new tools or platforms, with a tool's platforms adjacent in
+the sweep. The planner reads the recorded job status and uses the native
+checker's executable names. Existing approved platform pins enter the
+release comparison path below.
+
+```sh
+python3 -B -m catalog.discovery.plan_jobs "$candidates" "$manifest_digest" \
+  --approved "$verified_rows" "$approved_digest" --limit 20 > "$job_plan"
+```
+
+Pass the entries from `jobs` to `collect batch` as `--job` arguments
+against the same release capture. Resume unfinished jobs in the batch.
+Pass `next_cursor` as `--after` to continue the sweep. For a sweep started
+with `--shard`, supply the same two-digit hexadecimal bucket on resume.
+The cursor stays tied to its sweep scope, release evaluation and approval
+baseline even after replaying fresh observations. A null cursor completes
+the selected shard or the whole release, according to the sweep scope.
+
+If rebuilding a capture without its old observations, replay the replacement
+capture into a fresh candidate directory first. Use that directory and its
+new manifest digest to restart the sweep without `--after`.
 
 ## Compare pinned releases for updates
 
