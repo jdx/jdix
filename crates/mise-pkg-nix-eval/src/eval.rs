@@ -133,6 +133,18 @@ pub(crate) fn run(
     eval.materialize(head, &mut Vec::new())
 }
 
+#[cfg(feature = "verified-sources")]
+pub(crate) fn archive(
+    expr: &Expr,
+    bundle: &Bundle<'_>,
+    target: crate::CompatibilityTarget,
+) -> Result<Value> {
+    let (mut eval, globals) = Eval::new(expr, false, Some(bundle))?;
+    eval.target = Some(target);
+    let head = eval.evaluate(expr, &globals, 0)?;
+    eval.materialize(head, &mut Vec::new())
+}
+
 pub(crate) fn package(
     expr: &Expr,
     bundle: Option<&Bundle<'_>>,
