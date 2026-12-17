@@ -199,6 +199,7 @@ class Recorder:
             replace_bytes(root / name, data)
         for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
             sync_directory(directory)
+        sync_directory(root.parent.resolve(strict=True))
         replace_bytes(root / "sources.jsonl", ledger)
         sync_directory(root)
         self.ledger = ledger
@@ -217,6 +218,7 @@ def private_capture(root):
     try:
         require(stat.S_ISREG(os.fstat(fd).st_mode), "expected a regular capture lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sync_directory(root.parent.resolve(strict=True))
         yield
     finally:
         os.close(fd)

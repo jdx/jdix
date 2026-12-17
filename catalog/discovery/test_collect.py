@@ -18,7 +18,7 @@ class Collector(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
 
     @patch("catalog.discovery.collect.time.sleep")
     @patch("catalog.discovery.collect.http.client.HTTPSConnection")
@@ -176,18 +176,29 @@ class Collector(unittest.TestCase):
     def test_payload_directories_are_synced_before_publishing_ledger(self):
         transport = Mock()
         transport.get.return_value = b"verified"
+        capture = self.root / "capture"
         with patch("catalog.discovery.collect.replace_bytes", wraps=replace_bytes) as replace, patch(
             "catalog.discovery.collect.sync_directory"
         ) as sync:
             events = Mock()
             events.attach_mock(replace, "replace")
             events.attach_mock(sync, "sync")
-            Recorder(self.root, transport).get("new/nested/job", JOB, 128)
+            Recorder(capture, transport).get("new/nested/job", JOB, 128)
         self.assertEqual(events.mock_calls, [
-            call.replace(self.root / "new/nested/job", b"verified"),
-            call.sync(self.root / "new/nested"),
-            call.sync(self.root / "new"),
+            call.replace(capture / "new/nested/job", b"verified"),
+            call.sync(capture / "new/nested"),
+            call.sync(capture / "new"),
+            call.sync(capture),
             call.sync(self.root),
-            call.replace(self.root / "sources.jsonl", (self.root / "sources.jsonl").read_bytes()),
-            call.sync(self.root),
+            call.replace(capture / "sources.jsonl", (capture / "sources.jsonl").read_bytes()),
+            call.sync(capture),
         ])
+
+    def test_private_capture_syncs_its_parent_when_reached_through_a_symlink(self):
+        parent = self.root / "storage"
+        parent.mkdir()
+        link = self.root / "linked"
+        link.symlink_to(parent, target_is_directory=True)
+        with patch("catalog.discovery.collect.sync_directory") as sync:
+            with private_capture(link / "capture"):
+                sync.assert_called_once_with(parent.resolve())
