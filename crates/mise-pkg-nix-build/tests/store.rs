@@ -29,6 +29,8 @@ const SCRIPT: &str = r#"#!/nix/store/11111111111111111111111111111111-busybox/bi
 set -eu
 test ! -e /proc/self/fd/9
 test ! -e /proc/self/fd/117
+echo builder-progress
+echo builder-diagnostic >&2
 bin=/nix/store/11111111111111111111111111111111-busybox/bin
 $bin/mkdir -p "$out/bin" "$out/share"
 printf '%s\n' "$data/value" > "$out/share/ref"
@@ -141,6 +143,27 @@ fn build(
     let mut outputs = BuildGraph::from_json(&json, DRV, builds, inputs)?
         .execute_trusted(&mut BuildCache::default())?;
     Ok(outputs.remove("out").unwrap())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn builder_logs_go_to_stderr() {
+    // Capture the host streams separately, as a script reading the result path would.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "builds_at_store_paths_detects_references_and_relocates",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{stdout}\n{stderr}");
+    for marker in ["builder-progress", "builder-diagnostic"] {
+        assert!(!stdout.contains(marker), "{stdout}");
+        assert!(stderr.contains(marker), "{stderr}");
+    }
 }
 
 #[test]
