@@ -185,6 +185,12 @@ continues to fail. A missing or incomplete GitHub
 response stays available for retry. A previously verified response is reused,
 and a report without pending evidence makes no requests.
 
+The captured GitHub release observations describe one point in time. To
+compare against a later upstream stable release for the same channel,
+start with a new upstream evidence directory and an empty ledger. Reuse
+the release capture and candidate tree, including their Hydra and
+cache evidence.
+
 After acquiring jobs, replay the candidate capture and pass the resulting
 manifest digest to a new comparison. Use the ledger digest from acquisition
 when it returns one, or the existing digest for a jobs-only run. The new

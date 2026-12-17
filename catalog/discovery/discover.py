@@ -155,7 +155,7 @@ def release_tag_segment(tag):
         "unsupported release tag",
     )
     encoded = quote(tag, safe="")
-    require(len(encoded) <= 512, "oversized release tag")
+    require(len(encoded) + len(".json") <= 255, "oversized release tag filename")
     return encoded
 
 

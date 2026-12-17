@@ -202,11 +202,11 @@ class Replay(unittest.TestCase):
         old = "0" * 40
         pair = f"{old}...{self.revision}"
         ancestry = f"ancestry/{pair}.json"
-        latest = "releases/sample/project/latest.json"
+        latest = "releases/tags/tags/latest.json"
         origin = "https://api.github.com/repos"
         requests = {
             ancestry: f"{origin}/NixOS/nixpkgs/compare/{pair}?page=2&per_page=1",
-            latest: f"{origin}/sample/project/releases/latest",
+            latest: f"{origin}/tags/tags/releases/latest",
         }
         report = self.update_report([], requests)
 

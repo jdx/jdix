@@ -8,7 +8,7 @@ from urllib.parse import unquote, urlsplit
 
 from catalog.discovery.capture import Missing, decode, digest, read
 from catalog.discovery.collect import (
-    GITHUB_COMPARE, MAX_JOBS, MAX_NARINFO, Recorder, Transport, collect,
+    GITHUB_COMPARE, GITHUB_RELEASE, MAX_JOBS, MAX_NARINFO, Recorder, Transport, collect,
     private_capture, update_observation,
 )
 from catalog.discovery.discover import GITHUB, release_time, require
@@ -33,11 +33,14 @@ def validate_response(raw, request):
             "incomplete or inconsistent nixpkgs ancestry",
         )
     else:
+        release = GITHUB_RELEASE.fullmatch(request.path)
+        require(release, "expected an upstream release endpoint")
         release_time(document)
         tag = document["tag_name"]
         require(isinstance(tag, str) and 0 < len(tag) <= 512, "invalid upstream release tag")
-        if "/tags/" in request.path:
-            require(tag == unquote(request.path.rsplit("/", 1)[1]), "upstream release tag mismatch")
+        endpoint = release[2]
+        if endpoint.startswith("tags/"):
+            require(tag == unquote(endpoint[5:]), "upstream release tag mismatch")
 
 
 def acquire(report_path, expected, capture, evidence, *, jobs_limit, job_offset=0, narinfos, github_requests):
