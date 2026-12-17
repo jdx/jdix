@@ -66,6 +66,7 @@ pub(crate) struct LexicalSlot {
 }
 
 pub(crate) enum Expr {
+    CurrentPosition(Option<Position>),
     Int(i64),
     String(String),
     Interpolate(Vec<Expr>),
@@ -74,6 +75,7 @@ pub(crate) enum Expr {
     Var(String, Cell<Option<LexicalSlot>>),
     Path(Rc<SourcePath>),
     BlockedPath,
+    InterpolatedPath(Vec<Expr>),
     FetchUrlPath,
     // The name inside <...>. No search path is ever configured.
     LookupPath(String),
@@ -581,6 +583,14 @@ impl<'a> Parser<'a> {
                     fields: self.bindings("}", depth)?,
                 }
             }
+            // Nix expands this token at its expression site, even under
+            // a binding named __curPos. Attribute names and inherit are
+            // parsed separately and still refer to ordinary names.
+            "__curPos" => {
+                let pos = self.position();
+                self.take();
+                Expr::CurrentPosition(pos)
+            }
             name if identifier(name) => Expr::Var(self.take().to_owned(), Cell::default()),
             lexer::FETCH_URL => {
                 self.take();
@@ -590,18 +600,9 @@ impl<'a> Parser<'a> {
                 self.take();
                 Expr::LookupPath(lexer::lookup_token(text).unwrap_or_default().to_owned())
             }
-            // An absolute literal never names a file in the source tree.
-            // Retain no target, even if it points inside the archive's store path.
-            text if lexer::absolute_path(text) => {
-                self.take();
-                Expr::BlockedPath
+            text if lexer::absolute_path(text) || lexer::relative_path(text) => {
+                self.path_literal(depth)?
             }
-            text if lexer::relative_path(text) => SourcePath::parse(
-                self.origin.clone().ok_or(Error::Unsupported("paths"))?,
-                self.take(),
-            )?
-            .map(Rc::new)
-            .map_or(Expr::BlockedPath, Expr::Path),
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,
             text if text.starts_with(|c: char| c.is_ascii_digit()) => {

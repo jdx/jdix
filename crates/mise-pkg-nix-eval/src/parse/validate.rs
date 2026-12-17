@@ -126,6 +126,7 @@ fn visit<'a>(
         | Expr::Update(terms)
         | Expr::List(terms)
         | Expr::Concat(terms)
+        | Expr::InterpolatedPath(terms)
         | Expr::Interpolate(terms) => {
             if let Expr::Call(func, _) = expr {
                 visit(func, scopes, free)?;
@@ -145,7 +146,8 @@ fn visit<'a>(
             visit(yes, scopes, free)?;
             visit(no, scopes, free)?;
         }
-        Expr::Int(_)
+        Expr::CurrentPosition(_)
+        | Expr::Int(_)
         | Expr::String(_)
         | Expr::Path(_)
         | Expr::BlockedPath

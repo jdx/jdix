@@ -365,13 +365,14 @@ impl CompatibilityTarget {
     /// strings for the store, its parents or the archive fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
-    /// Static absolute path literals can occur in unused expressions. Forcing
-    /// one returns [Error::InvalidSourcePath], even for a path inside the archive.
+    /// `./dir/${name}` and `/${base}/${name}` can extend a verified path
+    /// with plain strings. An absolute literal or string cannot supply a base,
+    /// even if it spells a store path. Unused interpolations still parse.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete
     /// archive named `source`. Rendering a path grants no filesystem access.
     /// A module uses its resolved archive path as its origin, even when
     /// imported via a link. The calling expression is separate from the tree.
-    /// `builtins.unsafeGetAttrPos` reports the resolved logical source filename
+    /// `__curPos` and `builtins.unsafeGetAttrPos` report the resolved logical source filename
     /// and one-based line and byte column. Expression-only bindings and fields
     /// without positions yield null. Internal derivation positions are unsupported.
     /// The expression and demanded files share 1 MiB, 128 files and the
