@@ -12,6 +12,7 @@
 
 mod declarations;
 mod fetch;
+mod release;
 mod source;
 mod trees;
 mod wire;
@@ -128,8 +129,9 @@ impl std::error::Error for Error {
 /// Resolve input names from the declared root of a v7 lock.
 ///
 /// Accepts up to 256 KiB, 512 nodes, 4096 edges, 256 bytes per label or
-/// input name and 64 components per follows path. Only default-host GitHub
-/// and GitLab sources with a full revision and SHA-256 NAR pin are supported.
+/// input name and 64 components per follows path. Supports default-host GitHub
+/// and GitLab sources and official unstable-channel nixexprs release archives.
+/// All require a full revision and a SHA-256 NAR pin.
 /// The `original` reference is descriptive and never used for resolution.
 /// Resolved `follows` edges can refer to the root. Other cycles are rejected.
 ///

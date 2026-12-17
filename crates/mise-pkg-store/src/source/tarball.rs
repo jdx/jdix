@@ -134,7 +134,7 @@ pub fn nar_from_tarball(
 /// Nix would copy them into its store. Paths are slash-separated and
 /// relative. Parent directories are implied, so empty directories and
 /// symlinks cannot be expressed. Reject duplicates, conflicting entries,
-/// traversal and archives larger than [super::LargeSource::MAX_NAR].
+/// traversal and archives exceeding the store's NAR limits.
 pub fn nar_from_files<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a [u8], bool)>,
 ) -> io::Result<Vec<u8>> {
@@ -143,9 +143,13 @@ pub fn nar_from_files<'a>(
     // and contents once, so their sum is a lower bound on its size.
     // Encoding checks the full size, including shared directory names.
     let mut size = 0usize;
+    let mut entries = 1;
     let mut data = Vec::new();
     for (path, contents, executable) in files {
         let parts = components(path.as_bytes())?;
+        if parts.len() > MAX_DEPTH {
+            return Err(invalid("source files exceed the archive depth limit"));
+        }
         let (name, parents) = parts
             .split_last()
             .ok_or_else(|| invalid("invalid source file path"))?;
@@ -156,13 +160,24 @@ pub fn nar_from_files<'a>(
             .ok_or_else(|| invalid("source files exceed the archive size limit"))?;
         let mut dir = &mut root;
         for part in parents {
-            let node = dir
-                .entry(part.to_vec())
-                .or_insert_with(|| Node::Directory(BTreeMap::new()));
+            let node = match dir.entry(part.to_vec()) {
+                Slot::Occupied(slot) => slot.into_mut(),
+                Slot::Vacant(slot) => {
+                    entries += 1;
+                    if entries > nar::MAX_NODES {
+                        return Err(invalid("source files exceed the archive entry limit"));
+                    }
+                    slot.insert(Node::Directory(BTreeMap::new()))
+                }
+            };
             let Node::Directory(children) = node else {
                 return Err(invalid("source file path conflicts with a file"));
             };
             dir = children;
+        }
+        entries += 1;
+        if entries > nar::MAX_NODES {
+            return Err(invalid("source files exceed the archive entry limit"));
         }
         let range = reserve_file(&mut data, contents.len(), super::LargeSource::MAX_NAR)?;
         data.extend_from_slice(contents);

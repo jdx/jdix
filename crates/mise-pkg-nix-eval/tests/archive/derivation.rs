@@ -281,6 +281,26 @@ fn references_need_context_and_never_grant_path_access() {
 }
 
 #[test]
+fn fixed_decimals_in_structured_attributes_match_nix_2_36() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+        (derivation {
+            name = "fixed-decimals"; system = "x86_64-linux"; builder = "/dummy";
+            __structuredAttrs = true;
+            values = [ 0.0 (builtins.fromJSON "-0.0") 0.69 52.3 10.0 ];
+            metadata = builtins.toJSON { level = 4.9; ratio = 0.75; };
+        }).drvPath
+    "#;
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::String(
+            "/nix/store/9s5075swnirr4jwn0bnpvmsln923aqx5-fixed-decimals.drv".into()
+        ))
+    );
+}
+
+#[test]
 fn structured_inputs_preserve_types_and_dependency_edges() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();

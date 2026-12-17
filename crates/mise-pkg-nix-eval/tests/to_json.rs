@@ -47,6 +47,41 @@ fn hooks_take_precedence_over_typed_out_paths() {
 }
 
 #[test]
+fn fixed_decimals_keep_float_spelling_and_signed_zero() {
+    let expr = r#"builtins.toJSON {
+        a = [ 0.0 (builtins.fromJSON "-0.0") 0.5 0.69 0.75 4.9 52.3 ];
+        b = [ 9999999999999.99 (-99999999999999.9) 999999999999999.0 ];
+    }"#;
+    assert_eq!(
+        evaluate(expr),
+        Ok(Value::String(
+            r#"{"a":[0.0,-0.0,0.5,0.69,0.75,4.9,52.3],"b":[9999999999999.99,-99999999999999.9,999999999999999.0]}"#.into()
+        ))
+    );
+}
+
+#[test]
+fn refuses_ambiguous_floats_instead_of_rounding_them_for_json() {
+    // For example, Nix 2.36 spells the third value -0.07756299999999999.
+    for number in [
+        "0.001",
+        "0.30000000000000004",
+        "-0.077563",
+        "10000000000000.01",
+        "100000000000000.1",
+        "1e15",
+        "1e-5",
+    ] {
+        let expr = format!(r#"__toJSON {{ x = builtins.fromJSON "{number}"; }}"#);
+        assert_eq!(
+            evaluate(&expr),
+            Err(Error::Unsupported("JSON float formatting")),
+            "{number}"
+        );
+    }
+}
+
+#[test]
 fn encoding_obeys_data_depth_and_work_limits() {
     for expr in [
         "let a = [a]; in builtins.toJSON a",

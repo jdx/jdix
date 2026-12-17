@@ -94,20 +94,22 @@ pub fn check_declarations(
     with_graph(root, lock, archives, |_| Ok(()))
 }
 
-/// Which derivation to select from a locked flake.
+/// Which derivation to select from a locked flake. Supply a decoded
+/// attribute path without the leading `#`. A leading dot bypasses the
+/// system prefixes. Quote a whole component to include literal dots.
+/// Output specifiers and paths longer than 4096 bytes are unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Installable<'a> {
-    /// A literal package name under `packages` or `legacyPackages`.
+    /// A `nix build` output. An empty fragment tries `packages.<system>.default`
+    /// then `defaultPackage.<system>`. An explicit name tries `packages` and
+    /// `legacyPackages` for this system, then the root outputs.
     Package(&'a str),
     /// A `nix develop` output. An omitted or empty fragment tries
     /// `devShells.<system>.default`, `devShell.<system>`,
     /// `packages.<system>.default`, then `defaultPackage.<system>`.
     /// An explicit name (including `default`) tries `devShells`, `packages`
     /// and `legacyPackages` for the system, then the root outputs.
-    /// Supply a decoded, unquoted attribute path without the leading `#`.
-    /// A leading dot bypasses the system prefixes. Output specifiers and
-    /// paths longer than 4096 bytes are unsupported.
     DevShell(Option<&'a str>),
     /// A `nix run` output. Search as for [Self::DevShell], replacing
     /// `devShells` and `devShell` with `apps` and `defaultApp`.
@@ -181,9 +183,9 @@ impl FlakeClosure {
     }
 }
 
-/// Evaluate `packages.<system>.<package>` of a locked flake, falling back
-/// to `legacyPackages.<system>.<package>` as `nix build` does, and return
-/// its complete derivation closure.
+/// Evaluate the [Installable::Package] fragment of a locked flake and
+/// return its complete derivation closure. Pass the empty string to
+/// request the implicit default.
 ///
 /// `root` is the root flake's directory as a verified archive, which Nix
 /// would copy to the store. Its `flake.lock` must be exactly `lock`, as
@@ -208,6 +210,11 @@ impl FlakeClosure {
 /// `builtins.path` can also compute the store identity of a regular file
 /// from its exact logical path in a verified archive. Such plain strings
 /// support no filters, links, directory copies, reads or imports.
+///
+/// `builtins.fetchTree` can reuse a verified GitHub input by exact `owner`,
+/// `repo` and full `rev` with `type = "github"`. An optional `narHash` must
+/// match. The locked archive must have a timestamp and no revision count.
+/// Missing or conflicting inputs and other fetch options fail without I/O.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
 /// with larger shared budgets of 1,408 files, 2,048 lookup paths, 8.25 MiB
@@ -361,6 +368,7 @@ pub fn resolve_installable_at_with_git(
                 label.clone(),
                 LockedNode {
                     tree,
+                    pin: node.source.as_ref(),
                     flake: node.flake,
                     dir,
                     inputs: &node.inputs,
@@ -397,7 +405,7 @@ pub fn resolve_installable_at_with_git(
     })
 }
 
-// The metadata Nix's fetchers report for a locked GitHub or GitLab input.
+// Revision metadata for a locked input.
 fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
     let mut info = vec![
         ("narHash", Meta::Text(pin.nar_hash.clone())),

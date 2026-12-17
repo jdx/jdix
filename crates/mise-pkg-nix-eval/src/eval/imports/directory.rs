@@ -101,8 +101,13 @@ impl<'a> Eval<'a> {
             }
         };
         let Some(tree) = target else { return Ok(None) };
-        // Text that leaves the tree, such as a parent component, is no
-        // path inside it.
+        // A fetchTree user can supply "." as the default subdirectory.
+        // Strip only this leading component after authenticating the root.
+        // archive_entry still rejects parent, empty and interior dot components.
+        let rest = match deps.archive_copy {
+            Some(ArchiveCopy::Root(_)) => rest.strip_prefix("./").unwrap_or(rest),
+            _ => rest,
+        };
         Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
     }
 

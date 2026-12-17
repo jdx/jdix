@@ -16,9 +16,9 @@ mod native;
 mod relocated;
 pub(crate) mod store;
 mod structured;
-pub use fixed::Fetcher;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use fixed::{Download, FixedSource, fetch_input};
+pub(crate) use fixed::{Download, FixedSource, fetch_input, supplied_nar_hash};
+pub use fixed::{Fetcher, PublicGoProxy};
 pub use graph::{BuildCache, BuildGraph};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::AppProgram;
@@ -149,6 +149,8 @@ impl Derivation {
                 | "__sandboxProfile"
                 | "__propagatedSandboxProfile"
                 | "__propagatedImpureHostDeps"
+                | "disallowedReferences"
+                | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
                 // Ordinary Darwin stdenv declares these system files even for

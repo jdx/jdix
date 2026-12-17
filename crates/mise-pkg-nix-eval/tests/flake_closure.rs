@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 
 #[path = "flake_closure/copies.rs"]
 mod copies;
+#[path = "flake_closure/fetch_tree.rs"]
+mod fetch_tree;
 #[path = "flake_closure/metadata.rs"]
 mod metadata;
 #[path = "flake_closure/tails.rs"]
@@ -606,4 +608,24 @@ fn filter_source_captures_the_named_nar_with_executable_metadata() {
     let nar = nar_from_files([("keep", b"one".as_slice(), true)]).unwrap();
     assert_eq!(result.sources, [path.to_owned()].into());
     assert_eq!(result.generated_sources, [(path.to_owned(), nar)].into());
+}
+
+#[test]
+fn release_tarballs_require_the_pinned_nar_before_evaluation() {
+    let pkgs = nixpkgs();
+    let channel = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
+    let flake = ROOT.replace("github:example/pkgs", channel);
+    let node = json!({
+        "original":{"type":"tarball","url":channel},
+        "locked":{"type":"tarball","url":"https://releases.nixos.org/nixos/unstable/nixos-26.11pre1234.0123456789ab/nixexprs.tar.xz",
+            "rev":REV,"lastModified":123,"narHash":pkgs.hash}
+    });
+    let lock = lock(json!({"nixpkgs":node}), json!({"nixpkgs":"nixpkgs"}));
+    let inputs = [("nixpkgs", &pkgs)];
+    let actual = closure(&flake, &lock, &inputs, "default").unwrap();
+    let expected = closure(ROOT, &root_lock(&pkgs), &inputs, "default").unwrap();
+    assert_eq!(actual.drv_path, expected.drv_path);
+    let changed = archive(&[("flake.nix", PKGS_FLAKE)]);
+    let wrong = closure(&flake, &lock, &[("nixpkgs", &changed)], "default").unwrap_err();
+    assert!(matches!(wrong, Error::Inputs(_)), "{wrong:?}");
 }

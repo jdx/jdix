@@ -4,6 +4,11 @@ use std::rc::Rc;
 
 enum Delimiter {
     Literal(String),
+    Either(char, char),
+    Edge {
+        start: bool,
+        atom: EdgeAtom,
+    },
     Padded(String),
     Separated {
         atom: char,
@@ -17,11 +22,16 @@ enum Delimiter {
 }
 
 impl Delimiter {
-    // Each supported delimiter is nonempty and has a unique longest
-    // match at the first matching position.
+    // Each delimiter has a unique longest match at the first matching
+    // position. Only an edge can match the empty string.
     fn next<'s>(&self, text: &'s str) -> Option<(&'s str, &'s str, &'s str)> {
         let (start, length) = match self {
             Self::Literal(literal) => (text.find(literal)?, literal.len()),
+            Self::Either(a, b) => (text.find([*a, *b])?, 1),
+            Self::Edge { start, atom } => {
+                let length = atom.matched_len(text, *start)?;
+                (if *start { 0 } else { text.len() - length }, length)
+            }
             Self::Padded(literal) => {
                 let at = text.find(literal)?;
                 let start = text[..at].trim_end_matches(' ').len();
@@ -111,17 +121,91 @@ fn run(body: &str) -> Option<Delimiter> {
     })
 }
 
+fn literal(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    match chars.next()? {
+        '\\' => chars.next().filter(|&c| META.contains(c)),
+        c if c.is_ascii() && c != '\0' && !META.contains(c) => Some(c),
+        _ => None,
+    }
+}
+
+enum EdgeAtom {
+    Boundary,
+    One(char),
+    Run { atom: char, allow_empty: bool },
+}
+
+impl EdgeAtom {
+    fn matched_len(&self, text: &str, start: bool) -> Option<usize> {
+        let rest = match *self {
+            Self::Boundary => return Some(0),
+            Self::One(atom) if start => text.strip_prefix(atom)?,
+            Self::One(atom) => text.strip_suffix(atom)?,
+            Self::Run { atom, allow_empty } => {
+                let rest = if start {
+                    text.trim_start_matches(atom)
+                } else {
+                    text.trim_end_matches(atom)
+                };
+                if !allow_empty && rest.len() == text.len() {
+                    return None;
+                }
+                rest
+            }
+        };
+        Some(text.len() - rest.len())
+    }
+}
+
+fn capture(body: &str) -> Option<&str> {
+    body.strip_prefix('(')?.strip_suffix(')')
+}
+
+// One anchor and at most one ASCII literal, optionally repeated. A
+// single capture may include the anchor or only its consuming part.
+fn edge(body: &str, outer: bool) -> Option<(Delimiter, bool)> {
+    let (start, body) = match body.strip_prefix('^') {
+        Some(rest) => (true, rest),
+        None => (false, body.strip_suffix('$')?),
+    };
+    let group = capture(body);
+    if outer && group.is_some() {
+        return None;
+    }
+    let atom = if body.is_empty() {
+        EdgeAtom::Boundary
+    } else {
+        let mut chars = group.unwrap_or(body).chars();
+        let atom = literal(&mut chars)?;
+        match chars.as_str() {
+            "" => EdgeAtom::One(atom),
+            "*" | "+" => EdgeAtom::Run {
+                atom,
+                allow_empty: chars.as_str() == "*",
+            },
+            _ => return None,
+        }
+    };
+    Some((Delimiter::Edge { start, atom }, outer || group.is_some()))
+}
+
+fn either(body: &str) -> Option<Delimiter> {
+    let mut chars = body.chars();
+    let first = literal(&mut chars)?;
+    if chars.next()? != '|' {
+        return None;
+    }
+    let second = literal(&mut chars)?;
+    chars
+        .next()
+        .is_none()
+        .then_some(Delimiter::Either(first, second))
+}
+
 // A+(BA+)* with two distinct ASCII literals. Each separator starts a
 // new capture exactly when another run follows it. The match therefore
 // needs no backtracking and the last capture is unambiguous.
 fn separated(pattern: &str) -> Option<Delimiter> {
-    fn literal(chars: &mut std::str::Chars<'_>) -> Option<char> {
-        match chars.next()? {
-            '\\' => chars.next().filter(|&c| META.contains(c)),
-            c if c.is_ascii() && c != '\0' && !META.contains(c) => Some(c),
-            _ => None,
-        }
-    }
     let mut chars = pattern.chars();
     let atom = literal(&mut chars)?;
     let mut group = chars.as_str().strip_prefix("+(")?.chars();
@@ -135,9 +219,12 @@ fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
     if let Some(delimiter) = separated(pattern) {
         return Ok((delimiter, false));
     }
-    let group = pattern.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+    let group = capture(pattern);
     let body = group.unwrap_or(pattern);
-    if let Some(run) = run(body) {
+    if let Some(result) = edge(body, group.is_some()) {
+        return Ok(result);
+    }
+    if let Some(run) = run(body).or_else(|| either(body)) {
         return Ok((run, group.is_some()));
     }
     let padded = body.strip_prefix(" *").and_then(|s| s.strip_suffix(" *"));
@@ -202,6 +289,12 @@ impl<'a> Eval<'a> {
             }
             ids.push(self.push(Thunk::Done(Head::List(Rc::new(captures)))));
             tail = rest;
+            // A start anchor applies only once. An end-anchored star can
+            // match again at the end of a nonempty match. Nix emits that
+            // final empty match once, even for an initially empty input.
+            if matched.is_empty() || matches!(delimiter, Delimiter::Edge { start: true, .. }) {
+                break;
+            }
         }
         // An unmatched split retains the input itself. After a match the
         // fragments and captures are new context-free strings.

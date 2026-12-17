@@ -65,7 +65,9 @@ pub use closure::{LocalBuildReceipt, RecordedPlan};
 pub use local::LocalFlake;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use closure::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, Origin};
+pub use closure::{
+    CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, FixedOutputNars, LocalBuild, Origin,
+};
 #[cfg(target_os = "linux")]
 pub use closure::{CachedProgram, CachedProgramReceipt};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -74,6 +76,7 @@ pub use closure::{DevShellReceipt, dev_shell_inputs};
 pub use derivation::AppProgram;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::DevShellPlan;
+pub use derivation::PublicGoProxy;
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
