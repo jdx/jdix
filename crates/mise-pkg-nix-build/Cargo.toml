@@ -8,6 +8,7 @@ description = "Private execution of trusted Nix derivations with staged inputs"
 
 [dependencies]
 base64 = "0.23"
+flate2 = "1"
 hex = "0.4"
 memchr = "2"
 mise-pkg-nix-eval = { version = "=0.0.2", path = "../mise-pkg-nix-eval", features = ["verified-sources"] }
@@ -15,6 +16,7 @@ mise-pkg-nix-runtime = { version = "=0.0.2", path = "../mise-pkg-nix-runtime" }
 mise-pkg-store = { version = "=0.0.2", path = "../mise-pkg-store" }
 serde.workspace = true
 serde_json = { version = "1", features = ["raw_value"] }
+sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2"
 
@@ -29,7 +31,6 @@ tempfile = "3"
 
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }
-flate2 = "1"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 
