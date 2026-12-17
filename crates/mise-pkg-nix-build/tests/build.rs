@@ -16,6 +16,22 @@ const SCRIPT: &str = "cccccccccccccccccccccccccccccccc-script";
 // another test copies its shell. Linux then rejects exec with ETXTBSY.
 static SHELL_FIXTURE: Mutex<()> = Mutex::new(());
 
+// Recent macOS releases kill a copy of a platform binary such as /bin/sh at
+// exec with SIGKILL. An ad hoc signature lets the copy run like any local tool.
+#[cfg(target_os = "macos")]
+fn sign_copied_platform_binary(path: &std::path::Path) {
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .env_clear()
+        .args(["--force", "--sign", "-", "--timestamp=none"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "codesign failed for {}", path.display());
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sign_copied_platform_binary(_: &std::path::Path) {}
+
 struct Fixture {
     _guard: MutexGuard<'static, ()>,
     _tmp: TempDir,
@@ -26,12 +42,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(script: &str) -> Self {
-        let guard = SHELL_FIXTURE.lock().unwrap();
+        // One failed test must not fail every later fixture with PoisonError.
+        let guard = SHELL_FIXTURE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().canonicalize().unwrap();
         let tool = store.join("tool");
         fs::create_dir_all(tool.join("bin")).unwrap();
         fs::copy("/bin/sh", tool.join("bin/sh")).unwrap();
+        sign_copied_platform_binary(&tool.join("bin/sh"));
         let source = store.join("script");
         fs::write(&source, script).unwrap();
         let os = if cfg!(target_os = "macos") {
