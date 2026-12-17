@@ -76,6 +76,13 @@ repository variable `NIX_INDEX_ENABLED` to `true` for scheduled proposals
 and publication. With that variable enabled, select `publish` on a dispatch
 to renew early. The separate `propose` input requests an update PR.
 
+Each capture reads up to four narinfo files concurrently and counts shared
+objects once across all reviewed rows. Each pass allows 8,192 distinct
+objects and 64 MiB of metadata in total, with a 64 KiB limit per file.
+Exceeding a limit or encountering conflicting names for one store
+hash stops renewal before publication. The Rust verifier still checks the
+full signed closure for each row and compares both captures before promotion.
+
 Only the `nix-index` environment on the `main` branch holds the base64
 Ed25519 seed and the R2 credentials for `mise-nix-index`. The Rust signer
 reads a 32-byte seed from stdin. The publisher checks the result against

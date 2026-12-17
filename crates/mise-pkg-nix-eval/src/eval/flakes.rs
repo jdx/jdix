@@ -5,7 +5,12 @@ use crate::{Error, Result, Value};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-#[derive(Clone)]
+pub(super) struct Call<'a> {
+    entry: Id,
+    inputs: Rc<Fields<'a>>,
+    nar_hash: Option<Id>,
+}
+
 pub(super) struct Flake<'a> {
     pub(super) fields: Rc<Fields<'a>>,
     outputs: Id,
@@ -47,11 +52,11 @@ pub(crate) fn graph_package(sources: &Prepared<'_>, system: &str, name: &str) ->
             eval.charge(128 + key.len())?;
             inputs.push((key.as_str().into(), ids[target]));
         }
-        eval.heap[ids[label]] = Thunk::Flake {
+        eval.heap[ids[label]] = Thunk::Flake(Rc::new(Call {
             entry,
             nar_hash,
             inputs: Rc::new(inputs),
-        };
+        }));
     }
     let root = eval.force(ids[&graph.root], 0)?;
     let packages = eval.select(root, "packages", 0)?;
@@ -64,25 +69,23 @@ impl<'a> Eval<'a> {
     pub(super) fn apply_flake(
         &mut self,
         this: Id,
-        entry: Id,
-        inputs: Rc<Fields<'a>>,
-        nar_hash: Option<Id>,
+        call: &Call<'a>,
         depth: usize,
     ) -> Result<Head<'a>> {
         if depth >= self.depth_limit {
             return Err(Error::Limit);
         }
-        self.charge(256 + 128 * inputs.len())?;
-        let root = self.force(entry, depth + 1)?;
+        self.charge(256 + 128 * call.inputs.len())?;
+        let root = self.force(call.entry, depth + 1)?;
         let outputs = self.select(root, "outputs", depth + 1)?;
-        let mut args = inputs.as_ref().clone();
+        let mut args = call.inputs.to_vec();
         let at = args.partition_point(|(key, _)| key.as_ref() < "self");
         args.insert(at, ("self".into(), this));
         let arg = self.push(Thunk::Done(Head::Set(Rc::new(args))));
         let Head::Set(fields) = self.apply(outputs, arg, depth + 1)? else {
             return Err(Error::Type("flake outputs attribute set"));
         };
-        self.flake(fields, inputs, nar_hash)
+        self.flake(fields, call.inputs.clone(), call.nar_hash)
     }
 
     pub(super) fn flake(
@@ -95,13 +98,13 @@ impl<'a> Eval<'a> {
         let inputs = self.push(Thunk::Done(Head::Set(inputs)));
         let kind = self.push(Thunk::Done(Head::String("flake".into())));
         let outputs = self.push(Thunk::Done(Head::Set(fields.clone())));
-        Ok(Head::FlakeSelf(Flake {
+        Ok(Head::FlakeSelf(Rc::new(Flake {
             fields,
             outputs,
             inputs,
             kind,
             nar_hash,
-        }))
+        })))
     }
 
     // Presence tests must not force output values. Expose the real sets

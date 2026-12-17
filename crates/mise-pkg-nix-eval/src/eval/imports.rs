@@ -4,7 +4,7 @@ use crate::{Error, Result};
 use std::collections::BTreeMap;
 
 pub(super) struct Imports<'a> {
-    bundle: &'a Bundle<'a>,
+    pub(super) bundle: &'a Bundle<'a>,
     globals: Env<'a>,
     modules: BTreeMap<(TreeId, &'a str), Id>,
 }

@@ -74,11 +74,9 @@ impl<'a> Scope<'a> {
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
     Inherited(Id, &'a str),
-    Flake {
-        entry: Id,
-        inputs: Rc<Fields<'a>>,
-        nar_hash: Option<Id>,
-    },
+    // A flake has a single call per lock node. Keep this uncommon payload
+    // and the corresponding flake self view out of every arena slot.
+    Flake(Rc<flakes::Call<'a>>),
     #[cfg(feature = "verified-sources")]
     Output {
         fields: Rc<Fields<'a>>,
@@ -92,16 +90,13 @@ enum Thunk<'a> {
     },
     // A locked flake from a verified archive, called on first use.
     #[cfg(feature = "verified-sources")]
-    LockedFlake {
-        tree: TreeId,
-        path: Rc<str>,
-        inputs: Rc<Fields<'a>>,
-        overlay: Rc<Fields<'a>>,
-    },
+    LockedFlake(Rc<closure::Call<'a>>),
+    // Two checked indices share one word on 64-bit targets. Even a
+    // deferred mapping should fit in the same slot as a forced value.
     MappedField {
-        function: Id,
+        function: u32,
         key: FieldName<'a>,
-        argument: Id,
+        argument: u32,
     },
     Mapped {
         function: Id,
@@ -124,6 +119,9 @@ enum Head<'a> {
     String(Rc<str>),
     ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
+    // Lexical parents above a verified source. No tree ID or file access.
+    #[cfg(feature = "verified-sources")]
+    ArchiveAncestor(&'static str),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
@@ -131,7 +129,7 @@ enum Head<'a> {
     Raw(TreeId, Option<Id>),
     RawPath(TreeId, Rc<str>),
     // A partial flake view must not masquerade as an ordinary attribute set.
-    FlakeSelf(flakes::Flake<'a>),
+    FlakeSelf(Rc<flakes::Flake<'a>>),
     Primitive(Primitive),
     Recipe(Id),
     Closure(&'a Param, &'a Expr, Env<'a>),
@@ -364,6 +362,7 @@ impl<'a> Eval<'a> {
             );
             for (name, op) in [
                 ("__path", Primitive::Path),
+                ("__filterSource", Primitive::FilterSource(None)),
                 ("__getContext", Primitive::GetContext),
                 ("__hasContext", Primitive::HasContext),
                 ("__appendContext", Primitive::AppendContext(None)),
@@ -512,9 +511,9 @@ impl<'a> Eval<'a> {
                 // from the shared field name to a Nix string.
                 self.charge(128 + key.len())?;
                 let key = self.push(Thunk::Done(Head::String(key.as_ref().into())));
-                let func = self.force(function, depth + 2)?;
+                let func = self.force(function as usize, depth + 2)?;
                 let partial = self.apply(func, key, depth + 2)?;
-                self.apply(partial, argument, depth + 1)?
+                self.apply(partial, argument as usize, depth + 1)?
             }
             Thunk::Mapped { function, argument } => {
                 if depth >= self.depth_limit {
@@ -524,23 +523,14 @@ impl<'a> Eval<'a> {
                 let func = self.force(function, depth + 1)?;
                 self.apply(func, argument, depth + 1)?
             }
-            Thunk::Flake {
-                entry,
-                inputs,
-                nar_hash,
-            } => {
+            Thunk::Flake(node) => {
                 self.busy(id);
-                self.apply_flake(id, entry, inputs, nar_hash, depth)?
+                self.apply_flake(id, &node, depth)?
             }
             #[cfg(feature = "verified-sources")]
-            Thunk::LockedFlake {
-                tree,
-                path,
-                inputs,
-                overlay,
-            } => {
+            Thunk::LockedFlake(node) => {
                 self.busy(id);
-                self.apply_locked_flake(id, (tree, &path), &inputs, &overlay, depth)?
+                self.apply_locked_flake(id, &node, depth)?
             }
             Thunk::Inherited(source, name) => {
                 if depth >= self.depth_limit {
@@ -569,7 +559,13 @@ impl<'a> Eval<'a> {
         self.charge(128)?;
         match expr {
             Expr::Path(path) => Ok(Head::Path(path.clone())),
-            Expr::BlockedPath | Expr::FetchUrlPath => Err(Error::InvalidSourcePath),
+            #[cfg(feature = "verified-sources")]
+            Expr::InterpolatedPath(parts) if self.archive_mode() => {
+                self.interpolated_path(parts, env, depth + 1)
+            }
+            Expr::BlockedPath | Expr::InterpolatedPath(_) | Expr::FetchUrlPath => {
+                Err(Error::InvalidSourcePath)
+            }
             // Nix serves <nix/...> from files built into the evaluator, so
             // those names would resolve. Every other name fails catchably,
             // because pure evaluation has no search path.
@@ -577,6 +573,8 @@ impl<'a> Eval<'a> {
                 Err(Error::Unsupported("search paths"))
             }
             Expr::LookupPath(name) => Err(Error::LookupPath(name.clone())),
+            Expr::CurrentPosition(Some(pos)) => self.position_value(pos),
+            Expr::CurrentPosition(None) => Ok(Head::Null),
             Expr::Int(n) => Ok(Head::Int(*n)),
             Expr::String(s) => {
                 self.charge(s.len())?;

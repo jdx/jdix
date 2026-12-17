@@ -20,6 +20,42 @@ Obtain the approved bytes with `python3 -B -m catalog.rows fetch "$cli"` or
 from a previously verified capture. Use the digest from the reviewed Git
 descriptor. The replay checks that digest before comparing the approvals.
 
+## Collect metadata for a release
+
+Choose an immutable `nixpkgs-<version>pre<sequence>.<revision-prefix>` release
+name and a private capture directory. Initialize the release, then collect
+specific `attribute.system` jobs from its package metadata.
+
+```sh
+umask 077
+python3 -B -m catalog.discovery.collect init "$release" "$capture"
+python3 -B -m catalog.discovery.collect batch "$capture" \
+  --job gofumpt.x86_64-linux --job gofumpt.aarch64-darwin --narinfos 16
+```
+
+Initialization can make up to six requests for the release page, the three
+files it checksums, the Hydra evaluation and the nixpkgs commit. The seed is
+recorded together after all six observations agree and the linked metadata
+decodes successfully. Node.js is required to decode the package metadata. `batch`
+accepts up to 20 distinct jobs and makes at most two Hydra requests per job.
+The job lookup is scoped to the release's exact Hydra evaluation.
+`--narinfos` limits new cache requests and defaults to 64, with an allowed
+range of 0 to 128. Zero reuses only previously collected cache observations.
+The collector uses public metadata endpoints, makes no archive requests and
+opens a cache closure only after verifying the build against the release.
+Throttling, transport failures and invalid redirects or response framing stop
+requests to that origin for the run.
+
+Each batch prints a result per requested job. `signed_closure` means the
+batch checked a complete signed cache closure. Budget exhaustion can leave
+partial evidence. Rerun with the same capture to reuse the verified
+observations and continue with a fresh request budget. Newly fetched unfinished
+builds, invalid metadata and 404s remain available to retry. Ledger updates are
+atomic, so an interrupted write preserves prior entries.
+When collection reuses a capture with a saved 404, only a verified successful
+response replaces that entry. If a saved positive response fails verification,
+keep the archive and run `init` and `batch` in a fresh private capture directory.
+
 ## Capture layout
 
 Each of the three capture directories can contain `sources.jsonl`. Each line
@@ -72,6 +108,60 @@ attributes, one per line, and changes inventory order only.
 The manifest digest authenticates the generated report when pinned
 independently. The candidate tree sets `approved` to false and fits the
 existing native batch planner. Keep the capture and generated reports in a
-private workspace. The tool never connects to Hydra, the Nix cache or R2.
+private workspace. The replay itself runs offline.
+
+## Compare pinned releases for updates
+
+Use the exact approved rows and independently pinned manifests for the old
+approved releases and the newer channel. Pass `--previous` for each snapshot
+needed to reproduce the approved pins, including disjoint snapshots of one
+release. The comparator runs offline
+and writes a private `proposed.json` and `report.json`.
+
+```sh
+python3 -B -m catalog.discovery.updates "$proposal" \
+  --approved "$verified_rows" "$approved_digest" \
+  --previous "$previous_tree" "$previous_manifest_digest" \
+  --current "$current_tree" "$current_manifest_digest" \
+  --evidence "$update_capture" "$evidence_ledger_digest"
+```
+
+The comparator starts from the approved preferred row or sole resolution in
+each tool and platform group. Its previous snapshot must reproduce that
+exact pin. The newer release must retain the nixpkgs attribute, output and
+executable, declare the same GitHub homepage repository and have a complete
+signed cache closure. New versions must match the upstream project's latest
+stable GitHub release. Recognized tags are the exact version, `v` followed
+by the version, or the nixpkgs attribute followed by a hyphen and the
+version. The older stable tag must use the same convention and predate the
+latest release. The comparison reads publication dates and checks that
+the newer nixpkgs revision descends from the approved revision.
+
+Use the same observation ledger format as capture. The report lists missing
+Hydra jobs and exact GitHub URLs with their intended ledger filenames. An
+empty `sources.jsonl` starts a comparison with no GitHub observations. A later
+run can supply the captured response bytes and updated ledger digest. The
+comparator preserves pins with missing evidence, unsupported tag conventions
+or same-version rebuilds. It relies on publication timestamps and treats
+version strings as opaque.
+
+Each proposed update retains all old pins and places the preferred resolution
+in the batch for review. All retained pins require usable cache closures for
+publication and renewal. When a retained closure becomes unavailable, restore
+its availability or review an approval that removes the affected pin.
+
+Review the proposed batch and run native verification through the approval
+path. Before staging and again before accepting the descriptor change, compare
+the report baseline with the current main branch's approved digest.
+
+```sh
+git fetch origin main &&
+  baseline=$(jq -er .baseline_sha256 "$proposal/report.json") &&
+  current=$(git show origin/main:catalog/review.json | jq -er .sha256) &&
+  test "$baseline" = "$current"
+```
+
+If the digest changed, rerun the comparison on the current approved rows and
+submit the resulting proposal for review and native verification.
 
 Run the offline fixtures with `python3 -B -m unittest discover -s catalog/discovery`.

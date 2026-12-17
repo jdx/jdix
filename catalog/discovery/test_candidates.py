@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import candidates, discover
+from catalog.discovery import candidates, collect, discover
 from catalog.discovery.capture import digest
 from tools import native_batches
 
@@ -132,6 +132,57 @@ class Replay(unittest.TestCase):
         candidates.run(self.capture, dest, self.approved, self.approved_hash)
         return dest
 
+    def test_collector_retries_inconsistent_release_seed(self):
+        original = candidates.Capture(self.capture / "inputs", required=True)
+        assets = {entry["url"]: (original.root / name).read_bytes() for name, entry in original.records.items()}
+        html = assets[self.url]
+        metadata = assets[self.url + "/packages.json.br"]
+        inconsistent = {**assets, self.url: html.replace(digest(metadata).encode(), b"0" * 64)}
+        target = self.root / "new-capture"
+        target.mkdir()
+
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: inconsistent[url]):
+            with self.assertRaisesRegex(ValueError, "bad release digest for packages.json.br"):
+                collect.initialize(target, self.release)
+        self.assertFalse((target / "inputs" / "sources.jsonl").exists())
+        self.assertFalse((target / "inputs" / "release.html").exists())
+
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: assets[url]) as fetch:
+            collect.initialize(target, self.release)
+        self.assertEqual(fetch.call_count, 6)
+        source, members, _, _ = collect.release_inputs(target / "inputs")
+        self.assertEqual(source, dict(release=self.url, revision=self.revision, evaluation=8, tree=self.tree))
+        self.assertEqual(members, {91, 92})
+        with patch.object(collect.Transport, "get") as fetch:
+            collect.initialize(target, self.release)
+        fetch.assert_not_called()
+
+    def test_collector_validates_release_payloads_before_recording(self):
+        original = candidates.Capture(self.capture / "inputs", required=True)
+        assets = {entry["url"]: (original.root / name).read_bytes() for name, entry in original.records.items()}
+        target = self.root / "new-capture"
+        target.mkdir()
+        ledger = target / "inputs" / "sources.jsonl"
+
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: assets[url]), patch(
+            "catalog.discovery.release.subprocess.check_output", return_value=encode(dict(version="unsupported"))
+        ):
+            with self.assertRaisesRegex(ValueError, "unsupported package metadata"):
+                collect.initialize(target, self.release)
+        self.assertFalse(ledger.exists())
+
+        paths = self.url + "/store-paths.xz"
+        bad = {**assets, paths: b"not an XZ file"}
+        bad[self.url] = assets[self.url].replace(digest(assets[paths]).encode(), digest(bad[paths]).encode())
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: bad[url]):
+            with self.assertRaisesRegex(ValueError, "invalid release store list"):
+                collect.initialize(target, self.release)
+        self.assertFalse(ledger.exists())
+
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: assets[url]):
+            collect.initialize(target, self.release)
+        self.assertEqual(len(candidates.Capture(target / "inputs", required=True).records), 6)
+
     def test_replays_signed_candidates_and_separates_approved_rows(self):
         self.narinfo(self.new, [self.dependency])
         dest = self.run_tree()
@@ -200,6 +251,65 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "changed observation"):
             self.run_tree()
         self.assertFalse((self.root / "tree").exists())
+
+    def upstream(self):
+        upstream = {}
+        for group in ("inputs", "hydra", "evidence"):
+            capture = self.capture / group
+            for line in (capture / "sources.jsonl").read_bytes().splitlines():
+                item = json.loads(line)
+                upstream[item["url"]] = (capture / item["file"]).read_bytes()
+        return upstream
+
+    def test_collector_capture_replays_and_reuses_cached_observations(self):
+        upstream = self.upstream()
+        destination = self.root / "collected"
+        with collect.private_capture(destination), patch.object(
+            collect.Transport, "get", side_effect=lambda url, _limit: upstream[url]
+        ) as request:
+            collect.initialize(destination, self.release)
+            self.assertEqual(request.call_count, 6)
+            collect.collect(destination, ["demo.x86_64-linux"], 2)
+            self.assertEqual(request.call_count, 10)
+            collect.initialize(destination, self.release)
+            collect.collect(destination, ["demo.x86_64-linux"], 0)
+            self.assertEqual(request.call_count, 10)
+        output = self.root / "collected-candidates"
+        candidates.run(destination, output, self.approved, self.approved_hash)
+        self.assertEqual(json.loads((output / "metrics.json").read_bytes())["signed_rows"], 1)
+
+    def test_collector_rechecks_unfinished_build_and_invalid_narinfo(self):
+        self.narinfo(self.new, [])
+        valid = self.upstream()
+        upstream = valid.copy()
+        demo_build = "https://hydra.nixos.org/build/91"
+        new_build = "https://hydra.nixos.org/build/92"
+        new_narinfo = f"https://cache.nixos.org/{'2' * 32}.narinfo"
+        upstream[demo_build] = encode(dict(json.loads(valid[demo_build]), finished=0))
+        upstream[new_narinfo] = valid[new_narinfo].replace(b"NarSize: 12", b"NarSize: 13")
+        destination = self.root / "collected"
+        jobs = ["demo.x86_64-linux", "new.x86_64-linux"]
+        with collect.private_capture(destination), patch.object(
+            collect.Transport, "get", side_effect=lambda url, _limit: upstream[url]
+        ) as request:
+            collect.initialize(destination, self.release)
+            collect.collect(destination, jobs, 3)
+            observed = candidates.Capture(destination / "hydra").records
+            self.assertNotIn("builds/91.json", observed)
+            self.assertNotIn(f"evaluation-jobs/{jobs[0]}", observed)
+            self.assertIn("builds/92.json", observed)
+            self.assertEqual(candidates.Capture(destination / "evidence").records, {})
+
+            upstream.update(valid)
+            collect.collect(destination, jobs, 3)
+            requested = [call.args[0] for call in request.call_args_list]
+            self.assertEqual(requested.count(demo_build), 2)
+            self.assertEqual(requested.count(new_build), 1)
+            self.assertEqual(requested.count(new_narinfo), 2)
+
+        output = self.root / "collected-candidates"
+        candidates.run(destination, output, self.approved, self.approved_hash)
+        self.assertEqual(json.loads((output / "metrics.json").read_bytes())["signed_rows"], 2)
 
 
 if __name__ == "__main__":

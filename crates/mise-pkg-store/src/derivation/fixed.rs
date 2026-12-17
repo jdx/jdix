@@ -94,12 +94,8 @@ fn decode<const N: usize>(hash: &str, prefix: &str) -> Option<[u8; N]> {
                 return None;
             }
         }
-    } else if hash.len() == N * 2 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
-        for (i, byte) in digest.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).ok()?;
-        }
     } else {
-        return None;
+        return crate::identity::decode_hex(hash);
     }
     Some(digest)
 }

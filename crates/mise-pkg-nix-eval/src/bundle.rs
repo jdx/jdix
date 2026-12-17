@@ -275,23 +275,26 @@ impl SourcePath {
         }))
     }
 
-    // Only grant access beneath an existing path value. Strings cannot
-    // select a tree, introduce parent components or replace the root. Like
-    // an archive entry, the suffix may name anything the store accepts.
+    // Nix adds text to the final path component, so ./lib/v + "ersion"
+    // names ./lib/version. At the root only a child suffix is safe.
+    // Extending the root name itself would name a different store path.
     #[cfg(feature = "verified-sources")]
     pub(crate) fn append_archive_path(&self, suffix: &str) -> Result<Self> {
-        let child = suffix
-            .strip_prefix('/')
-            .filter(|child| !child.is_empty() && store_name(child))
-            .ok_or(Error::InvalidSourcePath)?;
         let (_, mut tail) = self.target();
-        if !tail.is_empty() {
-            tail.push('/');
-        }
-        if tail.len() + child.len() > MAX_PATH {
+        let suffix = if tail.is_empty() {
+            suffix.strip_prefix('/').ok_or(Error::InvalidSourcePath)?
+        } else {
+            suffix
+        };
+        if tail.len() + suffix.len() > MAX_PATH {
             return Err(Error::InvalidSourcePath);
         }
-        tail.push_str(child);
+        tail.push_str(suffix);
+        // Check the joined component length and every path segment before
+        // performing any lookup, including through a symlink.
+        if !store_name(&tail) {
+            return Err(Error::InvalidSourcePath);
+        }
         Ok(Self {
             importer: self.importer.clone(),
             prefix_len: 0,
@@ -318,13 +321,13 @@ impl SourcePath {
     }
 
     #[cfg(feature = "verified-sources")]
-    pub(crate) fn archive_parent(&self) -> Result<Self> {
+    pub(crate) fn archive_parent(&self) -> Option<Self> {
         let (_, mut tail) = self.target();
         if tail.is_empty() {
-            return Err(Error::InvalidSourcePath);
+            return None;
         }
         tail.truncate(tail.rfind('/').unwrap_or(0));
-        Ok(Self {
+        Some(Self {
             importer: self.importer.clone(),
             prefix_len: 0,
             tail,

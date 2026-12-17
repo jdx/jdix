@@ -20,6 +20,8 @@ pub use fixed::Fetcher;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{Download, FixedSource, fetch_input};
 pub use graph::{BuildCache, BuildGraph};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StorePlan};

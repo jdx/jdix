@@ -18,7 +18,8 @@ pub(super) fn relative_path(text: &str) -> bool {
 }
 
 pub(super) fn absolute_path(text: &str) -> bool {
-    text.starts_with('/') && text.as_bytes().get(1).is_some_and(|&b| component_byte(b))
+    text.starts_with("/${")
+        || text.starts_with('/') && text.as_bytes().get(1).is_some_and(|&b| component_byte(b))
 }
 
 // A lookup path is one or more components separated by single slashes
@@ -89,9 +90,13 @@ pub(super) fn tokenize<'a>(
             0
         };
         let len = match bytes[0] {
-            _ if starts_path(bytes, offset, &mut scanned)
-                || (state.archive && absolute_path(rest)) =>
-            {
+            b'/' if state.archive && absolute_path(rest) => {
+                if !bundle {
+                    return Err(Error::Unsupported("paths"));
+                }
+                Quote::Path(crate::bundle::MAX_PATH).scan(rest, offset, &mut interpolations)?
+            }
+            _ if starts_path(bytes, offset, &mut scanned) => {
                 if !bundle {
                     return Err(Error::Unsupported("paths"));
                 }
@@ -99,18 +104,14 @@ pub(super) fn tokenize<'a>(
                     .iter()
                     .take_while(|&&b| b == b'/' || component_byte(b))
                     .count();
-                if bytes[0] == b'/'
-                    && (len > crate::bundle::MAX_PATH
-                        || rest[..len].ends_with('/')
-                        || rest[..len].contains("//"))
-                {
-                    return Err(Error::InvalidSourcePath);
-                }
-                // Never split a dynamic path into a literal and another token.
                 if bytes.get(len) == Some(&b'$') {
-                    return Err(Error::InvalidSourcePath);
+                    if !state.archive || !rest[len..].starts_with("${") {
+                        return Err(Error::InvalidSourcePath);
+                    }
+                    Quote::Path(crate::bundle::MAX_PATH).scan(rest, offset, &mut interpolations)?
+                } else {
+                    len
                 }
-                len
             }
             b' ' | b'\t' | b'\r' | b'\n' => {
                 rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
@@ -179,14 +180,7 @@ pub(super) fn tokenize<'a>(
                     // A zero brace count resumes the enclosing string.
                     _ => (interpolations.pop().unwrap().0, 1),
                 };
-                let (len, interpolated) = quote.segment(&rest[start..], offset)?;
-                if interpolated {
-                    if interpolations.len() >= 64 {
-                        return Err(Error::Limit);
-                    }
-                    interpolations.push((quote, 0));
-                }
-                start + len
+                start + quote.scan(&rest[start..], offset, &mut interpolations)?
             }
             b'.' if rest.starts_with("...") => 3,
             b'=' if rest.starts_with("==") => 2,
@@ -247,9 +241,35 @@ pub(super) fn identifier(text: &str) -> bool {
 enum Quote {
     Double,
     Indented,
+    // Count literal bytes across the entire interpolated path.
+    Path(usize),
 }
 
 impl Quote {
+    fn scan(mut self, text: &str, offset: usize, stack: &mut Vec<(Self, usize)>) -> Result<usize> {
+        let (len, interpolated) = if let Self::Path(remaining) = &mut self {
+            let n = text
+                .bytes()
+                .take_while(|&b| b == b'/' || component_byte(b))
+                .count();
+            *remaining = remaining.checked_sub(n).ok_or(Error::InvalidSourcePath)?;
+            let more = text[n..].starts_with("${");
+            if text[..n].contains("//") || !more && text[..n].ends_with('/') {
+                return Err(Error::InvalidSourcePath);
+            }
+            (n + if more { 2 } else { 0 }, more)
+        } else {
+            self.segment(text, offset)?
+        };
+        if interpolated {
+            if stack.len() >= 64 {
+                return Err(Error::Limit);
+            }
+            stack.push((self, 0));
+        }
+        Ok(len)
+    }
+
     // Return the byte length through the delimiter and whether it opens
     // an interpolation. Skip escapes before looking for the next delimiter.
     fn segment(self, text: &str, offset: usize) -> Result<(usize, bool)> {

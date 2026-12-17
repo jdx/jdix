@@ -9,6 +9,8 @@ use std::path::Path;
 mod bundle;
 mod closure;
 pub use bundle::LockedFlakeBundle;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::AppProgram;
 
 struct NativeIdentity<'a> {
     policy: &'static str,
