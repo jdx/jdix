@@ -320,6 +320,20 @@ if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
 
 `SubstitutionReceipt` supports Serde for storage between runs. Keep raw narinfos private, bound the serialized input size and supply the trusted selection and signing key independently. Replay verifies the signatures and rehashes the original trees before relocating again. Missing or damaged data stops the install. A receipt does not keep objects alive for garbage collection or cache the flake inputs needed to repeat evaluation.
 
+### Replay a development shell on Linux
+
+For a shell selected with `Installable::DevShell`, record its inputs once. Later, supply the same authenticated snapshot, evaluated closure and trusted cache client.
+
+```rust,ignore
+let (plan, receipt) = root.dev_shell_recorded(&closure, &client, &store, fetch)?;
+let bytes = serde_json::to_vec(&receipt)?;
+// In a later process, after limiting the size of the private receipt file
+let saved: DevShellReceipt = serde_json::from_slice(&bytes)?;
+let plan = saved.replay(&root, &closure, &client, &store)?;
+```
+
+Replay checks the selected `.drv`, verifies cache signatures and rehashes installed inputs offline. The snapshot and evaluator provide the local source archives, including filtered paths. Keep objects immutable and protected from collection while using the plan. Neither operation runs setup or evaluates `shellHook`.
+
 ## Build a self-contained locked flake on Linux or macOS
 
 `BuildPlan::from_locked_flake` evaluates one package with the native evaluator. It reads the supplied strings in memory and never invokes Nix. The v7 lock must contain just the empty root. Pin both files independently because the lock does not authenticate the root source. The supported package has `name`, the host `system`, an approved `builder` and an optional `args` list. Each outer item becomes one argument. Strings, integers, booleans, null and nested lists are supported. For example, `[ 42 true false null [ "a" "b" ] ]` becomes `["42", "1", "", "", "a b"]`. Additional derivation attributes, external flake inputs and literal `/nix/store/` references in arguments are unsupported.

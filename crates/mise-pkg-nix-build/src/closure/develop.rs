@@ -33,6 +33,17 @@ pub fn dev_shell_inputs<R: Read>(
     sources: &BTreeMap<String, &[u8]>,
     fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<Vec<LocalObject>, BuildError> {
+    let cache = stage(closure, client, store, sources, fetch)?;
+    Ok(cache.objects.into_values().collect())
+}
+
+pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
+    closure: &FlakeClosure,
+    client: &'a Client,
+    store: &'a Path,
+    sources: &BTreeMap<String, &[u8]>,
+    fetch: F,
+) -> Result<Cache<'a, F>, BuildError> {
     private_dir(store)?;
     let root = closure.drv_path.as_str();
     let graph = Derivations::new(closure)?;
@@ -97,5 +108,5 @@ pub fn dev_shell_inputs<R: Read>(
         error
     })?;
     cache.install_sources(local, sources)?;
-    Ok(cache.objects.into_values().collect())
+    Ok(cache)
 }

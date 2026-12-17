@@ -43,18 +43,9 @@ impl ClosurePlan {
         };
         // The client has already parsed every body as UTF-8, checked the
         // aggregate metadata budget and verified the whole closure.
-        let mut narinfos = BTreeMap::new();
-        for (key, body) in transport.narinfos {
-            let text = body
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    BuildError::Invalid(format!("missing verified metadata for {key}"))
-                })?;
-            narinfos.insert(key, text);
-        }
         let receipt = SubstitutionReceipt {
             root: report.objects[0].source.store_path.clone(),
-            narinfos,
+            narinfos: transport.into_narinfos()?,
         };
         Ok(Some((report, receipt)))
     }
@@ -85,16 +76,40 @@ impl SubstitutionReceipt {
             ));
         }
         ClosurePlan::substitute(closure, name, client, store, destination, prefix, |key| {
-            if !key.ends_with(".narinfo") {
-                return Err(io::Error::other(format!(
-                    "missing offline object for {key}"
-                )));
-            }
-            self.narinfos
-                .get(key)
-                .map(String::as_bytes)
-                .ok_or_else(|| io::Error::other(format!("missing offline metadata for {key}")))
+            offline(&self.narinfos, key)
         })?
         .ok_or_else(|| BuildError::Invalid("missing offline root".into()))
     }
 }
+
+impl<F> Transport<F> {
+    fn into_narinfos(self) -> Result<BTreeMap<String, String>, BuildError> {
+        let mut narinfos = BTreeMap::new();
+        for (key, body) in self.narinfos {
+            let text = body
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| {
+                    BuildError::Invalid(format!("missing verified metadata for {key}"))
+                })?;
+            narinfos.insert(key, text);
+        }
+        Ok(narinfos)
+    }
+}
+
+fn offline<'a>(narinfos: &'a BTreeMap<String, String>, key: &str) -> io::Result<&'a [u8]> {
+    if !key.ends_with(".narinfo") {
+        return Err(io::Error::other(format!(
+            "missing offline object for {key}"
+        )));
+    }
+    narinfos
+        .get(key)
+        .map(String::as_bytes)
+        .ok_or_else(|| io::Error::other(format!("missing offline metadata for {key}")))
+}
+
+#[cfg(target_os = "linux")]
+mod develop;
+#[cfg(target_os = "linux")]
+pub use develop::DevShellReceipt;
