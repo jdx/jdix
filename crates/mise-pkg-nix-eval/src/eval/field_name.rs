@@ -14,14 +14,37 @@ pub(super) struct FieldName<'a>(Rc<Cow<'a, str>>);
 // Only intern syntax names, whose bytes already live for the whole evaluation.
 // Computed strings can be dropped with their last field.
 #[derive(Default)]
-pub(super) struct Names<'a>(HashMap<&'a str, FieldName<'a>>);
+pub(super) struct Names<'a> {
+    interned: HashMap<&'a str, FieldName<'a>>,
+    // Repeated calls usually bind the exact same parsed keys. A small
+    // direct-mapped cache avoids hashing them on every call. Both string
+    // slices live for the whole evaluation. Even a collision can only
+    // cause another interned lookup.
+    recent: Vec<Option<(&'a str, FieldName<'a>)>>,
+}
 
 impl<'a> Names<'a> {
     pub(super) fn parsed(&mut self, name: &'a str) -> FieldName<'a> {
-        self.0
+        // Limit the cache to 96 KiB on 64-bit targets. Small expressions
+        // keep only the intern table. Ignore low allocator alignment bits.
+        const SIZE: usize = 4096;
+        if self.recent.is_empty() && self.interned.len() >= 128 {
+            self.recent.resize(SIZE, None);
+        }
+        let index = name.as_ptr().addr() / 16 % SIZE;
+        if let Some(Some((cached, value))) = self.recent.get(index)
+            && std::ptr::eq(*cached, name)
+        {
+            return value.clone();
+        }
+        let value = self
+            .interned
             .entry(name)
-            .or_insert_with(|| FieldName(Rc::new(Cow::Borrowed(name))))
-            .clone()
+            .or_insert_with(|| FieldName(Rc::new(Cow::Borrowed(name))));
+        if let Some(slot) = self.recent.get_mut(index) {
+            *slot = Some((name, value.clone()));
+        }
+        value.clone()
     }
 }
 
@@ -79,6 +102,22 @@ mod tests {
         let mut set = std::collections::BTreeSet::from([FieldName::from("z"), a]);
         assert!(!set.insert(FieldName::from(right.clone())));
         assert_eq!(set.first().unwrap().as_ref(), "café");
+    }
+
+    #[test]
+    fn cached_names_check_the_length_even_at_the_same_address() {
+        let keys: Vec<_> = (0..128).map(|i| format!("key{i}")).collect();
+        let mut names = Names::default();
+        for key in &keys {
+            names.parsed(key);
+        }
+        let name = "prefix-longer";
+        let full = names.parsed(name);
+        assert!(!names.recent.is_empty());
+        assert_eq!(names.parsed(&name[..6]).as_ref(), "prefix");
+        let restored = names.parsed(name);
+        assert!(Rc::ptr_eq(&restored.0, &full.0));
+        assert_eq!(names.parsed(name).as_ref(), name);
     }
 
     #[test]

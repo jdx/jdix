@@ -65,6 +65,9 @@ struct Scope<'a> {
 
 enum Frame<'a> {
     Shared(Rc<Fields<'a>>),
+    // A let expression always installs its statically sorted bindings in one
+    // consecutive range. Only the starting slot differs between invocations.
+    Let(&'a crate::parse::Let, Id),
     // A positional argument only belongs to this frame. Store its binding
     // here instead of allocating a shared vector for a single entry.
     Argument(&'a str, Id),
@@ -75,6 +78,7 @@ impl<'a> Scope<'a> {
     fn binding(&self, index: usize) -> Option<Id> {
         match &self.frame {
             Frame::Shared(fields) => fields.get(index).map(|(_, id)| *id),
+            Frame::Let(fields, base) if index < fields.named.len() => Some(base + index),
             Frame::Argument(_, id) if index == 0 => Some(*id),
             _ => None,
         }

@@ -22,10 +22,25 @@ pub(crate) enum Name {
 
 #[derive(Default)]
 pub(crate) struct Bindings {
-    pub named: BTreeMap<String, (Binding, Option<Position>)>,
+    pub named: BTreeMap<String, Definition>,
     pub sources: Vec<Expr>,
     pub dynamic: Vec<(Expr, Expr, Option<Position>)>,
 }
+
+// Unlike a set, a let expression never has dynamic keys. Freeze the map
+// after combining dotted paths so lexical slots can index it directly.
+pub(crate) struct Let {
+    pub named: Vec<(String, Definition)>,
+    pub sources: Vec<Expr>,
+}
+
+impl Let {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&String, &Definition)> + Clone {
+        self.named.iter().map(|(name, def)| (name, def))
+    }
+}
+
+pub(crate) type Definition = (Binding, Option<Position>);
 
 pub(crate) enum Binding {
     Value(Expr),
@@ -90,7 +105,7 @@ pub(crate) enum Expr {
     FetchUrlPath,
     // The name inside <...>. No search path is ever configured.
     LookupPath(String),
-    Let(Box<Bindings>, Box<Expr>),
+    Let(Box<Let>, Box<Expr>),
     Set {
         recursive: bool,
         fields: Box<Bindings>,
@@ -311,7 +326,12 @@ impl<'a> Parser<'a> {
                 return Err(Error::Unsupported("legacy let expression"));
             }
             let bindings = self.bindings("in", depth)?;
-            return Ok(Expr::Let(bindings, Box::new(self.expression(depth + 1)?)));
+            debug_assert!(bindings.dynamic.is_empty());
+            let fields = Box::new(Let {
+                named: bindings.named.into_iter().collect(),
+                sources: bindings.sources,
+            });
+            return Ok(Expr::Let(fields, Box::new(self.expression(depth + 1)?)));
         }
         if self.eat("if") {
             let test = self.expression(depth + 1)?;

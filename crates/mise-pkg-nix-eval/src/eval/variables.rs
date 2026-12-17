@@ -20,16 +20,16 @@ impl<'a> Eval<'a> {
 
     // Charge before each comparison, including repeated long common prefixes.
     // Return the insertion index and whether the key exists.
-    pub(super) fn field_index(
+    pub(super) fn field_index<T>(
         &mut self,
-        fields: &[(FieldName<'_>, Id)],
+        fields: &[(impl AsRef<str>, T)],
         name: &str,
     ) -> Result<(usize, bool)> {
         let mut start = 0;
         let mut end = fields.len();
         while start < end {
             let mid = start.midpoint(end);
-            let key = &fields[mid].0;
+            let key = fields[mid].0.as_ref();
             self.charge(1 + key.len().min(name.len()))?;
             match name.cmp(key) {
                 Ordering::Equal => return Ok((mid, true)),
@@ -84,6 +84,12 @@ impl<'a> Eval<'a> {
                         continue;
                     }
                     (0, *id)
+                }
+                Frame::Let(fields, base) => {
+                    let (index, true) = self.field_index(&fields.named, name)? else {
+                        continue;
+                    };
+                    (index, base + index)
                 }
                 Frame::Shared(fields) => {
                     let (index, true) = self.field_index(fields, name)? else {

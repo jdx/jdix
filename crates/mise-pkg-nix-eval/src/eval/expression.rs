@@ -95,8 +95,7 @@ impl<'a> Eval<'a> {
                     ))
                 }
                 Expr::Let(fields, body) => {
-                    let bindings = self.bind(fields, env, true, depth)?;
-                    scope = Some(env.extend(Frame::Shared(bindings)));
+                    scope = Some(self.bind_let(fields, env)?);
                     expr = body;
                     continue;
                 }

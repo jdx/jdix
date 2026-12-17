@@ -44,38 +44,24 @@ fn visit<'a>(
             visit(left, scopes, free)?;
             visit(right, scopes, free)?;
         }
-        Expr::Let(fields, _) | Expr::Set { fields, .. } => {
-            for (field, _) in fields.named.values() {
-                if let Binding::Outer(var) = field {
-                    visit(var, scopes, free)?;
-                }
-            }
-            let recursive = !matches!(
-                expr,
-                Expr::Set {
-                    recursive: false,
-                    ..
-                }
-            );
-            if recursive {
-                scopes.push(fields.named.keys().map(String::as_str).collect());
-            }
-            for source in &fields.sources {
-                visit(source, scopes, free)?;
-            }
-            for (field, _) in fields.named.values() {
-                if let Binding::Value(value) = field {
-                    visit(value, scopes, free)?;
-                }
-            }
+        Expr::Let(fields, body) => {
+            visit_bindings(fields.iter(), &fields.sources, true, scopes, free)?;
+            visit(body, scopes, free)?;
+            scopes.pop();
+        }
+        Expr::Set { fields, recursive } => {
+            visit_bindings(
+                fields.named.iter(),
+                &fields.sources,
+                *recursive,
+                scopes,
+                free,
+            )?;
             for (key, value, _) in &fields.dynamic {
                 visit(key, scopes, free)?;
                 visit(value, scopes, free)?;
             }
-            if let Expr::Let(_, body) = expr {
-                visit(body, scopes, free)?;
-            }
-            if recursive {
+            if *recursive {
                 scopes.pop();
             }
         }
@@ -156,6 +142,34 @@ fn visit<'a>(
         | Expr::BlockedPath
         | Expr::FetchUrlPath
         | Expr::LookupPath(_) => {}
+    }
+    Ok(())
+}
+
+// Plain inherit resolves outside the recursive scope. Leave that scope
+// open for the let body or the dynamic fields of a recursive set.
+fn visit_bindings<'a>(
+    named: impl Iterator<Item = (&'a String, &'a super::Definition)> + Clone,
+    sources: &'a [Expr],
+    recursive: bool,
+    scopes: &mut Vec<BTreeSet<&'a str>>,
+    free: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    for (_, (field, _)) in named.clone() {
+        if let Binding::Outer(var) = field {
+            visit(var, scopes, free)?;
+        }
+    }
+    if recursive {
+        scopes.push(named.clone().map(|(name, _)| name.as_str()).collect());
+    }
+    for source in sources {
+        visit(source, scopes, free)?;
+    }
+    for (_, (field, _)) in named {
+        if let Binding::Value(value) = field {
+            visit(value, scopes, free)?;
+        }
     }
     Ok(())
 }
