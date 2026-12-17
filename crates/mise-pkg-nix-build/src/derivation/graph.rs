@@ -21,6 +21,20 @@ pub struct BuildCache {
     /// The NAR hash of every output, by output name.
     nar_hashes: BTreeMap<PathBuf, BTreeMap<String, String>>,
     fixed: BTreeMap<PathBuf, (LocalObject, FixedSource)>,
+    // A fresh recorded execution needs the raw hash of every builder output,
+    // including copies superseded by signed objects in the final report.
+    #[cfg(target_os = "linux")]
+    pub(crate) recording: Option<Vec<crate::LocalBuild>>,
+}
+
+#[cfg(target_os = "linux")]
+impl BuildCache {
+    pub(crate) fn recording() -> Self {
+        Self {
+            recording: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -517,17 +531,23 @@ impl BuildGraph {
         &self,
         records: &[crate::LocalBuild],
         downloads: &[crate::FetchedOutput],
-    ) -> Result<StoreOutputs, BuildError> {
+    ) -> Result<(StoreOutputs, Vec<crate::LocalBuild>), BuildError> {
         let mut cache = BuildCache::default();
         let mut fetched = downloads.iter();
         let mut built = records.iter();
         for node in &self.nodes {
             match &node.recipe {
-                Recipe::Build(_) => {
-                    if built.next().and_then(|r| r.drv.strip_prefix(STORE))
-                        != Some(node.name.as_str())
-                    {
-                        return Err(Invalid("unexpected local build graph".into()));
+                Recipe::Build(drv) => {
+                    for (name, output) in &drv.outputs {
+                        let record = built
+                            .next()
+                            .ok_or_else(|| Invalid("missing local output".into()))?;
+                        if record.drv.strip_prefix(STORE) != Some(node.name.as_str())
+                            || record.output != *name
+                            || record.store_path.strip_prefix(STORE) != Some(output.path.as_str())
+                        {
+                            return Err(Invalid("unexpected local build graph".into()));
+                        }
                     }
                 }
                 Recipe::Fixed(fixed) => {
@@ -544,31 +564,36 @@ impl BuildGraph {
         if built.next().is_some() || fetched.next().is_some() {
             return Err(Invalid("unexpected extra local receipt entries".into()));
         }
-        let mut records = records.iter();
-        self.run(&mut cache, None, |plan| {
-            let record = records
-                .next()
-                .ok_or_else(|| Invalid("missing local build".into()))?;
-            // Each recorded build has exactly the one output it recorded.
-            if plan.recipe_id() != record.recipe_id
-                || plan.store_paths()
-                    != BTreeMap::from([(record.output.clone(), record.store_path.clone())])
+        let mut remaining = records;
+        // Only the effective outputs are reported as locally built. Every
+        // raw copy still participates in the audit, including a kept sibling.
+        let mut effective = Vec::new();
+        let root = self.run(&mut cache, None, |plan| {
+            let (group, rest) = remaining
+                .split_at_checked(plan.outputs.len())
+                .ok_or_else(|| Invalid("missing local outputs".into()))?;
+            remaining = rest;
+            if group
+                .iter()
+                .any(|record| plan.recipe_id() != record.recipe_id)
             {
-                return Err(Invalid("changed local recipe or output".into()));
+                return Err(Invalid("changed local recipe".into()));
             }
             private_dir(&plan.directory)?;
             let built = plan.audit()?;
-            if built
-                .outputs
-                .get(&record.output)
-                .is_none_or(|output| output.object.nar_hash != record.nar_hash)
-            {
-                return Err(BuildError::Output(
-                    plan.output_paths()[&record.output].clone(),
-                ));
+            for record in group {
+                if built.nar_hashes.get(&record.output) != Some(&record.nar_hash) {
+                    return Err(BuildError::Output(
+                        plan.output_paths()[&record.output].clone(),
+                    ));
+                }
+                if built.outputs.contains_key(&record.output) {
+                    effective.push(record.clone());
+                }
             }
             Ok(built)
-        })
+        })?;
+        Ok((root, effective))
     }
 
     fn run(
@@ -628,6 +653,23 @@ impl BuildGraph {
                     } else {
                         let directory = plan.directory.clone();
                         let result = execute(plan)?;
+                        #[cfg(target_os = "linux")]
+                        if let Some(records) = &mut cache.recording {
+                            // keep() always leaves at least one effective output.
+                            let (_, first) = result
+                                .outputs
+                                .first_key_value()
+                                .ok_or_else(|| Invalid("no local outputs".into()))?;
+                            for (output, hash) in &result.nar_hashes {
+                                records.push(crate::LocalBuild {
+                                    drv: format!("{STORE}{}", node.name),
+                                    output: output.clone(),
+                                    store_path: format!("{STORE}{}", drv.outputs[output].path),
+                                    recipe_id: first.recipe_id.clone(),
+                                    nar_hash: hash.clone(),
+                                });
+                            }
+                        }
                         cache.nar_hashes.insert(directory, result.nar_hashes);
                         result.outputs
                     };

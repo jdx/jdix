@@ -396,7 +396,7 @@ if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
 
 ### Reuse a trusted local build on Linux
 
-Use this for a single-output `out` package with a local build or native fixed-output download. Authenticate the snapshot and evaluated closure independently. Use the substitution receipt above for a fully cached package.
+Use this for the `out` output of a package with a local build or native fixed-output download. A derivation can produce several outputs. Replay verifies all of them, including unused siblings and local copies that a signed cache entry superseded. The signed entry keeps its cache origin. Authenticate the snapshot and evaluated closure independently. Use the substitution receipt above for a fully cached package.
 
 ```rust,ignore
 let recorded = root.plan_recorded(&closure, &client, &store, &builds, cache_get)?;

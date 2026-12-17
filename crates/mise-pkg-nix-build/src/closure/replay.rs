@@ -41,6 +41,8 @@ struct Version {
 struct Record {
     version: u32,
     inputs: Inputs,
+    // Includes every builder output, even copies superseded by signed cache
+    // objects. ClosureReport::built only lists the ones used as local outputs.
     built: Vec<LocalBuild>,
     fetched: Vec<FetchedOutput>,
 }
@@ -59,7 +61,7 @@ pub struct LocalBuildReceipt(Record);
 
 impl LocalFlake {
     /// Like [Self::plan] for a local `out` build, retaining signed metadata and
-    /// definite cache misses for offline replay. Supports single-output
+    /// definite cache misses for offline replay. Supports multi-output
     /// builds and native fixed-output downloads. Inspect [ClosurePlan::fetches]
     /// before authorizing downloads via [RecordedPlan::execute_trusted_with_downloads].
     /// For fully cached packages use [ClosurePlan::substitute_recorded].
@@ -111,21 +113,24 @@ impl LocalFlake {
         for drv in plan.builds() {
             let node = &closure.derivations[drv];
             let outputs = &node.json["outputs"];
-            let Some((name, path)) = node.outputs.first_key_value().filter(|_| {
-                node.outputs.len() == 1 && outputs.as_object().is_some_and(|map| map.len() == 1)
-            }) else {
-                return Err(Unsupported(format!("expected one local output for {drv}")));
-            };
-            if outputs[name]["path"].as_str() != Some(super::store_name(path)?) {
-                return Err(Invalid(format!("inconsistent local output for {drv}")));
+            if !outputs
+                .as_object()
+                .is_some_and(|map| map.len() == node.outputs.len())
+            {
+                return Err(Invalid(format!("inconsistent local outputs for {drv}")));
             }
-            built.push(LocalBuild {
-                drv: drv.clone(),
-                output: name.clone(),
-                store_path: path.clone(),
-                recipe_id: hex::encode([0; 32]),
-                nar_hash: crate::derivation::store::nix32(&[0; 32]),
-            });
+            for (name, path) in &node.outputs {
+                if outputs[name]["path"].as_str() != Some(super::store_name(path)?) {
+                    return Err(Invalid(format!("inconsistent local output for {drv}")));
+                }
+                built.push(LocalBuild {
+                    drv: drv.clone(),
+                    output: name.clone(),
+                    store_path: path.clone(),
+                    recipe_id: hex::encode([0; 32]),
+                    nar_hash: crate::derivation::store::nix32(&[0; 32]),
+                });
+            }
         }
         let fetched: Vec<_> = plan
             .fetches()
@@ -186,13 +191,14 @@ impl RecordedPlan {
         output: &Path,
         prefix: &Path,
     ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
-        let report =
-            self.plan
-                .execute_trusted(&mut BuildCache::default(), upstream, output, prefix)?;
+        let mut cache = BuildCache::recording();
+        let report = self
+            .plan
+            .execute_trusted(&mut cache, upstream, output, prefix)?;
         let receipt = LocalBuildReceipt(Record {
             version: VERSION,
             inputs: self.inputs,
-            built: report.built.clone(),
+            built: cache.recording.expect("recorded execution"),
             fetched: report.fetched.clone(),
         });
         Ok((report, receipt))
@@ -282,7 +288,7 @@ impl LocalBuildReceipt {
             .graph
             .as_ref()
             .ok_or_else(|| Invalid("missing local graph".into()))?;
-        let mut root = graph.replay(&self.0.built, &self.0.fetched)?;
+        let (mut root, built) = graph.replay(&self.0.built, &self.0.fetched)?;
         let root = root
             .remove("out")
             .ok_or_else(|| Invalid("missing local root output".into()))?;
@@ -290,7 +296,7 @@ impl LocalBuildReceipt {
             &root.runtime_closure,
             plan.cached.clone(),
             self.0.fetched.clone(),
-            self.0.built.clone(),
+            built,
             destination.0,
             destination.1,
         )
