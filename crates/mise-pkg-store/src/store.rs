@@ -380,6 +380,11 @@ fn install_one<R: Read>(
                 decoder.window_log_max(26)?; // 64 MiB maximum decoder window.
                 verified_file(store, decoder, object.nar_size, &object.nar_hash)?
             }
+            Compression::Xz => {
+                let decoder =
+                    lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
+                verified_file(store, decoder, object.nar_size, &object.nar_hash)?
+            }
             Compression::None => {
                 if object.file_hash != object.nar_hash || object.file_size != object.nar_size {
                     return Err(invalid("uncompressed NAR mismatch"));
