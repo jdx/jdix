@@ -61,7 +61,7 @@ class Evidence:
             try:
                 self.decoded[name] = decode(self.capture.get(name, url, 512 << 10))
             except Missing as error:
-                if str(error) == "uncaptured":
+                if str(error) in {"uncaptured", "http_404"}:
                     self.pending[name] = url
                 raise
         return self.decoded[name]
