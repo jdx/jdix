@@ -109,6 +109,32 @@ class Collector(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "origin mismatch"):
             Capture(self.root).get("build.json", JOB, 128)
 
+    def test_saved_negative_is_replaced_only_after_successful_validation(self):
+        transport = Mock()
+        transport.get.side_effect = [b"trusted", Missing("http_404"), b"\xff", b"recovered"]
+        Recorder(self.root, transport).get("trusted", BUILD, 128)
+        ledger = self.root / "sources.jsonl"
+        unchanged = ledger.read_bytes()
+        previous = unchanged + (json.dumps(dict(file="job", url=JOB, status=404)) + "\n").encode()
+        ledger.write_bytes(previous)
+        with self.assertRaisesRegex(Missing, "http_404"):
+            Capture(self.root).get("job", JOB, 128)
+
+        recorder = Recorder(self.root, transport)
+        with self.assertRaisesRegex(RuntimeError, "origin mismatch"):
+            recorder.get("job", BUILD, 128)
+        with self.assertRaisesRegex(Missing, "http_404"):
+            recorder.get("job", JOB, 128)
+        self.assertEqual(ledger.read_bytes(), previous)
+        with self.assertRaises(UnicodeDecodeError):
+            recorder.get("job", JOB, 128, parse=lambda raw: raw.decode("ascii"))
+        self.assertEqual(ledger.read_bytes(), previous)
+        self.assertEqual(recorder.get("job", JOB, 128, parse=lambda raw: raw.decode("ascii")), "recovered")
+        self.assertTrue(ledger.read_bytes().startswith(unchanged))
+        self.assertEqual(Capture(self.root).get("job", JOB, 128), b"recovered")
+        self.assertEqual(Recorder(self.root, transport).get("trusted", BUILD, 128), b"trusted")
+        self.assertEqual(transport.get.call_count, 4)
+
     def test_interrupted_before_ledger_rename_preserves_earlier_observations(self):
         transport = Mock()
         transport.get.side_effect = [b"trusted", b"orphan", b"recovered"]

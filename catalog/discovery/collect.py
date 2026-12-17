@@ -134,7 +134,10 @@ class Recorder:
             self.pending = None
 
     def get(self, name, url, limit, expected=None, *, parse=None):
-        recorded = name in self.capture.records
+        previous = self.capture.records.get(name)
+        if previous is not None and previous["url"] != url:
+            raise RuntimeError(f"observation origin mismatch: {name}")
+        recorded = previous is not None and previous.get("status") != 404
         data = self.capture.get(name, url, limit) if recorded else self.transport.get(url, limit)
         require(expected is None or digest(data) == expected, f"bad release digest for {name}")
         result = data if parse is None else parse(data)
@@ -150,7 +153,11 @@ class Recorder:
         root = self.capture.root
         relative = Path(name)
         require(not relative.is_absolute() and ".." not in relative.parts, "invalid observation name")
-        require(name not in self.capture.records, f"duplicate observation: {name}")
+        previous = self.capture.records.get(name)
+        require(
+            previous is None or (previous.get("status") == 404 and previous["url"] == url),
+            f"duplicate observation: {name}",
+        )
         parent = root
         for part in relative.parent.parts:
             parent /= part
@@ -158,8 +165,14 @@ class Recorder:
             require(stat.S_ISDIR(parent.lstat().st_mode), f"invalid capture directory: {parent}")
         item = dict(file=name, url=url, size=len(data), sha256=digest(data), time=datetime.now(timezone.utc).isoformat())
         line = (json.dumps(item, sort_keys=True) + "\n").encode()
-        separator = b"\n" if self.ledger and not self.ledger.endswith(b"\n") else b""
-        ledger = self.ledger + separator + line
+        if previous is None:
+            separator = b"\n" if self.ledger and not self.ledger.endswith(b"\n") else b""
+            ledger = self.ledger + separator + line
+        else:
+            ledger = b"".join(
+                line if decode(entry)["file"] == name else entry
+                for entry in self.ledger.splitlines(keepends=True)
+            )
         require(len(ledger) <= LEDGER_LIMIT, "oversized observation ledger")
         # The ledger remains authoritative if interrupted between these renames.
         replace_bytes(root / relative, data)

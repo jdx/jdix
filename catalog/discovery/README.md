@@ -50,6 +50,8 @@ partial evidence. Rerun with the same capture to reuse the verified
 observations and continue with a fresh request budget. Unfinished builds,
 invalid metadata and 404s remain available to retry. Each accepted observation
 updates its ledger atomically, so an interrupted write preserves prior entries.
+When collection reuses a capture with a saved 404, only a verified successful
+response replaces that entry.
 
 ## Capture layout
 
