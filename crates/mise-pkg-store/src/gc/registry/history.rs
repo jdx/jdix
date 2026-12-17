@@ -75,10 +75,13 @@ impl Registry {
     /// fails closed. Damage confined to the checkpoint blocks observation
     /// but does not prevent registration.
     ///
-    /// To reset history or revert to older writers, stop all store activity,
-    /// move only `grace-v1` outside the store and sync the parent directories.
-    /// Preserve every live and retired root. Never restore the old history.
-    /// Resume observations only with compatible writers and a fresh inventory.
+    /// Stop all store activity before resetting history or downgrading.
+    /// For a history reset, move `grace-v1` outside the store. For a downgrade
+    /// also move `narinfo-v1` outside the store if the target reader does not
+    /// support it, even if either directory is empty. Sync the affected parent
+    /// directories and preserve every live and retired root. Never restore
+    /// stale history. Resume observations only with compatible writers and
+    /// fresh authenticated evidence for every installed object.
     pub fn observe<'a>(
         &self,
         inventory: &Inventory<'a>,

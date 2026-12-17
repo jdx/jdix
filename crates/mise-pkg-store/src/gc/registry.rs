@@ -264,12 +264,6 @@ impl Registry {
         // A concurrent installer can have renamed the tree but not yet
         // flushed the store. Persist its name before the record.
         sync_directory(&activity.0)?;
-        Self::check_owners(&directory, object)?;
-        inventory::check_identity(&directory, object)?;
-        Ok(guard)
-    }
-
-    fn check_owners(directory: &Path, object: &Object) -> io::Result<()> {
         for kind in [RootKind::Receipt, RootKind::Pin] {
             let (name, expected) = encode(kind, object)?;
             match read_record(&directory.join(name)) {
@@ -279,7 +273,9 @@ impl Registry {
                 Err(e) => return Err(e),
             }
         }
-        owner::check_claims(directory, object)
+        owner::check_claims(&directory, object)?;
+        inventory::check_identity(&directory, object)?;
+        Ok(guard)
     }
 
     fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
@@ -362,14 +358,31 @@ impl Registry {
             return Err(invalid(Error::Incomplete));
         }
         let mut roots = inventory.roots.to_vec();
-        self.read_roots(&graph, &mut roots)?;
+        self.check_roots(|path, kind| {
+            let object = graph
+                .get(path)
+                .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
+                .object;
+            roots.push(Root {
+                kind,
+                store_path: &object.store_path,
+                nar_hash: &object.nar_hash,
+            });
+            Ok(Some(object))
+        })?;
         for entry in inventory.entries {
             store::verify_inventory_object(&self.store, entry.object)?;
         }
         Ok((graph, roots))
     }
 
-    fn read_roots<'a>(&self, graph: &Graph<'a>, roots: &mut Vec<Root<'a>>) -> io::Result<()> {
+    // Hold either the exclusive store lock (complete scan) or the exclusive
+    // registry lock (recording one closure). Only a partial scan may skip
+    // unrelated roots. Both must account for live, non-durable leases.
+    fn check_roots<'a>(
+        &self,
+        mut lookup: impl FnMut(&str, RootKind) -> io::Result<Option<&'a Object>>,
+    ) -> io::Result<()> {
         let directory = self.store.join(DIRECTORY);
         store::open_private(&directory)?;
         for entry in fs::read_dir(directory)? {
@@ -417,19 +430,13 @@ impl Registry {
                     Err(e) => return Err(e),
                 }
             }
-            let object = graph
-                .get(path)
-                .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
-                .object;
+            let Some(object) = lookup(path, kind)? else {
+                continue;
+            };
             let (expected_name, expected) = encode(kind, object)?;
             if (!owned && name != expected_name.as_str()) || record != expected {
                 return Err(invalid("registered root disagrees with signed metadata"));
             }
-            roots.push(Root {
-                kind,
-                store_path: &object.store_path,
-                nar_hash: &object.nar_hash,
-            });
         }
         Ok(())
     }

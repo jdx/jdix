@@ -153,6 +153,15 @@ impl Registry {
         }
         let dir = store::open_private(&directory)?;
         sync_directory(&guard.0)?;
+        // A caller may already hold a lease for another signed version
+        // of the same bytes. Never commit a record that could block its
+        // receipt handoff, even if a later file write fails.
+        let objects: HashMap<_, _> = installed
+            .iter()
+            .map(|item| (item.object.store_path.as_str(), &item.object))
+            .collect();
+        self.check_roots(|path, _| Ok(objects.get(path).copied()))?;
+        let mut missing = Vec::new();
         for item in installed {
             let object = &item.object;
             let key = key(&object.store_path)?;
@@ -165,17 +174,18 @@ impl Registry {
                     parse(&text, client, &object.store_path)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    Self::check_owners(&registry, object)?;
-                    let mut file = pending_record(&directory)?;
-                    let header = header(object)?;
-                    file.write_all(header.as_bytes())?;
-                    file.write_all(infos.get(&key).ok_or_else(|| invalid("missing narinfo"))?)?;
-                    file.as_file().sync_all()?;
-                    renameat_with(CWD, file.path(), CWD, &path, RenameFlags::NOREPLACE)?;
-                    file.disable_cleanup(true);
+                    missing.push((object, key, path));
                 }
                 Err(e) => return Err(e),
             }
+        }
+        for (object, key, path) in missing {
+            let mut file = pending_record(&directory)?;
+            file.write_all(header(object)?.as_bytes())?;
+            file.write_all(infos.get(&key).ok_or_else(|| invalid("missing narinfo"))?)?;
+            file.as_file().sync_all()?;
+            renameat_with(CWD, file.path(), CWD, &path, RenameFlags::NOREPLACE)?;
+            file.disable_cleanup(true);
         }
         sync_directory(&dir)
     }

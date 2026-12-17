@@ -353,3 +353,51 @@ fn partial_archive_failure_never_looks_like_an_empty_or_complete_inventory() {
     assert_eq!(downloads, 1);
     assert_eq!(registry.objects(&root.client).unwrap().len(), 2);
 }
+
+#[test]
+fn conflicting_inventory_cannot_block_an_existing_lease_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let first = fixture();
+    let object = first.install(&store).unwrap().remove(0).object;
+    let lease = registry.lease(&object).unwrap();
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let attempt = || {
+        registry.install(&root.client, ROOT, |key| {
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+    };
+    let directory = store.join(".mise-pkg-roots-v1/narinfo-v1");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let broken = directory.join("11111111111111111111111111111111.narinfo");
+    fs::write(&broken, b"broken").unwrap();
+    assert!(attempt().is_err());
+    fs::rename(&broken, temp.path().join("outside")).unwrap();
+    // Even without a later failure the current lease has priority.
+    assert!(attempt().is_err());
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    lease.record_receipt().unwrap();
+    drop(lease);
+    assert!(attempt().is_err());
+    drop(
+        registry
+            .install(&first.client, ROOT, |key| Ok(first.fetch(key)))
+            .unwrap(),
+    );
+    drop(
+        registry
+            .install(&dep.client, DEP, |key| Ok(dep.fetch(key)))
+            .unwrap(),
+    );
+    assert_eq!(registry.objects(&first.client).unwrap()[0], object);
+}
