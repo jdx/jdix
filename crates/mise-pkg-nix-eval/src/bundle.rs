@@ -13,8 +13,8 @@ pub(crate) const MAX_PATH: usize = 512;
 
 // The arena owns parsed expressions for one plan. Closures can borrow a file
 // even after its import returns. No source or result is shared between callers.
-struct Source<T> {
-    text: T,
+struct Source<'a> {
+    text: &'a str,
     expr: OnceCell<Result<Expr>>,
 }
 
@@ -48,7 +48,7 @@ impl Origin {
 }
 
 struct Tree<'a> {
-    files: BTreeMap<&'a str, Source<&'a str>>,
+    files: BTreeMap<&'a str, Source<'a>>,
     directories: BTreeSet<&'a str>,
 }
 
@@ -126,7 +126,7 @@ impl<'a> Bundle<'a> {
     pub(crate) fn read(&self, tree: TreeId, path: &str) -> Result<&str> {
         #[cfg(feature = "verified-sources")]
         if let Some(archive) = &self.archive {
-            return Ok(&archive.get(tree, path, false)?.1.text);
+            return Ok(archive.get(tree, path, false)?.1.text);
         }
         self.trees
             .get(tree.0)
@@ -169,7 +169,7 @@ impl<'a> Bundle<'a> {
     }
 }
 
-impl<T: AsRef<str>> Source<T> {
+impl Source<'_> {
     fn parse(
         &self,
         tree: TreeId,
@@ -183,7 +183,7 @@ impl<T: AsRef<str>> Source<T> {
                     tree,
                     path: name.into(),
                 };
-                parse::parse_module(self.text.as_ref(), Some(origin), state, Some(file))
+                parse::parse_module(self.text, Some(origin), state, Some(file))
             })
             .as_ref()
             .map_err(Clone::clone)

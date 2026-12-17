@@ -79,7 +79,8 @@ fn visit<'a>(
                 scopes.pop();
             }
         }
-        Expr::Lambda(param, body) => {
+        Expr::Lambda(lambda) => {
+            let super::Lambda { param, body } = lambda.as_ref();
             scopes.push(match param {
                 Param::Name(name) => [name.as_str()].into(),
                 Param::Fields { names, alias, .. } => names
