@@ -1,5 +1,12 @@
-use super::{Eval, Fields, Head, Id};
+use super::{Eval, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
+
+fn comparable_by_identity(value: &Head<'_>) -> bool {
+    !matches!(
+        value,
+        Head::Path(_) | Head::FlakeSelf(_) | Head::Raw(..) | Head::RawPath(..)
+    )
+}
 
 impl<'a> Eval<'a> {
     pub(super) fn elem(&mut self, key: Id, list: Id, depth: usize) -> Result<Head<'a>> {
@@ -22,14 +29,28 @@ impl<'a> Eval<'a> {
         let rhs = self.inspect(right, depth)?;
         // Nix uses identity only within a container, and only after both
         // elements have been forced. A shared throw still raises its error.
-        if !matches!(
-            lhs,
-            Head::Path(_) | Head::FlakeSelf(_) | Head::Raw(..) | Head::RawPath(..)
-        ) && self.identity(left) == self.identity(right)
-        {
+        if comparable_by_identity(&lhs) && self.identity(left) == self.identity(right) {
             return Ok(true);
         }
         self.equal(lhs, rhs, depth)
+    }
+
+    // A set can share its field vector with another value even when the
+    // outer thunk IDs differ. Each field then has the same ID on both
+    // sides. Only skip sorting and inspection if every field has already
+    // been forced and inspecting it would do nothing. In particular,
+    // recipes may have deferred output checks even when cached.
+    fn cached_fields_equal(&mut self, fields: &Fields<'a>) -> Result<bool> {
+        for (_, id) in fields {
+            self.charge(32)?;
+            let Thunk::Done(value) = &self.heap[self.identity(*id)] else {
+                return Ok(false);
+            };
+            if matches!(value, Head::Recipe(_)) || !comparable_by_identity(value) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn less(&mut self, left: Head<'a>, right: Head<'a>, depth: usize) -> Result<bool> {
@@ -100,6 +121,9 @@ impl<'a> Eval<'a> {
                 }
                 if a.len() != b.len() {
                     return Ok(false);
+                }
+                if std::rc::Rc::ptr_eq(&a, &b) && self.cached_fields_equal(&a)? {
+                    return Ok(true);
                 }
                 let left = self.identifier_order(&a)?;
                 let right = self.identifier_order(&b)?;
@@ -215,7 +239,7 @@ impl<'a> Eval<'a> {
 
 #[test]
 fn shared_cached_recipe_at_comparison_limit_needs_no_recursive_evaluation() {
-    use super::{Expr, IdentifierOrder, Thunk};
+    use super::{Expr, IdentifierOrder};
     let order = IdentifierOrder::default();
     let (mut eval, _) = Eval::new(&Expr::Int(0), &order, true, None).unwrap();
     let attrs = eval.push(Thunk::Done(Head::Set(Default::default())));
@@ -228,4 +252,25 @@ fn shared_cached_recipe_at_comparison_limit_needs_no_recursive_evaluation() {
         eval.equal_item(recipe, recipe, eval.depth_limit),
         Err(Error::Limit)
     );
+}
+
+#[test]
+fn shared_fields_still_charge_each_check_and_inspect_recipes() {
+    use super::{Expr, IdentifierOrder};
+
+    let order = IdentifierOrder::default();
+    let (mut eval, _) = Eval::new(&Expr::Int(0), &order, true, None).unwrap();
+    let value = eval.push(Thunk::Done(Head::Int(42)));
+    let alias = eval.push(Thunk::Alias(value));
+    let mut fields = vec![("a".into(), value), ("b".into(), alias)];
+
+    eval.budget = 64;
+    assert!(eval.cached_fields_equal(&fields).unwrap());
+    assert_eq!(eval.budget, 0);
+    eval.budget = 63;
+    assert_eq!(eval.cached_fields_equal(&fields), Err(Error::Limit));
+
+    fields[1].1 = eval.push(Thunk::Done(Head::Recipe(value)));
+    eval.budget = 64;
+    assert!(!eval.cached_fields_equal(&fields).unwrap());
 }
