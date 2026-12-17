@@ -149,6 +149,8 @@ impl Derivation {
                 | "__sandboxProfile"
                 | "__propagatedSandboxProfile"
                 | "__propagatedImpureHostDeps"
+                | "disallowedReferences"
+                | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
                 // Ordinary Darwin stdenv declares these system files even for
