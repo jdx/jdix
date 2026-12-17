@@ -45,12 +45,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// At the root, an empty follows string names the root itself and can
 /// replace a source-only dependency with a literal `flake = false` flag.
 ///
-/// Literal string lists under `nixConfig.extra-substituters` and
-/// `nixConfig.extra-trusted-public-keys` are ignored. A flake cannot change
-/// the caller's cache configuration or grant trust to a signing key.
+/// Literal strings or lists of strings under `nixConfig.extra-substituters` and
+/// `nixConfig.extra-trusted-public-keys` are ignored, as are a literal
+/// `commit-lock-file-summary` string and `allow-import-from-derivation = false`.
+/// Flakes cannot enable imports from derivations, change the caller's cache
+/// configuration or grant trust to a signing key.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
-/// limits. Relative literals in the outputs body are parsed in a virtual root.
+/// limits. The outputs body uses the verified source grammar. Path literals
+/// are syntax only, including absolute paths in unselected expressions.
 /// No expression is evaluated, source opened or bytes authenticated. Only
 /// the root's declarations are available here. Verify the lock and sources
 /// independently and check child declarations before binding any inputs.
@@ -60,8 +63,10 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
     let urls = direct_urls(&raw, &graph)?;
-    let expr = parse::parse_file(source, Some(Origin::root()), &ParseState::new())
-        .map_err(Error::Flake)?;
+    // Match the grammar used for a verified flake without raising the
+    // standalone limits. This check never evaluates the outputs body.
+    let state = ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
+    let expr = parse::parse_file(source, Some(Origin::root()), &state).map_err(Error::Flake)?;
     check_inputs(
         &expr,
         &raw,
@@ -216,19 +221,28 @@ fn archive_locator(locator: &str) -> bool {
         .any(|extension| path.ends_with(extension))
 }
 
+fn cache_hint(expr: &Expr) -> bool {
+    match expr {
+        Expr::String(_) => true,
+        Expr::List(items) => items.iter().all(|item| matches!(item, Expr::String(_))),
+        _ => false,
+    }
+}
+
 // Do not evaluate, store or relay any of these values. Only the static
 // names are safe to expose in diagnostics, even for a verified source.
-fn ignore_cache_hints(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
+fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
     for (name, binding) in nested_fields(config)? {
-        let setting = match name.as_str() {
-            "extra-substituters" => "extra-substituters",
-            "extra-trusted-public-keys" => "extra-trusted-public-keys",
+        let setting = match (name.as_str(), value(binding)?) {
+            ("extra-substituters", hint) if cache_hint(hint) => "extra-substituters",
+            ("extra-trusted-public-keys", hint) if cache_hint(hint) => "extra-trusted-public-keys",
+            ("commit-lock-file-summary", Expr::String(_)) => "commit-lock-file-summary",
+            // Native evaluation never builds a derivation to import it.
+            ("allow-import-from-derivation", Expr::Var(flag, _)) if flag == "false" => {
+                "allow-import-from-derivation"
+            }
             _ => return Err(unsupported("nixConfig setting")),
         };
-        if !matches!(value(binding)?, Expr::List(items) if items.iter().all(|item| matches!(item, Expr::String(_))))
-        {
-            return Err(unsupported("non-literal nixConfig string list"));
-        }
         ignored.insert(setting);
     }
     Ok(())
@@ -243,7 +257,7 @@ fn declared_inputs<'a>(
     for (key, binding) in root {
         match (key.as_str(), value(binding)?) {
             ("description", Expr::String(_)) => {}
-            ("nixConfig", config) => ignore_cache_hints(config, ignored)?,
+            ("nixConfig", config) => ignore_nix_config(config, ignored)?,
             ("inputs", expr) => inputs = Some(nested_fields(expr)?),
             ("outputs", Expr::Lambda(lambda)) => check_params(&lambda.param, edges)?,
             _ => return Err(unsupported("flake metadata or outputs")),
