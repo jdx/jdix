@@ -131,10 +131,12 @@ pub enum SandboxCheck {
     /// `/proc` and read-only root that every build uses, plus read-only
     /// system directories.
     Verified,
-    /// Bubblewrap set up the namespaces, `/dev`, `/proc` and read-only root
-    /// that every build uses, but the probe program did not run: no host
-    /// `true`, or it could not run with the system directories (or those
-    /// binds were refused).
+    /// The check was inconclusive. It found no Bubblewrap setup failure but
+    /// never saw the probe run: no host `true`, it could not run with the
+    /// system directories (or those binds were refused), the probe was killed
+    /// by a signal, or it could not be started for a reason other than a
+    /// missing or non-executable Bubblewrap, such as running out of file
+    /// descriptors. This is not evidence that the sandbox works.
     Unverified,
 }
 
@@ -142,10 +144,11 @@ pub enum SandboxCheck {
 ///
 /// Runs the host's `true` with the isolation every build uses, plus
 /// read-only system directories. If that fails, a second run requests only
-/// the isolation every build uses, and only a Bubblewrap setup failure there
-/// is an error. Executable builds run this check before reserving their
-/// directory and refuse only on an error. An error means no build can run
-/// here, so a caller can go straight to a binary cache. A success is a
+/// the isolation every build uses. Only a Bubblewrap setup failure there, or
+/// a missing or non-executable Bubblewrap, is an error. Executable builds run
+/// this check before reserving their directory and refuse only on an error.
+/// An error means no build can run here, so a caller can go straight to a
+/// binary cache. A success is a
 /// host-level diagnostic: see [SandboxCheck]. A verified result is
 /// remembered for the process.
 pub fn check_sandbox() -> Result<SandboxCheck, SandboxError> {
@@ -184,15 +187,18 @@ fn probe() -> Result<SandboxCheck, SandboxError> {
     let host_true = ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .find(|path| Path::new(path).is_file());
-    if let Some(program) = host_true {
-        let output = run_probe(true, program)?;
-        if output.status.success() {
-            return Ok(SandboxCheck::Verified);
-        }
+    if let Some(program) = host_true
+        && let Ok(output) = run_probe(true, program)
+        && output.status.success()
+    {
+        return Ok(SandboxCheck::Verified);
     }
     // Nothing is mounted at this path, so a working sandbox reaches a failed
     // `execvp`. Only a failure before that point refuses a build.
-    let output = run_probe(false, "/usr/bin/true")?;
+    let output = match run_probe(false, "/usr/bin/true") {
+        Ok(output) => output,
+        Err(error) => return launch_failure(error),
+    };
     let stderr = String::from_utf8_lossy(&output.stderr);
     match setup_failure(output.status.code(), &stderr) {
         Some(message) => Err(SandboxError::Setup {
@@ -203,7 +209,19 @@ fn probe() -> Result<SandboxCheck, SandboxError> {
     }
 }
 
-fn run_probe(system: bool, program: &str) -> Result<std::process::Output, SandboxError> {
+/// A missing or non-executable Bubblewrap would stop every build as well.
+/// Other spawn failures, such as running out of file descriptors for the
+/// probe's stderr pipe, say nothing about the sandbox.
+fn launch_failure(error: io::Error) -> Result<SandboxCheck, SandboxError> {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+            Err(SandboxError::Launch(error))
+        }
+        _ => Ok(SandboxCheck::Unverified),
+    }
+}
+
+fn run_probe(system: bool, program: &str) -> io::Result<std::process::Output> {
     let mut command = Command::new(BWRAP);
     command.env_clear().args(ISOLATION);
     if system {
@@ -217,7 +235,6 @@ fn run_probe(system: bool, program: &str) -> Result<std::process::Output, Sandbo
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(SandboxError::Launch)
 }
 
 impl BuildPlan {
@@ -430,5 +447,20 @@ mod tests {
             None
         );
         assert_eq!(setup_failure(None, ""), None);
+    }
+
+    #[test]
+    fn only_a_missing_or_unusable_bwrap_refuses_on_launch() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            assert!(matches!(
+                launch_failure(io::Error::from(kind)),
+                Err(SandboxError::Launch(_))
+            ));
+        }
+        // EMFILE: too many open files for the probe's stderr pipe.
+        assert!(matches!(
+            launch_failure(io::Error::from_raw_os_error(24)),
+            Ok(SandboxCheck::Unverified)
+        ));
     }
 }
