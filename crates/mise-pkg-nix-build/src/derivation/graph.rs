@@ -1,5 +1,6 @@
 use super::fixed::{Fetcher, Fixed, is_fixed};
-use super::store::{Built, Context, Pool, StoreInputs, StoreOutput, StorePlan, check_references};
+use super::store::check_references;
+use super::store::{Built, Context, Pool, StoreInputs, StoreOutputs, StorePlan};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
 use super::{Derivation, STORE};
 use crate::{BuildError, Input};
@@ -289,10 +290,7 @@ impl BuildGraph {
     /// A graph with a fixed-output node needs network access: use
     /// [Self::execute_trusted_with_fetcher]. Here, a fixed output without a
     /// receipt in `cache` fails with [BuildError::Unsupported].
-    pub fn execute_trusted(
-        &self,
-        cache: &mut BuildCache,
-    ) -> Result<BTreeMap<String, StoreOutput>, BuildError> {
+    pub fn execute_trusted(&self, cache: &mut BuildCache) -> Result<StoreOutputs, BuildError> {
         self.run(cache, None, StorePlan::execute_built)
     }
 
@@ -306,7 +304,7 @@ impl BuildGraph {
         &self,
         cache: &mut BuildCache,
         fetcher: &mut Fetcher<'_>,
-    ) -> Result<BTreeMap<String, StoreOutput>, BuildError> {
+    ) -> Result<StoreOutputs, BuildError> {
         self.run(cache, Some(fetcher), StorePlan::execute_built)
     }
 
@@ -315,7 +313,7 @@ impl BuildGraph {
     pub(crate) fn execute_each_trusted(
         &self,
         cache: &mut BuildCache,
-    ) -> Result<Vec<(&str, BTreeMap<String, StoreOutput>)>, BuildError> {
+    ) -> Result<Vec<(&str, StoreOutputs)>, BuildError> {
         let outputs = self.run_each(cache, None, StorePlan::execute_built)?;
         Ok(self.order().zip(outputs).collect())
     }
@@ -325,7 +323,7 @@ impl BuildGraph {
         cache: &mut BuildCache,
         fetcher: Option<&mut Fetcher<'_>>,
         execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
-    ) -> Result<BTreeMap<String, StoreOutput>, BuildError> {
+    ) -> Result<StoreOutputs, BuildError> {
         let mut outputs = self.run_each(cache, fetcher, execute)?;
         Ok(outputs
             .pop()
@@ -337,7 +335,7 @@ impl BuildGraph {
         cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
         mut execute: impl FnMut(StorePlan) -> Result<Built, BuildError>,
-    ) -> Result<Vec<BTreeMap<String, StoreOutput>>, BuildError> {
+    ) -> Result<Vec<StoreOutputs>, BuildError> {
         let mut pool = self.pool.clone();
         let mut built = BTreeMap::new();
         let mut results = Vec::with_capacity(self.nodes.len());
@@ -396,7 +394,7 @@ impl BuildGraph {
     fn reuse(
         plan: &StorePlan,
         expected: &BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, StoreOutput>, BuildError> {
+    ) -> Result<StoreOutputs, BuildError> {
         let paths = plan.output_paths();
         let first = || BuildError::Output(paths.values().next().cloned().unwrap_or_default());
         let audited = plan.audit().map_err(|_| first())?;

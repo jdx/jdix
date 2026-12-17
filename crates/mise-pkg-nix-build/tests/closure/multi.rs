@@ -1,0 +1,253 @@
+//! Derivations with several outputs: `app` (`out`, `doc`) uses `dev` of
+//! `lib` (`out`, `dev`), whose header refers to `out`.
+use super::*;
+
+const SCRIPT2: &str = "/nix/store/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk-multi.sh";
+const LIB_DRV: &str = "/nix/store/dddddddddddddddddddddddddddddddd-lib.drv";
+const LIB: &str = "/nix/store/ffffffffffffffffffffffffffffffff-lib";
+/// Another object with the name of lib's `out`.
+const LIB2: &str = "/nix/store/llllllllllllllllllllllllllllllll-lib";
+const LIB_DEV: &str = "/nix/store/gggggggggggggggggggggggggggggggg-lib-dev";
+const APP_DRV: &str = "/nix/store/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh-app.drv";
+const APP: &str = "/nix/store/iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii-app";
+const APP_DOC: &str = "/nix/store/jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj-app-doc";
+
+const MULTI_SCRIPT: &str = r#"set -eu
+bin=/nix/store/11111111111111111111111111111111-busybox/bin
+case "$role" in
+lib)
+  $bin/mkdir -p "$out/lib" "$dev/include"
+  echo 'built lib' > "$out/lib/libx"
+  printf '#define LIBX "%s/lib/libx"\n' "$out" > "$dev/include/x.h"
+  ;;
+app)
+  $bin/mkdir -p "$out/share" "$doc"
+  IFS= read -r line < "$libdev/include/x.h"
+  printf '%s\n' "$line" > "$out/share/x.h"
+  printf 'docs for %s\n' "$out" > "$doc/README"
+  ;;
+esac
+"#;
+
+/// A derivation with the given outputs, built by `MULTI_SCRIPT`.
+fn multi(name: &str, outputs: &[(&str, &str)], env: Value, drvs: &[(&str, &[&str])]) -> Value {
+    let mut drv = derivation(name, Some(outputs[0].1), env, &[], &[SCRIPT2]);
+    drv["args"] = json!([SCRIPT2]);
+    let names: Vec<_> = outputs.iter().map(|(name, _)| *name).collect();
+    drv["env"]["outputs"] = json!(names.join(" "));
+    let mut declared = serde_json::Map::new();
+    for (output, path) in outputs {
+        drv["env"][*output] = json!(path);
+        declared.insert((*output).into(), json!({ "path": base(path) }));
+    }
+    drv["outputs"] = Value::Object(declared);
+    let mut inputs = serde_json::Map::new();
+    for (input, outputs) in drvs {
+        inputs.insert(
+            base(input).into(),
+            json!({ "outputs": outputs, "dynamicOutputs": {} }),
+        );
+    }
+    drv["inputs"]["drvs"] = Value::Object(inputs);
+    drv
+}
+
+/// `app` uses these outputs of `lib`.
+fn multi_closure(lib_outputs: &[&str]) -> FlakeClosure {
+    let mut closure = closure();
+    let entry = |outputs: &[(&str, &str)], json: Value| ClosureDerivation {
+        outputs: outputs
+            .iter()
+            .map(|(name, path)| ((*name).to_owned(), (*path).to_owned()))
+            .collect(),
+        json,
+    };
+    let lib_outputs_list = [("out", LIB), ("dev", LIB_DEV)];
+    let lib = multi(
+        "lib",
+        &lib_outputs_list,
+        json!({ "role": "lib" }),
+        &[(BUSYBOX_DRV, &["out"])],
+    );
+    let app_outputs = [("out", APP), ("doc", APP_DOC)];
+    let app = multi(
+        "app",
+        &app_outputs,
+        json!({ "role": "app", "stdenv": STDENV, "libdev": LIB_DEV }),
+        &[
+            (BUSYBOX_DRV, &["out"]),
+            (STDENV_DRV, &["out"]),
+            (LIB_DRV, lib_outputs),
+        ],
+    );
+    closure
+        .derivations
+        .insert(LIB_DRV.into(), entry(&lib_outputs_list, lib));
+    closure
+        .derivations
+        .insert(APP_DRV.into(), entry(&app_outputs, app));
+    closure.drv_path = APP_DRV.into();
+    closure.sources.insert(SCRIPT2.into());
+    closure
+}
+
+fn populate_multi(cache: &mut FakeCache, shell: &[u8], wanted: &[&str]) {
+    populate(cache, shell, wanted);
+    if wanted.contains(&SCRIPT2) {
+        cache.add(SCRIPT2, Node::File(MULTI_SCRIPT.into(), false), &[]);
+    }
+    if wanted.contains(&LIB) {
+        let lib = Node::Dir(vec![("libx", Node::File(b"cached lib\n".to_vec(), false))]);
+        cache.add(LIB, Node::Dir(vec![("lib", lib)]), &[]);
+    }
+    if wanted.contains(&LIB2) {
+        cache.add(LIB2, Node::File(b"elsewhere\n".to_vec(), false), &[]);
+    }
+    if wanted.contains(&LIB_DEV) {
+        let header = format!("#define LIBX \"{LIB}/lib/libx\"\n");
+        let include = Node::Dir(vec![("x.h", Node::File(header.into(), false))]);
+        cache.add(LIB_DEV, Node::Dir(vec![("include", include)]), &[LIB]);
+    }
+}
+
+fn plan_multi(
+    closure: &FlakeClosure,
+    output: Option<&str>,
+    cache: &FakeCache,
+    dirs: &Dirs,
+) -> Result<ClosurePlan, BuildError> {
+    ClosurePlan::new(
+        closure,
+        output,
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        |key| cache.fetch(key),
+    )
+}
+
+fn cached(plan: &ClosurePlan) -> Vec<(&str, &str, &str)> {
+    let cached = plan.cached().iter();
+    cached
+        .map(|c| (c.drv.as_str(), c.output.as_str(), c.store_path.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_cached_dev_output_substitutes_with_its_sibling() {
+    let mut cache = FakeCache::new();
+    populate_multi(&mut cache, b"", &[BUSYBOX, STDENV, SCRIPT2, LIB, LIB_DEV]);
+    let dirs = Dirs::new();
+    let closure = multi_closure(&["dev"]);
+    let plan = plan_multi(&closure, None, &cache, &dirs).unwrap();
+    assert_eq!(plan.builds(), [APP_DRV]);
+    // Only `dev` was needed. Its reference brought `out` along.
+    assert!(cached(&plan).contains(&(LIB_DRV, "dev", LIB_DEV)));
+    assert!(
+        !cached(&plan)
+            .iter()
+            .any(|(drv, output, _)| (*drv, *output) == (LIB_DRV, "out"))
+    );
+    assert!(plan.objects().any(|o| o.store_path == LIB));
+    // The requested output defaults to the package's `outputName`.
+    assert_eq!((plan.output(), plan.store_path()), ("out", APP));
+    let doc = plan_multi(&closure, Some("doc"), &cache, &dirs).unwrap();
+    assert_eq!(doc.store_path(), APP_DOC);
+    let mut named = closure.clone();
+    named.output_name = "doc".into();
+    let doc = plan_multi(&named, None, &cache, &dirs).unwrap();
+    assert_eq!((doc.output(), doc.store_path()), ("doc", APP_DOC));
+    assert!(plan_multi(&closure, Some("man"), &cache, &dirs).is_err());
+}
+
+#[test]
+fn a_partially_cached_derivation_builds_and_keeps_its_cached_outputs() {
+    let mut cache = FakeCache::new();
+    populate_multi(&mut cache, b"", &[BUSYBOX, STDENV, SCRIPT2, LIB]);
+    let dirs = Dirs::new();
+    let closure = multi_closure(&["dev", "out"]);
+    let plan = plan_multi(&closure, None, &cache, &dirs).unwrap();
+    assert_eq!(plan.builds(), [LIB_DRV, APP_DRV]);
+    // Like Nix, the cached `out` is installed even though lib is built.
+    assert!(cached(&plan).contains(&(LIB_DRV, "out", LIB)));
+    assert!(plan.objects().any(|o| o.store_path == LIB));
+
+    // The cached output must be the one the derivation declares.
+    let mut moved = closure.clone();
+    let lib = moved.derivations.get_mut(LIB_DRV).unwrap();
+    lib.outputs.insert("out".into(), LIB2.into());
+    populate_multi(&mut cache, b"", &[LIB2]);
+    let dirs = Dirs::new();
+    let error = plan_multi(&moved, None, &cache, &dirs).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.contains("binding")),
+        "{error}"
+    );
+
+    // Building a content-addressed output is still unsupported.
+    let mut floating = closure.clone();
+    let lib = floating.derivations.get_mut(LIB_DRV).unwrap();
+    lib.json["outputs"]["dev"] = json!({ "method": "nar", "hashAlgo": "sha256" });
+    let dirs = Dirs::new();
+    let error = plan_multi(&floating, None, &cache, &dirs).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("content-addressed")),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn builds_missing_outputs_and_relocates_the_requested_one() {
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate_multi(&mut cache, &shell, &[BUSYBOX, STDENV, SCRIPT2, LIB]);
+    let closure = multi_closure(&["dev", "out"]);
+    for (output, path) in [(None, APP), (Some("doc"), APP_DOC)] {
+        let dirs = Dirs::new();
+        let plan = plan_multi(&closure, output, &cache, &dirs).unwrap();
+        let report = plan
+            .execute_trusted(&mut BuildCache::default(), &dirs.prefix, &dirs.prefix)
+            .unwrap();
+        let built: Vec<_> = report
+            .built
+            .iter()
+            .map(|b| (b.drv.as_str(), b.output.as_str(), b.store_path.as_str()))
+            .collect();
+        // The rebuilt `out` of lib is discarded for the cached one.
+        assert_eq!(
+            built,
+            [
+                (LIB_DRV, "dev", LIB_DEV),
+                (APP_DRV, "doc", APP_DOC),
+                (APP_DRV, "out", APP),
+            ]
+        );
+        assert_eq!(report.relocation.objects[0].source.store_path, path);
+        let local = |store_path: &str| -> PathBuf {
+            let objects = report.relocation.objects.iter();
+            let mut found = objects.filter(|o| o.source.store_path == store_path);
+            found.next().unwrap().path.clone()
+        };
+        if output.is_none() {
+            // app -> lib (cached), through the built dev header.
+            assert_eq!(report.origins[LIB], Origin::Cache);
+            assert!(matches!(report.origins[APP], Origin::Built { .. }));
+            let header = fs::read_to_string(local(APP).join("share/x.h")).unwrap();
+            let lib = local(LIB);
+            assert_eq!(
+                header,
+                format!("#define LIBX \"{}/lib/libx\"\n", lib.display())
+            );
+            assert_eq!(
+                fs::read_to_string(lib.join("lib/libx")).unwrap(),
+                "cached lib\n"
+            );
+        } else {
+            // doc -> app -> lib: the sibling comes along.
+            let readme = fs::read_to_string(local(APP_DOC).join("README")).unwrap();
+            assert_eq!(readme, format!("docs for {}\n", local(APP).display()));
+            assert!(report.origins.contains_key(LIB));
+        }
+    }
+}

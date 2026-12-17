@@ -97,13 +97,16 @@ pub struct StoreOutput {
     pub runtime_closure: Vec<LocalObject>,
 }
 
+/// Every output of one build, by output name.
+pub type StoreOutputs = BTreeMap<String, StoreOutput>;
+
 /// The audited outputs of one build.
 #[derive(Debug)]
 pub(crate) struct Built {
     /// The NAR hash of every output the builder created, kept ones included.
     pub(crate) nar_hashes: BTreeMap<String, String>,
     /// Every output except the kept ones, by name.
-    pub(crate) outputs: BTreeMap<String, StoreOutput>,
+    pub(crate) outputs: StoreOutputs,
 }
 
 pub(crate) fn hash_part(name: &str) -> [u8; 32] {
@@ -449,7 +452,7 @@ impl StorePlan {
     /// Plan an isolated Linux build from a trusted official runtime evaluation.
     /// Bind every direct edge in `inputs` and supply the verified objects of
     /// their closures. The builder sees each object read-only at its original
-    /// store path, and creates its output at the original output path. The
+    /// store path, and creates each output at its original path. The
     /// output appears under `builds`, an existing canonical private directory.
     /// No code runs during this step.
     pub fn from_runtime(
@@ -693,7 +696,7 @@ impl StorePlan {
     /// as Nix does. Any other complete store reference fails the build, and
     /// so do references that make outputs refer to each other in a cycle.
     /// Returns each output by name.
-    pub fn execute_trusted(self) -> Result<BTreeMap<String, StoreOutput>, BuildError> {
+    pub fn execute_trusted(self) -> Result<StoreOutputs, BuildError> {
         Ok(self.execute_built()?.outputs)
     }
 

@@ -11,6 +11,9 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
+#[path = "store/multi.rs"]
+mod multi;
+
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
 const DATA: &str = "/nix/store/33333333333333333333333333333333-data";

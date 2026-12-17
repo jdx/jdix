@@ -20,7 +20,7 @@ pub use fixed::Fetcher;
 pub use graph::{BuildCache, BuildGraph};
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
-pub use store::{LocalObject, StoreInputs, StoreOutput, StorePlan};
+pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
 const STORE: &str = "/nix/store/";
 

@@ -4,6 +4,8 @@
 
 #[path = "closure/develop.rs"]
 mod develop;
+#[path = "closure/multi.rs"]
+mod multi;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};

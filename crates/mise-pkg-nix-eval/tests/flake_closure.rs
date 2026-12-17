@@ -483,3 +483,35 @@ fn unsupported_features_name_the_builtin_and_position() {
         "{message}"
     );
 }
+
+#[test]
+fn the_closure_records_the_selected_output_name() {
+    let flake = r#"{
+      outputs = { self }:
+        let
+          drv = derivation {
+            name = "multi";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+            outputs = [ "out" "dev" ];
+          };
+        in {
+          packages.x86_64-linux = {
+            default = drv;
+            dev = drv.dev;
+            bare = builtins.removeAttrs drv [ "outputName" ];
+          };
+        };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let default = closure(flake, &lock, &[], "default").unwrap();
+    assert_eq!(default.output_name, "out");
+    assert_eq!(default.outputs().keys().collect::<Vec<_>>(), ["dev", "out"]);
+    let dev = closure(flake, &lock, &[], "dev").unwrap();
+    assert_eq!(
+        (dev.drv_path.as_str(), dev.output_name.as_str()),
+        (default.drv_path.as_str(), "dev")
+    );
+    let bare = closure(flake, &lock, &[], "bare").unwrap();
+    assert_eq!(bare.output_name, "out");
+}
