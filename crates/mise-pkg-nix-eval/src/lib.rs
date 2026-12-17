@@ -33,8 +33,10 @@
 //! strings, booleans and signed 64-bit integers become plain values. Finite
 //! floats have the same restrictions as JSON numbers. Dates, times, embedded
 //! NULs, non-finite numbers, TOML 1.1 escapes, multiline inline tables and
-//! trailing commas in inline tables are unsupported. Limits include 64 KiB,
-//! 24 nested delimiters, 32 unquoted dots along one nested path (including
+//! trailing commas in inline tables are unsupported. Each document is limited
+//! to 64 KiB (512 KiB in the Nixpkgs archive profile) and 98,304 TOML tokens
+//! including whitespace and comments. Other limits include 24 nested
+//! delimiters, 32 unquoted dots along one nested path (including
 //! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
 //! `builtins.match` and `__match` match a whole string using ASCII literal
