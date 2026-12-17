@@ -57,6 +57,20 @@ def release_revision(raw, name):
     return revision
 
 
+def evaluation_members(raw, eid, revision):
+    evaluation = decode(raw)
+    source = evaluation["jobsetevalinputs"]["nixpkgs"]
+    require(
+        type(evaluation["id"]) is int and evaluation["id"] == eid
+        and source["type"] == "git"
+        and source["uri"].lower() == "https://github.com/nixos/nixpkgs.git"
+        and source["revision"] == revision,
+        "evaluation does not match the release",
+    )
+    require(all(type(i) is int and i > 0 for i in evaluation["builds"]), "invalid evaluation build IDs")
+    return set(evaluation["builds"])
+
+
 def release_inputs(root):
     capture = Capture(root, required=True)
     url = capture.records["release.html"]["url"]
@@ -69,23 +83,16 @@ def release_inputs(root):
         blobs[file] = capture.get(file, f"{url}/{file}", limit)
         require(digest(blobs[file]) == expected[file], f"bad release digest for {file}")
     revision = release_revision(blobs["git-revision"], name)
-    evaluation = decode(capture.get(f"eval-{eid}", f"https://{HYDRA}/eval/{eid}", 4 << 20))
-    source = evaluation["jobsetevalinputs"]["nixpkgs"]
-    require(
-        type(evaluation["id"]) is int and evaluation["id"] == eid
-        and source["type"] == "git"
-        and source["uri"].lower() == "https://github.com/nixos/nixpkgs.git"
-        and source["revision"] == revision,
-        "evaluation does not match the release",
+    members = evaluation_members(
+        capture.get(f"eval-{eid}", f"https://{HYDRA}/eval/{eid}", 4 << 20), eid, revision,
     )
-    require(all(type(i) is int and i > 0 for i in evaluation["builds"]), "invalid evaluation build IDs")
     commit = decode(capture.get(
         "commit.json", "https://api.github.com/repos/NixOS/nixpkgs/git/commits/" + revision,
         128 << 10,
     ))
     return (
         dict(release=url, evaluation=eid, revision=revision, tree=commit_tree(commit, revision)),
-        set(evaluation["builds"]),
+        members,
         blobs,
         capture.ledger,
     )

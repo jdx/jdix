@@ -7,6 +7,8 @@ import stat
 
 from catalog.discovery.discover import require, unique
 
+LEDGER_LIMIT = 32 << 20
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -40,7 +42,7 @@ class Capture:
         self.records = {}
         self.ledger = None
         try:
-            ledger = read(root / "sources.jsonl", 32 << 20)
+            ledger = read(root / "sources.jsonl", LEDGER_LIMIT)
         except FileNotFoundError:
             if required:
                 raise
@@ -52,7 +54,7 @@ class Capture:
             require(name not in self.records, f"duplicate observation: {name}")
             self.records[name] = item
 
-    def get(self, name, url, limit):
+    def get(self, name, url, limit, *, parse=None):
         item = self.records.get(name)
         if item is None:
             raise Missing("uncaptured")
@@ -67,4 +69,4 @@ class Capture:
             raise RuntimeError(f"unreadable observation: {path}") from error
         if len(data) != item["size"] or digest(data) != item["sha256"]:
             raise RuntimeError(f"changed observation: {path}")
-        return data
+        return data if parse is None else parse(data)

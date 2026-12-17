@@ -201,13 +201,17 @@ class Replay(unittest.TestCase):
             self.run_tree()
         self.assertFalse((self.root / "tree").exists())
 
-    def test_collector_capture_replays_and_reuses_cached_observations(self):
+    def upstream(self):
         upstream = {}
         for group in ("inputs", "hydra", "evidence"):
             capture = self.capture / group
             for line in (capture / "sources.jsonl").read_bytes().splitlines():
                 item = json.loads(line)
                 upstream[item["url"]] = (capture / item["file"]).read_bytes()
+        return upstream
+
+    def test_collector_capture_replays_and_reuses_cached_observations(self):
+        upstream = self.upstream()
         destination = self.root / "collected"
         with collect.private_capture(destination), patch.object(
             collect.Transport, "get", side_effect=lambda url, _limit: upstream[url]
@@ -222,6 +226,39 @@ class Replay(unittest.TestCase):
         output = self.root / "collected-candidates"
         candidates.run(destination, output, self.approved, self.approved_hash)
         self.assertEqual(json.loads((output / "metrics.json").read_bytes())["signed_rows"], 1)
+
+    def test_collector_rechecks_unfinished_build_and_invalid_narinfo(self):
+        self.narinfo(self.new, [])
+        valid = self.upstream()
+        upstream = valid.copy()
+        demo_build = "https://hydra.nixos.org/build/91"
+        new_build = "https://hydra.nixos.org/build/92"
+        new_narinfo = f"https://cache.nixos.org/{'2' * 32}.narinfo"
+        upstream[demo_build] = encode(dict(json.loads(valid[demo_build]), finished=0))
+        upstream[new_narinfo] = valid[new_narinfo].replace(b"NarSize: 12", b"NarSize: 13")
+        destination = self.root / "collected"
+        jobs = ["demo.x86_64-linux", "new.x86_64-linux"]
+        with collect.private_capture(destination), patch.object(
+            collect.Transport, "get", side_effect=lambda url, _limit: upstream[url]
+        ) as request:
+            collect.initialize(destination, self.release)
+            collect.collect(destination, jobs, 3)
+            observed = candidates.Capture(destination / "hydra").records
+            self.assertNotIn("builds/91.json", observed)
+            self.assertNotIn(f"evaluation-jobs/{jobs[0]}", observed)
+            self.assertIn("builds/92.json", observed)
+            self.assertEqual(candidates.Capture(destination / "evidence").records, {})
+
+            upstream.update(valid)
+            collect.collect(destination, jobs, 3)
+            requested = [call.args[0] for call in request.call_args_list]
+            self.assertEqual(requested.count(demo_build), 2)
+            self.assertEqual(requested.count(new_build), 1)
+            self.assertEqual(requested.count(new_narinfo), 2)
+
+        output = self.root / "collected-candidates"
+        candidates.run(destination, output, self.approved, self.approved_hash)
+        self.assertEqual(json.loads((output / "metrics.json").read_bytes())["signed_rows"], 2)
 
 
 if __name__ == "__main__":

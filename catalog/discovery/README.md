@@ -41,13 +41,15 @@ The job lookup is scoped to the release's exact Hydra evaluation.
 range of 0 to 128. Zero reuses only previously collected cache observations.
 The collector uses public metadata endpoints, makes no archive requests and
 opens a cache closure only after verifying the build against the release.
-It stops requesting an origin for the run if the origin throttles or fails.
+Throttling, transport failures and invalid redirects or response framing stop
+requests to that origin for the run.
 
 Each batch prints a result per requested job. `signed_closure` means the
 batch checked a complete signed cache closure. Budget exhaustion can leave
 partial evidence. Rerun with the same capture to reuse the verified
-observations and continue with a fresh request budget. A 404 is recorded as
-an observation. Start a fresh capture if you need to check it again.
+observations and continue with a fresh request budget. Unfinished builds,
+invalid metadata and 404s remain available to retry. Each accepted observation
+updates its ledger atomically, so an interrupted write preserves prior entries.
 
 ## Capture layout
 

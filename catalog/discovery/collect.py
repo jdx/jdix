@@ -17,11 +17,11 @@ import time
 from urllib.parse import urlsplit
 
 from catalog.discovery.candidates import Closures, build_evidence, resolve
-from catalog.discovery.capture import Capture, Missing, digest, read
+from catalog.discovery.capture import Capture, LEDGER_LIMIT, Missing, decode, digest, read
 from catalog.discovery.discover import BASE32, GITHUB, HYDRA, SYSTEMS, require
 from catalog.discovery.release import (
-    BASE, RELEASE, RELEASE_FILES, package_hint, packages, release_inputs, release_page,
-    release_revision, store_paths,
+    BASE, RELEASE, RELEASE_FILES, commit_tree, evaluation_members, package_hint, packages,
+    release_inputs, release_page, release_revision, store_paths,
 )
 
 CACHE = "cache.nixos.org"
@@ -83,6 +83,7 @@ class Transport:
                     )
                     return location.encode("ascii")
                 if status != 200:
+                    self.budget[host] = 0
                     raise Missing(f"http_{status}")
                 expected = response.length
                 require(expected is None or expected <= limit, f"oversized metadata: {url}")
@@ -93,8 +94,23 @@ class Transport:
         except (OSError, http.client.HTTPException) as error:
             self.budget[host] = 0
             raise Missing(f"transport_failure_{host}") from error
+        except ValueError:
+            self.budget[host] = 0
+            raise
         finally:
             conn.close()
+
+
+def replace_bytes(path, data):
+    with NamedTemporaryFile(dir=path.parent, delete=False) as pending:
+        tmp = Path(pending.name)
+        try:
+            require(pending.write(data) == len(data), f"incomplete write for {path.name}")
+            pending.flush()
+            os.fsync(pending.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 class Recorder:
@@ -103,62 +119,52 @@ class Recorder:
         require(stat.S_ISDIR(root.lstat().st_mode), f"expected capture directory: {root}")
         self.capture = Capture(root)
         self.transport = transport
+        self.ledger = read(root / "sources.jsonl", LEDGER_LIMIT) if self.capture.ledger else b""
+        self.pending = None
 
-    def get(self, name, url, limit, expected=None):
-        if name in self.capture.records:
-            data = self.capture.get(name, url, limit)
-            require(expected is None or digest(data) == expected, f"bad release digest for {name}")
-            return data
+    @contextmanager
+    def transaction(self):
+        require(self.pending is None, "capture transaction already open")
+        self.pending = []
         try:
-            data = self.transport.get(url, limit)
-        except Missing as error:
-            if str(error) == "http_404":
-                self.record(name, url, None, limit)
-            raise
-        require(expected is None or digest(data) == expected, f"bad release digest for {name}")
-        self.record(name, url, data, limit)
-        return data
+            yield
+            for observation in self.pending:
+                self.record(*observation)
+        finally:
+            self.pending = None
 
-    def record(self, name, url, data, limit):
+    def get(self, name, url, limit, expected=None, *, parse=None):
+        recorded = name in self.capture.records
+        data = self.capture.get(name, url, limit) if recorded else self.transport.get(url, limit)
+        require(expected is None or digest(data) == expected, f"bad release digest for {name}")
+        result = data if parse is None else parse(data)
+        if not recorded:
+            observation = (name, url, data)
+            if self.pending is None:
+                self.record(*observation)
+            else:
+                self.pending.append(observation)
+        return result
+
+    def record(self, name, url, data):
         root = self.capture.root
         relative = Path(name)
         require(not relative.is_absolute() and ".." not in relative.parts, "invalid observation name")
+        require(name not in self.capture.records, f"duplicate observation: {name}")
         parent = root
         for part in relative.parent.parts:
             parent /= part
             parent.mkdir(mode=0o700, exist_ok=True)
             require(stat.S_ISDIR(parent.lstat().st_mode), f"invalid capture directory: {parent}")
-        dest = root / relative
-        item = dict(file=name, url=url)
-        if data is None:
-            require(not dest.exists() and not dest.is_symlink(), f"ambiguous observation: {dest}")
-            item["status"] = 404
-        else:
-            # A complete observation may remain after interruption before ledger append.
-            with NamedTemporaryFile(dir=parent) as pending:
-                pending.write(data)
-                pending.flush()
-                os.fsync(pending.fileno())
-                try:
-                    os.link(pending.name, dest)
-                except FileExistsError:
-                    require(read(dest, limit) == data, f"changed observation: {dest}")
-            item.update(size=len(data), sha256=digest(data))
-        item["time"] = datetime.now(timezone.utc).isoformat()
-
+        item = dict(file=name, url=url, size=len(data), sha256=digest(data), time=datetime.now(timezone.utc).isoformat())
         line = (json.dumps(item, sort_keys=True) + "\n").encode()
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK | os.O_NOFOLLOW
-        fd = os.open(root / "sources.jsonl", flags, 0o600)
-        try:
-            info = os.fstat(fd)
-            require(stat.S_ISREG(info.st_mode), "expected regular observation ledger")
-            if os.write(fd, line) != len(line):
-                os.ftruncate(fd, info.st_size)
-                os.fsync(fd)
-                raise OSError("incomplete observation ledger write")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        separator = b"\n" if self.ledger and not self.ledger.endswith(b"\n") else b""
+        ledger = self.ledger + separator + line
+        require(len(ledger) <= LEDGER_LIMIT, "oversized observation ledger")
+        # The ledger remains authoritative if interrupted between these renames.
+        replace_bytes(root / relative, data)
+        replace_bytes(root / "sources.jsonl", ledger)
+        self.ledger = ledger
         self.capture.records[name] = item
 
 
@@ -184,15 +190,22 @@ def initialize(root, name):
     transport = Transport({RELEASE_HOST: 4, HYDRA: 1, GITHUB: 1})
     capture = Recorder(root / "inputs", transport)
     url = BASE + name
-    html = capture.get("release.html", url, 128 << 10).decode()
-    evaluation, expected = release_page(html, name)
+    evaluation, expected = capture.get(
+        "release.html", url, 128 << 10, parse=lambda raw: release_page(raw.decode(), name),
+    )
     blobs = {
         file: capture.get(file, f"{url}/{file}", limit, expected[file])
         for file, limit in RELEASE_FILES.items()
     }
     revision = release_revision(blobs["git-revision"], name)
-    capture.get(f"eval-{evaluation}", f"https://{HYDRA}/eval/{evaluation}", 4 << 20)
-    capture.get("commit.json", f"https://{GITHUB}/repos/NixOS/nixpkgs/git/commits/{revision}", 128 << 10)
+    capture.get(
+        f"eval-{evaluation}", f"https://{HYDRA}/eval/{evaluation}", 4 << 20,
+        parse=lambda raw: evaluation_members(raw, evaluation, revision),
+    )
+    capture.get(
+        "commit.json", f"https://{GITHUB}/repos/NixOS/nixpkgs/git/commits/{revision}", 128 << 10,
+        parse=lambda raw: commit_tree(decode(raw), revision),
+    )
     source, _, _, _ = release_inputs(root / "inputs")
     print(json.dumps(source, sort_keys=True))
 
@@ -216,8 +229,9 @@ def collect(root, jobs, narinfos):
     cache = Closures(Recorder(root / "evidence", transport))
     for job, system, hint in batch:
         try:
-            build, _ = build_evidence(builds, job, source["evaluation"])
-            pin = resolve(hint, system, build, source, members)
+            with builds.transaction():
+                build, _ = build_evidence(builds, job, source["evaluation"])
+                pin = resolve(hint, system, build, source, members)
             cache.resolve(pin["store_path"])
             observe = "signed_closure"
         except (KeyError, TypeError, ValueError, Missing) as error:

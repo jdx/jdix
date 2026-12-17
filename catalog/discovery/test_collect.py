@@ -1,13 +1,12 @@
 """Exercise the collector without contacting an upstream service."""
 
 import json
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from catalog.discovery.collect import CACHE, HYDRA, Recorder, Transport, private_capture
+from catalog.discovery.collect import CACHE, HYDRA, Recorder, Transport, private_capture, replace_bytes
 from catalog.discovery.capture import Capture, Missing, digest
 
 
@@ -32,6 +31,8 @@ class Collector(unittest.TestCase):
         self.assertEqual(transport.get(JOB, 128), BUILD.encode())
         with self.assertRaisesRegex(ValueError, "unexpected Hydra redirect"):
             transport.get(JOB, 128)
+        with self.assertRaisesRegex(Missing, "request_budget_hydra"):
+            transport.get(BUILD, 128)
         with self.assertRaisesRegex(ValueError, "unsupported metadata URL"):
             transport.get(f"https://{CACHE}/nar/archive.nar.zst", 128)
         with self.assertRaisesRegex(ValueError, "unsupported metadata URL"):
@@ -47,7 +48,7 @@ class Collector(unittest.TestCase):
     def test_budget_rate_limit_and_byte_cap(self, connect, _sleep):
         response = connect.return_value.getresponse.return_value.__enter__.return_value
         response.status = 429
-        transport = Transport({HYDRA: 20, CACHE: 1})
+        transport = Transport({HYDRA: 20, CACHE: 3})
         with self.assertRaisesRegex(Missing, "http_429"):
             transport.get(JOB, 5)
         with self.assertRaisesRegex(Missing, "request_budget_hydra.nixos.org"):
@@ -73,9 +74,23 @@ class Collector(unittest.TestCase):
             Transport({HYDRA: 1}).get(BUILD, 5)
         response.read.assert_not_called()
 
-    def test_resume_observations_and_persist_404(self):
+    @patch("catalog.discovery.collect.time.sleep")
+    @patch("catalog.discovery.collect.http.client.HTTPSConnection")
+    def test_truncated_body_stops_requests_to_origin(self, connect, _sleep):
+        response = connect.return_value.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.length = 6
+        response.read.return_value = b"short"
+        transport = Transport({HYDRA: 2})
+        with self.assertRaisesRegex(ValueError, "incomplete metadata"):
+            transport.get(BUILD, 16)
+        with self.assertRaisesRegex(Missing, "request_budget_hydra"):
+            transport.get(BUILD, 16)
+        self.assertEqual(connect.call_count, 1)
+
+    def test_resume_observations_and_recheck_404(self):
         transport = Mock()
-        transport.get.side_effect = [b"fixture", Missing("http_404"), b"tampered"]
+        transport.get.side_effect = [b"fixture", Missing("http_404"), b"tampered", b"job recovered"]
         recorder = Recorder(self.root, transport)
         (self.root / "build.json").write_bytes(b"fixture")
         self.assertEqual(recorder.get("build.json", BUILD, 128), b"fixture")
@@ -87,25 +102,35 @@ class Collector(unittest.TestCase):
 
         resume = Recorder(self.root, transport)
         self.assertEqual(resume.get("build.json", BUILD, 128), b"fixture")
-        with self.assertRaisesRegex(Missing, "http_404"):
-            resume.get("job", JOB, 128)
-        self.assertEqual(transport.get.call_count, 3)
+        self.assertEqual(resume.get("job", JOB, 128), b"job recovered")
+        self.assertEqual(transport.get.call_count, 4)
         ledger = [json.loads(line) for line in (self.root / "sources.jsonl").read_bytes().splitlines()]
         self.assertEqual([entry["file"] for entry in ledger], ["build.json", "job"])
         with self.assertRaisesRegex(RuntimeError, "origin mismatch"):
             Capture(self.root).get("build.json", JOB, 128)
 
-    def test_interrupted_ledger_write_can_resume(self):
+    def test_interrupted_before_ledger_rename_preserves_earlier_observations(self):
         transport = Mock()
-        transport.get.return_value = b"fixture"
+        transport.get.side_effect = [b"trusted", b"orphan", b"recovered"]
         recorder = Recorder(self.root, transport)
-        write = os.write
-        with patch("catalog.discovery.collect.os.write", side_effect=lambda fd, line: write(fd, line[:8])):
-            with self.assertRaisesRegex(OSError, "incomplete observation ledger write"):
+        recorder.get("trusted", JOB, 128)
+        before = (self.root / "sources.jsonl").read_bytes()
+
+        def interrupt(path, data):
+            if path.name == "sources.jsonl":
+                (self.root / "partial-ledger").write_bytes(data[:-4])
+                raise OSError("interrupted before ledger rename")
+            replace_bytes(path, data)
+
+        with patch("catalog.discovery.collect.replace_bytes", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted before ledger rename"):
                 recorder.get("build.json", BUILD, 128)
-        self.assertEqual((self.root / "sources.jsonl").read_bytes(), b"")
-        self.assertEqual((self.root / "build.json").read_bytes(), b"fixture")
-        self.assertEqual(Recorder(self.root, transport).get("build.json", BUILD, 128), b"fixture")
+        self.assertEqual((self.root / "sources.jsonl").read_bytes(), before)
+        self.assertEqual((self.root / "build.json").read_bytes(), b"orphan")
+        resume = Recorder(self.root, transport)
+        self.assertEqual(resume.get("trusted", JOB, 128), b"trusted")
+        self.assertEqual(resume.get("build.json", BUILD, 128), b"recovered")
+        self.assertEqual(transport.get.call_count, 3)
 
     def test_private_directory_lock_and_symlinks(self):
         with private_capture(self.root):
@@ -116,4 +141,4 @@ class Collector(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "private capture directory"), private_capture(target):
             self.fail("symlink accepted as capture root")
         with self.assertRaisesRegex(ValueError, "invalid capture directory"):
-            Recorder(self.root, Mock()).record("linked/observation", BUILD, b"fixture", 128)
+            Recorder(self.root, Mock()).record("linked/observation", BUILD, b"fixture")
