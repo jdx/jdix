@@ -56,6 +56,8 @@ pub struct CopyState {
     writes: sync::Writes,
     #[cfg(target_os = "macos")]
     pending: Vec<std::path::PathBuf>,
+    #[cfg(target_os = "macos")]
+    pub(super) scratch: bool,
 }
 
 impl CopyState {
@@ -92,10 +94,7 @@ impl CopyState {
             #[cfg(target_os = "linux")]
             self.writes.sync(file)?;
             #[cfg(not(target_os = "linux"))]
-            {
-                file.sync_all()?;
-                drop(file);
-            }
+            self.sync_file(file)?;
             if sign {
                 drop(data);
                 data = binary::sign(input, output)?;
@@ -108,6 +107,18 @@ impl CopyState {
             .chain_update(&data)
             .finalize()
             .into())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn sync_file(&self, file: File) -> io::Result<()> {
+        // On macOS both File::sync_all and File::sync_data request
+        // F_FULLFSYNC. Scratch never survives a restart as usable state.
+        // Still surface writeback errors and close the file before signing.
+        #[cfg(target_os = "macos")]
+        if self.scratch {
+            return Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(&file))?);
+        }
+        file.sync_all()
     }
 
     pub fn finish(self) -> io::Result<Report> {
