@@ -117,10 +117,13 @@ pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<St
     Ok(Some(guard))
 }
 
-/// Persistent, additive roots in a dedicated private [crate::Client::install]
-/// store. Use a stable path under trusted parents and cooperating writers.
-/// There is no root retirement or object removal. The registry does not
-/// discover old installations or track use after a cache install returns.
+/// Persistent roots in a dedicated private [crate::Client::install] store.
+/// Use a stable path under trusted parents and cooperating writers.
+/// All cooperating processes must use the same registry format. Once the
+/// first individual owner is recorded, earlier readers cannot plan and
+/// earlier writers cannot arbitrate conflicting identities.
+/// Pins and [Lease::record_receipt] are permanent. Installations and
+/// applications can retire individual records. No objects are removed.
 /// A durable root commits to the signed metadata of the root object. Callers
 /// still authenticate the full transitive inventory for every snapshot.
 /// In an initialized store, publication checks the new name against existing
@@ -238,49 +241,52 @@ impl Registry {
         Ok(())
     }
 
-    fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
-        let activity = StoreLock::shared(store::open_private(&self.store)?)?;
+    // After encode has validated paths, serialize all persistent claims
+    // for a key with each other and the final publication of store objects.
+    fn prepare_durable(
+        &self,
+        object: &Object,
+        activity: &StoreLock,
+        dir: File,
+    ) -> io::Result<StoreLock> {
+        let guard = StoreLock::exclusive(dir)?;
         let directory = self.store.join(DIRECTORY);
-        let dir = store::open_private(&directory)?;
-        let (name, record) = encode(kind, object)?;
-        let path = directory.join(name);
-        // Durable roles share a cache key. Serialize the check of the other
-        // role and publication so conflicting concurrent writers cannot both
-        // commit. A lease, in contrast, may expire without a durable root.
-        let other = match kind {
-            RootKind::Receipt => Some(RootKind::Pin),
-            RootKind::Pin => Some(RootKind::Receipt),
-            RootKind::Lease => None,
-        };
-        let dir = if let Some(other) = other {
-            let guard = StoreLock::exclusive(dir)?;
-            // A link-free NAR can still declare dependencies. Check those
-            // names too before permanently binding the signed edges.
-            let names = std::iter::once(&object.store_path)
-                .chain(&object.references)
-                .map(|path| &path[metadata::PREFIX.len()..]);
-            if !missing_names(&self.store, names)?.is_empty() {
-                return Err(invalid("root or direct reference is not installed"));
-            }
-            store::verify_inventory_object(&self.store, object)?;
-            // A concurrent installer can have renamed the tree but not
-            // yet flushed the store. Persist its name before the record.
-            sync_directory(&activity.0)?;
-            let (name, expected) = encode(other, object)?;
+        // A link-free NAR can still declare dependencies.
+        let names = std::iter::once(&object.store_path)
+            .chain(&object.references)
+            .map(|path| &path[metadata::PREFIX.len()..]);
+        if !missing_names(&self.store, names)?.is_empty() {
+            return Err(invalid("root or direct reference is not installed"));
+        }
+        store::verify_inventory_object(&self.store, object)?;
+        // A concurrent installer can have renamed the tree but not yet
+        // flushed the store. Persist its name before the record.
+        sync_directory(&activity.0)?;
+        for kind in [RootKind::Receipt, RootKind::Pin] {
+            let (name, expected) = encode(kind, object)?;
             match read_record(&directory.join(name)) {
                 Ok((_, text)) if text == expected => {}
                 Ok(_) => return Err(invalid("conflicting durable root")),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-            guard
-        } else {
+        }
+        owner::check_claims(&directory, object)?;
+        Ok(guard)
+    }
+
+    fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
+        let activity = StoreLock::shared(store::open_private(&self.store)?)?;
+        let directory = self.store.join(DIRECTORY);
+        let dir = store::open_private(&directory)?;
+        let (name, record) = encode(kind, object)?;
+        let path = directory.join(name);
+        let dir = if kind == RootKind::Lease {
             StoreLock::shared(dir)?
+        } else {
+            self.prepare_durable(object, &activity, dir)?
         };
-        let mut pending = tempfile::Builder::new()
-            .prefix(PENDING)
-            .rand_bytes(RANDOM_LEN)
-            .tempfile_in(&directory)?;
+        let mut pending = pending_record(&directory)?;
         pending.write_all(record.as_bytes())?;
         pending.as_file().sync_all()?;
         // Never replace a record. Other processes may hold leases on its inode.
@@ -352,6 +358,12 @@ impl Registry {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let name = entry.file_name();
+            if name == owner::RETIRED {
+                // Only a successful retirement can move a record here. Validate
+                // the directory, but leave history out of live-root scans.
+                store::open_private(&entry.path())?;
+                continue;
+            }
             let bytes = name.as_encoded_bytes();
             let pending = bytes
                 .strip_prefix(PENDING.as_bytes())
@@ -367,6 +379,11 @@ impl Registry {
                 // regular staging files are eligible for this exception.
                 continue;
             }
+            let (record, owned) = match owner::parse(&name, &record)? {
+                Some(owner::State::Finished) => continue,
+                Some(owner::State::Active(root)) => (root, true),
+                None => (record.as_str(), false),
+            };
             let mut fields = record.split('\n');
             let kind = match fields.next() {
                 Some("lease") => RootKind::Lease,
@@ -375,8 +392,8 @@ impl Registry {
                 _ => return Err(invalid("unknown root kind")),
             };
             let path = fields.next().unwrap_or_default();
-            if kind == RootKind::Lease {
-                if name != lease_name(&record).as_str() {
+            if kind == RootKind::Lease && !owned {
+                if name != lease_name(record).as_str() {
                     return Err(invalid("invalid lease record"));
                 }
                 match StoreLock::try_exclusive(file) {
@@ -390,7 +407,7 @@ impl Registry {
                 .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
                 .object;
             let (expected_name, expected) = encode(kind, object)?;
-            if name != expected_name.as_str() || record != expected {
+            if (!owned && name != expected_name.as_str()) || record != expected {
                 return Err(invalid("registered root disagrees with signed metadata"));
             }
             roots.push(Root {
@@ -401,6 +418,16 @@ impl Registry {
         }
         Ok(())
     }
+}
+
+mod owner;
+pub use owner::{ApplicationLease, ClaimError};
+
+fn pending_record(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(PENDING)
+        .rand_bytes(RANDOM_LEN)
+        .tempfile_in(directory)
 }
 
 fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
