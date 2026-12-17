@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -254,6 +255,17 @@ class PublisherTest(unittest.TestCase):
 
 
 class RowsTest(unittest.TestCase):
+    @patch.dict(os.environ, {}, clear=True)
+    def test_cli_tracks_cargo_target_directory_and_triple(self):
+        self.assertEqual(rows.default_cli(), Path("target/debug/mise-pkg").resolve())
+        os.environ["CARGO_TARGET_DIR"] = "alternate"
+        self.assertEqual(rows.default_cli(), Path("alternate/debug/mise-pkg").resolve())
+        os.environ["CARGO_BUILD_TARGET"] = "x86_64-unknown-linux-gnu"
+        self.assertEqual(
+            rows.default_cli(),
+            Path("alternate/x86_64-unknown-linux-gnu/debug/mise-pkg").resolve(),
+        )
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

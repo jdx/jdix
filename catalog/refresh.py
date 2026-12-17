@@ -99,9 +99,6 @@ def reconcile():
 
 
 def refresh(work, live, executable):
-    if live:
-        check_build()
-        public, journal = reconcile()
     rows = json.loads(approved(executable))
     files = []
     for i, row in enumerate(rows):
@@ -118,6 +115,10 @@ def refresh(work, live, executable):
     previous = None
     sequence = 1
     if live:
+        # Read after the slow public fetches, immediately before reservation.
+        # A prior publisher's delayed write may have committed during capture.
+        check_build()
+        public, journal = reconcile()
         key.write_bytes(public)
         key_id = sha256(key.read_bytes()).hexdigest()
         seed = base64.b64decode(os.environ.pop("INDEX_SIGNING_SEED"), validate=True)

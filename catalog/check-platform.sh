@@ -22,7 +22,7 @@ trap cleanup EXIT
 
 # Use the same verified bytes as the publisher, without any R2 credentials.
 bin="${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}debug"
-python3 -B -m catalog.rows fetch "$bin/mise-pkg" >"$work/approved.json"
+python3 -B -m catalog.rows fetch >"$work/approved.json"
 
 # Keep the job environment out of the installer.
 env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin \

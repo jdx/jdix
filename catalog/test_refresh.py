@@ -31,21 +31,33 @@ class JournalTests(unittest.TestCase):
             "content": base64.b64encode(json.dumps(self.state).encode()),
         }
 
-    def test_recover_committed_pointer_before_fetching_unavailable_rows(self):
+    def test_recover_committed_pointer_independently_of_public_rows(self):
         from hashlib import sha256
 
         key = bytes.fromhex((refresh.ROOT / "catalog/signing-key.hex").read_text())
         self.state.update(key=sha256(key).hexdigest(), pending=[pointer(1).decode()], reserved=1)
         with (
-            patch.object(refresh, "check_build"),
             patch.object(refresh.r2, "get_pointer", return_value=pointer(1)),
-            patch.object(refresh, "approved", side_effect=RuntimeError("rows unavailable")),
-            self.assertRaisesRegex(RuntimeError, "rows unavailable"),
+            patch.object(refresh, "approved", side_effect=RuntimeError("rows unavailable")) as rows,
         ):
-            refresh.refresh(None, True, None)
+            refresh.reconcile()
+            rows.assert_not_called()
         self.assertEqual(self.state["confirmed"], pointer(1).decode())
         self.assertIsNone(self.state["pending"])
         self.assertEqual(self.state["reserved"], 1)
+
+    def test_live_refresh_reconciles_after_staging_capture(self):
+        calls = []
+        with (
+            TemporaryDirectory() as work,
+            patch.object(refresh, "approved", return_value=b"[{}]"),
+            patch.object(refresh, "capture", side_effect=lambda *_: calls.append("capture")),
+            patch.object(refresh, "check_build", side_effect=lambda: calls.append("check")),
+            patch.object(refresh, "reconcile", side_effect=RuntimeError("stop before signing")),
+            self.assertRaisesRegex(RuntimeError, "stop before signing"),
+        ):
+            refresh.refresh(Path(work), True, None)
+        self.assertEqual(calls, ["capture", "check"])
 
     def test_failed_write_does_not_reuse_sequence(self):
         j = journal.Journal("key", None)
