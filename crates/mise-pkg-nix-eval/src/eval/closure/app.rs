@@ -31,10 +31,9 @@ impl<'a> Eval<'a> {
     }
 
     fn program_name(&mut self, value: &Head<'a>) -> Result<Rc<str>> {
-        let name = self.select(value.clone(), "name", 0)?;
-        let Head::String(name) = name else {
-            return Err(Error::Type("derivation name string"));
-        };
+        // Nix 2.36 requires name before checking overrides. A scalar
+        // meta has no mainProgram and permits the pname fallback.
+        let name = program_string(self.select(value.clone(), "name", 0)?)?;
         if let Some(meta) = self.try_select(value, "meta", 0)?
             && let Some(main) = self.try_select(&meta, "mainProgram", 0)?
         {
@@ -93,9 +92,11 @@ impl<'a> Eval<'a> {
 }
 
 fn program_string(value: Head<'_>) -> Result<Rc<str>> {
-    match value {
+    // Only this single filename component uses the text alone. The
+    // program root must still match the recorded output and its context.
+    match value.without_context() {
         Head::String(name) => Ok(name),
-        _ => Err(Error::Type("context-free program name string")),
+        _ => Err(Error::Type("program name string")),
     }
 }
 

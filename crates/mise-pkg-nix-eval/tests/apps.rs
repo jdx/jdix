@@ -131,3 +131,43 @@ fn reject_wrong_types_and_unknown_or_ambiguous_program_roots() {
         assert!(select(&fields, None).is_err(), "{program}");
     }
 }
+
+// Nix 2.36 reads name even when mainProgram wins, but a scalar meta
+// simply has no mainProgram. Probed with a nonexistent outputName so
+// nix run stops before any build or execution.
+#[test]
+fn package_name_is_required_and_scalar_meta_falls_through() {
+    for fields in [
+        r#"packages.x86_64-linux.default = tool // { name = throw "name first"; meta.mainProgram = "ok"; };"#,
+        r#"packages.x86_64-linux.default = (builtins.removeAttrs tool ["name"]) // { pname = "ok"; };"#,
+    ] {
+        select(fields, None).unwrap_err();
+    }
+    let app = select(
+        r#"packages.x86_64-linux.default = tool // { meta = 1; pname = "fallback"; };"#,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        app.program.unwrap(),
+        format!("{}/bin/fallback", app.closure.outputs()["out"])
+    );
+}
+
+#[test]
+fn package_names_use_the_text_but_never_change_the_program_root() {
+    for field in ["meta.mainProgram", "pname", "name"] {
+        let fields = format!(
+            r#"packages.x86_64-linux.default = tool // {{
+            {field} = (builtins.substring 0 0 other.outPath) + "example";
+        }};"#
+        );
+        let app = select(&fields, None).unwrap();
+        assert_eq!(
+            app.program.unwrap(),
+            format!("{}/bin/example", app.closure.outputs()["out"])
+        );
+        assert_eq!(app.closure.derivations.len(), 1);
+        select(&fields.replace("example", "../other"), None).unwrap_err();
+    }
+}
