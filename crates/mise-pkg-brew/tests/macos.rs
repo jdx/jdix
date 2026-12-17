@@ -13,7 +13,6 @@ use tar::{Builder, EntryType, Header};
 
 const TAG: &str = "arm64_sequoia";
 const SEQUOIA: Target = Target::MacOsArm64 { major: 15 };
-const INSTALL_NAME: &str = "@@HOMEBREW_PREFIX@@/opt/zlib/lib/libz.1.dylib";
 
 fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -199,6 +198,8 @@ fn installation_requires_a_macos_host() {
 mod host {
     use super::*;
     use std::process::Command;
+
+    const INSTALL_NAME: &str = "@@HOMEBREW_PREFIX@@/opt/zlib/lib/libz.1.dylib";
 
     fn cc(dir: &Path, args: &[&str], source: &str, output: &str) -> PathBuf {
         let file = dir.join(format!("{output}.c"));
