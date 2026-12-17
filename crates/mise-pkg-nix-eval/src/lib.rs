@@ -51,7 +51,7 @@
 //! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
 //! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
 //! on individual atoms. Optional leading `^` and trailing `$` anchors and
-//! captures containing nonempty, unescaped literal alternatives such as
+//! captures containing nonempty literal alternatives (including escaped metacharacters) such as
 //! `(tar|gz)` are supported.
 //! A final capture without alternatives that requires at least one byte
 //! may repeat with `*` or `+`. It returns its last match or null for zero
@@ -63,8 +63,9 @@
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.
 //! `builtins.split` accepts nonempty literal delimiters with escaped ERE
-//! metacharacters, or a single ASCII bracket set repeated with `+`. Either
-//! delimiter can be enclosed in a capture.
+//! metacharacters or ASCII bracket runs (`[a]+` or `[a][b]*`). Runs may
+//! alternate with one literal ASCII character, as in `0|[1-9][0-9]*`.
+//! Either delimiter can be enclosed in a capture.
 //!
 //! `builtins.parseDrvName` splits a context-free string into `name` and `version`
 //! at the first hyphen followed by a byte other than an ASCII letter.
