@@ -69,6 +69,17 @@ def snapshot(capture, output, approval, sha256):
     return digest(read(output / "manifest.json", STATE_LIMIT))
 
 
+def sync_snapshot(tree, files):
+    directories = {tree}
+    for name in (*files, "manifest.json"):
+        path = tree / name
+        with path.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        directories.update(parent for parent in path.parents if parent.is_relative_to(tree))
+    for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+        sync_directory(directory)
+
+
 def native_orders(tree, sha256, approval, approval_sha256, checks, receipts, output):
     approved, occupied = candidates.approved_rows(approval, approval_sha256)
     known = {attr for attr, _ in approved}
@@ -152,13 +163,24 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
             state["complete"] = state["after"] is None
             state["pending"] = None
 
-    sha256 = digest(read(tree / "manifest.json", STATE_LIMIT)) if tree.exists() else snapshot(capture, tree, approval, approval_sha256)
+    if not tree.exists():
+        snapshot(capture, tree, approval, approval_sha256)
+    manifest = read(tree / "manifest.json", STATE_LIMIT)
+    sha256 = digest(manifest)
+    files = decode(manifest)["files"]
+    # Export only writes row files for complete signed closures.
+    for job in tuple(state["held"]):
+        attr, system = job.rsplit(".", 1)
+        if f"rows/{attr}-{system}.json" in files:
+            del state["held"][job]
     native_orders(tree, sha256, approval, approval_sha256, checks, receipts, output)
     summary = dict(identity, approved=False, candidate_manifest_sha256=sha256,
                    attempted=attempted, held=len(state["held"]), complete=state["complete"],
                    pending_jobs=state["pending"]["jobs"] if state["pending"] else [],
                    retry_jobs=state["pending"]["retries"] if state["pending"] else [])
+    sync_snapshot(tree, files)
     document(output / "result.json", summary)
+    sync_directory(output.parent.resolve(strict=True))
     document(journal, state)
     return summary
 

@@ -279,6 +279,39 @@ class Replay(unittest.TestCase):
         self.assertTrue(fourth["complete"])
         self.assertEqual(fourth["held"], 1)
 
+    def test_daily_scan_clears_holds_when_later_observations_repair_a_closure(self):
+        darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"
+        with patch.object(daily_scan, "collect", return_value={darwin: "http_404", linux: "http_404"}):
+            self.assertEqual(self.advance_daily("held")["held"], 2)
+        self.narinfo(self.new, [self.dependency])
+        with patch.object(daily_scan, "collect") as collect_batch:
+            result = self.advance_daily("repaired")
+        collect_batch.assert_not_called()
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["held"], 1)
+        state = candidates.decode((self.root / "daily-progress" / "state.json").read_bytes())
+        self.assertEqual(state["held"], {darwin: "http_404"})
+
+    def test_daily_scan_does_not_retire_page_before_syncing_output_parent(self):
+        sync = daily_scan.sync_directory
+        parent = self.root / "output"
+        parent.mkdir()
+
+        def unavailable(path):
+            if path == parent:
+                raise OSError("output parent sync failed")
+            sync(path)
+
+        outcomes = {"new.aarch64-darwin": "http_404", "new.x86_64-linux": "http_404"}
+        with patch.object(daily_scan, "collect", return_value=outcomes):
+            with patch.object(daily_scan, "sync_directory", side_effect=unavailable):
+                with self.assertRaisesRegex(OSError, "output parent sync failed"):
+                    self.advance_daily("output/interrupted-sync")
+            state = candidates.decode((self.root / "daily-progress" / "state.json").read_bytes())
+            self.assertFalse(state["complete"])
+            self.assertEqual(state["pending"]["jobs"], ["new.aarch64-darwin", "new.x86_64-linux"])
+            self.assertTrue(self.advance_daily("output/finished-sync")["complete"])
+
     def test_recreated_capture_gets_its_own_daily_progress(self):
         generation = daily_scan.capture_generation(self.capture)
         self.assertEqual(daily_scan.capture_generation(self.capture), generation)
