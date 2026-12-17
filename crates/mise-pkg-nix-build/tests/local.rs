@@ -169,3 +169,126 @@ fn nested_flake_selection_requires_the_named_directory() {
         assert_eq!(direct, Err(Error::InvalidSourcePath), "evaluated {alias}");
     }
 }
+
+#[test]
+fn git_revision_and_store_paths_match_nix_2_36() {
+    use serde_json::{Value, json};
+
+    const REV: &str = "b37160411402e355f45975292665ac26258403dc";
+    const SHORT: &str = "b371604";
+    const MODIFIED: u64 = 1_781_518_272;
+    const DATE: &str = "20260615101112";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    for path in ["flake.nix", "sub/flake.nix"] {
+        fs::write(root.join(path), include_bytes!("fixtures/local-git.nix")).unwrap();
+    }
+    // The fixture files are those of the real Git checkout used for the
+    // Nix 2.36 comparison, with "other" changed for the dirty cases.
+    for (dirty, hash, root_path, targets) in [
+        (
+            false,
+            "sha256-gLJ4vCCjkF4Vt6kqfgFSgtJuOb66l/tvHJP+1D82KM0=",
+            "/nix/store/8aanp401jivvvyzgs9i7biw9ffrfx7g9-source",
+            [
+                (
+                    "",
+                    "4m9fsmxa8k1j22aaai7987nqz5nhgiqi",
+                    "801xk26jdp1r1w0w8gasbbv37djqkkrl",
+                ),
+                (
+                    "sub",
+                    "azik89haxn5aby33jv0kagyi44zb5ndw",
+                    "4ka3qvc83m7x9ma2i3wcyciiqjz2ga29",
+                ),
+            ],
+        ),
+        (
+            true,
+            "sha256-SVcSpr3H2jFVW3FKSRRiHdz1dWCZNU+7qCJisoTmjm4=",
+            "/nix/store/b1yzij8vaadhpz2w1afy1crnj558pyyp-source",
+            [
+                (
+                    "",
+                    "s5gvvsxhssw0np9aq3ii5s04gzzlcj38",
+                    "lrjsmqkj3gqqqf4vzjxb1xwpgbzfna9v",
+                ),
+                (
+                    "sub",
+                    "19sq4xpmbb0iin77i78f3pkv03wpilrx",
+                    "b30zh7inxg3hp3f4p1rf411d0770w2k6",
+                ),
+            ],
+        ),
+    ] {
+        fs::write(
+            root.join("other"),
+            if dirty { "dirty\n" } else { "clean\n" },
+        )
+        .unwrap();
+        for (flake_dir, drv, out) in targets {
+            let snapshot = LocalFlake::snapshot_at(root, flake_dir, |_| true).unwrap();
+            let snapshot = if dirty {
+                snapshot.with_dirty_git_revision(REV, MODIFIED)
+            } else {
+                snapshot.with_git_revision(REV, MODIFIED, Some(1))
+            }
+            .unwrap();
+            let inputs = snapshot.fetch(no_network).unwrap();
+            let result = snapshot
+                .closure(&inputs, "x86_64-linux", "default")
+                .unwrap();
+            let drv_json = &result.derivations[&result.drv_path].json;
+            let observed: Value =
+                serde_json::from_str(drv_json["env"]["metadata"].as_str().unwrap()).unwrap();
+            let rev = (!dirty).then_some(REV);
+            let short = (!dirty).then_some(SHORT);
+            let count = (!dirty).then_some(1);
+            let dirty_rev = dirty.then(|| format!("{REV}-dirty"));
+            let dirty_short = dirty.then(|| format!("{SHORT}-dirty"));
+            let selected_path = if flake_dir.is_empty() {
+                root_path.into()
+            } else {
+                format!("{root_path}/{flake_dir}")
+            };
+            assert_eq!(
+                observed,
+                json!({
+                    "rev": rev, "shortRev": short, "revCount": count,
+                    "lastModified": MODIFIED, "lastModifiedDate": DATE,
+                    "dirtyRev": dirty_rev, "dirtyShortRev": dirty_short, "submodules": false,
+                    "infoRev": rev, "infoShortRev": short, "infoCount": count,
+                    "infoModified": MODIFIED, "infoModifiedDate": DATE,
+                    "infoDirtyRev": dirty_rev, "infoDirtyShortRev": dirty_short,
+                    "infoSubmodules": false,
+                    "narHash": hash, "rootPath": root_path, "selectedPath": selected_path,
+                })
+            );
+            assert_eq!(snapshot.nar_hash(), hash);
+            assert_eq!(
+                result.drv_path,
+                format!("/nix/store/{drv}-revision-fixture.drv")
+            );
+            assert_eq!(
+                result.outputs()["out"],
+                format!("/nix/store/{out}-revision-fixture")
+            );
+            assert_eq!(result.sources, [root_path.to_owned()].into());
+        }
+    }
+}
+
+#[test]
+fn local_git_metadata_requires_a_full_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("flake.nix"), "{}").unwrap();
+    for rev in ["0123456", "0".repeat(40).as_str(), "F".repeat(40).as_str()] {
+        let snapshot = LocalFlake::snapshot(root, |_| true).unwrap();
+        assert!(snapshot.with_git_revision(rev, 1, None).is_err());
+        let snapshot = LocalFlake::snapshot(root, |_| true).unwrap();
+        assert!(snapshot.with_dirty_git_revision(rev, 1).is_err());
+    }
+}
