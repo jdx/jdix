@@ -1,5 +1,7 @@
 use mise_pkg_nix_eval::{Error, PackagePlan, plan_locked_package, plan_locked_package_bundle};
 
+#[path = "self_packages/structure.rs"]
+mod structure;
 const LOCK: &str = include_str!("fixtures/self-packages/flake.lock");
 const SYSTEM: &str = "x86_64-linux";
 const SOURCE: &str = include_str!("fixtures/locked/flake.nix");
@@ -179,7 +181,6 @@ fn no_metadata_can_be_assumed_absent_or_converted_to_data() {
         r#"self.rev or "fallback""#,
         r#"self.outPath or "fallback""#,
         r#"self.sourceInfo.narHash or "fallback""#,
-        r#"self.inputs.dep or "fallback""#,
         r#"self.outputs.packages.x86_64-linux.absent or self.rev"#,
         r#"if self ? lastModified then "present" else "absent""#,
         r#"if builtins.hasAttr "rev" self then "present" else "absent""#,
@@ -187,7 +188,6 @@ fn no_metadata_can_be_assumed_absent_or_converted_to_data() {
         "toString (builtins.attrNames self)",
         "toString self",
         r#""${self}""#,
-        "builtins.typeOf self",
         r#"if [ self ] == [ self ] then "same" else "different""#,
         "self",
     ] {
@@ -198,10 +198,53 @@ fn no_metadata_can_be_assumed_absent_or_converted_to_data() {
             plan(&source)
         );
     }
+}
+
+#[test]
+fn direct_user_outputs_share_their_original_lazy_bindings() {
     let other = SOURCE
         .replace("in {", r#"in { revision = "user-output";"#)
         .replace("name = tool", "name = self.revision");
-    assert!(matches!(plan(&other), Err(Error::Unsupported(_))));
+    assert_eq!(plan(&other).unwrap().name, "user-output");
+
+    let source = SOURCE
+        .replace(
+            "in {",
+            r#"in {
+            config = { app = self.prefix + "-tool"; loop = self.config; };
+            prefix = "tiny";
+            unused = throw "unused";
+            pick = x: x.config.app;
+        "#,
+        )
+        .replace("name = tool", "name = self.pick self");
+    assert_eq!(plan(&source).unwrap().name, "tiny-tool");
+    let cycle = source.replace(r#"prefix = "tiny""#, "prefix = self.config.app");
+    assert_eq!(plan(&cycle), Err(Error::Recursion));
+}
+
+#[test]
+fn structural_self_fields_shadow_only_direct_lookups() {
+    let source = SOURCE
+        .replace("in {", r#"in { inputs = "user"; _type = "custom";"#)
+        .replace(
+            "args = flags",
+            r#"args = [
+            (builtins.typeOf self) (builtins.isAttrs self) self._type
+            (builtins.length (builtins.attrNames self.inputs))
+            (self.inputs.dep or "absent") self.outputs.inputs self.outputs._type
+        ]"#,
+        );
+    let result = plan(&source).unwrap();
+    assert_eq!(
+        &result.args[..7],
+        ["set", "1", "flake", "0", "absent", "user", "custom"]
+    );
+    let with_input = source.replace(
+        "description =",
+        r#"inputs.dep.url = "github:demo/data"; description ="#,
+    );
+    assert!(matches!(plan(&with_input), Err(Error::Unsupported(_))));
 }
 
 #[test]

@@ -52,6 +52,23 @@ fn lazy_paths_keep_the_directory_of_their_literal() {
 }
 
 #[test]
+fn compares_normalized_literals_in_their_defining_directory_without_reading_targets() {
+    let mut files = named(
+        r#"let child = import ./lib/child.nix; p = ./f; in
+        if ./f == ././f && ./f != ./other && dir/f == ./dir/f
+            && ./f != "f" && "f" != ./f && [ p ] == [ p ]
+            && child.f == ./lib/f && child.f != ./f && child.d == ./lib
+            && child.root == ./. && ./missing/../f == p
+        then "same" else "wrong""#,
+    );
+    files.insert(
+        "lib/child.nix".into(),
+        "{ d = ./.; f = ./f; root = ../.; }".into(),
+    );
+    assert_eq!(plan(&files).unwrap().name, "same");
+}
+
+#[test]
 fn path_values_obey_strictness_and_cycle_checks() {
     assert_eq!(
         plan(&named(r#"import (throw "demanded")"#)),

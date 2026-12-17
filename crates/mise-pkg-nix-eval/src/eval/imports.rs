@@ -26,7 +26,7 @@ impl<'a> Eval<'a> {
                 let (tree, path) = literal.target();
                 self.module(tree, &path)?
             }
-            Head::Raw(tree) => self.module(tree, "")?,
+            Head::Raw(tree, _) => self.module(tree, "")?,
             Head::RawPath(tree, path) => self.module(tree, &path)?,
             _ => return Err(Error::Unsupported("import requires a relative path value")),
         };

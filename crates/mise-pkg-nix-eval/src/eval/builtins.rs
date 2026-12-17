@@ -135,7 +135,7 @@ impl<'a> Eval<'a> {
                         | Head::Builtins
                         | Head::Recipe(_)
                         | Head::FlakeSelf(_)
-                        | Head::Raw(_)
+                        | Head::Raw(..)
                 ) {
                     return Err(Error::Type("attribute set"));
                 }

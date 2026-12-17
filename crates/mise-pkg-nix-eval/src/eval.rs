@@ -55,8 +55,15 @@ impl<'a> Scope<'a> {
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
     Inherited(Id, &'a str),
-    Flake { entry: Id, inputs: Rc<Fields<'a>> },
-    Mapped { function: Id, argument: Id },
+    Flake {
+        entry: Id,
+        inputs: Rc<Fields<'a>>,
+        nar_hash: Option<Id>,
+    },
+    Mapped {
+        function: Id,
+        argument: Id,
+    },
     // A forced variable alias points directly at the memoized target. Nested
     // equality distinguishes a shared value from two equivalent expressions.
     Alias(Id),
@@ -77,7 +84,7 @@ enum Head<'a> {
     List(Rc<Vec<Id>>),
     Builtins,
     // Source-only inputs and their opaque outPath never become plain strings.
-    Raw(TreeId),
+    Raw(TreeId, Option<Id>),
     RawPath(TreeId, Rc<str>),
     // A partial flake view must not masquerade as an ordinary attribute set.
     FlakeSelf(flakes::Flake<'a>),
@@ -142,7 +149,9 @@ pub(crate) fn package(
         .ok_or_else(|| Error::Missing("packages".into()))?;
     // Publish the outputs before forcing packages. Both self.packages and
     // self.outputs.packages share the original thunks and cycle detection.
-    eval.heap[this] = Thunk::Done(eval.flake(fields, None));
+    // The root-only planner has checked both the declarations and lock
+    // for external inputs. The self argument is not a declared input.
+    eval.heap[this] = Thunk::Done(eval.flake(fields, Rc::new(Fields::new()), None)?);
     let packages = eval.force(packages, 0)?;
     eval.recipe(packages, system, name)
 }
@@ -321,9 +330,13 @@ impl<'a> Eval<'a> {
                 let func = self.force(function, depth + 1)?;
                 self.apply(func, argument, depth + 1)?
             }
-            Thunk::Flake { entry, inputs } => {
+            Thunk::Flake {
+                entry,
+                inputs,
+                nar_hash,
+            } => {
                 self.heap[id] = Thunk::Busy;
-                self.apply_flake(id, entry, inputs, depth)?
+                self.apply_flake(id, entry, inputs, nar_hash, depth)?
             }
             Thunk::Inherited(source, name) => {
                 if depth >= MAX_EVAL_DEPTH {
@@ -459,7 +472,9 @@ impl<'a> Eval<'a> {
                             self.charge(x.len() + y.len())?;
                             Head::String(format!("{x}{y}").into())
                         }
-                        (Head::Raw(tree), Head::String(suffix)) => self.raw_path(tree, &suffix)?,
+                        (Head::Raw(tree, _), Head::String(suffix)) => {
+                            self.raw_path(tree, &suffix)?
+                        }
                         (Head::RawPath(tree, path), Head::String(suffix)) if path.is_empty() => {
                             self.raw_path(tree, &suffix)?
                         }

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 pub(crate) const ROOT: &str = "flake.nix";
-const MAX_FILES: usize = 128;
-const MAX_PATH: usize = 512;
+pub(crate) const MAX_FILES: usize = 128;
+pub(crate) const MAX_PATH: usize = 512;
 
 // The arena owns parsed expressions for one plan. Closures can borrow a file
 // even after its import returns. No source or result is shared between callers.
@@ -222,6 +222,10 @@ impl SourcePath {
             prefix_len,
             tail,
         }))
+    }
+
+    pub(crate) fn target_len(&self) -> usize {
+        self.prefix_len + self.tail.len()
     }
 
     pub(crate) fn target(&self) -> (TreeId, String) {

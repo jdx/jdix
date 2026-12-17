@@ -119,8 +119,22 @@ impl<'a> Eval<'a> {
         let bindings = match param {
             Param::Name(name) => [(name.as_str().into(), arg)].into(),
             Param::Fields { names, open, alias } => {
-                let Head::Set(fields) = self.force(arg, depth)? else {
-                    return Err(Error::Type("attribute set argument"));
+                let fields = match self.force(arg, depth)? {
+                    Head::Set(fields) => fields,
+                    Head::FlakeSelf(flake) if *open => {
+                        // An open pattern needs only the requested keys. Keep the
+                        // original thunk IDs and leave the alias bound to arg.
+                        let mut requested = Fields::new();
+                        for name in names.keys() {
+                            self.charge(64 + name.len())?;
+                            if let Some(id) = self.flake_field(&flake, name)? {
+                                requested.push((name.as_str().into(), id));
+                            }
+                        }
+                        Rc::new(requested)
+                    }
+                    Head::FlakeSelf(_) => return Err(Error::Unsupported("closed flake pattern")),
+                    _ => return Err(Error::Type("attribute set argument")),
                 };
                 let mut bindings = Fields::new();
                 for (name, default) in names {

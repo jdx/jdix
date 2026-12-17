@@ -9,7 +9,7 @@ description = "Private execution of trusted Nix derivations with staged inputs"
 [dependencies]
 hex = "0.4"
 memchr = "2"
-mise-pkg-nix-eval = { version = "=0.0.2", path = "../mise-pkg-nix-eval" }
+mise-pkg-nix-eval = { version = "=0.0.2", path = "../mise-pkg-nix-eval", features = ["verified-sources"] }
 mise-pkg-nix-runtime = { version = "=0.0.2", path = "../mise-pkg-nix-runtime" }
 mise-pkg-store = { version = "=0.0.2", path = "../mise-pkg-store" }
 serde.workspace = true

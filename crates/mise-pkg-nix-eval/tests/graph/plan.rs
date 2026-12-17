@@ -28,6 +28,22 @@ fn plan(args: &str, leaf: &str) -> Result<PackagePlan, Error> {
 }
 
 #[test]
+fn path_equality_respects_graph_aliases_without_guessing_store_identity() {
+    let leaf = "{ outputs = { self }: { value = ./f; }; }";
+    let same = "(if inputs.direct.value == inputs.helpers.value then 1 else 0)";
+    assert_eq!(plan(same, leaf).unwrap().args, ["1"]);
+    for expr in [
+        "(inputs.direct.value == ./f)",
+        "(./f != inputs.direct.value)",
+    ] {
+        assert_eq!(
+            plan(expr, leaf),
+            Err(Error::Unsupported("cross-tree path comparison"))
+        );
+    }
+}
+
+#[test]
 fn imported_child_function_contributes_to_a_real_package_plan() {
     let lock = json!({"version":7,"root":"app","nodes":{
         "app":{"inputs":{"lib":"helpers_2"}}, "helpers_2":node("library")
@@ -78,6 +94,17 @@ fn imported_child_function_contributes_to_a_real_package_plan() {
     assert_eq!(
         plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default"),
         Err(Error::MissingSource("name.nix".into()))
+    );
+}
+
+#[test]
+fn flake_type_is_structural_even_when_a_child_declares_the_same_key() {
+    let leaf = r#"{ outputs = { self }: { _type = "declared"; tag = self._type; }; }"#;
+    let args = r#"inputs.self._type inputs.direct._type inputs.direct.outputs._type
+        inputs.direct.tag (builtins.typeOf inputs.direct)"#;
+    assert_eq!(
+        plan(args, leaf).unwrap().args,
+        ["flake", "flake", "declared", "flake", "set"]
     );
 }
 
@@ -176,6 +203,8 @@ fn strict_self_cycles_and_unavailable_source_metadata_fail_closed() {
     }
     for expr in [
         r#"(inputs.helpers.rev or "unsound")"#,
+        r#"(inputs.direct.narHash or "unverified")"#,
+        r#"(if inputs.direct ? narHash then "yes" else "no")"#,
         r#"(if inputs.direct ? sourceInfo then "yes" else "no")"#,
         r#"(inputs.self.outPath or "none")"#,
         r#"(toString inputs.direct)"#,
@@ -388,6 +417,7 @@ fn raw_paths_cannot_be_forged_exported_or_used_to_leave_the_tree() {
         r#"inputs.data + "/lib""#,
         r#"toString inputs.data.outPath"#,
         r#"inputs.data.rev or "invented""#,
+        r#"inputs.data.narHash or "unverified""#,
         r#"inputs.data.outputs"#,
     ] {
         assert!(raw(&format!("({expr})"), files.clone()).is_err(), "{expr}");
@@ -460,6 +490,7 @@ fn unused_parent_imports_do_not_block_local_outputs_in_a_selected_directory() {
         "inputs.direct.outside",
         "inputs.direct.reentry",
         "(builtins.typeOf inputs.direct.path)",
+        "(inputs.direct.path == inputs.direct.path)",
         r#"(inputs.direct.parent or "fallback")"#,
     ] {
         assert_eq!(check(expr), Err(Error::InvalidSourcePath), "{expr}");

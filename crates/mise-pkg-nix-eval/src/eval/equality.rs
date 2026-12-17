@@ -17,7 +17,7 @@ impl<'a> Eval<'a> {
         // elements have been forced. A shared throw still raises its error.
         if !matches!(
             lhs,
-            Head::Path(_) | Head::FlakeSelf(_) | Head::Raw(_) | Head::RawPath(..)
+            Head::Path(_) | Head::FlakeSelf(_) | Head::Raw(..) | Head::RawPath(..)
         ) && self.identity(left) == self.identity(right)
         {
             return Ok(true);
@@ -81,11 +81,28 @@ impl<'a> Eval<'a> {
                 }
                 Ok(true)
             }
+            (Head::FlakeSelf(flake), Head::Set(set)) => {
+                self.compare_flake_set(&flake.fields, &set, true, depth)
+            }
+            (Head::Set(set), Head::FlakeSelf(flake)) => {
+                self.compare_flake_set(&flake.fields, &set, false, depth)
+            }
             (Head::FlakeSelf(_), _) | (_, Head::FlakeSelf(_)) => {
                 Err(Error::Unsupported("flake self comparison"))
             }
-            (Head::Path(_) | Head::Raw(_) | Head::RawPath(..), _)
-            | (_, Head::Path(_) | Head::Raw(_) | Head::RawPath(..)) => {
+            (Head::Path(a), Head::Path(b)) => {
+                self.charge(128 + a.target_len() + b.target_len())?;
+                let (left_tree, left) = a.target();
+                let (right_tree, right) = b.target();
+                // Distinct bundle slots can represent the same Nix store path.
+                if left_tree != right_tree {
+                    return Err(Error::Unsupported("cross-tree path comparison"));
+                }
+                Ok(left == right)
+            }
+            (Head::Path(_), Head::String(_)) | (Head::String(_), Head::Path(_)) => Ok(false),
+            (Head::Path(_) | Head::Raw(..) | Head::RawPath(..), _)
+            | (_, Head::Path(_) | Head::Raw(..) | Head::RawPath(..)) => {
                 Err(Error::Unsupported("path comparison"))
             }
             (Head::Recipe(_), _) | (_, Head::Recipe(_)) => {
@@ -96,6 +113,39 @@ impl<'a> Eval<'a> {
             }
             // Different types and directly compared functions are unequal.
             _ => Ok(false),
+        }
+    }
+
+    // A flake has every declared output key, plus its structural fields.
+    // Metadata can add keys or replace their values. Only a strict lower
+    // bound proves inequality without enumerating the missing metadata.
+    fn compare_flake_set(
+        &mut self,
+        declared: &Fields<'a>,
+        other: &Fields<'a>,
+        flake_first: bool,
+        depth: usize,
+    ) -> Result<bool> {
+        // As for ordinary sets, Nix tests the left type tag first, before
+        // comparing sizes. Two derivations may compare by outPath alone.
+        let (left, right) = if flake_first {
+            (declared, other)
+        } else {
+            (other, declared)
+        };
+        if self.is_derivation(left, depth)? && self.is_derivation(right, depth)? {
+            return Err(Error::Unsupported("flake derivation comparison"));
+        }
+        let mut minimum = declared.len();
+        for key in ["_type", "inputs", "outputs"] {
+            if self.lookup(declared, key)?.is_none() {
+                minimum += 1;
+            }
+        }
+        if other.len() < minimum {
+            Ok(false)
+        } else {
+            Err(Error::Unsupported("flake self comparison"))
         }
     }
 

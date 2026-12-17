@@ -7,10 +7,11 @@ use std::rc::Rc;
 
 #[derive(Clone)]
 pub(super) struct Flake<'a> {
-    fields: Rc<Fields<'a>>,
+    pub(super) fields: Rc<Fields<'a>>,
     outputs: Id,
-    // Only the graph planner has checked all input declarations.
-    inputs: Option<Id>,
+    inputs: Id,
+    kind: Id,
+    nar_hash: Option<Id>,
 }
 
 pub(crate) fn graph_package(sources: &Prepared<'_>, system: &str, name: &str) -> Result<Value> {
@@ -25,8 +26,14 @@ pub(crate) fn graph_package(sources: &Prepared<'_>, system: &str, name: &str) ->
     }
     for (label, node) in &graph.nodes {
         let tree = sources.trees[label];
+        let nar_hash = if let Some(hash) = sources.nar_hashes.get(&tree) {
+            eval.charge(128 + hash.len())?;
+            Some(eval.push(Thunk::Done(Head::String(hash.as_str().into()))))
+        } else {
+            None
+        };
         if !node.flake {
-            eval.heap[ids[label]] = Thunk::Done(Head::Raw(tree));
+            eval.heap[ids[label]] = Thunk::Done(Head::Raw(tree, nar_hash));
             continue;
         }
         let entry = eval.module(tree, ROOT)?;
@@ -37,6 +44,7 @@ pub(crate) fn graph_package(sources: &Prepared<'_>, system: &str, name: &str) ->
         }
         eval.heap[ids[label]] = Thunk::Flake {
             entry,
+            nar_hash,
             inputs: Rc::new(inputs),
         };
     }
@@ -53,6 +61,7 @@ impl<'a> Eval<'a> {
         this: Id,
         entry: Id,
         inputs: Rc<Fields<'a>>,
+        nar_hash: Option<Id>,
         depth: usize,
     ) -> Result<Head<'a>> {
         if depth >= MAX_EVAL_DEPTH {
@@ -68,17 +77,26 @@ impl<'a> Eval<'a> {
         let Head::Set(fields) = self.apply(outputs, arg, depth + 1)? else {
             return Err(Error::Type("flake outputs attribute set"));
         };
-        let inputs = self.push(Thunk::Done(Head::Set(inputs)));
-        Ok(self.flake(fields, Some(inputs)))
+        self.flake(fields, inputs, nar_hash)
     }
 
-    pub(super) fn flake(&mut self, fields: Rc<Fields<'a>>, inputs: Option<Id>) -> Head<'a> {
+    pub(super) fn flake(
+        &mut self,
+        fields: Rc<Fields<'a>>,
+        inputs: Rc<Fields<'a>>,
+        nar_hash: Option<Id>,
+    ) -> Result<Head<'a>> {
+        self.charge(384)?;
+        let inputs = self.push(Thunk::Done(Head::Set(inputs)));
+        let kind = self.push(Thunk::Done(Head::String("flake".into())));
         let outputs = self.push(Thunk::Done(Head::Set(fields.clone())));
-        Head::FlakeSelf(Flake {
+        Ok(Head::FlakeSelf(Flake {
             fields,
             outputs,
             inputs,
-        })
+            kind,
+            nar_hash,
+        }))
     }
 
     // Presence tests must not force output values. Expose the real sets
@@ -86,13 +104,11 @@ impl<'a> Eval<'a> {
     pub(super) fn flake_field(&mut self, flake: &Flake<'a>, key: &str) -> Result<Option<Id>> {
         match key {
             "outputs" => Ok(Some(flake.outputs)),
-            "packages" => self.lookup(&flake.fields, key),
-            _ if flake.inputs.is_none() => Err(Error::Unsupported(
-                "flake self field other than packages or outputs",
-            )),
-            "inputs" => Ok(flake.inputs),
+            "inputs" => Ok(Some(flake.inputs)),
+            "_type" => Ok(Some(flake.kind)),
+            "narHash" if flake.nar_hash.is_some() => Ok(flake.nar_hash),
             // Missing metadata must not silently activate an 'or' fallback.
-            "_type" | "sourceInfo" | "outPath" | "narHash" | "rev" | "shortRev" | "revCount"
+            "sourceInfo" | "outPath" | "narHash" | "rev" | "shortRev" | "revCount"
             | "lastModified" | "lastModifiedDate" | "dirtyRev" | "dirtyShortRev" | "submodules" => {
                 Err(Error::Unsupported("flake source metadata"))
             }
