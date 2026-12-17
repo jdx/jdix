@@ -1,0 +1,100 @@
+use super::{ClosurePlan, Transport};
+use crate::BuildError;
+use mise_pkg_nix_eval::verified::FlakeClosure;
+use mise_pkg_relocate::Report;
+use mise_pkg_store::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::Path;
+
+/// Original cache metadata for one successful [ClosurePlan::substitute_recorded].
+/// Keep this private and separate from the verbatim store and portable locks.
+/// It includes unsigned fields from the transport. Never use it as a trust
+/// anchor or as evidence that the corresponding objects still exist.
+/// Bound serialized input before deserialization. The store client accepts
+/// up to 16 MiB of raw narinfos before JSON escaping and framing.
+#[derive(Serialize, Deserialize)]
+pub struct SubstitutionReceipt {
+    root: String,
+    narinfos: BTreeMap<String, String>,
+}
+
+impl ClosurePlan {
+    /// Like [Self::substitute], retaining the exact signed narinfos for a
+    /// second, offline relocation. Persist the receipt only on success.
+    /// No archives, transformed bytes or private paths are needed in it.
+    pub fn substitute_recorded<R: Read>(
+        closure: &FlakeClosure,
+        name: &str,
+        client: &Client,
+        store: &Path,
+        destination: &Path,
+        prefix: &Path,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Option<(Report, SubstitutionReceipt)>, BuildError> {
+        let mut transport = Transport::new(fetch);
+        let Some(report) =
+            Self::substitute(closure, name, client, store, destination, prefix, |key| {
+                transport.get(key)
+            })?
+        else {
+            return Ok(None);
+        };
+        // The client has already parsed every body as UTF-8, checked the
+        // aggregate metadata budget and verified the whole closure.
+        let mut narinfos = BTreeMap::new();
+        for (key, body) in transport.narinfos {
+            let text = body
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| {
+                    BuildError::Invalid(format!("missing verified metadata for {key}"))
+                })?;
+            narinfos.insert(key, text);
+        }
+        let receipt = SubstitutionReceipt {
+            root: report.objects[0].source.store_path.clone(),
+            narinfos,
+        };
+        Ok(Some((report, receipt)))
+    }
+}
+
+impl SubstitutionReceipt {
+    /// Relocate the same output into a fresh private prefix without a
+    /// transport. Apply [ClosurePlan::substitute]'s trust and directory
+    /// requirements. Recheck the caller's selection, every signature and
+    /// every stored tree. Missing or damaged objects are errors. Never use
+    /// a previously relocated tree as the source of a new installation.
+    pub fn replay(
+        &self,
+        closure: &FlakeClosure,
+        name: &str,
+        client: &Client,
+        store: &Path,
+        destination: &Path,
+        prefix: &Path,
+    ) -> Result<Report, BuildError> {
+        let selected = closure
+            .derivations
+            .get(&closure.drv_path)
+            .and_then(|drv| drv.outputs.get(name));
+        if selected != Some(&self.root) {
+            return Err(BuildError::Invalid(
+                "receipt does not match the selected output".into(),
+            ));
+        }
+        ClosurePlan::substitute(closure, name, client, store, destination, prefix, |key| {
+            if !key.ends_with(".narinfo") {
+                return Err(io::Error::other(format!(
+                    "missing offline object for {key}"
+                )));
+            }
+            self.narinfos
+                .get(key)
+                .map(String::as_bytes)
+                .ok_or_else(|| io::Error::other(format!("missing offline metadata for {key}")))
+        })?
+        .ok_or_else(|| BuildError::Invalid("missing offline root".into()))
+    }
+}

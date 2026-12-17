@@ -13,8 +13,10 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 mod develop;
+mod receipt;
 #[cfg(target_os = "linux")]
 pub use develop::dev_shell_inputs;
+pub use receipt::SubstitutionReceipt;
 
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.

@@ -303,6 +303,23 @@ if let Some(report) = result {
 
 Use a dedicated private verbatim store and a separate empty, short private prefix. Pass an unpublished staging directory before the prefix to stage relocation elsewhere. Publish only on success. The report distinguishes original NAR hashes from local tree digests. Only a definite miss for the root narinfo returns `None`. Missing references, verification failures and unsupported roots (including fixed outputs) return errors.
 
+### Reuse a verified store offline
+
+The extracted objects alone lack their signed reference lists. To install the same output later without a binary cache connection, keep a private receipt alongside the unmodified objects. Use `substitute_recorded` for the initial installation.
+
+```rust
+let client = Client::default();
+if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
+    &closure, "bin", &client, &store, &prefix, &prefix, cache_get,
+)? {
+    // The same evaluated selection and store, with a fresh empty prefix.
+    let second = receipt.replay(&closure, "bin", &client, &store, &next, &next)?;
+    assert_eq!(first.objects[0].source, second.objects[0].source);
+}
+```
+
+`SubstitutionReceipt` supports Serde for storage between runs. Keep raw narinfos private, bound the serialized input size and supply the trusted selection and signing key independently. Replay verifies the signatures and rehashes the original trees before relocating again. Missing or damaged data stops the install. A receipt does not keep objects alive for garbage collection or cache the flake inputs needed to repeat evaluation.
+
 ## Build a self-contained locked flake on Linux or macOS
 
 `BuildPlan::from_locked_flake` evaluates one package with the native evaluator. It reads the supplied strings in memory and never invokes Nix. The v7 lock must contain just the empty root. Pin both files independently because the lock does not authenticate the root source. The supported package has `name`, the host `system`, an approved `builder` and an optional `args` list. Each outer item becomes one argument. Strings, integers, booleans, null and nested lists are supported. For example, `[ 42 true false null [ "a" "b" ] ]` becomes `["42", "1", "", "", "a b"]`. Additional derivation attributes, external flake inputs and literal `/nix/store/` references in arguments are unsupported.
