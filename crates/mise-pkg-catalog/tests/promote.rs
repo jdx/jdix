@@ -1,3 +1,5 @@
+use mise_pkg_index::Manifest;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
@@ -32,35 +34,47 @@ fn sha(path: &Path) -> String {
 
 fn stage(root: &Path, sequence: &str, issued: &str) -> PathBuf {
     let dest = root.join(format!("{sequence}-{issued}"));
-    let (input, mut writer) = std::io::pipe().unwrap();
-    writer.write_all(&[7; 32]).unwrap();
-    drop(writer);
     success(
-        cli()
-            .arg("stage-install")
-            .arg(&dest)
-            .args([sequence, issued, "200"])
-            .arg(fixture().join("cache"))
+        stage_command(&dest, sequence, issued)
             .arg(fixture().join("resolution.json"))
-            .stdin(input)
             .output()
             .unwrap(),
     );
     dest
 }
 
+fn stage_command(dest: &Path, sequence: &str, issued: &str) -> Command {
+    let (input, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(&[7; 32]).unwrap();
+    drop(writer);
+    let mut command = cli();
+    command
+        .arg("stage-install")
+        .arg(dest)
+        .args([sequence, issued, "200"])
+        .arg(fixture().join("cache"))
+        .stdin(input);
+    command
+}
+
 fn promote(root: &Path, staged: &Path, now: &str, previous: &str) -> Output {
-    cli()
+    promote_command(root, staged, now, previous)
+        .arg(fixture().join("resolution.json"))
+        .output()
+        .unwrap()
+}
+
+fn promote_command(root: &Path, staged: &Path, now: &str, previous: &str) -> Command {
+    let mut command = cli();
+    command
         .arg("promote-install")
         .arg(root.join("out"))
         .arg(staged.join("catalog"))
         .arg(staged.join("public.key"))
         .args([now, previous])
         .arg(fixture().join("cache"))
-        .arg(root)
-        .arg(fixture().join("resolution.json"))
-        .output()
-        .unwrap()
+        .arg(root);
+    command
 }
 
 fn serving() -> tempfile::TempDir {
@@ -70,6 +84,109 @@ fn serving() -> tempfile::TempDir {
         fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
     }
     dir
+}
+
+fn write_row(path: &Path, row: &Value) {
+    fs::write(path, serde_json::to_vec(row).unwrap()).unwrap();
+}
+
+#[test]
+fn signed_preference_must_match_when_verifying_and_promoting() {
+    let tmp = serving();
+    let root = tmp.path();
+    let staged = root.join("staged");
+    let plain = root.join("plain.json");
+    let marked = root.join("marked.json");
+    let jq: Value =
+        serde_json::from_slice(&fs::read(fixture().join("resolution.json")).unwrap()).unwrap();
+    let mut edge = jq.clone();
+    edge["version"] = json!("lts/edge");
+    write_row(&plain, &jq);
+    write_row(&marked, &json!({"preferred": edge}));
+    let files = [&plain, &marked];
+    let checkpoint = success(
+        stage_command(&staged, "1", "100")
+            .args(files)
+            .output()
+            .unwrap(),
+    );
+    let catalog = staged.join("catalog");
+    let key_path = staged.join("public.key");
+    let key = fs::read(&key_path).unwrap().try_into().unwrap();
+    let manifest = Manifest::verify(
+        &fs::read(catalog.join("manifest.json")).unwrap(),
+        &fs::read(catalog.join("manifest.sig"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        &key,
+    )
+    .unwrap();
+    let digest = manifest.digest("jq", "x86_64-linux").unwrap();
+    let shard = manifest
+        .open(
+            "jq",
+            "x86_64-linux",
+            &fs::read(catalog.join("shards").join(digest)).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        shard
+            .preferred_install()
+            .unwrap()
+            .unwrap()
+            .resolution
+            .version,
+        "lts/edge"
+    );
+    assert!(
+        shard
+            .select_install("jq", ["1.8.2"], "bin")
+            .unwrap()
+            .is_some()
+    );
+
+    let verify = || {
+        cli()
+            .arg("verify-install")
+            .arg(&catalog)
+            .arg(&key_path)
+            .args(["150", "new"])
+            .arg(root)
+            .args(files)
+            .output()
+            .unwrap()
+    };
+    let promote = || {
+        promote_command(root, &staged, "150", "new")
+            .args(files)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(success(verify()), checkpoint);
+
+    write_row(&marked, &edge);
+    rejected(verify());
+    rejected(promote());
+    assert!(!root.join("out").exists());
+
+    write_row(&plain, &json!({"preferred": jq}));
+    rejected(verify());
+    rejected(promote());
+    assert!(!root.join("out").exists());
+
+    write_row(&marked, &json!({"preferred": edge}));
+    let duplicate = root.join("duplicate");
+    let output = stage_command(&duplicate, "1", "100")
+        .args(files)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("multiple preferred rows"));
+    rejected(output);
+    assert!(!duplicate.exists());
+
+    write_row(&plain, &jq);
+    assert_eq!(success(promote()), checkpoint);
 }
 
 #[test]
