@@ -27,7 +27,7 @@ fn countdown(start: i32) -> Result<String, Error> {
 
 #[test]
 fn branches_reuse_their_frame_without_losing_their_scope() {
-    assert_eq!(countdown(128).unwrap(), "countdown");
+    assert_eq!(countdown(260).unwrap(), "countdown");
     assert_eq!(countdown(0).unwrap(), "countdown");
     assert_eq!(countdown(-1).unwrap_err().root(), &Error::AssertionFailed);
 }

@@ -212,3 +212,25 @@ impl<'a> Eval<'a> {
         }
     }
 }
+
+#[cfg(all(test, feature = "verified-sources"))]
+#[test]
+fn tails_consume_work_even_when_the_last_available_frame_is_reused() {
+    let (expr, order) = crate::parse::parse("let in 1").unwrap();
+    let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+    let last = eval.depth_limit - 1;
+    assert!(matches!(
+        eval.evaluate(&expr, &env, last),
+        Err(Error::Limit)
+    ));
+
+    eval.identities.records = Some(Default::default());
+    eval.budget = 255;
+    assert!(matches!(
+        eval.evaluate(&expr, &env, last),
+        Err(Error::Limit)
+    ));
+    eval.budget = 256;
+    assert!(matches!(eval.evaluate(&expr, &env, last), Ok(Head::Int(1))));
+    assert_eq!(eval.budget, 0);
+}
