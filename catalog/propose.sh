@@ -21,7 +21,7 @@ fi
 
 test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
 base_tree=$(git rev-parse "$GITHUB_SHA^{tree}")
-mode=$(git ls-tree --format='%(objectmode)' "$GITHUB_SHA" -- "$file")
+mode=$(git ls-tree "$GITHUB_SHA" -- "$file" | cut -d' ' -f1)
 tree=$(gh api --method POST "$repo/git/trees" -f base_tree="$base_tree" \
   -f 'tree[][path]'="$file" -f 'tree[][mode]'="$mode" -f 'tree[][type]=blob' \
   -F 'tree[][content]'="@$candidate" --jq .sha)
