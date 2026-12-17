@@ -105,7 +105,14 @@ impl Pattern {
                         let end = atoms.len();
                         let skip = (op != b'+').then_some(end + usize::from(repeat));
                         atoms[start] = Atom::Enter { skip };
-                        captures[index] = start + 1..end;
+                        // An empty optional body always participates when
+                        // reached. Keep its entry offset: the endpoint can
+                        // also be the target of a skipped enclosing group.
+                        captures[index] = if start + 1 == end {
+                            start..end
+                        } else {
+                            start + 1..end
+                        };
                         if repeat {
                             // Reject nullable bodies. Their final iteration
                             // can be empty and would create a zero-byte cycle.
