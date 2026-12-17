@@ -1,3 +1,5 @@
+mod direct;
+
 use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
 use super::{Error, Forge, Graph, Source, resolve_lock, wire};
@@ -17,6 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// owners and registry lookups are unsupported. A GitHub root can instead
 /// spell a full revision as `?rev=FULL_REV` or a named ref as `?ref=REF`
 /// with no other URL options.
+/// GitHub and GitLab inputs may instead spell out literal `type`, `owner`,
+/// `repo` and any `ref`, `rev` and `dir` fields exactly as in the original.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
 /// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
 /// The unstable channels `nixos-unstable` and `nixpkgs-unstable` may also
@@ -25,8 +29,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `nixpkgs/CHANNEL` must match the original ID and channel.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
-/// GitHub also accepts a single named component in place of FULL_REV when it
-/// exactly matches `original.ref`. Names must begin with a lowercase ASCII
+/// Only GitHub URLs accept a named component in place of FULL_REV.
+/// Both forges accept a literal structured `ref` matching `original.ref`.
+/// In either spelling, names must begin with a lowercase ASCII
 /// letter and contain only ASCII letters, digits, dots, underscores or hyphens.
 /// Pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
 /// 255 bytes are unsupported. This only compares declarations. The caller
@@ -133,7 +138,7 @@ pub(super) fn check_inputs(
                     }
                     children.insert(id.clone(), overrides.keys().cloned().collect());
                 }
-                direct_matches(declaration, &urls[id.as_str()], flake)?
+                direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
             }
             // The parent already checked this exact edge. Its replacement
             // has a pin, but the child's original URL does not.
@@ -267,49 +272,6 @@ fn declared_inputs<'a>(
         return Err(Error::Flake(crate::Error::Missing("outputs".into())));
     }
     Ok(inputs)
-}
-
-fn direct_matches(declaration: &Fields, url: &str, flake: bool) -> Result<bool, Error> {
-    if declaration.contains_key("follows") {
-        return Ok(false);
-    }
-    if declaration
-        .keys()
-        .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
-    {
-        return Err(unsupported("unsupported direct input option"));
-    }
-    let declared_flake = match declaration.get("flake").map(value).transpose()? {
-        None => true,
-        Some(Expr::Var(v, _)) if v == "true" || v == "false" => v == "true",
-        _ => return Err(unsupported("non-boolean input flake flag")),
-    };
-    let declared = literal(declaration, "url")?;
-    Ok(declared_flake == flake && (declared == url || github_pin_query(declared, url)))
-}
-
-// Compare the two literal spellings of a GitHub revision or named ref. The
-// canonical URL is derived from matching original and locked fields.
-// No query decoding, duplicate options or directory suffixes.
-fn github_pin_query(declared: &str, canonical: &str) -> bool {
-    let Some((base, query)) = declared.split_once('?') else {
-        return false;
-    };
-    let pin = match query.split_once('=') {
-        Some(("rev", rev)) if revision(rev) => rev,
-        Some(("ref", name)) if github_ref(name) => name,
-        _ => return false,
-    };
-    // A canonical URL without a revision may itself end in a
-    // 40-character hexadecimal repository name. Require OWNER/REPO
-    // before comparing the third component.
-    let Some((owner, repo)) = base.strip_prefix("github:").and_then(|s| s.split_once('/')) else {
-        return false;
-    };
-    !owner.is_empty()
-        && !repo.is_empty()
-        && !repo.contains('/')
-        && canonical.rsplit_once('/') == Some((base, pin))
 }
 
 fn unsupported(feature: &'static str) -> Error {
@@ -454,7 +416,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     }
     let mut url = format!("{forge}:{}/{}", source.owner, source.repo);
     if original.contains_key("ref") {
-        if source.forge != Forge::Github || original.contains_key("rev") {
+        if original.contains_key("rev") {
             return Err(Error::UnsupportedSource(id.into()));
         }
         let name = named_ref(id, source, original)?;

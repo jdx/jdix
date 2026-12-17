@@ -1,3 +1,6 @@
+#[path = "declarations/structured.rs"]
+mod structured;
+
 use mise_pkg_nix_eval::locked_inputs::{Error, reconcile, resolve};
 use mise_pkg_nix_eval::{Error as EvalError, plan_locked_package, plan_locked_package_bundle};
 use serde_json::{Value, json};

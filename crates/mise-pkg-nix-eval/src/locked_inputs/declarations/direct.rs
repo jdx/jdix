@@ -1,0 +1,91 @@
+use super::{Error, Expr, Fields, github_ref, literal, revision, unsupported, value, wire};
+
+pub(super) fn direct_matches(
+    declaration: &Fields,
+    url: &str,
+    node: &wire::Node,
+) -> Result<bool, Error> {
+    if declaration.contains_key("follows") {
+        return Ok(false);
+    }
+    let declared_flake = match declaration.get("flake").map(value).transpose()? {
+        None => true,
+        Some(Expr::Var(v, _)) if v == "true" || v == "false" => v == "true",
+        _ => return Err(unsupported("non-boolean input flake flag")),
+    };
+    if declared_flake != node.flake {
+        return Ok(false);
+    }
+    let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
+    if declaration.contains_key("url") {
+        // GitLab refs are compared as separate fields only. A canonical
+        // spelling used for lock validation does not enable a new URL form.
+        if original.get("type").and_then(|v| v.as_str()) == Some("gitlab")
+            && original.contains_key("ref")
+        {
+            return Ok(false);
+        }
+        if declaration
+            .keys()
+            .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
+        {
+            return Err(unsupported("unsupported direct input option"));
+        }
+        let declared = literal(declaration, "url")?;
+        return Ok(declared == url || github_pin_query(declared, url));
+    }
+    forge_fields_match(declaration, original)
+}
+
+// direct_urls already validated the original against the resolved source.
+// Check the declaration against that original, so a branch cannot silently
+// become a revision or acquire an extra directory or fetch option.
+fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bool, Error> {
+    if !matches!(
+        original.get("type").and_then(|v| v.as_str()),
+        Some("github" | "gitlab")
+    ) {
+        return Ok(false);
+    }
+    if original.keys().any(|key| !declaration.contains_key(key)) {
+        return Ok(false);
+    }
+    for (key, binding) in declaration {
+        match key.as_str() {
+            "flake" | "inputs" => continue,
+            "type" | "owner" | "repo" | "dir" | "rev" | "ref" => {}
+            _ => return Err(unsupported("unsupported direct input option")),
+        }
+        let Expr::String(text) = value(binding)? else {
+            return Err(unsupported("non-literal forge input field"));
+        };
+        if original.get(key).and_then(|v| v.as_str()) != Some(text.as_str()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// Compare the two literal spellings of a GitHub revision or named ref. The
+// canonical URL is derived from matching original and locked fields.
+// No query decoding, duplicate options or directory suffixes.
+fn github_pin_query(declared: &str, canonical: &str) -> bool {
+    let Some((base, query)) = declared.split_once('?') else {
+        return false;
+    };
+    let pin = match query.split_once('=') {
+        Some(("rev", rev)) if revision(rev) => rev,
+        Some(("ref", name)) if github_ref(name) => name,
+        _ => return false,
+    };
+    // A canonical URL without a revision may itself end in a
+    // 40-character hexadecimal repository name. Require OWNER/REPO
+    // before comparing the third component.
+    let Some((owner, repo)) = base.strip_prefix("github:").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    !owner.is_empty()
+        && !repo.is_empty()
+        && !repo.contains('/')
+        && canonical.rsplit_once('/') == Some((base, pin))
+}
