@@ -14,6 +14,7 @@ pub enum ArchiveProfile {
 }
 
 pub(crate) struct Limits {
+    pub(crate) large_set: bool,
     pub(crate) toml_bytes: usize,
     stack_bytes: usize,
     pub(crate) depth: usize,
@@ -29,6 +30,7 @@ impl Limits {
         // The locked mise flake at bead772f needs 2.25 billion work units
         // to plan 3,835 derivations. Share one allowance across all inputs.
         Self {
+            large_set: true,
             work: 288 * eval::WORK_BUDGET,
             ..ArchiveProfile::Nixpkgs.limits()
         }
@@ -64,6 +66,7 @@ impl ArchiveProfile {
     pub(crate) fn limits(self) -> Limits {
         match self {
             ArchiveProfile::Standard => Limits {
+                large_set: false,
                 toml_bytes: eval::DEFAULT_TOML_BYTES,
                 stack_bytes: 16 << 20,
                 depth: 192,
@@ -74,6 +77,7 @@ impl ArchiveProfile {
                 work: eval::WORK_BUDGET,
             },
             ArchiveProfile::Nixpkgs => Limits {
+                large_set: false,
                 toml_bytes: 512 * 1024,
                 stack_bytes: 64 << 20,
                 depth: 512,

@@ -23,12 +23,12 @@ mod sets;
 mod split;
 mod strings;
 mod toml;
-mod validate;
 mod values;
 mod variables;
 mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
+use crate::parse::validate;
 use crate::parse::{Comparison, Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
@@ -40,7 +40,6 @@ use inspect::Kind;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use validate::validate;
 
 // Environments and attribute sets only hold indices into the evaluation's
 // thunk arena. Even mutually recursive closures are released with the arena.
@@ -565,6 +564,11 @@ impl<'a> Eval<'a> {
         }
         self.charge(128)?;
         match expr {
+            #[cfg(feature = "verified-sources")]
+            Expr::Compact(part) => {
+                self.charge(part.reparse_cost())?;
+                self.evaluate(part.get()?, env, depth)
+            }
             Expr::Path(path) => Ok(Head::Path(path.clone())),
             Expr::BlockedPath | Expr::FetchUrlPath => Err(Error::InvalidSourcePath),
             // Nix serves <nix/...> from files built into the evaluator, so
