@@ -49,7 +49,7 @@
 //!
 //! `builtins.match` and `__match` match a whole string using ASCII literal
 //! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
-//! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
+//! (ranges, negation and POSIX named classes), greedy `*`, `+`, `?` and exact positive counts `{n}`
 //! on individual atoms. Optional leading `^` and trailing `$` anchors and
 //! captures containing nonempty literal alternatives (including escaped metacharacters) such as
 //! `(tar|gz)` are supported.
@@ -57,7 +57,8 @@
 //! may repeat with `*` or `+`. It returns its last match or null for zero
 //! iterations. A capture followed by `?` returns null when skipped and the
 //! empty string when it participates without consuming a byte. Nested
-//! captures are unsupported. Patterns are limited to 1024 bytes.
+//! captures are unsupported. The 1024-byte pattern limit also charges one
+//! byte for each additional copy of an atom in an exact count.
 //! The matching table and candidate comparisons share the work budget.
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
@@ -65,7 +66,9 @@
 //! `builtins.split` accepts nonempty literal delimiters with escaped ERE
 //! metacharacters or ASCII bracket runs (`[a]+` or `[a][b]*`). Runs may
 //! alternate with one literal ASCII character, as in `0|[1-9][0-9]*`.
-//! Either delimiter can be enclosed in a capture.
+//! Either delimiter can be enclosed in a capture. For two distinct ASCII
+//! literals `A` and `B`, `A+(BA+)*` captures the final repeated group or
+//! null. This includes the path delimiter `/+(\./+)*`.
 //!
 //! `builtins.parseDrvName` splits a context-free string into `name` and `version`
 //! at the first hyphen followed by a byte other than an ASCII letter.
@@ -359,6 +362,8 @@ impl CompatibilityTarget {
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"` or `./patch- + version + ".diff"`. A suffix
     /// cannot rename the root of the verified archive.
+    /// The literal `/.` equals the lexical filesystem root obtained by walking
+    /// up with `dirOf`. It cannot open files or supply a base for another path.
     /// `import`, `builtins.readFile`, `builtins.readDir` and
     /// `builtins.pathExists` accept archive paths. They also accept a string,
     /// or a set's `outPath`, made from the verified root's interpolation

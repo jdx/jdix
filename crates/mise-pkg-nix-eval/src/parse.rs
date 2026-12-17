@@ -74,6 +74,7 @@ pub(crate) enum Expr {
     Concat(Vec<Expr>),
     Var(String, Cell<Option<LexicalSlot>>),
     Path(Rc<SourcePath>),
+    FilesystemRoot,
     BlockedPath,
     InterpolatedPath(Vec<Expr>),
     FetchUrlPath,
