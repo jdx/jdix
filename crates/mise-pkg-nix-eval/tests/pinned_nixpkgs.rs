@@ -79,4 +79,77 @@ fn enumerate_and_override_packages_offline() {
                 .collect()
         ))
     );
+
+    // Test larger graphs separately so the profile's budget applies per
+    // package. The source NAR remains shared and read-only.
+    for (attribute, drv, out) in [
+        (
+            "cargo",
+            "/nix/store/y1zg3wvkz7q4l1fd57ldkam9l5idl6k3-cargo-1.97.1.drv",
+            "/nix/store/dv55qwamlq68hdiprg1v104ymwh1c27r-cargo-1.97.1",
+        ),
+        (
+            "clang",
+            "/nix/store/70qjrwmcvk8czx98hgjp1mi3fk64m0qm-clang-wrapper-21.1.8.drv",
+            "/nix/store/w021fbcg4z6vxihnp6gb6vijyifl051f-clang-wrapper-21.1.8",
+        ),
+        (
+            "curl",
+            "/nix/store/zfdrn807xnm4dlapzrxmn45laa7606f7-curl-8.21.0.drv",
+            "/nix/store/969dkwnqy7cr2nyw1mzvbf890q68qjv6-curl-8.21.0-bin",
+        ),
+        (
+            "fd",
+            "/nix/store/9szlrldyjvakgxki3c4581h21ykvx7g3-fd-10.5.0.drv",
+            "/nix/store/fl2j6xik28qg8vjwy4n7cz779y0zdai0-fd-10.5.0",
+        ),
+        (
+            "fzf",
+            "/nix/store/hhbb68xb32pk45xac05hddazq1l3345s-fzf-0.74.3.drv",
+            "/nix/store/a6yq1vjmqhwy5vw11mn3mrh9crzg7jxf-fzf-0.74.3",
+        ),
+        (
+            "git",
+            "/nix/store/w1rqkj3sd9z542x1zv474rkh1186ysxm-git-2.55.0.drv",
+            "/nix/store/8yjpgadavqdwphcd2kw4dfvxmgdp5sb3-git-2.55.0",
+        ),
+        (
+            "nodejs",
+            "/nix/store/azflkcvc103gq1ddlc5if1r8qpd1xk6c-nodejs-24.19.0.drv",
+            "/nix/store/lfaydgacdyngci7p60s8wwvgdm74fjkx-nodejs-24.19.0",
+        ),
+        (
+            "postgresql",
+            "/nix/store/pqbvifjgz5r7i29mdrbkawvzvr4l5lpf-postgresql-18.6.drv",
+            "/nix/store/h9aczmrkpcmm9z47648m5n9sg67vi5gw-postgresql-18.6",
+        ),
+        (
+            "ripgrep",
+            "/nix/store/5yah9509pg683sy1brayjlpwxl13qwqi-ripgrep-15.2.0.drv",
+            "/nix/store/zc6fy62c341aibk36p4ywff7rf9wn4wx-ripgrep-15.2.0",
+        ),
+        (
+            "ruby",
+            "/nix/store/s73j4n2g6czxzx8l992lkk1g2i1a7fgc-ruby-3.4.9.drv",
+            "/nix/store/wvg8wpsa52867glcdjrmm3pvaq2mwmvy-ruby-3.4.9",
+        ),
+        (
+            "rustc",
+            "/nix/store/ws46bp68ih8hf9661myqyf8ssq32fzba-rustc-wrapper-1.97.1.drv",
+            "/nix/store/yaa1sq5g4jar7rvlspy7kk2wd98nj6qh-rustc-wrapper-1.97.1",
+        ),
+    ] {
+        let expr = format!(
+            r#"let pkgs = import ./. {{ system = "x86_64-linux"; config = {{}}; overlays = []; }};
+                in [ pkgs.{attribute}.drvPath pkgs.{attribute}.outPath ]"#
+        );
+        assert_eq!(
+            Nix2_36.evaluate_archive_with_profile(&expr, &source, ArchiveProfile::Nixpkgs),
+            Ok(Value::List(vec![
+                Value::String(drv.into()),
+                Value::String(out.into())
+            ])),
+            "{attribute}"
+        );
+    }
 }

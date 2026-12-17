@@ -57,6 +57,8 @@ pub(super) enum Primitive {
     #[cfg(feature = "verified-sources")]
     Placeholder,
     #[cfg(feature = "verified-sources")]
+    Path,
+    #[cfg(feature = "verified-sources")]
     PathExists,
     #[cfg(feature = "verified-sources")]
     ReadDir,
@@ -245,6 +247,8 @@ impl<'a> Eval<'a> {
                 None => Ok(Head::Primitive(Primitive::UnsafeGetAttrPos(Some(arg)))),
                 Some(name) => self.attr_position(name, arg, depth),
             },
+            #[cfg(feature = "verified-sources")]
+            Primitive::Path => self.archive_path(arg, depth),
             #[cfg(feature = "verified-sources")]
             Primitive::PathExists | Primitive::ReadDir => self.archive_query(op, arg, depth),
             Primitive::ReadFile => self.read_file(arg, depth),

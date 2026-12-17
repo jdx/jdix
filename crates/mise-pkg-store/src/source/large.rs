@@ -49,14 +49,44 @@ impl<'a> LargeSource<'a> {
     pub fn copied_path_metered(
         &self,
         path: &str,
+        charge: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<String> {
+        let name = if path.is_empty() {
+            "source"
+        } else {
+            path.rsplit('/').next().expect("nonempty source path")
+        };
+        self.copy_node(path, name, false, charge)
+    }
+
+    /// Compute the recursive copy identity with a caller-supplied store name.
+    /// `builtins.path` follows a final link inside the verified tree and
+    /// hashes its target. Ordinary interpolation preserves the link data.
+    /// The root digest is cached even if the name changes.
+    pub fn named_path_metered(
+        &self,
+        path: &str,
+        name: &str,
         mut charge: impl FnMut(usize) -> io::Result<()>,
     ) -> io::Result<String> {
-        if path.is_empty() {
-            return self
-                .source_path()
+        charge(name.len())?;
+        self.copy_node(path, name, true, charge)
+    }
+
+    fn copy_node(
+        &self,
+        path: &str,
+        name: &str,
+        follow_final: bool,
+        mut charge: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<String> {
+        let (resolved, _) = self.resolve_metered(path, follow_final, &mut charge)?;
+        // A confined symlink can also resolve to the root. Its index
+        // entry has no node bytes, so reuse the verified archive digest.
+        if resolved.is_empty() {
+            return crate::identity::nar(name, self.0.digest, &[])
                 .map_err(|_| invalid("invalid source identity"));
         }
-        let (resolved, _) = self.resolve_metered(path, false, &mut charge)?;
         let node = self.0.entries[resolved.as_bytes()].node;
         let len = nar::MAGIC.len() as u64;
         let padding = nar::padding(len);
@@ -66,7 +96,6 @@ impl<'a> LargeSource<'a> {
             .chain_update(padding)
             .chain_update(node)
             .finalize();
-        let name = path.rsplit('/').next().expect("nonempty source path");
         crate::identity::nar(name, digest.into(), &[])
             .map_err(|_| invalid("invalid copied source name"))
     }

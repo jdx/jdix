@@ -116,15 +116,17 @@ impl IdentifierOrder {
 
 pub(crate) struct ParseState {
     archive: bool,
+    module_bytes: usize,
     remaining: Cell<usize>,
     pub(crate) order: IdentifierOrder,
 }
 
 impl ParseState {
     #[cfg(feature = "verified-sources")]
-    pub(crate) fn archive(tokens: usize) -> Self {
+    pub(crate) fn archive(tokens: usize, module_bytes: usize) -> Self {
         Self {
             archive: true,
+            module_bytes,
             remaining: Cell::new(tokens),
             ..Self::new()
         }
@@ -133,6 +135,7 @@ impl ParseState {
     pub(crate) fn new() -> Self {
         Self {
             archive: false,
+            module_bytes: MAX_SOURCE,
             remaining: Cell::new(MAX_TOKENS),
             order: IdentifierOrder::default(),
         }
@@ -154,7 +157,12 @@ pub(crate) fn parse_module(
     state: &ParseState,
     file: Option<&str>,
 ) -> Result<Expr> {
-    if source.len() > MAX_SOURCE {
+    let limit = if file.is_some() {
+        state.module_bytes
+    } else {
+        MAX_SOURCE
+    };
+    if source.len() > limit {
         return Err(Error::Limit);
     }
     let tokens = tokenize(source, origin.is_some(), state)?;

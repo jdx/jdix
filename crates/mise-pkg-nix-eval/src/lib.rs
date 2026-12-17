@@ -39,8 +39,10 @@
 //! `builtins.match` and `__match` match a whole string using ASCII literal
 //! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
 //! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
-//! on individual atoms. Captures cannot be nested or repeated. Patterns
-//! are limited to 1024 bytes and the matching table shares the work budget.
+//! on individual atoms. An optional final `$` and captures containing
+//! nonempty, unescaped literal alternatives such as `(tar|gz)` are supported.
+//! Captures cannot be nested or repeated. Patterns are limited to 1024 bytes.
+//! The matching table and candidate comparisons share the work budget.
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.
@@ -272,6 +274,9 @@ impl CompatibilityTarget {
     /// with dependencies instead of treating them as plain text.
     /// `builtins.toFile` calculates a logical path for text with plain source
     /// references. It never writes a file or authorizes reads from the store.
+    /// `builtins.path` computes a recursive source identity for an archive
+    /// path, optionally with a new name. Filters, hash assertions and flat
+    /// copies are unsupported. Its result cannot be used to open a file.
     /// Direct `import <nix/fetchurl.nix>` uses a native metadata helper for
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
     /// or opens a file. The angle-bracket token has no other supported use.

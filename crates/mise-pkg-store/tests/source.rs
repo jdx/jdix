@@ -500,7 +500,51 @@ fn copied_paths_charge_only_selected_bytes_and_reject_escaping_parents() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::QuotaExceeded);
     assert_eq!(charges.last(), Some(&standalone.len()));
+    assert!(
+        archive
+            .named_path_metered("alias", "copy", |_| Ok(()))
+            .is_err()
+    );
     assert!(archive.copied_path("alias/flake.nix").is_err());
     assert!(archive.copied_path("../run").is_err());
     assert!(archive.copied_path("missing").is_err());
+}
+
+#[test]
+fn named_copies_share_the_nar_digest_but_include_the_requested_name() {
+    let bytes = tree(true, b"payload", b"lib");
+    let archive = LargeSource::verify(&bytes, EXEC).unwrap();
+    let copy = |path: &str, name: &str| archive.named_path_metered(path, name, |_| Ok(()));
+    assert_eq!(
+        copy("lib", "lib").unwrap(),
+        archive.copied_path("lib").unwrap()
+    );
+    assert_eq!(copy("", "source").unwrap(), archive.source_path().unwrap());
+    assert_eq!(
+        copy("alias/flake.nix", "test").unwrap(),
+        copy("lib/flake.nix", "test").unwrap()
+    );
+    assert_eq!(copy("alias", "test").unwrap(), copy("lib", "test").unwrap());
+    for name in ["", "../evil", "bad name", ".."] {
+        assert!(copy("lib", name).is_err());
+    }
+    let err = archive
+        .named_path_metered("", "renamed", |_| Err(ErrorKind::Interrupted.into()))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Interrupted);
+}
+
+#[test]
+fn named_copy_of_a_link_to_the_root_uses_the_complete_archive_digest() {
+    for target in [b".".as_slice(), b"lib/.."] {
+        let nar = tree(true, b"payload", target);
+        let source = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+        let named = |path: &str| {
+            source
+                .named_path_metered(path, "alias", |_| Ok(()))
+                .unwrap()
+        };
+        assert_eq!(named("alias"), named(""));
+        assert_ne!(named("alias"), source.copied_path("alias").unwrap());
+    }
 }
