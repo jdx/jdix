@@ -209,7 +209,9 @@ fn declared_and_generated_names_share_order_and_collision_rules() {
     let expr = r#"
         let
           declared = { a = 1; c = 3; };
-          generated = { ${"a"} = 4; ${"b"} = 2; };
+          aKey = "a";
+          bKey = "b";
+          generated = { ${bKey} = 2; ${aKey} = 4; };
           merged = declared // generated;
           grouped = builtins.zipAttrsWith (k: vs: [k vs]) [ declared generated ];
           names = builtins.mapAttrs (k: _: k) merged;
@@ -220,7 +222,7 @@ fn declared_and_generated_names_share_order_and_collision_rules() {
     "#;
     assert_eq!(evaluate(expr), Ok(Value::Bool(true)));
     assert_eq!(
-        evaluate(r#"{ a = 1; ${"a"} = 2; }"#),
+        evaluate(r#"let key = "a"; in { a = 1; ${key} = 2; }"#),
         Err(Error::Duplicate("a".into()))
     );
 }
