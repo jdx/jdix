@@ -78,11 +78,17 @@ run = [
 run = "cargo fmt --all"
 
 [tasks.advisories]
-description = "Check the locked workspace against RustSec"
-run = [
-  "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings advisories",
-  "mise x cargo-deny -- cargo-deny --manifest-path fuzz/Cargo.toml --config deny.toml --workspace --locked check -D warnings advisories",
-]
+description = "Check the locked workspaces against RustSec"
+# Audit both workspaces even when the first fails, so each reports a result.
+run = """
+status=0
+echo "--- RustSec: workspace"
+mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings advisories || status=1
+echo "--- RustSec: fuzz/"
+mise x cargo-deny -- cargo-deny --manifest-path fuzz/Cargo.toml --config deny.toml \
+  --workspace --locked check -D warnings advisories || status=1
+exit "$status"
+"""
 
 [tasks.ci]
 depends = ["lint", "test"]
