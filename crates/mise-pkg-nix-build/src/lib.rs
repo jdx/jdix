@@ -37,6 +37,8 @@
 //! reference constraints such as `allowedReferences`. Outputs must be a regular
 //! file or directory. The byte scans cannot discover computed runtime references.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod closure;
 mod derivation;
 mod output;
 mod paths;
@@ -44,6 +46,8 @@ mod runtime;
 mod sandbox;
 mod sources;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use closure::{CachedOutput, ClosurePlan, ClosureReport, LocalBuild, Origin};
 pub use derivation::{
     BuildCache, BuildGraph, LocalObject, LockedFlake, LockedFlakeBundle, RelocatedBuildCache,
     RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
@@ -77,6 +81,8 @@ pub enum BuildError {
     Sandbox(#[from] SandboxError),
     #[error("private build I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("binary cache: {0}")]
+    Cache(#[from] mise_pkg_store::Error),
     #[error("fetching {url}: {source}")]
     Fetch {
         url: String,

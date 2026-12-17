@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 mod graph;
 mod native;
 mod relocated;
-mod store;
+pub(crate) mod store;
 pub use graph::{BuildCache, BuildGraph};
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};

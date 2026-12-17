@@ -679,19 +679,28 @@ impl StoreOutput {
         output: &Path,
         prefix: &Path,
     ) -> Result<mise_pkg_relocate::Report, BuildError> {
-        let objects: Vec<_> = self
-            .runtime_closure
-            .iter()
-            .map(|object| {
-                let source = mise_pkg_relocate::StoreObject {
-                    store_path: object.store_path.clone(),
-                    nar_hash: object.nar_hash.clone(),
-                };
-                (source, object.path.clone())
-            })
-            .collect();
-        Ok(mise_pkg_relocate::relocate_trees(&objects, output, prefix)?)
+        relocate_objects(&self.runtime_closure, output, prefix)
     }
+}
+
+/// Relocate verified objects from their own trees, in the given order.
+#[cfg(unix)]
+pub(crate) fn relocate_objects(
+    objects: &[LocalObject],
+    output: &Path,
+    prefix: &Path,
+) -> Result<mise_pkg_relocate::Report, BuildError> {
+    let objects: Vec<_> = objects
+        .iter()
+        .map(|object| {
+            let source = mise_pkg_relocate::StoreObject {
+                store_path: object.store_path.clone(),
+                nar_hash: object.nar_hash.clone(),
+            };
+            (source, object.path.clone())
+        })
+        .collect();
+    Ok(mise_pkg_relocate::relocate_trees(&objects, output, prefix)?)
 }
 
 /// Remove a tree even if the builder left read-only directories in it.
