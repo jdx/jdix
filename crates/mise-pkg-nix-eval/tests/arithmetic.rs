@@ -128,3 +128,51 @@ fn unary_minus_uses_bounded_checked_subtraction() {
         Err(Error::Limit)
     );
 }
+
+#[test]
+fn curried_division_matches_checked_division() {
+    for (a, b, expected) in [
+        ("7", "-3", Ok(Value::Int(-2))),
+        ("-1", "3", Ok(Value::Int(0))),
+        ("false", "0", Err(Error::DivisionByZero)),
+        (
+            "1",
+            r#"builtins.fromJSON "-0.0""#,
+            Err(Error::DivisionByZero),
+        ),
+        (
+            r#"builtins.fromJSON "-9223372036854775808""#,
+            "-1",
+            Err(Error::Overflow),
+        ),
+        (
+            r#"throw "left""#,
+            r#"throw "right""#,
+            Err(Error::Throw("left".into())),
+        ),
+        (
+            "true",
+            r#"throw "right""#,
+            Err(Error::Throw("right".into())),
+        ),
+    ] {
+        for expr in [
+            format!("builtins.div ({a}) ({b})"),
+            format!("({a}) / ({b})"),
+        ] {
+            assert_eq!(evaluate(&expr), expected, "{expr}");
+        }
+    }
+    assert!(matches!(
+        evaluate("builtins.div 1 null"),
+        Err(Error::Type(_))
+    ));
+    for expr in [
+        r#"builtins.isFunction (builtins.div (throw "unused"))"#,
+        r#"map (builtins.div (-7)) [2 3] == [(-3) (-2)]"#,
+        r#"builtins.div (builtins.fromJSON "2.5") 2 == builtins.fromJSON "1.25""#,
+        r#"__div 1 (builtins.fromJSON "0.25") == 4"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+}
