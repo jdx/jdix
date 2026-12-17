@@ -132,6 +132,31 @@ class Replay(unittest.TestCase):
         candidates.run(self.capture, dest, self.approved, self.approved_hash)
         return dest
 
+    def test_collector_retries_inconsistent_release_seed(self):
+        original = candidates.Capture(self.capture / "inputs", required=True)
+        assets = {entry["url"]: (original.root / name).read_bytes() for name, entry in original.records.items()}
+        html = assets[self.url]
+        metadata = assets[self.url + "/packages.json.br"]
+        inconsistent = {**assets, self.url: html.replace(digest(metadata).encode(), b"0" * 64)}
+        target = self.root / "new-capture"
+        target.mkdir()
+
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: inconsistent[url]):
+            with self.assertRaisesRegex(ValueError, "bad release digest for packages.json.br"):
+                collect.initialize(target, self.release)
+        self.assertFalse((target / "inputs" / "sources.jsonl").exists())
+        self.assertFalse((target / "inputs" / "release.html").exists())
+
+        with patch.object(collect.Transport, "get", side_effect=lambda url, _: assets[url]) as fetch:
+            collect.initialize(target, self.release)
+        self.assertEqual(fetch.call_count, 6)
+        source, members, _, _ = collect.release_inputs(target / "inputs")
+        self.assertEqual(source, dict(release=self.url, revision=self.revision, evaluation=8, tree=self.tree))
+        self.assertEqual(members, {91, 92})
+        with patch.object(collect.Transport, "get") as fetch:
+            collect.initialize(target, self.release)
+        fetch.assert_not_called()
+
     def test_replays_signed_candidates_and_separates_approved_rows(self):
         self.narinfo(self.new, [self.dependency])
         dest = self.run_tree()

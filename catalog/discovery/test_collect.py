@@ -137,7 +137,7 @@ class Collector(unittest.TestCase):
 
     def test_interrupted_before_ledger_rename_preserves_earlier_observations(self):
         transport = Mock()
-        transport.get.side_effect = [b"trusted", b"orphan", b"recovered"]
+        transport.get.side_effect = [b"trusted", b"orphan", b"also orphaned", b"recovered"]
         recorder = Recorder(self.root, transport)
         recorder.get("trusted", JOB, 128)
         before = (self.root / "sources.jsonl").read_bytes()
@@ -150,13 +150,17 @@ class Collector(unittest.TestCase):
 
         with patch("catalog.discovery.collect.replace_bytes", side_effect=interrupt):
             with self.assertRaisesRegex(OSError, "interrupted before ledger rename"):
-                recorder.get("build.json", BUILD, 128)
+                with recorder.transaction():
+                    recorder.get("build.json", BUILD, 128)
+                    recorder.get("job", JOB, 128)
         self.assertEqual((self.root / "sources.jsonl").read_bytes(), before)
         self.assertEqual((self.root / "build.json").read_bytes(), b"orphan")
+        self.assertEqual((self.root / "job").read_bytes(), b"also orphaned")
         resume = Recorder(self.root, transport)
+        self.assertEqual(set(resume.capture.records), {"trusted"})
         self.assertEqual(resume.get("trusted", JOB, 128), b"trusted")
         self.assertEqual(resume.get("build.json", BUILD, 128), b"recovered")
-        self.assertEqual(transport.get.call_count, 3)
+        self.assertEqual(transport.get.call_count, 4)
 
     def test_private_directory_lock_and_symlinks(self):
         with private_capture(self.root):
@@ -167,4 +171,4 @@ class Collector(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "private capture directory"), private_capture(target):
             self.fail("symlink accepted as capture root")
         with self.assertRaisesRegex(ValueError, "invalid capture directory"):
-            Recorder(self.root, Mock()).record("linked/observation", BUILD, b"fixture")
+            Recorder(self.root, Mock()).record_all([("linked/observation", BUILD, b"fixture")])

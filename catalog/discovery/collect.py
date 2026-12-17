@@ -128,8 +128,7 @@ class Recorder:
         self.pending = []
         try:
             yield
-            for observation in self.pending:
-                self.record(*observation)
+            self.record_all(self.pending)
         finally:
             self.pending = None
 
@@ -144,41 +143,53 @@ class Recorder:
         if not recorded:
             observation = (name, url, data)
             if self.pending is None:
-                self.record(*observation)
+                self.record_all([observation])
             else:
                 self.pending.append(observation)
         return result
 
-    def record(self, name, url, data):
+    def record_all(self, observations):
+        if not observations:
+            return
         root = self.capture.root
-        relative = Path(name)
-        require(not relative.is_absolute() and ".." not in relative.parts, "invalid observation name")
-        previous = self.capture.records.get(name)
-        require(
-            previous is None or (previous.get("status") == 404 and previous["url"] == url),
-            f"duplicate observation: {name}",
-        )
-        parent = root
-        for part in relative.parent.parts:
-            parent /= part
-            parent.mkdir(mode=0o700, exist_ok=True)
-            require(stat.S_ISDIR(parent.lstat().st_mode), f"invalid capture directory: {parent}")
-        item = dict(file=name, url=url, size=len(data), sha256=digest(data), time=datetime.now(timezone.utc).isoformat())
-        line = (json.dumps(item, sort_keys=True) + "\n").encode()
-        if previous is None:
-            separator = b"\n" if self.ledger and not self.ledger.endswith(b"\n") else b""
-            ledger = self.ledger + separator + line
-        else:
-            ledger = b"".join(
-                line if decode(entry)["file"] == name else entry
-                for entry in self.ledger.splitlines(keepends=True)
+        records, additions, replacements = {}, [], {}
+        for name, url, data in observations:
+            relative = Path(name)
+            require(not relative.is_absolute() and ".." not in relative.parts, "invalid observation name")
+            previous = self.capture.records.get(name)
+            require(
+                name not in records and (previous is None or (previous.get("status") == 404 and previous["url"] == url)),
+                f"duplicate observation: {name}",
             )
+            parent = root
+            for part in relative.parent.parts:
+                parent /= part
+                parent.mkdir(mode=0o700, exist_ok=True)
+                require(stat.S_ISDIR(parent.lstat().st_mode), f"invalid capture directory: {parent}")
+            item = dict(file=name, url=url, size=len(data), sha256=digest(data), time=datetime.now(timezone.utc).isoformat())
+            records[name] = item
+            line = (json.dumps(item, sort_keys=True) + "\n").encode()
+            if previous is None:
+                additions.append(line)
+            else:
+                replacements[name] = line
+
+        ledger = self.ledger
+        if replacements:
+            ledger = b"".join(
+                replacements.get(decode(entry)["file"], entry)
+                for entry in ledger.splitlines(keepends=True)
+            )
+        if additions:
+            separator = b"\n" if ledger and not ledger.endswith(b"\n") else b""
+            ledger += separator + b"".join(additions)
         require(len(ledger) <= LEDGER_LIMIT, "oversized observation ledger")
-        # The ledger remains authoritative if interrupted between these renames.
-        replace_bytes(root / relative, data)
+        # A whole transaction becomes visible with the ledger rename.
+        for name, _, data in observations:
+            replace_bytes(root / name, data)
         replace_bytes(root / "sources.jsonl", ledger)
         self.ledger = ledger
-        self.capture.records[name] = item
+        self.capture.records.update(records)
 
 
 @contextmanager
@@ -203,23 +214,24 @@ def initialize(root, name):
     transport = Transport({RELEASE_HOST: 4, HYDRA: 1, GITHUB: 1})
     capture = Recorder(root / "inputs", transport)
     url = BASE + name
-    evaluation, expected = capture.get(
-        "release.html", url, 128 << 10, parse=lambda raw: release_page(raw.decode(), name),
-    )
-    blobs = {
-        file: capture.get(file, f"{url}/{file}", limit, expected[file])
-        for file, limit in RELEASE_FILES.items()
-    }
-    revision = release_revision(blobs["git-revision"], name)
-    capture.get(
-        f"eval-{evaluation}", f"https://{HYDRA}/eval/{evaluation}", 4 << 20,
-        parse=lambda raw: evaluation_members(raw, evaluation, revision),
-    )
-    capture.get(
-        "commit.json", f"https://{GITHUB}/repos/NixOS/nixpkgs/git/commits/{revision}", 128 << 10,
-        parse=lambda raw: commit_tree(decode(raw), revision),
-    )
-    source, _, _, _ = release_inputs(root / "inputs")
+    with capture.transaction():
+        evaluation, expected = capture.get(
+            "release.html", url, 128 << 10, parse=lambda raw: release_page(raw.decode(), name),
+        )
+        blobs = {
+            file: capture.get(file, f"{url}/{file}", limit, expected[file])
+            for file, limit in RELEASE_FILES.items()
+        }
+        revision = release_revision(blobs["git-revision"], name)
+        capture.get(
+            f"eval-{evaluation}", f"https://{HYDRA}/eval/{evaluation}", 4 << 20,
+            parse=lambda raw: evaluation_members(raw, evaluation, revision),
+        )
+        tree = capture.get(
+            "commit.json", f"https://{GITHUB}/repos/NixOS/nixpkgs/git/commits/{revision}", 128 << 10,
+            parse=lambda raw: commit_tree(decode(raw), revision),
+        )
+    source = dict(release=url, evaluation=evaluation, revision=revision, tree=tree)
     print(json.dumps(source, sort_keys=True))
 
 
