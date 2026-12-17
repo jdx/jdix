@@ -117,7 +117,7 @@ impl<'a> Eval<'a> {
                 Rc::from(path),
                 Dependencies {
                     path: true,
-                    archive_root_copy: true,
+                    archive_root: Some(node.tree),
                     ..Default::default()
                 },
             )])

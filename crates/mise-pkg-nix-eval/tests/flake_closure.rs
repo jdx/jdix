@@ -94,6 +94,62 @@ fn names(closure: &FlakeClosure) -> Vec<&str> {
 }
 
 #[test]
+fn copying_a_flake_root_keeps_its_store_basename_and_its_verified_contents() {
+    // Nix 2.36.0, offline derivation show on this two-file flake.
+    let flake = r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = derivation {
+      name = "root-copy";
+      system = "x86_64-linux";
+      builder = "/never";
+      original = self.outPath;
+      lexical = toString ./.;
+      src = ./.;
+      interpolated = "${./.}";
+      message = builtins.readFile "${./.}/data";
+    };
+  };
+}
+"#;
+    let files = archive(&[("flake.nix", flake), ("data", "example")]);
+    let root = LargeSource::verify(&files.nar, &files.hash).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let plan = flake_closure(&lock, &root, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let original = "/nix/store/qiyw1pigcspzl7nlhgmjg9pchlnzrj4n-source";
+    let copied =
+        "/nix/store/grr5w22sj68p38k5jhp2856drbbq8wi1-qiyw1pigcspzl7nlhgmjg9pchlnzrj4n-source";
+    assert_eq!(
+        plan.drv_path,
+        "/nix/store/al4sgqzj0ikrxijc75hbhgczmckbi0vs-root-copy.drv"
+    );
+    let env = &plan.derivations[&plan.drv_path].json["env"];
+    assert_eq!(env["original"], original);
+    assert_eq!(env["lexical"], original);
+    assert_eq!(env["src"], copied);
+    assert_eq!(env["interpolated"], copied);
+    assert_eq!(env["message"], "example");
+    assert!(plan.sources.contains(copied) && plan.sources.contains(original));
+}
+
+#[test]
+fn a_copied_root_cannot_authorize_other_names_or_parent_components() {
+    let lock = lock(json!({}), json!({}));
+    for expr in [
+        r#"builtins.unsafeDiscardStringContext "${./.}/flake.nix""#,
+        r#""${./.}/../flake.nix""#,
+        r#""${./.}suffix/flake.nix""#,
+        r#""${./.}${self.outPath}/flake.nix""#,
+    ] {
+        let flake = r#"{ outputs = { self }: { packages.x86_64-linux.default = derivation {
+            name = "no-read"; system = "x86_64-linux"; builder = "/never";
+            value = builtins.readFile (EXPR);
+        }; }; }"#
+            .replace("EXPR", expr);
+        assert!(closure(&flake, &lock, &[], "default").is_err(), "{expr}");
+    }
+}
+
+#[test]
 fn closure_exports_only_referenced_filtered_nars() {
     let flake = r#"{
       outputs = { self }: let

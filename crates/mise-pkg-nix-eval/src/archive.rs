@@ -27,10 +27,10 @@ pub(crate) struct Limits {
 impl CompatibilityTarget {
     /// Evaluate as in [Self::evaluate_archive] with an explicit resource profile.
     /// [ArchiveProfile::Nixpkgs] reserves a 64 MiB worker stack per call and
-    /// allows depth 512, 6 MiB of aggregate input, 589,824 tokens and 144 times
+    /// allows depth 512, 7 MiB of aggregate input, 688,128 tokens and 192 times
     /// the usual work budget. The expression is limited to 1 MiB and each
-    /// imported module to 2 MiB. Up to 512 files (including the expression) and
-    /// 1,024 lookup paths can be cached. Bound concurrent
+    /// imported module to 2 MiB. Up to 1,024 files (including the expression) and
+    /// 2,048 lookup paths can be cached. Bound concurrent
     /// calls independently. Package compatibility depends on
     /// the language features used by the package.
     pub fn evaluate_archive_with_profile(
@@ -66,13 +66,13 @@ impl ArchiveProfile {
                 toml_bytes: 512 * 1024,
                 stack_bytes: 64 << 20,
                 depth: 512,
-                files: 4 * bundle::MAX_FILES,
-                bytes: 6 * parse::MAX_SOURCE,
+                // The pinned nix-update shell at c0642193 imports 872 files
+                // (~6.7 MiB, 651k tokens) across its two verified archives.
+                files: 8 * bundle::MAX_FILES,
+                bytes: 7 * parse::MAX_SOURCE,
                 module_bytes: 2 * parse::MAX_SOURCE,
-                // The pinned nixpkgs Git closure at dd3cfca uses 547,421
-                // tokens across 439 files, within the 6 MiB source budget.
-                tokens: 576 * 1024,
-                work: 144 * eval::WORK_BUDGET,
+                tokens: 672 * 1024,
+                work: 192 * eval::WORK_BUDGET,
             },
         }
     }
@@ -106,7 +106,7 @@ mod tests {
         let module = format!("[{}]", "0 ".repeat(CHUNK - 2));
         for (profile, tokens) in [
             (ArchiveProfile::Standard, 131_072),
-            (ArchiveProfile::Nixpkgs, 589_824),
+            (ArchiveProfile::Nixpkgs, 688_128),
         ] {
             let limits = profile.limits();
             let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);

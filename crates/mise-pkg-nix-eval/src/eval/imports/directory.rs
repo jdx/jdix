@@ -56,17 +56,22 @@ impl<'a> Eval<'a> {
             return Ok(None);
         };
         self.charge(128 + text.len())?;
-        let Some((tree, rest)) = self.archive_tree_of(&text) else {
+        // A flake's original outPath and its copied root have different
+        // store names. Only follow the exact name carrying the tree ID.
+        let Some((root, deps)) = context.first_key_value() else {
             return Ok(None);
         };
-        let (_, root) = self.archive(tree)?;
-        let issued = context.len() == 1
-            && context
-                .get(root)
-                .is_some_and(|deps| deps.path && deps.archive_root_copy);
-        if !issued {
+        let Some(tree) = deps
+            .archive_root
+            .filter(|_| context.len() == 1 && deps.path)
+        else {
             return Ok(None);
-        }
+        };
+        let rest = match text.strip_prefix(root.as_ref()) {
+            Some("") => "",
+            Some(suffix) if suffix.starts_with('/') => &suffix[1..],
+            _ => return Ok(None),
+        };
         // Text that leaves the tree, such as a parent component, is no
         // path inside it.
         Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
