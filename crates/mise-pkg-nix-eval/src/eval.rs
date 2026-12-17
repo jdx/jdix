@@ -577,6 +577,8 @@ impl<'a> Eval<'a> {
                 Err(Error::Unsupported("search paths"))
             }
             Expr::LookupPath(name) => Err(Error::LookupPath(name.clone())),
+            Expr::CurrentPosition(Some(pos)) => self.position_value(pos),
+            Expr::CurrentPosition(None) => Ok(Head::Null),
             Expr::Int(n) => Ok(Head::Int(*n)),
             Expr::String(s) => {
                 self.charge(s.len())?;

@@ -62,6 +62,7 @@ pub(crate) struct LexicalSlot {
 }
 
 pub(crate) enum Expr {
+    CurrentPosition(Option<Position>),
     Int(i64),
     String(String),
     Interpolate(Vec<Expr>),
@@ -545,6 +546,14 @@ impl<'a> Parser<'a> {
                     recursive,
                     fields: self.bindings("}", depth)?,
                 }
+            }
+            // Nix expands this token at its expression site, even under
+            // a binding named __curPos. Attribute names and inherit are
+            // parsed separately and still refer to ordinary names.
+            "__curPos" => {
+                let pos = self.position();
+                self.take();
+                Expr::CurrentPosition(pos)
             }
             name if identifier(name) => Expr::Var(self.take().to_owned(), Cell::default()),
             lexer::FETCH_URL => {

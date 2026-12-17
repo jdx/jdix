@@ -115,3 +115,16 @@ fn source_fetchers_are_lazy_functions_without_network_access() {
         Err(Error::Undefined("fetchurl".into()))
     );
 }
+
+#[test]
+fn current_position_is_null_for_expressions_without_a_source_file() {
+    for expr in [
+        "__curPos",
+        "let __curPos = 42; in __curPos",
+        "with { __curPos = 0; }; __curPos",
+        "(__curPos: __curPos) 1",
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Null), "{expr}");
+    }
+    assert_eq!(evaluate("{ __curPos = 1; }.__curPos"), Ok(Value::Int(1)));
+}
