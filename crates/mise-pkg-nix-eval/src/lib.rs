@@ -53,7 +53,7 @@
 //! on individual atoms. Optional leading `^` and trailing `$` anchors and
 //! captures containing nonempty, unescaped literal alternatives such as
 //! `(tar|gz)` are supported.
-//! A final capture without alternatives that requires at least one byte
+//! A capture without alternatives that requires at least one byte
 //! may repeat with `*` or `+`. It returns its last match or null for zero
 //! iterations. A capture followed by `?` returns null when skipped and the
 //! empty string when it participates without consuming a byte. Nested
