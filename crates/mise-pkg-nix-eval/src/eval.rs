@@ -180,9 +180,9 @@ pub(crate) fn run(
 }
 
 #[cfg(feature = "verified-sources")]
-pub(crate) fn archive(
-    expr: &Expr,
-    bundle: &Bundle<'_>,
+pub(crate) fn archive<'a>(
+    expr: &'a Expr,
+    bundle: &'a Bundle<'a>,
     target: crate::CompatibilityTarget,
     limits: &crate::archive::Limits,
 ) -> Result<Value> {
@@ -191,10 +191,10 @@ pub(crate) fn archive(
     eval.materialize(head, &mut Vec::new())
 }
 
-pub(crate) fn package(
-    expr: &Expr,
-    order: &IdentifierOrder,
-    bundle: Option<&Bundle<'_>>,
+pub(crate) fn package<'a>(
+    expr: &'a Expr,
+    order: &'a IdentifierOrder,
+    bundle: Option<&'a Bundle<'a>>,
     system: &str,
     name: &str,
 ) -> Result<Value> {

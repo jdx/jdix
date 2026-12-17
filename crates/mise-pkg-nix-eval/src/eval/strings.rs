@@ -261,7 +261,11 @@ impl<'a> Eval<'a> {
                 output.text.push_str(&copied);
                 let deps = output.context.entry(copied.into()).or_default();
                 deps.path = true;
-                deps.archive_root_copy |= path.is_empty();
+                if path.is_empty() {
+                    deps.archive_copy = Some(super::context::ArchiveCopy::Root);
+                } else if self.identities.records.is_some() {
+                    deps.archive_copy = Some(super::context::ArchiveCopy::Subpath(literal));
+                }
             }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
             Head::Recipe(_) => return Err(Error::Unsupported("derivation string coercion")),

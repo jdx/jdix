@@ -31,9 +31,8 @@ impl<'a> Eval<'a> {
     /// Resolve a string, or a set coerced through `outPath`, that names a
     /// complete verified archive or a path inside one, such as a flake
     /// input. Only the evaluator issues that authority: a copy of a typed
-    /// archive root or a locked input's `outPath`, possibly extended by
-    /// concatenation. Plain text, reconstructed contexts and copied
-    /// subpaths, which have their own store identities, return None.
+    /// directory or a locked input's `outPath`, possibly extended by
+    /// concatenation. Plain text and reconstructed contexts return None.
     pub(in crate::eval) fn archive_string_path(
         &mut self,
         value: Head<'a>,
@@ -64,17 +63,36 @@ impl<'a> Eval<'a> {
             return Ok(None);
         };
         self.charge(128 + text.len())?;
-        let Some((tree, rest)) = self.archive_tree_of(&text) else {
+        let Some((root, deps)) = context.first_key_value() else {
             return Ok(None);
         };
-        let (_, root) = self.archive(tree)?;
-        let issued = context.len() == 1
-            && context
-                .get(root)
-                .is_some_and(|deps| deps.path && deps.archive_root_copy);
-        if !issued {
+        if context.len() != 1 || !deps.path || deps.archive_copy.is_none() {
             return Ok(None);
         }
+        let Some(suffix) = text.strip_prefix(root.as_ref()) else {
+            return Ok(None);
+        };
+        if !suffix.is_empty() && !suffix.starts_with('/') {
+            return Ok(None);
+        }
+        let bundle = self
+            .imports
+            .as_ref()
+            .ok_or(Error::InvalidSourcePath)?
+            .bundle;
+        if let Some(crate::eval::context::ArchiveCopy::Subpath(path)) = &deps.archive_copy
+            && bundle.archive_tree(root).is_none()
+        {
+            self.charge(512 + path.target_len())?;
+            let (tree, relative) = path.target();
+            bundle.register_directory_copy(tree, &relative, root, |bytes| {
+                self.charge(bytes + 32)
+                    .map_err(|_| ErrorKind::QuotaExceeded.into())
+            })?;
+        }
+        let Some((tree, rest)) = bundle.archive_tree(&text) else {
+            return Ok(None);
+        };
         // Text that leaves the tree, such as a parent component, is no
         // path inside it.
         Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))

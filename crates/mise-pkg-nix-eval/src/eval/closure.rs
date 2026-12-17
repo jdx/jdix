@@ -49,8 +49,8 @@ pub(crate) struct Evaluated {
     pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
-pub(crate) fn evaluate(
-    bundle: &Bundle<'_>,
+pub(crate) fn evaluate<'a>(
+    bundle: &'a Bundle<'a>,
     expr: &crate::parse::Expr,
     nodes: &BTreeMap<String, LockedNode<'_>>,
     root: &str,
@@ -124,7 +124,7 @@ impl<'a> Eval<'a> {
                 Rc::from(path),
                 Dependencies {
                     path: true,
-                    archive_root_copy: true,
+                    archive_copy: Some(super::context::ArchiveCopy::Root),
                     ..Default::default()
                 },
             )])

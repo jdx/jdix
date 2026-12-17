@@ -10,8 +10,8 @@ use std::rc::Rc;
 // slots on demand, never copy or UTF-8 decode the rest of an archive. All
 // trees of one evaluation share the file slots and the byte budget.
 pub(super) struct Archives<'a> {
-    sources: Vec<&'a LargeSource<'a>>,
-    trees: Vec<OnceCell<Archive>>,
+    trees: Vec<OnceCell<Archive<'a>>>,
+    copy_index: Cell<usize>,
     slots: Vec<OnceCell<(Rc<str>, Source<String>)>>,
     // Symlinks to one canonical path share a slot. A copied root has
     // a distinct tree ID, even when its source bytes are identical.
@@ -31,8 +31,23 @@ struct LargeImport {
     charged_as_text: Cell<bool>,
 }
 
-struct Archive {
-    source: usize,
+#[derive(Clone)]
+enum Storage<'a> {
+    Input(&'a LargeSource<'a>),
+    Directory(Rc<LargeSource<'a>>),
+}
+
+impl<'a> Storage<'a> {
+    fn source(&self) -> &LargeSource<'a> {
+        match self {
+            Self::Input(input) => input,
+            Self::Directory(copy) => copy,
+        }
+    }
+}
+
+struct Archive<'a> {
+    storage: Storage<'a>,
     root: String,
     copied: Cell<bool>,
     // Cache link traversal too. A directory has no file slot.
@@ -46,42 +61,61 @@ impl<'a> Bundle<'a> {
     }
 
     /// The verified source and logical store path of an archive tree.
-    pub(crate) fn archive(&self, tree: TreeId) -> Option<(&'a LargeSource<'a>, &str)> {
+    pub(crate) fn archive(&self, tree: TreeId) -> Option<(&LargeSource<'a>, &str)> {
         let archives = self.archive.as_ref()?;
         let archive = archives.trees.get(tree.0)?.get()?;
-        Some((archives.sources[archive.source], archive.root.as_str()))
+        Some((archive.storage.source(), archive.root.as_str()))
     }
 
-    /// A complete root copy has a deterministic new store name. Give it
-    /// its own module cache and source positions, backed by the same
-    /// verified bytes. Never register arbitrary strings or partial copies.
+    /// Full root copies share their source and retain independent module caches.
     pub(crate) fn register_root_copy(&self, tree: TreeId, root: &str) -> Result<()> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
-        let trees = &archives.trees;
-        let original = trees
+        let original = archives
+            .trees
             .get(tree.0)
             .and_then(OnceCell::get)
             .ok_or(Error::InvalidSourcePath)?;
         if !original.copied.get() {
-            let index = trees.partition_point(|slot| slot.get().is_some());
-            trees
-                .get(index)
-                .ok_or(Error::Limit)?
-                .set(Archive {
-                    source: original.source,
-                    root: root.into(),
-                    copied: Cell::new(false),
-                    paths: RefCell::default(),
-                })
-                .map_err(|_| Error::Limit)?;
+            archives.mount(original.storage.clone(), root)?;
             original.copied.set(true);
         }
         Ok(())
     }
 
+    /// Interpolating a subdirectory changes its store identity and lexical
+    /// root. Materialize only the index on first access, never its file bodies.
+    pub(crate) fn register_directory_copy(
+        &self,
+        tree: TreeId,
+        path: &str,
+        root: &str,
+        mut charge: impl FnMut(usize) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let (source, _) = self.archive(tree).ok_or(Error::InvalidSourcePath)?;
+        let mut remaining = archives.copy_index.get();
+        let result = source.copied_directory_metered(path, &mut remaining, &mut charge);
+        archives.copy_index.set(remaining);
+        let invalid = |error: std::io::Error| match error.kind() {
+            ErrorKind::QuotaExceeded => Error::Limit,
+            _ => Error::InvalidSourcePath,
+        };
+        let Some(directory) = result.map_err(invalid)? else {
+            return Ok(());
+        };
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if directory
+            .named_path_metered("", name, charge)
+            .map_err(invalid)?
+            != root
+        {
+            return Err(Error::InvalidSourcePath);
+        }
+        archives.mount(Storage::Directory(Rc::new(directory)), root)
+    }
+
     /// Find the archive whose logical store path is `text` or a parent of
-    /// it, and return the remaining relative path. Copied subpaths have
-    /// their own identities and are never resolved here.
+    /// it, and return the remaining relative path.
     pub(crate) fn archive_tree<'t>(&self, text: &'t str) -> Option<(TreeId, &'t str)> {
         let archives = self.archive.as_ref()?;
         archives
@@ -126,7 +160,7 @@ impl<'a> Bundle<'a> {
         for source in sources {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
-                source: trees.len(),
+                storage: Storage::Input(source),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
                 paths: RefCell::default(),
             }));
@@ -144,7 +178,9 @@ impl<'a> Bundle<'a> {
                 remaining_bytes: 0,
                 state,
                 archive: Some(Archives {
-                    sources: sources.to_vec(),
+                    // Bound all on-demand subdirectory indices independently
+                    // from the original source set and the shared work limit.
+                    copy_index: Cell::new(16 << 20),
                     trees,
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
@@ -163,7 +199,21 @@ impl<'a> Bundle<'a> {
     }
 }
 
-impl Archives<'_> {
+impl<'a> Archives<'a> {
+    fn mount(&self, storage: Storage<'a>, root: &str) -> Result<()> {
+        let index = self.trees.partition_point(|slot| slot.get().is_some());
+        self.trees
+            .get(index)
+            .ok_or(Error::Limit)?
+            .set(Archive {
+                storage,
+                root: root.into(),
+                copied: Cell::new(false),
+                paths: RefCell::default(),
+            })
+            .map_err(|_| Error::Limit)
+    }
+
     pub(super) fn get(
         &self,
         tree: TreeId,
@@ -215,13 +265,12 @@ impl Archives<'_> {
                 if self.cached.get() >= self.path_limit {
                     return Err(Error::Limit);
                 }
-                let (name, entry) =
-                    self.sources[archive.source]
-                        .resolve(path)
-                        .map_err(|e| match e.kind() {
-                            ErrorKind::NotFound => Error::MissingSource(path.into()),
-                            _ => Error::InvalidSourcePath,
-                        })?;
+                let (name, entry) = archive.storage.source().resolve(path).map_err(|e| match e
+                    .kind()
+                {
+                    ErrorKind::NotFound => Error::MissingSource(path.into()),
+                    _ => Error::InvalidSourcePath,
+                })?;
                 let index = match entry {
                     Entry::Directory => None,
                     Entry::Regular { contents, .. } => {
@@ -400,4 +449,23 @@ fn file_capacity_does_not_allow_unbounded_directory_lookups() {
         Err(Error::Limit)
     ));
     assert!(files.get(TreeId(0), &names[DIRS], true).is_ok());
+}
+
+#[test]
+fn copied_directories_verify_identity_and_refuse_an_exhausted_shared_index() {
+    use crate::archive::Limits;
+    use mise_pkg_store::source::{nar_from_files, nar_hash};
+
+    let bytes = nar_from_files([("sub/module.nix", b"1".as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&bytes, &nar_hash(&bytes)).unwrap();
+    let path = source.copied_path("sub").unwrap();
+    let (bundle, _) = Bundle::from_archives("1", &[&source], &Limits::verified_closure()).unwrap();
+    let register = |root: &str| bundle.register_directory_copy(TreeId(0), "sub", root, |_| Ok(()));
+    assert_eq!(
+        register(&source.source_path().unwrap()),
+        Err(Error::InvalidSourcePath)
+    );
+    bundle.archive.as_ref().unwrap().copy_index.set(1);
+    assert_eq!(register(&path), Err(Error::Limit));
+    assert!(bundle.archive_tree(&path).is_none());
 }

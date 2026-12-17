@@ -1,3 +1,5 @@
+mod directory;
+
 use super::{Entry, Indexed, Limited, MAX_PATH, VerifiedSource, invalid, io, validate_path};
 use crate::nar;
 use sha2::{Digest, Sha256};
@@ -143,23 +145,31 @@ impl<'a> LargeSource<'a> {
         mut charge: impl FnMut(usize) -> io::Result<()>,
     ) -> io::Result<String> {
         let (resolved, _) = self.resolve_metered(path, follow_final, &mut charge)?;
+        let (digest, _) = self.node_digest(&resolved, charge)?;
+        crate::identity::nar(name, digest, &[]).map_err(|_| invalid("invalid copied source name"))
+    }
+
+    fn node_digest(
+        &self,
+        resolved: &str,
+        mut charge: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<([u8; 32], usize)> {
         // A confined symlink can also resolve to the root. Its index
         // entry has no node bytes, so reuse the verified archive digest.
         if resolved.is_empty() {
-            return crate::identity::nar(name, self.0.digest, &[])
-                .map_err(|_| invalid("invalid source identity"));
+            return Ok((self.0.digest, self.0.nar_size));
         }
         let node = self.0.entries[resolved.as_bytes()].node;
         let len = nar::MAGIC.len() as u64;
         let padding = nar::padding(len);
-        charge(8 + nar::MAGIC.len() + padding.len() + node.len())?;
+        let size = 8 + nar::MAGIC.len() + padding.len() + node.len();
+        charge(size)?;
         let digest = Sha256::new_with_prefix(len.to_le_bytes())
             .chain_update(nar::MAGIC)
             .chain_update(padding)
             .chain_update(node)
             .finalize();
-        crate::identity::nar(name, digest.into(), &[])
-            .map_err(|_| invalid("invalid copied source name"))
+        Ok((digest.into(), size))
     }
 
     /// Uncompressed bytes charged to a caller's aggregate archive budget.
