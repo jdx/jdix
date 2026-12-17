@@ -17,7 +17,9 @@ impl Registry {
     /// layout and trust requirements. The first object is the selected root.
     /// A snapshot cannot slip between installation and root registration.
     /// Concurrent installers may share this store but must reserve separate
-    /// prefixes. Never publish a prefix when this returns an error.
+    /// prefixes. Keep one trust anchor per regular store. Signed narinfos
+    /// are retained for offline [Self::objects] even after all owners retire.
+    /// Never publish a prefix when this returns an error.
     pub fn install<R: Read>(
         &self,
         client: &Client,
@@ -34,7 +36,7 @@ impl Registry {
             .and_then(StoreLock::shared)
             .map_err(local)?;
         store::open_private(&self.store.join(super::DIRECTORY)).map_err(local)?;
-        let objects = client.install(root, &self.store, fetch)?;
+        let objects = self.install_recorded(client, root, fetch)?;
         let lease = self
             .register(&objects[0].object, RootKind::Lease)
             .map_err(local)?;

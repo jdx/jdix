@@ -1,8 +1,8 @@
 //! Track uninterrupted time without a root, including leases that start and
 //! end between observations. Only the exclusive observer consumes touches.
 use super::{
-    Graph, Inventory, Object, Plan, Registry, RootKind, StoreLock, decide, encode, invalid,
-    pending_record, store, sync_directory,
+    Graph, Inventory, Object, Plan, Registry, StoreLock, decide, identity, invalid, pending_record,
+    store, sync_directory,
 };
 use rustix::fs::{Mode, OFlags, open};
 use sha2::{Digest, Sha256};
@@ -48,12 +48,6 @@ pub(super) fn invalidate(registry: &Path, object: &Object) -> io::Result<()> {
 fn marker_name(id: &[u8; 32]) -> String {
     let digest = sha2::digest::Output::<Sha256>::from(*id);
     format!("touch-{digest:x}")
-}
-
-// Bind the age to all signed fields, including references, not just NAR bytes.
-fn identity(object: &Object) -> io::Result<[u8; 32]> {
-    let (_, record) = encode(RootKind::Lease, object)?;
-    Ok(Sha256::digest(record).into())
 }
 
 impl Registry {

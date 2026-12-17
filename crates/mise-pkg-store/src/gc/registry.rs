@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 mod history;
 mod install;
+mod inventory;
 pub use install::LeasedInstall;
 
 const DIRECTORY: &str = ".mise-pkg-roots-v1";
@@ -263,6 +264,12 @@ impl Registry {
         // A concurrent installer can have renamed the tree but not yet
         // flushed the store. Persist its name before the record.
         sync_directory(&activity.0)?;
+        Self::check_owners(&directory, object)?;
+        inventory::check_identity(&directory, object)?;
+        Ok(guard)
+    }
+
+    fn check_owners(directory: &Path, object: &Object) -> io::Result<()> {
         for kind in [RootKind::Receipt, RootKind::Pin] {
             let (name, expected) = encode(kind, object)?;
             match read_record(&directory.join(name)) {
@@ -272,8 +279,7 @@ impl Registry {
                 Err(e) => return Err(e),
             }
         }
-        owner::check_claims(&directory, object)?;
-        Ok(guard)
+        owner::check_claims(directory, object)
     }
 
     fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
@@ -369,7 +375,7 @@ impl Registry {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == history::DIRECTORY {
+            if name == history::DIRECTORY || name == inventory::DIRECTORY {
                 store::open_private(&entry.path())?;
                 continue;
             }
@@ -482,11 +488,21 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
     Ok((name, record))
 }
 
+// Bind local records to all signed fields, including references, not just NAR bytes.
+fn identity(object: &Object) -> io::Result<[u8; 32]> {
+    let (_, record) = encode(RootKind::Lease, object)?;
+    Ok(Sha256::digest(record).into())
+}
+
 fn lease_name(record: &str) -> String {
     format!("lease-{:x}", Sha256::digest(record.as_bytes()))
 }
 
 fn read_record(path: &Path) -> io::Result<(File, String)> {
+    read_private_record(path, MAX_RECORD)
+}
+
+fn read_private_record(path: &Path, limit: u64) -> io::Result<(File, String)> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let file = File::from(open(path, flags, Mode::empty())?);
     let meta = file.metadata()?;
@@ -494,11 +510,14 @@ fn read_record(path: &Path) -> io::Result<(File, String)> {
         || meta.uid() != rustix::process::geteuid().as_raw()
         || meta.nlink() != 1
         || meta.mode() & 0o077 != 0
-        || meta.len() > MAX_RECORD
+        || meta.len() > limit
     {
         return Err(invalid("unsafe root record"));
     }
     let mut text = String::new();
-    (&file).take(MAX_RECORD + 1).read_to_string(&mut text)?;
+    (&file).take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(invalid("oversized registry record"));
+    }
     Ok((file, text))
 }

@@ -181,3 +181,175 @@ fn handoff_protects_the_dependency_closure_until_the_next_owner_exits() {
     drop(next);
     assert!(snapshot().objects.iter().all(|d| d.is_candidate()));
 }
+
+#[test]
+fn offline_objects_survive_last_owner_and_exclude_concurrent_installs() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let client = &root.client;
+    assert!(registry.objects(client).unwrap().is_empty());
+    let guard = registry
+        .install(client, ROOT, |key| {
+            assert_eq!(
+                registry.objects(client).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+        .unwrap();
+    let objects = registry.objects(client).unwrap();
+    assert_eq!(objects.len(), 2);
+    assert_eq!(objects[0], *guard.root());
+    assert_eq!(objects[1], guard.objects()[1].object);
+    let id = registry.record_installation(guard.root()).unwrap();
+    drop(guard);
+    let entries = objects
+        .iter()
+        .map(|object| Entry {
+            object,
+            unreferenced_since: None,
+        })
+        .collect::<Vec<_>>();
+    let scan = |now| registry.observe(&inventory(&entries), now, 10).unwrap();
+    assert!(
+        scan(10)
+            .objects
+            .iter()
+            .all(|d| d.unreferenced_since.is_none())
+    );
+    registry.retire_installation(&objects[0], &id).unwrap();
+    assert_eq!(
+        Registry::open(&store).unwrap().objects(client).unwrap(),
+        objects
+    );
+    assert!(scan(20).objects.iter().all(|d| !d.is_candidate()));
+    assert!(scan(30).objects.iter().all(|d| d.is_candidate()));
+}
+
+#[test]
+fn interrupted_evidence_requires_authenticated_warm_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    let expected = cache.install(&store).unwrap().remove(0).object;
+    let client = &cache.client;
+    assert!(registry.objects(client).is_err());
+    let warm = || {
+        registry.install(client, ROOT, |key| {
+            assert!(key.ends_with(".narinfo"));
+            Ok(cache.fetch(key))
+        })
+    };
+    drop(warm().unwrap());
+    assert_eq!(registry.objects(client).unwrap(), vec![expected]);
+    assert!(registry.objects(&Client::default()).is_err());
+    let proof =
+        store.join(".mise-pkg-roots-v1/narinfo-v1/00000000000000000000000000000000.narinfo");
+    let original = fs::read_to_string(&proof).unwrap();
+    fs::write(&proof, original.replace("Sig: test:", "Sig: bad:")).unwrap();
+    assert!(registry.objects(client).is_err());
+    assert!(warm().is_err());
+    fs::write(&proof, "x".repeat(66 * 1024)).unwrap();
+    assert!(registry.objects(client).is_err());
+    let outside = temp.path().join("private");
+    fs::rename(&proof, &outside).unwrap();
+    fs::write(&outside, &original).unwrap();
+    symlink(&outside, &proof).unwrap();
+    assert!(registry.objects(client).is_err());
+    assert!(warm().is_err());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), original);
+}
+
+#[test]
+fn signed_inventory_and_durable_owners_reject_conflicting_edges_in_both_orders() {
+    for pin_first in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let registry = Registry::initialize(&store).unwrap();
+        let cache = fixture();
+        let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+        let changed = Cache::signed(ROOT, ROOT, &bytes, &bytes);
+        let other = identity(&changed);
+        let install = || registry.install(&cache.client, ROOT, |key| Ok(cache.fetch(key)));
+        if pin_first {
+            cache.install(&store).unwrap();
+            registry.pin(&other).unwrap();
+            assert!(install().is_err());
+            drop(
+                registry
+                    .install(&changed.client, ROOT, |key| Ok(changed.fetch(key)))
+                    .unwrap(),
+            );
+        } else {
+            drop(install().unwrap());
+            assert!(registry.pin(&other).is_err());
+            assert!(registry.record_installation(&other).is_err());
+            assert!(
+                registry
+                    .install(&changed.client, ROOT, |key| Ok(changed.fetch(key)))
+                    .is_err()
+            );
+        }
+        let objects = registry.objects(&cache.client).unwrap();
+        let entries = [Entry {
+            object: &objects[0],
+            unreferenced_since: None,
+        }];
+        assert_eq!(
+            registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate(),
+            !pin_first
+        );
+    }
+}
+
+#[test]
+fn partial_archive_failure_never_looks_like_an_empty_or_complete_inventory() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let mut archives = 0;
+    let install = registry.install(&root.client, ROOT, |key| {
+        if key.starts_with("nar/") {
+            archives += 1;
+            if archives == 2 {
+                return Err(io::Error::other("interrupted"));
+            }
+        }
+        Ok(if key.starts_with('1') {
+            dep.fetch(key)
+        } else {
+            root.fetch(key)
+        })
+    });
+    assert!(install.is_err());
+    assert!(store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
+    assert!(registry.objects(&root.client).is_err());
+    assert!(registry.observe(&inventory(&[]), 1, 0).is_err());
+    let mut downloads = 0;
+    drop(
+        registry
+            .install(&root.client, ROOT, |key| {
+                downloads += usize::from(key.starts_with("nar/"));
+                Ok(if key.starts_with('1') {
+                    dep.fetch(key)
+                } else {
+                    root.fetch(key)
+                })
+            })
+            .unwrap(),
+    );
+    assert_eq!(downloads, 1);
+    assert_eq!(registry.objects(&root.client).unwrap().len(), 2);
+}
