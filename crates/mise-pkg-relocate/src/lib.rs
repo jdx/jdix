@@ -117,7 +117,8 @@ impl Report {
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O files require ad hoc signing on macOS.
-/// Files are limited to 256 MiB.
+/// Inputs are limited to 256 MiB per file. Signed Mach-O images may grow
+/// to 272 MiB. Verification streams the final bytes with the same upper bound.
 /// Unrecognized binaries without store references are copied unchanged.
 ///
 /// [ErrorKind::Unsupported] indicates a relocation limitation. Invalid inputs,
