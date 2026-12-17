@@ -74,8 +74,8 @@ pub struct ClosureReport {
 impl ClosurePlan {
     /// Walk `closure` from the package. Each needed derivation output whose
     /// narinfo the cache has is installed into `store` with
-    /// `client.install`, which checks signatures and NAR hashes, along with
-    /// its runtime closure. Inputs of a derivation whose needed outputs are
+    /// [Client::install_verbatim], which checks signatures and NAR hashes,
+    /// along with its runtime closure. Inputs of a derivation whose needed outputs are
     /// all cached are never looked up. The other derivations, which always
     /// include the package itself, form the build graph. Their sources must
     /// be in the cache too. Builds see `/bin/sh` as the shell of the
@@ -84,8 +84,8 @@ impl ClosurePlan {
     ///
     /// `output` names the package output to relocate later. A built package
     /// has only `out`. `store` and `builds` must be existing, canonical,
-    /// private directories. `fetch` gets cache keys as for
-    /// [Client::install]. It must return [io::ErrorKind::NotFound] only for
+    /// private directories. Dedicate `store` to verbatim objects. `fetch`
+    /// gets cache keys as for [Client::install]. It must return [io::ErrorKind::NotFound] only for
     /// a key the cache definitely does not have, such as an HTTP 404. A
     /// missing narinfo for a needed output means "build it". Any other
     /// failure, a missing reference of a cached object, or a failed
@@ -526,7 +526,7 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         let transport = &mut self.transport;
         let installed = self
             .client
-            .install(path, self.store, |key| transport.get(key))?;
+            .install_verbatim(path, self.store, |key| transport.get(key))?;
         for entry in installed {
             let object = LocalObject {
                 store_path: entry.object.store_path.clone(),

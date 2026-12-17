@@ -25,6 +25,8 @@
 //! transport, and [FetchedSources::closure] evaluates a package from them
 //! offline into the complete derivation closure that [BuildGraph] schedules.
 //! [FlakeSources] checks the declarations of smaller input sets.
+//! [ClosurePlan] installs what a binary cache has from such a closure,
+//! builds the rest as a [BuildGraph] and relocates the package.
 //! Only execute trusted code. The caller owns resource limits. Keep input
 //! objects immutable and live for the lifetime of the output.
 //!

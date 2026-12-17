@@ -17,8 +17,8 @@ const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 const RESERVED: [&str; 5] = ["/nix", "/build", "/proc", "/dev", "/etc"];
 
 /// A verified, unrelocated Nix store object in a private directory, such as an
-/// object installed by `mise_pkg_store::Client::install`. Builds mount it
-/// read-only at its original store path.
+/// object installed by `mise_pkg_store::Client::install_verbatim`. Builds
+/// mount it read-only at its original store path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LocalObject {
     /// Original absolute store path, `/nix/store/<hash>-<name>`.
@@ -27,7 +27,8 @@ pub struct LocalObject {
     /// the object's identity in recipe IDs and relocation aliases.
     pub nar_hash: String,
     /// Canonical private path of the object root: a directory, or a regular
-    /// file for a file object (`<store>/<hash>-<name>/file` in mise-pkg-store).
+    /// file for a file object. mise-pkg-store installs both at
+    /// `<store>/<hash>-<name>`.
     pub path: PathBuf,
     /// Complete store paths this object references. A self-reference is allowed.
     pub references: BTreeSet<String>,

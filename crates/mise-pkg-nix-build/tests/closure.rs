@@ -268,7 +268,7 @@ fn closure() -> FlakeClosure {
         json,
     };
     let mut busybox = derivation("busybox", Some(BUSYBOX), json!({}), &[], &[BOOT]);
-    busybox["builder"] = json!(format!("{BOOT}"));
+    busybox["builder"] = json!(BOOT);
     busybox["env"]["builder"] = busybox["builder"].clone();
     let derivations = BTreeMap::from([
         (BUSYBOX_DRV.to_owned(), entry(BUSYBOX, busybox)),

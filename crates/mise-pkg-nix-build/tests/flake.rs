@@ -158,7 +158,7 @@ fn builds_the_parity_package_with_cached_dependencies() {
     );
     // The README comes from the cached fixed-output source tarball.
     let readme = fs::read_to_string(share.join("README")).unwrap();
-    assert!(readme.contains("GNU hello"), "{readme}");
+    assert!(readme.contains("GNU Hello"), "{readme}");
     eprintln!(
         "built {} as recipe {} into {}",
         built.store_path,
