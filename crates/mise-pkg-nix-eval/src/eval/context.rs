@@ -69,6 +69,42 @@ mod operations {
     use std::rc::Rc;
 
     impl<'a> Eval<'a> {
+        // Logical text paths describe dependencies without materializing
+        // files or granting any new read or import capability.
+        pub(in crate::eval) fn text_path(
+            &mut self,
+            name: Id,
+            body: Id,
+            depth: usize,
+        ) -> Result<Head<'a>> {
+            let Head::String(name) = self.force(name, depth)? else {
+                return Err(Error::Type("context-free text object name"));
+            };
+            let value = self.force(body, depth)?;
+            let (text, context) = match &value {
+                Head::String(s) => (s, None),
+                Head::ContextString(s, c) => (s, Some(c.as_ref())),
+                _ => return Err(Error::Type("text object contents")),
+            };
+            self.charge(512 + name.len() + text.len())?;
+            let mut references = Vec::new();
+            if let Some(context) = context {
+                for (path, deps) in context {
+                    self.charge(192 + path.len())?;
+                    if !deps.path || deps.all_outputs || !deps.outputs.is_empty() {
+                        return Err(Error::Unsupported("text object depends on a derivation"));
+                    }
+                    references.push(path.as_ref());
+                }
+            }
+            let path: Rc<str> = mise_pkg_store::identity::text(&name, text.as_bytes(), &references)
+                .map_err(|_| Error::Type("text object name or reference"))?
+                .into();
+            let mut context = Context::new();
+            context.entry(path.clone()).or_default().path = true;
+            Ok(contextual(path, context))
+        }
+
         pub(in crate::eval) fn string_context(
             &mut self,
             op: Primitive,

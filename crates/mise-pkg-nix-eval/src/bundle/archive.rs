@@ -1,4 +1,4 @@
-use super::{Bundle, MAX_FILES, MAX_PATH, Origin, Source};
+use super::{Bundle, MAX_PATH, Origin, Source};
 use crate::{Error, Result, parse};
 use mise_pkg_store::source::{Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -45,7 +45,7 @@ impl<'a> Bundle<'a> {
                 archive: Some(Archive {
                     source,
                     root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
-                    slots: (1..MAX_FILES).map(|_| OnceCell::new()).collect(),
+                    slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),
                     paths: RefCell::default(),
                 }),
@@ -79,7 +79,7 @@ impl<'a> Archive<'a> {
         let index = match paths.get(path) {
             Some(index) => *index,
             None => {
-                if paths.len() >= 2 * MAX_FILES {
+                if paths.len() >= 2 * (self.slots.len() + 1) {
                     return Err(Error::Limit);
                 }
                 let (name, entry) = self.source.resolve(path).map_err(|e| match e.kind() {

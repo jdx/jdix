@@ -137,3 +137,27 @@ fn match_patterns_and_version_inputs_require_context_free_strings() {
         );
     }
 }
+
+#[test]
+fn text_objects_capture_only_plain_source_references() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let run = |term| Nix2_36.evaluate_archive(term, &source);
+    assert_eq!(
+        run(r#"
+        let a = builtins.toFile "tiny" "hi";
+            b = builtins.toFile "other" "ref ${a}";
+        in a == "/nix/store/94cwwa4ldzsi3vbar18zhyqmyja11rvx-tiny"
+           && b == "/nix/store/8vap4svcklyrnpq7811h5pa80bqql2g7-other"
+           && (builtins.getContext b).${builtins.unsafeDiscardStringContext b}.path
+    "#),
+        Ok(Value::Bool(true))
+    );
+    for term in [
+        r#"builtins.toFile "../outside" "test""#,
+        r#"builtins.readFile (builtins.toFile "tiny" "hi")"#,
+        r#"let d=derivation {name="tiny";system="test";builder="/dummy";}; in builtins.toFile "text" d.outPath"#,
+    ] {
+        assert!(run(term).is_err(), "{term}");
+    }
+}

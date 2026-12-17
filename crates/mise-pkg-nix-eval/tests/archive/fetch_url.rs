@@ -34,9 +34,19 @@ fn fetch_url_returns_lazy_derivation_metadata() {
     ] {
         assert_eq!(run(term), Ok(Value::Bool(true)), "{term}");
     }
+    assert_eq!(
+        run("(fetch { inherit url; hash=h; }).outPath"),
+        Ok(Value::String(
+            "/nix/store/cscdw58bfs15rm1yfpqmr4mcilwv6q6q-test.tar".into()
+        ))
+    );
+    assert_eq!(
+        run("(fetch { inherit url; hash=h; }).drvPath"),
+        Ok(Value::String(
+            "/nix/store/4anyvv0qdrl2d2sk7mai4lbyhgrgl6v7-test.tar.drv".into()
+        ))
+    );
     for term in [
-        "(fetch { inherit url; hash=h; }).outPath",
-        "(fetch { inherit url; hash=h; }).drvPath",
         "(fetch { inherit url; impure=true; }).type",
         "(fetch { inherit url; unexpected=true; }).type",
         "(fetch {}).type",

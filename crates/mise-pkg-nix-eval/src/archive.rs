@@ -16,6 +16,7 @@ pub enum ArchiveProfile {
 pub(crate) struct Limits {
     stack_bytes: usize,
     pub(crate) depth: usize,
+    pub(crate) files: usize,
     pub(crate) bytes: usize,
     pub(crate) tokens: usize,
     pub(crate) work: usize,
@@ -24,9 +25,10 @@ pub(crate) struct Limits {
 impl CompatibilityTarget {
     /// Evaluate as in [Self::evaluate_archive] with an explicit resource profile.
     /// [ArchiveProfile::Nixpkgs] reserves a 64 MiB worker stack per call and
-    /// allows depth 512, 4 MiB of aggregate input, 524,288 tokens and 24 times
+    /// allows depth 512, 4 MiB of aggregate input, 524,288 tokens and 48 times
     /// the usual work budget. The expression and each parsed module still have
-    /// a 1 MiB limit. File and lookup counts are unchanged. Bound concurrent
+    /// a 1 MiB limit. Up to 512 files (including the expression) and
+    /// 1,024 lookup paths can be cached. Bound concurrent
     /// calls independently. Package compatibility depends on
     /// the language features used by the package.
     pub fn evaluate_archive_with_profile(
@@ -39,6 +41,7 @@ impl CompatibilityTarget {
             ArchiveProfile::Standard => Limits {
                 stack_bytes: 16 << 20,
                 depth: 192,
+                files: bundle::MAX_FILES,
                 bytes: parse::MAX_SOURCE,
                 tokens: parse::MAX_TOKENS,
                 work: eval::WORK_BUDGET,
@@ -46,9 +49,10 @@ impl CompatibilityTarget {
             ArchiveProfile::Nixpkgs => Limits {
                 stack_bytes: 64 << 20,
                 depth: 512,
+                files: 4 * bundle::MAX_FILES,
                 bytes: 4 * parse::MAX_SOURCE,
                 tokens: 4 * parse::MAX_TOKENS,
-                work: 24 * eval::WORK_BUDGET,
+                work: 48 * eval::WORK_BUDGET,
             },
         };
         // Parse, evaluate and drop the syntax tree on the same stack,

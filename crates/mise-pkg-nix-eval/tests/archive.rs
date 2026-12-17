@@ -144,6 +144,14 @@ fn only_demanded_files_share_the_expression_budget() {
         Ok(Value::List(vec![Value::Int(1); 127]))
     );
     imports.push_str("(import ./f127)");
+    assert_eq!(
+        Nix2_36.evaluate_archive_with_profile(
+            &format!("[ {imports} ]"),
+            &source,
+            mise_pkg_nix_eval::ArchiveProfile::Nixpkgs
+        ),
+        Ok(Value::List(vec![Value::Int(1); 128]))
+    );
     assert_eq!(eval(&format!("[ {imports} ]")), Err(Error::Limit));
 }
 
@@ -338,7 +346,9 @@ fn lexical_names_do_not_use_the_copied_path_hash() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
     let expr = r#"
-      baseNameOf ./lib == "lib"
+      builtins.storeDir == "/nix/store"
+        && ./lib != null && {} != ./lib
+        && baseNameOf ./lib == "lib"
         && baseNameOf { outPath = ./lib; } == "lib"
         && !(builtins.hasContext (baseNameOf ./lib))
         && dirOf ./lib/version == ./lib
