@@ -292,25 +292,30 @@ class Replay(unittest.TestCase):
         state = candidates.decode((self.root / "daily-progress" / "state.json").read_bytes())
         self.assertEqual(state["held"], {darwin: "http_404"})
 
-    def test_daily_scan_does_not_retire_page_before_syncing_output_parent(self):
+    def test_daily_scan_replays_recorded_retry_if_output_ancestry_sync_fails(self):
         sync = daily_scan.sync_directory
-        parent = self.root / "output"
-        parent.mkdir()
+        ancestor = self.root / "new-parent"
+        (ancestor / "output").mkdir(parents=True)
 
         def unavailable(path):
-            if path == parent:
-                raise OSError("output parent sync failed")
+            if path == ancestor:
+                raise OSError("output ancestry sync failed")
             sync(path)
 
-        outcomes = {"new.aarch64-darwin": "http_404", "new.x86_64-linux": "http_404"}
-        with patch.object(daily_scan, "collect", return_value=outcomes):
+        outcomes = {"new.aarch64-darwin": "http_503", "new.x86_64-linux": "http_503"}
+        with patch.object(daily_scan, "collect", return_value=outcomes) as collect_batch:
+            self.assertEqual(self.advance_daily("first-attempt")["retry_jobs"], list(outcomes))
             with patch.object(daily_scan, "sync_directory", side_effect=unavailable):
-                with self.assertRaisesRegex(OSError, "output parent sync failed"):
-                    self.advance_daily("output/interrupted-sync")
+                with self.assertRaisesRegex(OSError, "output ancestry sync failed"):
+                    self.advance_daily("new-parent/output/interrupted-sync")
             state = candidates.decode((self.root / "daily-progress" / "state.json").read_bytes())
             self.assertFalse(state["complete"])
-            self.assertEqual(state["pending"]["jobs"], ["new.aarch64-darwin", "new.x86_64-linux"])
-            self.assertTrue(self.advance_daily("output/finished-sync")["complete"])
+            self.assertEqual(state["pending"]["attempted"], outcomes)
+            result = self.advance_daily("new-parent/output/finished-sync", jobs=1)
+        self.assertEqual(collect_batch.call_count, 2)
+        self.assertEqual(result["attempted"], outcomes)
+        self.assertEqual(result["held"], 2)
+        self.assertTrue(result["complete"])
 
     def test_recreated_capture_gets_its_own_daily_progress(self):
         generation = daily_scan.capture_generation(self.capture)

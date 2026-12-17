@@ -139,24 +139,27 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
                 state["complete"] = True
                 pending = None
     if pending is not None:
-        batch = pending["jobs"][:jobs]
-        with redirect_stdout(sys.stderr):
-            attempted = collect(capture, batch, narinfos, expected_source=source)
-        deferred, retries = [], set(pending["retries"])
-        for job, result in attempted.items():
-            if result.startswith("request_budget_"):
-                deferred.append(job)
+        if "attempted" not in pending:
+            batch = pending["jobs"][:jobs]
+            with redirect_stdout(sys.stderr):
+                pending["attempted"] = collect(capture, batch, narinfos, expected_source=source)
+            document(journal, state)
+        attempted = pending["attempted"]
+        remaining, retries = [], set(pending["retries"])
+        for job in pending["jobs"]:
+            result = attempted.get(job)
+            if result is None or result.startswith("request_budget_"):
+                remaining.append(job)
                 continue
             transient = result.startswith(RETRYABLE) or result in {"http_403", "http_429", "unsuccessful_build"}
             if job not in retries and transient:
-                deferred.append(job)
+                remaining.append(job)
                 retries.add(job)
             elif result != "signed_closure":
                 state["held"][job] = result
-        remaining = deferred + pending["jobs"][len(batch):]
         if remaining:
             state["pending"] = dict(
-                pending, jobs=remaining, retries=[job for job in remaining if job in retries],
+                jobs=remaining, next_cursor=pending["next_cursor"], retries=[job for job in remaining if job in retries],
             )
         else:
             state["after"] = pending["next_cursor"]
@@ -180,7 +183,8 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
                    retry_jobs=state["pending"]["retries"] if state["pending"] else [])
     sync_snapshot(tree, files)
     document(output / "result.json", summary)
-    sync_directory(output.parent.resolve(strict=True))
+    for directory in output.resolve(strict=True).parents:
+        sync_directory(directory)
     document(journal, state)
     return summary
 
