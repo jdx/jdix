@@ -3,6 +3,9 @@
 use mise_pkg_nix_eval::{CompatibilityTarget::Nix2_36, Error, Value};
 use mise_pkg_store::source::LargeSource;
 
+#[path = "archive/derivation.rs"]
+mod derivation;
+
 // Independent SHA-256 SRI for the synthetic tree below.
 const PIN: &str = "sha256-XEk3l2ApwdtTQ5NVBUvnBTwOjgtKS5efhDm6SJ/JVRs=";
 

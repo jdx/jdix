@@ -240,6 +240,9 @@ pub enum CompatibilityTarget {
 
 impl CompatibilityTarget {
     /// Evaluate an expression at the root of a caller-verified archive.
+    /// `derivation` and `builtins.derivation` expose lazy attributes and
+    /// named outputs. This never runs a builder or computes `drvPath` or
+    /// `outPath`. Reading metadata does not validate a build plan.
     /// Only relative path literals grant access to `import` and `builtins.readFile`.
     /// Static absolute path literals can occur in unused expressions. Forcing
     /// one returns [Error::InvalidSourcePath], even for a path inside the archive.

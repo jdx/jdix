@@ -161,6 +161,16 @@ impl<'a> Eval<'a> {
             Primitive::Is(expected) => Ok(Head::Bool(self.kind(arg, depth)? == expected)),
             Primitive::ReadFile => self.read_file(arg, depth),
             Primitive::Import => self.import(arg, depth),
+            #[cfg(feature = "verified-sources")]
+            Primitive::Derivation
+                if self
+                    .imports
+                    .as_ref()
+                    .and_then(|i| i.archive_root())
+                    .is_some() =>
+            {
+                self.derivation_metadata(arg, depth)
+            }
             Primitive::Derivation => Ok(Head::Recipe(arg)),
             Primitive::Map(None) => Ok(Head::Primitive(Primitive::Map(Some(arg)))),
             Primitive::Map(Some(function)) => self.map(function, arg, depth),

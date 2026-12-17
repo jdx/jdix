@@ -165,7 +165,7 @@ impl<'a> Eval<'a> {
                 "listToAttrs" => Primitive::ListToAttrs,
                 "readFile" if self.imports.is_some() => Primitive::ReadFile,
                 "import" if self.imports.is_some() => Primitive::Import,
-                "derivation" if self.planning => Primitive::Derivation,
+                "derivation" if self.derivations => Primitive::Derivation,
                 _ => return Err(Error::Unsupported("built-in")),
             }))),
             Head::Recipe(_) => Err(Error::Unsupported("derivation attribute selection")),
