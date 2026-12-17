@@ -1,6 +1,8 @@
 mod arithmetic;
 mod attributes;
 mod bindings;
+#[cfg(feature = "verified-sources")]
+mod builtin_fields;
 mod builtins;
 mod class;
 #[cfg(feature = "verified-sources")]
@@ -9,6 +11,7 @@ mod context;
 #[cfg(feature = "verified-sources")]
 mod derivation;
 mod equality;
+mod expression;
 #[cfg(feature = "verified-sources")]
 mod fetch_url;
 mod field_name;
@@ -30,9 +33,8 @@ mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
 use crate::parse::validate;
-use crate::parse::{Comparison, Expr, IdentifierOrder, Param};
+use crate::parse::{Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
-use attributes::Access;
 use builtins::Primitive;
 use context::{Context, StringBuffer};
 use field_name::FieldName;
@@ -143,6 +145,8 @@ struct Eval<'a> {
     toml_bytes: usize,
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
+    #[cfg(feature = "verified-sources")]
+    builtin_fields: Option<Rc<Fields<'a>>>,
     derivations: bool,
     target: Option<crate::CompatibilityTarget>,
     imports: Option<Imports<'a>>,
@@ -253,6 +257,8 @@ impl<'a> Eval<'a> {
             toml_bytes: DEFAULT_TOML_BYTES,
             #[cfg(feature = "verified-sources")]
             identities: Default::default(),
+            #[cfg(feature = "verified-sources")]
+            builtin_fields: None,
             derivations,
             target: None,
             imports: None,
@@ -557,187 +563,5 @@ impl<'a> Eval<'a> {
         };
         self.heap[id] = Thunk::Done(result.clone());
         Ok(result)
-    }
-
-    fn condition(&mut self, expr: &'a Expr, env: &Env<'a>, depth: usize) -> Result<bool> {
-        let Head::Bool(value) = self.evaluate(expr, env, depth + 1)? else {
-            return Err(Error::Type("boolean condition"));
-        };
-        Ok(value)
-    }
-
-    fn evaluate(&mut self, expr: &'a Expr, env: &Env<'a>, depth: usize) -> Result<Head<'a>> {
-        if depth >= self.depth_limit {
-            return Err(Error::Limit);
-        }
-        self.charge(128)?;
-        match expr {
-            #[cfg(feature = "verified-sources")]
-            Expr::Compact(part) => {
-                self.charge(part.reparse_cost())?;
-                self.evaluate(part.get()?, env, depth)
-            }
-            Expr::Path(path) => Ok(Head::Path(path.clone())),
-            #[cfg(feature = "verified-sources")]
-            Expr::InterpolatedPath(parts) if self.archive_mode() => {
-                self.interpolated_path(parts, env, depth + 1)
-            }
-            // The same inert path as repeated dirOf above a verified input.
-            // It has no tree identity and cannot grant filesystem access.
-            #[cfg(feature = "verified-sources")]
-            Expr::FilesystemRoot if self.archive_mode() => Ok(Head::ArchiveAncestor("/")),
-            Expr::FilesystemRoot
-            | Expr::BlockedPath
-            | Expr::InterpolatedPath(_)
-            | Expr::FetchUrlPath => Err(Error::InvalidSourcePath),
-            // Nix serves <nix/...> from files built into the evaluator, so
-            // those names would resolve. Every other name fails catchably,
-            // because pure evaluation has no search path.
-            Expr::LookupPath(name) if name == "nix" || name.starts_with("nix/") => {
-                Err(Error::Unsupported("search paths"))
-            }
-            Expr::LookupPath(name) => Err(Error::LookupPath(name.clone())),
-            Expr::CurrentPosition(Some(pos)) => self.position_value(pos),
-            Expr::CurrentPosition(None) => Ok(Head::Null),
-            Expr::Int(n) => Ok(Head::Int(*n)),
-            Expr::String(s) => {
-                self.charge(s.len())?;
-                Ok(Head::String(s.as_str().into()))
-            }
-            Expr::Var(name, slot) => match self.variable(name, env, slot)? {
-                Some(id) => self.force(id, depth),
-                None => self.resolve_with(name, env, depth),
-            },
-            Expr::With(source, body) => {
-                let scope = Rc::new(Scope {
-                    parent: Some(env.clone()),
-                    with_source: Some(self.push(Thunk::Pending(source, env.clone()))),
-                    ..Scope::default()
-                });
-                self.evaluate(body, &scope, depth + 1)
-            }
-            Expr::Compare {
-                left,
-                right,
-                comparison,
-            } => {
-                let lhs = self.evaluate(left, env, depth + 1)?;
-                let rhs = self.evaluate(right, env, depth + 1)?;
-                let result = match comparison {
-                    Comparison::Equal | Comparison::NotEqual => self.equal(lhs, rhs, depth)?,
-                    Comparison::Less | Comparison::NotLess => self.less(lhs, rhs, depth)?,
-                };
-                Ok(Head::Bool(
-                    result != matches!(comparison, Comparison::NotEqual | Comparison::NotLess),
-                ))
-            }
-            Expr::Let(fields, body) => {
-                let bindings = self.bind(fields, env, true, depth)?;
-                self.evaluate(body, &env.extend(bindings), depth + 1)
-            }
-            Expr::Set { recursive, fields } => {
-                Ok(Head::Set(self.bind(fields, env, *recursive, depth)?))
-            }
-            Expr::HasAttr(set, paths) => {
-                let mut head = self.evaluate(set, env, depth + 1)?;
-                for path in paths {
-                    head = self.access(head, path, Access::Presence, env, depth)?;
-                }
-                Ok(head)
-            }
-            Expr::Update(terms) => self.update(terms, env, depth),
-            Expr::Select {
-                set,
-                path,
-                fallback,
-            } => {
-                let head = self.evaluate(set, env, depth + 1)?;
-                let mode = fallback
-                    .as_deref()
-                    .map_or(Access::Required, Access::Fallback);
-                self.access(head, path, mode, env, depth)
-            }
-            Expr::Lambda(param, body) => Ok(Head::Closure(param, body, env.clone())),
-            Expr::Call(func, args) => {
-                let mut head = self.evaluate(func, env, depth + 1)?;
-                for arg in args {
-                    let id = self.push(Thunk::Pending(arg, env.clone()));
-                    head = self.apply(head, id, depth)?;
-                }
-                Ok(head)
-            }
-            Expr::List(items) => {
-                self.charge(128 * items.len())?;
-                let ids = items
-                    .iter()
-                    .map(|e| self.push(Thunk::Pending(e, env.clone())))
-                    .collect();
-                Ok(Head::List(Rc::new(ids)))
-            }
-            Expr::Concat(terms) => self.concat(terms, env, depth),
-            Expr::Interpolate(parts) => {
-                let mut output = StringBuffer::default();
-                for part in parts {
-                    match self.evaluate(part, env, depth + 1)? {
-                        value @ (Head::String(_) | Head::ContextString(..)) => {
-                            self.append_string(&mut output, value)?;
-                        }
-                        Head::FlakeSelf(_) => {
-                            return Err(Error::Unsupported("flake self interpolation"));
-                        }
-                        #[cfg(feature = "verified-sources")]
-                        value @ (Head::Set(_) | Head::Path(_)) if self.archive_mode() => {
-                            self.stringify(
-                                value,
-                                &mut output,
-                                &mut Vec::new(),
-                                depth + 1,
-                                builtins::Coercion::StringOnly,
-                            )?;
-                        }
-                        Head::Path(_) => return Err(Error::Unsupported("path interpolation")),
-                        Head::Set(_) | Head::Recipe(_) => {
-                            return Err(Error::Unsupported("attribute set string coercion"));
-                        }
-                        _ => return Err(Error::Type("string in interpolation")),
-                    }
-                }
-                Ok(output.finish())
-            }
-            Expr::Arithmetic(first, rest) => {
-                let mut value = self.evaluate(first, env, depth + 1)?;
-                for (op, term) in rest {
-                    let right = self.evaluate(term, env, depth + 1)?;
-                    value = self.arithmetic(value, op, right, depth)?;
-                }
-                Ok(value)
-            }
-            Expr::Not(value) => Ok(Head::Bool(!self.condition(value, env, depth)?)),
-            Expr::And(terms) | Expr::Or(terms) | Expr::Imply(terms) => {
-                // In a right-associated implication any false premise makes
-                // the whole chain true. Only all-true premises need the tail.
-                let (last, prefix) = terms.split_last().expect("infix expressions have operands");
-                for term in prefix {
-                    let value = self.condition(term, env, depth)?;
-                    match expr {
-                        Expr::And(_) if !value => return Ok(Head::Bool(false)),
-                        Expr::Or(_) if value => return Ok(Head::Bool(true)),
-                        Expr::Imply(_) if !value => return Ok(Head::Bool(true)),
-                        _ => {}
-                    }
-                }
-                Ok(Head::Bool(self.condition(last, env, depth)?))
-            }
-            Expr::Assert(test, body) => {
-                if !self.condition(test, env, depth)? {
-                    return Err(Error::AssertionFailed);
-                }
-                self.evaluate(body, env, depth + 1)
-            }
-            Expr::If(test, yes, no) => {
-                let test = self.condition(test, env, depth)?;
-                self.evaluate(if test { yes } else { no }, env, depth + 1)
-            }
-        }
     }
 }

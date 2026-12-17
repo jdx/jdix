@@ -173,3 +173,26 @@ fn repeated_delimiters_require_distinct_literals_and_bounded_matches() {
         Err(Error::Limit)
     );
 }
+
+#[test]
+fn space_padded_literals_consume_and_capture_only_adjacent_spaces() {
+    // Cross-checked against Nix 2.36.0.
+    for expr in [
+        r#"builtins.split " *, *" " a, b ,c " == [" a" [] "b" [] "c "]"#,
+        r#"builtins.split "( *\\|\\| *)" " a  ||   b" == [" a" ["  ||   "] "b"]"#,
+        r#"builtins.split "( *\\|\\| *)" " ||   ||  z " == ["" [" ||   "] "" ["||  "] "z "]"#,
+        r#"builtins.split "( *\\|\\| *)" " x\t||\ty " == [" x\t" ["||"] "\ty "]"#,
+        r#"builtins.split " *, *" "   " == ["   "]"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    for pattern in [" * *", " *a* *", " * x *", " *x  *"] {
+        assert!(
+            matches!(
+                evaluate(&format!(r#"builtins.split "{pattern}" (throw "unused")"#)),
+                Err(Error::Unsupported(_))
+            ),
+            "{pattern}"
+        );
+    }
+}

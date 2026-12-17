@@ -4,6 +4,8 @@
 
 #[path = "closure/develop.rs"]
 mod develop;
+#[path = "closure/program.rs"]
+mod program;
 #[path = "closure/replay.rs"]
 mod replay;
 

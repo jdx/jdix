@@ -1,0 +1,271 @@
+//! Run a package at its original store paths inside a Linux sandbox.
+
+use super::{STORE, Transport};
+use crate::{BuildError, SandboxError, check_sandbox, derivation::store::store_name, sandbox};
+use mise_pkg_store::{CacheSource, Client, Installed};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitStatus;
+
+/// A selected executable and its authenticated, verbatim runtime closure.
+pub struct CachedProgram {
+    executable: PathBuf,
+    objects: Vec<Installed>,
+}
+
+/// Original narinfos for an offline [CachedProgram] replay. Keep private and
+/// bound serialized input before decoding. This records unsigned transport
+/// fields and cache positions as well as signed metadata. Supply the same
+/// ordered trusted clients and selected root independently during replay.
+#[derive(Deserialize, Serialize)]
+pub struct CachedProgramReceipt {
+    root: String,
+    narinfos: BTreeMap<String, Narinfo>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Narinfo {
+    cache: usize,
+    text: String,
+}
+
+impl CachedProgram {
+    /// Authenticate and stage a complete runtime closure at its original
+    /// store paths. `executable` is relative to the selected store object.
+    /// Pass `None` when the object itself is the executable file.
+    /// Executable links must resolve within the authenticated closure.
+    /// The transport receives the position of the independently trusted
+    /// client and the relative key. Only a definite root miss on every
+    /// cache returns `Ok(None)`.
+    ///
+    /// Use a dedicated private verbatim store with trusted, stable ancestors.
+    /// Keep the objects immutable and alive until the program exits. The
+    /// caller authenticates the selected root and executable. Staging runs
+    /// no package code.
+    pub fn stage_recorded<R: Read>(
+        root: &str,
+        executable: Option<&Path>,
+        store: &Path,
+        clients: &[&Client],
+        fetch: impl FnMut(usize, &str) -> io::Result<R>,
+    ) -> Result<Option<(Self, CachedProgramReceipt)>, BuildError> {
+        let executable = executable_path(root, executable)?;
+        let fetch = RefCell::new(fetch);
+        let mut transports: Vec<_> = clients
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let fetch = &fetch;
+                Transport::new(move |key: &str| fetch.borrow_mut()(index, key))
+            })
+            .collect();
+        let mut getters: Vec<_> = transports
+            .iter_mut()
+            .map(|transport| move |key: &str| transport.get(key))
+            .collect();
+        let mut caches: Vec<_> = clients
+            .iter()
+            .zip(&mut getters)
+            .map(|(client, get)| CacheSource::new(client, get))
+            .collect();
+        let Some(objects) = Client::install_verbatim_from_caches(root, store, &mut caches)? else {
+            return Ok(None);
+        };
+        let program = Self::verified(executable, objects)?;
+        let mut narinfos = BTreeMap::new();
+        for (cache, transport) in transports.into_iter().enumerate() {
+            for (key, bytes) in transport.narinfos {
+                if let Some(bytes) = bytes {
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        BuildError::Invalid(format!("missing verified metadata for {key}"))
+                    })?;
+                    narinfos.insert(key, Narinfo { cache, text });
+                }
+            }
+        }
+        let receipt = CachedProgramReceipt {
+            root: root.to_owned(),
+            narinfos,
+        };
+        Ok(Some((program, receipt)))
+    }
+
+    /// Directly execute the selected program with inherited stdin, stdout
+    /// and stderr in a fresh sandbox. The signed closure is read-only, the
+    /// working directory is private, and network and host environment
+    /// access are disabled. Arguments exclude the executable.
+    ///
+    /// Only run trusted code. The caller owns the safety of its streams
+    /// and sets CPU, memory and runtime limits as needed. The returned status
+    /// describes the Bubblewrap invocation, including sandbox setup errors.
+    /// Launch requires the Linux close_range syscall with CLOSE_RANGE_CLOEXEC
+    /// support, available since Linux 5.11.
+    pub fn status_trusted(&self, args: &[impl AsRef<OsStr>]) -> Result<ExitStatus, BuildError> {
+        check_sandbox()?;
+        sandbox::program_command(&self.executable, &self.objects)?
+            .args(args)
+            .status()
+            .map_err(|err| SandboxError::Launch(err).into())
+    }
+
+    fn verified(executable: PathBuf, objects: Vec<Installed>) -> Result<Self, BuildError> {
+        check_executable(&executable, &objects)?;
+        Ok(Self {
+            executable,
+            objects,
+        })
+    }
+}
+
+impl CachedProgramReceipt {
+    /// Reauthenticate the original cache metadata and verify the installed
+    /// closure for offline execution. A missing or damaged object fails
+    /// before execution. Use the private store required by
+    /// [CachedProgram::stage_recorded].
+    pub fn replay(
+        &self,
+        root: &str,
+        executable: Option<&Path>,
+        store: &Path,
+        clients: &[&Client],
+    ) -> Result<CachedProgram, BuildError> {
+        if root != self.root {
+            return Err(BuildError::Invalid(
+                "receipt does not match the selected store path".into(),
+            ));
+        }
+        let executable = executable_path(root, executable)?;
+        let mut getters: Vec<_> = clients
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                move |key: &str| {
+                    if !key.ends_with(".narinfo") {
+                        return Err(io::Error::other(format!(
+                            "missing offline object for {key}"
+                        )));
+                    }
+                    match self.narinfos.get(key) {
+                        Some(info) if info.cache == index => Ok(info.text.as_bytes()),
+                        Some(info) if info.cache < clients.len() => {
+                            Err(io::ErrorKind::NotFound.into())
+                        }
+                        _ => Err(io::Error::other(format!(
+                            "missing offline metadata for {key}"
+                        ))),
+                    }
+                }
+            })
+            .collect();
+        let mut caches: Vec<_> = clients
+            .iter()
+            .zip(&mut getters)
+            .map(|(client, fetch)| CacheSource::new(client, fetch))
+            .collect();
+        let objects = Client::install_verbatim_from_caches(root, store, &mut caches)?
+            .ok_or_else(|| BuildError::Invalid("missing offline root".into()))?;
+        CachedProgram::verified(executable, objects)
+    }
+}
+
+fn executable_path(root: &str, executable: Option<&Path>) -> Result<PathBuf, BuildError> {
+    store_name(root)?;
+    let root = Path::new(root);
+    let Some(executable) = executable else {
+        return Ok(root.to_owned());
+    };
+    if executable.as_os_str().is_empty()
+        || ends_with_directory_component(executable)
+        || !executable
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(BuildError::Invalid(
+            "expected an executable path relative to the selected object".into(),
+        ));
+    }
+    Ok(root.join(executable))
+}
+
+// Path::components drops a trailing slash or dot. The kernel requires
+// a directory when either follows the last named component.
+fn ends_with_directory_component(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    bytes.ends_with(b"/") || bytes.ends_with(b"/.")
+}
+
+// Follow each symlink as it would resolve in the sandbox. A host
+// canonicalize would let absolute links reach the ambient filesystem.
+fn check_executable(path: &Path, objects: &[Installed]) -> Result<(), BuildError> {
+    let store = Path::new(STORE);
+    let outside = || BuildError::Invalid("executable leaves the verified store objects".into());
+    let mut candidate = path.to_owned();
+    let mut requires_directory = false;
+    'links: for _ in 0..=40 {
+        let mut current = store.to_owned();
+        let mut components = candidate
+            .strip_prefix(store)
+            .map_err(|_| outside())?
+            .components();
+        while let Some(part) = components.next() {
+            match part {
+                Component::Normal(name) => current.push(name),
+                Component::CurDir => continue,
+                Component::ParentDir if current != store => {
+                    current.pop();
+                    continue;
+                }
+                _ => return Err(outside()),
+            }
+            let (object, suffix) = objects
+                .iter()
+                .find_map(|entry| {
+                    current
+                        .strip_prefix(&entry.object.store_path)
+                        .ok()
+                        .map(|suffix| (entry, suffix))
+                })
+                .ok_or_else(outside)?;
+            let mut materialized = object.path.clone();
+            if !suffix.as_os_str().is_empty() {
+                materialized.push(suffix);
+            }
+            let meta = materialized.symlink_metadata()?;
+            if meta.is_symlink() {
+                let target = materialized.read_link()?;
+                let remainder = components.as_path();
+                if remainder.as_os_str().is_empty() {
+                    requires_directory |= ends_with_directory_component(&target);
+                }
+                current.pop();
+                current.push(target);
+                if !remainder.as_os_str().is_empty() {
+                    current.push(remainder);
+                }
+                candidate = current;
+                continue 'links;
+            }
+            if meta.is_dir() {
+                continue;
+            }
+            if !requires_directory
+                && components.as_path().as_os_str().is_empty()
+                && meta.is_file()
+                && meta.permissions().mode() & 0o100 != 0
+            {
+                return Ok(());
+            }
+            break;
+        }
+        return Err(BuildError::Invalid(
+            "expected an executable store file".into(),
+        ));
+    }
+    Err(BuildError::Invalid("too many executable symlinks".into()))
+}

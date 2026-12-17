@@ -58,6 +58,10 @@ impl<'a> Eval<'a> {
             self.charge(1 + key.len())?;
             return Ok(self.lookup(fields, key)?.is_some());
         }
+        #[cfg(feature = "verified-sources")]
+        if matches!(set, Head::Builtins) && self.identities.records.is_some() {
+            return self.builtin_exists(key);
+        }
         Ok(self.try_select(set, key, depth)?.is_some())
     }
 
@@ -95,6 +99,14 @@ impl<'a> Eval<'a> {
                 .map(|id| self.force(id, depth))
                 .transpose(),
             Head::Builtins => Ok(Some(Head::Primitive(match name {
+                #[cfg(feature = "verified-sources")]
+                "builtins" if self.identities.records.is_some() => return Ok(Some(Head::Builtins)),
+                #[cfg(feature = "verified-sources")]
+                "null" if self.identities.records.is_some() => return Ok(Some(Head::Null)),
+                #[cfg(feature = "verified-sources")]
+                "true" | "false" if self.identities.records.is_some() => {
+                    return Ok(Some(Head::Bool(name == "true")));
+                }
                 // Only the explicit pure target defines these queries.
                 // Other unsupported names must not trigger a fallback.
                 "currentSystem" | "currentTime"
@@ -117,6 +129,8 @@ impl<'a> Eval<'a> {
                 "seq" => Primitive::Seq(None),
                 "deepSeq" => Primitive::DeepSeq(None),
                 "abort" => Primitive::Abort,
+                #[cfg(feature = "verified-sources")]
+                "throw" if self.identities.records.is_some() => Primitive::Throw,
                 "typeOf" => Primitive::TypeOf,
                 "isAttrs" => Primitive::Is(Kind::Set),
                 "isBool" => Primitive::Is(Kind::Bool),
@@ -209,6 +223,10 @@ impl<'a> Eval<'a> {
                 "fetchurl" => Primitive::SourceFetcher("fetchurl"),
                 _ => match super::GLOBAL_FETCHERS.into_iter().find(|&key| key == name) {
                     Some(key) => Primitive::SourceFetcher(key),
+                    #[cfg(feature = "verified-sources")]
+                    None if self.identities.records.is_some() && !self.builtin_exists(name)? => {
+                        return Ok(None);
+                    }
                     None => return Err(Error::UnsupportedBuiltin(name.into())),
                 },
             }))),

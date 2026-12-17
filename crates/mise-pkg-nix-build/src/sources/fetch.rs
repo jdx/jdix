@@ -350,26 +350,26 @@ impl FetchedSources {
         system: &str,
         installable: Installable<'_>,
     ) -> Result<ResolvedInstallable, BuildError> {
-        self.resolve_installable_at(root_nar, root_nar_hash, "", system, installable, None)
+        let root = LargeSource::verify(root_nar, root_nar_hash)
+            .map_err(|err| BuildError::Invalid(format!("root source: {err}")))?;
+        self.resolve_installable_at(&root, "", system, installable, None)
     }
 
     pub(crate) fn resolve_installable_at(
         &self,
-        root_nar: &[u8],
-        root_nar_hash: &str,
+        root: &LargeSource<'_>,
         root_dir: &str,
         system: &str,
         installable: Installable<'_>,
         git: Option<&LocalGitRevision>,
     ) -> Result<ResolvedInstallable, BuildError> {
-        let invalid = |what: &str, err: io::Error| BuildError::Invalid(format!("{what}: {err}"));
-        let root = LargeSource::verify(root_nar, root_nar_hash)
-            .map_err(|err| invalid("root source", err))?;
         let mut sources = BTreeMap::new();
         let mut verified = Vec::with_capacity(self.nars.len());
         for (nar, nar_hash) in &self.nars {
-            verified
-                .push(LargeSource::verify(nar, nar_hash).map_err(|err| invalid("source", err))?);
+            verified.push(
+                LargeSource::verify(nar, nar_hash)
+                    .map_err(|err| BuildError::Invalid(format!("source: {err}")))?,
+            );
         }
         for (label, &index) in &self.labels {
             sources.insert(label.clone(), &verified[index]);
@@ -382,7 +382,7 @@ impl FetchedSources {
         };
         verified::resolve_installable_at_with_git(
             &self.lock,
-            &root,
+            root,
             root_dir,
             &sources,
             system,

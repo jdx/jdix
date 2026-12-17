@@ -10,6 +10,8 @@ impl<'a> Eval<'a> {
     fn ordinary_fields(&mut self, arg: Id, depth: usize) -> Result<Rc<Fields<'a>>> {
         match self.force(arg, depth)? {
             Head::Set(fields) => Ok(fields),
+            #[cfg(feature = "verified-sources")]
+            Head::Builtins if self.identities.records.is_some() => self.builtin_fields(),
             Head::FlakeSelf(_) => Err(Error::Unsupported("enumerating flake self")),
             Head::Recipe(_) | Head::Builtins => {
                 Err(Error::Unsupported("enumerating derivations or builtins"))

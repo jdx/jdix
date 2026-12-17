@@ -14,6 +14,11 @@ const MAX_LINK_BYTES: usize = 8 << 20;
 /// [`VerifiedSource`] size and exact-path restrictions.
 pub struct LargeSource<'a>(VerifiedSource<'a>);
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod snapshot;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use snapshot::DirectorySnapshot;
+
 impl<'a> LargeSource<'a> {
     /// Maximum uncompressed NAR size. Bound the transfer before buffering it.
     pub const MAX_NAR: usize = 256 << 20;

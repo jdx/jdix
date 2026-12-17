@@ -9,6 +9,13 @@ fn plan(source: &str) -> Result<PackagePlan, Error> {
 }
 
 #[test]
+fn recursive_root_bindings_are_visible_in_outputs() {
+    let source = SOURCE.replace("args = flags", "args = [ description ] ++ flags");
+    let plan = plan(&format!("rec {source}")).unwrap();
+    assert_eq!(plan.args[0], "Offline package plan");
+}
+
+#[test]
 fn extract_one_package_without_running_a_builder() {
     assert_eq!(
         plan(SOURCE),
