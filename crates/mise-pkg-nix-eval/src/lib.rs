@@ -50,8 +50,9 @@
 //! `builtins.match` and `__match` match a whole string using ASCII literal
 //! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
 //! (ranges, negation and POSIX named classes) and greedy `*`, `+`, `?`
-//! on individual atoms. An optional final `$` and captures containing
-//! nonempty, unescaped literal alternatives such as `(tar|gz)` are supported.
+//! on individual atoms. Optional leading `^` and trailing `$` anchors and
+//! captures containing nonempty, unescaped literal alternatives such as
+//! `(tar|gz)` are supported.
 //! A final capture without alternatives that requires at least one byte
 //! may repeat with `*` or `+`. It returns its last match or null for zero
 //! iterations. Nested captures are unsupported. Patterns are limited to 1024 bytes.

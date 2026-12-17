@@ -55,7 +55,9 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         r"[\\d]",
         "a{2}",
         "a**",
-        "^a$",
+        "a^b",
+        "^^a",
+        "(^a)",
         "((a))",
         "(ab)+c",
         "(a?)*",
@@ -220,6 +222,32 @@ fn repeated_capture_reuses_the_bounded_match_table() {
     let pattern = format!("({}a)+", "a?".repeat(30));
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn leading_anchors_preserve_whole_matches_and_capture_offsets() {
+    // Nix 2.36.0, including the swap file check in nixpkgs cleanSource.
+    for source in [
+        r#"builtins.match "^\\.sw[a-z]$" ".swp" == []"#,
+        r#"builtins.match "^\\.sw[a-z]$" "x.swp" == null"#,
+        r#"builtins.match "^\\.sw[a-z]$" ".swp~" == null"#,
+        r#"builtins.match "^a" "ab" == null"#,
+        r#"builtins.match "^a$" "a" == []"#,
+        r#"__match "^$" "" == []"#,
+        r#"builtins.match "^" "x" == null"#,
+        r#"builtins.match "^\\^$" "^" == []"#,
+        r#"builtins.match "^([^^]+)$" "abc" == ["abc"]"#,
+        r#"builtins.match "^(tar|zip)\\.(.*)$" "zip.gz" == ["zip" "gz"]"#,
+        r#"builtins.match "^([ab])+$" "aba" == ["a"]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+
+    let pattern = format!("^{}", "a".repeat(1024));
+    assert_eq!(
+        evaluate(&format!(r#"builtins.match "{pattern}" """#)),
         Err(Error::Limit)
     );
 }
