@@ -102,6 +102,20 @@ class PlanJobs(unittest.TestCase):
         single_shard = self.plan(self.manifest(initial), shard=bucket)
         self.assertEqual(single_shard["jobs"], [job for job in whole if job.startswith("bat.")])
 
+    def test_cursor_cannot_change_sweep_scope(self):
+        manifest = self.manifest([row("bat"), row("bat", MAC), row("cat")])
+        shard = bucket_for("bat")
+        first = self.plan(manifest, shard=shard, limit=1)
+        tail = self.plan(manifest, shard=shard, after=first["next_cursor"])
+        self.assertEqual(tail["jobs"], [f"bat.{LINUX}"])
+        self.assertIsNone(tail["next_cursor"])
+        for scope in (None, bucket_for("cat")):
+            with self.assertRaisesRegex(ValueError, "different shard scope"):
+                self.plan(manifest, shard=scope, after=first["next_cursor"])
+        whole = self.plan(manifest, limit=1)
+        with self.assertRaisesRegex(ValueError, "different shard scope"):
+            self.plan(manifest, shard=shard, after=whole["next_cursor"])
+
     def test_rejects_a_moved_baseline_or_modified_shard(self):
         with self.assertRaisesRegex(ValueError, "for these approved rows"):
             self.plan(self.manifest([row("new")], inputs=dict(approved_sha256="a" * 64)))

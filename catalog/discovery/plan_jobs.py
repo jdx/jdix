@@ -25,12 +25,14 @@ def bucket_for(attr):
     return digest(attr.encode())[:2]
 
 
-def cursor(value, context):
-    source, _, position = value.partition(":")
+def cursor(value, context, shard):
+    source, scope, position = value.split(":")
     require(source == context, "job cursor belongs to a different release or approval baseline")
+    require(scope == (shard or "all"), "job cursor belongs to a different shard scope")
     bucket, attr, system = position.split("/")
     require(
-        TOKEN.fullmatch(attr) and "." not in attr and bucket == bucket_for(attr) and system in SYSTEMS,
+        TOKEN.fullmatch(attr) and "." not in attr and bucket == bucket_for(attr)
+        and (shard is None or bucket == shard) and system in SYSTEMS,
         "invalid job cursor",
     )
     return bucket, attr, system
@@ -92,12 +94,11 @@ def plan(tree, manifest_sha256, approvals, approved_sha256, *, shard=None, after
         "invalid candidate release identity",
     )
     context = f"{revision}/{source['evaluation']}/{approved_sha256}"
-    position = cursor(after, context) if after is not None else None
-    require(not position or shard is None or position[0] == shard, "job cursor belongs to a different shard")
+    position = cursor(after, context, shard) if after is not None else None
     approved, occupied = approved_rows(approvals, approved_sha256)
     page = list(islice(pending(tree, manifest["files"], approved, occupied, position, shard), limit + 1))
     batch = page[:limit]
-    next_cursor = f"{context}:{'/'.join(batch[-1])}" if len(page) > limit else None
+    next_cursor = f"{context}:{shard or 'all'}:{'/'.join(batch[-1])}" if len(page) > limit else None
     return dict(
         approved=False, source=source, candidate_manifest_sha256=manifest_sha256,
         baseline_sha256=approved_sha256, jobs=[f"{attr}.{system}" for _, attr, system in batch],

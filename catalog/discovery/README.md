@@ -124,12 +124,15 @@ python3 -B -m catalog.discovery.plan_jobs "$candidates" "$manifest_digest" \
 
 Pass the entries from `jobs` to `collect batch` as `--job` arguments
 against the same release capture. Resume unfinished jobs in the batch.
-Pass `next_cursor` as `--after` to continue the sweep, or use `--shard`
-with a two-digit hexadecimal bucket to plan within that shard. The
-cursor stays tied to one release evaluation and approval baseline even
-after replaying fresh observations. If rebuilding a capture without its old
-observations, restart the sweep without `--after`. A null cursor marks the
-end of the sweep.
+Pass `next_cursor` as `--after` to continue the sweep. For a sweep started
+with `--shard`, supply the same two-digit hexadecimal bucket on resume.
+The cursor stays tied to its sweep scope, release evaluation and approval
+baseline even after replaying fresh observations. A null cursor completes
+the selected shard or the whole release, according to the sweep scope.
+
+If rebuilding a capture without its old observations, replay the replacement
+capture into a fresh candidate directory first. Use that directory and its
+new manifest digest to restart the sweep without `--after`.
 
 ## Compare pinned releases for updates
 
