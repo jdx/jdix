@@ -83,8 +83,11 @@ pub fn plan_locked_package_bundle(
 ///
 /// Paths remain inside their defining tree, including the selected subdirectory
 /// of a pinned input. All sources share parsing, import and evaluation limits.
-/// Source metadata, source-only inputs, overrides and implicit dependencies
-/// are unsupported. The package restrictions of [plan_locked_package] apply.
+/// For `flake = false`, use `import (data + "/module.nix")` or
+/// `builtins.readFile (data.outPath + "/version")`. Only one canonical suffix
+/// is supported. The opaque path cannot be used as plain text or in a plan.
+/// Other source metadata and implicit dependencies are unsupported.
+/// The package restrictions of [plan_locked_package] apply.
 ///
 /// The caller must authenticate the root, lock and every input, including
 /// unused files. Matching descriptors do not prove the contents of the supplied

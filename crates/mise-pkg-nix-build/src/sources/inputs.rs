@@ -1,6 +1,6 @@
 use super::{BoundSource, FlakeSources};
 use crate::{BuildError, LockedFlakeBundle};
-use BuildError::{Invalid, Unsupported};
+use BuildError::Invalid;
 use mise_pkg_nix_eval::{FlakeInput, locked_inputs};
 use mise_pkg_store::source::Entry;
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ impl FlakeSources<'_> {
     ///
     /// The root and selected input directories together must fit 128 files and
     /// 1 MiB of UTF-8 text, with canonical paths up to 512 bytes. Source-only
-    /// inputs and symlinks in the selected directories are unsupported.
+    /// inputs share these limits and skip flake parsing. Symlinks are unsupported.
     /// This does not evaluate outputs, follow imports or authorize a build.
     pub fn check_declarations(
         &self,
@@ -60,9 +60,6 @@ impl FlakeSources<'_> {
         };
         let mut inputs = BTreeMap::new();
         for (label, source) in &self.sources {
-            if source.flake_nix().is_none() {
-                return Err(Unsupported(format!("non-flake input {label:?}")));
-            }
             let files = budget
                 .collect(source)
                 .map_err(|err| Invalid(format!("source node {label:?}: {err}")))?;

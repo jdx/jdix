@@ -24,7 +24,12 @@ pub(crate) fn graph_package(sources: &Prepared<'_>, system: &str, name: &str) ->
         ids.insert(label, eval.push(Thunk::Busy));
     }
     for (label, node) in &graph.nodes {
-        let entry = eval.module(sources.trees[label], ROOT)?;
+        let tree = sources.trees[label];
+        if !node.flake {
+            eval.heap[ids[label]] = Thunk::Done(Head::Raw(tree));
+            continue;
+        }
+        let entry = eval.module(tree, ROOT)?;
         let mut inputs = Fields::new();
         for (key, target) in &node.inputs {
             eval.charge(128 + key.len())?;

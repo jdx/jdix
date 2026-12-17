@@ -15,8 +15,10 @@ impl<'a> Eval<'a> {
         let rhs = self.force(right, depth)?;
         // Nix uses identity only within a container, and only after both
         // elements have been forced. A shared throw still raises its error.
-        if !matches!(lhs, Head::Path(_) | Head::FlakeSelf(_))
-            && self.identity(left) == self.identity(right)
+        if !matches!(
+            lhs,
+            Head::Path(_) | Head::FlakeSelf(_) | Head::Raw(_) | Head::RawPath(..)
+        ) && self.identity(left) == self.identity(right)
         {
             return Ok(true);
         }
@@ -78,7 +80,10 @@ impl<'a> Eval<'a> {
             (Head::FlakeSelf(_), _) | (_, Head::FlakeSelf(_)) => {
                 Err(Error::Unsupported("flake self comparison"))
             }
-            (Head::Path(_), _) | (_, Head::Path(_)) => Err(Error::Unsupported("path comparison")),
+            (Head::Path(_) | Head::Raw(_) | Head::RawPath(..), _)
+            | (_, Head::Path(_) | Head::Raw(_) | Head::RawPath(..)) => {
+                Err(Error::Unsupported("path comparison"))
+            }
             (Head::Recipe(_), _) | (_, Head::Recipe(_)) => {
                 Err(Error::Unsupported("derivation comparison"))
             }

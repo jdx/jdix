@@ -99,9 +99,13 @@ fn rejects_unrepresentable_members_even_if_an_input_never_imports_them() {
         ),
     ] {
         let nar = archive(&entries);
-        let lock = lock(hash).to_string();
-        let result = bind(&lock, &nar).check_declarations(&root, pin);
-        assert!(matches!(result, Err(BuildError::Invalid(s)) if s.contains(reason)));
+        let mut lock = lock(hash);
+        for flake in [true, false] {
+            lock["nodes"]["child"]["flake"] = json!(flake);
+            let raw = lock.to_string();
+            let result = bind(&raw, &nar).check_declarations(&root, pin);
+            assert!(matches!(result, Err(BuildError::Invalid(s)) if s.contains(reason)));
+        }
     }
 }
 
@@ -133,7 +137,7 @@ fn file_and_text_limits_are_shared_by_the_root_and_selected_trees() {
 }
 
 #[test]
-fn rejects_mismatched_root_declarations_and_non_flake_inputs() {
+fn rejects_mismatched_root_declarations_and_source_only_flags() {
     let nar = archive(&library());
     let mut lock = lock(PIN);
     let raw = lock.to_string();
@@ -142,14 +146,10 @@ fn rejects_mismatched_root_declarations_and_non_flake_inputs() {
     let pin = LockedFlakeBundle::digest(&root).unwrap();
     assert!(bind(&raw, &nar).check_declarations(&root, pin).is_err());
     lock["nodes"]["child"]["flake"] = json!(false);
-    root.insert(
-        "flake.nix".into(),
-        ROOT.replace("inputs.lib.url", "inputs.lib.flake = false; inputs.lib.url"),
-    );
-    let pin = LockedFlakeBundle::digest(&root).unwrap();
     let raw = lock.to_string();
-    let result = bind(&raw, &nar).check_declarations(&root, pin);
-    assert!(matches!(result, Err(BuildError::Unsupported(s)) if s.contains("non-flake")));
+    root.insert("flake.nix".into(), ROOT.into());
+    let pin = LockedFlakeBundle::digest(&root).unwrap();
+    assert!(bind(&raw, &nar).check_declarations(&root, pin).is_err());
 }
 
 #[test]
@@ -270,4 +270,32 @@ fn missing_imports_cannot_reach_the_root_or_the_parent_of_a_selected_directory()
             .unwrap_err();
         assert!(err.to_string().contains(reason), "{err}");
     }
+}
+
+#[test]
+fn raw_imports_and_reads_share_the_verified_selected_directory() {
+    let nar = archive(&library());
+    let mut lock = lock(PIN);
+    lock["nodes"]["child"]["flake"] = json!(false);
+    let raw = lock.to_string();
+    let sources = bind(&raw, &nar);
+    let mut root = package_root();
+    let source = root["flake.nix"]
+        .replace("inputs.lib.url", "inputs.lib.flake = false; inputs.lib.url")
+        .replace(r#"(inputs.alias.read "via")"#,
+            r#"((import (inputs.alias + "/read.nix")) "via") (builtins.readFile (inputs.lib.outPath + "/name.nix"))"#);
+    let check = |root: &Files| {
+        let pin = LockedFlakeBundle::digest(root).unwrap();
+        sources.plan_package(root, pin, "x86_64-linux", "default")
+    };
+    root.insert("flake.nix".into(), source.clone());
+    assert_eq!(
+        check(&root).unwrap().args,
+        ["root", "via-library", r#""library""#]
+    );
+    root.insert(
+        "flake.nix".into(),
+        source.replace("/name.nix\"", "/../name.nix\""),
+    );
+    assert!(check(&root).is_err());
 }

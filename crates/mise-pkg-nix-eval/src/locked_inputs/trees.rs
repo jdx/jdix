@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// The caller must verify the complete NAR against the trusted pin before
 /// selecting `source.dir`. Supply regular UTF-8 files relative to that
-/// directory, including `flake.nix`, without following symlinks. The
+/// directory, including `flake.nix` for flakes, without following symlinks. The
 /// evaluator checks descriptor agreement but cannot authenticate these bytes.
 /// The selected directory is a hard boundary. Even an unused path literal
 /// in a parsed file cannot reference its parent outside this view.
@@ -20,7 +20,8 @@ pub struct FlakeInput<'a> {
 ///
 /// Supply exactly one [FlakeInput] per non-root node, keyed by its lock
 /// label. The root and lock must be independently authenticated. Equal pins
-/// with distinct labels need separate entries. Source-only inputs are unsupported.
+/// with distinct labels need separate entries. For `flake = false`, the
+/// tree shares the file and byte limits but has no flake declarations.
 /// A `follows` path starts at the declaring flake, including when it
 /// overrides a child's plain `github:OWNER/REPO` or `gitlab:OWNER/REPO` URL.
 /// The corresponding lock path starts at the graph root.
@@ -59,15 +60,12 @@ impl<'a> Prepared<'a> {
         let mut trees = BTreeMap::from([(graph.root.clone(), ROOT_TREE)]);
         for (id, node) in &graph.nodes {
             let Some(pin) = &node.source else { continue };
-            if !node.flake {
-                return Err(Error::UnsupportedSource(id.clone()));
-            }
             let input = inputs.get(id).ok_or(Error::SourceSet)?;
             if input.source != pin {
                 return Err(Error::InvalidSource(id.clone()));
             }
             let tree = bundle
-                .add_tree(&input.files)
+                .add_tree(&input.files, node.flake)
                 .map_err(|e| at_node(id, Error::Flake(e)))?;
             trees.insert(id.clone(), tree);
         }
@@ -87,6 +85,11 @@ impl<'a> Prepared<'a> {
         let mut pending = vec![(&raw.root, Vec::new(), BTreeSet::new())];
         let mut visited = 0;
         while let Some((id, prefix, overridden)) = pending.pop() {
+            visited += 1;
+            // The wire parser requires source-only nodes to be leaves.
+            if !raw.nodes[id].flake {
+                continue;
+            }
             let (_, expr) = self
                 .bundle
                 .load(self.trees[id], ROOT)
@@ -94,7 +97,6 @@ impl<'a> Prepared<'a> {
             let edges = &raw.nodes[id].inputs;
             let mut overrides = check_inputs(expr, raw, urls, edges, &prefix, &overridden)
                 .map_err(|e| at_node(id, e))?;
-            visited += 1;
             for (name, edge) in edges {
                 if let wire::Input::Direct(child) = edge {
                     let mut path = prefix.clone();

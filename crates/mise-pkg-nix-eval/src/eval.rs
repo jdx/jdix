@@ -10,7 +10,7 @@ mod sets;
 mod validate;
 mod values;
 
-use crate::bundle::{Bundle, SourcePath};
+use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
 use crate::parse::{Expr, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
@@ -73,6 +73,9 @@ enum Head<'a> {
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
+    // Source-only inputs and their opaque outPath never become plain strings.
+    Raw(TreeId),
+    RawPath(TreeId, Rc<str>),
     // A partial flake view must not masquerade as an ordinary attribute set.
     FlakeSelf(flakes::Flake<'a>),
     Primitive(Primitive),
@@ -260,6 +263,11 @@ impl<'a> Eval<'a> {
         Err(Error::Undefined(name.into()))
     }
 
+    fn raw_path(&mut self, tree: TreeId, suffix: &str) -> Result<Head<'a>> {
+        self.charge(128 + suffix.len())?;
+        Ok(Head::RawPath(tree, source_suffix(suffix)?.into()))
+    }
+
     fn identity(&self, id: Id) -> Id {
         match self.heap[id] {
             Thunk::Alias(target) => target,
@@ -433,6 +441,10 @@ impl<'a> Eval<'a> {
                         (Head::String(x), Head::String(y)) => {
                             self.charge(x.len() + y.len())?;
                             Head::String(format!("{x}{y}").into())
+                        }
+                        (Head::Raw(tree), Head::String(suffix)) => self.raw_path(tree, &suffix)?,
+                        (Head::RawPath(tree, path), Head::String(suffix)) if path.is_empty() => {
+                            self.raw_path(tree, &suffix)?
                         }
                         (Head::Path(_), _) | (_, Head::Path(_)) => {
                             return Err(Error::Unsupported("path addition"));

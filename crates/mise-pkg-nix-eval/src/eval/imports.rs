@@ -21,14 +21,35 @@ impl<'a> Imports<'a> {
 
 impl<'a> Eval<'a> {
     pub(super) fn import(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        // Force the argument just far enough to obtain a typed literal.
-        // Its origin belongs to the defining file, even across function calls.
-        let Head::Path(literal) = self.force(arg, depth)? else {
-            return Err(Error::Unsupported("import requires a relative path value"));
+        let id = match self.force(arg, depth)? {
+            Head::Path(literal) => {
+                let (tree, path) = literal.target();
+                self.module(tree, &path)?
+            }
+            Head::Raw(tree) => self.module(tree, "")?,
+            Head::RawPath(tree, path) => self.module(tree, &path)?,
+            _ => return Err(Error::Unsupported("import requires a relative path value")),
         };
-        let (tree, path) = literal.target();
-        let id = self.module(tree, &path)?;
         self.force(id, depth + 1)
+    }
+
+    pub(super) fn read_file(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::RawPath(tree, path) = self.force(arg, depth)? else {
+            return Err(Error::Unsupported(
+                "readFile requires a source-only input path",
+            ));
+        };
+        self.charge(128 + path.len())?;
+        let imports = self
+            .imports
+            .as_ref()
+            .ok_or(Error::Unsupported("readFile"))?;
+        let text = imports.bundle.read(tree, &path)?;
+        self.charge(text.len())?;
+        if text.contains('\0') {
+            return Err(Error::Unsupported("NUL in readFile"));
+        }
+        Ok(Head::String(text.into()))
     }
 
     pub(super) fn module(&mut self, tree: TreeId, path: &str) -> Result<Id> {

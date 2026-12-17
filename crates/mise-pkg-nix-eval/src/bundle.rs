@@ -56,13 +56,17 @@ impl<'a> Bundle<'a> {
             remaining_bytes: parse::MAX_SOURCE,
             state: parse::ParseState::new(),
         };
-        bundle.add_tree(sources)?;
+        bundle.add_tree(sources, true)?;
         Ok(bundle)
     }
 
     // Charge every entry, including unused files. Commit the tree and
     // both counters together only once the whole namespace is valid.
-    pub(crate) fn add_tree(&mut self, sources: &'a BTreeMap<String, String>) -> Result<TreeId> {
+    pub(crate) fn add_tree(
+        &mut self,
+        sources: &'a BTreeMap<String, String>,
+        flake: bool,
+    ) -> Result<TreeId> {
         let remaining_files = self
             .remaining_files
             .checked_sub(sources.len())
@@ -93,7 +97,7 @@ impl<'a> Bundle<'a> {
                 },
             );
         }
-        if !files.contains_key(ROOT) {
+        if flake && !files.contains_key(ROOT) {
             return Err(Error::MissingSource(ROOT.to_owned()));
         }
         let id = TreeId(self.trees.len());
@@ -101,6 +105,15 @@ impl<'a> Bundle<'a> {
         self.remaining_files = remaining_files;
         self.remaining_bytes = remaining_bytes;
         Ok(id)
+    }
+
+    // Exact file access, without the directory fallback used by import.
+    pub(crate) fn read(&self, tree: TreeId, path: &str) -> Result<&'a str> {
+        self.trees
+            .get(tree.0)
+            .and_then(|tree| tree.files.get(path))
+            .map(|source| source.text)
+            .ok_or_else(|| Error::MissingSource(path.to_owned()))
     }
 
     pub(crate) fn root(&self) -> Result<&Expr> {
@@ -135,6 +148,14 @@ impl<'a> Bundle<'a> {
             .map_err(Clone::clone)?;
         Ok((name, expr))
     }
+}
+
+// Accept only one canonical suffix. A string alone cannot identify a tree.
+pub(crate) fn source_suffix(suffix: &str) -> Result<&str> {
+    suffix
+        .strip_prefix('/')
+        .filter(|path| path.len() <= MAX_PATH && valid_name(path))
+        .ok_or(Error::InvalidSourcePath)
 }
 
 fn valid_name(path: &str) -> bool {
