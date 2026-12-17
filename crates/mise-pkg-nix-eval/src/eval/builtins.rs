@@ -10,6 +10,8 @@ pub(super) enum Primitive {
     GetEnv,
     SplitVersion,
     Split(Option<Id>),
+    Substring(Option<Id>),
+    Slice { start: Id, length: Id },
     CompareVersions(Option<Id>),
     LessThan(Option<Id>),
     Seq(Option<Id>),
@@ -93,6 +95,11 @@ impl<'a> Eval<'a> {
             }
             Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
+            Primitive::Substring(None) => Ok(Head::Primitive(Primitive::Substring(Some(arg)))),
+            Primitive::Substring(Some(start)) => {
+                Ok(Head::Primitive(Primitive::Slice { start, length: arg }))
+            }
+            Primitive::Slice { start, length } => self.substring(start, length, arg, depth),
             Primitive::Split(None) => Ok(Head::Primitive(Primitive::Split(Some(arg)))),
             Primitive::Split(Some(pattern)) => self.split(pattern, arg, depth),
             Primitive::LessThan(None) => Ok(Head::Primitive(Primitive::LessThan(Some(arg)))),
@@ -323,6 +330,40 @@ impl<'a> Eval<'a> {
         // Sign, at most 309 whole digits, decimal point and six places.
         self.charge(317)?;
         Ok(format!("{n:.6}"))
+    }
+
+    fn substring(&mut self, start: Id, length: Id, arg: Id, depth: usize) -> Result<Head<'a>> {
+        let Head::Int(start) = self.force(start, depth)? else {
+            return Err(Error::Type("integer start for substring"));
+        };
+        if start < 0 {
+            return Err(Error::Type("nonnegative start for substring"));
+        }
+        let Head::Int(length) = self.force(length, depth)? else {
+            return Err(Error::Type("integer length for substring"));
+        };
+        let value = self.force(arg, depth)?;
+        let mut text = String::new();
+        self.stringify(
+            value,
+            &mut text,
+            &mut Vec::new(),
+            depth + 1,
+            Coercion::StringOnly,
+        )?;
+        // Offsets count bytes. Negative lengths take the rest of the string.
+        let start = usize::try_from(start).unwrap_or(usize::MAX).min(text.len());
+        let count = usize::try_from(length)
+            .unwrap_or(usize::MAX)
+            .min(text.len() - start);
+        if count == 0 {
+            return Ok(Head::String("".into()));
+        }
+        let part = text
+            .get(start..start + count)
+            .ok_or(Error::Unsupported("non-UTF-8 substring"))?;
+        self.charge(count)?;
+        Ok(Head::String(part.into()))
     }
 
     // Append directly into one bounded buffer, even for deeply nested lists.

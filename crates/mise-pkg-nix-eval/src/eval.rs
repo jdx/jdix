@@ -238,6 +238,10 @@ impl<'a> Eval<'a> {
             ),
             ("abort", Thunk::Done(Head::Primitive(Primitive::Abort))),
             (
+                "__substring",
+                Thunk::Done(Head::Primitive(Primitive::Substring(None))),
+            ),
+            (
                 "baseNameOf",
                 Thunk::Done(Head::Primitive(Primitive::BaseNameOf)),
             ),

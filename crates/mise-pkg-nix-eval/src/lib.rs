@@ -36,6 +36,8 @@
 //! 24 nested delimiters, 32 unquoted dots along one nested path (including
 //! decimal points), 64 decoded levels including the root and the shared work budget.
 //!
+//! `builtins.substring` and `__substring` use byte offsets. Negative lengths
+//! take the remaining bytes. Slices that break UTF-8 are unsupported.
 //! `builtins.split` accepts nonempty literal delimiters, escaped ERE
 //! metacharacters, and an optional capture around the whole delimiter.
 //!

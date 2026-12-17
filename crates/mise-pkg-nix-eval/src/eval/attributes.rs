@@ -144,6 +144,7 @@ impl<'a> Eval<'a> {
                 "fromJSON" => Primitive::FromJson,
                 "fromTOML" => Primitive::FromToml,
                 "split" => Primitive::Split(None),
+                "substring" => Primitive::Substring(None),
                 "splitVersion" => Primitive::SplitVersion,
                 "lessThan" => Primitive::LessThan(None),
                 "compareVersions" => Primitive::CompareVersions(None),
