@@ -1,4 +1,5 @@
 use crate::bundle::Bundle;
+use crate::locked_inputs::{FlakeInput, Prepared};
 use crate::parse::{Binding, Expr, Param};
 use crate::{Error, Result, Value, eval, parse};
 use serde::Deserialize;
@@ -72,6 +73,33 @@ pub fn plan_locked_package_bundle(
     plan(bundle.root()?, Some(&bundle), system, package)
 }
 
+/// Plan a package from a caller-authenticated root and locked input graph.
+///
+/// Supply one [FlakeInput] per non-root label, under the same constraints
+/// as [crate::locked_inputs::reconcile_all]. Every declaration is checked
+/// before evaluation. Each flake receives its direct inputs and recursive
+/// `self`. Its `inputs` field excludes itself. The `outputs` field exposes
+/// its declared outputs. Aliases share one lazy flake per label.
+///
+/// Paths remain inside their defining tree, including the selected subdirectory
+/// of a pinned input. All sources share parsing, import and evaluation limits.
+/// Source metadata, source-only inputs, overrides and implicit dependencies
+/// are unsupported. The package restrictions of [plan_locked_package] apply.
+///
+/// The caller must authenticate the root, lock and every input, including
+/// unused files. Matching descriptors do not prove the contents of the supplied
+/// files. The resulting plan is untrusted data and grants no execution authority.
+pub fn plan_locked_package_graph(
+    root: &BTreeMap<String, String>,
+    lock: &str,
+    inputs: &BTreeMap<String, FlakeInput<'_>>,
+    system: &str,
+    package: &str,
+) -> Result<PackagePlan> {
+    let sources = Prepared::new(root, lock, inputs).map_err(|e| Error::Inputs(Box::new(e)))?;
+    recipe(eval::graph_package(&sources, system, package)?, system)
+}
+
 fn plan(
     expr: &Expr,
     bundle: Option<&Bundle<'_>>,
@@ -79,7 +107,11 @@ fn plan(
     package: &str,
 ) -> Result<PackagePlan> {
     check_flake(expr)?;
-    let Value::Attrs(mut attrs) = eval::package(expr, bundle, system, package)? else {
+    recipe(eval::package(expr, bundle, system, package)?, system)
+}
+
+fn recipe(value: Value, system: &str) -> Result<PackagePlan> {
+    let Value::Attrs(mut attrs) = value else {
         return Err(Error::Type("derivation attribute set"));
     };
     let mut required = |key: &str| {

@@ -49,10 +49,9 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn has_field(&mut self, set: &Head<'a>, key: &str, depth: usize) -> Result<bool> {
-        if matches!(set, Head::FlakeSelf(_)) && matches!(key, "packages" | "outputs") {
-            // The field exists even while its value is being evaluated.
+        if let Head::FlakeSelf(flake) = set {
             self.charge(1 + key.len())?;
-            return Ok(true);
+            return Ok(self.flake_field(flake, key)?.is_some());
         }
         if let Head::Set(fields) = set {
             self.charge(1 + key.len())?;
@@ -64,7 +63,7 @@ impl<'a> Eval<'a> {
     pub(super) fn select(&mut self, set: Head<'a>, name: &str, depth: usize) -> Result<Head<'a>> {
         self.try_select(&set, name, depth)?
             .ok_or_else(|| match set {
-                Head::Set(_) => Error::Missing(name.to_owned()),
+                Head::Set(_) | Head::FlakeSelf(_) => Error::Missing(name.to_owned()),
                 _ => Error::Type("attribute set"),
             })
     }
@@ -74,12 +73,10 @@ impl<'a> Eval<'a> {
     fn try_select(&mut self, set: &Head<'a>, name: &str, depth: usize) -> Result<Option<Head<'a>>> {
         self.charge(1 + name.len())?;
         match set {
-            // A user-defined field named outputs lives at self.outputs.outputs.
-            // It cannot shadow the reference to the enclosing set.
-            Head::FlakeSelf(fields) if name == "outputs" => Ok(Some(Head::Set(fields.clone()))),
-            Head::FlakeSelf(_) if name != "packages" => Err(Error::Unsupported(
-                "flake self field other than packages or outputs",
-            )),
+            Head::FlakeSelf(flake) => self
+                .flake_field(flake, name)?
+                .map(|id| self.force(id, depth))
+                .transpose(),
             Head::Builtins => Ok(Some(Head::Primitive(match name {
                 "typeOf" => Primitive::TypeOf,
                 "isAttrs" => Primitive::Is(Kind::Set),
@@ -113,7 +110,7 @@ impl<'a> Eval<'a> {
                 _ => return Err(Error::Unsupported("built-in")),
             }))),
             Head::Recipe(_) => Err(Error::Unsupported("derivation attribute selection")),
-            Head::Set(fields) | Head::FlakeSelf(fields) => self
+            Head::Set(fields) => self
                 .lookup(fields, name)?
                 .map(|id| self.force(id, depth))
                 .transpose(),

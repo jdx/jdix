@@ -1,0 +1,113 @@
+use super::{Eval, Fields, Head, Id, MAX_EVAL_DEPTH, Thunk};
+use crate::bundle::ROOT;
+use crate::locked_inputs::Prepared;
+use crate::{Error, Result, Value};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+#[derive(Clone)]
+pub(super) struct Flake<'a> {
+    fields: Rc<Fields<'a>>,
+    outputs: Id,
+    // Only the graph planner has checked all input declarations.
+    inputs: Option<Id>,
+}
+
+pub(crate) fn graph_package(sources: &Prepared<'_>, system: &str, name: &str) -> Result<Value> {
+    let (mut eval, _) = Eval::new(sources.bundle.root()?, true, Some(&sources.bundle))?;
+    let graph = &sources.graph;
+    // Reserve one thunk per label before linking any edges. Following
+    // aliases reuses that thunk even if the declaration paths differ.
+    let mut ids = BTreeMap::new();
+    for label in graph.nodes.keys() {
+        eval.charge(128 + label.len())?;
+        ids.insert(label, eval.push(Thunk::Busy));
+    }
+    for (label, node) in &graph.nodes {
+        let entry = eval.module(sources.trees[label], ROOT)?;
+        let mut inputs = Fields::new();
+        for (key, target) in &node.inputs {
+            eval.charge(128 + key.len())?;
+            inputs.push((key.as_str().into(), ids[target]));
+        }
+        eval.heap[ids[label]] = Thunk::Flake {
+            entry,
+            inputs: Rc::new(inputs),
+        };
+    }
+    let root = eval.force(ids[&graph.root], 0)?;
+    let packages = eval.select(root, "packages", 0)?;
+    eval.recipe(packages, system, name)
+}
+
+impl<'a> Eval<'a> {
+    // The node's thunk is Busy while computing the outer set. Its fields
+    // are lazy and see the memoized flake once the outputs call returns.
+    pub(super) fn apply_flake(
+        &mut self,
+        this: Id,
+        entry: Id,
+        inputs: Rc<Fields<'a>>,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::Limit);
+        }
+        self.charge(256 + 128 * inputs.len())?;
+        let root = self.force(entry, depth + 1)?;
+        let outputs = self.select(root, "outputs", depth + 1)?;
+        let mut args = inputs.as_ref().clone();
+        let at = args.partition_point(|(key, _)| key.as_ref() < "self");
+        args.insert(at, ("self".into(), this));
+        let arg = self.push(Thunk::Done(Head::Set(Rc::new(args))));
+        let Head::Set(fields) = self.apply(outputs, arg, depth + 1)? else {
+            return Err(Error::Type("flake outputs attribute set"));
+        };
+        let inputs = self.push(Thunk::Done(Head::Set(inputs)));
+        Ok(self.flake(fields, Some(inputs)))
+    }
+
+    pub(super) fn flake(&mut self, fields: Rc<Fields<'a>>, inputs: Option<Id>) -> Head<'a> {
+        let outputs = self.push(Thunk::Done(Head::Set(fields.clone())));
+        Head::FlakeSelf(Flake {
+            fields,
+            outputs,
+            inputs,
+        })
+    }
+
+    // Presence tests must not force output values. Expose the real sets
+    // under inputs and outputs, even for colliding user-defined fields.
+    pub(super) fn flake_field(&mut self, flake: &Flake<'a>, key: &str) -> Result<Option<Id>> {
+        match key {
+            "outputs" => Ok(Some(flake.outputs)),
+            "packages" => self.lookup(&flake.fields, key),
+            _ if flake.inputs.is_none() => Err(Error::Unsupported(
+                "flake self field other than packages or outputs",
+            )),
+            "inputs" => Ok(flake.inputs),
+            // Missing metadata must not silently activate an 'or' fallback.
+            "_type" | "sourceInfo" | "outPath" | "narHash" | "rev" | "shortRev" | "revCount"
+            | "lastModified" | "lastModifiedDate" | "dirtyRev" | "dirtyShortRev" | "submodules" => {
+                Err(Error::Unsupported("flake source metadata"))
+            }
+            _ => self.lookup(&flake.fields, key),
+        }
+    }
+
+    pub(super) fn recipe(
+        &mut self,
+        mut result: Head<'a>,
+        system: &str,
+        name: &str,
+    ) -> Result<Value> {
+        for component in [system, name] {
+            result = self.select(result, component, 0)?;
+        }
+        let Head::Recipe(id) = result else {
+            return Err(Error::Type("derivation package"));
+        };
+        let attrs = self.force(id, 0)?;
+        self.materialize(attrs, &mut Vec::new())
+    }
+}

@@ -5,7 +5,7 @@
 //! [resolve] inspects only the graph. [reconcile] additionally checks root input
 //! declarations. [reconcile_all] checks all supplied flake trees. Callers must
 //! independently authenticate the lock and root and verify each source tree.
-//! The existing package planners still require root-only locks.
+//! Only [crate::plan_locked_package_graph] accepts non-root nodes.
 
 mod declarations;
 mod source;
@@ -17,6 +17,7 @@ use std::fmt;
 
 pub use declarations::reconcile;
 pub use source::{Forge, Source};
+pub(crate) use trees::Prepared;
 pub use trees::{FlakeInput, reconcile_all};
 
 /// Labels are local to this lock. Two edges to one label share a single node.

@@ -1,0 +1,262 @@
+use super::{APP, HELPERS, LEAF, lock, node, resolve, root, trees};
+use mise_pkg_nix_eval::{Error, FlakeInput, PackagePlan, plan_locked_package_graph};
+use serde_json::json;
+
+const SYSTEM: &str = "x86_64-linux";
+
+fn recipe(args: &str) -> String {
+    format!(
+        r#"
+        packages.x86_64-linux.default = inputs.self.outputs.packages.x86_64-linux.tool;
+        packages.x86_64-linux.tool = derivation {{
+            name = "report";
+            system = "x86_64-linux";
+            builder = "/bin/echo";
+            args = [ {args} ];
+        }};
+    "#
+    )
+}
+
+fn plan(args: &str, leaf: &str) -> Result<PackagePlan, Error> {
+    let lock = lock().to_string();
+    let graph = resolve(&lock).unwrap();
+    let mut inputs = trees(&graph);
+    inputs.get_mut("node_2").unwrap().files = root(leaf);
+    let app = root(&APP.replace("value = inputs.direct.value;", &recipe(args)));
+    plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default")
+}
+
+#[test]
+fn imported_child_function_contributes_to_a_real_package_plan() {
+    let lock = json!({"version":7,"root":"app","nodes":{
+        "app":{"inputs":{"lib":"helpers_2"}}, "helpers_2":node("library")
+    }})
+    .to_string();
+    let graph = resolve(&lock).unwrap();
+    let mut app = root(&format!(
+        r#"{{
+        inputs.lib.url = "github:sample/library";
+        outputs = inputs: {{ {} }};
+    }}"#,
+        recipe(r#"(import ./name.nix) (inputs.lib.read "via")"#)
+    ));
+    app.insert("name.nix".into(), r#""root""#.into());
+
+    let mut files = root(
+        r#"{
+        outputs = { self }: {
+            read = import ./read.nix;
+            unused = import ./missing.nix;
+        };
+    }"#,
+    );
+    files.insert(
+        "read.nix".into(),
+        r#"prefix: prefix + "-" + (import ./name.nix)"#.into(),
+    );
+    files.insert("name.nix".into(), r#""library""#.into());
+    let lib = FlakeInput {
+        source: graph.nodes["helpers_2"].source.as_ref().unwrap(),
+        files,
+    };
+    let mut inputs = [("helpers_2".to_owned(), lib)].into();
+    assert_eq!(
+        plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default").unwrap(),
+        PackagePlan {
+            name: "report".into(),
+            system: SYSTEM.into(),
+            builder: "/bin/echo".into(),
+            args: vec!["root".into(), "via-library".into()],
+        }
+    );
+    inputs
+        .get_mut("helpers_2")
+        .unwrap()
+        .files
+        .remove("name.nix");
+    assert_eq!(
+        plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default"),
+        Err(Error::MissingSource("name.nix".into()))
+    );
+}
+
+#[test]
+fn each_flake_has_its_own_inputs_and_recursive_outputs() {
+    let leaf = r#"{
+        outputs = { self }: {
+            value = if self ? value then self.outputs.name else throw "missing";
+            name = "leaf";
+            outputs.name = "inner";
+            inputs = "declared";
+        };
+    }"#;
+    let args = r#"
+        inputs.direct.value
+        inputs.helpers.value
+        inputs.self.inputs.helpers.inputs.shared.name
+        inputs.helpers.inputs.copy.outputs.outputs.name
+        inputs.direct.outputs.inputs
+        (inputs.direct.inputs.self or "absent")
+        (inputs.shared or "not visible")
+    "#;
+    assert_eq!(
+        plan(args, leaf).unwrap().args,
+        [
+            "leaf",
+            "leaf",
+            "leaf",
+            "inner",
+            "declared",
+            "absent",
+            "not visible"
+        ]
+    );
+}
+
+#[test]
+fn opening_a_child_scope_respects_lexical_bindings_and_outer_fallbacks() {
+    let args = r#"
+        (with inputs.direct; value)
+        (with { fallback = "outer"; }; with inputs.direct; fallback)
+        (let value = "local"; in with inputs.direct; value)
+    "#;
+    assert_eq!(plan(args, LEAF).unwrap().args, ["ok", "outer", "local"]);
+}
+
+#[test]
+fn declarations_are_checked_eagerly_but_outputs_are_demanded_lazily() {
+    let failure = r#"{ outputs = _: throw "child"; }"#;
+    assert_eq!(plan(r#""ok""#, failure).unwrap().args, ["ok"]);
+    assert_eq!(
+        plan(r#"(inputs.direct.bad or "fallback")"#, failure),
+        Err(Error::Throw("child".into()))
+    );
+    let throwing = LEAF.replace(r#""ok""#, r#"throw "selected""#);
+    assert_eq!(
+        plan(r#"(inputs.direct.absent or "fallback")"#, &throwing)
+            .unwrap()
+            .args,
+        ["fallback"]
+    );
+    assert_eq!(
+        plan(r#"(inputs.direct.value or "fallback")"#, &throwing),
+        Err(Error::Throw("selected".into()))
+    );
+    let undeclared = LEAF.replace("self", "self, extra");
+    assert!(matches!(
+        plan(r#"(throw "root")"#, &undeclared),
+        Err(Error::Inputs(_))
+    ));
+}
+
+#[test]
+fn aliases_share_thunks_and_do_not_reset_the_work_budget() {
+    let costly = format!(
+        r#"let s = "{}"; sum = {}s; in if sum == sum then "yes" else "no""#,
+        "z".repeat(4096),
+        "s + ".repeat(47)
+    );
+    let leaf = LEAF.replace(r#""ok""#, &costly);
+    let aliases = "inputs.direct.value inputs.helpers.inputs.shared.value inputs.helpers.value";
+    assert_eq!(plan(aliases, &leaf).unwrap().args, ["yes"; 3]);
+    assert_eq!(
+        plan(&format!("{aliases} ({costly})"), &leaf),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn strict_self_cycles_and_unavailable_source_metadata_fail_closed() {
+    for bad in [
+        "{ outputs = { self }: self.outputs; }",
+        "{ outputs = { self }: { value = self.value; }; }",
+    ] {
+        assert_eq!(plan("inputs.direct.value", bad), Err(Error::Recursion));
+    }
+    for expr in [
+        r#"(inputs.helpers.rev or "unsound")"#,
+        r#"(if inputs.direct ? sourceInfo then "yes" else "no")"#,
+        r#"(inputs.self.outPath or "none")"#,
+        r#"(toString inputs.direct)"#,
+    ] {
+        assert!(
+            matches!(plan(expr, LEAF), Err(Error::Unsupported(_))),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn selected_child_derivations_still_pass_through_package_validation() {
+    let lock = lock().to_string();
+    let graph = resolve(&lock).unwrap();
+    let mut inputs = trees(&graph);
+    let app = root(&APP.replace(
+        "value = inputs.direct.value;",
+        "packages.x86_64-linux.default = inputs.helpers.package;",
+    ));
+    let child = HELPERS.replace(
+        "inherit (copy) value;",
+        r#"
+        package = derivation {
+            name = "child";
+            system = "x86_64-linux";
+            builder = "/bin/echo";
+            args = [ copy.value ];
+        };
+    "#,
+    );
+    inputs.get_mut("node_1").unwrap().files = root(&child);
+    let result = plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default").unwrap();
+    assert_eq!(result.name, "child");
+    assert_eq!(result.args, ["ok"]);
+    inputs.get_mut("node_1").unwrap().files = root(&child.replace("/bin/echo", "builtin:fetchurl"));
+    assert!(matches!(
+        plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn demanding_a_deep_input_chain_hits_the_evaluation_depth_limit() {
+    let mut nodes = json!({"app":{"inputs":{"next":"n0"}}});
+    for index in 0..100 {
+        let mut dep = node("library");
+        if index != 99 {
+            dep["inputs"] = json!({"next":format!("n{}", index+1)});
+        }
+        nodes[format!("n{index}")] = dep;
+    }
+    let lock = json!({"version":7,"root":"app","nodes":nodes}).to_string();
+    let graph = resolve(&lock).unwrap();
+    let inputs = graph
+        .nodes
+        .iter()
+        .filter_map(|(label, node)| {
+            let source = node.source.as_ref()?;
+            let files = if node.inputs.is_empty() {
+                root(LEAF)
+            } else {
+                root(
+                    r#"{
+                inputs.next.url = "github:sample/library";
+                outputs = { self, next }: { value = next.value; };
+            }"#,
+                )
+            };
+            Some((label.clone(), FlakeInput { source, files }))
+        })
+        .collect();
+    let app = root(&format!(
+        r#"{{
+        inputs.next.url = "github:sample/library";
+        outputs = inputs: {{ {} }};
+    }}"#,
+        recipe("inputs.next.value")
+    ));
+    assert_eq!(
+        plan_locked_package_graph(&app, &lock, &inputs, SYSTEM, "default"),
+        Err(Error::Limit)
+    );
+}

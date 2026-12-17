@@ -194,3 +194,6 @@ fn a_selected_subdirectory_is_the_entire_visible_tree() {
     assert!(matches!(reconcile_all(&app, &lock, &inputs),
         Err(Error::AtNode { node, error }) if node == "node_1" && *error == Error::Flake(EvalError::InvalidSourcePath)));
 }
+
+#[path = "graph/plan.rs"]
+mod plan;

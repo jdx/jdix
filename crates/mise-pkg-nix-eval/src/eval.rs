@@ -2,6 +2,7 @@ mod attributes;
 mod bindings;
 mod builtins;
 mod equality;
+mod flakes;
 mod imports;
 mod inspect;
 mod lists;
@@ -14,6 +15,7 @@ use crate::parse::{Expr, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
 use builtins::Primitive;
+pub(crate) use flakes::graph_package;
 use imports::Imports;
 use inspect::Kind;
 use std::borrow::Cow;
@@ -51,6 +53,7 @@ impl<'a> Scope<'a> {
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
     Inherited(Id, &'a str),
+    Flake { entry: Id, inputs: Rc<Fields<'a>> },
     Mapped { function: Id, argument: Id },
     // A forced variable alias points directly at the memoized target. Nested
     // equality distinguishes a shared value from two equivalent expressions.
@@ -70,9 +73,8 @@ enum Head<'a> {
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
-    // The root is opaque apart from its outputs and packages. Keep the
-    // complete declared output set separate from unknown source metadata.
-    FlakeSelf(Rc<Fields<'a>>),
+    // A partial flake view must not masquerade as an ordinary attribute set.
+    FlakeSelf(flakes::Flake<'a>),
     Primitive(Primitive),
     Recipe(Id),
     Closure(&'a Param, &'a Expr, Env<'a>),
@@ -125,16 +127,9 @@ pub(crate) fn package(
         .ok_or_else(|| Error::Missing("packages".into()))?;
     // Publish the outputs before forcing packages. Both self.packages and
     // self.outputs.packages share the original thunks and cycle detection.
-    eval.heap[this] = Thunk::Done(Head::FlakeSelf(fields));
-    let mut result = eval.force(packages, 0)?;
-    for component in [system, name] {
-        result = eval.select(result, component, 0)?;
-    }
-    let Head::Recipe(id) = result else {
-        return Err(Error::Type("derivation package"));
-    };
-    let attrs = eval.force(id, 0)?;
-    eval.materialize(attrs, &mut Vec::new())
+    eval.heap[this] = Thunk::Done(eval.flake(fields, None));
+    let packages = eval.force(packages, 0)?;
+    eval.recipe(packages, system, name)
 }
 
 impl<'a> Eval<'a> {
@@ -249,7 +244,13 @@ impl<'a> Eval<'a> {
                         return self.force(id, depth);
                     }
                 }
-                Head::Builtins | Head::FlakeSelf(_) => return self.select(set, name, depth),
+                Head::FlakeSelf(flake) => {
+                    self.charge(1 + name.len())?;
+                    if let Some(id) = self.flake_field(&flake, name)? {
+                        return self.force(id, depth);
+                    }
+                }
+                Head::Builtins => return self.select(set, name, depth),
                 Head::Recipe(_) => {
                     return Err(Error::Unsupported("derivation attribute selection"));
                 }
@@ -299,6 +300,10 @@ impl<'a> Eval<'a> {
                 self.heap[id] = Thunk::Busy;
                 let func = self.force(function, depth + 1)?;
                 self.apply(func, argument, depth + 1)?
+            }
+            Thunk::Flake { entry, inputs } => {
+                self.heap[id] = Thunk::Busy;
+                self.apply_flake(id, entry, inputs, depth)?
             }
             Thunk::Inherited(source, name) => {
                 if depth >= MAX_EVAL_DEPTH {
