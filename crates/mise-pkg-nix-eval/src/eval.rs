@@ -24,12 +24,12 @@ mod sets;
 mod split;
 mod strings;
 mod toml;
-mod validate;
 mod values;
 mod variables;
 mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
+use crate::parse::validate;
 use crate::parse::{Comparison, Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
 use attributes::Access;
@@ -41,7 +41,6 @@ use imports::Imports;
 use inspect::Kind;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use validate::validate;
 
 // Environments and attribute sets only hold indices into the evaluation's
 // thunk arena. Even mutually recursive closures are released with the arena.
@@ -465,7 +464,21 @@ impl<'a> Eval<'a> {
     }
 
     fn force_thunk(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
-        let result = match self.heap[id].clone() {
+        let thunk = self.heap[id].clone();
+        // A compact field may be a bare variable. Expand it before dispatch
+        // so forwarding an argument keeps the original thunk's identity.
+        #[cfg(feature = "verified-sources")]
+        let thunk = match thunk {
+            Thunk::Pending(Expr::Compact(part), env) => {
+                if depth + 1 >= self.depth_limit {
+                    return Err(Error::Limit);
+                }
+                self.charge(128 + part.reparse_cost())?;
+                Thunk::Pending(part.get()?, env)
+            }
+            other => other,
+        };
+        let result = match thunk {
             Thunk::Unsupported(feature) => return Err(Error::Unsupported(feature)),
             Thunk::Alias(target) => return self.force(target, depth),
             Thunk::Busy => return Err(Error::Recursion),
@@ -558,6 +571,11 @@ impl<'a> Eval<'a> {
         }
         self.charge(128)?;
         match expr {
+            #[cfg(feature = "verified-sources")]
+            Expr::Compact(part) => {
+                self.charge(part.reparse_cost())?;
+                self.evaluate(part.get()?, env, depth)
+            }
             Expr::Path(path) => Ok(Head::Path(path.clone())),
             #[cfg(feature = "verified-sources")]
             Expr::InterpolatedPath(parts) if self.archive_mode() => {
