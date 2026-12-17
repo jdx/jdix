@@ -64,3 +64,37 @@ fn structured_inputs_require_a_complete_literal_match() {
         assert!(reconcile(&wrong, &lock).is_err(), "{wrong}");
     }
 }
+
+#[test]
+fn structured_gitlab_ref_requires_the_exact_original_and_a_locked_revision() {
+    let mut lock = lock();
+    let node = &mut lock["nodes"]["helpers_2"];
+    for section in ["original", "locked"] {
+        node[section]["type"] = json!("gitlab");
+    }
+    node["original"]["ref"] = json!("main");
+    let source =
+        flake(r#"lib = { type = "gitlab"; owner = "tools"; repo = "helpers"; ref = "main"; };"#);
+    let raw = lock.to_string();
+    assert_eq!(reconcile(&source, &raw).unwrap(), resolve(&raw).unwrap());
+    for invalid in [
+        source.replace("main", "other"),
+        source.replace("ref =", "rev ="),
+        flake(r#"lib.url = "gitlab:tools/helpers/main";"#),
+        flake(r#"lib.url = "gitlab:tools/helpers?ref=main";"#),
+    ] {
+        assert!(reconcile(&invalid, &raw).is_err(), "{invalid}");
+    }
+    for (section, key, value) in [
+        ("original", "rev", json!(REV)),
+        ("locked", "rev", json!("0".repeat(40))),
+        ("locked", "narHash", json!("invalid")),
+    ] {
+        let mut wrong = lock.clone();
+        wrong["nodes"]["helpers_2"][section][key] = value;
+        assert!(reconcile(&source, &wrong.to_string()).is_err());
+    }
+    for name in ["HEAD", "deadbeef", "a..b", "ref?dir=other"] {
+        assert!(reconcile(&source.replace("main", name), &raw.replace("main", name)).is_err());
+    }
+}

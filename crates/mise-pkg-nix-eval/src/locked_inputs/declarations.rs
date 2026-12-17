@@ -29,8 +29,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `nixpkgs/CHANNEL` must match the original ID and channel.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
-/// GitHub also accepts a single named component in place of FULL_REV when it
-/// exactly matches `original.ref`. Names must begin with a lowercase ASCII
+/// Only GitHub URLs accept a named component in place of FULL_REV.
+/// Both forges accept a literal structured `ref` matching `original.ref`.
+/// In either spelling, names must begin with a lowercase ASCII
 /// letter and contain only ASCII letters, digits, dots, underscores or hyphens.
 /// Pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
 /// 255 bytes are unsupported. This only compares declarations. The caller
@@ -401,7 +402,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     }
     let mut url = format!("{forge}:{}/{}", source.owner, source.repo);
     if original.contains_key("ref") {
-        if source.forge != Forge::Github || original.contains_key("rev") {
+        if original.contains_key("rev") {
             return Err(Error::UnsupportedSource(id.into()));
         }
         let name = named_ref(id, source, original)?;

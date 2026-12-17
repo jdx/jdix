@@ -16,7 +16,15 @@ pub(super) fn direct_matches(
     if declared_flake != node.flake {
         return Ok(false);
     }
+    let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
     if declaration.contains_key("url") {
+        // GitLab refs are compared as separate fields only. A canonical
+        // spelling used for lock validation does not enable a new URL form.
+        if original.get("type").and_then(|v| v.as_str()) == Some("gitlab")
+            && original.contains_key("ref")
+        {
+            return Ok(false);
+        }
         if declaration
             .keys()
             .any(|k| !matches!(k.as_str(), "url" | "flake" | "inputs"))
@@ -26,7 +34,6 @@ pub(super) fn direct_matches(
         let declared = literal(declaration, "url")?;
         return Ok(declared == url || github_pin_query(declared, url));
     }
-    let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
     forge_fields_match(declaration, original)
 }
 
