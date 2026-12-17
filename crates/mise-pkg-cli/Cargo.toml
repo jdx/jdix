@@ -11,6 +11,7 @@ name = "mise-pkg"
 path = "src/main.rs"
 
 [dependencies]
+mise-pkg-catalog = { version = "=0.0.2", path = "../mise-pkg-catalog" }
 mise-pkg-index = { version = "=0.0.2", path = "../mise-pkg-index" }
 usage-rs = { version = "7", features = ["completions", "diagnostics"] }
 

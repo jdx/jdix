@@ -61,9 +61,23 @@ advisories_needed() {
   ! git diff --quiet "origin/$base...HEAD" -- Cargo.lock ':(glob)**/Cargo.toml' deny.toml
 }
 
+# The publisher trusts final on the exact main commit. Always validate that
+# tree on both platforms, even when one push contains several commits.
+catalog_check_needed() {
+  [[ ${BUILDKITE_PULL_REQUEST:-false} == false ]] && return 0
+  local branch=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}
+  git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 0
+  local base="origin/$branch...HEAD"
+  ! git diff --quiet "$base" -- catalog/approved.json catalog/check-platform.sh examples/check_platform.rs
+}
+
 status=0
 echo "+++ mise run $task"
 mise run "$task" || status=$?
+if [[ $task == test* && $status == 0 ]] && catalog_check_needed; then
+  echo "+++ Check approved Nix installs"
+  mise run catalog:check || status=$?
+fi
 if [[ $task == lint && $status == 0 ]] && advisories_needed; then
   echo "+++ mise run advisories"
   mise run advisories || status=$?

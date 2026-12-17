@@ -1,0 +1,213 @@
+"""Offline fixtures for discovery. Run with unittest discover -s catalog/discovery."""
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+if __package__:
+    from . import discover as d
+else:
+    import discover as d
+
+
+OLD = "a" * 40
+NEW = "b" * 40
+
+
+def output(digit, name):
+    return "/nix/store/" + digit * 32 + "-" + name
+
+
+def release(tag, year):
+    return dict(tag_name=tag, draft=False, prerelease=False, published_at=f"{year}-01-01T00:00:00Z")
+
+
+class Discovery(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.key = Ed25519PrivateKey.generate()
+        self.old = dict(
+            tool="jq",
+            version="1.8.2",
+            attr="jq",
+            system="x86_64-linux",
+            output="bin",
+            flake=dict(d.NIXPKGS, rev=OLD),
+            store_path=output("0", "jq-1.8.2-bin"),
+        )
+        self.build = dict(
+            id=91,
+            job="jq.x86_64-linux",
+            jobset="unstable",
+            project="nixpkgs",
+            system=self.old["system"],
+            finished=1,
+            buildstatus=0,
+            jobsetevals=[42, 43],
+        )
+        self.source = dict(type="git", uri="https://github.com/NixOS/nixpkgs.git", revision=NEW)
+        self.evaluation = dict(id=43, builds=[91], jobsetevalinputs={"nixpkgs": self.source})
+        self.compare = dict(status="ahead", base_commit={"sha": OLD})
+        self.responses = {
+            (d.HYDRA, "/job/nixpkgs/unstable/jq.x86_64-linux/latest"): 91,
+            (d.HYDRA, "/build/91"): self.build,
+            (d.HYDRA, "/eval/43"): self.evaluation,
+            (d.GITHUB, "/repos/jqlang/jq/releases/tags/jq-1.8.2"): release("jq-1.8.2", 2025),
+            (
+                d.GITHUB,
+                f"/repos/NixOS/nixpkgs/compare/{OLD}...{NEW}?page=2&per_page=1",
+            ): self.compare,
+        }
+        self.dep = output("3", "dep")
+        self.cache(self.old["store_path"])
+        self.cache(self.dep)
+        self.offer("1.10.0")
+        for context in (
+            patch.object(d, "CACHE_KEY", self.key.public_key()),
+            patch.object(
+                d, "fetch", side_effect=lambda host, path, *args: self.responses[host, path]
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            stack.enter_context(context)
+
+    def cache(self, path, refs=()):
+        digest = "sha256:" + "0" * 52
+        msg = ";".join(["1", path, digest, "12", ",".join(sorted(refs))])
+        sig = d.base64.b64encode(self.key.sign(msg.encode())).decode()
+        key = ("cache.nixos.org", f"/{d.STORE.fullmatch(path)[1]}.narinfo")
+        self.responses[key] = (
+            f"StorePath: {path}\nNarHash: {digest}\nNarSize: 12\n"
+            f"References: {' '.join(p.split('/')[-1] for p in refs)}\n"
+            f"FileHash: {digest}\nFileSize: 9\nCompression: zstd\nURL: nar/{'0' * 52}.nar.zst\n"
+            f"Sig: cache.nixos.org-1:{sig}\n"
+        )
+        return key
+
+    def offer(self, version, year=2026):
+        self.new = output("1", f"jq-{version}-bin")
+        self.build.update(nixname=f"jq-{version}", buildoutputs={"bin": {"path": self.new}})
+        self.responses[d.GITHUB, "/repos/jqlang/jq/releases/latest"] = release(
+            "jq-" + version, year
+        )
+        self.cache(self.new, [self.dep, self.new])
+
+    def test_cli_preserves_order_and_format(self):
+        mac = dict(self.old, system="aarch64-darwin", store_path=output("2", "jq-1.8.2-bin"))
+        self.cache(mac["store_path"])
+        job = "jq.aarch64-darwin"
+        self.responses[d.HYDRA, f"/job/nixpkgs/unstable/{job}/latest"] = 92
+        self.responses[d.HYDRA, "/build/92"] = dict(
+            self.build,
+            id=92,
+            system=mac["system"],
+            job=job,
+            nixname="jq-1.8.2",
+            buildoutputs={"bin": {"path": mac["store_path"]}},
+            jobsetevals=[43, 44],
+        )
+        self.evaluation["builds"].append(92)
+        expected = [
+            mac,
+            dict(self.old, version="1.10.0", store_path=self.new, flake=dict(d.NIXPKGS, rev=NEW)),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            approved, out = Path(tmp) / "approved", Path(tmp) / "out"
+            approved.write_text(json.dumps([mac, self.old]))
+            d.propose(approved, out)
+            self.assertEqual(out.read_text(), json.dumps(expected, indent=2) + "\n")
+            self.assertEqual(json.loads(approved.read_text()), [mac, self.old])
+
+    def test_no_rebuild_churn_or_release_rollback(self):
+        self.offer("1.8.2")
+        self.assertEqual(d.discover([self.old]), [self.old])
+        self.offer("1.7.1", 2024)
+        self.assertEqual(d.discover([self.old]), [self.old])
+        self.offer("1.9.0")
+        self.responses[d.GITHUB, "/repos/jqlang/jq/releases/latest"]["tag_name"] = "jq-1.10.0"
+        self.assertEqual(d.discover([self.old]), [self.old])
+
+    def test_no_mapping_or_revision_switch(self):
+        for obj, change in [
+            (self.old, {"attr": "../other"}),
+            (self.old, {"output": "out"}),
+            (self.build, {"jobset": "stable"}),
+            (self.build, {"buildstatus": 1}),
+            (self.build, {"system": "aarch64-darwin"}),
+            (self.build, {"jobsetevals": []}),
+            (self.evaluation, {"builds": []}),
+            (self.source, {"uri": "https://example.org"}),
+            (self.compare, {"status": "behind"}),
+            (self.build, {"nixname": "other-1.10.0"}),
+        ]:
+            with (
+                self.subTest(change=change),
+                patch.dict(obj, change),
+                self.assertRaises(ValueError),
+            ):
+                d.discover([self.old])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            d.discover([self.old, self.old])
+
+    def test_checks_signed_dependencies_and_retained_roots(self):
+        key = self.cache(self.dep)
+        self.responses[key] = self.responses[key].replace("NarSize: 12", "NarSize: 13")
+        with self.assertRaisesRegex(ValueError, "signature"):
+            d.discover([self.old])
+        self.offer("1.8.2")
+        key = self.cache(self.old["store_path"])
+        self.responses[key] = self.responses[key].replace("URL: nar/", "URL: ../")
+        with self.assertRaisesRegex(ValueError, "transport"):
+            d.discover([self.old])
+
+    def test_verification_failure_leaves_output_untouched(self):
+        self.responses[self.cache(self.dep)] = "StorePath: wrong\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            approved, out = Path(tmp) / "approved", Path(tmp) / "out"
+            approved.write_text(json.dumps([self.old]))
+            out.write_text("previous")
+            with self.assertRaises(ValueError):
+                d.propose(approved, out)
+            self.assertEqual(out.read_text(), "previous")
+
+
+class Transport(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        connection = stack.enter_context(patch.object(d.http.client, "HTTPSConnection"))
+        self.response = connection.return_value.getresponse.return_value
+        self.response.length = None
+
+    def test_only_expected_hydra_build_redirect(self):
+        self.response.status = 302
+        self.response.getheader.return_value = "https://hydra.nixos.org/build/123"
+        self.assertEqual(d.fetch(d.HYDRA, "/job/latest"), 123)
+        self.response.getheader.return_value = "https://hydra.nixos.org.example/build/123"
+        with self.assertRaisesRegex(ValueError, "redirect"):
+            d.fetch(d.HYDRA, "/job/latest")
+        with self.assertRaisesRegex(ValueError, "HTTP 302"):
+            d.fetch(d.GITHUB, "/releases/latest")
+
+    def test_unusable_metadata(self):
+        self.response.status = 200
+        self.response.read.return_value = b'{"id":1,"id":2}'
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            d.fetch(d.HYDRA, "/build/123")
+        with self.assertRaisesRegex(ValueError, "oversized"):
+            d.fetch(d.HYDRA, "/build/123", 5)
+        self.response.read.assert_called_with(6)
+        self.response.length = 100
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            d.fetch(d.HYDRA, "/build/123")
+
+
+if __name__ == "__main__":
+    unittest.main()

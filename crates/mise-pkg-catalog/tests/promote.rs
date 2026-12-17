@@ -170,4 +170,5 @@ fn recover_a_divergent_mirror_from_the_confirmed_remote_checkpoint() {
         .join("stable.json");
     fs::remove_file(channel).unwrap();
     rejected(promote(fresh.path(), &replacement, "150", &remote));
+    rejected(promote(fresh.path(), &replacement, "150", "new"));
 }

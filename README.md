@@ -2,6 +2,10 @@
 
 A native package manager for [mise](https://mise.jdx.dev), in early development.
 
+Use `mise-pkg catalog --help` in a development build to inspect the signed
+[index publication commands](catalog/README.md). The release workflow and
+the index update schedule are independent.
+
 On Linux and macOS, `mise_pkg::nix::install` installs an independently pinned
 Nix output from a binary cache without a system Nix installation. It verifies
 the closure, keeps the original objects in a private store and publishes a

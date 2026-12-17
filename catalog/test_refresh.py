@@ -1,0 +1,122 @@
+import base64
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from catalog import journal, refresh
+
+
+def pointer(n):
+    return json.dumps(
+        {"sequence": n, "snapshot_sha256": "a" * 64}, separators=(",", ":")
+    ).encode()
+
+
+class JournalTests(unittest.TestCase):
+    def setUp(self):
+        self.state = {"key": "key", "confirmed": None, "pending": None, "reserved": 0}
+        mock = patch.object(journal, "github", self.github)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def github(self, path, payload=None):
+        if payload:
+            self.assertEqual(payload["sha"], "blob")
+            self.state = json.loads(base64.b64decode(payload["content"]))
+            return {"content": {"sha": "blob"}}
+        return {
+            "sha": "blob",
+            "content": base64.b64encode(json.dumps(self.state).encode()),
+        }
+
+    def test_failed_write_does_not_reuse_sequence(self):
+        j = journal.Journal("key", None)
+        j.reserve()
+        j.prepared(pointer(1))
+        j = journal.Journal("key", None)
+        self.assertIsNone(j.previous)
+        self.assertEqual(j.reserve(), 2)
+        with self.assertRaises(ValueError):
+            j.prepared(pointer(1))
+
+    def test_lost_confirmation_recovers_only_exact_attempt(self):
+        j = journal.Journal("key", None)
+        j.reserve()
+        j.prepared(pointer(1))
+        with self.assertRaises(ValueError):
+            journal.Journal("key", pointer(1).replace(b"a" * 64, b"b" * 64))
+        j = journal.Journal("key", pointer(1))
+        self.assertEqual(j.previous, pointer(1))
+        self.assertIsNone(self.state["pending"])
+        self.assertEqual(j.reserve(), 2)
+        j.prepared(pointer(2))
+        j.confirm(pointer(2))
+        for rollback in (None, pointer(1), pointer(3)):
+            with self.assertRaises(ValueError):
+                journal.Journal("key", rollback)
+
+    def test_late_completion_survives_another_reservation_and_write(self):
+        for reserve_only in (True, False):
+            with self.subTest(reserve_only=reserve_only):
+                self.state.update(confirmed=pointer(1).decode(), pending=None, reserved=1)
+                first = journal.Journal("key", pointer(1))
+                first.reserve()
+                first.prepared(pointer(2))
+                retry = journal.Journal("key", pointer(1))
+                retry.reserve()
+                if not reserve_only:
+                    retry.prepared(pointer(3))
+                recovered = journal.Journal("key", pointer(2))
+                self.assertEqual(recovered.previous, pointer(2))
+                self.assertIsNone(self.state["pending"])
+                self.assertEqual(recovered.reserve(), 4)
+                with self.assertRaises(ValueError):
+                    journal.Journal("key", pointer(3))
+
+    def test_wrong_signer_fails(self):
+        with self.assertRaises(ValueError):
+            journal.Journal("other", None)
+
+    @patch.dict("os.environ", GITHUB_SHA="head")
+    @patch.object(refresh, "github")
+    def test_only_green_current_main_can_publish(self, api):
+        check = {
+            "app": {"id": 805657},
+            "name": "final",
+            "head_sha": "head",
+            "conclusion": "success",
+        }
+        main = {"object": {"sha": "head"}}
+        api.side_effect = [main, {"check_runs": [check]}]
+        refresh.check_build()
+        for difference in [
+            {"app": {"id": 1}},
+            {"head_sha": "old"},
+            {"conclusion": None},
+        ]:
+            api.side_effect = [main, {"check_runs": [check | difference]}]
+            with self.assertRaises(RuntimeError):
+                refresh.check_build()
+        api.side_effect = [{"object": {"sha": "new"}}]
+        with self.assertRaises(RuntimeError):
+            refresh.check_build()
+
+
+class CaptureTests(unittest.TestCase):
+    @patch.object(refresh, "fetch")
+    def test_recursive_capture_is_bounded_by_cache_object_names(self, fetch):
+        root = "0" * 32 + "-root"
+        leaf = "1" * 32 + "-lib"
+        rows = [{"store_path": "/nix/store/" + root}]
+        with TemporaryDirectory() as tmp:
+            fetch.side_effect = [
+                f"References: {root} {leaf}\n".encode(),
+                b"StorePath: leaf\n",
+            ]
+            refresh.capture(rows, Path(tmp) / "cache")
+            self.assertEqual(fetch.call_count, 2)
+            fetch.side_effect = [b"References: ../elsewhere\n"]
+            with self.assertRaises(ValueError):
+                refresh.capture(rows, Path(tmp) / "bad")

@@ -1,0 +1,253 @@
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from catalog import r2
+
+
+KEY_ID = "a" * 64
+PREFIX = f"v1/{KEY_ID}"
+STABLE = f"{PREFIX}/stable.json"
+EXPIRES = 200
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":")).encode()
+
+
+def pointer(sequence, snapshot_id):
+    return compact({"sequence": sequence, "snapshot_sha256": snapshot_id})
+
+
+def etag(bytes_):
+    return f'"{hashlib.md5(bytes_, usedforsecurity=False).hexdigest()}"'
+
+
+class PublisherTest(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.mirror = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.feed = self.mirror / PREFIX
+        shard = b"[]"
+        self.shard = f"shards/{hashlib.sha256(shard).hexdigest()}"
+        manifest = compact({"shards": [{"sha256": self.shard.split("/")[1]}]})
+        manifest_id = hashlib.sha256(manifest).hexdigest()
+        snapshot = compact({"sequence": 2, "manifest_sha256": manifest_id, "expires": EXPIRES})
+        snapshot_id = hashlib.sha256(snapshot).hexdigest()
+        self.candidate = pointer(2, snapshot_id)
+        self.previous = pointer(1, "b" * 64)
+        self.immutable = {
+            self.shard: shard,
+            f"manifests/{manifest_id}/manifest.json": manifest,
+            f"manifests/{manifest_id}/manifest.sig": b"m" * 64,
+            f"snapshots/{snapshot_id}/snapshot.json": snapshot,
+            f"snapshots/{snapshot_id}/snapshot.sig": b"s" * 64,
+        }
+        for key, data in (self.immutable | {"stable.json": self.candidate}).items():
+            path = self.feed / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        (self.feed / "shards" / ("c" * 64)).write_bytes(b"prior artifact")
+
+        self.bucket = {}
+        self.puts = []
+        self.public_reads = []
+        self.before_put = lambda key: None
+        self.after_put = lambda key: None
+        self.public_response = lambda key: (200, self.bucket[key])
+        self.now = stack.enter_context(patch.object(r2.time, "time", return_value=100))
+        stack.enter_context(patch.dict(r2.os.environ, {
+            "PATH": "/usr/bin",
+            "R2_ACCOUNT_ID": "d" * 32,
+            "AWS_ACCESS_KEY_ID": "test",
+            "AWS_SECRET_ACCESS_KEY": "test",
+            "AWS_ENDPOINT_URL_S3": "https://ignored.invalid",
+            "AWS_DEFAULT_REGION": "ignored",
+        }))
+        stack.enter_context(patch.object(r2.subprocess, "run", side_effect=self.aws))
+        stack.enter_context(patch.object(r2, "HTTPSConnection", side_effect=self.connect))
+
+    def aws(self, argv, *, env, capture_output, timeout, check):
+        self.assertEqual(argv[:5], [
+            "aws", "--endpoint-url", f"https://{'d' * 32}.r2.cloudflarestorage.com",
+            "--region", "auto",
+        ])
+        self.assertNotIn("AWS_ENDPOINT_URL_S3", env)
+        self.assertNotIn("AWS_DEFAULT_REGION", env)
+        self.assertEqual(env["AWS_MAX_ATTEMPTS"], "1")
+        self.assertEqual(env["AWS_CONFIG_FILE"], r2.os.devnull)
+        self.assertTrue(capture_output)
+        self.assertGreater(timeout, 0)
+        self.assertFalse(check)
+        operation, _, bucket, _, key, *args = argv[argv.index("s3api") + 1:]
+        self.assertEqual(bucket, "mise-nix-index")
+        self.assertTrue(key.startswith(f"{PREFIX}/"))
+
+        def error(code, action):
+            message = f"An error occurred ({code}) when calling the {action} operation:"
+            return subprocess.CompletedProcess(argv, 254, b"", message.encode())
+
+        if operation == "get-object":
+            if key not in self.bucket:
+                return error("NoSuchKey", "GetObject")
+            flag, range_, path = args
+            self.assertEqual(flag, "--range")
+            self.assertTrue(range_.startswith("bytes=0-"))
+            data = self.bucket[key]
+            Path(path).write_bytes(data[:int(range_.split("-")[1]) + 1])
+            return subprocess.CompletedProcess(argv, 0, compact({"ETag": etag(data)}), b"")
+
+        self.assertEqual(operation, "put-object")
+        self.assertEqual(args[0], "--body")
+        data = Path(args[1]).read_bytes()
+        condition = tuple(args[2:4])
+        cache_control = args[args.index("--cache-control") + 1]
+        self.puts.append((key, condition, cache_control))
+        hook_error = self.before_put(key)
+        if hook_error:
+            return error(hook_error, "PutObject")
+        existing = self.bucket.get(key)
+        if condition[0] == "--if-match":
+            self.assertEqual(key, STABLE)
+            allowed = existing is not None and etag(existing) == condition[1]
+        else:
+            self.assertEqual(condition, ("--if-none-match", "*"))
+            allowed = existing is None
+        if not allowed:
+            return error("PreconditionFailed", "PutObject")
+        self.bucket[key] = data
+        self.after_put(key)
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    def connect(self, host, *, timeout):
+        self.assertEqual(host, "nix.jdx.dev")
+        self.assertGreater(timeout, 0)
+        connection = Mock()
+
+        def request(method, path, *, headers):
+            self.assertEqual(method, "GET")
+            self.assertEqual(headers["User-Agent"], "mise-pkg")
+            self.assertEqual(headers["Cache-Control"], "no-cache")
+            self.assertTrue(path.startswith(f"/{PREFIX}/"))
+            key = path[1:]
+            self.public_reads.append(key)
+            status, data = self.public_response(key)
+            response = io.BytesIO(data)
+            response.status = status
+            connection.getresponse.return_value = response
+
+        connection.request.side_effect = request
+        return connection
+
+    def publish(self, previous=None):
+        r2.publish(self.mirror, KEY_ID, previous, EXPIRES)
+
+    def test_bootstrap_creates_only_referenced_objects_and_verifies_pointer(self):
+        self.assertIsNone(r2.get_pointer(KEY_ID))
+        self.publish()
+        expected = {f"{PREFIX}/{key}": data for key, data in self.immutable.items()}
+        self.assertEqual(self.bucket, expected | {STABLE: self.candidate})
+        self.assertEqual(self.public_reads, [*expected, STABLE])
+        self.assertEqual(self.puts[-1], (STABLE, ("--if-none-match", "*"), "no-cache"))
+        for key, condition, cache_control in self.puts[:-1]:
+            self.assertEqual(condition, ("--if-none-match", "*"))
+            self.assertEqual(cache_control, "public, max-age=31536000, immutable")
+        self.assertEqual(r2.get_pointer(KEY_ID), self.candidate)
+
+    def test_partial_immutable_writes_can_resume(self):
+        self.bucket[STABLE] = self.previous
+        failed_key = f"{PREFIX}/{list(self.immutable)[1]}"
+        self.before_put = lambda key: "InternalError" if key == failed_key else None
+        with self.assertRaisesRegex(RuntimeError, "InternalError"):
+            self.publish(self.previous)
+        self.assertEqual(set(self.bucket), {f"{PREFIX}/{self.shard}", STABLE})
+        self.assertEqual(self.bucket[STABLE], self.previous)
+
+        self.before_put = lambda key: None
+        self.publish(self.previous)
+        self.assertEqual(self.bucket[STABLE], self.candidate)
+        self.assertEqual(self.puts[-1], (STABLE, ("--if-match", etag(self.previous)), "no-cache"))
+
+    def test_conflicting_immutable_bytes_prevent_channel_write(self):
+        shard = f"{PREFIX}/{self.shard}"
+        self.bucket[shard] = b"{}"
+        with self.assertRaisesRegex(RuntimeError, "immutable R2 object differs"):
+            self.publish()
+        self.assertNotIn(STABLE, self.bucket)
+        self.assertEqual(self.bucket[shard], b"{}")
+
+    def test_public_immutable_mismatch_or_redirect_prevents_channel_write(self):
+        for response, error in (((200, b"[]\n"), "public bytes differ"), ((302, b""), "HTTP 302")):
+            with self.subTest(response=response):
+                self.public_response = lambda key: response
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.publish()
+                self.assertNotIn(STABLE, self.bucket)
+
+    def test_competing_channel_write_leaves_remote_pointer_untouched(self):
+        self.bucket[STABLE] = self.previous
+        competing = pointer(3, "e" * 64)
+
+        def compete(key):
+            if key == STABLE:
+                self.bucket[STABLE] = competing
+
+        self.before_put = compete
+        with self.assertRaisesRegex(RuntimeError, "PreconditionFailed"):
+            self.publish(self.previous)
+        self.assertEqual(self.bucket[STABLE], competing)
+        self.assertEqual(self.puts[-1][1], ("--if-match", etag(self.previous)))
+        self.assertNotIn(STABLE, self.public_reads)
+
+    def test_lost_channel_response_confirms_identical_pointer_and_retries(self):
+        def lose_response(key):
+            if key == STABLE:
+                raise subprocess.TimeoutExpired("aws", 60)
+
+        self.after_put = lose_response
+        self.publish()
+        self.assertEqual(self.bucket[STABLE], self.candidate)
+        self.assertEqual(self.public_reads[-1], STABLE)
+        self.publish()
+        self.assertEqual(sum(key == STABLE for key, _, _ in self.puts), 1)
+        self.assertEqual(self.public_reads.count(STABLE), 2)
+
+    def test_public_pointer_is_checked_after_successful_cas(self):
+        self.bucket[STABLE] = self.previous
+        self.public_response = lambda key: (200, self.previous if key == STABLE else self.bucket[key])
+        with self.assertRaisesRegex(RuntimeError, "public bytes differ.*stable.json"):
+            self.publish(self.previous)
+        self.assertEqual(r2.get_pointer(KEY_ID), self.candidate)
+
+    def test_expiration_is_rechecked_after_serving_verification(self):
+        def read(key):
+            self.now.return_value = EXPIRES
+            return 200, self.bucket[key]
+
+        self.public_response = read
+        with self.assertRaisesRegex(RuntimeError, "expired before the channel write"):
+            self.publish()
+        self.assertNotIn(STABLE, self.bucket)
+        self.assertEqual(len(self.puts), len(self.immutable))
+
+    def test_missing_or_unexpected_previous_pointer_aborts_before_uploads(self):
+        with self.assertRaisesRegex(RuntimeError, "differs from the trusted previous"):
+            self.publish(self.previous)
+        self.bucket[STABLE] = self.previous
+        with self.assertRaisesRegex(RuntimeError, "differs from the trusted previous"):
+            self.publish()
+        self.assertEqual(self.puts, [])
+
+    def test_journal_pointer_requires_exact_canonical_bytes(self):
+        self.assertEqual(r2.parse_pointer(self.previous), (1, "b" * 64))
+        for invalid in (self.previous + b"\n", pointer(True, "b" * 64), b"[]", b" " * 257):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    r2.parse_pointer(invalid)

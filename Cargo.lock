@@ -1221,10 +1221,12 @@ dependencies = [
  "hex",
  "mise-pkg-index",
  "mise-pkg-store",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "usage-rs",
 ]
 
 [[package]]
@@ -1232,6 +1234,7 @@ name = "mise-pkg-cli"
 version = "0.0.2"
 dependencies = [
  "ed25519-dalek",
+ "mise-pkg-catalog",
  "mise-pkg-index",
  "serde_json",
  "tempfile",
