@@ -168,6 +168,8 @@ impl<'a> Eval<'a> {
                 #[cfg(feature = "verified-sources")]
                 "pathExists" if self.archive_source().is_some() => Primitive::PathExists,
                 #[cfg(feature = "verified-sources")]
+                "warn" if self.archive_source().is_some() => Primitive::Warn(None),
+                #[cfg(feature = "verified-sources")]
                 "unsafeDiscardStringContext" if self.archive_source().is_some() => {
                     Primitive::DiscardStringContext
                 }

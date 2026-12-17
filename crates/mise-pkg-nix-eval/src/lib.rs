@@ -55,6 +55,10 @@
 //! `abort` and `builtins.abort` return [Error::Abort] when demanded.
 //! `builtins.addErrorContext` preserves the primary error. Trace messages
 //! are not rendered, so the context expression remains unevaluated.
+//! Verified archives support the value semantics of `builtins.warn` and
+//! `__warn`. They evaluate the warning string without printing it. The
+//! archive evaluator can discard context from plain strings and coercible
+//! sets, but cannot compute store dependencies or derivation output paths.
 //!
 //! `builtins.head` forces only the first element. `builtins.tail` returns the
 //! remaining elements without forcing any of them. Both require nonempty lists.

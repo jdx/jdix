@@ -57,6 +57,8 @@ pub(super) enum Primitive {
     #[cfg(feature = "verified-sources")]
     ReadDir,
     #[cfg(feature = "verified-sources")]
+    Warn(Option<Id>),
+    #[cfg(feature = "verified-sources")]
     DiscardStringContext,
     #[cfg(feature = "verified-sources")]
     UnsafeGetAttrPos(Option<Id>),
@@ -187,6 +189,17 @@ impl<'a> Eval<'a> {
                 Ok(Head::String(
                     mise_pkg_store::identity::placeholder(&name).into(),
                 ))
+            }
+            #[cfg(feature = "verified-sources")]
+            Primitive::Warn(None) => Ok(Head::Primitive(Primitive::Warn(Some(arg)))),
+            #[cfg(feature = "verified-sources")]
+            Primitive::Warn(Some(message)) => {
+                // Evaluate the message first, without writing untrusted archive
+                // text to the embedding application's stderr.
+                if !matches!(self.force(message, depth)?, Head::String(_)) {
+                    return Err(Error::Type("string warning message"));
+                }
+                self.force(arg, depth)
             }
             #[cfg(feature = "verified-sources")]
             Primitive::DiscardStringContext => {

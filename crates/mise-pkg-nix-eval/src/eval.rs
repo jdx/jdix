@@ -336,6 +336,10 @@ impl<'a> Eval<'a> {
                     Thunk::Done(Head::Primitive(Primitive::PathExists)),
                 );
                 globals.insert(
+                    "__warn",
+                    Thunk::Done(Head::Primitive(Primitive::Warn(None))),
+                );
+                globals.insert(
                     "__unsafeDiscardStringContext",
                     Thunk::Done(Head::Primitive(Primitive::DiscardStringContext)),
                 );
