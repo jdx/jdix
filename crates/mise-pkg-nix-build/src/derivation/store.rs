@@ -144,14 +144,19 @@ fn references(mut value: &str) -> Result<Vec<&str>, BuildError> {
         return Err(Invalid("NUL in argument or environment".into()));
     }
     let mut found = Vec::new();
-    while let Some((_, rest)) = value.split_once(STORE) {
+    while let Some(start) = value.find(STORE) {
+        let rest = &value[start + STORE.len()..];
         let len = rest.bytes().take_while(|&c| name_byte(c)).count();
         // Like Nix, treat only complete store names as references. A bare
         // mention of the store directory or a scrubbed hash is plain text.
         if check_name(&rest[..len]).is_ok() {
             found.push(&rest[..len]);
+            value = &rest[len..];
+        } else {
+            // Resume at the store directory's final slash, which can begin
+            // another one, as in `/nix/store/nix/store/<hash>-<name>`.
+            value = &value[start + STORE.len() - 1..];
         }
-        value = &rest[len..];
     }
     Ok(found)
 }
@@ -696,6 +701,26 @@ fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derivation_references_overlap_the_store_directory() {
+        let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+        fn found(value: &str) -> Vec<String> {
+            references(value)
+                .unwrap()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        }
+        assert_eq!(found(&format!("/nix/store/nix/store/{name}/bin")), [name]);
+        assert_eq!(found(&format!("/nix/store/x/nix/store/{name}")), [name]);
+        assert_eq!(
+            found(&format!("{STORE}{name}:{STORE}{name}/bin")),
+            [name, name]
+        );
+        // A bare store directory or scrubbed hash is not a reference.
+        assert!(found("/nix/store/ /nix/store/eeeeeeee-x /nix/store/").is_empty());
+    }
 
     #[test]
     fn nix32_matches_nix() {
