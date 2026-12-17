@@ -220,6 +220,9 @@ fn exposes_locked_source_metadata_like_call_flake() {
     let lock = root_lock(&pkgs);
     let result = closure(ROOT, &lock, &[("nixpkgs", &pkgs)], "meta").unwrap();
     let drv = &result.derivations[&result.drv_path].json;
+    // self.narHash is the hash of the root NAR that closure() builds.
+    let root = archive(&[("flake.nix", ROOT), ("flake.lock", &lock)]);
+    assert_ne!(root.hash, pkgs.hash);
     assert_eq!(
         drv["args"],
         json!([
@@ -229,7 +232,7 @@ fn exposes_locked_source_metadata_like_call_flake() {
             &REV[..7],
             "1700000000",
             pkgs.hash,
-            drv["args"][6]
+            root.hash
         ])
     );
     // The root source is a whole-archive input of the derivation.
@@ -253,7 +256,13 @@ fn follows_and_source_only_inputs() {
               };
             }"#,
     )]);
-    let data = archive(&[("message.txt", "from data\n"), ("sub/name.nix", r#""sub""#)]);
+    let data = archive(&[
+        ("hello world.txt", "spaced\n"),
+        ("message.txt", "from data\n"),
+        ("sub/name.nix", r#""sub""#),
+        ("sub/a b.txt", "path addition\n"),
+        ("sub/spaced.nix", r#"builtins.readFile (./. + "/a b.txt")"#),
+    ]);
     let mut nodes = json!({
         "nixpkgs": github("pkgs", &pkgs.hash),
         "tool": github("tool", &tool.hash),
@@ -281,6 +290,8 @@ fn follows_and_source_only_inputs() {
             (builtins.readFile "${data.outPath}/message.txt")
             (if builtins.pathExists "${data}/missing" then "yes" else "no")
             (builtins.concatStringsSep "," (builtins.attrNames (builtins.readDir data)))
+            (builtins.readFile "${data}/hello world.txt")
+            (import "${data}/sub/spaced.nix")
           ];
           tool = tool.packages.x86_64-linux.default;
           hello = nixpkgs.legacyPackages.x86_64-linux.hello;
@@ -292,7 +303,15 @@ fn follows_and_source_only_inputs() {
     let drv = &result.derivations[&result.drv_path].json;
     assert_eq!(
         drv["args"],
-        json!(["from data\n", "sub", "from data\n", "no", "message.txt,sub"])
+        json!([
+            "from data\n",
+            "sub",
+            "from data\n",
+            "no",
+            "hello world.txt,message.txt,sub",
+            "spaced\n",
+            "path addition\n"
+        ])
     );
     // Through follows, the tool's nixpkgs is the same value as the root's.
     assert_eq!(drv["env"]["tool"], drv["env"]["hello"]);

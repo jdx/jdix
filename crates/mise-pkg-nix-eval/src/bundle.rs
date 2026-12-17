@@ -198,6 +198,17 @@ pub(crate) fn source_suffix(suffix: &str) -> Result<&str> {
         .ok_or(Error::InvalidSourcePath)
 }
 
+// The store's rules for a relative path inside an archive: any component
+// name it accepts, but never an empty, current or parent component.
+#[cfg(feature = "verified-sources")]
+fn store_name(path: &str) -> bool {
+    path.len() <= MAX_PATH
+        && !path.contains(['\0', '\\', ':'])
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && part.len() <= 255)
+}
+
 fn valid_name(path: &str) -> bool {
     path.split('/').all(|part| {
         !matches!(part, "" | "." | "..")
@@ -265,10 +276,14 @@ impl SourcePath {
     }
 
     // Only grant access beneath an existing path value. Strings cannot
-    // select a tree, introduce parent components or replace the root.
+    // select a tree, introduce parent components or replace the root. Like
+    // an archive entry, the suffix may name anything the store accepts.
     #[cfg(feature = "verified-sources")]
     pub(crate) fn append_archive_path(&self, suffix: &str) -> Result<Self> {
-        let child = source_suffix(suffix)?;
+        let child = suffix
+            .strip_prefix('/')
+            .filter(|child| !child.is_empty() && store_name(child))
+            .ok_or(Error::InvalidSourcePath)?;
         let (_, mut tail) = self.target();
         if !tail.is_empty() {
             tail.push('/');
@@ -285,9 +300,11 @@ impl SourcePath {
     }
 
     /// A path inside an archive tree, named by a verified store path string.
+    /// Unlike a path literal, any name the store accepts can be spelled,
+    /// such as `hello world.nix`. Parent components are still rejected.
     #[cfg(feature = "verified-sources")]
     pub(crate) fn archive_entry(tree: TreeId, path: &str) -> Result<Self> {
-        if path.len() > MAX_PATH || !(path.is_empty() || valid_name(path)) {
+        if !(path.is_empty() || store_name(path)) {
             return Err(Error::InvalidSourcePath);
         }
         Ok(Self {

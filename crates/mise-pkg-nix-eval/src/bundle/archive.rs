@@ -12,6 +12,8 @@ pub(super) struct Archives<'a> {
     trees: Vec<Archive<'a>>,
     slots: Vec<OnceCell<(TreeId, String, Source<String>)>>,
     bytes: Cell<usize>,
+    // Lookup paths cached across all trees, including directories.
+    cached: Cell<usize>,
 }
 
 struct Archive<'a> {
@@ -88,6 +90,7 @@ impl<'a> Bundle<'a> {
                     trees,
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),
+                    cached: Cell::new(0),
                 }),
             },
             expr,
@@ -134,7 +137,7 @@ impl Archives<'_> {
         let index = match paths.get(path) {
             Some(index) => *index,
             None => {
-                if paths.len() >= 2 * (self.slots.len() + 1) {
+                if self.cached.get() >= 2 * (self.slots.len() + 1) {
                     return Err(Error::Limit);
                 }
                 let (name, entry) = archive.source.resolve(path).map_err(|e| match e.kind() {
@@ -147,6 +150,7 @@ impl Archives<'_> {
                     Entry::Symlink { .. } => return Err(Error::InvalidSourcePath),
                 };
                 paths.insert(path.into(), index);
+                self.cached.set(self.cached.get() + 1);
                 index
             }
         };
