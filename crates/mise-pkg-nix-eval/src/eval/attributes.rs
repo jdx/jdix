@@ -49,6 +49,11 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn has_field(&mut self, set: &Head<'a>, key: &str, depth: usize) -> Result<bool> {
+        if matches!(set, Head::FlakeSelf(_)) && key == "packages" {
+            // The field exists even while its value is being evaluated.
+            self.charge(1 + key.len())?;
+            return Ok(true);
+        }
         if let Head::Set(fields) = set {
             self.charge(1 + key.len())?;
             return Ok(self.lookup(fields, key)?.is_some());
@@ -69,6 +74,8 @@ impl<'a> Eval<'a> {
     fn try_select(&mut self, set: &Head<'a>, name: &str, depth: usize) -> Result<Option<Head<'a>>> {
         self.charge(1 + name.len())?;
         match set {
+            Head::FlakeSelf(id) if name == "packages" => self.force(*id, depth).map(Some),
+            Head::FlakeSelf(_) => Err(Error::Unsupported("flake self field other than packages")),
             Head::Builtins => Ok(Some(Head::Primitive(match name {
                 "typeOf" => Primitive::TypeOf,
                 "isAttrs" => Primitive::Is(Kind::Set),

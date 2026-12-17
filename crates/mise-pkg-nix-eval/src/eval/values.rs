@@ -99,6 +99,7 @@ impl<'a> Eval<'a> {
                 ancestors.pop();
                 Ok(Value::Attrs(result))
             }
+            Head::FlakeSelf(_) => Err(Error::Unsupported("flake self in plain data")),
             Head::Path(_) => Err(Error::Unsupported("path in plain data")),
             Head::Builtins => Err(Error::Unsupported("builtins attribute set")),
             Head::Recipe(_) => Err(Error::Unsupported("nested derivation")),

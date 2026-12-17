@@ -20,10 +20,13 @@ pub struct PackagePlan {
 ///
 /// Accepts a [version 7 lock](https://nix.dev/manual/nix/2.35/command-ref/new-cli/nix3-flake.html)
 /// with only an empty `root` node. The lock does not pin the root source itself.
-/// The caller owns the source identity. External inputs, reading `self`,
-/// and derivation attributes beyond name, system, builder and args are
-/// unsupported. Argument list items may be strings, integers, booleans, null
-/// or nested lists of those values. Required attributes remain strings.
+/// The caller owns the source identity. The outputs function can refer to
+/// `self.packages`, for example to alias `self.packages.x86_64-linux.tool`
+/// as the default package. No other `self` fields are exposed. Even testing
+/// for source metadata or using a fallback for it is unsupported.
+/// External inputs and derivation attributes beyond name, system, builder
+/// and args are unsupported. Argument list items may be strings, integers,
+/// booleans, null or nested lists of those values. Required attributes remain strings.
 /// No lock generation, fetching, build or fallback occurs.
 pub fn plan_locked_package(
     source: &str,

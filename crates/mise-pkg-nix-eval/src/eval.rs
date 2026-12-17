@@ -70,6 +70,9 @@ enum Head<'a> {
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
+    // Only the packages field is known. An ordinary set would silently
+    // report absent metadata for presence tests and selection fallbacks.
+    FlakeSelf(Id),
     Primitive(Primitive),
     Recipe(Id),
     Closure(&'a Param, &'a Expr, Env<'a>),
@@ -110,11 +113,21 @@ pub(crate) fn package(
     let (mut eval, globals) = Eval::new(expr, true, bundle)?;
     let root = eval.evaluate(expr, &globals, 0)?;
     let outputs = eval.select(root, "outputs", 0)?;
-    // Root-only flakes can bind self, but reading it needs the recursive graph.
-    let this = eval.push(Thunk::Unsupported("recursive flake self"));
+    // The outputs function receives its own result lazily. Demanding self
+    // while computing the outer set is a strict cycle.
+    let this = eval.push(Thunk::Busy);
     let args = eval.push(Thunk::Done(Head::Set(Rc::new(vec![("self".into(), this)]))));
-    let mut result = eval.apply(outputs, args, 0)?;
-    for component in ["packages", system, name] {
+    let Head::Set(fields) = eval.apply(outputs, args, 0)? else {
+        return Err(Error::Type("flake outputs attribute set"));
+    };
+    let packages = eval
+        .lookup(&fields, "packages")?
+        .ok_or_else(|| Error::Missing("packages".into()))?;
+    // Publish the original field before forcing it. All aliases share the
+    // same memoized thunks, cycle detection and evaluation budget.
+    eval.heap[this] = Thunk::Done(Head::FlakeSelf(packages));
+    let mut result = eval.force(packages, 0)?;
+    for component in [system, name] {
         result = eval.select(result, component, 0)?;
     }
     let Head::Recipe(id) = result else {
@@ -236,7 +249,7 @@ impl<'a> Eval<'a> {
                         return self.force(id, depth);
                     }
                 }
-                Head::Builtins => return self.select(set, name, depth),
+                Head::Builtins | Head::FlakeSelf(_) => return self.select(set, name, depth),
                 Head::Recipe(_) => {
                     return Err(Error::Unsupported("derivation attribute selection"));
                 }
@@ -392,6 +405,9 @@ impl<'a> Eval<'a> {
                         Head::String(s) => {
                             self.charge(s.len())?;
                             output.push_str(&s);
+                        }
+                        Head::FlakeSelf(_) => {
+                            return Err(Error::Unsupported("flake self interpolation"));
                         }
                         Head::Path(_) => return Err(Error::Unsupported("path interpolation")),
                         Head::Set(_) | Head::Recipe(_) => {
