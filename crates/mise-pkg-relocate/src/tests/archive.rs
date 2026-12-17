@@ -178,3 +178,47 @@ fn macho_archive_rejects_mixed_members_and_unterminated_literals() {
     member(&mut bytes, b"unterminated.o", &data);
     rejected(bytes);
 }
+
+// __bss can precede __cstring in the section table despite having no
+// file range. Its virtual address is beyond all file-backed data.
+fn with_bss(path: &str) -> Vec<u8> {
+    let mut data = object(path);
+    let size = (data.len() - STRINGS - 8) as u32;
+    data.splice(SECTION..SECTION, [0; 80]);
+    put(&mut data, 20, (STRINGS + 80 - 32) as u32);
+    put(&mut data, 36, 72 + 160);
+    put(&mut data, 64, size + 16);
+    put(&mut data, 72, (STRINGS + 80) as u32);
+    put(&mut data, 96, 2);
+    data[SECTION..SECTION + 5].copy_from_slice(b"__bss");
+    data[SECTION + 16..SECTION + 22].copy_from_slice(b"__DATA");
+    put(&mut data, SECTION + 32, size);
+    put(&mut data, SECTION + 40, 16);
+    put(&mut data, SECTION + 64, 1);
+    put(&mut data, SECTION + 80 + 48, (STRINGS + 80) as u32);
+    put(&mut data, SYMTAB + 80 + 16, (STRINGS + 80) as u32 + size);
+    data
+}
+
+#[test]
+fn macho_archive_separates_zero_fill_from_file_ranges() {
+    let wrap = |object: &[u8]| {
+        let mut bytes = b"!<arch>\n".to_vec();
+        member(&mut bytes, b"bss.o", object);
+        bytes
+    };
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let mut bytes = wrap(&with_bss(ROOT));
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
+    assert_eq!(
+        bytes,
+        wrap(&with_bss(paths.by_source[ROOT].to_str().unwrap()))
+    );
+
+    for (offset, value) in [(32, 0), (40, 17), (48, 1), (60, 1), (64, 0)] {
+        let mut data = with_bss(ROOT);
+        put(&mut data, SECTION + offset, value);
+        rejected(wrap(&data));
+    }
+}

@@ -100,17 +100,33 @@ fn cstrings(header: &macho::MachHeader64<LE>, object: &[u8]) -> Option<Range<usi
             .then_some(())
     };
     let mut previous = start;
+    // Zero-fill entries may be interleaved with ordinary sections in the
+    // table. Their virtual ranges follow the entire file-backed segment.
+    let mut zero_fill_end = segment.filesize.get(LE);
     let mut strings = None;
     for section in sections {
         let offset = section.offset.get(LE) as usize;
+        let relocations = section.nreloc.get(LE);
+        let cstring = &section.sectname == b"__cstring\0\0\0\0\0\0\0";
+        if matches!(
+            section.flags.get(LE).typ(),
+            macho::S_ZEROFILL | macho::S_THREAD_LOCAL_ZEROFILL
+        ) {
+            let addr = section.addr.get(LE);
+            if cstring || offset != 0 || relocations != 0 || addr < zero_fill_end {
+                return None;
+            }
+            zero_fill_end = addr.checked_add(section.size.get(LE))?;
+            (zero_fill_end <= segment.vmsize.get(LE)).then_some(())?;
+            continue;
+        }
         let limit = offset.checked_add(usize::try_from(section.size.get(LE)).ok()?)?;
         if offset < previous || limit > end || section.addr.get(LE) != (offset - start) as u64 {
             return None;
         }
         previous = limit;
-        let relocations = section.nreloc.get(LE);
         outside(section.reloff.get(LE), u64::from(relocations) * 8)?;
-        if &section.sectname == b"__cstring\0\0\0\0\0\0\0" {
+        if cstring {
             if strings.is_some()
                 || &section.segname != b"__TEXT\0\0\0\0\0\0\0\0\0\0"
                 || section.flags.get(LE) != macho::S_CSTRING_LITERALS.to_flags()
