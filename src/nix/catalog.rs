@@ -74,6 +74,24 @@ pub fn select<'a, 'v>(
 /// Publishers must retain supported historical rows in fresh catalogs. If a
 /// row disappears or changes, this returns [SelectError::NoMatch] instead of
 /// trying a different version or falling back to an expired snapshot.
+///
+/// After a wait, reopen the accepted shard at the time of use. Perform any
+/// required online refresh separately and propagate refresh failures.
+///
+/// ```no_run
+/// # #[cfg(unix)]
+/// # fn use_lock(client: &mise_pkg::nix::catalog::feed::Client,
+/// #     pin: &mise_pkg::nix::catalog::InstallRecord,
+/// #     clock: impl FnMut() -> std::io::Result<u64>,
+/// #     install: impl FnOnce(mise_pkg::nix::catalog::Output<'_>) -> Result<(), Box<dyn std::error::Error>>,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// use mise_pkg::nix::catalog::select_locked;
+/// client.with_cached("jq", "x86_64-linux", clock, |shard| {
+///     let output = select_locked(shard, "jq", "x86_64-linux", "jq", "1.8.2", "bin", pin)?;
+///     install(output)
+/// })?
+/// # }
+/// ```
 pub fn select_locked<'a>(
     shard: &'a Shard,
     tool: &str,

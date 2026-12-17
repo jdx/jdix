@@ -3,7 +3,7 @@
 
 mod cache;
 
-use super::{Checkpoint, Error};
+use super::{Checkpoint, Error, Snapshot};
 use crate::{Shard, digest};
 use cache::{Cache, Object};
 use std::io::{self, Read};
@@ -84,6 +84,7 @@ impl Client {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Shard> {
         self.load(tool, system, now, true, fetch)
+            .map(|(shard, _)| shard)
     }
 
     /// Use the accepted checkpoint without consulting the channel. Fetch
@@ -97,13 +98,44 @@ impl Client {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Shard> {
         self.load(tool, system, now, false, fetch)
+            .map(|(shard, _)| shard)
     }
 
     /// Offline only. Missing, corrupt or expired metadata is an error.
     pub fn cached(&self, tool: &str, system: &str, now: u64) -> Result<Shard> {
-        self.current(tool, system, now, |_| {
-            Err::<io::Empty, _>(io::ErrorKind::NotFound.into())
-        })
+        self.current(tool, system, now, offline)
+    }
+
+    /// Reopen the accepted shard offline immediately before use. Supply a
+    /// trusted clock in Unix seconds. It runs before verification and again
+    /// after cache synchronization, outside the publication lock.
+    ///
+    /// Match the independent request and full saved lock inside `consume`.
+    /// Only a borrow is provided, so an installer cannot return the verified
+    /// shard for later use. A returned record alone is not authorization.
+    /// This checks a point in time. Another writer can advance the checkpoint
+    /// during the callback. Never retry a failure against a different source.
+    ///
+    /// ```compile_fail
+    /// # use mise_pkg_index::feed::Client;
+    /// # fn example(client: &Client) {
+    /// let escaped = client.with_cached("demo", "x86_64-linux", || Ok(150), |s| s);
+    /// # }
+    /// ```
+    pub fn with_cached<T>(
+        &self,
+        tool: &str,
+        system: &str,
+        mut clock: impl FnMut() -> io::Result<u64>,
+        consume: impl FnOnce(&Shard) -> T,
+    ) -> Result<T> {
+        let (shard, snapshot) = self.load(tool, system, clock()?, false, offline)?;
+        snapshot.doc.check_time(clock()?)?;
+        // The clock callback can itself yield to a concurrent refresh.
+        if snapshot.checkpoint() != &self.floor()? {
+            return Err(Error::Rollback.into());
+        }
+        Ok(consume(&shard))
     }
 
     fn load<R: Read>(
@@ -113,7 +145,7 @@ impl Client {
         now: u64,
         refresh: bool,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<Shard> {
+    ) -> Result<(Shard, Snapshot)> {
         let previous = self.floor()?;
         let target = if refresh {
             let reader = fetch(&format!("{}/stable.json", self.prefix))?;
@@ -150,8 +182,12 @@ impl Client {
         let shard = manifest.open(tool, system, &data.bytes)?;
         self.cache
             .commit(&target, [meta, sig, doc, doc_sig, data])?;
-        Ok(shard)
+        Ok((shard, snapshot))
     }
+}
+
+fn offline(_: &str) -> io::Result<io::Empty> {
+    Err(io::ErrorKind::NotFound.into())
 }
 
 fn bounded(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
