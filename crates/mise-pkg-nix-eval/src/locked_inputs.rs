@@ -6,9 +6,11 @@
 //! declarations. [reconcile_all] checks all supplied flake trees. Callers must
 //! independently authenticate the lock and root and verify each source tree.
 //! [crate::plan_locked_package_graph] accepts file maps for non-root nodes.
+//! [fetch_pins] lists download locations without contacting them.
 //! With `verified-sources`, the `verified` module accepts full archive indexes.
 
 mod declarations;
+mod fetch;
 mod source;
 mod trees;
 mod wire;
@@ -17,6 +19,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub use declarations::reconcile;
+pub use fetch::{FetchPin, Location, fetch_pins};
 pub use source::{Forge, Source};
 pub(crate) use trees::Prepared;
 pub use trees::{FlakeInput, reconcile_all};
@@ -46,12 +49,20 @@ pub enum Error {
     DeclarationMismatch(String),
     SharedNode(String),
     SourceSet,
-    AtNode { node: String, error: Box<Error> },
+    AtNode {
+        node: String,
+        error: Box<Error>,
+    },
     UnsupportedVersion(u64),
     MissingNode(String),
-    MissingInput { node: String, input: String },
+    MissingInput {
+        node: String,
+        input: String,
+    },
     Unlocked(String),
     UnsupportedSource(String),
+    /// A node type that cannot be fetched, such as `git` or `path`.
+    UnsupportedType(String),
     InvalidSource(String),
     Cycle,
     Unreachable,
@@ -83,6 +94,7 @@ impl fmt::Display for Error {
             }
             Self::Unlocked(id) => write!(f, "missing source pin on node {id:?}"),
             Self::UnsupportedSource(id) => write!(f, "unsupported locked source on node {id:?}"),
+            Self::UnsupportedType(kind) => write!(f, "unsupported input type {kind:?}"),
             Self::InvalidSource(id) => write!(f, "invalid locked source on node {id:?}"),
             Self::Cycle => f.write_str("cyclic flake inputs or follows"),
             Self::Unreachable => f.write_str("unreachable flake lock nodes"),

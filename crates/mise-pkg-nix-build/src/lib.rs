@@ -6,7 +6,8 @@
 //! These constructors and [BuildPlan::from_runtime] require Linux Bubblewrap.
 //! [BuildPlan::from_json] relies on caller-provided isolation.
 //! [FlakeSources::plan_package] inspects a package from pinned input archives
-//! offline. Its result cannot be passed to a [BuildPlan].
+//! offline. Its result cannot be passed to a [BuildPlan]. [FetchedSources]
+//! downloads those archives through a caller-supplied transport.
 //! Only execute trusted code. The caller owns resource limits.
 //!
 //! [BuildGraph] schedules a v4 graph directly on Linux. Supply staged inputs from
@@ -28,7 +29,7 @@ mod sandbox;
 mod sources;
 
 pub use derivation::{BuildCache, BuildGraph, LockedFlake, LockedFlakeBundle, StagedBuilder};
-pub use sources::{BoundSource, FlakeSources};
+pub use sources::{BoundSource, FetchedSources, FlakeSources};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +55,12 @@ pub enum BuildError {
     Isolation(#[source] std::io::Error),
     #[error("private build I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("fetching {url}: {source}")]
+    Fetch {
+        url: String,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Identifies the input edge in the official derivation. Use the base names

@@ -1,0 +1,300 @@
+use super::*;
+use crate::FlakeSources;
+use flate2::{Compression, write::GzEncoder};
+use mise_pkg_store::source::{Entry, VerifiedSource};
+use serde_json::json;
+use std::cell::RefCell;
+use std::io::Write;
+
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+const FLAKE: &[u8] = b"{ outputs = { self }: { }; }\n";
+const RUN: &[u8] = b"#!/bin/sh\necho hi\n";
+
+fn entry(
+    tar: &mut tar::Builder<Vec<u8>>,
+    path: &str,
+    kind: tar::EntryType,
+    mode: u32,
+    data: &[u8],
+    link: &str,
+) {
+    let mut header = tar::Header::new_gnu();
+    let gnu = header.as_gnu_mut().unwrap();
+    gnu.name[..path.len()].copy_from_slice(path.as_bytes());
+    gnu.linkname[..link.len()].copy_from_slice(link.as_bytes());
+    header.set_entry_type(kind);
+    header.set_mode(mode);
+    header.set_size(data.len() as u64);
+    header.set_cksum();
+    tar.append(&header, data).unwrap();
+}
+
+// Shaped like a GitHub archive: a PAX global header with the commit, then
+// everything under a single "<repo>-<rev>/" directory.
+fn github_tarball(flake: &[u8]) -> Vec<u8> {
+    use tar::EntryType::*;
+    let top = format!("lib-{REV}");
+    let mut tar = tar::Builder::new(Vec::new());
+    let comment = format!("52 comment={REV}\n");
+    entry(
+        &mut tar,
+        "pax_global_header",
+        XGlobalHeader,
+        0o666,
+        comment.as_bytes(),
+        "",
+    );
+    entry(&mut tar, &format!("{top}/"), Directory, 0o775, b"", "");
+    entry(&mut tar, &format!("{top}/bin/"), Directory, 0o775, b"", "");
+    entry(&mut tar, &format!("{top}/bin/run"), Regular, 0o775, RUN, "");
+    entry(
+        &mut tar,
+        &format!("{top}/flake.nix"),
+        Regular,
+        0o664,
+        flake,
+        "",
+    );
+    entry(
+        &mut tar,
+        &format!("{top}/run"),
+        Symlink,
+        0o777,
+        b"",
+        "bin/run",
+    );
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&tar.into_inner().unwrap()).unwrap();
+    gz.finish().unwrap()
+}
+
+// The expected NAR, written token by token from the published format.
+fn expected_nar() -> Vec<u8> {
+    let tokens: [&[u8]; _] = [
+        b"nix-archive-1",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"bin",
+        b"node",
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"run",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"executable",
+        b"",
+        b"contents",
+        RUN,
+        b")",
+        b")",
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"flake.nix",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        FLAKE,
+        b")",
+        b")",
+        b"entry",
+        b"(",
+        b"name",
+        b"run",
+        b"node",
+        b"(",
+        b"type",
+        b"symlink",
+        b"target",
+        b"bin/run",
+        b")",
+        b")",
+        b")",
+    ];
+    let mut out = Vec::new();
+    for token in tokens {
+        out.extend_from_slice(&(token.len() as u64).to_le_bytes());
+        out.extend_from_slice(token);
+        out.resize(out.len().next_multiple_of(8), 0);
+    }
+    out
+}
+
+fn sri(bytes: &[u8]) -> String {
+    use base64::prelude::*;
+    format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(bytes)))
+}
+
+fn github(nar_hash: &str, inputs: serde_json::Value) -> serde_json::Value {
+    json!({
+        "inputs": inputs,
+        "locked": {"type": "github", "owner": "demo", "repo": "lib", "rev": REV, "narHash": nar_hash},
+        "original": {"type": "github", "owner": "demo", "repo": "lib"},
+    })
+}
+
+// "lib" and "lib_2" are separate labels with identical pins. "alias"
+// follows "lib" and shares its label.
+fn lock(nar_hash: &str) -> String {
+    json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"lib": "lib", "alias": ["lib"], "other": "other"}},
+        "lib": github(nar_hash, json!({})),
+        "other": github(nar_hash, json!({"lib": "lib_2"})),
+        "lib_2": github(nar_hash, json!({})),
+    }})
+    .to_string()
+}
+
+fn digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text).into()
+}
+
+const URL: &str =
+    "https://github.com/demo/lib/archive/0123456789abcdef0123456789abcdef01234567.tar.gz";
+
+#[test]
+fn fetches_github_archive_once_per_pin() {
+    let nar_hash = sri(&expected_nar());
+    let lock = lock(&nar_hash);
+    let requests = RefCell::new(Vec::new());
+    let archive = github_tarball(FLAKE);
+    let fetched = FetchedSources::fetch(&lock, digest(&lock), |url| {
+        requests.borrow_mut().push(url.to_owned());
+        Ok(archive.as_slice())
+    })
+    .unwrap();
+    assert_eq!(requests.into_inner(), [URL]);
+    assert_eq!(fetched.downloads(), 1);
+    let archives = fetched.archives();
+    assert_eq!(
+        archives.keys().collect::<Vec<_>>(),
+        ["lib", "lib_2", "other"]
+    );
+    assert!(archives.values().all(|nar| *nar == expected_nar()));
+
+    let tree = VerifiedSource::verify(fetched.nar("lib").unwrap(), &nar_hash).unwrap();
+    let entries: BTreeMap<_, _> = tree.entries().collect();
+    assert_eq!(
+        entries[b"bin/run".as_slice()],
+        &Entry::Regular {
+            contents: RUN,
+            executable: true
+        }
+    );
+    assert!(
+        matches!(entries[b"run".as_slice()], Entry::Symlink { target } if &**target == b"bin/run")
+    );
+
+    let sources = FlakeSources::verify(&lock, digest(&lock), &archives).unwrap();
+    assert_eq!(
+        sources.source("lib_2").unwrap().flake_nix(),
+        Some(std::str::from_utf8(FLAKE).unwrap())
+    );
+}
+
+#[test]
+fn tampered_archive_fails_on_nar_hash() {
+    let lock = lock(&sri(&expected_nar()));
+    let tampered = github_tarball(b"{ outputs = { self }: { x = 1; }; }\n");
+    let err = FetchedSources::fetch(&lock, digest(&lock), |_| Ok(tampered.as_slice()))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, BuildError::Invalid(message) if message.contains("SHA-256 mismatch")),
+        "{err}"
+    );
+}
+
+#[test]
+fn fetches_tarball_and_forge_urls() {
+    let nar_hash = sri(&expected_nar());
+    let lock = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"a": "a", "b": "b", "c": "c"}},
+        "a": {"flake": false, "locked": {"type": "tarball", "url": "https://example.com/a.tar.gz", "narHash": nar_hash}},
+        "b": {"flake": false, "locked": {
+            "type": "github", "host": "git.example.com", "owner": "o", "repo": "r", "rev": REV, "narHash": nar_hash,
+        }},
+        "c": {"flake": false, "locked": {
+            "type": "gitlab", "owner": "g%2Fs", "repo": "r", "rev": REV, "narHash": nar_hash,
+        }},
+    }})
+    .to_string();
+    let requests = RefCell::new(Vec::new());
+    let archive = github_tarball(FLAKE);
+    let fetched = FetchedSources::fetch(&lock, digest(&lock), |url| {
+        requests.borrow_mut().push(url.to_owned());
+        Ok(archive.as_slice())
+    })
+    .unwrap();
+    let mut requests = requests.into_inner();
+    requests.sort();
+    assert_eq!(
+        requests,
+        [
+            "https://example.com/a.tar.gz".to_string(),
+            format!("https://git.example.com/api/v3/repos/o/r/tarball/{REV}"),
+            format!(
+                "https://gitlab.com/api/v4/projects/g%2Fs%2Fr/repository/archive.tar.gz?sha={REV}"
+            ),
+        ]
+    );
+    assert_eq!(fetched.archives().len(), 3);
+}
+
+#[test]
+fn fails_closed_before_or_during_transfer() {
+    let nar_hash = sri(&expected_nar());
+    let lock = lock(&nar_hash);
+    let never = |_: &str| -> io::Result<&[u8]> { panic!("unexpected request") };
+
+    let err = FetchedSources::fetch(&lock, [0; 32], never).err().unwrap();
+    assert!(err.to_string().contains("digest mismatch"), "{err}");
+
+    let git = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"src": "src"}},
+        "src": {"locked": {"type": "git", "url": "https://example.com/r.git", "rev": REV, "narHash": nar_hash}},
+    }})
+    .to_string();
+    let err = FetchedSources::fetch(&git, digest(&git), never)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, BuildError::Unsupported(message) if message.contains("unsupported input type \"git\"")),
+        "{err}"
+    );
+
+    let err = FetchedSources::fetch(&lock, digest(&lock), |_| -> io::Result<&[u8]> {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "offline"))
+    })
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&err, BuildError::Fetch { url, .. } if url == URL),
+        "{err}"
+    );
+
+    let err = FetchedSources::fetch(&lock, digest(&lock), |_| Ok(b"PK\x03\x04".as_slice()))
+        .err()
+        .unwrap();
+    assert!(matches!(err, BuildError::Unsupported(_)), "{err}");
+
+    // An endless response stops at the remaining budget.
+    let err = FetchedSources::fetch(&lock, digest(&lock), |_| Ok(io::repeat(0)))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("budget"), "{err}");
+}

@@ -1,4 +1,7 @@
+mod fetch;
 mod inputs;
+
+pub use fetch::FetchedSources;
 
 use crate::BuildError;
 use mise_pkg_nix_eval::locked_inputs::{self, Graph, Source};

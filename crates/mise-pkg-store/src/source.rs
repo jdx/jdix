@@ -11,7 +11,9 @@
 //! ```
 
 mod large;
+mod tarball;
 pub use large::LargeSource;
+pub use tarball::{TarballLimits, TarballNar, nar_from_tarball};
 
 use crate::nar::{self, Root, Sink, invalid};
 use base64::prelude::*;

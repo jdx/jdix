@@ -25,6 +25,37 @@ let module = helpers.file("module.nix")?;
 
 Each full archive must match its node's `narHash`, including files outside the selected `dir`. Reads stay inside that directory and reject symlinks. `flake_nix()` returns the selected UTF-8 entrypoint for flakes and `None` for source-only inputs. Limit downloads separately. The graph accepts at most 64 MiB of NARs, 100,000 entries and 8 MiB of indexed paths in total.
 
+### Fetch locked inputs
+
+`FetchedSources::fetch` produces those archives from the lock and a transport you supply. The transport is a closure that receives an HTTPS URL and returns a reader. The library never opens a network connection itself.
+
+```rust
+use mise_pkg_nix_build::{FetchedSources, FlakeSources};
+
+let fetched = FetchedSources::fetch(lock, lock_sha256, |url| http_get(url))?;
+let sources = FlakeSources::verify(lock, lock_sha256, &fetched.archives())?;
+```
+
+| Locked `type` | Download |
+| --- | --- |
+| `github` | `https://github.com/<owner>/<repo>/archive/<rev>.tar.gz`, or `https://<host>/api/v3/repos/<owner>/<repo>/tarball/<rev>` when `host` is set |
+| `gitlab` | `https://<host or gitlab.com>/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?sha=<rev>` |
+| `tarball` | The locked `url`, which must use HTTPS and contain no credentials |
+
+Every other type, including `git`, `path`, `indirect` and `mercurial`, fails with `BuildError::Unsupported` before any request is made. So do fetcher attributes that could change the tree, such as `submodules`.
+
+Each archive is decompressed (gzip, xz or plain tar) and unpacked in memory. Nothing is written to disk. As Nix does, the single top-level directory is stripped and the tree is serialized as a NAR, with sorted entries, only the executable bit and symlinks kept as links. The NAR's SHA-256 must match the node's `narHash` before anything is returned. Absolute paths, `..`, device files, FIFOs, hard links to anything but an earlier regular file in the same archive, and archives with more than one top-level entry are rejected.
+
+Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Transfers are bounded by the remaining budget, using the same totals as `FlakeSources::verify`: 64 MiB of NARs and 100,000 entries, with each label charged. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
+
+`FlakeSources::verify` currently accepts only `github` and `gitlab` nodes on the default host. Fetched `tarball` and custom-host nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources`.
+
+An ignored test downloads two small inputs from github.com with `curl` and checks them against the `narHash` values of a real lock:
+
+```sh
+cargo test --locked -p mise-pkg-nix-build --test fetch -- --ignored
+```
+
 ### Check declarations before evaluation
 
 Call `sources.check_declarations(&root, root_sha256)?` to authenticate the separate root bundle and check every flake's declarations against the original lock edges, including unused children and exact follows paths. Obtain `root_sha256` independently using `LockedFlakeBundle::digest` on trusted sources. This step parses the entrypoints without evaluating outputs or resolving imports.

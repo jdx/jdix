@@ -106,7 +106,7 @@ pub(super) fn component(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
 }
 
-fn sha256_sri(hash: &str) -> bool {
+pub(super) fn sha256_sri(hash: &str) -> bool {
     let Some(digest) = hash.strip_prefix("sha256-") else {
         return false;
     };
