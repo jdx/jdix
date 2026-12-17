@@ -369,7 +369,7 @@ impl BuildPlan {
             } else if cfg!(target_os = "macos") {
                 "mise-pkg-nix-build-seatbelt-v1"
             } else {
-                "mise-pkg-nix-build-bwrap-v1"
+                "mise-pkg-nix-build-bwrap-v2"
             },
             prefix,
             staged,

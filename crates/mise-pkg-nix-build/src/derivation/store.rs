@@ -299,6 +299,28 @@ fn split_source(source: &str) -> Result<(&str, &str), BuildError> {
     Ok((name, suffix))
 }
 
+/// The rest of an absolute link target below `/nix/store`, matched by
+/// components as the kernel does, so `/nix//store/` and `/./nix/store/` count.
+/// The rest keeps its own syntax for the resolver to check.
+fn store_relative(target: &str) -> Option<&str> {
+    let mut rest = target.strip_prefix('/')?;
+    for expected in ["nix", "store"] {
+        loop {
+            if rest.is_empty() {
+                return None;
+            }
+            let (part, tail) = rest.split_once('/').unwrap_or((rest, ""));
+            rest = tail;
+            match part {
+                "" | "." => {}
+                _ if part == expected => break,
+                _ => return None,
+            }
+        }
+    }
+    Some(rest)
+}
+
 /// Follow a store path to its private file or directory as the builder would
 /// see it: absolute links through `/nix/store` and relative links between
 /// objects stay inside the mounted closure. Anything else is rejected.
@@ -348,7 +370,7 @@ fn resolve(source: &str, closure: &BTreeMap<String, LocalObject>) -> Result<Path
                 let target = fs::read_link(&path)?;
                 let target = target.to_str().filter(|_| links <= 40).ok_or_else(fail)?;
                 logical.pop();
-                let relative = if let Some(rest) = target.strip_prefix(STORE) {
+                let relative = if let Some(rest) = store_relative(target) {
                     logical.clear();
                     rest
                 } else if target.starts_with('/') {
@@ -676,24 +698,29 @@ impl StoreOutput {
 pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            make_writable(path, 0)?;
+            make_writable(path)?;
             fs::remove_dir_all(path)
         }
         result => result,
     }
 }
 
-fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
-    if depth > 256 || !path.symlink_metadata()?.is_dir() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    for entry in fs::read_dir(path)? {
-        make_writable(&entry?.path(), depth + 1)?;
+/// Let the owner remove every directory below `path`, however deep a builder
+/// nested it. Symlinks are never followed.
+fn make_writable(path: &Path) -> io::Result<()> {
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if !dir.symlink_metadata()?.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+        for entry in fs::read_dir(&dir)? {
+            pending.push(entry?.path());
+        }
     }
     Ok(())
 }
@@ -720,6 +747,25 @@ mod tests {
         );
         // A bare store directory or scrubbed hash is not a reference.
         assert!(found("/nix/store/ /nix/store/eeeeeeee-x /nix/store/").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_cleanup_removes_deep_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("build");
+        let mut dirs = vec![top.clone()];
+        for _ in 0..300 {
+            dirs.push(dirs.last().unwrap().join("d"));
+        }
+        fs::create_dir_all(dirs.last().unwrap()).unwrap();
+        fs::write(dirs.last().unwrap().join("f"), "").unwrap();
+        for dir in dirs.iter().rev() {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        remove_tree(&top).unwrap();
+        assert!(!top.exists());
     }
 
     #[test]
@@ -783,6 +829,26 @@ mod tests {
             busybox
         );
         assert_eq!(resolve(a, &closure).unwrap(), root.join("a"));
+        // Absolute links match `/nix/store` by components, as the kernel does.
+        let busybox_name = &b[11..];
+        for (link, target) in [
+            ("double", format!("/nix//store/{busybox_name}/bin/busybox")),
+            ("dot", format!("/./nix/./store//{busybox_name}/bin/busybox")),
+            ("storex", format!("/nix/storex/{busybox_name}/bin/busybox")),
+            (
+                "up",
+                format!("/nix/../nix/store/{busybox_name}/bin/busybox"),
+            ),
+        ] {
+            symlink(target, root.join("a/bin").join(link)).unwrap();
+        }
+        for link in ["double", "dot"] {
+            assert_eq!(
+                resolve(&format!("{a}/bin/{link}"), &closure).unwrap(),
+                busybox,
+                "{link}"
+            );
+        }
         fs::write(root.join("a/regular"), "").unwrap();
         symlink("regular/../bin", root.join("a/through-file")).unwrap();
         symlink("regular/.", root.join("a/file-dot")).unwrap();
@@ -795,6 +861,9 @@ mod tests {
             "file-dot",
             "regular/",
             "regular/../bin/sh",
+            "bin/storex",
+            // `..` before the store directory is not interpreted: fail closed.
+            "bin/up",
         ] {
             assert!(
                 resolve(&format!("{a}/{source}"), &closure).is_err(),

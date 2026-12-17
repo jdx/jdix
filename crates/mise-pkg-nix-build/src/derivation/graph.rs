@@ -1,6 +1,6 @@
 use super::store::{Context, Pool, StoreInputs, StoreOutput, StorePlan, check_references};
 use super::store::{check_sandbox_paths, nix32, private_dir};
-use super::{Derivation, Document, STORE, check_name};
+use super::{Derivation, Document, STORE};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,8 +137,9 @@ impl BuildGraph {
             }
             // Check even the last consumer's literal references before
             // starting work. A local dependency's output can make more objects
-            // available, known only once it is built. Planning that node
-            // checks its references against its actual closure again.
+            // available, known only once it is built, but only a verified
+            // object or a declared output. Planning that node checks its
+            // references against its actual closure again.
             let closure = pool.closure(external)?;
             let out = drv.outputs["out"].path.as_str();
             check_references(drv, |name| {
@@ -146,7 +147,7 @@ impl BuildGraph {
                     || direct.contains(name)
                     || closure.contains_key(name)
                     || shared.contains_key(name)
-                    || (local && check_name(name).is_ok())
+                    || (local && (pool.contains(name) || names.contains(name)))
             })?;
         }
         if order.len() != drvs.len() || used.len() != leaves.len() {

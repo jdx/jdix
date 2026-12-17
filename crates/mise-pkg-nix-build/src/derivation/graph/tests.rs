@@ -84,6 +84,12 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
     undeclared["derivations"][SEED]["args"][2] =
         json!("/nix/store/66666666666666666666666666666666-left");
     assert!(plan(&undeclared, ROOT, &inputs).is_err());
+    // No local input can supply a name that is neither a verified object
+    // nor a declared output, so that fails before anything runs.
+    let mut unknown = doc.clone();
+    unknown["derivations"][ROOT]["args"][2] =
+        json!("/nix/store/99999999999999999999999999999999-unknown");
+    assert!(plan(&unknown, ROOT, &inputs).is_err());
     // The root's local inputs might reference the seed, so the check waits
     // for their outputs. Neither does here, so planning the root fails.
     let mut deferred = doc.clone();
