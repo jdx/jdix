@@ -4,20 +4,38 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 
 def save(seconds, args):
-    # Keep the uploader and any archiver in their own group. On timeout
-    # the unreaped child still owns its PID, so its group cannot be reused.
+    cancelled = None
+
+    def cancel(signum, _frame):
+        nonlocal cancelled
+        cancelled = signum
+
+    # Install handlers before spawning. A cancellation during Popen must
+    # still reach the uploader, which runs outside the job's process group.
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, cancel)
+
     with subprocess.Popen(
         ["buildkite-agent", "cache", "save", *args], start_new_session=True
     ) as agent:
-        try:
-            return agent.wait(timeout=seconds)
-        except subprocess.TimeoutExpired:
-            os.killpg(agent.pid, signal.SIGKILL)
-            print(f"Cache save timed out after {seconds}s", file=sys.stderr)
-            return 124
+        deadline = time.monotonic() + seconds
+        while not cancelled and (remaining := deadline - time.monotonic()) > 0:
+            try:
+                return agent.wait(timeout=min(remaining, 0.25))
+            except subprocess.TimeoutExpired:
+                pass
+
+        # Only signal while the unreaped child still owns its group ID.
+        # Leaving the context reaps the child in both cases.
+        os.killpg(agent.pid, signal.SIGKILL)
+        if cancelled:
+            return 128 + cancelled
+        print(f"Cache save timed out after {seconds}s", file=sys.stderr)
+        return 124
 
 
 if __name__ == "__main__":

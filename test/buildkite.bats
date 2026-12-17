@@ -9,6 +9,9 @@ setup() {
 printf '%s\n' "$@"
 if [[ $* == *hang* ]]; then
   sleep 60 &
+  if [[ $* == *cancel* ]]; then
+    kill -TERM "$PPID"
+  fi
   wait
 fi
 exit 17
@@ -24,4 +27,9 @@ SH
 @test "a stalled upload and its child cannot hold the test job open" {
   run -124 "${save[@]}" 1 --name hang
   [[ $output == *'Cache save timed out after 1s'* ]]
+}
+
+@test "cancelling the supervisor stops a detached uploader and its child" {
+  run -143 "${save[@]}" 5 --name cancel-hang
+  [[ $output != *'timed out'* ]]
 }
