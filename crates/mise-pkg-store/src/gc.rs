@@ -16,9 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use registry::lock_publication;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{Lease, Registry};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use registry::{check_reuse, lock_publication};
 
 #[cfg(test)]
 mod tests;

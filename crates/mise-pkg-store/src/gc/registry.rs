@@ -69,22 +69,34 @@ fn installed_names<'a>(store: &Path, names: impl IntoIterator<Item = &'a str>) -
     Ok(expected.values().all(|(_, found)| *found))
 }
 
-// Only opted-in stores need to serialize the name check and rename. The
-// shared store lock held by installers excludes concurrent initialization.
-pub(crate) fn lock_publication(
-    store: &Path,
-    name: &std::ffi::OsStr,
-) -> io::Result<Option<StoreLock>> {
-    let directory = match store::open_private(&store.join(DIRECTORY)) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+// The shared store lock held by installers excludes concurrent initialization.
+fn open_registry(store: &Path) -> io::Result<Option<File>> {
+    match store::open_private(&store.join(DIRECTORY)) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// Resolving a pathname on a case-insensitive volume doesn't prove that
+// its exact signed spelling can be used in a receipt.
+pub(crate) fn check_reuse(store: &Path, name: &str) -> io::Result<()> {
+    if let Some(directory) = open_registry(store)? {
+        let _guard = StoreLock::shared(directory)?;
+        if !installed_names(store, [name])? {
+            return Err(invalid("installed name differs from signed name"));
+        }
+    }
+    Ok(())
+}
+
+// Only opted-in stores need to serialize the name check and rename.
+pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<StoreLock>> {
+    let Some(directory) = open_registry(store)? else {
+        return Ok(None);
     };
     let guard = StoreLock::exclusive(directory)?;
-    installed_names(
-        store,
-        [name.to_str().ok_or_else(|| invalid("invalid store name"))?],
-    )?;
+    installed_names(store, [name])?;
     Ok(Some(guard))
 }
 

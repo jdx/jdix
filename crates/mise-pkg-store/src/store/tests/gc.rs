@@ -515,3 +515,32 @@ fn racing_publishers_cannot_create_ambiguous_cache_keys() {
     registry.pin(&winner).unwrap();
     assert!(!registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate());
 }
+
+#[test]
+fn warm_reuse_checks_the_exact_registered_store_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let install = |store: &Path, path: &str| {
+        let signed = Cache::signed(path, "", &bytes, &bytes);
+        signed
+            .client
+            .install(path, store, |key| Ok(signed.fetch(key)))
+    };
+    let object = install(&store, DEP).unwrap().remove(0).object;
+    let registry = Registry::initialize(&store).unwrap();
+    let alternate = DEP.replace("library", "Library");
+    // On a case-insensitive volume the signed alternate spelling passes
+    // the initial metadata lookup and enters the warm path.
+    assert!(install(&store, &alternate).is_err());
+    assert_eq!(install(&store, DEP).unwrap()[0].object, object);
+    registry.pin(&object).unwrap();
+
+    // Exercise the warm check on case-sensitive volumes as well. Simulate
+    // two distinct names already occupying this key at opt-in.
+    let other = temp.path().join("other");
+    install(&other, DEP).unwrap();
+    install(&other, ALIAS).unwrap();
+    Registry::initialize(&other).unwrap();
+    assert!(install(&other, DEP).is_err());
+}

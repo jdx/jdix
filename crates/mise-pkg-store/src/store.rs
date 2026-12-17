@@ -370,16 +370,21 @@ fn install_archive<R: Read>(
     nar_hash: &str,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<()> {
+    let basename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("invalid store name"))?;
     let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash);
+    let reuse = || {
+        crate::gc::check_reuse(links.store, basename)?;
+        verify(path)
+    };
     match path.symlink_metadata() {
-        Ok(_) => return verify(path),
+        Ok(_) => return reuse(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     let store_dir = File::open(links.store)?;
-    let basename = path
-        .file_name()
-        .ok_or_else(|| invalid("missing store name"))?;
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories)?;
     let published = directories
@@ -404,7 +409,7 @@ fn install_archive<R: Read>(
         }
         if error.kind() == io::ErrorKind::AlreadyExists {
             // A concurrent installer won publication. Verify its tree too.
-            return verify(path);
+            return reuse();
         }
         return Err(error);
     }
