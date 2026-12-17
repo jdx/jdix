@@ -17,8 +17,12 @@ impl<'a> Eval<'a> {
         arg: Id,
         depth: usize,
     ) -> Result<Head<'a>> {
-        let Head::Path(literal) = self.force(arg, depth)? else {
-            return Err(Error::Unsupported("expected an archive path"));
+        let literal = match self.force(arg, depth)? {
+            Head::Path(literal) => literal,
+            Head::String(text) if matches!(op, Primitive::PathExists) && text.starts_with('/') => {
+                return self.absent_outside_store(&text);
+            }
+            _ => return Err(Error::Unsupported("expected an archive path")),
         };
         self.charge(128 + literal.target_len())?;
         let (tree, path) = literal.target();
@@ -69,5 +73,33 @@ impl<'a> Eval<'a> {
             fields.push((key.into(), id));
         }
         Ok(Head::Set(Rc::new(fields)))
+    }
+
+    // Pure evaluation denies access to absolute paths outside its inputs,
+    // and pathExists reports a denied path as missing. Never consult the
+    // host. Answering for the store, its parents or the archive would need
+    // real lookups, so those strings stay unsupported. Plain strings only:
+    // a string with context is rejected before this point.
+    fn absent_outside_store(&mut self, text: &str) -> Result<Head<'a>> {
+        self.charge(128 + text.len())?;
+        // Resolve . and .. lexically, as Nix does for a path string.
+        let mut parts = Vec::new();
+        for part in text.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                _ => parts.push(part),
+            }
+        }
+        if parts
+            .iter()
+            .zip(["nix", "store"])
+            .all(|(part, store)| *part == store)
+        {
+            return Err(Error::Unsupported("pathExists on a store path string"));
+        }
+        Ok(Head::Bool(false))
     }
 }

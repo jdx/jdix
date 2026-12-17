@@ -1,9 +1,22 @@
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from native_batches import candidates, checked, passes, plan, sha
+from native_batches import (
+    MAX_NARINFO_BYTES,
+    candidates,
+    checked,
+    export_reviewed,
+    passes,
+    plan,
+    reviewed_records,
+    sha,
+)
 
 POLICY = "a" * 64
 INSTALLER = "b" * 64
@@ -57,6 +70,146 @@ class BatchTests(unittest.TestCase):
             )
         row["closure"]["dep"]["sha256"] = POLICY
         self.assertTrue(jobs(row, good))
+
+    def test_review_requires_exact_pin_and_program(self):
+        a, b, c = records = [record(attr) for attr in "abc"]
+        left, right = [
+            dict(resolution=row["resolution"], program=row["program"]) for row in (a, c)
+        ]
+        self.assertEqual(reviewed_records(reversed(records), [right, left]), [a, c])
+        for reviews in (
+            [],
+            [left, left],
+            [left, dict(right, program=b["program"])],
+            [left, dict(right, resolution=dict(c["resolution"], store_path="old"))],
+            [left, dict(right, resolution=dict(c["resolution"], system="aarch64-darwin"))],
+            [dict(left, resolution=dict(a["resolution"], attr="missing"))],
+        ):
+            with self.subTest(reviews=reviews), self.assertRaises(ValueError):
+                reviewed_records(records, reviews)
+
+    def test_export_requires_every_current_pass(self):
+        records = [record(attr) for attr in "ab"]
+        batch = plan(records, POLICY, INSTALLER, set(), 2)["batches"][0]
+        receipts = [
+            dict(test_sha256=job["test_sha256"], passed=True, expires_at=10)
+            for job in batch
+        ]
+        with patch("native_batches.time.time", return_value=9) as clock:
+            with self.assertRaisesRegex(ValueError, "missing current native pass: b$"):
+                export_reviewed(records, POLICY, INSTALLER, receipts[:1], None)
+            with self.assertRaisesRegex(ValueError, "missing current native pass: a, b$"):
+                export_reviewed(records, POLICY, POLICY, receipts, None)
+            clock.return_value = 10
+            with self.assertRaisesRegex(ValueError, "missing current native pass: a, b$"):
+                export_reviewed(records, POLICY, INSTALLER, receipts, None)
+
+    def test_export_checks_serving_cache_for_every_dependency(self):
+        keys = [digit * 32 for digit in "01"]
+        root, dep = [f"/nix/store/{key}-name" for key in keys]
+        row = record("tool")
+        dep_data = b"d" * MAX_NARINFO_BYTES
+        row["resolution"]["store_path"] = root
+        row["closure"] = {
+            root: dict(sha256=sha(b"root"), references=[dep]),
+            dep: dict(sha256=sha(dep_data), references=[]),
+        }
+        job = plan([row], POLICY, INSTALLER, set(), 1)["batches"][0][0]
+        trusted = [dict(test_sha256=job["test_sha256"], passed=True, expires_at=1 << 62)]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            cache = work / "real" / "cache"
+            cache.mkdir(parents=True)
+            for key, data in zip(keys, (b"root", dep_data)):
+                (cache / f"{key}.narinfo").write_bytes(data)
+            self.assertEqual(
+                export_reviewed([row], POLICY, INSTALLER, trusted, cache),
+                [row["resolution"]],
+            )
+            expiring = [dict(trusted[0], expires_at=10)]
+            with (
+                patch("native_batches.time.time", side_effect=[9, 10]),
+                self.assertRaisesRegex(ValueError, "missing current native pass: tool$"),
+            ):
+                export_reviewed([row], POLICY, INSTALLER, expiring, cache)
+            dep_info = cache / f"{keys[1]}.narinfo"
+            dep_info.write_bytes(b"changed dependency")
+            with self.assertRaisesRegex(ValueError, "serving cache metadata changed"):
+                export_reviewed([row], POLICY, INSTALLER, trusted, cache)
+            dep_info.unlink()
+            with self.assertRaises(FileNotFoundError):
+                export_reviewed([row], POLICY, INSTALLER, trusted, cache)
+            dep_info.mkdir()
+            with self.assertRaisesRegex(ValueError, "expected regular file"):
+                export_reviewed([row], POLICY, INSTALLER, trusted, cache)
+            dep_info.rmdir()
+            outside = work / "outside.narinfo"
+            outside.write_bytes(dep_data)
+            dep_info.symlink_to(outside)
+            with self.assertRaises(OSError):
+                export_reviewed([row], POLICY, INSTALLER, trusted, cache)
+            dep_info.unlink()
+            dep_info.write_bytes(dep_data)
+            alias = work / "alias"
+            alias.symlink_to(cache, target_is_directory=True)
+            ancestor = work / "ancestor"
+            ancestor.symlink_to(cache.parent, target_is_directory=True)
+            for linked in (alias, ancestor / "cache"):
+                with self.subTest(linked=linked), self.assertRaises(OSError):
+                    export_reviewed([row], POLICY, INSTALLER, trusted, linked)
+
+    def test_export_bounds_serving_metadata_even_when_digest_matches(self):
+        key = "0" * 32
+        root = f"/nix/store/{key}-name"
+        row = record("tool")
+        row["resolution"]["store_path"] = root
+        data = b"x" * (MAX_NARINFO_BYTES + 1)
+        row["closure"] = {root: dict(sha256=sha(data), references=[])}
+        job = plan([row], POLICY, INSTALLER, set(), 1)["batches"][0][0]
+        receipts = [dict(test_sha256=job["test_sha256"], passed=True, expires_at=1 << 62)]
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp).resolve()
+            (cache / f"{key}.narinfo").write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "exceeds 65536 bytes"):
+                export_reviewed([row], POLICY, INSTALLER, receipts, cache)
+
+    def test_review_file_requires_bounded_regular_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            target = work / "actual.json"
+            target.write_bytes(b"[]")
+            self.assertEqual(checked(target, sha(b"[]"), limit=2), [])
+            with self.assertRaisesRegex(ValueError, "exceeds 1 bytes"):
+                checked(target, sha(b"[]"), limit=1)
+            reviewed = work / "reviewed.json"
+            reviewed.symlink_to(target)
+            with self.assertRaises(OSError):
+                checked(reviewed, sha(b"[]"), limit=16)
+            reviewed.unlink()
+            os.mkfifo(reviewed)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).with_name("native_batches.py")),
+                    str(work),
+                    POLICY,
+                    SYSTEM,
+                    POLICY,
+                    INSTALLER,
+                    "--size",
+                    "1",
+                    "--reviewed",
+                    str(reviewed),
+                    sha(b"[]"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("expected regular file: reviewed.json", result.stderr)
 
     def test_pinned_tree(self):
         with tempfile.TemporaryDirectory() as tmp:

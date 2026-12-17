@@ -56,6 +56,13 @@
 //! returns -1, 0 or 1 using Nix component order. The optional [CompatibilityTarget]
 //! enables version and pure environment queries. Other unsupported built-ins still fail closed.
 //! `abort` and `builtins.abort` return [Error::Abort] when demanded.
+//! `builtins.tryEval` evaluates its argument to the outer value. It returns
+//! `{ success = true; value = ...; }` or, for `throw`, a failed `assert` and
+//! [Error::LookupPath], `{ success = false; value = false; }`. Any other
+//! error propagates, including `abort`, evaluator limits and unsupported
+//! features. A lookup path such as `<nixpkgs>` parses, but no search path is
+//! ever configured and `NIX_PATH` is never read. Names under `nix/` stay
+//! unsupported because Nix resolves them from files built into the evaluator.
 //! `builtins.addErrorContext` preserves the primary error. Trace messages
 //! are not rendered, so the context expression remains unevaluated.
 //! Verified archives support the value semantics of `builtins.warn` and
@@ -185,6 +192,9 @@ pub enum Error {
     Overflow,
     DivisionByZero,
     Throw(String),
+    /// A lookup path such as `<nixpkgs>` with no search path configured.
+    /// Pure evaluation has none, and `NIX_PATH` is never consulted.
+    LookupPath(String),
     Abort(String),
     AssertionFailed,
     Recursion,
@@ -212,6 +222,12 @@ impl fmt::Display for Error {
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::Overflow => f.write_str("integer overflow"),
             Self::Throw(message) => f.write_str(message),
+            Self::LookupPath(name) => {
+                write!(
+                    f,
+                    "lookup path <{name}> not found: no search path is configured"
+                )
+            }
             Self::Abort(message) => write!(f, "evaluation aborted: {message}"),
             Self::AssertionFailed => f.write_str("assertion failed"),
             Self::Recursion => f.write_str("infinite recursion"),
@@ -280,11 +296,14 @@ impl CompatibilityTarget {
     /// copies are unsupported. Its result cannot be used to open a file.
     /// Direct `import <nix/fetchurl.nix>` uses a native metadata helper for
     /// pure recipes only. It never downloads the URL, consults `NIX_PATH`,
-    /// or opens a file. The angle-bracket token has no other supported use.
+    /// or opens a file. Other `<nix/...>` lookup paths are unsupported.
     /// Relative path literals can be extended by canonical suffixes such as
     /// `./pkgs + "/by-name"`.
     /// Only archive path values grant access to `import`, `builtins.readFile`,
-    /// `builtins.readDir` and `builtins.pathExists`. Strings and sets are rejected.
+    /// `builtins.readDir` and `builtins.pathExists`. Strings and sets are
+    /// rejected, except that `pathExists` returns false for a plain absolute
+    /// string outside the store, as pure evaluation does, without checking
+    /// the host. Strings for the store, its parents or the archive fail.
     /// `pathExists` checks the final entry without following its link. `readDir`
     /// follows confined links to the directory and reports child links as symlinks.
     /// Static absolute path literals can occur in unused expressions. Forcing

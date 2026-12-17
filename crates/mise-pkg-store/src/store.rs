@@ -12,12 +12,6 @@ mod nar;
 
 const STAGE_PREFIX: &str = ".mise-pkg-stage-";
 
-/// Version of the extracted cache layout. Version 2 additionally represents
-/// absolute dependency links as relative links to sibling objects. Readers
-/// of version 1 can still reuse all objects they could originally extract,
-/// but reject objects containing these links even on a cold install.
-pub const STORE_FORMAT_VERSION: u32 = 2;
-
 /// The authenticated upstream object and the path to its verified local tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
