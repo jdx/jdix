@@ -2,6 +2,7 @@ import base64
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -152,6 +153,69 @@ class CaptureTests(unittest.TestCase):
         ):
             refresh.refresh(Path(tmp), False, Path("fixture"))
         capture.assert_called_once_with([history, preferred], Path(tmp) / "staging")
+
+    def test_large_capture_overlaps_reads_and_deduplicates_shared_references(self):
+        rows = [{"store_path": f"/nix/store/{i:032d}-tool"} for i in range(1025)]
+        barrier = Barrier(refresh.CAPTURE_WORKERS, timeout=5)
+        shared = "a" * 32
+
+        def read(name):
+            if name == shared + ".narinfo":
+                return b"References: \n"
+            if int(name[:32]) < refresh.CAPTURE_WORKERS:
+                barrier.wait()
+            return f"References: {shared}-lib\n".encode()
+
+        with TemporaryDirectory() as tmp, patch.object(refresh, "fetch", side_effect=read) as fetch:
+            dest = Path(tmp) / "cache"
+            refresh.capture(rows, dest)
+            self.assertEqual(fetch.call_count, len(rows) + 1)
+            self.assertEqual(len(list(dest.iterdir())), len(rows) + 1)
+
+    def test_rejects_oversized_frontier_and_conflicting_names_before_fetch(self):
+        root = "0" * 32 + "-root"
+        rows = [{"store_path": "/nix/store/" + root}]
+        for refs, error in [
+            (["1" * 32 + "-a", "2" * 32 + "-b"], "exceeds 2 objects"),
+            (["0" * 32 + "-other"], "conflicting store paths"),
+        ]:
+            data = f"References: {' '.join(refs)}\n".encode()
+            with (
+                self.subTest(error=error),
+                TemporaryDirectory() as tmp,
+                patch.object(refresh, "MAX_OBJECTS", 2),
+                patch.object(refresh, "fetch", return_value=data) as fetch,
+            ):
+                with self.assertRaisesRegex(ValueError, error):
+                    refresh.capture(rows, Path(tmp) / "cache")
+                fetch.assert_called_once_with("0" * 32 + ".narinfo")
+
+    def test_total_metadata_limit_is_per_capture(self):
+        rows = [{"store_path": f"/nix/store/{i:032d}-tool"} for i in range(2)]
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(refresh, "fetch", return_value=b"test"),
+            patch.object(refresh, "MAX_METADATA", 8),
+        ):
+            for name in ("staging", "serving"):
+                refresh.capture(rows, Path(tmp) / name)
+            with patch.object(refresh, "MAX_METADATA", 7), self.assertRaisesRegex(
+                ValueError, "exceeds 7 metadata bytes"
+            ):
+                refresh.capture(rows, Path(tmp) / "oversized")
+
+    def test_failed_metadata_read_aborts_before_signing(self):
+        rows = [{"store_path": f"/nix/store/{i:032d}-tool"} for i in range(8)]
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(refresh, "approved", return_value=json.dumps(rows)),
+            patch.object(refresh, "fetch", side_effect=OSError("unavailable")) as fetch,
+            patch.object(refresh.subprocess, "check_output") as catalog,
+        ):
+            with self.assertRaisesRegex(OSError, "unavailable"):
+                refresh.refresh(Path(tmp), False, None)
+            self.assertLessEqual(fetch.call_count, refresh.CAPTURE_WORKERS)
+            catalog.assert_not_called()
 
     @patch.object(refresh, "fetch")
     def test_recursive_capture_is_bounded_by_cache_object_names(self, fetch):
