@@ -277,17 +277,15 @@ impl Walk<'_> {
         let diffs = compare(&info, nix);
         let mut unpaired = Vec::new();
         let mut children = Vec::new();
-        // Text of each side's fields, to spot a shared input whose outputs
-        // the native side renders differently despite the same .drv path.
-        let official_text = nix.to_string();
-        let native_text = json!([info.env, info.json, info.builder, info.args]).to_string();
         if let Some(drvs) = nix["inputs"]["drvs"].as_object() {
             for child in drvs.keys().map(|d| full(d)) {
+                // A shared .drv normally fixes its outputs. Where the native
+                // parent holds the input in an attribute, require its output
+                // map to equal Nix's too. One referenced only through text
+                // cannot be followed, so the .drv path has to do.
                 let consistent = || {
-                    let outputs = nix_outputs(&self.closure.derivations[&child]);
-                    outputs.values().flatten().all(|path| {
-                        !official_text.contains(path.as_str())
-                            || native_text.contains(path.as_str())
+                    info.dep_outputs.get(&child).is_none_or(|outputs| {
+                        *outputs == nix_outputs(&self.closure.derivations[&child])
                     })
                 };
                 // Inputs already walked matched, or the walk would have

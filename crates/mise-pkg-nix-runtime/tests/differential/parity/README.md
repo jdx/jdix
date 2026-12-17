@@ -119,7 +119,9 @@ input derivations depth-first. It pairs each with a native value through the
 attribute that refers to it. The attribute can hold exactly one output path
 (`stdenv`, `src`), or a list position in a list of derivations
 (`nativeBuildInputs[3]`). Structured attributes are paired through
-`structuredAttrs`. Inputs the native side also has are skipped. The report
+`structuredAttrs`. An input the native side also has is skipped. If the
+native parent holds that input in an attribute, its output map must also
+equal Nix's; the parent's own evaluation already reports it. The report
 names the deepest diverging derivation on the first diverging branch, with
 the attribute chain that leads to it. It also lists that derivation's
 field-by-field differences: outputs, input derivations and sources, system,

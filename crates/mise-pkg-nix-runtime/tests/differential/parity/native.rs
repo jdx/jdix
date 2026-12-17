@@ -34,6 +34,9 @@ pub struct Info {
     pub input_srcs: BTreeSet<String>,
     /// For each attribute: a derivation, a list (with item kinds) or other.
     pub kinds: BTreeMap<String, Kind>,
+    /// Output paths of each derivation held directly in an attribute or a
+    /// list item, by `.drv` path, from this same evaluation.
+    pub dep_outputs: BTreeMap<String, BTreeMap<String, Option<String>>>,
 }
 
 pub struct Native<'a> {
@@ -126,6 +129,13 @@ const INFO: &str = r#"
       if isDrv v then "drv"
       else if builtins.isList v then map (x: if isDrv x then "drv" else "other") v
       else "other";
+    deps = builtins.concatMap
+      (v: builtins.filter isDrv (if builtins.isList v then v else [ v ]))
+      (builtins.attrValues a);
+    depOutputs = map (x: {
+      drv = x.drvPath;
+      outputs = builtins.listToAttrs (map (o: { name = o.outputName; value = o.outPath; }) (x.all or [ ]));
+    }) deps;
   in {
     drvPath = d.drvPath;
     inherit outputs args;
@@ -138,6 +148,7 @@ const INFO: &str = r#"
       drv = context.${n} ? outputs || context.${n} ? allOutputs;
     }) (builtins.attrNames context);
     kinds = builtins.mapAttrs (n: kind) a;
+    inherit depOutputs;
   }
 "#;
 
@@ -193,6 +204,19 @@ fn info(value: Json) -> Result<Info, Json> {
         json: (!value["json"].is_null()).then(|| value["json"].clone()),
         input_drvs,
         input_srcs,
+        dep_outputs: value["depOutputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|dep| {
+                let outputs = dep["outputs"].as_object()?;
+                let outputs = outputs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_str().map(str::to_owned)))
+                    .collect();
+                Some((dep["drv"].as_str()?.to_owned(), outputs))
+            })
+            .collect(),
         kinds: value["kinds"]
             .as_object()
             .into_iter()
