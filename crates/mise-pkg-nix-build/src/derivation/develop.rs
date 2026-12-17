@@ -16,6 +16,7 @@ const SETUP: &str = r#"
 set -e
 readonly -a mise_dev_argv=("$@")
 set --
+trap 'if (( $? == 0 )); then echo "stdenv setup exited before the command" >&2; exit 125; fi' EXIT
 . "$stdenv/setup" >&2
 mise_setup_status=$?
 if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
@@ -115,8 +116,12 @@ impl DevShellPlan {
 
     /// Run one explicit argv with null stdin and captured stdout and stderr.
     /// The caller must trust setup, all inputs and the command, keep the
-    /// objects immutable and impose resource limits. Check the returned status
-    /// for setup, sandbox and command failures. Every call gets a fresh /build.
+    /// objects immutable and impose resource limits. Every call gets a fresh /build.
+    ///
+    /// The status describes the whole sandbox invocation. A plain `exit 0`
+    /// during setup is reported as 125. Setup must return normally: it can
+    /// replace the EXIT trap or exec another program, so success alone cannot
+    /// attest that the requested command ran.
     pub fn run_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<Output, BuildError> {
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();

@@ -195,7 +195,7 @@ printf '%s\n' "$IN_NIX_SHELL" "$FROM_SETUP" "$HOME" "$PWD" "$out" "$#" "$@"
         Some(23)
     );
     drop(plan);
-    fs::write(setup, "set +e; return 31\n").unwrap();
+    fs::write(&setup, "set +e; return 31\n").unwrap();
     let plan = DevShellPlan::new(&closure, &objects).unwrap();
     assert_eq!(
         plan.run_trusted(&["/bin/sh", "-c", "exit 0"])
@@ -204,4 +204,12 @@ printf '%s\n' "$IN_NIX_SHELL" "$FROM_SETUP" "$HOME" "$PWD" "$out" "$#" "$@"
             .code(),
         Some(31)
     );
+    drop(plan);
+    fs::write(setup, "exit 0\n").unwrap();
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let output = plan
+        .run_trusted(&["/bin/sh", "-c", "echo unexpected"])
+        .unwrap();
+    assert_eq!(output.status.code(), Some(125));
+    assert!(output.stdout.is_empty());
 }
