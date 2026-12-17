@@ -1,0 +1,60 @@
+# Refresh the Nix index
+
+The index maps a tool, release and system to a pinned Nix output. R2 serves
+signed metadata only. The client downloads archives from the Nix cache.
+
+Build the internal CLI in this checkout. The online commands use the checkout's
+publisher scripts at the build-time checkout path and system Python 3 on Ubuntu.
+Use a trusted checkout and rebuild after moving it. Discovery also needs
+`python3-cryptography`. The offline catalog commands are Rust.
+
+```sh
+mise run build
+target/debug/mise-pkg catalog --help
+target/debug/mise-pkg catalog discover --approved catalog/approved.json --output /tmp/proposed.json
+target/debug/mise-pkg catalog rehearse
+```
+
+Discovery compares the approved pins with successful builds from one upstream
+Hydra evaluation. It checks the upstream stable release, publication date,
+nixpkgs ancestry and cache signatures. A new build of the same version needs
+manual review. See [the approval list](approved.json) for the initial scope.
+Adding a tool also requires a source mapping and a native executable check.
+
+The [Nix index workflow](../.github/workflows/nix-index.yml) runs daily at
+06:23 UTC. It can open one review PR for new pins. Buildkite installs the
+changed selection in temporary prefixes on Linux x64 and Apple Silicon,
+checks the relocated binaries and removes the prefixes. It never runs them.
+Review the source revision, version, output and store path before merging.
+The signing job reads only the checked-in approvals on green `main`. Failed
+discovery leaves those approvals in place and does not prevent renewal.
+
+## Publish or pause
+
+A manual dispatch defaults to a rehearsal. It signs with a disposable key,
+compares two cache captures and prepares the full mirror locally. Set the
+repository variable `NIX_INDEX_ENABLED` to `true` for scheduled proposals
+and publication. With that variable enabled, select `publish` on a dispatch
+to renew early. The separate `propose` input requests an update PR.
+
+Only the `nix-index` environment on the `main` branch holds the base64
+Ed25519 seed and the R2 credentials for `mise-nix-index`. The Rust signer
+reads a 32-byte seed from stdin. The publisher checks the result against
+[the pinned public key](signing-key.hex). The SHA-256 of the decoded key
+selects the [channel](https://nix.jdx.dev/v1/c03203fe018f50acc8ad27ee840707732bebb7a48acd6b248e6832aa6d63d6e6/stable.json).
+Never obtain the trust key from a channel pointer.
+
+Each snapshot lasts seven days. The publisher reserves a sequence on the
+`codex/index-journal` branch before signing. It records the verified candidate
+before uploading, checks immutable objects through HTTPS, then conditionally
+replaces the channel pointer and confirms the write. The journal stores only
+public checkpoints. The previous preview remains independent.
+
+If an upload stopped, rerun with `publish`. A pointer matching the recorded
+candidate completes the interrupted transition. A different pointer or
+missing journal stops publication. Restore independent journal evidence
+before retrying. Never reset the sequence for an existing key. To revert a
+package, review its earlier pins on main and publish a higher sequence.
+To rotate, bootstrap a fresh journal for the new public key and distribute
+the new key and minimum checkpoint independently before switching readers.
+See the [catalog protocol](../crates/mise-pkg-catalog/README.md).

@@ -1,0 +1,86 @@
+name: Nix index
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Renew the approved feed after rehearsal
+        default: false
+      propose:
+        type: boolean
+        description: Open a PR if new upstream releases are available
+        default: false
+
+permissions: {}
+concurrency:
+  group: nix-index
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked -p mise-pkg-cli
+      - name: Check for newer upstream releases of the approved packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
+          /usr/bin/python3 -B -m unittest discover -s catalog/discovery
+          target/debug/mise-pkg catalog discover --approved catalog/approved.json --output "$RUNNER_TEMP/proposed.json"
+          diff -u catalog/approved.json "$RUNNER_TEMP/proposed.json" || test "$?" = 1
+      - name: Propose updated pins for native testing
+        if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
+        env:
+          # A PR opened with GITHUB_TOKEN would not trigger the normal checks.
+          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+        run: bash catalog/propose.sh
+
+  rehearse:
+    if: github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: /usr/bin/python3 -B -m unittest catalog.test_refresh catalog.test_r2
+      - run: cargo build --locked -p mise-pkg-cli
+      - name: Verify both cache captures with a disposable signing key
+        run: target/debug/mise-pkg catalog rehearse
+
+  publish:
+    needs: rehearse
+    if: >-
+      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      vars.NIX_INDEX_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.publish)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: nix-index
+    permissions:
+      checks: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked -p mise-pkg-cli
+      - name: Renew reviewed pins and verify R2 before switching the channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INDEX_SIGNING_SEED: ${{ secrets.INDEX_SIGNING_SEED }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: target/debug/mise-pkg catalog publish

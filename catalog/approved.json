@@ -1,0 +1,86 @@
+[
+  {
+    "tool": "gum",
+    "version": "2.0.2",
+    "system": "x86_64-linux",
+    "flake": {
+      "type": "github",
+      "owner": "NixOS",
+      "repo": "nixpkgs",
+      "rev": "55ba7f49ef2962b42cbd126522b7df5f95037679"
+    },
+    "attr": "gum",
+    "output": "out",
+    "store_path": "/nix/store/3b257jhakr4z07rxq01q8wfk98da6h5k-gum-2.0.2"
+  },
+  {
+    "tool": "jq",
+    "version": "1.8.2",
+    "system": "aarch64-darwin",
+    "flake": {
+      "type": "github",
+      "owner": "NixOS",
+      "repo": "nixpkgs",
+      "rev": "39ad350a0602fa0a58a544344e3e9187526ea45c"
+    },
+    "attr": "jq",
+    "output": "bin",
+    "store_path": "/nix/store/wm7v59a2lhj1w2k8jz53spcs1iizm9lv-jq-1.8.2-bin"
+  },
+  {
+    "tool": "jq",
+    "version": "1.8.2",
+    "system": "x86_64-linux",
+    "flake": {
+      "type": "github",
+      "owner": "NixOS",
+      "repo": "nixpkgs",
+      "rev": "39ad350a0602fa0a58a544344e3e9187526ea45c"
+    },
+    "attr": "jq",
+    "output": "bin",
+    "store_path": "/nix/store/m3y7hqmy20nd1ps6qy8410a326255bf0-jq-1.8.2-bin"
+  },
+  {
+    "tool": "miller",
+    "version": "6.22.0",
+    "system": "x86_64-linux",
+    "flake": {
+      "type": "github",
+      "owner": "NixOS",
+      "repo": "nixpkgs",
+      "rev": "55ba7f49ef2962b42cbd126522b7df5f95037679"
+    },
+    "attr": "miller",
+    "output": "out",
+    "store_path": "/nix/store/5lb3ra50x024755pdd1p0mlmw2cjn4ab-miller-6.22.0"
+  },
+  {
+    "tool": "shfmt",
+    "version": "3.14.1",
+    "system": "x86_64-linux",
+    "flake": {
+      "type": "github",
+      "owner": "NixOS",
+      "repo": "nixpkgs",
+      "rev": "55ba7f49ef2962b42cbd126522b7df5f95037679"
+    },
+    "attr": "shfmt",
+    "output": "out",
+    "store_path": "/nix/store/z3lmnqc5kx9f8q64yhx54jr2n35pqiwq-shfmt-3.14.1"
+  },
+  {
+    "tool": "yq-go",
+    "version": "4.54.1",
+    "system": "x86_64-linux",
+    "flake": {
+      "type": "github",
+      "owner": "NixOS",
+      "repo": "nixpkgs",
+      "rev": "55ba7f49ef2962b42cbd126522b7df5f95037679"
+    },
+    "attr": "yq-go",
+    "output": "out",
+    "store_path": "/nix/store/pd9i09z0609g2x784rqy3pvakamkixq9-yq-go-4.54.1"
+  }
+]

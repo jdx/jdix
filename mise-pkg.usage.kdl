@@ -1,6 +1,6 @@
 name mise-pkg
 bin mise-pkg
-about "Inspect a local mise package index"
+about "Inspect and manage signed mise package catalogs"
 unknown_flags error
 subcommand_required #true
 flag "-h --help" help="Print help" action=help builtin=#true
@@ -24,6 +24,68 @@ cmd lookup help="Print the Nix store path for an exact output after verifying it
     flag "-h --help" help="Print help" action=help builtin=#true
     arg <TOOL>
     arg <RELEASE> help="Exact provider version"
+}
+cmd catalog help="Stage, verify and publish signed package catalogs" subcommand_required=#true {
+    flag "-h --help" help="Print help" action=help builtin=#true
+    cmd stage help="Stage and sign a catalog from resolution rows, with a raw 32-byte seed on stdin" effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <DEST> help="New staging directory"
+        arg <SEQUENCE> help="Nonzero snapshot sequence number"
+        arg <ISSUED> help="Start of the snapshot validity window, in Unix seconds"
+        arg <EXPIRES> help="End of the snapshot validity window, in Unix seconds"
+        arg <ROWS>... help="JSON resolution files"
+    }
+    cmd stage-install help="Stage and sign an install catalog from a cache capture, with a raw 32-byte seed on stdin" effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <DEST> help="New staging directory"
+        arg <SEQUENCE> help="Nonzero snapshot sequence number"
+        arg <ISSUED> help="Start of the snapshot validity window, in Unix seconds"
+        arg <EXPIRES> help="End of the snapshot validity window, in Unix seconds"
+        arg <CACHE> help="Directory containing the captured cache metadata"
+        arg <ROWS>... help="JSON resolution files"
+    }
+    cmd verify help="Verify a signed catalog and print its checkpoint" effect=read {
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <CATALOG> help="Directory containing the signed catalog"
+        arg <KEY> help="Trusted raw 32-byte Ed25519 public key file"
+        arg <NOW> help="Time to verify against, in Unix seconds"
+        arg <CHECKPOINT> help="Previous checkpoint as SEQUENCE:SNAPSHOT_SHA256, or new"
+    }
+    cmd verify-install help="Verify an install catalog against resolution rows and a cache capture" effect=read {
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <CATALOG> help="Directory containing the signed catalog"
+        arg <KEY> help="Trusted raw 32-byte Ed25519 public key file"
+        arg <NOW> help="Time to verify against, in Unix seconds"
+        arg <CHECKPOINT> help="Previous checkpoint as SEQUENCE:SNAPSHOT_SHA256, or new"
+        arg <CACHE> help="Directory containing the captured cache metadata"
+        arg <ROWS>... help="JSON resolution files"
+    }
+    cmd promote-install help="Promote a staged install catalog after verifying it against an independent cache capture" effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <DEST> help="Directory containing the local catalog mirror"
+        arg <CATALOG> help="Directory containing the signed catalog"
+        arg <KEY> help="Trusted raw 32-byte Ed25519 public key file"
+        arg <NOW> help="Time to verify against, in Unix seconds"
+        arg <CHECKPOINT> help="Previous checkpoint as SEQUENCE:SNAPSHOT_SHA256, or new"
+        arg <STAGING_CACHE> help="Directory containing the staging cache capture"
+        arg <SERVING_CACHE> help="Directory containing the independent serving cache capture"
+        arg <ROWS>... help="JSON resolution files"
+    }
+    cmd discover help="Propose candidate releases for the approved Nix outputs" effect=write {
+        flag --approved help="Approved catalog inventory" required=#true {
+            arg <APPROVED>
+        }
+        flag --output help="Where to write the proposed inventory" required=#true {
+            arg <OUTPUT>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd rehearse help="Rehearse a catalog refresh with a disposable signing key" effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd publish help="Publish a verified catalog refresh to the live channel" effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
 }
 cmd completion help="Generate a shell completion script" effect=read {
     flag "-h --help" help="Print help" action=help builtin=#true

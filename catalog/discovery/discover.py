@@ -1,0 +1,252 @@
+"""Propose new releases for approved Hydra jobs. Never build, install or sign."""
+
+import os
+import base64
+import http.client
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+HYDRA = "hydra.nixos.org"
+GITHUB = "api.github.com"
+# Attribute -> (official release repository, tag prefix, executable output).
+PROJECTS = {
+    "gum": ("charmbracelet/gum", "v", "out"),
+    "jq": ("jqlang/jq", "jq-", "bin"),
+    "miller": ("johnkerl/miller", "v", "out"),
+    "shfmt": ("mvdan/sh", "v", "out"),
+    "yq-go": ("mikefarah/yq", "v", "out"),
+}
+NIXPKGS = {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}
+BASE32 = "[0123456789abcdfghijklmnpqrsvwxyz]"
+STORE = re.compile(r"/nix/store/(" + BASE32 + r"{32})-[a-zA-Z0-9+._?=-]{1,211}")
+CACHE_KEY = Ed25519PublicKey.from_public_bytes(
+    base64.b64decode("6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=")
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique(entries):
+    result = {}
+    for key, value in entries:
+        require(key not in result, "duplicate metadata key")
+        result[key] = value
+    return result
+
+
+def fetch(host, path, limit=512 * 1024):
+    """Only the exact Hydra latest redirect is data. Never follow a redirect."""
+    conn = http.client.HTTPSConnection(host, timeout=20)
+    try:
+        headers = {"User-Agent": "mise-pkg-discovery", "Accept": "application/json"}
+        if host == GITHUB and os.environ.get("GH_TOKEN"):
+            headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
+        conn.request("GET", path, headers=headers)
+        response = conn.getresponse()
+        if host == HYDRA and path.endswith("/latest"):
+            location = response.getheader("Location", "")
+            match = re.fullmatch(r"https://hydra\.nixos\.org/build/([1-9][0-9]{0,10})", location)
+            require(response.status == 302 and match, "unexpected Hydra redirect")
+            return int(match[1])
+        require(response.status == 200, f"{host}{path} returned HTTP {response.status}")
+        expected = response.length
+        data = response.read(limit + 1)
+        require(expected is None or len(data) == expected, f"incomplete response at {host}{path}")
+        require(len(data) <= limit, f"oversized metadata at {host}{path}")
+        if host == "cache.nixos.org":
+            return data.decode("utf-8")
+        return json.loads(data, object_pairs_hook=unique)
+    finally:
+        conn.close()
+
+
+def validate(row):
+    require(
+        set(row) == {"tool", "attr", "system", "version", "output", "flake", "store_path"},
+        "unexpected resolution fields",
+    )
+    tool, version = row["tool"], row["version"]
+    require(tool in PROJECTS and row["attr"] == tool, "unsupported package attribute")
+    require(row["system"] in ("x86_64-linux", "aarch64-darwin"), "unsupported system")
+    output = PROJECTS[tool][2]
+    require(row["output"] == output, "unexpected package output")
+    rev = row["flake"]["rev"]
+    require(
+        re.fullmatch("[0-9a-f]{40}", rev) and row["flake"] == dict(NIXPKGS, rev=rev),
+        "expected a pinned NixOS/nixpkgs revision",
+    )
+    require(re.fullmatch(r"[0-9][a-zA-Z0-9.+_-]{0,99}", version), "invalid release version")
+    name = f"{tool}-{version}" + ("" if output == "out" else f"-{output}")
+    path = row["store_path"]
+    require(STORE.fullmatch(path) and path.split("-", 1)[1] == name, "output path mismatch")
+
+
+def latest(row):
+    job = f"{row['attr']}.{row['system']}"
+    build_id = fetch(HYDRA, f"/job/nixpkgs/unstable/{job}/latest")
+    build = fetch(HYDRA, f"/build/{build_id}")
+    require(
+        build["id"] == build_id
+        and build["project"] == "nixpkgs"
+        and build["jobset"] == "unstable"
+        and build["job"] == job
+        and build["system"] == row["system"]
+        and build["finished"] == 1
+        and build["buildstatus"] == 0,
+        f"unexpected build for {job}",
+    )
+    return build
+
+
+def snapshot(builds):
+    # A latest build can be reused in many evaluations. Require one snapshot
+    # containing every approved job, with membership checked in both directions.
+    common = set.intersection(*(set(b["jobsetevals"]) for b in builds))
+    require(common and all(type(i) is int and i > 0 for i in common), "no common Hydra evaluation")
+    eid = max(common)
+    evaluation = fetch(HYDRA, f"/eval/{eid}", 4_000_000)
+    src = evaluation["jobsetevalinputs"]["nixpkgs"]
+    require(
+        evaluation["id"] == eid
+        and src["type"] == "git"
+        and src["uri"].lower() == "https://github.com/nixos/nixpkgs.git"
+        and re.fullmatch("[0-9a-f]{40}", src["revision"]),
+        "unexpected Hydra evaluation",
+    )
+    members = set(evaluation["builds"])
+    require(all(b["id"] in members for b in builds), "build missing from Hydra evaluation")
+    print(f"Hydra evaluation {eid}, nixpkgs {src['revision']}", file=sys.stderr)
+    return src["revision"]
+
+
+def release_time(release):
+    require(
+        release["draft"] is False and release["prerelease"] is False,
+        "expected a stable upstream release",
+    )
+    return datetime.strptime(release["published_at"], "%Y-%m-%dT%H:%M:%SZ")
+
+
+def newer_release(row, version):
+    # Never impose a version ordering. Only propose the project's designated
+    # latest stable release if it was published after the approved tag.
+    repo, prefix, _ = PROJECTS[row["tool"]]
+    base = f"/repos/{repo}/releases"
+    new = fetch(GITHUB, f"{base}/latest")
+    if new["tag_name"] != prefix + version:
+        return False
+    tag = prefix + row["version"]
+    old = fetch(GITHUB, f"{base}/tags/{tag}")
+    require(old["tag_name"] == tag, "upstream release tag mismatch")
+    return release_time(new) > release_time(old)
+
+
+def references(text, path):
+    fields, signatures = [], []
+    for line in text.splitlines():
+        key, value = line.split(": ", 1)
+        if key == "Sig":
+            signatures.append(value)
+        else:
+            fields.append((key, value))
+    info = unique(fields)
+    require(info["StorePath"] == path, "cache path mismatch")
+    refs = sorted("/nix/store/" + x for x in info.get("References", "").split())
+    require(
+        len(set(refs)) == len(refs) and all(STORE.fullmatch(p) for p in refs),
+        "invalid cache references",
+    )
+    for prefix in ("Nar", "File"):
+        size = info[prefix + "Size"]
+        require(
+            re.fullmatch("[1-9][0-9]{0,9}", size)
+            and int(size) <= 1 << 30
+            and re.fullmatch("sha256:[01]" + BASE32 + "{51}", info[prefix + "Hash"]),
+            "invalid cache size or digest",
+        )
+    suffix = {"zstd": ".nar.zst", "none": ".nar"}.get(info["Compression"])
+    require(
+        suffix and re.fullmatch("nar/[01]" + BASE32 + "{51}" + re.escape(suffix), info["URL"]),
+        "unsupported cache transport",
+    )
+    message = ";".join(["1", path, info["NarHash"], info["NarSize"], ",".join(refs)])
+    require(len(signatures) <= 16, "too many cache signatures")
+    for signature in signatures:
+        name, _, value = signature.partition(":")
+        if name == "cache.nixos.org-1":
+            try:
+                CACHE_KEY.verify(base64.b64decode(value, validate=True), message.encode())
+                return refs
+            except (ValueError, InvalidSignature):
+                continue
+    raise ValueError(f"missing trusted signature for {path}")
+
+
+def verify_cache(paths):
+    pending = list(paths)
+    seen = set()
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        require(len(seen) < 256, "cache metadata budget exceeded")
+        seen.add(path)
+        key = STORE.fullmatch(path)[1]
+        pending.extend(references(fetch("cache.nixos.org", f"/{key}.narinfo", 65536), path))
+
+
+def discover(rows):
+    require(isinstance(rows, list) and 0 < len(rows) <= 2 * len(PROJECTS), "invalid approved list")
+    for row in rows:
+        validate(row)
+    pairs = {(r["tool"], r["system"]) for r in rows}
+    require(len(pairs) == len(rows), "duplicate approved pair")
+    builds = [latest(row) for row in rows]
+    revision = snapshot(builds)
+    proposed, checked = [], set()
+    for row, build in zip(rows, builds):
+        prefix = row["attr"] + "-"
+        require(build["nixname"].startswith(prefix), "unexpected derivation name")
+        version = build["nixname"][len(prefix) :]
+        path = build["buildoutputs"][row["output"]]["path"]
+        candidate = dict(row, version=version, store_path=path, flake=dict(NIXPKGS, rev=revision))
+        validate(candidate)
+        # Same-version rebuilds need separate review, even if the path changed.
+        if version == row["version"] or not newer_release(row, version):
+            proposed.append(row)
+            continue
+        old = row["flake"]["rev"]
+        if old not in checked:
+            # Page two omits the potentially large file diff.
+            comparison = fetch(
+                GITHUB, f"/repos/NixOS/nixpkgs/compare/{old}...{revision}?page=2&per_page=1"
+            )
+            require(
+                comparison["status"] == "ahead" and comparison["base_commit"]["sha"] == old,
+                "nixpkgs revision is not a descendant of the approved pin",
+            )
+            checked.add(old)
+        print(
+            f"{row['tool']} {row['system']} {row['version']} -> {version}, build {build['id']}",
+            file=sys.stderr,
+        )
+        proposed.append(candidate)
+    verify_cache(r["store_path"] for r in proposed)
+    return proposed
+
+
+def propose(approved: Path, output: Path):
+    if output.exists():
+        require(not output.samefile(approved), "output must differ from approved input")
+    rows = json.loads(approved.read_bytes(), object_pairs_hook=unique)
+    result = discover(rows)
+    output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

@@ -23,7 +23,7 @@ run = "cargo run --locked --quiet -p mise-pkg-cli -- usage > mise-pkg.usage.kdl"
 description = "Run the Rust and Bats suites"
 # Cargo tests build both executables. Finish that build before Bats reads them.
 depends = ["test:cargo"]
-run = "bats test"
+run = ["bats test", "python3 -B -m unittest catalog.test_refresh catalog.test_r2"]
 
 [tasks."test:bats"]
 description = "Exercise the local CLI from Bash"
@@ -53,3 +53,7 @@ run = "mise x cargo-deny -- cargo-deny --workspace --locked check -D warnings ad
 
 [tasks.ci]
 depends = ["lint", "test"]
+
+[tasks."catalog:check"]
+description = "Verify and install the approved outputs for this Buildkite host without executing them"
+run = "bash catalog/check-platform.sh"

@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod catalog;
+
 use mise_pkg_index::Manifest;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use usage_rs::{Cli, Subcommands, complete::Shell};
+use usage_rs::{Cli, Run, Subcommands, complete::Shell};
 
-/// Inspect a local mise package index
+/// Inspect and manage signed mise package catalogs
 #[derive(Cli)]
 #[usage(
     name = "mise-pkg",
@@ -47,6 +49,7 @@ enum Command {
         #[usage(arg)]
         release: String,
     },
+    Catalog(catalog::Catalog),
     /// Generate a shell completion script
     #[usage(effect = "read")]
     Completion {
@@ -115,6 +118,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .ok_or("no matching attribute, version and output")?;
             println!("{}", row.store_path);
         }
+        Command::Catalog(catalog) => catalog.run()?,
         Command::Completion { shell } => {
             let shell = Shell::from_name(&shell).ok_or("unsupported shell")?;
             print!("{}", Cli::completion_script(shell));

@@ -61,9 +61,25 @@ advisories_needed() {
   ! git diff --quiet "origin/$base...HEAD" -- Cargo.lock ':(glob)**/Cargo.toml' deny.toml
 }
 
+# Run on the existing native test agents for changes to the approved pins
+# or the installer check. A missing base is a reason to test, never to skip.
+catalog_changed() {
+  local base=HEAD^..HEAD
+  if [[ ${BUILDKITE_PULL_REQUEST:-false} != false ]]; then
+    local branch=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}
+    git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 0
+    base="origin/$branch...HEAD"
+  fi
+  ! git diff --quiet "$base" -- catalog/approved.json catalog/check-platform.sh examples/check_platform.rs
+}
+
 status=0
 echo "+++ mise run $task"
 mise run "$task" || status=$?
+if [[ $task == test* && $status == 0 ]] && catalog_changed; then
+  echo "+++ Check approved Nix installs"
+  mise run catalog:check || status=$?
+fi
 if [[ $task == lint && $status == 0 ]] && advisories_needed; then
   echo "+++ mise run advisories"
   mise run advisories || status=$?

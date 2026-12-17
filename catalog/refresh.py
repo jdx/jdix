@@ -1,0 +1,173 @@
+"""Renew the signed feed for reviewed resolutions. No package execution."""
+
+import base64
+from hashlib import sha256
+from http.client import HTTPSConnection
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+
+from catalog.journal import Journal, checkpoint, github
+from catalog import r2
+
+ROOT = Path(__file__).resolve().parents[1]
+APPROVED = ROOT / "catalog/approved.json"
+TTL = 7 * 86400
+OBJECT = re.compile(
+    r"([0123456789abcdfghijklmnpqrsvwxyz]{32})-[a-zA-Z0-9+._?=-]{1,211}"
+)
+
+
+def fetch(name):
+    for attempt in range(3):
+        conn = HTTPSConnection("cache.nixos.org", timeout=20)
+        try:
+            conn.request(
+                "GET",
+                "/" + name,
+                headers={
+                    "User-Agent": "mise-pkg-index/1",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            response = conn.getresponse()
+            data = response.read(65537)
+            if response.status == 200 and len(data) <= 65536:
+                return data
+            if response.status < 500:
+                raise ValueError(
+                    f"bad metadata response for {name} ({response.status})"
+                )
+        except OSError:
+            if attempt == 2:
+                raise
+        finally:
+            conn.close()
+        time.sleep(2**attempt)
+    raise RuntimeError(f"could not fetch {name}")
+
+
+def capture(rows, dest):
+    """Only discover object names here. Rust verifies the complete signed closure."""
+    dest.mkdir()
+    remaining = {row["store_path"].removeprefix("/nix/store/") for row in rows}
+    seen = set()
+    while remaining:
+        item = remaining.pop()
+        match = OBJECT.fullmatch(item)
+        if not match or len(seen) >= 1024:
+            raise ValueError("invalid or oversized reference set")
+        seen.add(item)
+        name = match[1] + ".narinfo"
+        data = fetch(name)
+        (dest / name).write_bytes(data)
+        refs = [
+            line[11:].strip()
+            for line in data.decode().splitlines()
+            if line.startswith("References:")
+        ]
+        if len(refs) > 1:
+            raise ValueError(f"invalid references for {name}")
+        if refs:
+            remaining.update(set(refs[0].split()) - seen)
+
+
+def check_build():
+    # Deployment must follow a successful Buildkite run on this exact main commit.
+    sha = os.environ["GITHUB_SHA"]
+    if github("git/ref/heads/main")["object"]["sha"] != sha:
+        raise RuntimeError("main advanced; run the workflow again")
+    checks = github(f"commits/{sha}/check-runs?check_name=final&filter=latest")
+    runs = [
+        r
+        for r in checks["check_runs"]
+        if r["head_sha"] == sha and r["app"]["id"] == 805657 and r["name"] == "final"
+    ]
+    if len(runs) != 1 or runs[0]["conclusion"] != "success":
+        raise RuntimeError("main must pass Buildkite final before publishing")
+
+
+def refresh(work, live, executable):
+    rows = json.loads(APPROVED.read_bytes())
+    files = []
+    for i, row in enumerate(rows):
+        path = work / f"row-{i}.json"
+        path.write_text(json.dumps(row))
+        files.append(path)
+    if not files:
+        raise ValueError("empty catalog")
+    staging, serving = work / "staging", work / "serving"
+    capture(rows, staging)
+    key = work / "trusted.pub"
+    stage, mirror = work / "stage", work / "mirror"
+    seed = os.urandom(32)
+    previous = None
+    sequence = 1
+    if live:
+        check_build()
+        key.write_bytes(bytes.fromhex((ROOT / "catalog/signing-key.hex").read_text()))
+        key_id = sha256(key.read_bytes()).hexdigest()
+        seed = base64.b64decode(os.environ.pop("INDEX_SIGNING_SEED"), validate=True)
+        if len(seed) != 32:
+            raise ValueError("invalid signing seed")
+        journal = Journal(key_id, r2.get_pointer(key_id))
+        previous, sequence = journal.previous, journal.reserve()
+
+    def catalog(*args, stdin=None):
+        return (
+            subprocess.check_output(
+                [executable, "catalog", *map(str, args)],
+                input=stdin,
+                env={},
+                timeout=60,
+            )
+            .decode()
+            .strip()
+        )
+
+    issued = int(time.time())
+    expires = issued + TTL
+    catalog(
+        "stage-install", stage, sequence, issued, expires, staging, *files, stdin=seed
+    )
+    del seed
+    if not live:
+        key.write_bytes((stage / "public.key").read_bytes())
+        key_id = sha256(key.read_bytes()).hexdigest()
+    capture(rows, serving)
+    old = checkpoint(previous)
+    verified = catalog(
+        "verify-install", stage / "catalog", key, int(time.time()), old, serving, *files
+    )
+    catalog(
+        "promote-install",
+        mirror,
+        stage / "catalog",
+        key,
+        int(time.time()),
+        old,
+        staging,
+        serving,
+        *files,
+    )
+    pointer = (mirror / "v1" / key_id / "stable.json").read_bytes()
+    if checkpoint(pointer) != verified:
+        raise RuntimeError("verified checkpoint differs from prepared channel")
+    print(f"Verified {len(rows)} records at {verified}", flush=True)
+    if live:
+        check_build()
+        journal.prepared(pointer)
+        r2.publish(mirror, key_id, previous, expires)
+        journal.confirm(pointer)
+        print(f"Published https://nix.jdx.dev/v1/{key_id}/stable.json")
+    else:
+        print("Rehearsal only. No durable signing key, journal or R2 writes.")
+
+
+def run(live: bool, executable: Path):
+    with TemporaryDirectory() as tmp:
+        refresh(Path(tmp), live, executable)

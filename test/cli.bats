@@ -88,3 +88,33 @@ reject_lookup() {
   mv "other key" "$key"
   reject_lookup "signature"
 }
+
+@test "catalog stage and verify agree on the signed checkpoint" {
+  local fixture="$BATS_TEST_DIRNAME/../tests/fixtures/jq-1.8.2/resolution.json"
+  head -c 32 /dev/zero > seed.raw
+  cp "$fixture" "resolution row.json"
+
+  run -0 --separate-stderr "$cli" catalog stage "staged catalog" 1 100 200 "resolution row.json" < seed.raw
+  [ -z "$stderr" ]
+  [[ "$output" =~ ^1:[0-9a-f]{64}$ ]]
+  local checkpoint="$output"
+
+  run -0 --separate-stderr "$cli" catalog verify "staged catalog/catalog" "staged catalog/public.key" 150 "$checkpoint"
+  [ -z "$stderr" ]
+  [ "$output" = "$checkpoint" ]
+}
+
+@test "catalog validates typed and required arguments before dispatch" {
+  run -2 --separate-stderr "$cli" catalog stage dest 1 100 200
+  [ -z "$output" ]
+  [[ "$stderr" == *"<ROWS>"* ]]
+  [[ "$stderr" == *"Usage: mise-pkg catalog stage"* ]]
+
+  run -2 --separate-stderr "$cli" catalog verify catalog key invalid new
+  [ -z "$output" ]
+  [[ "$stderr" == *"invalid value 'invalid'"* ]]
+
+  run -2 --separate-stderr "$cli" catalog discover --approved approved.json
+  [ -z "$output" ]
+  [[ "$stderr" == *"--output"* ]]
+}
