@@ -45,8 +45,13 @@ impl Target {
     }
 
     /// Acceptable bottle tags, most preferred first. Like Homebrew, macOS
-    /// falls back to the newest bottle built for an older release.
+    /// falls back to the newest bottle built for an older release. A target
+    /// without a tag of its own accepts none, so installation agrees with
+    /// [Index::plan_for] that the release is unsupported.
     fn bottle_tags(self) -> Vec<String> {
+        if self.tag().is_none() {
+            return vec![];
+        }
         match self {
             Self::LinuxX86_64 { .. } => self.tag().into_iter().collect(),
             Self::MacOsArm64 { major } => metadata::MACOS_ARM64
@@ -329,4 +334,21 @@ fn valid_core_bottle(name: &str, digest: &str, url: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"@+._-".contains(&b))
         && repo.split('/').all(|part| !matches!(part, "" | "." | ".."))
         && url == format!("https://ghcr.io/v2/homebrew/core/{repo}/blobs/sha256:{digest}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Target;
+
+    #[test]
+    fn releases_without_a_tag_accept_no_bottle() {
+        for major in [10, 16, 25, 28] {
+            let target = Target::MacOsArm64 { major };
+            assert_eq!(target.tag(), None);
+            assert!(target.bottle_tags().is_empty(), "macOS {major}");
+        }
+        let tahoe = Target::MacOsArm64 { major: 26 }.bottle_tags();
+        assert_eq!(tahoe.first().map(String::as_str), Some("arm64_tahoe"));
+        assert_eq!(tahoe.last().map(String::as_str), Some("arm64_big_sur"));
+    }
 }

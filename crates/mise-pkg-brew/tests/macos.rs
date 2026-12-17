@@ -295,6 +295,15 @@ mod host {
         };
         let dir = tempfile::tempdir().unwrap();
         let prefix = private_prefix(dir.path());
+        // A valid bottle never installs for a release without a tag of its
+        // own, just as such a release cannot be locked.
+        let listed = manifest(&archive, &["lib/libz.1.dylib"], sequoia());
+        let untagged = Target::MacOsArm64 { major: 16 };
+        assert!(
+            plan(SEQUOIA)[0]
+                .install(&sha256(&listed), &listed, &archive, untagged, &prefix)
+                .is_err()
+        );
         let unlisted = manifest(&archive, &[], sequoia());
         assert!(
             plan(SEQUOIA)[0]
