@@ -1,3 +1,4 @@
+use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
 use super::{Error, Forge, Graph, Source, resolve_lock, wire};
 use crate::bundle::Origin;
@@ -20,7 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// No branch or tag is resolved or checked for current membership.
 /// A direct flake may override an immediate dependency with
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
-/// [super::reconcile_all] also checks the replaced declaration in the child.
+/// [super::reconcile_all] also checks the replaced literal forge URL in the
+/// child, including an optional revision, supported GitHub ref or subdirectory.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -112,19 +114,30 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
             .eq(path.iter().map(String::as_str)))
 }
 
-// Only replace a plain forge URL. Do not silently discard other options,
-// nested overrides or a second follows declaration.
+// The parent already validated the exact replacement edge. The child's
+// original URL has no corresponding pin, so check its syntax alone.
 fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     if declaration.len() != 1 {
         return Ok(false);
     }
     let url = literal(declaration, "url")?;
-    let Some(("github" | "gitlab", repo)) = url.split_once(':') else {
+    let Some((forge @ ("github" | "gitlab"), locator)) = url.split_once(':') else {
         return Ok(false);
     };
-    Ok(repo.split_once('/').is_some_and(|(owner, name)| {
-        super::source::component(owner) && super::source::component(name)
-    }))
+    let path = match locator.split_once('?') {
+        Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
+        Some(_) => return Ok(false),
+        None => locator,
+    };
+    let mut components = path.splitn(3, '/');
+    let (Some(owner), Some(repo)) = (components.next(), components.next()) else {
+        return Ok(false);
+    };
+    Ok(component(owner)
+        && component(repo)
+        && components.next().is_none_or(|reference| {
+            revision(reference) || (forge == "github" && github_ref(reference))
+        }))
 }
 
 fn declared_inputs<'a>(
@@ -296,7 +309,7 @@ fn canonical_url(id: &str, source: &Source, original: &wire::Attrs) -> Result<St
 fn github_ref(name: &str) -> bool {
     name.len() <= 255
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && super::source::component(name)
+        && component(name)
         && !name.contains("..")
         && !name.ends_with('.')
         && !name.ends_with(".lock")

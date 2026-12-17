@@ -363,9 +363,9 @@ fn exposes_locked_source_metadata_like_call_flake() {
 fn follows_and_source_only_inputs() {
     let pkgs = nixpkgs();
     let tool = archive(&[(
-        "flake.nix",
+        "flakes/tool/flake.nix",
         r#"{
-              inputs.nixpkgs.url = "github:example/other";
+              inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
               outputs = { self, nixpkgs }: {
                 packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.hello;
               };
@@ -383,6 +383,8 @@ fn follows_and_source_only_inputs() {
         "tool": github("tool", &tool.hash),
         "data": github("data", &data.hash),
     });
+    nodes["tool"]["original"]["dir"] = json!("flakes/tool");
+    nodes["tool"]["locked"]["dir"] = json!("flakes/tool");
     nodes["tool"]["inputs"] = json!({ "nixpkgs": ["nixpkgs"] });
     nodes["data"]["flake"] = json!(false);
     let lock = lock(
@@ -391,7 +393,7 @@ fn follows_and_source_only_inputs() {
     );
     let flake = r#"{
       inputs.nixpkgs.url = "github:example/pkgs";
-      inputs.tool.url = "github:example/tool";
+      inputs.tool.url = "github:example/tool?dir=flakes/tool";
       inputs.tool.inputs.nixpkgs.follows = "nixpkgs";
       inputs.data = { url = "github:example/data"; flake = false; };
       outputs = { self, nixpkgs, tool, data }: {
