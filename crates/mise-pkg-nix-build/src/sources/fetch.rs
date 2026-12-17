@@ -11,12 +11,16 @@ use std::io::{self, Read};
 const MAX_NAR_BYTES: usize = 1 << 30;
 const MAX_ENTRIES: usize = 400_000;
 
+mod cache;
+pub use cache::SourceCache;
+
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,
 /// downloaded through a caller-supplied transport and checked against each
 /// node's `narHash`.
 pub struct FetchedSources {
     lock: String,
-    // Each distinct download with the narHash it matched.
+    downloads: usize,
+    // Each distinct input with the narHash it matched.
     nars: Vec<(Vec<u8>, String)>,
     labels: BTreeMap<String, usize>,
 }
@@ -42,6 +46,20 @@ impl FetchedSources {
     pub fn fetch<R: Read>(
         lock: &str,
         lock_sha256: [u8; 32],
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        Self::fetch_cached(lock, lock_sha256, &cache::Disabled, fetch)
+    }
+
+    /// Like [Self::fetch], first looking for each input by its locked NAR
+    /// hash. Verify cache hits under the same aggregate budgets. Only a
+    /// missing entry permits a download. Return an error from `fetch` to
+    /// enforce offline operation. A verified download can be cached even
+    /// when a later input fails.
+    pub fn fetch_cached<R: Read>(
+        lock: &str,
+        lock_sha256: [u8; 32],
+        cache: &dyn SourceCache,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
         if lock.len() > 256 * 1024 {
@@ -71,6 +89,7 @@ impl FetchedSources {
         }
         let mut nar_bytes = MAX_NAR_BYTES;
         let mut entries = MAX_ENTRIES;
+        let mut downloads = 0;
         let mut nars = Vec::with_capacity(unique.len());
         let mut labels = BTreeMap::new();
         for ((url, nar_hash), shared) in unique {
@@ -79,39 +98,24 @@ impl FetchedSources {
                 nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
                 entries: entries / copies,
             };
-            // One transfer serves every label sharing the pin. A compressed
-            // archive can exceed its NAR through headers, padding and
-            // incompressible content, so allow a quarter more plus 1 MiB.
-            let max_transfer = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
-            let mut archive = Vec::new();
-            fetch(&url)
-                .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
-                .map_err(|source| BuildError::Fetch {
-                    url: url.clone(),
-                    source,
-                })?;
-            if archive.len() > max_transfer {
-                return Err(BuildError::Invalid(format!(
-                    "source node {:?}: download exceeds the remaining budget",
-                    shared[0]
-                )));
-            }
-            let unpacked = nar_from_tarball(&archive, nar_hash, limits).map_err(|err| {
-                let message = format!("source node {:?}: {err}", shared[0]);
-                match err.kind() {
-                    io::ErrorKind::Unsupported => BuildError::Unsupported(message),
-                    _ => BuildError::Invalid(message),
-                }
-            })?;
-            nar_bytes -= unpacked.nar.len() * copies;
-            entries -= unpacked.entries * copies;
+            let (nar, count) = if let Some(reader) = cache.open(nar_hash)? {
+                cache::verify(reader, nar_hash, limits, shared[0])?
+            } else {
+                let input = download(&mut fetch, &url, nar_hash, limits, shared[0])?;
+                cache.store(nar_hash, &input.0)?;
+                downloads += 1;
+                input
+            };
+            nar_bytes -= nar.len() * copies;
+            entries -= count * copies;
             for label in shared {
                 labels.insert(label.to_owned(), nars.len());
             }
-            nars.push((unpacked.nar, nar_hash.to_owned()));
+            nars.push((nar, nar_hash.to_owned()));
         }
         Ok(Self {
             lock: lock.to_owned(),
+            downloads,
             nars,
             labels,
         })
@@ -207,10 +211,44 @@ impl FetchedSources {
             .map(|index| self.nars[*index].0.as_slice())
     }
 
-    /// Number of distinct downloads.
+    /// Number of distinct downloads, excluding cache hits.
     pub fn downloads(&self) -> usize {
-        self.nars.len()
+        self.downloads
     }
+}
+
+fn download<R: Read>(
+    fetch: &mut impl FnMut(&str) -> io::Result<R>,
+    url: &str,
+    nar_hash: &str,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<(Vec<u8>, usize), BuildError> {
+    // One transfer serves every label sharing the pin. A compressed
+    // archive can exceed its NAR through headers, padding and
+    // incompressible content, so allow a quarter more plus 1 MiB.
+    let max_transfer = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
+    let mut archive = Vec::new();
+    fetch(url)
+        .and_then(|r| r.take(max_transfer as u64 + 1).read_to_end(&mut archive))
+        .map_err(|source| BuildError::Fetch {
+            url: url.to_owned(),
+            source,
+        })?;
+    if archive.len() > max_transfer {
+        return Err(BuildError::Invalid(format!(
+            "source node {:?}: download exceeds the remaining budget",
+            label
+        )));
+    }
+    let unpacked = nar_from_tarball(&archive, nar_hash, limits).map_err(|err| {
+        let message = format!("source node {:?}: {err}", label);
+        match err.kind() {
+            io::ErrorKind::Unsupported => BuildError::Unsupported(message),
+            _ => BuildError::Invalid(message),
+        }
+    })?;
+    Ok((unpacked.nar, unpacked.entries))
 }
 
 /// The archive URL Nix's fetchers use for a pin.

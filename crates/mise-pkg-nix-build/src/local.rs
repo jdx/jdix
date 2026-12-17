@@ -63,6 +63,16 @@ impl LocalFlake {
         FetchedSources::fetch(&self.lock, Sha256::digest(&self.lock).into(), fetch)
     }
 
+    /// Resolve the lock using verified NARs in a shared cache. As for
+    /// [Self::fetch], the caller must authorize this root first.
+    pub fn fetch_cached<R: Read>(
+        &self,
+        cache: &dyn crate::SourceCache,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<FetchedSources, BuildError> {
+        FetchedSources::fetch_cached(&self.lock, Sha256::digest(&self.lock).into(), cache, fetch)
+    }
+
     /// Evaluate one package from this snapshot and its verified inputs.
     /// Multiple packages can reuse the same downloads.
     pub fn closure(
