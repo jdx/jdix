@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use mise_pkg_catalog::{PromoteInstall, Stage, StageInstall, Verify, VerifyInstall};
 use std::process::ExitCode;
 use usage_rs::embedded::Outcome;

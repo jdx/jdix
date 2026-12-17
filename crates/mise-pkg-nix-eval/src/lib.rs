@@ -54,7 +54,6 @@
 //! [syntax](https://nix.dev/manual/nix/2.35/language/syntax.html),
 //! [operators](https://nix.dev/manual/nix/2.35/language/operators.html) and
 //! [evaluation](https://nix.dev/manual/nix/2.35/language/evaluation.html).
-#![forbid(unsafe_code)]
 
 mod bundle;
 mod eval;

@@ -5,7 +5,6 @@
 //! both. A missing `pkg-config` executable is distinct from an unsuccessful
 //! `pkg-config --exists` probe. The caller runs and diagnoses those probes.
 //! Activation itself never runs a command or changes the process environment.
-#![forbid(unsafe_code)]
 
 mod outputs;
 

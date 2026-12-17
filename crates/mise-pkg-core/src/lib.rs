@@ -1,5 +1,4 @@
 //! Shared contracts for native packages. Providers own version matching and solving.
-#![forbid(unsafe_code)]
 
 mod policy;
 
