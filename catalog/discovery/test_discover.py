@@ -30,6 +30,8 @@ def release(tag, year):
 
 class Discovery(unittest.TestCase):
     def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
         self.key = Ed25519PrivateKey.generate()
         self.old = dict(
             tool="jq",
@@ -74,7 +76,7 @@ class Discovery(unittest.TestCase):
             ),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            self.enterContext(context)
+            stack.enter_context(context)
 
     def cache(self, path, refs=()):
         digest = "sha256:" + "0" * 52
@@ -178,7 +180,9 @@ class Discovery(unittest.TestCase):
 
 class Transport(unittest.TestCase):
     def setUp(self):
-        connection = self.enterContext(patch.object(d.http.client, "HTTPSConnection"))
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        connection = stack.enter_context(patch.object(d.http.client, "HTTPSConnection"))
         self.response = connection.return_value.getresponse.return_value
         self.response.length = None
 

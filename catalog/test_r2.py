@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import io
 import json
@@ -30,7 +31,9 @@ def etag(bytes_):
 
 class PublisherTest(unittest.TestCase):
     def setUp(self):
-        self.mirror = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.mirror = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.feed = self.mirror / PREFIX
         shard = b"[]"
         self.shard = f"shards/{hashlib.sha256(shard).hexdigest()}"
@@ -59,8 +62,8 @@ class PublisherTest(unittest.TestCase):
         self.before_put = lambda key: None
         self.after_put = lambda key: None
         self.public_response = lambda key: (200, self.bucket[key])
-        self.now = self.enterContext(patch.object(r2.time, "time", return_value=100))
-        self.enterContext(patch.dict(r2.os.environ, {
+        self.now = stack.enter_context(patch.object(r2.time, "time", return_value=100))
+        stack.enter_context(patch.dict(r2.os.environ, {
             "PATH": "/usr/bin",
             "R2_ACCOUNT_ID": "d" * 32,
             "AWS_ACCESS_KEY_ID": "test",
@@ -68,8 +71,8 @@ class PublisherTest(unittest.TestCase):
             "AWS_ENDPOINT_URL_S3": "https://ignored.invalid",
             "AWS_DEFAULT_REGION": "ignored",
         }))
-        self.enterContext(patch.object(r2.subprocess, "run", side_effect=self.aws))
-        self.enterContext(patch.object(r2, "HTTPSConnection", side_effect=self.connect))
+        stack.enter_context(patch.object(r2.subprocess, "run", side_effect=self.aws))
+        stack.enter_context(patch.object(r2, "HTTPSConnection", side_effect=self.connect))
 
     def aws(self, argv, *, env, capture_output, timeout, check):
         self.assertEqual(argv[:5], [
