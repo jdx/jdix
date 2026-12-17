@@ -103,6 +103,7 @@ pub(super) fn nar(objects: &Objects, tree: &Oid, limits: Limits) -> io::Result<(
         limits,
     };
     writer.string(b"nix-archive-1")?;
+    writer.charge(1)?;
     writer.node(&Node::Directory(*tree), 0)?;
     Ok((writer.out, writer.entries))
 }
@@ -139,11 +140,16 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn node(&mut self, node: &Node, depth: usize) -> io::Result<()> {
-        self.entries += 1;
+    fn charge(&mut self, nodes: usize) -> io::Result<()> {
+        self.entries += nodes;
         if self.entries > self.limits.entries {
             return Err(invalid("source archive exceeds entry limit"));
         }
+        Ok(())
+    }
+
+    // The caller has already charged this node.
+    fn node(&mut self, node: &Node, depth: usize) -> io::Result<()> {
         match node {
             Node::Regular(id, executable) => {
                 let contents = self.object(id, Kind::Blob)?;
@@ -162,9 +168,12 @@ impl<'a> Writer<'a> {
                 if depth > MAX_DEPTH {
                     return Err(invalid("git tree is too deep"));
                 }
-                // Stop parsing once the tree exceeds the remaining entries.
+                // Charge every child as soon as it is parsed, so the lists
+                // held by all ancestors together stay within the budget.
+                // Parsing stops once a tree exceeds what remains.
                 let remaining = self.limits.entries - self.entries;
                 let mut children = entries(self.object(id, Kind::Tree)?, remaining)?;
+                self.charge(children.len())?;
                 children.sort_by(|a, b| a.0.cmp(b.0));
                 if children.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                     return Err(invalid("duplicate git tree entry"));

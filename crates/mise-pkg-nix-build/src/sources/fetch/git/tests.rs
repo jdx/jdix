@@ -774,3 +774,49 @@ fn a_sibling_download_never_stands_in_for_git_checks() {
         .unwrap();
     assert_eq!(fetched.downloads(), 0);
 }
+
+// Holds a NAR that another writer publishes once the fetch has started.
+struct LateCache {
+    nar: Vec<u8>,
+    published: std::cell::Cell<bool>,
+}
+
+impl crate::SourceCache for LateCache {
+    fn open(&self, _: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        Ok(self
+            .published
+            .get()
+            .then(|| Box::new(self.nar.as_slice()) as Box<dyn io::Read>))
+    }
+
+    fn store(&self, _: &str, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_concurrent_cache_write_never_stands_in_for_git_checks() {
+    let fixture = fixture();
+    let mut unchecked = deep(&fixture);
+    unchecked.as_object_mut().unwrap().remove("revCount");
+    let mut wrong = deep(&fixture);
+    wrong["revCount"] = json!(9);
+    let lock = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"a": "a", "b": "b"}},
+        "a": {"locked": unchecked, "original": {"type": "git", "url": URL}},
+        "b": {"locked": wrong, "original": {"type": "git", "url": URL}},
+    }})
+    .to_string();
+    let server = Server::new(fixture.repo);
+    let cache = LateCache {
+        nar: expected_nar(),
+        published: false.into(),
+    };
+    let err = FetchedSources::fetch_with(&lock, digest(&lock), &cache, |request| {
+        cache.published.set(true);
+        server.respond(request)
+    })
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("revCount mismatch"), "{err}");
+}

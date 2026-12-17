@@ -3,7 +3,7 @@ use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use mise_pkg_nix_eval::verified::{self, FlakeClosure, LocalGitRevision};
 use mise_pkg_store::source::{LargeSource, TarballLimits, nar_from_tarball};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 // Room for a nixpkgs-sized input next to ordinary ones. Each archive is
@@ -29,10 +29,10 @@ pub struct FetchedSources {
 
 /// The locked metadata Nix's git fetcher puts in a `git` input's
 /// `sourceInfo`. A download checks `last_modified` and `rev_count` against
-/// the fetched commit. A hit on an entry cached before the fetch takes them
-/// from the lock, as Nix does for a store path it already has. An entry
-/// another label stored during the same fetch never stands in for that
-/// check. Either is `None` when the lock omits it.
+/// the fetched commit. A hit on an entry the cache held when the fetch
+/// started takes them from the lock, as Nix does for a store path it
+/// already has. An entry stored during the fetch, by another label or
+/// another writer, never stands in for that check. Either is `None` when the lock omits it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GitSourceInfo {
@@ -210,25 +210,34 @@ impl FetchedSources {
         let mut downloads = 0;
         let mut nars = Vec::with_capacity(unique.len());
         let mut labels = BTreeMap::new();
-        // NARs this call stored. A git pin with its own lastModified or
-        // revCount claims must not take another group's fresh download as
-        // a cache hit, which would skip checking those claims.
-        let mut stored = BTreeSet::new();
-        for ((url, nar_hash), (pin, shared)) in unique {
-            let copies = shared.len();
-            let limits = TarballLimits {
-                nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
-                entries: entries / copies,
-            };
+        // A cache hit skips a git pin's lastModified and revCount checks,
+        // which is only right for an entry cached before this fetch. Look
+        // those pins up before any request, so that a NAR stored meanwhile,
+        // by this call for another label or by another writer, cannot
+        // stand in for the checks.
+        let mut groups = Vec::with_capacity(unique.len());
+        for (key, (pin, shared)) in unique {
             let claims = matches!(
                 &pin.location,
                 Location::Git { last_modified, rev_count, .. }
                     if last_modified.is_some() || rev_count.is_some()
             );
-            let cached = if claims && stored.contains(nar_hash) {
-                None
+            let early = if claims {
+                Some(cache.open(key.1)?)
             } else {
-                cache.open(nar_hash)?
+                None
+            };
+            groups.push((key, pin, shared, early));
+        }
+        for ((url, nar_hash), pin, shared, early) in groups {
+            let copies = shared.len();
+            let limits = TarballLimits {
+                nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
+                entries: entries / copies,
+            };
+            let cached = match early {
+                Some(early) => early,
+                None => cache.open(nar_hash)?,
             };
             let (nar, count) = if let Some(reader) = cached {
                 cache::verify(reader, nar_hash, limits, shared[0])?
@@ -255,7 +264,6 @@ impl FetchedSources {
                     _ => download(&mut send, &url, nar_hash, limits, shared[0])?,
                 };
                 cache.store(nar_hash, &input.0)?;
-                stored.insert(nar_hash);
                 downloads += 1;
                 input
             };
