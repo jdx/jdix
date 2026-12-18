@@ -1,8 +1,8 @@
 //! Track uninterrupted time without a root, including leases that start and
 //! end between observations. Only the exclusive observer consumes touches.
 use super::{
-    Graph, Inventory, Object, Plan, Registry, StoreLock, decide, identity, invalid, pending_record,
-    store, sync_directory,
+    Graph, Inventory, Object, Observation, Plan, Registry, decide, identity, invalid,
+    pending_record, store, sync_directory,
 };
 use rustix::fs::{Mode, OFlags, open};
 use sha2::{Digest, Sha256};
@@ -97,9 +97,19 @@ impl Registry {
                 "registry observation requires entries without history",
             ));
         }
-        let _activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
+        self.observation()?.observe(inventory, now, grace)
+    }
+}
+
+impl Observation<'_> {
+    pub(super) fn observe<'a>(
+        &self,
+        inventory: &Inventory<'a>,
+        now: u64,
+        grace: u64,
+    ) -> io::Result<Plan<'a>> {
         let (mut graph, roots) = self.snapshot(inventory, now)?;
-        let registry = self.store.join(super::DIRECTORY);
+        let registry = self.registry.store.join(super::DIRECTORY);
         let history = registry.join(DIRECTORY);
         if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&history)
             && e.kind() != io::ErrorKind::AlreadyExists
