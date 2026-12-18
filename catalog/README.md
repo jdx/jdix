@@ -19,10 +19,23 @@ diff -u <(jq -S . "$work/approved.json") <(jq -S . "$work/proposed.json")
 "$cli" catalog rehearse
 ```
 
-Discovery checks groups with a reviewed release mapping and a single pin for
-the tool and system. It compares that batch with successful builds from one
-Hydra evaluation and checks the upstream stable release, publication date,
-nixpkgs ancestry and cache signatures. Additional tools, outputs and historical
+Discovery checks the preferred pin or sole pin for each mapped tool and
+system. An update retains the previous pin and marks the new pin preferred.
+An unavailable Hydra job or release leaves that pin unchanged. When latest
+builds differ, discovery chooses the Hydra evaluation covering the most
+eligible updates, breaking ties in favor of the newest evaluation. Other
+updates wait for a future run. Discovery checks the upstream stable release, publication date,
+nixpkgs ancestry and cache signatures. An unavailable or inconsistent
+comparison holds all updates sharing that pair of revisions. If no
+comparison succeeds, discovery fails. Only new proposals consume the
+256-object discovery budget. Discovery checks each build against the
+evaluation's member list and interleaves cache walks across eligible roots.
+Only proposals with complete verified closures advance. Discovery fails
+if all candidates at either check fail. Pins from other flakes stay unchanged.
+Rehearsal and renewal verify every approved version, including history.
+If an old closure becomes unavailable or the catalog exceeds publication
+limits, renewal fails. Review the affected locks before explicitly removing
+a version and rehearsing the revised set. Additional tools, outputs and historical
 pins stay in the proposed array for review. A new build of the same version
 needs manual review. [The review descriptor](review.json) pins the exact canonical
 array of approved rows by SHA-256 and count. A fetch reads that immutable

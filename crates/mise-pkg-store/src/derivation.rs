@@ -467,7 +467,7 @@ mod tests {
             "/nix/store/ww576i2rwhp2w0cfqamcpxrchvhzqjdp-sample-dev"
         );
         assert_eq!(
-            format!("{:x}", Sha256::digest(&a.aterm)),
+            crate::identity::hex(&Sha256::digest(&a.aterm)),
             "0bfef41097d4671e2dac67d1efbb34b069c7c54ede8c745911a27dcdc741383a"
         );
 
@@ -488,7 +488,7 @@ mod tests {
             "/nix/store/0s5lcpbj2z1l81cwmjy33kdw6bf2nflm-next"
         );
         assert_eq!(
-            format!("{:x}", Sha256::digest(&b.aterm)),
+            crate::identity::hex(&Sha256::digest(&b.aterm)),
             "c5f5de478cc91a38333aa33109d11c17ee354d95a9ade3aad3d8fdf983d41067"
         );
 
@@ -508,7 +508,7 @@ mod tests {
             "/nix/store/5g8x1am47bhyzq6d4ba3fixb2j1cxznn-final"
         );
         assert_eq!(
-            format!("{:x}", Sha256::digest(&c.aterm)),
+            crate::identity::hex(&Sha256::digest(&c.aterm)),
             "230aeaf69acc65e3d24b606c22ae16c30537c4db1f148a9a2a1d212b111fd20f"
         );
     }
