@@ -289,9 +289,9 @@ impl<'a> Archives<'a> {
         tree: TreeId,
         path: &str,
         index_catalog: impl FnOnce(&'a str) -> bool,
-    ) -> Result<&str> {
+    ) -> Result<&'a [u8]> {
         self.lookup(tree, path, false, index_catalog)?
-            .map(|(_, source)| source.text)
+            .map(|(_, source)| source.bytes)
             .ok_or_else(|| Error::MissingSource(path.into()))
     }
 
@@ -366,7 +366,7 @@ impl<'a> Archives<'a> {
         };
         let (name, file) = self.slots[i].get().expect("admitted file");
         if let Some(large) = &self.large
-            && file.text.len() > large.module_bytes
+            && file.bytes.len() > large.module_bytes
         {
             if import {
                 // A readFile may already have charged this file as ordinary text.
@@ -382,7 +382,7 @@ impl<'a> Archives<'a> {
                 self.bytes.set(
                     self.bytes
                         .get()
-                        .checked_sub(file.text.len())
+                        .checked_sub(file.bytes.len())
                         .ok_or(Error::Limit)?,
                 );
                 large.charged_as_text.set(true);
@@ -428,11 +428,9 @@ impl<'a> Archives<'a> {
         if debit > self.bytes.get() && !candidate {
             return Err(Error::Limit);
         }
-        let text =
-            std::str::from_utf8(contents).map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
         // A catalog still spends a path and a file slot. If the data
         // doesn't qualify, readFile retains its ordinary byte limit.
-        if !candidate || !index_catalog(text) {
+        if !candidate || !std::str::from_utf8(contents).is_ok_and(index_catalog) {
             self.bytes
                 .set(self.bytes.get().checked_sub(debit).ok_or(Error::Limit)?);
         }
@@ -443,7 +441,7 @@ impl<'a> Archives<'a> {
             (
                 name,
                 Source {
-                    text,
+                    bytes: contents,
                     expr: OnceCell::new(),
                 },
             )
@@ -466,7 +464,7 @@ fn archive_files_borrow_verified_text_and_charge_once_per_tree() {
     let (bundle, _) = Bundle::from_archives("1", &[&source, &source], &limits).unwrap();
     let files = bundle.archive.unwrap();
     let (_, module) = files.get(TreeId(0), "mod", true).unwrap();
-    assert!(std::ptr::eq(module.text.as_bytes(), bytes));
+    assert!(std::ptr::eq(module.bytes, bytes));
     let (_, reread) = files.get(TreeId(0), "mod/default.nix", false).unwrap();
     assert!(std::ptr::eq(module, reread));
     assert!(matches!(

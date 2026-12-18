@@ -74,6 +74,12 @@
 //! `builtins.hashString` and `__hashString` accept context-free algorithm
 //! names `md5`, `sha1`, `sha256` and `sha512` and a string. They return
 //! lowercase hexadecimal without retaining the input string context.
+//! `builtins.hashFile` and `__hashFile` use the same algorithms on raw
+//! bytes from a caller-supplied source, including NUL and non-UTF-8 data.
+//! The file shares the path checks and budgets of `builtins.readFile`.
+//! With `verified-sources`, `builtins.convertHash` and `__convertHash` convert
+//! canonical SHA-256 and SHA-512 digests between `base16`, `nix32` (also
+//! `base32`), `base64` and `sri`. Bare digests require `hashAlgo`.
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.
 //! `builtins.split` accepts nonempty literal delimiters with escaped ERE
@@ -83,6 +89,11 @@
 //! Either delimiter can be enclosed in a capture. For two distinct ASCII
 //! literals `A` and `B`, `A+(BA+)*` captures the final repeated group or
 //! null. This includes the path delimiter `/+(\./+)*`.
+//!
+//! A captured delimiter such as `(\[([^\\]|\\.)+])` takes the longest run
+//! of ordinary bytes and backslash pairs between two ASCII literals.
+//! Neither literal may be a backslash. The second capture is the final
+//! byte or escaped pair and must be valid UTF-8.
 //!
 //! Splits such as `(.*)(T.*)` match the entire subject or leave it intact.
 //! These require consecutive unquantified captures of ASCII atoms with

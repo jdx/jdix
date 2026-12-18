@@ -304,22 +304,81 @@ impl<'a> Eval<'a> {
         value: Id,
         depth: usize,
     ) -> Result<Head<'a>> {
-        use md5::Digest as _;
-        use sha2::Digest as _;
-        let Head::String(algorithm) = self.force(algorithm, depth)? else {
-            return Err(Error::Type("context-free algorithm for hashString"));
-        };
-        let digest: fn(&[u8]) -> String = match algorithm.as_ref() {
-            "sha256" => |bytes| hex::encode(sha2::Sha256::digest(bytes)),
-            "sha512" => |bytes| hex::encode(sha2::Sha512::digest(bytes)),
-            "sha1" => |bytes| hex::encode(sha1::Sha1::digest(bytes)),
-            "md5" => |bytes| hex::encode(md5::Md5::digest(bytes)),
-            _ => return Err(Error::Unsupported("hashString algorithm")),
-        };
+        let digest = self.digest(
+            algorithm,
+            depth,
+            "context-free algorithm for hashString",
+            "hashString algorithm",
+        )?;
         let Head::String(text) = self.force(value, depth)?.without_context() else {
             return Err(Error::Type("string argument to hashString"));
         };
         self.charge(128 + text.len())?;
         Ok(Head::String(digest(text.as_bytes()).into()))
     }
+
+    pub(super) fn hash_file(&mut self, algorithm: Id, value: Id, depth: usize) -> Result<Head<'a>> {
+        let digest = self.digest(
+            algorithm,
+            depth,
+            "context-free algorithm for hashFile",
+            "hashFile algorithm",
+        )?;
+        let bytes = self.source_bytes(value, depth, "hashFile requires a source path")?;
+        Ok(Head::String(digest(bytes).into()))
+    }
+
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn convert_hash(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
+        use mise_pkg_store::derivation::FixedHash;
+        let Head::Set(fields) = self.force(arg, depth)? else {
+            return Err(Error::Type("attribute set for convertHash"));
+        };
+        let mut field = |name: &str| {
+            let Some(id) = self.lookup(&fields, name)? else {
+                return Ok(None);
+            };
+            let Head::String(value) = self.force(id, depth)? else {
+                return Err(Error::Type("context-free string for convertHash"));
+            };
+            self.charge(128 + value.len())?;
+            Ok(Some(value))
+        };
+        let hash = field("hash")?.ok_or(Error::Type("convertHash requires hash"))?;
+        let format =
+            field("toHashFormat")?.ok_or(Error::Type("convertHash requires toHashFormat"))?;
+        let algo = field("hashAlgo")?;
+        if algo.as_ref().is_some_and(|a| a.is_empty()) {
+            return Err(Error::Unsupported("convertHash algorithm"));
+        }
+        let hash = FixedHash::parse(&hash, algo.as_deref(), None)
+            .map_err(|_| Error::Unsupported("convertHash digest"))?;
+        let encoded = hash
+            .encode(&format)
+            .map_err(|_| Error::Unsupported("convertHash format"))?;
+        Ok(Head::String(encoded.into()))
+    }
+
+    fn digest(
+        &mut self,
+        algorithm: Id,
+        depth: usize,
+        invalid: &'static str,
+        unsupported: &'static str,
+    ) -> Result<DigestFn> {
+        use md5::Digest as _;
+        use sha2::Digest as _;
+        let Head::String(algorithm) = self.force(algorithm, depth)? else {
+            return Err(Error::Type(invalid));
+        };
+        Ok(match algorithm.as_ref() {
+            "sha256" => |bytes| hex::encode(sha2::Sha256::digest(bytes)),
+            "sha512" => |bytes| hex::encode(sha2::Sha512::digest(bytes)),
+            "sha1" => |bytes| hex::encode(sha1::Sha1::digest(bytes)),
+            "md5" => |bytes| hex::encode(md5::Md5::digest(bytes)),
+            _ => return Err(Error::Unsupported(unsupported)),
+        })
+    }
 }
+
+type DigestFn = fn(&[u8]) -> String;

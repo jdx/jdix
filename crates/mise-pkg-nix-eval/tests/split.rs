@@ -264,3 +264,33 @@ fn greedy_capture_sequences_split_at_the_last_possible_boundary() {
     let expr = format!(r#"builtins.split "(.*)(T.*)" "{}""#, "T".repeat(110_000));
     assert_eq!(evaluate(&expr), Err(Error::Limit));
 }
+
+#[test]
+fn escaped_delimiters_capture_the_longest_body_and_final_iteration() {
+    // Nix 2.36.0, including nix-gitignore's protection of bracket expressions.
+    let split = r#"builtins.split "(\\[([^\\\\]|\\\\.)+])""#;
+    for example in [
+        r#""x[a]t" == ["x" ["[a]" "a"] "t"]"#,
+        r#""[]" == ["[]"]"#,
+        r#""xx[a]b[c]" == ["xx" ["[a]b[c]" "c"] ""]"#,
+        r#""a[ab\\z]" == ["a" ["[ab\\z]" "\\z"] ""]"#,
+        r#""[a\\]" == ["[a\\]"]"#,
+        r#""[\\]]" == ["" ["[\\]]" "\\]"] ""]"#,
+        r#""[\\\\]" == ["" ["[\\\\]" "\\\\"] ""]"#,
+        r#""[a\n]" == ["" ["[a\n]" "\n"] ""]"#,
+    ] {
+        assert_eq!(
+            evaluate(&format!("{split} {example}")),
+            Ok(Value::Bool(true)),
+            "{example}"
+        );
+    }
+    assert_eq!(
+        evaluate(r#"builtins.split "(<([^\\\\]|\\\\.)+>)" "<data>" == ["" ["<data>" "a"] ""]"#),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        evaluate(&format!(r#"{split} "[λ]""#)),
+        Err(Error::Unsupported("non-UTF-8 split capture"))
+    );
+}
