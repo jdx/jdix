@@ -202,6 +202,30 @@ fn reads_inside_filtered_copies_see_only_kept_entries() {
     }
 }
 
+// A module inside a filtered copy can read through a string made from its
+// own root, as `"${./.}/keep"`, outside closure evaluation too.
+#[test]
+fn modules_in_filtered_copies_read_through_their_own_root() {
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "drop", b"two");
+    file(&mut nar, "keep", b"one");
+    file(&mut nar, "mod.nix", br#"builtins.readFile "${./.}/keep""#);
+    tokens(&mut nar, &[b")"]);
+    let source = LargeSource::verify(&nar, &mise_pkg_store::source::nar_hash(&nar)).unwrap();
+    assert_eq!(
+        Nix2_36.evaluate_archive(
+            r#"import "${builtins.path {
+              path = ./.;
+              name = "filtered";
+              filter = p: t: builtins.baseNameOf p != "drop";
+            }}/mod.nix""#,
+            &source,
+        ),
+        Ok(Value::String("one".into())),
+    );
+}
+
 #[test]
 fn retained_file_bytes_share_the_evaluation_work_budget() {
     let mut nar = Vec::new();

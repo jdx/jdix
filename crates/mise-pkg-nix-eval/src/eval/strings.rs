@@ -238,10 +238,16 @@ impl<'a> Eval<'a> {
                 self.charge(512 + literal.target_len())?;
                 let (tree, path) = literal.target();
                 let (source, root) = self.archive(tree)?;
-                // A locked flake already resides at <hash>-source. Copying
-                // its root keeps that complete basename, unlike the first
-                // import of a standalone archive named "source".
-                let flake_root = path.is_empty() && self.identities.records.is_some();
+                // A locked flake already resides at <hash>-source, and a
+                // filtered copy at <hash>-<name>. Copying either root keeps
+                // that complete basename, unlike the first import of a
+                // standalone archive named "source".
+                let flake_root = path.is_empty()
+                    && (self.identities.records.is_some()
+                        || self
+                            .imports
+                            .as_ref()
+                            .is_some_and(|i| i.bundle.filtered_copy(tree).is_some()));
                 let charge = |bytes| {
                     self.charge(bytes + 32)
                         .map_err(|_| ErrorKind::QuotaExceeded.into())
