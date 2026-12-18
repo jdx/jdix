@@ -2,10 +2,12 @@
 use super::{
     BuildError, FetchedSources, Installable, LocalFlake, ResolvedInstallable, SourceSnapshot,
 };
+#[cfg(target_os = "linux")]
+use crate::DerivationImports;
 use crate::sources::{GitDemands, retry};
 use crate::{
-    EvaluationStep, FetchTree, ImportedOutput, Request, ShallowGitPolicy, ShallowGitResolution,
-    ShallowGitSources,
+    EvaluationStep, FetchTree, ImportedOutput, LockedFetcher, Request, ShallowGitPolicy,
+    ShallowGitResolution, ShallowGitSources,
 };
 use mise_pkg_nix_eval::verified::{FlakeClosure, SourceOptions, plan_installable_at};
 use std::io::{self, Read};
@@ -24,7 +26,7 @@ impl LocalFlake {
         trees: &[crate::FetchTree<'_>],
         imports: &[crate::ImportedOutput<'_>],
     ) -> Result<crate::EvaluationStep, BuildError> {
-        self.with_planner(inputs, system, installable, |plan| {
+        self.with_planner(inputs, system, installable, None, |plan| {
             plan(trees, imports).map_err(|err| FetchedSources::selection_error(installable, err))
         })
     }
@@ -47,7 +49,7 @@ impl LocalFlake {
         trees: &[FetchTree<'_>],
         mut realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
     ) -> Result<ResolvedInstallable, BuildError> {
-        self.with_planner(inputs, system, installable, |plan| {
+        self.with_planner(inputs, system, installable, None, |plan| {
             retry(
                 installable,
                 GitDemands::default(),
@@ -81,8 +83,50 @@ impl LocalFlake {
         ) -> Result<(String, SourceSnapshot), BuildError>,
     ) -> Result<ShallowGitResolution, BuildError> {
         let git = GitDemands::new(self.nar_hash(), policy)?;
-        self.with_planner(inputs, system, installable, |plan| {
+        self.with_planner(inputs, system, installable, None, |plan| {
             retry(installable, git, send, plan, realize)
+        })
+    }
+
+    /// Evaluate like Nix, which realizes a derivation output before
+    /// evaluation reads it (import from derivation). `imports` realizes,
+    /// replays or refuses each output, as [DerivationImports] describes.
+    /// Evaluation only realizes the outputs that a read forces. A
+    /// realized output never changes the selected graph: the result is the
+    /// closure Nix evaluates with the same output.
+    #[cfg(target_os = "linux")]
+    pub fn resolve_with_derivation_imports(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        imports: &mut DerivationImports<'_>,
+    ) -> Result<ResolvedInstallable, BuildError> {
+        let fetches = imports.fetcher();
+        let fetcher = fetches.as_ref().map(|f| f as &dyn LockedFetcher);
+        if !imports.enabled() {
+            // The evaluator reports a read of an output with Nix's message.
+            let root = self.bound_source(inputs)?;
+            return inputs.resolve_installable_at(
+                &root,
+                &self.flake_dir,
+                system,
+                installable,
+                SourceOptions {
+                    fetcher,
+                    ..self.source_options()
+                },
+            );
+        }
+        self.with_planner(inputs, system, installable, fetcher, |plan| {
+            retry(
+                installable,
+                GitDemands::default(),
+                |_| -> io::Result<io::Empty> { Err(io::ErrorKind::PermissionDenied.into()) },
+                |_, outputs| plan(&[], outputs),
+                |producer, _| imports.realize_output(self, producer),
+            )
+            .map(|answer| answer.resolved)
         })
     }
 
@@ -92,6 +136,7 @@ impl LocalFlake {
         inputs: &FetchedSources,
         system: &str,
         installable: Installable<'_>,
+        fetcher: Option<&dyn LockedFetcher>,
         f: impl FnOnce(
             &dyn Fn(
                 &[FetchTree<'_>],
@@ -112,6 +157,7 @@ impl LocalFlake {
                     SourceOptions {
                         fetch_trees: trees,
                         imports,
+                        fetcher,
                         ..self.source_options()
                     },
                 )

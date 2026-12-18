@@ -5,7 +5,9 @@
 //! dynamically linked macOS program needs to start, the staged inputs
 //! (read and execute), the private build directory (read, write and execute)
 //! and a few virtual devices. Unlike Linux, macOS has no supported static
-//! executables, so dyld and its shared cache stay readable. Nothing else
+//! executables, so dyld and its shared cache stay readable. So do the two
+//! files that report the macOS version, which compilers such as Zig read to
+//! pick their target. Nix's Darwin sandbox allows the same two. Nothing else
 //! from the host is, including the libraries that Darwin derivations list
 //! in `__impureHostDeps`. The one exception is the host `/bin/sh` (and the
 //! Bash or Dash it starts), which store-path builds allow only when the
@@ -48,6 +50,9 @@ const BASE: &str = r#"(version 1)
   (literal "/dev/null")
   (literal "/dev/zero")
   (subpath "/dev/fd"))
+(allow file-read*
+  (literal "/System/Library/CoreServices/SystemVersion.plist")
+  (literal "/System/Library/CoreServices/SystemVersionCompat.plist"))
 "#;
 
 /// `sandbox-exec` prefixes its own diagnostics with its name. A failed
@@ -388,14 +393,18 @@ pub(crate) mod tests {
             test "$line" = staged
             read -r line < "$store/alias/data"
             test "$line" = staged
-            ! (printf x > "$tool/data") 2>/dev/null
-            ! (printf x > "$tool/new") 2>/dev/null
-            ! (read -r line < "$store/secret") 2>/dev/null
-            ! (printf x > "$store/escape") 2>/dev/null
-            ! (read -r line < /etc/hosts) 2>/dev/null
-            ! test -e /bin/sh
-            ! test -e /usr/bin/env
-            ! (/usr/bin/true) 2>/dev/null
+            ! (printf x > "$tool/data") 2>/dev/null || exit 1
+            ! (printf x > "$tool/new") 2>/dev/null || exit 1
+            ! (read -r line < "$store/secret") 2>/dev/null || exit 1
+            ! (printf x > "$store/escape") 2>/dev/null || exit 1
+            ! (read -r line < /etc/hosts) 2>/dev/null || exit 1
+            read -r line < /System/Library/CoreServices/SystemVersion.plist
+            test "$line" = '<?xml version="1.0" encoding="UTF-8"?>'
+            ! (read -r line < /System/Library/CoreServices/iOSSystemVersion.plist) 2>/dev/null || exit 1
+            ! test -e /bin/sh || exit 1
+            # Only the environment trampoline, /usr/bin/env, of the host's tools.
+            ! test -e /usr/bin/uname || exit 1
+            ! (/usr/bin/true) 2>/dev/null || exit 1
             printf scratch > scratch
             "$tool/bin/sh" -c 'printf "%s\n" "$0" > "$out"' built
             "#,

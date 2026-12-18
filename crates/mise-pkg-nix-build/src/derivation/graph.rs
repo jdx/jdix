@@ -24,6 +24,10 @@ pub struct BuildCache {
     // including copies superseded by signed objects in the final report.
     #[cfg(target_os = "linux")]
     pub(crate) recording: Option<Vec<crate::LocalBuild>>,
+    // The records of each recorded build, so a later recorded execution
+    // that reuses the directory can list it in its own receipt.
+    #[cfg(target_os = "linux")]
+    records: BTreeMap<PathBuf, Vec<crate::LocalBuild>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -646,7 +650,18 @@ impl BuildGraph {
                     let mut plan = StorePlan::prepare(drv, &identity, &context, &bindings)?;
                     plan.keep(node.kept.clone(), &pool)?;
                     let outputs = if let Some(expected) = cache.nar_hashes.get(&plan.directory) {
-                        Self::reuse(&plan, expected)?
+                        let outputs = Self::reuse(&plan, expected)?;
+                        #[cfg(target_os = "linux")]
+                        if let Some(records) = &mut cache.recording {
+                            // A receipt must list every build of its graph.
+                            let earlier = cache.records.get(&plan.directory).ok_or_else(|| {
+                                Invalid(
+                                    "cannot record a build reused from an unrecorded run".into(),
+                                )
+                            })?;
+                            records.extend(earlier.iter().cloned());
+                        }
+                        outputs
                     } else {
                         let directory = plan.directory.clone();
                         let result = execute(plan)?;
@@ -657,15 +672,19 @@ impl BuildGraph {
                                 .outputs
                                 .first_key_value()
                                 .ok_or_else(|| Invalid("no local outputs".into()))?;
-                            for (output, hash) in &result.nar_hashes {
-                                records.push(crate::LocalBuild {
+                            let these: Vec<_> = result
+                                .nar_hashes
+                                .iter()
+                                .map(|(output, hash)| crate::LocalBuild {
                                     drv: format!("{STORE}{}", node.name),
                                     output: output.clone(),
                                     store_path: format!("{STORE}{}", drv.outputs[output].path),
                                     recipe_id: first.recipe_id.clone(),
                                     nar_hash: hash.clone(),
-                                });
-                            }
+                                })
+                                .collect();
+                            records.extend(these.iter().cloned());
+                            cache.records.insert(directory.clone(), these);
                         }
                         cache.nar_hashes.insert(directory, result.nar_hashes);
                         result.outputs
