@@ -86,6 +86,12 @@ pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
     python_bytecode(bytes) && word(bytes, 4) == 3
 }
 
+/// CPython checks every cache but an unchecked hash-based one against its
+/// source's hash or mtime.
+pub(crate) fn validated_python_bytecode(bytes: &[u8]) -> bool {
+    python_bytecode(bytes) && word(bytes, 4) != 1
+}
+
 /// A checked hash-based file records its source's hash, and CPython
 /// recompiles and writes a new file into the tree when they differ. Refuse
 /// a cache that is already stale, and record the hash of the relocated

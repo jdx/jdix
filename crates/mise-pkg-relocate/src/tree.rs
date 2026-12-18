@@ -281,8 +281,9 @@ fn copy_node(
 
 // CPython reaches a cache through a link at its name, or through a linked
 // `__pycache__` directory, but the linked files are relocated under their own
-// names and keep their recorded hashes. Refuse such a link to checked caches
-// when relocation changes their source.
+// names and keep their recorded hashes. A copied source also has a new mtime.
+// Refuse such a link to caches CPython checks against a source that
+// relocation changes, so it never writes a new cache into the tree.
 fn check_linked_python_cache(
     link: &Path,
     depth: usize,
@@ -291,11 +292,15 @@ fn check_linked_python_cache(
 ) -> io::Result<()> {
     let relocates =
         |source: &Path| -> io::Result<bool> { paths.rewrite(&mut read_file(source, INPUT_LIMIT)?) };
+    let root = link.ancestors().nth(depth).unwrap();
     if depth >= 1 && link.file_name() == Some("__pycache__".as_ref()) {
         for entry in fs::read_dir(link.parent().unwrap())? {
             let source = entry?.path();
-            if source.extension() == Some("py".as_ref())
-                && source.symlink_metadata()?.is_file()
+            if source.extension() != Some("py".as_ref()) {
+                continue;
+            }
+            let relative = source.strip_prefix(root).unwrap();
+            if let Some(source) = resolve_in_object(root, store, relative)?
                 && relocates(&source)?
             {
                 return Err(unsupported(
@@ -311,13 +316,12 @@ fn check_linked_python_cache(
     if !relocates(&source)? {
         return Ok(());
     }
-    let root = link.ancestors().nth(depth).unwrap();
     let relative = link.strip_prefix(root).unwrap();
     if let Some(cache) = resolve_in_object(root, store, relative)?
-        && binary::checked_python_bytecode(&read_file(&cache, INPUT_LIMIT)?)
+        && binary::validated_python_bytecode(&read_file(&cache, INPUT_LIMIT)?)
     {
         return Err(unsupported(
-            "linked checked CPython cache whose source is relocated",
+            "linked CPython cache, checked against a source that is relocated",
         ));
     }
     Ok(())
