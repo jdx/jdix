@@ -432,14 +432,16 @@ fn store_relocation_renames_java_classes() {
 #[test]
 fn store_relocation_refuses_case_aliases_of_closure_objects() {
     let alias = LIB.replace("lib-1.0", "LIB-1.0");
-    for link in [false, true] {
+    // A name byte after the alias, such as a CPython 2.7 marshal tag, makes
+    // the scanned name longer than the closure object's.
+    for (link, after) in [(false, "/lib\n"), (true, "/lib"), (false, "N")] {
         let source = tempfile::tempdir().unwrap();
         let trees = sources(source.path());
         let tool = &trees[0].1;
         if link {
-            symlink(format!("{alias}/lib"), tool.join("alias")).unwrap();
+            symlink(format!("{alias}{after}"), tool.join("alias")).unwrap();
         } else {
-            fs::write(tool.join("alias"), format!("{alias}/lib\n")).unwrap();
+            fs::write(tool.join("alias"), format!("{alias}{after}")).unwrap();
         }
         let error = relocate_store(&trees, store_dir().path()).unwrap_err();
         assert!(error.to_string().contains("LIB-1.0"), "{error}");
