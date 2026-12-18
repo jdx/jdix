@@ -172,12 +172,12 @@ fn strict_cycles_fail_and_long_alias_chains_are_bounded() {
         ));
     }
     chain.push_str("; packages.x86_64-linux.p150 = self.packages.x86_64-linux.tool");
-    // The standalone planner runs on the caller's stack. Unoptimized frames
-    // use about 2 MiB to reach its depth cap, which is all of a default test
-    // thread's stack. Release builds use about 200 KiB.
+    // Unoptimized frames need about 2 MiB to reach the depth cap. The
+    // planner runs on its own stack, so a small caller stack still gets a
+    // limit error instead of an overflow.
     let source = alias("{ self }", &chain);
     let result = std::thread::Builder::new()
-        .stack_size(8 << 20)
+        .stack_size(128 * 1024)
         .spawn(move || plan(&source))
         .unwrap()
         .join()

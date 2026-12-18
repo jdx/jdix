@@ -16,13 +16,17 @@ impl<'a> Eval<'a> {
     // already names instead of allocating one that would only alias it.
     // Forcing either yields the same value and identity, and the binding
     // cannot change. A variable only `with` can supply stays lazy.
-    pub(super) fn defer(&mut self, expr: &'a Expr, env: &Env<'a>) -> Result<super::Id> {
-        if let Expr::Var(name, slot) = expr
-            && let Some(id) = self.variable(name, env, slot)?
-        {
-            return Ok(id);
+    // A missed or failed lookup restores the budget and defers as before,
+    // so an operand that is never forced cannot fail or pay twice.
+    pub(super) fn defer(&mut self, expr: &'a Expr, env: &Env<'a>) -> super::Id {
+        if let Expr::Var(name, slot) = expr {
+            let budget = self.budget;
+            if let Ok(Some(id)) = self.variable(name, env, slot) {
+                return id;
+            }
+            self.budget = budget;
         }
-        Ok(self.push(Thunk::Pending(expr, env.clone())))
+        self.push(Thunk::Pending(expr, env.clone()))
     }
 
     // Only syntactic tails reuse this frame. Calls, forced arguments,
@@ -88,7 +92,7 @@ impl<'a> Eval<'a> {
                     None => self.resolve_with(name, env, depth),
                 },
                 Expr::With(source, body) => {
-                    let id = self.defer(source, env)?;
+                    let id = self.defer(source, env);
                     scope = Some(env.extend(Frame::With(id)));
                     expr = body;
                     continue;
@@ -139,17 +143,14 @@ impl<'a> Eval<'a> {
                 Expr::Call(func, args) => {
                     let mut head = self.evaluate(func, env, depth + 1)?;
                     for arg in args {
-                        let id = self.defer(arg, env)?;
+                        let id = self.defer(arg, env);
                         head = self.apply(head, id, depth)?;
                     }
                     Ok(head)
                 }
                 Expr::List(items) => {
                     self.charge(128 * items.len())?;
-                    let ids = items
-                        .iter()
-                        .map(|e| self.defer(e, env))
-                        .collect::<Result<_>>()?;
+                    let ids = items.iter().map(|e| self.defer(e, env)).collect();
                     Ok(self.list(ids))
                 }
                 Expr::Concat(terms) => self.concat(terms, env, depth),
@@ -300,6 +301,26 @@ mod tests {
         assert!(wrapped > shared);
         // A name only `with` supplies is still looked up lazily.
         assert_eq!(slots("with { a = 1; }; [ a ]"), 3);
+    }
+
+    #[test]
+    fn missed_lookups_do_not_spend_the_budget() {
+        // Building a list does not force its items, so a `with` name and a
+        // literal cost the same, and an exhausted budget only fails when
+        // an item is forced.
+        let spent = |source: &str| {
+            let (expr, order) = crate::parse::parse(source).unwrap();
+            let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+            let before = eval.budget;
+            let Head::List(_) = eval.evaluate(&expr, &env, 0).unwrap() else {
+                panic!("expected a list");
+            };
+            before - eval.budget
+        };
+        assert_eq!(
+            spent("with { a = 1; }; [ a a a ]"),
+            spent("with { a = 1; }; [ 1 1 1 ]")
+        );
     }
 
     #[test]
