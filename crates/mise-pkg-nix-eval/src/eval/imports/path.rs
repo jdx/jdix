@@ -198,7 +198,7 @@ impl<'a> Eval<'a> {
                 // the same decisions rebuild it. Only its root and its
                 // regular files can be copied; its subdirectories keep no
                 // archive bytes.
-                let (resolved, entry) = source
+                let (resolved, _) = source
                     .resolve_metered(&path, true, |bytes| {
                         self.charge(bytes + 32)
                             .map_err(|_| ErrorKind::QuotaExceeded.into())
@@ -210,29 +210,13 @@ impl<'a> Eval<'a> {
                     }
                     filtered = Some(view);
                 } else if self.identities.records.is_some() {
-                    if let Entry::Regular { contents, .. } = entry {
-                        self.charge(2 * contents.len())?;
-                    }
-                    let full = match view.path.as_str() {
-                        "" => resolved,
-                        dir => format!("{dir}/{resolved}"),
-                    };
-                    let (original, _) = self.archive(view.tree)?;
-                    // A regular root needs no decisions.
-                    let (_, digest, nar_size) = original
-                        .filtered_digest(&full, name, |_, _, _| Ok(false))
-                        .map_err(source_error)?;
-                    let copy = Rc::new(FilteredCopy {
-                        tree: view.tree,
-                        path: full,
-                        digest,
-                        nar_size,
-                        kept: BTreeSet::new(),
-                    });
+                    // A regular file keeps its own bytes in the view. The
+                    // closure serializes it, metered, only if it is exported.
+                    self.charge(128 + resolved.len())?;
                     self.identities
-                        .filtered_copies
+                        .copied_subpaths
                         .entry(copied.clone())
-                        .or_insert_with(|| (copy, name.to_owned()));
+                        .or_insert((tree, resolved));
                 }
             } else if self.identities.records.is_some()
                 && self

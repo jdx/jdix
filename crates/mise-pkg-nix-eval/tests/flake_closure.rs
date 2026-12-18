@@ -571,6 +571,36 @@ fn files_interpolated_in_filtered_views_of_inputs_are_exported() {
     assert_eq!(result.generated_sources.get(&file), Some(&nar));
 }
 
+// A plain copy of a file in a filtered view needs only its identity during
+// evaluation. Its archive is built and charged only if the closure exports
+// it, so many unexported copies of a large file stay within the allowance.
+#[test]
+fn file_copies_from_filtered_views_are_charged_only_when_exported() {
+    let flake = r#"{ outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p == "big";
+        };
+        copies = builtins.genList
+          (i: builtins.path { path = "${view}/big"; name = "c${toString i}"; }) 48;
+      in { packages.x86_64-linux.default = builtins.deepSeq copies (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/never";
+        src = builtins.head copies;
+      }); }; }"#;
+    let big = "x".repeat(32 << 20);
+    let result = profiled(
+        &archive(&[("flake.nix", flake), ("big", &big)]),
+        ClosureProfile::Standard,
+    )
+    .unwrap();
+    assert_eq!(result.generated_sources.len(), 1);
+    let nar = result.generated_sources.values().next().unwrap();
+    assert!(nar.len() > big.len());
+}
+
 // Every reachable name of one filtered copy exports the same archive, which
 // the closure rebuilds once.
 #[test]
