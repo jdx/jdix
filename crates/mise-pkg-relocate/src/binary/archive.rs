@@ -9,7 +9,7 @@ use crate::paths::{Paths, next_reference};
 use crate::unsupported;
 use object::read::elf::{FileHeader, SectionHeader};
 use object::read::macho::MachHeader;
-use object::{LittleEndian as LE, elf, macho, pod};
+use object::{LittleEndian as LE, SectionIndex, elf, macho, pod};
 use std::io;
 use std::ops::Range;
 
@@ -82,7 +82,13 @@ fn members(bytes: &[u8]) -> Option<(Style, Vec<Member>)> {
     while at < bytes.len() {
         let header = bytes.get(at..at + 60)?;
         (header[58..] == *b"`\n").then_some(())?;
-        blank_or(&header[16..28], u8::is_ascii_digit)?;
+        // GNU ar writes a timestamp before the epoch as a negative number.
+        let (negative, mtime) = match header[16..28].strip_prefix(b"-") {
+            Some(digits) => (true, digits),
+            None => (false, &header[16..28]),
+        };
+        blank_or(mtime, u8::is_ascii_digit)?;
+        (!negative || mtime[0].is_ascii_digit()).then_some(())?;
         blank_or(&header[28..34], u8::is_ascii_digit)?;
         blank_or(&header[34..40], u8::is_ascii_digit)?;
         blank_or(&header[40..48], |b| (b'0'..=b'7').contains(b))?;
@@ -230,19 +236,31 @@ fn elf_object(data: &[u8]) -> Option<&elf::FileHeader64<LE>> {
         .then_some(header)
 }
 
-// Uncompressed, read-only, non-executable string sections that share no
-// bytes with another section or the ELF headers. Compressed sections, such
-// as GCC's LTO bytecode, are not inspected and keep their original bytes.
+// Uncompressed, read-only, non-executable string sections that no
+// relocation writes to and that share no bytes with another section or the
+// ELF headers. Compressed sections, such as GCC's LTO bytecode, are not
+// inspected and keep their original bytes.
 fn elf_strings(data: &[u8]) -> Option<Vec<Range<usize>>> {
     let header = elf_object(data)?;
     let sections = header.sections(LE, data).ok()?;
+    // Section names are never rewritten.
+    let names = sections.section(SectionIndex(header.shstrndx(LE, data).ok()? as usize));
+    (names.ok()?.sh_type(LE) == elf::SHT_STRTAB).then_some(())?;
     let table = usize::try_from(header.e_shoff(LE)).ok()?;
     let mut used = vec![
-        0..size_of_val(header),
-        table..table.checked_add(size_of_val(sections.iter().as_slice()))?,
+        (0..size_of_val(header), false),
+        (
+            table..table.checked_add(size_of_val(sections.iter().as_slice()))?,
+            false,
+        ),
     ];
-    let mut strings = Vec::new();
-    for section in sections.iter() {
+    let relocated: Vec<u32> = sections
+        .iter()
+        .filter(|s| matches!(s.sh_type(LE), elf::SHT_REL | elf::SHT_RELA | elf::SHT_CREL))
+        .map(|s| s.sh_info(LE))
+        .collect();
+    // Header zero holds extended counts rather than describing file data.
+    for (index, section) in sections.iter().enumerate().skip(1) {
         let Some((offset, size)) = section.file_range(LE) else {
             continue;
         };
@@ -255,19 +273,27 @@ fn elf_strings(data: &[u8]) -> Option<Vec<Range<usize>>> {
         let flags = section.sh_flags(LE).0;
         let strings_only = elf::SHF_MERGE.0 | elf::SHF_STRINGS.0;
         let mutable = elf::SHF_WRITE.0 | elf::SHF_EXECINSTR.0 | elf::SHF_COMPRESSED.0;
-        if section.sh_type(LE) == elf::SHT_PROGBITS
+        let string = section.sh_type(LE) == elf::SHT_PROGBITS
             && flags & strings_only == strings_only
             && flags & mutable == 0
             && section.sh_entsize(LE) == 1
             && bytes.last() == Some(&0)
-        {
+            && !relocated.contains(&u32::try_from(index).ok()?);
+        used.push((range, string));
+    }
+    // After sorting by start, a range overlaps another exactly when an
+    // earlier range reaches past its start or the next one starts before
+    // its end.
+    used.sort_unstable_by_key(|(range, _)| (range.start, range.end));
+    let mut reach = 0;
+    let mut strings = Vec::new();
+    for (i, (range, string)) in used.iter().enumerate() {
+        if *string {
+            let next = used.get(i + 1).map_or(usize::MAX, |(next, _)| next.start);
+            (reach <= range.start && range.end <= next).then_some(())?;
             strings.push(range.clone());
         }
-        used.push(range);
-    }
-    let overlaps = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
-    for s in &strings {
-        (used.iter().filter(|u| overlaps(s, u)).count() == 1).then_some(())?;
+        reach = reach.max(range.end);
     }
     Some(strings)
 }

@@ -22,6 +22,7 @@ const TYPE: usize = 4;
 const FLAGS: usize = 8;
 const OFFSET: usize = 24;
 const SIZE: usize = 32;
+const INFO: usize = 44;
 const ENTSIZE: usize = 56;
 
 fn put(data: &mut [u8], at: usize, value: u64, width: usize) {
@@ -189,6 +190,42 @@ fn gnu_archive_accepts_aarch64_and_sym64_and_ignores_unreferenced_archives() {
     assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
     assert_eq!(bytes, sym64(relocated));
 
+    // GNU ar writes -1 for a member dated one second before the epoch.
+    let before_epoch = |path| {
+        let bytes = gnu(&[("early.o", elf(path, &[0; 8]))]);
+        patched(bytes, b"0           0", b"-1          0")
+    };
+    let mut bytes = before_epoch(ROOT);
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
+    assert_eq!(bytes, before_epoch(relocated));
+
+    // Extended numbering: header zero's size holds the section count, here
+    // larger than the offset of the strings.
+    let extended = |path| {
+        let mut data = elf(path, &[]);
+        data.resize(data.len() + 66 * 64, 0);
+        put(&mut data, 60, 0, 2);
+        let at = sh(&data, 0, SIZE);
+        put(&mut data, at, 70, 8);
+        gnu(&[("many.o", data)])
+    };
+    let mut bytes = extended(ROOT);
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
+    assert_eq!(bytes, extended(relocated));
+
+    // Relocations may apply to other sections that refer to the strings.
+    let code_relocations = |path| {
+        let mut data = elf(path, &[0; 8]);
+        let at = sh(&data, TEXT, TYPE);
+        put(&mut data, at, 4, 4); // SHT_RELA
+        let at = sh(&data, TEXT, INFO);
+        put(&mut data, at, TEXT as u64, 4);
+        gnu(&[("code.o", data)])
+    };
+    let mut bytes = code_relocations(ROOT);
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
+    assert_eq!(bytes, code_relocations(relocated));
+
     let original = gnu(&[("other.o", elf("no references", &[0; 8]))]);
     let mut bytes = original.clone();
     let mut report = Report::default();
@@ -215,7 +252,10 @@ fn gnu_archive_rejects_bad_framing_tables_and_names() {
         (b"/0  ", b"/99 "),                   // outside the name table
         (b"/0  ", b"/1  "),                   // inside a name
         (b"0           0", b"x           0"), // mtime
-        (b"644     ", b"648     "),           // mode
+        (b"0           0", b"-           0"),
+        (b"0           0", b"--1         0"),
+        (b"0           0", b"1-          0"),
+        (b"644     ", b"648     "), // mode
         (b"`\n", b"`x"),
         (b"-name.o/\n", b"-name.o/x"),
         (b"symbol0\0", b"symbolsx"), // too few symbol names
@@ -312,6 +352,14 @@ fn gnu_archive_rejects_unsafe_objects_and_sections() {
     let text = sh(&data, TEXT, OFFSET);
     data.copy_within(strings..strings + 8, text);
     cases.push(data);
+    // Code starts inside the strings.
+    let mut data = elf(ROOT, &[0; 8]);
+    let strings = u64::from_le_bytes(data[sh(&data, STRINGS, OFFSET)..][..8].try_into().unwrap());
+    for (field, value) in [(OFFSET, strings + 1), (SIZE, 1)] {
+        let at = sh(&data, TEXT, field);
+        put(&mut data, at, value, 8);
+    }
+    cases.push(data);
     // The strings begin inside the ELF header.
     let mut data = elf(ROOT, &[]);
     for (field, delta) in [(OFFSET, -4_i64), (SIZE, 4)] {
@@ -320,6 +368,19 @@ fn gnu_archive_rejects_unsafe_objects_and_sections() {
         put(&mut data, at, value.checked_add_signed(delta).unwrap(), 8);
     }
     cases.push(data);
+    // The section names are a merged string section.
+    let mut data = elf(ROOT, &[0; 8]);
+    put(&mut data, 62, STRINGS as u64, 2);
+    cases.push(data);
+    // A relocation section writes into the strings.
+    for kind in [4, 9, 0x4000_0014] {
+        let mut data = elf(ROOT, &[0; 8]);
+        let at = sh(&data, TEXT, TYPE);
+        put(&mut data, at, kind, 4); // SHT_RELA, SHT_REL, SHT_CREL
+        let at = sh(&data, TEXT, INFO);
+        put(&mut data, at, STRINGS as u64, 4);
+        cases.push(data);
+    }
     // The section table overlaps the strings.
     let mut data = elf(ROOT, &[0; 8]);
     let at = sh(&data, STRINGS, OFFSET);
