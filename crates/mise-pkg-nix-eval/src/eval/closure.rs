@@ -34,6 +34,8 @@ pub(crate) struct LockedNode<'s> {
     pub flake: bool,
     /// The flake's subdirectory inside its archive, or empty.
     pub dir: &'s str,
+    /// Lexical outPath suffix for an ancestor bound to the root tree.
+    pub display: Option<&'s str>,
     /// Input name to lock label, with follows resolved.
     pub inputs: &'s BTreeMap<String, String>,
     /// `sourceInfo` fields other than `outPath`, such as `narHash` and `rev`.
@@ -233,7 +235,7 @@ impl<'a> Eval<'a> {
     ) -> Result<Thunk<'a>> {
         let mut overlay = self.source_overlay(
             node.tree,
-            node.dir,
+            node.display.unwrap_or(node.dir),
             node.pin
                 .filter(|p| p.forge == crate::locked_inputs::Forge::Github)
                 .map(TreePin::GitHub),

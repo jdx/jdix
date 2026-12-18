@@ -30,6 +30,8 @@ use std::fmt;
 pub use declarations::reconcile;
 pub use fetch::{FetchPin, Location, fetch_pins};
 pub use release::nixos_release_path;
+#[cfg(feature = "verified-sources")]
+pub(crate) use source::sha256_sri as valid_nar_hash;
 pub use source::{Forge, Source};
 pub(crate) use trees::Prepared;
 #[cfg(feature = "verified-sources")]
@@ -47,7 +49,8 @@ pub struct Graph {
 pub struct Node {
     /// Input name to node label, with all root-relative follows resolved.
     pub inputs: BTreeMap<String, String>,
-    /// Only the root has no pinned source.
+    /// The root and its optional in-snapshot ancestor share the caller's
+    /// root NAR and have no separate pin. All other nodes have a source.
     pub source: Option<Source>,
     /// False for source-only inputs, which cannot have their own inputs.
     pub flake: bool,
@@ -146,6 +149,9 @@ impl std::error::Error for Error {
 /// Git LFS, export filtering or a subdirectory selector.
 /// Raw files and cached paths require matching original declarations.
 /// No input is fetched and no registry lookup is performed.
+/// A direct root input with `parent: []` may point to a single ancestor
+/// using only parent components. This checks syntax only. The complete
+/// root NAR and selected flake directory are required to bind the input.
 /// A resolved `follows` can refer back to the root or a direct ancestor
 /// along an unambiguous parent chain. Other cycles are rejected.
 ///
@@ -158,6 +164,23 @@ pub fn resolve(lock: &str) -> Result<Graph, Error> {
     resolve_lock(&wire::parse(lock)?)
 }
 
+#[cfg(feature = "verified-sources")]
+pub(crate) fn in_snapshot(lock: &str, dir: &str) -> Result<(Graph, Option<String>), Error> {
+    let raw = wire::parse(lock)?;
+    let mut alias = None;
+    for (label, node) in &raw.nodes {
+        if let Some(path) = node.ancestor() {
+            // The caller checked dir against the verified archive. Match
+            // only its exact path back to the archive root, no host lookup.
+            if dir.is_empty() || dir.split('/').count() != path.split('/').count() {
+                return Err(Error::UnsupportedSource(label.clone()));
+            }
+            alias = Some(format!("{dir}/{path}"));
+        }
+    }
+    Ok((resolve_lock(&raw)?, alias))
+}
+
 fn resolve_lock(raw: &wire::Lock) -> Result<Graph, Error> {
     let mut nodes = BTreeMap::new();
     let mut resolved = BTreeMap::new();
@@ -166,6 +189,8 @@ fn resolve_lock(raw: &wire::Lock) -> Result<Graph, Error> {
             if node.locked.is_some() || node.original.is_some() || !node.flake {
                 return Err(Error::InvalidLock);
             }
+            None
+        } else if node.ancestor().is_some() {
             None
         } else {
             Some(Source::parse(id, node)?)
@@ -248,6 +273,14 @@ fn resolve_edge<'a>(
 }
 
 impl Graph {
+    /// A direct ancestor shares the verified root NAR. Its literal relative
+    /// path remains in the lock until the caller selects a snapshot directory.
+    pub fn ancestor_label(&self) -> Option<&str> {
+        self.nodes.iter().find_map(|(label, node)| {
+            (label != &self.root && node.source.is_none()).then_some(label.as_str())
+        })
+    }
+
     // Alias loops above are distinct from cycles in the resulting graph.
     fn check_connected(&self, raw: &wire::Lock) -> Result<(), Error> {
         // A nested flake's empty follows is stored as the root-relative

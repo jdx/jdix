@@ -1,0 +1,222 @@
+//! Stock Nix 2.36.0 with lock updates disabled produced the expected
+//! NAR and derivation paths. The tests never invoke Git or a builder.
+use super::{LocalFlake, fs, no_network};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+const DIR: &str = "benches/pg18_io";
+const REV: &str = "2f3c7dacece3e42035fc69c1215f758c783ada72";
+const TIME: u64 = 1727825735;
+const EXPANDED: &str = "sha256-aHqEZ5Iu73xL+RsBjgyflTD7iJCYG8K64D/ssEJXhMA=";
+const LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{"nucleus":"child"}},"child":{"original":{"type":"path","path":"../.."},"locked":{"type":"path","path":"../.."},"parent":[]}}}"#;
+const NESTED: &str = r#"{ inputs.nucleus.url = "path:../.."; outputs = {self,nucleus}: { probe = { parent = nucleus.sourceInfo.outPath; name = nucleus.name; sub = self.outPath; data = builtins.readFile (nucleus + "/hello"); }; packages.x86_64-linux.default = derivation {name="probe";system="x86_64-linux";builder="/bin/sh"; data = builtins.readFile (nucleus + "/hello"); src = nucleus; root = nucleus.sourceInfo.outPath; }; }; }"#;
+const GIT: &str = r#"{ inputs.self.submodules = true; outputs = {self}: { packages.x86_64-linux.default = derivation { name="probe"; system="x86_64-linux"; builder="/bin/sh"; metadata=builtins.toJSON (builtins.removeAttrs self.sourceInfo ["outPath"]); files = builtins.toJSON (builtins.readDir ./lib); src = self; }; }; }"#;
+
+fn project(lock: &str, flake: &str) -> LocalFlake {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let nested = root.join(DIR);
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("flake.nix"), flake).unwrap();
+    fs::write(nested.join("flake.lock"), lock).unwrap();
+    fs::write(
+        root.join("flake.nix"),
+        "{ outputs = {self}: { name = self.outPath; }; }",
+    )
+    .unwrap();
+    fs::write(root.join("hello"), "ping").unwrap();
+    LocalFlake::snapshot_at(root, DIR, |_| true).unwrap()
+}
+
+fn selected(source: &LocalFlake) -> Result<String, mise_pkg_nix_build::BuildError> {
+    let inputs = source.fetch(no_network)?;
+    Ok(source.closure(&inputs, "x86_64-linux", "default")?.drv_path)
+}
+
+#[test]
+fn ancestor_binds_the_root_nar_and_preserves_the_literal_out_path() {
+    let source = project(LOCK, NESTED);
+    assert_eq!(
+        source.nar_hash(),
+        "sha256-CqCZ1/AUniKT6e5lHEXlHseCiHAuRIrY6qun/HMOotQ="
+    );
+    assert_eq!(
+        selected(&source).unwrap(),
+        "/nix/store/q5q49sv3blz78zm0gfydxr2802f9i4ij-probe.drv"
+    );
+}
+
+#[test]
+fn only_an_exact_ancestor_in_the_selected_snapshot_is_authorized() {
+    for path in [
+        "..",
+        "../../..",
+        "../../.",
+        "../../hello",
+        "/etc",
+        "./../..",
+        "../..//",
+        "../%2e%2e",
+    ] {
+        assert!(
+            selected(&project(
+                &LOCK.replace("../..", path),
+                &NESTED.replace("../..", path)
+            ))
+            .is_err(),
+            "{path}"
+        );
+    }
+    for lock in [
+        LOCK.replace("[]", r#"["other"]"#),
+        LOCK.replace("[]", "null"),
+        LOCK.replace(r#","parent":[]"#, ""),
+        LOCK.replacen("../..", "..", 1),
+        LOCK.replace(r#""type":"path""#, r#""type":"path","dir":"sub""#),
+    ] {
+        assert!(selected(&project(&lock, NESTED)).is_err(), "{lock}");
+    }
+    for flake in [
+        NESTED.replace("path:../..", "path:.."),
+        NESTED.replace("/hello", "/../hello"),
+        NESTED.replace("/hello", "/../etc/passwd"),
+        NESTED.replace("/hello", "/bad/../hello"),
+    ] {
+        assert!(selected(&project(LOCK, &flake)).is_err(), "{flake}");
+    }
+}
+
+fn checkout(flake: &str) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("lib")).unwrap();
+    fs::write(
+        root.join(".gitmodules"),
+        "[submodule \"lib\"]\n\tpath = lib\n\turl = ../child\n",
+    )
+    .unwrap();
+    fs::write(root.join("flake.nix"), flake).unwrap();
+    fs::write(
+        root.join("lib/flake.nix"),
+        r#"{ outputs = {self}: { name = self.rev or "no-rev"; }; }"#,
+    )
+    .unwrap();
+    fs::write(root.join("lib/.git"), "gitdir: ../.git/modules/lib").unwrap();
+    tmp
+}
+
+fn tracked(path: &Path) -> bool {
+    path != Path::new("lib/.git")
+}
+
+#[test]
+fn submodules_require_the_independently_authenticated_expanded_git_tree() {
+    let root = checkout(GIT);
+    let snapshot = || LocalFlake::snapshot(root.path(), tracked).unwrap();
+    assert!(selected(&snapshot()).is_err());
+    assert!(selected(&snapshot().with_git_revision(REV, TIME, Some(1)).unwrap()).is_err());
+    let gitlinks = BTreeSet::from([PathBuf::from("lib")]);
+    let omitted =
+        LocalFlake::snapshot_at_with_gitlinks(root.path(), "", tracked, &gitlinks).unwrap();
+    let hash = omitted.nar_hash().to_owned();
+    assert!(
+        omitted
+            .with_git_submodules(REV, TIME, Some(1), &hash)
+            .is_err()
+    );
+    let verified = snapshot()
+        .with_git_submodules(REV, TIME, Some(1), EXPANDED)
+        .unwrap();
+    fs::write(root.path().join("lib/flake.nix"), "changed").unwrap();
+    assert!(
+        snapshot()
+            .with_git_submodules(REV, TIME, Some(1), EXPANDED)
+            .is_err()
+    );
+    root.close().unwrap();
+    assert_eq!(
+        selected(&verified).unwrap(),
+        "/nix/store/2159c3a2ri610r5kgv81dh4ahh8py7j2-probe.drv"
+    );
+}
+
+#[test]
+fn mismatched_submodule_mode_and_dynamic_options_fail_closed() {
+    for option in [
+        "false",
+        "(true) && true",
+        "true; self.lfs = true",
+        "\"true\"",
+    ] {
+        let root = checkout(&GIT.replace("= true;", &format!("= {option};")));
+        let snapshot = LocalFlake::snapshot(root.path(), tracked).unwrap();
+        let hash = snapshot.nar_hash().to_owned();
+        let source = snapshot
+            .with_git_submodules(REV, TIME, Some(1), &hash)
+            .unwrap();
+        assert!(selected(&source).is_err(), "{option}");
+    }
+}
+
+#[test]
+fn ancestor_cannot_be_substituted_by_an_independent_input() {
+    use mise_pkg_nix_eval::locked_inputs::{fetch_pins, resolve};
+    use mise_pkg_nix_eval::verified::{Installable, resolve_installable_at};
+    use std::collections::BTreeMap;
+    let source = project(LOCK, NESTED);
+    let root = source.source().unwrap();
+    assert!(fetch_pins(LOCK).unwrap().is_empty());
+    assert_eq!(resolve(LOCK).unwrap().ancestor_label(), Some("child"));
+    let inputs = BTreeMap::from([("child".into(), &root)]);
+    assert!(
+        resolve_installable_at(
+            LOCK,
+            &root,
+            DIR,
+            &inputs,
+            "x86_64-linux",
+            Installable::Package("default")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn reject_non_root_and_ambiguous_ancestors() {
+    use mise_pkg_nix_eval::locked_inputs::fetch_pins;
+    use serde_json::{Value, json};
+    let mut data: Value = serde_json::from_str(LOCK).unwrap();
+    let node = data["nodes"]["child"].clone();
+    data["nodes"]["child"]["flake"] = json!(false);
+    assert!(fetch_pins(&data.to_string()).is_err());
+    data["nodes"]["child"] = node.clone();
+    data["nodes"]["other"] = node;
+    data["nodes"]["root"]["inputs"]["other"] = json!("other");
+    assert!(fetch_pins(&data.to_string()).is_err());
+    let too_deep = vec![".."; 65].join("/");
+    assert!(fetch_pins(&LOCK.replace("../..", &too_deep)).is_err());
+}
+
+#[test]
+fn verified_git_metadata_cannot_move_to_another_snapshot() {
+    use mise_pkg_nix_eval::verified::{
+        Installable, LocalGitRevision, resolve_installable_at_with_git,
+    };
+    use std::collections::BTreeMap;
+    let git = LocalGitRevision::clean_with_submodules(REV, TIME, Some(1), EXPANDED).unwrap();
+    let root = checkout(GIT);
+    fs::write(root.path().join("lib/flake.nix"), "changed").unwrap();
+    let source = LocalFlake::snapshot(root.path(), tracked).unwrap();
+    let index = source.source().unwrap();
+    let inputs = source.fetch(no_network).unwrap();
+    let result = resolve_installable_at_with_git(
+        inputs.lock(),
+        &index,
+        "",
+        &BTreeMap::new(),
+        "x86_64-linux",
+        Installable::Package("default"),
+        Some(&git),
+    );
+    assert!(result.is_err());
+}

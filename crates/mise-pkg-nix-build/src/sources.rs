@@ -60,7 +60,7 @@ impl<'a> FlakeSources<'a> {
         // public fields and may no longer describe the pinned lock.
         let graph = locked_inputs::resolve(lock)
             .map_err(|err| BuildError::Invalid(format!("flake lock: {err}")))?;
-        if archives.len() != graph.nodes.len() - 1 {
+        if archives.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
             return Err(BuildError::Invalid(
                 "expected one NAR per non-root node".into(),
             ));

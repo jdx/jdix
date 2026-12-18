@@ -61,7 +61,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// the lock pins the root of GitHub's `numtide/flake-utils`,
 /// `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs` respectively, or the matching
 /// bare nixpkgs archive or cached path described above. No registry is consulted.
-/// Other implicit inputs are unsupported.
+/// Other implicit inputs are unsupported. Only the root may declare
+/// `inputs.self.submodules`, and it must be a literal boolean. This check
+/// never activates Git fetching. Evaluation requires a matching snapshot
+/// supplied by the caller. One direct ancestor input may declare an exact
+/// `path:../..`-style URL with a root-relative parent and no other options.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -104,6 +108,10 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     Ok(graph)
 }
 
+pub(super) struct CheckedInputs {
+    pub overrides: BTreeMap<String, BTreeSet<String>>,
+    pub submodules: Option<bool>,
+}
 pub(super) fn check_inputs(
     expr: &Expr,
     raw: &Lock,
@@ -112,12 +120,25 @@ pub(super) fn check_inputs(
     prefix: &[&str],
     overridden: &BTreeSet<String>,
     ignored: &mut BTreeSet<&'static str>,
-) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
+) -> Result<CheckedInputs, Error> {
     let mut children = BTreeMap::new();
     let empty = BTreeMap::new();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
-    for name in inputs.keys() {
+    let mut submodules = None;
+    for (name, binding) in inputs {
+        if name == "self" && prefix.is_empty() {
+            let fields = nested_fields(value(binding)?)?;
+            if fields.len() == 1
+                && let Some(option) = fields.get("submodules")
+                && let Expr::Var(flag, _) = value(option)?
+                && matches!(flag.as_str(), "true" | "false")
+            {
+                submodules = Some(flag == "true");
+                continue;
+            }
+            return Err(unsupported("local flake self option"));
+        }
         if !edges.contains_key(name) {
             return Err(Error::DeclarationMismatch(name.clone()));
         }
@@ -180,7 +201,10 @@ pub(super) fn check_inputs(
             return Err(mismatch());
         }
     }
-    Ok(children)
+    Ok(CheckedInputs {
+        overrides: children,
+        submodules,
+    })
 }
 
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
@@ -388,6 +412,10 @@ pub(super) fn direct_urls<'a>(
             if let Input::Direct(id) = edge {
                 if urls.contains_key(id.as_str()) {
                     return Err(Error::SharedNode(id.clone()));
+                }
+                if let Some(path) = raw.nodes[id].ancestor() {
+                    urls.insert(id.as_str(), format!("path:{path}"));
+                    continue;
                 }
                 let source = graph.nodes[id].source.as_ref().ok_or(Error::InvalidLock)?;
                 urls.insert(id.as_str(), canonical_url(id, source, &raw.nodes[id])?);

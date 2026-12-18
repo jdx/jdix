@@ -304,7 +304,7 @@ let sources = FlakeSources::verify(lock, lock_sha256, &fetched.archives())?;
 | `file` | A non-flake `https://github.com/OWNER/REPO/raw/HEX/PATH.json` with an identical original URL and a locked SHA-256 NAR hash. |
 | `path` | Cache only. A bare indirect `nixpkgs` input must lock the exact `/nix/store/<hash>-source` identity derived from its SHA-256 NAR hash. |
 
-Use `fetch_cached` or `fetch_with` for this path form. The evaluator never opens the path, contacts a registry or downloads a replacement. It checks the canonical store identity and re-verifies the entire cached NAR against the trusted lock. Missing or corrupt data fails before any download. Relative paths and other host paths remain unsupported.
+Use `fetch_cached` or `fetch_with` for this path form. The evaluator never opens the path, contacts a registry or downloads a replacement. It checks the canonical store identity and re-verifies the entire cached NAR against the trusted lock. Missing or corrupt data fails before any download. The in-snapshot ancestor described below is handled separately. No other relative or host paths are supported.
 
 For a raw file, the transport supplies the response body without unpacking. The 7–40 lowercase hexadecimal digits locate the data. The authenticated lock pins the recursive NAR hash of one non-executable regular file. A directory containing that file has a different identity. Cache reads enforce the same root type and a 64 MiB NAR limit. Access the root file with `BoundSource::file("")`. The flake URL may use an explicit `file+` prefix.
 
@@ -379,6 +379,18 @@ The result lists every derivation in the closure with its `.drv` path, output pa
 An input declared with `flake = false` supplies files without evaluating its `flake.nix`. For example, `builtins.readFile "${inputs.data}/version"` reads the exact text and `import (inputs.data + "/module.nix")` evaluates a module inside that verified tree. Only strings derived from the evaluator's own `outPath` grant access; a matching plain string does not.
 
 For a trusted snapshot with pinned nixpkgs inputs, use `let flake = flake.with_closure_profile(mise_pkg_nix_build::ClosureProfile::Nixpkgs);` before resolution to allow larger evaluations. The choice applies to this snapshot, including each retry after a Git or generated input is supplied. Each attempt gets a fresh work budget and can use over 2 GiB of memory. Bound concurrency and total time separately. The default remains `ClosureProfile::Standard`. The choice grants no source or build permissions.
+
+### Bind a nested flake or a Git root with submodules
+
+`LocalFlake::snapshot_at(root, "benches/pg18_io", include)` captures the complete selected source tree. A direct root input named `nucleus` can declare `inputs.nucleus.url = "path:../.."` if the original and locked records both contain exactly `{"type":"path","path":"../.."}` and the node has `parent: []`. A lock may have one such ancestor. Its 1–64 parent components must lead exactly to the top of the snapshot. The evaluator reads that tree's `flake.nix` and shares its NAR hash, store identity and Git metadata. As in Nix, `outPath` keeps the literal suffix. No parent directory on the host is opened. The input has no separate pin, download or cache entry. APIs taking independent file maps cannot supply that binding.
+
+For a clean Git snapshot with `inputs.self.submodules = true`, the host collector must authenticate the complete selection before calling `with_git_submodules(revision, last_modified, rev_count, expected_hash)` on the snapshot.
+
+1. Authenticate the root commit and metadata. Check each gitlink recursively against its pinned commit and tracked contents, including executable bits and symlinks. Resolve repositories only under the host's own trust and transport policy.
+2. Select the tracked root and submodule files with `snapshot` or `snapshot_at`, including their parents. Exclude untracked files and Git administration files at every level. A tracked `.gitmodules` belongs in the snapshot. The snapshot and its collector must refer to the same stable checkout.
+3. Supply an independently authenticated SHA-256 SRI of the expanded NAR. Computing this value from an unchecked worktree would defeat the check. The ordinary archive size, entry, link and evaluation limits still apply.
+
+This API checks the hash and binds the metadata. It never runs Git, interprets submodule URLs, fetches submodules or discovers tracked files. This mode accepts clean metadata only. Suppressed gitlinks, a mismatched hash or a conflicting literal submodule setting cause an error. Remote Git lock nodes with `submodules = true` remain unsupported.
 
 ## Install a cached flake output on macOS or Linux
 

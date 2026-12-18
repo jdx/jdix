@@ -57,7 +57,7 @@ impl<'a> Prepared<'a> {
     ) -> Result<Self, Error> {
         let raw = wire::parse(lock)?;
         let graph = resolve_lock(&raw)?;
-        if inputs.len() != graph.nodes.len() - 1 {
+        if inputs.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
             return Err(Error::SourceSet);
         }
         let urls = direct_urls(&raw, &graph)?;
@@ -80,7 +80,7 @@ impl<'a> Prepared<'a> {
             trees,
             nar_hashes: BTreeMap::new(),
         };
-        check_declarations(&raw, &urls, prepared.graph.nodes.len(), |id| {
+        check_declarations(&raw, &urls, prepared.graph.nodes.len(), false, |id| {
             prepared
                 .bundle
                 .load(prepared.trees[id], ROOT)
@@ -98,11 +98,12 @@ pub(crate) fn check_archives(
     lock: &str,
     bundle: &Bundle<'_>,
     trees: &BTreeMap<String, (TreeId, String)>,
+    submodules: bool,
 ) -> Result<Vec<&'static str>, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
     let urls = direct_urls(&raw, &graph)?;
-    check_declarations(&raw, &urls, graph.nodes.len(), |id| {
+    check_declarations(&raw, &urls, graph.nodes.len(), submodules, |id| {
         let (tree, path) = &trees[id];
         bundle.load(*tree, path).map(|(_, expr)| expr)
     })
@@ -112,6 +113,7 @@ fn check_declarations<'e>(
     raw: &wire::Lock,
     urls: &BTreeMap<&str, String>,
     nodes: usize,
+    submodules: bool,
     mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
 ) -> Result<Vec<&'static str>, Error> {
     // direct_urls rejected repeated direct targets. Visit each label
@@ -128,14 +130,23 @@ fn check_declarations<'e>(
         }
         let expr = load(id).map_err(|e| at_node(id, Error::Flake(e)))?;
         let edges = &raw.nodes[id].inputs;
-        let mut overrides =
-            check_inputs(expr, raw, urls, edges, &prefix, &overridden, &mut ignored)
-                .map_err(|e| at_node(id, e))?;
+        let mut checked = check_inputs(expr, raw, urls, edges, &prefix, &overridden, &mut ignored)
+            .map_err(|e| at_node(id, e))?;
+        if checked
+            .submodules
+            .is_some_and(|requested| requested != submodules)
+        {
+            return Err(Error::DeclarationMismatch("self.submodules".into()));
+        }
         for (name, edge) in edges {
             if let wire::Input::Direct(child) = edge {
                 let mut path = prefix.clone();
                 path.push(name.as_str());
-                pending.push((child, path, overrides.remove(child).unwrap_or_default()));
+                pending.push((
+                    child,
+                    path,
+                    checked.overrides.remove(child).unwrap_or_default(),
+                ));
             }
         }
     }

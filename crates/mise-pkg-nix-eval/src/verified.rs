@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Files = BTreeMap<String, String>;
 
-/// Caller-authenticated metadata for a local Git snapshot without submodules.
+/// Caller-authenticated metadata for a local Git snapshot.
 /// The caller must check HEAD and the contents of the exact snapshot.
 #[derive(Debug, Clone)]
 pub struct LocalGitRevision {
@@ -36,6 +36,7 @@ pub struct LocalGitRevision {
     last_modified: u64,
     rev_count: Option<u64>,
     dirty: bool,
+    expanded_hash: Option<String>,
 }
 
 impl LocalGitRevision {
@@ -72,13 +73,32 @@ impl LocalGitRevision {
             last_modified,
             rev_count,
             dirty,
+            expanded_hash: None,
         })
+    }
+
+    /// Describe a clean Git root with recursively checked submodules.
+    /// The caller must authenticate HEAD, every gitlink commit and its
+    /// tracked tree, and supply an independent NAR hash of that selection.
+    /// No repository is opened and no Git command is run by this API.
+    pub fn clean_with_submodules(
+        revision: &str,
+        last_modified: u64,
+        rev_count: Option<u64>,
+        expected_hash: &str,
+    ) -> Result<Self> {
+        if !locked_inputs::valid_nar_hash(expected_hash) {
+            return Err(Error::InvalidPackage("invalid expanded source hash"));
+        }
+        let mut git = Self::clean(revision, last_modified, rev_count)?;
+        git.expanded_hash = Some(expected_hash.to_owned());
+        Ok(git)
     }
 
     fn source_fields(&self) -> Vec<(&'static str, Meta)> {
         let short = &self.revision[..7];
         let mut info = Vec::from(modified_fields(self.last_modified));
-        info.push(("submodules", Meta::Bool(false)));
+        info.push(("submodules", Meta::Bool(self.expanded_hash.is_some())));
         if self.dirty {
             info.push(("dirtyRev", Meta::Text(format!("{}-dirty", self.revision))));
             info.push(("dirtyShortRev", Meta::Text(format!("{short}-dirty"))));
@@ -407,8 +427,12 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
         format!("{root_dir}/")
     };
     let invalid = |err| Error::Inputs(Box::new(err));
-    let graph = locked_inputs::resolve(lock).map_err(invalid)?;
-    if inputs.len() != graph.nodes.len() - 1 {
+    let expanded = options.git.and_then(|git| git.expanded_hash.as_deref());
+    if expanded.is_some_and(|hash| hash != root.nar_hash()) {
+        return Err(Error::InvalidPackage("expanded Git source hash mismatch"));
+    }
+    let (graph, alias) = locked_inputs::in_snapshot(lock, root_dir).map_err(invalid)?;
+    if inputs.len() != graph.nodes.len() - 1 - usize::from(alias.is_some()) {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     match root.file(&format!("{prefix}flake.lock")) {
@@ -427,7 +451,12 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
         (TreeId::archive(0), format!("{prefix}flake.nix")),
     )]);
     for (label, node) in &graph.nodes {
-        let Some(pin) = &node.source else { continue };
+        let Some(pin) = &node.source else {
+            if label != &graph.root {
+                trees.insert(label.clone(), (TreeId::archive(0), "flake.nix".into()));
+            }
+            continue;
+        };
         let archive = inputs
             .get(label)
             .ok_or_else(|| invalid(locked_inputs::Error::SourceSet))?;
@@ -455,14 +484,16 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
     }
     let limits = options.profile.limits();
     let (found, ignored_nix_config, imported_outputs) = on_worker(&limits, || {
-        let (bundle, expr) = Bundle::from_archives_with_extras(
+        let (mut bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
             options.fetch_trees.iter().map(|tree| tree.archive),
             options.imports,
             &limits,
         )?;
-        let ignored = locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
+        bundle.ancestor_alias = alias;
+        let ignored = locked_inputs::check_archives(lock, &bundle, &trees, expanded.is_some())
+            .map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             let (tree, _) = trees[label];
@@ -473,13 +504,18 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
                     if let Some(git) = options.git {
                         info.extend(git.source_fields());
                     }
-                    (root_dir, info)
+                    (if label == &graph.root { root_dir } else { "" }, info)
                 }
             };
             nodes.insert(
                 label.clone(),
                 LockedNode {
                     tree,
+                    display: if label != &graph.root && node.source.is_none() {
+                        bundle.ancestor_alias.as_deref()
+                    } else {
+                        None
+                    },
                     pin: node.source.as_ref(),
                     flake: node.flake,
                     dir,
@@ -599,7 +635,7 @@ fn with_graph<T>(
 ) -> Result<T> {
     let invalid = |err| Error::Inputs(Box::new(err));
     let graph = locked_inputs::resolve(lock).map_err(invalid)?;
-    if archives.len() != graph.nodes.len() - 1 {
+    if archives.len() != graph.nodes.len() - 1 || graph.ancestor_label().is_some() {
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     let mut budget = Budget {

@@ -174,7 +174,7 @@ pub(super) fn subdirectory(path: &str) -> bool {
     path.split('/').all(component)
 }
 
-pub(super) fn sha256_sri(hash: &str) -> bool {
+pub(crate) fn sha256_sri(hash: &str) -> bool {
     let Some(digest) = hash.strip_prefix("sha256-") else {
         return false;
     };
