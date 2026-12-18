@@ -283,8 +283,13 @@ fn copy_node(
 // `__pycache__` directory, but the linked files are relocated under their
 // own names and keep their recorded hashes, and copied sources get new
 // mtimes. Refuse a linked `__pycache__`, and a link at the name of a cache
-// whose source relocation changes.
+// whose source relocation changes. Renaming the store directory keeps every
+// name, and a cache it changes records its source's new hash, so a link
+// there reaches a consistent cache.
 fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Result<()> {
+    if paths.renames_store() {
+        return Ok(());
+    }
     if depth >= 1 && link.file_name() == Some("__pycache__".as_ref()) {
         return Err(unsupported("linked __pycache__ directory"));
     }

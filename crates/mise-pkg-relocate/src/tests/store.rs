@@ -351,3 +351,37 @@ fn store_relocation_renames_references_in_any_format() {
     assert_eq!(relocated.len(), pyc.len());
     assert_eq!(String::from_utf8_lossy(&relocated), expected);
 }
+
+/// Python environments (`buildEnv`) link `__pycache__` directories and
+/// cache files of other objects. Prefix relocation refuses these, because
+/// aliases change names. Renaming the store directory keeps every name.
+#[test]
+fn store_relocation_keeps_linked_python_caches() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let lib = &trees[1].1;
+    fs::create_dir_all(lib.join("lib/py/__pycache__")).unwrap();
+    fs::write(lib.join("lib/py/x.py"), format!("PATH = '{LIB}'\n")).unwrap();
+    let tool = &trees[0].1;
+    fs::create_dir_all(tool.join("env")).unwrap();
+    symlink(
+        format!("{LIB}/lib/py/__pycache__"),
+        tool.join("env/__pycache__"),
+    )
+    .unwrap();
+    symlink(format!("{LIB}/lib/py/x.py"), tool.join("env/x.py")).unwrap();
+    let prefix = super::private_prefix(20);
+    let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("linked __pycache__"), "{error}");
+
+    let store = store_dir();
+    let dir = store.path();
+    relocate_store(&trees, dir).unwrap();
+    let env = dir.join(&TOOL["/nix/store/".len()..]).join("env");
+    let local = LIB.replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(
+        fs::read_link(env.join("__pycache__")).unwrap(),
+        Path::new(&format!("{local}/lib/py/__pycache__"))
+    );
+}
