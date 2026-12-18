@@ -135,6 +135,11 @@ pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
 /// recompiles and writes a new file into the tree when they differ. Refuse
 /// a cache that is already stale, and record the hash of the relocated
 /// `source`. Returns whether the hash changed.
+///
+/// A renamed store keeps a stale cache stale instead: nixpkgs patches some
+/// sources after compiling them, such as their shebangs, so cached objects
+/// hold such caches. CPython ignores them, and as in Nix's store it cannot
+/// write over them in the sealed objects.
 pub(crate) fn python_source_hash(
     bytes: &mut [u8],
     source: &[u8],
@@ -142,6 +147,9 @@ pub(crate) fn python_source_hash(
 ) -> io::Result<bool> {
     let magic = word(bytes, 0);
     if python::source_hash(magic, source) != bytes[8..16] {
+        if paths.renames_store() {
+            return Ok(false);
+        }
         return Err(unsupported(
             "CPython bytecode does not match its source's hash",
         ));
