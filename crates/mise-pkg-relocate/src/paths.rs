@@ -227,16 +227,22 @@ impl Paths {
         }
     }
 
-    /// Whether `source`, a valid store path outside the closure, differs
-    /// from a closure object only in case. macOS volumes usually ignore
-    /// case, so it would reach that object, unlike in Nix's store.
+    /// Whether `source`, a valid store path outside the closure, starts
+    /// with a closure object's path in another case. macOS volumes usually
+    /// ignore case, so it would reach that object, unlike in Nix's store.
+    /// A prefix counts too: the scan joins name bytes that follow a path,
+    /// such as a marshal tag, to its name.
     fn case_alias(&self, source: &str) -> bool {
         use std::ops::Bound;
         let object = &source[..STORE.len() + 33];
         self.by_source
             .range::<str, _>((Bound::Included(object), Bound::Unbounded))
             .take_while(|(path, _)| path.starts_with(object))
-            .any(|(path, _)| path.eq_ignore_ascii_case(source))
+            .any(|(path, _)| {
+                source
+                    .get(..path.len())
+                    .is_some_and(|head| head != path.as_str() && head.eq_ignore_ascii_case(path))
+            })
     }
 
     /// Replace complete references at exactly the same byte offsets, including
