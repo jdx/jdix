@@ -200,7 +200,9 @@ def wait_unreaped(proc, limit):
 def leader_exited(proc):
     """Whether `proc` has exited, without reaping it."""
     if hasattr(os, "waitid"):
-        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        # macOS reports a stopped child too, even without WSTOPPED.
+        result = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return result is not None and result.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)
     # macOS before Python 3.13 has no waitid. A kqueue exit filter fires at
     # once for an exited process or refuses one that is a zombie already.
     kqueue = select.kqueue()
@@ -225,25 +227,25 @@ def group_running(proc):
     return not leader_exited(proc) or bool(group_members(proc.pid) - {proc.pid})
 
 
-def descendant_groups(procs):
-    """The groups of descendants of `procs` that left their group, as the
-    library's local builders do on macOS. Seatbelt does not stop a builder
-    whose parent died, so the driver stops these groups too. Found while the
-    commands still link them: an orphan's parent is no longer its ancestor."""
+def descendant_groups(pgids):
+    """The groups of descendants of the members of `pgids` that left their
+    group, as the library's local builders do on macOS. Seatbelt does not
+    stop a builder whose parent died, so the driver stops these groups too.
+    Found while a tracked group still links them: an orphan's parent is no
+    longer its ancestor."""
     table = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout
     children, group = {}, {}
     for line in table.splitlines():
         pid, ppid, pgid = map(int, line.split())
         children.setdefault(ppid, []).append(pid)
         group[pid] = pgid
-    # From every member of the commands' groups, as a leader may be gone.
-    leaders = {proc.pid for proc in procs}
-    found, stack = set(), [pid for pid, pgid in group.items() if pgid in leaders]
+    # From every member, as a leader may be gone.
+    found, stack = set(), [pid for pid, pgid in group.items() if pgid in pgids]
     while stack:
         for child in children.get(stack.pop(), []):
             stack.append(child)
             found.add(group[child])
-    return found - leaders - {os.getpgrp()}
+    return found - set(pgids) - {os.getpgrp()}
 
 
 def stop_groups(procs, grace):
@@ -251,36 +253,52 @@ def stop_groups(procs, grace):
     then SIGKILL the groups still running once `grace` seconds have passed.
     A leader may exit before the rest of its group, so wait for the groups,
     not the leaders. The leaders must not have been reaped, or their pids
-    could name an unrelated group. The commands are stopped while their
-    descendants' groups are found, so none starts another meanwhile, and
-    found again while any still runs. A descendant group is signalled only
-    while it has members."""
+    could name an unrelated group.
+
+    Every group found is stopped, and the groups its members started are
+    found and stopped in turn, until none appears, so no process can start
+    another group unseen. This happens before SIGTERM and before SIGKILL.
+    In between, the groups that any tracked group starts are found on every
+    poll. A descendant group is signalled only while it has members."""
     def kill(pgid, sig):
         try:
             os.killpg(pgid, sig)
         # macOS refuses to signal a group holding only a zombie leader.
         except (ProcessLookupError, PermissionError):
             pass
-    leaders = [proc.pid for proc in procs]
-    for pgid in leaders:
-        kill(pgid, signal.SIGSTOP)
-    others = descendant_groups(procs)
-    for pgid in leaders + sorted(others):
+    leaders = {proc.pid for proc in procs}
+    # Every descendant group found, kept so a group of zombies is not found
+    # again and again.
+    others = set()
+
+    def live():
+        running = [pgid for pgid in sorted(others) if group_members(pgid)]
+        return running + [proc.pid for proc in procs if group_running(proc)]
+
+    def freeze():
+        nonlocal others
+        while True:
+            for pgid in live():
+                kill(pgid, signal.SIGSTOP)
+            found = descendant_groups(leaders | others) - others
+            if not found:
+                return live()
+            others |= found
+
+    stopped = freeze()
+    for pgid in stopped:
         kill(pgid, signal.SIGTERM)
     # A stopped process acts on SIGTERM once continued.
-    for pgid in leaders:
+    for pgid in stopped:
         kill(pgid, signal.SIGCONT)
     deadline = time.monotonic() + grace
-    while True:
-        procs = [proc for proc in procs if group_running(proc)]
-        found = descendant_groups(procs) - others if procs else set()
+    while live() and time.monotonic() < deadline:
+        time.sleep(0.1)
+        found = descendant_groups(leaders | others) - others
         for pgid in sorted(found):
             kill(pgid, signal.SIGTERM)
-        others = {pgid for pgid in others | found if group_members(pgid)}
-        if not (procs or others) or time.monotonic() >= deadline:
-            break
-        time.sleep(0.1)
-    for pgid in [proc.pid for proc in procs] + sorted(others):
+        others |= found
+    for pgid in freeze():
         kill(pgid, signal.SIGKILL)
 
 
