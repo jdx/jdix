@@ -75,9 +75,10 @@ export MISE_PKG_TEST_NIX_ARCHIVE=~/Downloads/nix-2.36.0-x86_64-linux.tar.xz
 bin=$(bash $tool/prepare.sh "$data")             # network: Git + locked inputs
 python3 -I $tool/run.py "$data" "$bin"           # compare, about 4 minutes
 python3 -I $tool/run.py "$data" "$bin" --fetch   # compare, fetching during evaluation
-python3 -I $tool/run.py "$data" "$bin" --ifd     # compare, with import from derivation
+python3 -I $tool/run.py "$data" "$bin" --ifd     # compare with IFD, into results-ifd/
 python3 -I $tool/run.py "$data" "$bin" --realize # build and run packages
 python3 -I $tool/report.py "$data/results"       # Markdown tables
+python3 -I $tool/report.py "$data/results-ifd"   # the same for --ifd
 ```
 
 Files:
@@ -136,7 +137,8 @@ compares the result:
   may also fetch the sources it locks itself, as with `--fetch`. Then the
   same process resolves again with `DerivationImports::replay`, offline
   from the receipts, and reports in `timing.imports` whether that replay
-  selected the same closure.
+  selected the same closure. A match whose replay fails is reported as
+  `replay-error`.
 - **Official**: Nix with `allow-import-from-derivation = true` and
   substitution from a `file://` binary cache that `ifd-cache/` rebuilds
   from the signed narinfos and NARs in the mirror. Nix's sandbox still has
@@ -153,5 +155,16 @@ runs outside the outer sandbox, while its builds still run in the
 library's own sandbox. Nix uses the private store mounted at `/nix` with
 `sandbox = false`, so its builds run directly in the outer, network-less
 sandbox.
+
+These Nix builds can write what that sandbox mounts writable: the
+project's private store and work directory, and its own `build-trace-v2`
+in `ifd-cache/`. The rest of `ifd-cache/` is mounted read-only, since its
+NARs are hard links into the mirror. The seeding markers live in
+`seeded/<id>/`, outside the work directory, and before reusing them the
+harness verifies each seeded path against the store with
+`nix-store --verify-path`. A store that fails is discarded and seeded again.
+`--ifd` writes `results-ifd/`, so `--realize`, which evaluates without
+import from derivation, never selects its rows. It refuses `--fetch` and
+`--realize`, so an unsandboxed build never shares the host network.
 
 The results from 2026-12-18 are in the pull request that added this harness.

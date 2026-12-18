@@ -12,6 +12,7 @@ from pathlib import Path
 VERDICT = {
     "match": "match",
     "mismatch": "**mismatch**",
+    "replay-error": "**replay error**",
     "native-error": "**native only fails**",
     "nix-error": "**Nix only fails**",
     "both-error": "both fail",

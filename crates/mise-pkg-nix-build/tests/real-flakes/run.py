@@ -4,7 +4,8 @@
 Local only. See README.md. Reads `cohort.tsv`, `projects/<id>/` and `nars/`
 from the data directory and writes `results/` there. Both evaluators run in
 Bubblewrap with no network, an empty home and no credentials. Nothing from
-a project is built or run here.
+a project is built or run here, except the derivations that `--ifd` builds
+for import from derivation (see README.md).
 """
 
 import argparse
@@ -162,8 +163,15 @@ class Nix:
         if not self.ifd:
             return ["--ro-bind", str(self.store), "/nix/store", "--setenv", "NIX_REMOTE", "/work/root"]
         (work / "root" / "nix" / "store").mkdir(parents=True, exist_ok=True)
+        # Nix skips a file:// substituter it cannot write a build trace to.
+        # Its builds run unsandboxed, so only this project's trace is
+        # writable: never the shared narinfos or NARs, which are hard links
+        # into the mirror.
+        trace = work / "ifd-trace"
+        trace.mkdir(exist_ok=True)
         mounts = ["--bind", str(work / "root" / "nix"), "/nix", "--setenv", "NIX_REMOTE", "local",
-                  "--bind", str(self.data / "ifd-cache"), "/ifd-cache"]
+                  "--ro-bind", str(self.data / "ifd-cache"), "/ifd-cache",
+                  "--bind", str(trace), f"/ifd-cache/{TRACE}"]
         for path in sorted(self.store.iterdir()):
             mounts += ["--ro-bind", str(path), f"/nix/store/{path.name}"]
         return mounts
@@ -228,6 +236,8 @@ def lock_nar_hashes(project):
 
 
 IFD_CACHE_LOCK = threading.Lock()
+# The directory Nix 2.36 writes build traces to in a file:// binary cache.
+TRACE = "build-trace-v2"
 
 
 def publish(path, text):
@@ -249,6 +259,8 @@ def ifd_cache(data):
 def refresh_ifd_cache(data):
     cache, mirror = data / "ifd-cache", data / "mirror" / "cache"
     (cache / "nar").mkdir(parents=True, exist_ok=True)
+    # The mount point for each project's own trace.
+    (cache / TRACE).mkdir(exist_ok=True)
     info = cache / "nix-cache-info"
     if not info.exists():
         publish(info, "StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 30\n")
@@ -279,21 +291,37 @@ def refresh_ifd_cache(data):
             publish(info, text)
 
 
+NIX_STORE = NIX.replace("/bin/nix", "/bin/nix-store")
+
+
 def seed(nix, data, pid, work, extra=()):
     """Restore each verified input NAR and add it to the private store under
     the name every fetcher here uses, `source`. `extra` lists the trees the
-    native side fetched during evaluation, for Nix without network."""
+    native side fetched during evaluation, for Nix without network.
+
+    The markers live outside the work directory, which Nix's unsandboxed
+    `--ifd` builds can write. In that mode each marked path is also verified
+    against the store before reuse, and a store that fails is rebuilt."""
     project = data / "git" / pid
+    seeded = data / "seeded" / pid
+    seeded.mkdir(parents=True, exist_ok=True)
     log = work / "seed.log"
-    if nix.ifd and not (work / "seeded" / "reginfo").exists():
+    if nix.ifd:
+        paths = sorted(m.read_text().split("\n")[1] for m in seeded.iterdir() if m.name != "reginfo")
+        if paths and nix.run(work, project, ["--verify-path", *paths], log, work / "seed.err",
+                             program=NIX_STORE)[0]:
+            clear(work / "root")
+            clear(seeded)
+            seeded.mkdir()
+    if nix.ifd and not (seeded / "reginfo").exists():
         rc, *_ = nix.run(work, project, ["--load-db"], log, work / "seed.err",
-                         program=NIX.replace("/bin/nix", "/bin/nix-store"), stdin=nix.reginfo)
+                         program=NIX_STORE, stdin=nix.reginfo)
         if rc:
             return f"registering Nix failed: {(work / 'seed.err').read_text()[-500:]}"
-        (work / "seeded" / "reginfo").write_text("")
+        (seeded / "reginfo").write_text("")
     for sri in sorted(set(lock_nar_hashes(project)) | set(extra)):
         key = hashlib.sha256(sri.encode()).hexdigest()
-        marker = work / "seeded" / key
+        marker = seeded / key
         if marker.exists():
             continue
         nar = data / "nars" / f"{key}.nar"
@@ -306,7 +334,7 @@ def seed(nix, data, pid, work, extra=()):
             shutil.rmtree(dest, ignore_errors=True)
             dest.unlink(missing_ok=True)
         rc, *_ = nix.run(work, project, ["--restore", f"/work/tmp/{key}"], log, work / "seed.err",
-                         program=NIX.replace("/bin/nix", "/bin/nix-store"), stdin=nar)
+                         program=NIX_STORE, stdin=nar)
         if rc:
             return f"unpacking {sri} failed: {(work / 'seed.err').read_text()[-500:]}"
         rc, *_ = nix.run(work, project, ["store", "add", "--name", "source", "--hash-algo", "sha256",
@@ -315,7 +343,7 @@ def seed(nix, data, pid, work, extra=()):
         shutil.rmtree(dest, ignore_errors=True)
         if rc:
             return f"adding {sri} failed: {(work / 'seed.err').read_text()[-500:]}"
-        marker.write_text(sri)
+        marker.write_text(f"{sri}\n{(work / 'seed.out').read_text().strip()}")
     return None
 
 
@@ -419,11 +447,16 @@ def native_command(data, binary, pid, kind, name, out, online=False):
     ]
 
 
+def results(data, ifd):
+    """IFD rows go apart: `--realize` evaluates without import from derivation."""
+    return data / ("results-ifd" if ifd else "results")
+
+
 def run_project(data, binary, nix, pid, slug, kinds):
     work = data / "work" / pid
-    out = data / "results" / pid
+    out = results(data, nix.ifd) / pid
     out.mkdir(parents=True, exist_ok=True)
-    for sub in ("home", "tmp", "seeded"):
+    for sub in ("home", "tmp"):
         (work / sub).mkdir(parents=True, exist_ok=True)
     rows = []
     error = seed(nix, data, pid, work)
@@ -560,7 +593,10 @@ def verdict(row, out, kind):
         row["program_mismatch"] = True
         return "mismatch"
     if same_root and not (diff["only_native_count"] or diff["only_nix_count"] or diff["differing_count"]):
-        return "match"
+        # With `--ifd`, a match also needs the offline replay to select the
+        # same closure from the receipts alone.
+        replay = (native.get("timing", {}).get("imports") or {}).get("replay", "ok")
+        return "match" if replay == "ok" else "replay-error"
     return "mismatch"
 
 
@@ -672,6 +708,9 @@ def main():
                         help="allow import from derivation on both sides: substitution from "
                              "cache.nixos.org, then local builds (see README)")
     args = parser.parse_args()
+    if args.ifd and (args.fetch or args.realize):
+        # `--fetch` shares the network, and Nix's IFD builds run unsandboxed.
+        parser.error("--ifd cannot be combined with --fetch or --realize")
     data = args.data.resolve()
     binary = data / "bin" / "real-flakes"
     binary.parent.mkdir(exist_ok=True)
@@ -704,7 +743,7 @@ def main():
                       result.get("smoke", {}).get("status"), file=sys.stderr, flush=True)
                 realized_file.write_text(json.dumps(realized, indent=1))
         return
-    results_file = data / "results" / "results.json"
+    results_file = results(data, args.ifd) / "results.json"
     previous = {}
     if results_file.exists():
         for row in json.loads(results_file.read_text()):
