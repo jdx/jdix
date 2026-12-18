@@ -85,17 +85,21 @@ fn checks_exact_aliases_entries_modes_and_raw_link_targets() {
     let root = &report.objects[0].path;
     let file = root.join("file");
     let verify = || verify_relocated(source.path(), prefix, &objects);
-    // Relocation left the object read-only. Each edit below first restores
-    // the owner's write access, which verification also rejects.
+    // Relocation left the object read-only. An edit below first restores
+    // the owner's write access, which verification also rejects, so each
+    // check seals the directory again before verifying.
+    let set = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
     writable(root, 0o555);
     assert!(verify().is_err());
     for dir in [prefix, root] {
         let extra = dir.join("extra");
         fs::write(&extra, b"").unwrap();
+        set(root, 0o555).unwrap();
         assert!(verify().is_err());
+        set(root, 0o755).unwrap();
         fs::remove_file(extra).unwrap();
     }
-    fs::set_permissions(root, fs::Permissions::from_mode(0o555)).unwrap();
+    set(root, 0o555).unwrap();
     check_reuse(prefix, verify(), &report);
     for mode in [0o644, 0o555, 0o400] {
         fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
@@ -112,21 +116,28 @@ fn checks_exact_aliases_entries_modes_and_raw_link_targets() {
     let moved = source.path().join("moved");
     fs::rename(root, &moved).unwrap();
     symlink(&moved, root).unwrap();
+    set(&moved, 0o555).unwrap();
     assert!(verify().is_err());
+    set(&moved, 0o755).unwrap();
     fs::remove_file(root).unwrap();
     fs::rename(&moved, root).unwrap();
-    fs::set_permissions(root, fs::Permissions::from_mode(0o555)).unwrap();
+    set(root, 0o555).unwrap();
     check_reuse(prefix, verify(), &report);
     writable(root, 0o555);
     let link = root.join("link");
     fs::remove_file(&link).unwrap();
     symlink("file/", &link).unwrap();
+    set(root, 0o555).unwrap();
     assert!(verify().is_err());
+    set(root, 0o755).unwrap();
     fs::remove_file(&link).unwrap();
     symlink("file", &link).unwrap();
     fs::remove_file(&file).unwrap();
+    set(root, 0o555).unwrap();
     assert!(verify().is_err());
+    set(root, 0o755).unwrap();
     symlink(input(source.path(), &objects[0]).join("file"), &file).unwrap();
+    set(root, 0o555).unwrap();
     assert!(verify().is_err());
     assert!(file.is_symlink());
 }
