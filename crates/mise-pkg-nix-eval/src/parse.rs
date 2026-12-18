@@ -233,6 +233,8 @@ pub(crate) fn parse_module(
     // order across all demanded files, never in source map order.
     state.order.record(&tokens, tokens.len())?;
     let mut parser = Parser {
+        #[cfg(feature = "verified-sources")]
+        compact: None,
         stop: 0,
         tokens: &tokens,
         cursor: file
@@ -246,6 +248,9 @@ pub(crate) fn parse_module(
 }
 
 struct Parser<'a> {
+    // Opening brace and original source of the one compact set, if present.
+    #[cfg(feature = "verified-sources")]
+    compact: Option<(usize, &'a str)>,
     // Large-set headers and fields each have a token window. Ordinary
     // parsing keeps zero tokens in reserve.
     stop: usize,
@@ -607,6 +612,15 @@ impl<'a> Parser<'a> {
                 let inner = self.expression(depth + 1)?;
                 self.expect(")", "closing parenthesis")?;
                 inner
+            }
+            #[cfg(feature = "verified-sources")]
+            "{" if self
+                .compact
+                .is_some_and(|(offset, _)| offset == self.tokens[0].offset) =>
+            {
+                self.take();
+                let (_, source) = self.compact.take().expect("matched compact set");
+                large::set(self, source, depth)?
             }
             "{" | "rec" => {
                 let recursive = self.eat("rec");
