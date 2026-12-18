@@ -9,15 +9,17 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+mod audit;
+mod mounts;
+
+pub(crate) use mounts::check_sandbox_paths;
 
 // v2: placeholders resolve to the output path, and structured attributes
 // reach the builder through files. v3: every output of a derivation.
 const POLICY: &str = "mise-pkg-nix-build-store-v3";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
-
-/// Sandbox locations that the executor provides itself.
-const RESERVED: [&str; 5] = ["/nix", "/build", "/proc", "/dev", "/etc"];
 
 /// A verified, unrelocated Nix store object in a private directory, such as an
 /// object installed by `mise_pkg_store::Client::install_verbatim`. Builds
@@ -313,139 +315,6 @@ impl Pool {
     }
 }
 
-/// Check sandbox paths against the reserved locations and each other.
-pub(crate) fn check_sandbox_paths(
-    paths: &BTreeMap<String, String>,
-    pool: &Pool,
-) -> Result<(), BuildError> {
-    for (target, source) in paths {
-        let path = Path::new(target);
-        let mut components = path.components();
-        if components.next() != Some(Component::RootDir)
-            || !components.all(|c| matches!(c, Component::Normal(_)))
-            || target.ends_with('/')
-            || path == Path::new("/")
-            || RESERVED
-                .iter()
-                .any(|r| path.starts_with(r) || Path::new(r).starts_with(path))
-            || paths
-                .keys()
-                .any(|other| other != target && Path::new(other).starts_with(path))
-        {
-            return Err(Invalid(format!("unsupported sandbox path {target}")));
-        }
-        let (name, _) = split_source(source)?;
-        if !pool.contains(name) {
-            return Err(Invalid(format!("missing sandbox path source {source}")));
-        }
-    }
-    Ok(())
-}
-
-fn split_source(source: &str) -> Result<(&str, &str), BuildError> {
-    let rest = source.strip_prefix(STORE).unwrap_or_default();
-    let (name, suffix) = rest.split_once('/').unwrap_or((rest, ""));
-    check_name(name)?;
-    if !suffix.is_empty() && suffix.split('/').any(|c| matches!(c, "" | "." | "..")) {
-        return Err(Invalid(format!("unsupported sandbox path source {source}")));
-    }
-    Ok((name, suffix))
-}
-
-/// The rest of an absolute link target below `/nix/store`, matched by
-/// components as the kernel does, so `/nix//store/` and `/./nix/store/` count.
-/// The rest keeps its own syntax for the resolver to check.
-fn store_relative(target: &str) -> Option<&str> {
-    let mut rest = target.strip_prefix('/')?;
-    for expected in ["nix", "store"] {
-        loop {
-            if rest.is_empty() {
-                return None;
-            }
-            let (part, tail) = rest.split_once('/').unwrap_or((rest, ""));
-            rest = tail;
-            match part {
-                "" | "." => {}
-                _ if part == expected => break,
-                _ => return None,
-            }
-        }
-    }
-    Some(rest)
-}
-
-/// Follow a store path to its private file or directory as the builder would
-/// see it: absolute links through `/nix/store` and relative links between
-/// objects stay inside the mounted closure. Anything else is rejected.
-fn resolve(source: &str, closure: &BTreeMap<String, LocalObject>) -> Result<PathBuf, BuildError> {
-    let fail = || Invalid(format!("unresolvable sandbox path source {source}"));
-    let host = |logical: &[String]| {
-        let mut path = closure[&logical[0]].path.clone();
-        path.extend(&logical[1..]);
-        path
-    };
-    let mut pending: Vec<String> = source[STORE.len()..]
-        .rsplit('/')
-        .map(str::to_owned)
-        .collect();
-    let mut logical: Vec<String> = Vec::new();
-    let mut links = 0;
-    while let Some(part) = pending.pop() {
-        // As in the kernel, any further component, even `.`, `..` or an
-        // empty one, requires the path so far to be a directory. Symlinks
-        // never remain in `logical`.
-        if !logical.is_empty()
-            && !host(&logical)
-                .symlink_metadata()
-                .map_err(|_| fail())?
-                .is_dir()
-        {
-            return Err(fail());
-        }
-        match part.as_str() {
-            "" | "." => {}
-            ".." => {
-                logical.pop().ok_or_else(fail)?;
-            }
-            _ if logical.is_empty() => {
-                if !closure.contains_key(&part) {
-                    return Err(fail());
-                }
-                logical.push(part);
-            }
-            _ => {
-                logical.push(part);
-                let path = host(&logical);
-                if !path.symlink_metadata().map_err(|_| fail())?.is_symlink() {
-                    continue;
-                }
-                links += 1;
-                let target = fs::read_link(&path)?;
-                let target = target.to_str().filter(|_| links <= 40).ok_or_else(fail)?;
-                logical.pop();
-                let relative = if let Some(rest) = store_relative(target) {
-                    logical.clear();
-                    rest
-                } else if target.starts_with('/') {
-                    return Err(fail());
-                } else {
-                    target
-                };
-                pending.extend(relative.rsplit('/').map(str::to_owned));
-            }
-        }
-    }
-    if logical.is_empty() {
-        return Err(fail());
-    }
-    let path = host(&logical);
-    let meta = path.symlink_metadata()?;
-    if !(meta.is_file() || meta.is_dir()) {
-        return Err(fail());
-    }
-    Ok(path)
-}
-
 /// Shared inputs of a store-path build. Validated by the caller.
 pub(crate) struct Context<'a> {
     pub builds: &'a Path,
@@ -519,7 +388,7 @@ impl StorePlan {
             roots.push(name);
         }
         for source in context.sandbox_paths.values() {
-            roots.push(split_source(source)?.0);
+            roots.push(mounts::split_source(source)?.0);
         }
         let closure = context.pool.closure(roots)?;
         if let Some(out) = outputs.values().find(|out| closure.contains_key(**out)) {
@@ -530,7 +399,7 @@ impl StorePlan {
         })?;
         let mut sandbox_paths = Vec::new();
         for (target, source) in context.sandbox_paths {
-            sandbox_paths.push((target.clone(), resolve(source, &closure)?));
+            sandbox_paths.push((target.clone(), mounts::resolve(source, &closure)?));
         }
 
         let identities: Vec<_> = closure
@@ -809,163 +678,6 @@ impl StorePlan {
         fs::remove_dir(&store)?;
         self.audit()
     }
-
-    /// Hash and scan every output, reject reference cycles between them,
-    /// then apply the derivation's output checks.
-    pub(crate) fn audit(&self) -> Result<Built, BuildError> {
-        let mut candidates = BTreeMap::new();
-        for name in self.closure.keys().chain(self.outputs.values()) {
-            candidates.insert(hash_part(name), format!("{STORE}{name}"));
-        }
-        let mut audits = BTreeMap::new();
-        for (name, path) in &self.outputs {
-            // Like Nix, every output must exist, even one already valid.
-            let path = self.directory.join(path);
-            if path.symlink_metadata().is_err() {
-                return Err(BuildError::Output(path));
-            }
-            let audit = output::audit_store(&path, &candidates)?;
-            audits.insert(name.as_str(), audit);
-        }
-        self.check_cycles(&audits)?;
-        let nar_hashes = audits
-            .iter()
-            .map(|(name, audit)| ((*name).to_owned(), nix32(&audit.nar_sha256)))
-            .collect();
-        let objects: BTreeMap<&str, LocalObject> = audits
-            .iter()
-            .map(|(name, audit)| {
-                let path = &self.outputs[*name];
-                let object = match self.kept_closure.get(path) {
-                    Some(kept) if self.kept.contains(*name) => kept.clone(),
-                    _ => LocalObject {
-                        store_path: format!("{STORE}{path}"),
-                        nar_hash: nix32(&audit.nar_sha256),
-                        path: self.directory.join(path),
-                        references: audit.references.clone(),
-                    },
-                };
-                (path.as_str(), object)
-            })
-            .collect();
-        let mut outputs = BTreeMap::new();
-        for (name, audit) in &audits {
-            let path = self.outputs[*name].as_str();
-            let output = self.finish(&objects, path);
-            if self.kept.contains(*name) {
-                // Both the rebuilt copy and the valid object kept in its
-                // place must pass the output's checks.
-                if let Some(checks) = self.checks.get(*name) {
-                    let mut rebuilt = objects.clone();
-                    rebuilt.insert(
-                        path,
-                        LocalObject {
-                            store_path: format!("{STORE}{path}"),
-                            nar_hash: nix32(&audit.nar_sha256),
-                            path: self.directory.join(path),
-                            references: audit.references.clone(),
-                        },
-                    );
-                    checks.check(&self.finish(&rebuilt, path), audit.nar_size)?;
-                    checks.check(&output, output::nar_size(&output.object.path)?)?;
-                }
-                continue;
-            }
-            if let Some(checks) = self.checks.get(*name) {
-                checks.check(&output, audit.nar_size)?;
-            }
-            outputs.insert((*name).to_owned(), output);
-        }
-        Ok(Built {
-            nar_hashes,
-            outputs,
-        })
-    }
-
-    /// Nix registers the outputs of one build in dependency order and fails
-    /// when the outputs refer to each other in a cycle. A self-reference is
-    /// fine.
-    fn check_cycles(&self, audits: &BTreeMap<&str, output::Audit>) -> Result<(), BuildError> {
-        let by_path: BTreeMap<String, &str> = self
-            .outputs
-            .iter()
-            .map(|(name, path)| (format!("{STORE}{path}"), name.as_str()))
-            .collect();
-        let edges = |name: &str| -> Vec<&str> {
-            audits[name]
-                .references
-                .iter()
-                .filter_map(|r| by_path.get(r).copied())
-                .filter(|other| *other != name)
-                .collect()
-        };
-        // Iterative depth-first search: grey on the stack, black when done.
-        let mut done = BTreeSet::new();
-        for &start in audits.keys() {
-            if done.contains(start) {
-                continue;
-            }
-            let mut stack = vec![(start, edges(start), 0)];
-            let mut grey = BTreeSet::from([start]);
-            while let Some((name, next, index)) = stack.last_mut() {
-                let Some(&child) = next.get(*index) else {
-                    grey.remove(*name);
-                    done.insert(*name);
-                    stack.pop();
-                    continue;
-                };
-                *index += 1;
-                if grey.contains(child) {
-                    return Err(BuildError::OutputCycle {
-                        output: child.to_owned(),
-                        from: (*name).to_owned(),
-                    });
-                }
-                if !done.contains(child) {
-                    grey.insert(child);
-                    stack.push((child, edges(child), 0));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// One output's object and runtime closure. Sibling outputs come from
-    /// `objects`, the rest from the mounted or kept closures.
-    fn finish(&self, objects: &BTreeMap<&str, LocalObject>, path: &str) -> StoreOutput {
-        let object = objects[path].clone();
-        let mut pending: Vec<_> = object
-            .references
-            .iter()
-            .map(|r| r[STORE.len()..].to_owned())
-            .collect();
-        let mut seen = BTreeSet::from([path.to_owned()]);
-        let mut runtime_closure = vec![object.clone()];
-        while let Some(name) = pending.pop() {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            // Audited references and closure members are always mounted,
-            // outputs of this build or kept.
-            let dependency = objects
-                .get(name.as_str())
-                .or_else(|| self.closure.get(&name))
-                .or_else(|| self.kept_closure.get(&name))
-                .expect("audited references are known objects");
-            pending.extend(
-                dependency
-                    .references
-                    .iter()
-                    .map(|r| r[STORE.len()..].to_owned()),
-            );
-            runtime_closure.push(dependency.clone());
-        }
-        StoreOutput {
-            object,
-            recipe_id: self.id.clone(),
-            runtime_closure,
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -1101,146 +813,5 @@ mod tests {
             "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73"
         );
         assert!(check_nar_hash(&nix32(&[0xff; 32])));
-    }
-
-    fn object(store_path: &str, path: PathBuf, references: &[&str]) -> LocalObject {
-        LocalObject {
-            store_path: store_path.into(),
-            nar_hash: nix32(&[0; 32]),
-            path,
-            references: references.iter().map(|r| (*r).to_owned()).collect(),
-        }
-    }
-
-    #[test]
-    fn sandbox_sources_follow_store_links_inside_the_closure() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-wrapper";
-        let b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-busybox";
-        fs::create_dir_all(root.join("a/bin")).unwrap();
-        fs::create_dir_all(root.join("b/bin")).unwrap();
-        fs::write(root.join("b/bin/busybox"), "").unwrap();
-        symlink(format!("{b}/bin/busybox"), root.join("a/bin/sh")).unwrap();
-        // The extracted store's relative form for a dependency link.
-        symlink(
-            "../bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-busybox/bin",
-            root.join("a/tools"),
-        )
-        .unwrap();
-        symlink("/etc/passwd", root.join("a/bin/host")).unwrap();
-        symlink(
-            "/nix/store/cccccccccccccccccccccccccccccccc-x/y",
-            root.join("a/bin/other"),
-        )
-        .unwrap();
-        let pool = Pool::new(&[
-            object(a, root.join("a"), &[b]),
-            object(b, root.join("b"), &[]),
-            // Unused objects are never inspected.
-            object(
-                "/nix/store/dddddddddddddddddddddddddddddddd-gone",
-                root.join("gone"),
-                &[],
-            ),
-        ])
-        .unwrap();
-        let closure = pool.closure([&a[11..]]).unwrap();
-        let busybox = root.join("b/bin/busybox");
-        assert_eq!(resolve(&format!("{a}/bin/sh"), &closure).unwrap(), busybox);
-        assert_eq!(
-            resolve(&format!("{a}/tools/busybox"), &closure).unwrap(),
-            busybox
-        );
-        assert_eq!(resolve(a, &closure).unwrap(), root.join("a"));
-        // Absolute links match `/nix/store` by components, as the kernel does.
-        let busybox_name = &b[11..];
-        for (link, target) in [
-            ("double", format!("/nix//store/{busybox_name}/bin/busybox")),
-            ("dot", format!("/./nix/./store//{busybox_name}/bin/busybox")),
-            ("storex", format!("/nix/storex/{busybox_name}/bin/busybox")),
-            (
-                "up",
-                format!("/nix/../nix/store/{busybox_name}/bin/busybox"),
-            ),
-        ] {
-            symlink(target, root.join("a/bin").join(link)).unwrap();
-        }
-        for link in ["double", "dot"] {
-            assert_eq!(
-                resolve(&format!("{a}/bin/{link}"), &closure).unwrap(),
-                busybox,
-                "{link}"
-            );
-        }
-        fs::write(root.join("a/regular"), "").unwrap();
-        symlink("regular/../bin", root.join("a/through-file")).unwrap();
-        symlink("regular/.", root.join("a/file-dot")).unwrap();
-        for source in [
-            "bin/host",
-            "bin/other",
-            "bin/missing",
-            "../..",
-            "through-file/sh",
-            "file-dot",
-            "regular/",
-            "regular/../bin/sh",
-            "bin/storex",
-            // `..` before the store directory is not interpreted: fail closed.
-            "bin/up",
-        ] {
-            assert!(
-                resolve(&format!("{a}/{source}"), &closure).is_err(),
-                "{source}"
-            );
-        }
-        assert!(
-            pool.closure(["dddddddddddddddddddddddddddddddd-gone"])
-                .is_err()
-        );
-        assert!(pool.closure(["eeeeeeee"]).is_err());
-    }
-
-    #[test]
-    fn sandbox_paths_avoid_reserved_and_nested_locations() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().canonicalize().unwrap().join("sh");
-        fs::write(&path, "").unwrap();
-        let sh = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-sh";
-        let pool = Pool::new(&[LocalObject {
-            store_path: sh.into(),
-            nar_hash: nix32(&[0; 32]),
-            path,
-            references: BTreeSet::new(),
-        }])
-        .unwrap();
-        let check = |target: &str, source: &str| {
-            check_sandbox_paths(&BTreeMap::from([(target.into(), source.into())]), &pool)
-        };
-        assert!(check("/bin/sh", sh).is_ok());
-        assert!(check("/usr/bin/env", &format!("{sh}/bin/env")).is_ok());
-        for target in [
-            "/",
-            "/nix/store/x",
-            "/etc/passwd",
-            "/etc",
-            "/build",
-            "bin/sh",
-            "/bin/../sh",
-            "/bin/",
-        ] {
-            assert!(check(target, sh).is_err(), "{target}");
-        }
-        for source in [
-            "/bin/sh",
-            "/nix/store/cccccccccccccccccccccccccccccccc-sh",
-            &format!("{sh}/../x"),
-            &format!("{sh}//x"),
-        ] {
-            assert!(check("/bin/sh", source).is_err(), "{source}");
-        }
-        let nested = BTreeMap::from([("/opt".into(), sh.into()), ("/opt/sh".into(), sh.into())]);
-        assert!(check_sandbox_paths(&nested, &pool).is_err());
     }
 }
