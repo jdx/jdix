@@ -4,7 +4,6 @@ use crate::eval::StringBuffer;
 use crate::eval::context::{ArchiveCopy, FilteredCopy};
 use crate::{Error, Result};
 use mise_pkg_store::source::Entry;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::rc::Rc;
@@ -150,8 +149,10 @@ impl<'a> Eval<'a> {
                 self.charge(2 * contents.len())?;
             }
             let mut kept = BTreeSet::new();
-            let (copied, nar) = source
-                .filtered_path(&resolved, name, |child, entry, leaf_bytes| {
+            // Hash the copy without keeping its NAR. The decisions recorded
+            // here rebuild it only if the final closure references it.
+            let (copied, digest, nar_size) = source
+                .filtered_digest(&resolved, name, |child, entry, leaf_bytes| {
                     let keep = self
                         .keep_path(&filter, root, child, entry, leaf_bytes, depth)
                         .map_err(io::Error::other)?;
@@ -165,19 +166,23 @@ impl<'a> Eval<'a> {
                 .map_err(source_error)?;
             if directory {
                 // Reading the copy needs its identity, not its bytes.
-                self.charge(nar.len())?;
-                filtered = Some(FilteredCopy {
-                    tree,
-                    path: resolved,
-                    digest: Sha256::digest(&nar).into(),
-                    nar_size: nar.len(),
-                    kept,
-                });
+                self.charge(nar_size)?;
             }
+            let copy = Rc::new(FilteredCopy {
+                tree,
+                path: resolved,
+                digest,
+                nar_size,
+                kept,
+            });
             if self.identities.records.is_some() {
                 self.identities
-                    .generated_sources
-                    .insert(copied.clone(), nar);
+                    .filtered_copies
+                    .entry(copied.clone())
+                    .or_insert_with(|| (copy.clone(), name.to_owned()));
+            }
+            if directory {
+                filtered = Some(copy);
             }
             copied
         } else {
@@ -209,7 +214,7 @@ impl<'a> Eval<'a> {
         let mut output = StringBuffer::default();
         let deps = output.context.dependencies(copied.as_str().into());
         deps.path = true;
-        deps.archive_copy = filtered.map(|copy| ArchiveCopy::Filtered(Rc::new(copy)));
+        deps.archive_copy = filtered.map(ArchiveCopy::Filtered);
         output.text = copied;
         Ok(output.finish())
     }

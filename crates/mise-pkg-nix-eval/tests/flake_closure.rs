@@ -11,6 +11,7 @@ use mise_pkg_nix_eval::verified::{
 };
 use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[path = "flake_closure/copies.rs"]
@@ -319,6 +320,70 @@ fn closure_exports_only_referenced_filtered_nars() {
         .unwrap();
     assert_eq!(result.sources, [path.clone()].into());
     assert_eq!(result.generated_sources, [(path, expected.nar)].into());
+}
+
+// Filtered copies are hashed during evaluation and rebuilt from the
+// recorded decisions only for the returned closure. Pruned directories,
+// kept subtrees and a regular root must come out byte for byte.
+#[test]
+fn rebuilt_filtered_nars_repeat_every_decision() {
+    let flake = r#"{
+      outputs = { self }: let
+        name = builtins.baseNameOf;
+        tree = builtins.path {
+          path = self.outPath;
+          name = "tree";
+          filter = p: t: name p != "drop" && name p != "pruned" && name p != "flake.nix";
+        };
+        file = builtins.path {
+          path = self.outPath + "/lib/keep";
+          name = "file";
+          filter = p: t: false;
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ tree file ];
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("drop", "zero"),
+        ("lib/keep", "one"),
+        ("lib/drop", "two"),
+        ("lib/pruned/keep", "three"),
+        ("lib/deeper/keep", "four"),
+    ]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let tree = archive(&[("lib/keep", "one"), ("lib/deeper/keep", "four")]);
+    // A regular root keeps its contents without consulting the filter.
+    let mut file = Vec::new();
+    for token in [
+        "nix-archive-1",
+        "(",
+        "type",
+        "regular",
+        "contents",
+        "one",
+        ")",
+    ] {
+        file.extend((token.len() as u64).to_le_bytes());
+        file.extend(token.as_bytes());
+        file.resize(file.len().next_multiple_of(8), 0);
+    }
+    let file_path =
+        mise_pkg_store::identity::nar("file", Sha256::digest(&file).into(), &[]).unwrap();
+    let tree_path = LargeSource::verify(&tree.nar, &tree.hash)
+        .unwrap()
+        .named_path_metered("", "tree", |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        result.generated_sources,
+        [(tree_path, tree.nar), (file_path, file)].into()
+    );
 }
 
 const ROOT: &str = include_str!("fixtures/flake-closure/app/flake.nix");

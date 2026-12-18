@@ -332,6 +332,23 @@ impl<'a> Eval<'a> {
         }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));
+        for (path, (copy, name)) in std::mem::take(&mut self.identities.filtered_copies) {
+            if !sources.contains(&path) || generated_sources.contains_key(&path) {
+                continue;
+            }
+            // Repeat the filter's decisions. Only a directory's descendants
+            // are ever offered, and a regular root needs none.
+            let (archive, _) = self.archive(copy.tree)?;
+            let (copied, nar) = archive
+                .filtered_path(&copy.path, &name, |child, _, _| {
+                    Ok(copy.kept.contains(child))
+                })
+                .map_err(|_| Error::InvalidSourcePath)?;
+            if copied != path || nar.len() != copy.nar_size {
+                return Err(Error::InvalidSourcePath);
+            }
+            generated_sources.insert(path, nar);
+        }
         for (path, (tree, relative)) in std::mem::take(&mut self.identities.copied_subpaths) {
             if !sources.contains(&path) || generated_sources.contains_key(&path) {
                 continue;
