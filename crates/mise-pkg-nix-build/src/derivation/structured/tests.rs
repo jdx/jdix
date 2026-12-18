@@ -327,6 +327,57 @@ fn legacy_requisite_checks_exclude_the_output_itself() {
     }
 }
 
+#[test]
+fn legacy_denylists_apply_to_every_output() {
+    let me = format!("{STORE}{OUT}");
+    let dev = format!("{STORE}{DEV}");
+    let outputs = BTreeMap::from([("out", OUT), ("dev", DEV)]);
+    let env = BTreeMap::from([
+        ("disallowedReferences".to_owned(), format!("out {DEP}")),
+        ("disallowedRequisites".to_owned(), format!("out dev {DEP2}")),
+    ]);
+    let checks = OutputChecks::parse_legacy(&env, &outputs).unwrap();
+    assert_eq!(checks.len(), 2);
+    for (name, own, sibling) in [("out", &me, &dev), ("dev", &dev, &me)] {
+        let check = &checks[name];
+        assert_eq!(
+            check.disallowed_references,
+            BTreeSet::from([me.clone(), DEP.to_owned()])
+        );
+        // Each recursive check excludes only that output itself.
+        assert_eq!(
+            check.disallowed_requisites,
+            BTreeSet::from([sibling.clone(), DEP2.to_owned()])
+        );
+        let root = object(own, &[own]);
+        let output = StoreOutput {
+            object: root.clone(),
+            recipe_id: String::new(),
+            runtime_closure: vec![root],
+        };
+        let result = check.check(&output, 0);
+        if name == "out" {
+            // A direct self reference is still checked, as in Nix.
+            assert!(
+                matches!(result, Err(BuildError::Disallowed { paths, .. }) if paths == [me.clone()])
+            );
+        } else {
+            result.unwrap();
+        }
+        // A sibling in the closure is rejected.
+        let root = object(own, &[sibling]);
+        let output = StoreOutput {
+            object: root.clone(),
+            recipe_id: String::new(),
+            runtime_closure: vec![root, object(sibling, &[])],
+        };
+        assert!(matches!(
+            check.check(&output, 0),
+            Err(BuildError::Disallowed { paths, .. }) if paths.contains(sibling)
+        ));
+    }
+}
+
 /// The cases official Nix 2.36 was probed with: which output checks fail
 /// for an output that refers to itself, to `DEP` or to `DEP2`, which in turn
 /// refers to `DEP`.
