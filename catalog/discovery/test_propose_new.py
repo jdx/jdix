@@ -165,6 +165,21 @@ class Propose(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no worker evidence"):
                 propose.fetch(5, self.root / "5")
 
+    def test_budget_uses_the_publishers_capture_over_every_row(self):
+        rows = [pin("old", "x86_64-linux"), {"preferred": pin("new", "aarch64-darwin")}]
+        (self.root / "proposed.json").write_text(json.dumps(rows))
+        seen = []
+
+        def capture(resolutions, dest):
+            seen.extend(r["tool"] for r in resolutions)
+            dest.mkdir()
+            raise ValueError(f"catalog capture exceeds {propose.refresh.MAX_OBJECTS} objects")
+
+        with patch.object(propose.refresh, "capture", side_effect=capture), \
+                self.assertRaisesRegex(ValueError, "exceeds"):
+            propose.budget(self.root / "proposed.json")
+        self.assertEqual(seen, ["old", "new"])
+
 
 if __name__ == "__main__":
     unittest.main()

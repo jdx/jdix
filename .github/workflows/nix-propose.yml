@@ -26,7 +26,7 @@ jobs:
       github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || vars.NIX_PROPOSE_ENABLED == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     environment: nix-index
     permissions:
       actions: read
@@ -59,6 +59,9 @@ jobs:
           python3 -B -m catalog.rows fetch "$cli" >"$RUNNER_TEMP/approved.json"
           /usr/bin/python3 -B -m catalog.discovery.propose_new propose \
             "$RUNNER_TEMP/evidence" "$RUNNER_TEMP/discovery" "$RUNNER_TEMP/approved.json" "$RUNNER_TEMP/proposal"
+      - name: Check the whole proposed catalog fits the publisher's budget
+        if: fromJSON(steps.select.outputs.added || '0') > 0
+        run: /usr/bin/python3 -B -m catalog.discovery.propose_new budget "$RUNNER_TEMP/proposal/proposed.json"
       - name: Bundle the proposed rows and describe them
         if: fromJSON(steps.select.outputs.added || '0') > 0
         run: |

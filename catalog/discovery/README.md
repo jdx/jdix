@@ -403,7 +403,9 @@ receipt only when it passed, is unexpired and binds the job its own plan and
 policy describe. It adds a tool only when it is new and passed on
 `x86_64-linux` and `aarch64-darwin` with the same version, attribute and
 source. `report.json` lists what was added and every skipped tool with its
-reason. The workflow stages the rows like a release update and opens one
+reason. `propose_new budget proposed.json` then runs the publisher's own
+metadata capture over the whole proposed catalog, so a batch that would push
+the feed past the publisher's object or metadata limit never reaches review. The workflow stages the rows like a release update and opens one
 unsigned `codex/nix-catalog-new-*` PR through `catalog/propose.sh`. It waits
 while any catalog proposal is open.
 

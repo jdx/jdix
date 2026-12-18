@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 import time
 from zipfile import ZipFile
 
+from catalog import refresh
 from catalog.discovery import candidates, native_plan, scheduled
 from catalog.discovery.capture import decode, digest, read
 from catalog.discovery.discover import SYSTEMS, require
@@ -210,6 +211,18 @@ def propose(evidence, discovery, approved_path, output, now):
     return report
 
 
+def budget(proposed_path):
+    """Fail unless the publisher's capture fits the whole proposed catalog.
+
+    Install checks budget each page or batch on its own; the publisher caps
+    the union across every reviewed row. Reads public cache metadata only.
+    """
+    rows = json.loads(proposed_path.read_bytes())
+    with TemporaryDirectory() as temp:
+        refresh.capture([resolution(row) for row in rows], Path(temp) / "capture")
+        return len(list((Path(temp) / "capture").iterdir()))
+
+
 def link(text, url):
     safe = re.sub(r"([\\`*_\[\]<>|])", r"\\\1", str(text))
     return f"[{safe}]({url})" if url and re.fullmatch(r"https://[^\s()<>]+", url) else safe
@@ -287,8 +300,10 @@ if __name__ == "__main__":
         if github := os.environ.get("GITHUB_OUTPUT"):
             with open(github, "a") as stream:
                 print(f"added={len(report['added'])}", file=stream)
+    elif command == "budget" and len(args) == 1:
+        print(f"the proposed catalog captures {budget(Path(args[0]))} objects within the publisher's budget")
     elif command == "body" and len(args) == 3:
         sys.stdout.write(body(decode(Path(args[0]).read_bytes()), args[1], args[2]))
     else:
         sys.exit("usage: propose_new fetch [RUN] DEST | discovery EVIDENCE DEST | "
-                 "propose EVIDENCE DISCOVERY APPROVED OUTPUT | body REPORT BEFORE AFTER")
+                 "propose EVIDENCE DISCOVERY APPROVED OUTPUT | budget PROPOSED | body REPORT BEFORE AFTER")
