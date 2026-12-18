@@ -166,6 +166,30 @@ class Checkpoints(unittest.TestCase):
                 scheduled.unpack(BytesIO(self.archive(path, data=b"changed")), self.root / str(index))
         self.assertFalse((self.root.parent / "outside").exists())
 
+    def test_finished_retry_still_obeys_transport_and_time_limits(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir(parents=True)
+        report = self.root / "report"
+        for other in ("http_429", "transport_failure_hydra.nixos.org", "http_503", "unsuccessful_build",
+                      "request_budget_cache.nixos.org", "deadline"):
+            pending = ["failed"]
+            if other in ("unsuccessful_build", "request_budget_cache.nixos.org"):
+                pending.append("other")
+            page = dict(source=dict(release=scheduled.BASE + "nixpkgs-27.05pre1.0123456789ab"),
+                        complete=False, attempted={"failed": "finished_build_failure",
+                                                   "other": "signed_closure" if other == "deadline" else other},
+                        pending_jobs=pending, retry_jobs=pending if other == "unsuccessful_build" else ["failed"])
+            with (
+                self.subTest(other=other),
+                patch.object(scheduled.daily_scan, "run", return_value=page) as scan,
+                patch.object(scheduled, "time") as clock,
+            ):
+                clock.time.side_effect = [900, 1200 if other == "deadline" else 901]
+                latest, signed = scheduled.collect_pages(workspace, report, None, started=0)
+                self.assertEqual(latest, page)
+                self.assertEqual(signed, {"other"} if other == "deadline" else set())
+                self.assertEqual(scan.call_count, 1)
+
     def test_stop_at_throttle_completion_or_page_limit(self):
         def page(release, workspace, report, cli, **options):
             self.assertTrue(options["defer_new"])

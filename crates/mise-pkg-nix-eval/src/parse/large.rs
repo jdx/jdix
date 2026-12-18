@@ -128,6 +128,7 @@ pub(super) fn set(parser: &mut Parser<'_>, source: &str, depth: usize) -> Result
         parser.expect(";", "semicolon")?;
         fields.assign(Name::Static(key), Expr::Compact(Box::new(part)), pos)?;
     }
+    fields.named.freeze();
     // Only bounded closing parentheses and the end marker remain.
     parser.stop = 0;
     Ok(Expr::Set {
