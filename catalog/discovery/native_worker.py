@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ FETCH_SECONDS = 6 * 60
 INSTALL_CUTOFF = 41 * 60
 TIMEOUT = 60
 WORKERS = 2
+MAX_RETRIES = 2
 
 
 def costs(records):
@@ -84,7 +86,13 @@ def stage(work, cache, *, cutoff=float("inf")):
                 raise ValueError("conflicting store path hash")
             target.write_bytes(data)
     failures = {}
-    for key, (size, checksum) in archives.items():
+    # Only wall-clock stalls may retry, once, after every other archive
+    # has had its first turn. Charge the full object against the same cap.
+    retries = []
+    spare = min(MAX_RETRIES, BUDGET["objects"] - work["costs"]["objects"])
+    total = work["costs"]["archive_bytes"]
+    for key in chain(archives, retries):
+        size, checksum = archives[key]
         remaining = deadline - time.monotonic()
         if remaining < 0.01:
             failures[key] = f"{key}: staging budget exhausted"
@@ -93,11 +101,16 @@ def stage(work, cache, *, cutoff=float("inf")):
             data = fetch(key, size, min(30, remaining))
         except (subprocess.TimeoutExpired, OSError, ValueError) as error:
             failures[key] = f"{key}: {type(error).__name__}: {error}"[:512]
+            if (isinstance(error, subprocess.TimeoutExpired) and key not in retries
+                    and len(retries) < spare and total + size <= BUDGET["archive_bytes"]):
+                retries.append(key)
+                total += size
             continue
         if len(data) != size or nix_hash(data) != checksum:
             failures[key] = f"incorrect archive length or digest for {key}"
             continue
         (cache / key).write_bytes(data)
+        failures.pop(key, None)
     return {path: failures[key] for path, key in keys.items() if key in failures}
 
 
@@ -178,6 +191,21 @@ def verify(work, checker, output, image, *, started):
 
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             results = [outcome for batch in plan["batches"] for outcome in pool.map(install, batch)]
+        # A busy host can stall one checker. Give timeouts a single
+        # isolated turn after the first pass, within the original limits.
+        jobs = [job for batch in plan["batches"] for job in batch]
+        remaining = BUDGET["install_bytes"] - costs(jobs)["install_bytes"]
+        retries = min(MAX_RETRIES, BUDGET["jobs"] - len(jobs))
+        for i, (job, result) in enumerate(zip(jobs, results, strict=True)):
+            if retries <= 0 or time.monotonic() + TIMEOUT >= cutoff:
+                break
+            if result["status"] != "timeout":
+                continue
+            size = costs([job])["install_bytes"]
+            if size <= remaining:
+                remaining -= size
+                retries -= 1
+                results[i] = dict(install(job), retried_timeout=True)
     if native.sha(checker.read_bytes()) != plan["installer_sha256"]:
         raise ValueError("checker changed during verification")
     summary = {key: value for key, value in work.items() if key not in ("records", "metadata")}

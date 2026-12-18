@@ -49,12 +49,12 @@ def unique(entries):
     return result
 
 
-def fetch(host, path, limit=512 * 1024):
+def fetch(host, path, limit=512 * 1024, *, anonymous=False):
     """Only the exact Hydra latest redirect is data. Never follow a redirect."""
     conn = http.client.HTTPSConnection(host, timeout=20)
     try:
         headers = {"User-Agent": "mise-pkg-discovery", "Accept": "application/json"}
-        if host == GITHUB and os.environ.get("GH_TOKEN"):
+        if not anonymous and host == GITHUB and os.environ.get("GH_TOKEN"):
             headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
         conn.request("GET", path, headers=headers)
         response = conn.getresponse()

@@ -204,16 +204,31 @@ signing or native execution steps.
 
 Each run restores the latest successful main run of this workflow, checks
 the artifact digest and the inventory of workspace files, then advances up
-to six pages of 20 jobs and 128 cache requests each. Throttling and pending
+to twelve pages of 20 jobs and 128 cache requests each. Throttling and pending
 retries stop the run early. No new page starts after the first 20 minutes
 of the 45-minute job, leaving time for the final page and artifact upload.
-The runner carries only the active release into
-the next artifact. A new approval digest starts a new sweep. A completed
-sweep allows a fresh channel lookup on the next run.
+The runner carries only the active release into the next artifact.
+
+Scheduled runs keep the verified release pinned through the end of the
+ordered queue, even when the approved rows change. A new approval digest
+starts a fresh journal. The runner verifies the new baseline, replays the
+capture and plans eligible jobs after the last visited position. Only that
+ordering boundary crosses journals. Holds, retries and previous results
+do not count as evidence for the new approval. A request budget gap stays
+eligible. The report records the boundary in `start_after` when present.
+
+Completion of a suffix means the scheduled pass reached the end, even
+if some earlier jobs became eligible during the pass. The next collection run checks
+the channel and starts from the beginning, including when the channel
+still points to the same release. A completed full pass on an unchanged
+release and baseline remains reusable. Manual shard scans and explicit
+`--after` cursors keep their original approval binding.
 
 Download `discovery-<run id>` from the successful run. Its `checkpoint.json`
 describes the last page, the files used for resumption and the union of
-`signed_jobs` collected or repaired across all pages in this run. Collection runs
+`signed_jobs` collected or repaired across all pages in this run. On a
+`verification_only` run this list contains the remaining eligible signed
+jobs from the queue after a fresh replay. Both kinds of runs
 also include `report/result.json` and `report/candidates/` for independent
 review. All evidence comes from public sources. Treat artifacts as public,
 unapproved data. Never add secrets or private receipts to this workspace.
@@ -234,6 +249,11 @@ on a new dispatch. This discards progress after that checkpoint and
 applies the same identity and digest checks as an automatic resume.
 If no checkpoint remains, use `restart` to begin again. The two inputs
 are mutually exclusive. The upload limit is 1 GiB uncompressed.
+
+If rolling back to a workflow without `start_after`, dispatch it with
+`restart` before resuming scheduled discovery. This discards any in-progress
+suffix an older reader cannot interpret. A finished suffix already
+leaves a fresh cursor for the next pass.
 
 ## Verify new native candidates
 
@@ -259,12 +279,38 @@ applies the filter after replay and pagination. An absent job fails planning.
 Only the matching row and its original pinned dependencies use the fresh
 worker budget. A missing dependency of that row still blocks it.
 
+For a paired review after a failure, use the same discovery checkpoint and
+`all_rows` selection, set `page` to zero and enter `age.both` in `retry_job`.
+This searches every page for the exact attribute on each platform and
+requires both jobs to be eligible. Use the two fresh results together.
+Never combine passes from different attempts.
+
 Automatic verification requires the separate repository variable
 `NIX_NATIVE_VERIFY_ENABLED=true`. After each successful discovery it
-checks up to two pages per platform of newly collected jobs. A seed-only
-run or an empty selection starts no workers. For remaining pages or failed
-workers, dispatch again against the same retained checkpoint. Workers
-run two at a time on hosted x86-64 Linux and Apple Silicon. The
+checks up to two pages per platform. A seed-only run or an empty selection
+starts no workers. When more pages fit the individual worker limits, discovery
+saves their job names and release identity in `workspace/native-queue.json`.
+If one platform of an eligible pair overflows, both wait so paired reviews
+can use one discovery origin. Manual page numbers stay unchanged.
+
+While the queue has entries, discovery spends the next scheduled runs
+replaying the same capture against the current verified approval. It pauses
+collection and channel lookup until every eligible job has been offered.
+The native planner independently checks the replay and deferred selection.
+Oversized, ineligible and already offered jobs leave the queue. No previous
+passes carry forward. Disabling native verification drops the queue on
+the next collection. An offer does not guarantee a completed check. For
+missed workflows or failed workers, dispatch against the retained checkpoint.
+
+If the planner refused a changed approval digest, use a fresh **discovery**
+dispatch with native verification enabled and `recover_run` set to the refused
+discovery run. This discards any later progress. Discovery replays that
+checkpoint's offered and deferred names against the current approval before
+resuming collection. Only still-eligible jobs are offered. Use the new
+discovery run ID for retries. A verification retry against the original
+checkpoint still refuses the old digest.
+
+Workers run two at a time on hosted x86-64 Linux and Apple Silicon. The
 `xcode-27` runner provides macOS 27. Each has 45
 minutes including compilation and downloads. Staging allows six minutes
 total and 30 seconds per archive. No installation starts after minute 41,
@@ -272,6 +318,13 @@ leaving time for cleanup and evidence upload. Rows that miss the install
 cutoff get `worker_deadline` and remain blocked. One page permits up to
 60 jobs, 384 distinct objects, 768 MiB of compressed archives, 3 GiB of
 distinct NAR data and 8 GiB of NAR data counting repeated installations.
+
+After first attempts, each worker may retry up to two archive process
+timeouts and two checker timeouts once each. Retries consume the remaining
+time, object, job and byte budgets. An archive must pass the same length
+and digest checks. A checker retry runs alone in a fresh directory and
+records one final receipt with `retried_timeout` set. Other errors and
+exhausted budgets get no automatic retry.
 
 Workers share verified archive bytes only within a page. They fetch from
 `cache.nixos.org` with a clean environment, then run two offline installations
@@ -411,3 +464,10 @@ report may ask for the older release tag after seeing the current one.
 Each comparison produces a proposal for review and native verification.
 
 Run the offline fixtures with `python3 -B -m unittest discover -s catalog/discovery`.
+
+## Review paired installations
+
+After native verification, [compare passing Linux and Apple Silicon results](../../tools/native_review.md)
+with their pinned nixpkgs recipes and upstream releases. The report lists
+each new tool with its repository and version. Publishing still requires
+independent approval and private installation checks.

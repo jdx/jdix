@@ -169,6 +169,8 @@ class Checkpoints(unittest.TestCase):
     def test_stop_at_throttle_completion_or_page_limit(self):
         def page(release, workspace, report, cli, **options):
             self.assertTrue(options["defer_new"])
+            self.assertTrue(options["follow_pin"])
+            self.assertEqual((options["jobs"], options["narinfos"]), (20, 128))
             workspace.mkdir(exist_ok=True)
             (workspace / "progress").write_text("saved")
             report.mkdir()
@@ -185,7 +187,7 @@ class Checkpoints(unittest.TestCase):
                 self.assertEqual(scan.call_count, calls)
                 checkpoint = json.loads((root / "checkpoint.json").read_bytes())
                 expected = [f"job{i + 1}" for i in range(calls)] if outcome == "signed_closure" else []
-                self.assertEqual(checkpoint["signed_jobs"], expected + ["repaired"])
+                self.assertEqual(checkpoint["signed_jobs"], sorted(expected + ["repaired"]))
 
         root = self.root / "slow"
         root.mkdir()

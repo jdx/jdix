@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_plan, plan_jobs
+from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_pages, native_plan, plan_jobs, scheduled
 from catalog.discovery.capture import digest
 from tools import native_batches
 
@@ -146,6 +146,119 @@ class Replay(unittest.TestCase):
         result = dict(source=json.loads(manifest)["source"], approved=False,
                       candidate_manifest_sha256=digest(manifest), approval_sha256=self.approved_hash)
         return self.root / "checkpoint.json", result
+
+    def test_scheduled_overflow_replays_names_under_the_current_approval(self):
+        self.approved.write_bytes(encode([dict(self.demo_row, tool="old", attr="old")]))
+        self.approved_hash = digest(self.approved.read_bytes())
+        checkpoint, result = self.native_checkpoint()
+        workspace = self.root / "workspace"
+        workspace.chmod(0o700)
+        queue = workspace / "native-queue.json"
+        marker = workspace / f"current-{self.approved_hash}-all.json"
+        marker.write_bytes(b"untouched")
+        demo, new = "demo." + self.system, "new." + self.system
+        report = self.root / "report"
+        report.mkdir()
+        (self.root / "tree").rename(report / "candidates")
+        self.stack.enter_context(patch.dict(native_plan.BUDGET, jobs=1))
+        self.stack.enter_context(patch.object(native_pages, "AUTO_PAGES", 1))
+        baseline = self.stack.enter_context(patch.object(daily_scan, "reviewed_baseline",
+                                                       return_value=(self.approved, self.approved_hash)))
+        collect = self.stack.enter_context(patch.object(scheduled, "collect_pages",
+                                                       return_value=(result, {demo, new})))
+        scheduled.scan(self.root, None, native=True)
+        raw = queue.read_bytes()
+        self.assertEqual(json.loads(raw), dict(source=result["source"], jobs=[new]))
+        self.assertEqual(json.loads(checkpoint.read_bytes())["files"]["workspace/native-queue.json"], digest(raw))
+        collect.assert_called_once()
+        collect.side_effect = AssertionError("must not collect while draining")
+
+        with patch.object(native_plan, "review_digest", return_value=self.approved_hash):
+            queue.write_bytes(encode(dict(source=result["source"], jobs=[demo])))
+            with self.assertRaisesRegex(ValueError, "native queue differs"):
+                native_plan.prepare(self.root, self.root / "tampered", None)
+            queue.write_bytes(raw)
+            for directory, attr in [("first", "demo"), ("second", "new")]:
+                if attr == "new":
+                    shutil.rmtree(report)
+                    scheduled.scan(self.root, None, native=True)
+                    self.assertFalse(queue.exists())
+                    self.assertEqual(json.loads(checkpoint.read_bytes())["signed_jobs"], [new])
+                out = self.root / directory
+                matrix = native_plan.prepare(self.root, out, None)
+                self.assertEqual(len(matrix), 1)
+                row, = json.loads((out / f"{self.system}-0.json").read_bytes())["records"]
+                self.assertEqual(row["resolution"]["attr"], attr)
+
+        # An approval change can make a queued name ineligible. The old
+        # capture cannot confer a new pass or release a different pin.
+        queue.write_bytes(raw)
+        shutil.rmtree(report)
+        self.approved.write_bytes(encode([pin("new", self.system, self.revision, self.new)]))
+        baseline.return_value = self.approved, digest(self.approved.read_bytes())
+        scheduled.scan(self.root, None, native=True)
+        self.assertEqual(json.loads(checkpoint.read_bytes())["signed_jobs"], [])
+        self.assertEqual(marker.read_bytes(), b"untouched")
+        self.assertFalse(queue.exists())
+
+        shutil.rmtree(report)
+        queue.write_bytes(encode(dict(source=dict(result["source"], evaluation=99), jobs=[new])))
+        with self.assertRaisesRegex(ValueError, "deferred native source"):
+            scheduled.scan(self.root, None, native=True)
+
+    def test_recovery_reoffers_rejected_jobs_under_fresh_approval(self):
+        checkpoint, result = self.native_checkpoint()
+        job = "new." + self.system
+        checkpoint.write_bytes(encode(dict(result=result, signed_jobs=[job])))
+        workspace = self.root / "workspace"
+        workspace.chmod(0o700)
+        self.approved.write_bytes(encode([dict(self.demo_row, tool="other", attr="other")]))
+        current = digest(self.approved.read_bytes())
+        self.assertNotEqual(current, self.approved_hash)
+        path = workspace / "baselines" / f"{current}.json"
+        shutil.copy(self.approved, path)
+        with (
+            patch.object(native_plan, "review_digest", return_value=current),
+            patch.object(scheduled, "review_digest", return_value=current),
+            patch.object(scheduled, "collect_pages", side_effect=AssertionError("must replay")),
+            patch.object(daily_scan, "reviewed_baseline", return_value=(path, current)),
+        ):
+            with self.assertRaisesRegex(ValueError, "baseline has changed"):
+                native_plan.prepare(self.root, self.root / "stale", None)
+            scheduled.scan(self.root, None, native=True, recovering=True)
+            replay = json.loads(checkpoint.read_bytes())
+            self.assertEqual(replay["result"]["approval_sha256"], current)
+            self.assertEqual(replay["signed_jobs"], [job])
+            self.assertFalse((workspace / "native-queue.json").exists())
+            matrix = native_plan.prepare(self.root, self.root / "fresh", None)
+            self.assertEqual([worker["system"] for worker in matrix], [self.system])
+
+    def test_paired_retry_keeps_one_origin_even_when_pages_differ(self):
+        checkpoint, result = self.native_checkpoint()
+        checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["new." + self.system])))
+        self.stack.enter_context(patch.object(native_plan, "review_digest", return_value=self.approved_hash))
+        with self.assertRaisesRegex(ValueError, "both platforms"):
+            native_plan.prepare(self.root, self.root / "single", 0, retry_job="new.both")
+        with self.assertRaisesRegex(ValueError, "page zero"):
+            native_plan.prepare(self.root, self.root / "bad-page", 1, retry_job="new.both")
+        original = native_pages.eligible_pages
+
+        def split(tree, manifest, selected):
+            _, linux, = sorted(original(tree, manifest, selected))
+            row, = linux[2][0]
+            apple = dict(row, resolution=dict(row["resolution"], system="aarch64-darwin"))
+            other = dict(apple, resolution=dict(apple["resolution"], attr="first"))
+            yield linux
+            yield "aarch64-darwin", 2, [[other], [apple]], dict(pages=2, oversized=[])
+
+        out = self.root / "paired"
+        with patch.object(native_pages, "eligible_pages", split):
+            matrix = native_plan.prepare(self.root, out, 0, retry_job="new.both")
+        self.assertEqual({w["system"]: w["page"] for w in matrix}, {self.system: 0, "aarch64-darwin": 1})
+        for worker in matrix:
+            work = json.loads((out / f"{worker['system']}-{worker['page']}.json").read_bytes())
+            self.assertEqual(work["origin"], {"run": 123})
+            self.assertEqual([r["resolution"]["attr"] for r in work["records"]], ["new"])
 
     def test_native_retry_isolates_exact_closure_after_selection_and_pagination(self):
         self.approved.write_bytes(encode([dict(self.demo_row, tool="old", attr="old")]))
@@ -350,6 +463,87 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "channel unavailable"):
             scan("next")
         channel.assert_called_once_with()
+
+    def test_scheduled_baseline_changes_keep_order_but_rebuild_proof(self):
+        workspace = self.root / "worker"
+        release = workspace / self.release
+        workspace.mkdir(mode=0o700)
+        release.mkdir(mode=0o700)
+        self.capture.rename(release / "capture")
+        baseline = self.stack.enter_context(patch.object(daily_scan, "reviewed_baseline"))
+        channel = self.stack.enter_context(patch.object(daily_scan.release_locations, "current_release",
+                                                       return_value=self.release))
+        self.stack.enter_context(patch.object(daily_scan.release_locations, "revision_at", return_value=self.revision))
+        collect_page = self.stack.enter_context(patch.object(daily_scan, "collect"))
+
+        def scan(name):
+            # Distinct verified bytes with the same eligible jobs.
+            path = self.root / f"{name}.json"
+            data = self.approved.read_bytes() + b" " * len(name)
+            path.write_bytes(data)
+            baseline.return_value = path, digest(data)
+            result = daily_scan.run("current", workspace, self.root / name, None, shard=None,
+                                    jobs=1, narinfos=0, checks=[], receipts={}, defer_new=True, follow_pin=True)
+            self.assertEqual(result["approval_sha256"], digest(data))
+            if not result.get("prepared"):
+                manifest = (self.root / name / "candidates/manifest.json").read_bytes()
+                self.assertEqual(digest(manifest), result["candidate_manifest_sha256"])
+                self.assertEqual(json.loads(manifest)["inputs"]["approved_sha256"], digest(data))
+            return result
+
+        self.assertTrue(scan("a")["prepared"])
+        channel.side_effect = OSError("channel moved")
+        pin, = workspace.glob("current-*-all.json")
+        duplicate = workspace / f"current-{'0' * 64}-all.json"
+        shutil.copy(pin, duplicate)
+        with self.assertRaisesRegex(ValueError, "ambiguous scheduled"):
+            scan("ambiguous")
+        duplicate.unlink()
+        marker = release / "capture" / ".generation"
+        generation = marker.read_bytes()
+        marker.write_bytes(b"0" * 32)
+        with self.assertRaisesRegex(ValueError, "pinned sweep identity changed"):
+            scan("changed")
+        marker.write_bytes(generation)
+        collect_page.assert_not_called()
+        darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"
+        collect_page.return_value = {darwin: "http_404"}
+        self.assertEqual(scan("bb")["held"], 1)
+        journal, = release.glob("scan-*/state.json")
+        state = json.loads(journal.read_bytes())
+        cursor = state["after"]
+        state["after"] = cursor.replace(state["approval_sha256"], "0" * 64)
+        journal.write_bytes(encode(state))
+        with self.assertRaisesRegex(ValueError, "different release or approval"):
+            scan("tamper")
+        state["after"] = cursor
+        journal.write_bytes(encode(state))
+        collect_page.return_value = {linux: "request_budget_cache.nixos.org"}
+        blocked = scan("ccc")
+        self.assertEqual(blocked["pending_jobs"], [linux])
+        self.assertEqual(blocked["held"], 0)
+        collect_page.return_value = {linux: "http_503"}
+        self.assertEqual(scan("dddd")["retry_jobs"], [linux])
+        collect_page.return_value = {"demo.aarch64-darwin": "http_404"}
+        last = scan("eeeee")
+        self.assertTrue(last["complete"])
+        self.assertTrue(last["start_after"])
+        saved, = release.glob(f"scan-{last['approval_sha256']}-all-*/state.json")
+        cursor = json.loads(saved.read_bytes())
+        self.assertFalse(cursor["complete"])
+        self.assertIsNone(cursor["after"])
+        self.assertNotIn("start_after", cursor)
+        self.assertEqual(last["retry_jobs"], [])
+        self.assertEqual([call.args[1] for call in collect_page.call_args_list],
+                         [[darwin], [linux], [linux], ["demo.aarch64-darwin"]])
+        self.assertEqual(channel.call_count, 1)
+        with self.assertRaisesRegex(OSError, "channel moved"):
+            scan("ffffff")
+        channel.side_effect = None
+        self.assertTrue(scan("ggggg")["prepared"])
+        collect_page.return_value = {darwin: "http_404"}
+        self.assertFalse(scan("hhhhh")["complete"])
+        self.assertEqual(collect_page.call_args.args[1], [darwin])
 
     def test_daily_checkpoint_resumes_exact_jobs_after_interruption(self):
         self.narinfo(self.new, [])
