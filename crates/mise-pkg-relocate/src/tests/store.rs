@@ -159,13 +159,19 @@ fn store_directories_must_be_private_short_and_empty() {
     let name = store_dir().keep();
     fs::remove_dir(&name).unwrap();
     symlink(target.path(), &name).unwrap();
+    // Removed even when an assertion fails.
+    struct Link(PathBuf);
+    impl Drop for Link {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let link = Link(name);
     // CI may run as root, whose links are trusted.
     if rustix::process::geteuid().is_root() {
-        std::os::unix::fs::lchown(&name, Some(65534), Some(65534)).unwrap();
+        std::os::unix::fs::lchown(&link.0, Some(65534), Some(65534)).unwrap();
     }
-    let kind = invalid(&name);
-    fs::remove_file(&name).unwrap();
-    assert_eq!(kind, ErrorKind::InvalidData);
+    assert_eq!(invalid(&link.0), ErrorKind::InvalidData);
     let short = Path::new("/tmp/x");
     assert_eq!(
         restore_store(short, short, short).unwrap_err().kind(),

@@ -60,9 +60,18 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
         &source,
         format!(
             "#include <stdio.h>\n\
+             #include <stdlib.h>\n\
+             #include <string.h>\n\
+             #include <unistd.h>\n\
              #include <sys/stat.h>\n\
              int main(int argc, char **argv) {{\n\
                struct stat out, err;\n\
+               if (argc == 3 && !strcmp(argv[1], \"-sleep\")) return sleep(atoi(argv[2]));\n\
+               if (argc == 3 && !strcmp(argv[1], \"-linger\")) {{\n\
+                 if (fork()) return 0;\n\
+                 setsid();\n\
+                 return sleep(atoi(argv[2]));\n\
+               }}\n\
                if (argc == 2)\n\
                  return fstat(1, &out) || fstat(2, &err) || !S_ISFIFO(out.st_mode) || !S_ISFIFO(err.st_mode);\n\
                if (argc == 3) {{\n\
@@ -306,35 +315,102 @@ fn failed_builders_report_their_status() {
     ));
 }
 
-#[test]
-fn stale_store_directories_are_emptied_and_foreign_ones_rejected() {
-    let _serial = serial();
+/// Removes whatever a test placed at [MULTI_STORE], even on a panic.
+struct Placed;
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        let _ = crate::derivation::store::remove_tree(Path::new(MULTI_STORE));
+    }
+}
+
+/// [MULTI] alone, optionally with another builder script.
+fn multi(script: Option<&str>) -> Vec<u8> {
     let mut doc = document("");
     doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
-    let json = serde_json::to_vec(&doc).unwrap();
+    if let Some(script) = script {
+        doc["derivations"][MULTI]["args"][2] = json!(script);
+    }
+    serde_json::to_vec(&doc).unwrap()
+}
+
+/// Build [MULTI] and read its `out`.
+fn build_multi(json: &[u8]) -> Result<String, BuildError> {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let graph = BuildGraph::from_json(json, MULTI, &builds, &inputs).unwrap();
+    let outputs = graph.execute_trusted(&mut BuildCache::default())?;
+    Ok(fs::read_to_string(&outputs["out"].object.path).unwrap())
+}
+
+fn mark(store: &Path) {
+    rustix::fs::setxattr(store, super::MARKER, b"1", rustix::fs::XattrFlags::empty()).unwrap();
+}
+
+#[test]
+fn stale_store_directories_are_emptied_and_others_left_alone() {
+    let _serial = serial();
+    let _placed = Placed;
+    let json = multi(None);
     let store = Path::new(MULTI_STORE);
+    let rejected = |result: Result<String, BuildError>| {
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains(MULTI_STORE)),
+            "{result:?}"
+        );
+    };
 
     // A stopped build left a read-only directory behind.
     fs::DirBuilder::new().mode(0o700).create(store).unwrap();
+    mark(store);
     fs::create_dir(store.join("left")).unwrap();
     fs::write(store.join("left/file"), "x").unwrap();
     fs::set_permissions(store.join("left"), fs::Permissions::from_mode(0o500)).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
-    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
-    graph.execute_trusted(&mut BuildCache::default()).unwrap();
+    build_multi(&json).unwrap();
     assert!(!store.exists());
 
-    // Others could enter this one.
+    // Another program's directory.
     fs::DirBuilder::new().mode(0o700).create(store).unwrap();
+    fs::write(store.join("work"), "keep").unwrap();
+    rejected(build_multi(&json));
+    assert_eq!(fs::read_to_string(store.join("work")).unwrap(), "keep");
+    fs::remove_file(store.join("work")).unwrap();
+
+    // Others could enter this one.
+    mark(store);
     fs::set_permissions(store, fs::Permissions::from_mode(0o755)).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
-    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
-    let result = graph.execute_trusted(&mut BuildCache::default());
+    rejected(build_multi(&json));
     fs::remove_dir(store).unwrap();
-    assert!(
-        matches!(&result, Err(BuildError::Invalid(message)) if message.contains(MULTI_STORE)),
-        "{result:?}"
-    );
+
+    // A link, even to a marked directory.
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::set_permissions(elsewhere.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    mark(elsewhere.path());
+    std::os::unix::fs::symlink(elsewhere.path(), store).unwrap();
+    rejected(build_multi(&json));
+    fs::remove_file(store).unwrap();
+}
+
+#[test]
+fn processes_left_running_are_stopped_or_left_behind() {
+    let _serial = serial();
+    let _placed = Placed;
+    // A background job of the first builder would write the second
+    // build's output if it survived. Another process leaves the group and
+    // holds the log open for 30 seconds.
+    let first = multi(Some(
+        r#"printf one > "$out"
+"$probe/bin/probe" "$probe/bin/probe" "$dev"
+("$probe/bin/probe" -sleep 3; printf late > "$out") &
+"$probe/bin/probe" -linger 30"#,
+    ));
+    let started = std::time::Instant::now();
+    assert_eq!(build_multi(&first).unwrap(), "one");
+    assert!(started.elapsed().as_secs() < 20);
+    let second = multi(Some(
+        r#"printf two > "$out"
+"$probe/bin/probe" "$probe/bin/probe" "$dev"
+"$probe/bin/probe" -sleep 5"#,
+    ));
+    assert_eq!(build_multi(&second).unwrap(), "two");
 }

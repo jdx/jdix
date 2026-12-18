@@ -600,8 +600,8 @@ impl StorePlan {
     ///
     /// macOS has no `/nix/store` without root. There the build sees a fresh
     /// copy of its closure in a private store directory exactly as long as
-    /// `/nix/store`, such as `/tmp/AbC12`, with every object's hash and name
-    /// unchanged and no network. Each output is then copied to its original
+    /// `/nix/store`, named after its first output, such as `/tmp/y01my`,
+    /// with every object's hash and name unchanged and no network. Each output is then copied to its original
     /// path with that directory replaced by `/nix/store` in its bytes and
     /// links, and changed Mach-O images signed again ad hoc. An output that
     /// names the directory by its canonical path (`/private/tmp/...`) fails.

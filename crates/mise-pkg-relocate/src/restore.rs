@@ -3,10 +3,13 @@
 use crate::{binary, invalid, unsupported};
 use memchr::memmem;
 use object::macho;
+use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, RawMode};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 const STORE_DIR: &[u8] = b"/nix/store";
@@ -33,7 +36,8 @@ pub struct Restored {
 /// show, such as a checksum or compressed text. The canonical spelling of
 /// `store`, when it differs (macOS `/private/tmp/...`), cannot be restored
 /// without changing lengths and fails with [io::ErrorKind::InvalidData].
-/// `target` must not exist. Its parent must. Symlinks are never followed.
+/// `target` must not exist. Its parent must. Symlinks are never followed:
+/// each entry is opened through its parent directory's descriptor.
 pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<Restored> {
     let from = store.as_os_str().as_bytes();
     if from.len() != STORE_DIR.len() || !store.is_absolute() {
@@ -45,8 +49,21 @@ pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<R
         from,
         forbidden: forbidden.as_deref(),
     };
+    let (Some(parent), Some(name)) = (source.parent(), source.file_name()) else {
+        return Err(invalid("expected a named source"));
+    };
+    let parent = rfs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
     let mut state = State::default();
-    restore_node(source, target, &rewriter, &mut state, 0)?;
+    let node = Node {
+        dir: parent.as_fd(),
+        name,
+        path: source,
+    };
+    restore_node(node, target, &rewriter, &mut state, 0)?;
     #[cfg(target_os = "macos")]
     for batch in state.signed.chunks(32) {
         binary::verify(batch)?;
@@ -61,8 +78,37 @@ struct State {
     signed: Vec<std::path::PathBuf>,
 }
 
+/// An entry named relative to an open directory. Each entry is opened
+/// through its parent's descriptor without following links, so a builder
+/// process that outlived the build cannot redirect the walk to host files.
+struct Node<'a> {
+    dir: BorrowedFd<'a>,
+    name: &'a OsStr,
+    /// For messages only.
+    path: &'a Path,
+}
+
+impl Node<'_> {
+    fn open(&self, flags: OFlags, expected: &rfs::Stat) -> io::Result<OwnedFd> {
+        let fd = rfs::openat(
+            self.dir,
+            self.name,
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let opened = rfs::fstat(&fd)?;
+        if (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino) {
+            return Err(invalid(format!(
+                "{} changed during restore",
+                self.path.display()
+            )));
+        }
+        Ok(fd)
+    }
+}
+
 fn restore_node(
-    input: &Path,
+    input: Node<'_>,
     output: &Path,
     rewriter: &Rewriter<'_>,
     state: &mut State,
@@ -71,61 +117,81 @@ fn restore_node(
     if depth > 256 {
         return Err(unsupported("tree is too deep"));
     }
-    let meta = input.symlink_metadata()?;
-    let context = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", input.display()));
-    if meta.is_dir() {
-        fs::create_dir(output)?;
-        fs::set_permissions(output, Permissions::from_mode(0o755))?;
-        let mut names = input
-            .read_dir()?
-            .map(|entry| entry.map(|e| e.file_name()))
-            .collect::<io::Result<Vec<_>>>()?;
-        names.sort();
-        for name in names {
-            restore_node(
-                &input.join(&name),
-                &output.join(&name),
-                rewriter,
-                state,
-                depth + 1,
-            )?;
-        }
-        Ok(())
-    } else if meta.is_symlink() {
-        let mut target = fs::read_link(input)?.into_os_string().into_vec();
-        let changed = rewriter.rewrite(&mut target).map_err(context)?;
-        symlink(Path::new(std::ffi::OsStr::from_bytes(&target)), output)?;
-        state.restored.links_changed += usize::from(changed);
-        Ok(())
-    } else if meta.is_file() {
-        let executable = meta.mode() & 0o111 != 0;
-        let (changed, image) = {
-            let mut reader = File::open(input)?;
-            let mut writer = File::create_new(output)?;
-            let result = rewriter.stream(&mut reader, &mut writer).map_err(context)?;
-            writer.set_permissions(Permissions::from_mode(if executable {
-                0o755
-            } else {
-                0o644
-            }))?;
-            writer.sync_all()?;
-            result
-        };
-        if changed {
-            state.restored.files_changed += 1;
-            if image {
-                binary::sign(input, output).map_err(context)?;
-                state.restored.macho_files_signed += 1;
-                #[cfg(target_os = "macos")]
-                state.signed.push(output.to_owned());
+    let meta = rfs::statat(input.dir, input.name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let context = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", input.path.display()));
+    match FileType::from_raw_mode(meta.st_mode as RawMode) {
+        FileType::Directory => {
+            let dir = input.open(OFlags::RDONLY | OFlags::DIRECTORY, &meta)?;
+            fs::create_dir(output)?;
+            fs::set_permissions(output, Permissions::from_mode(0o755))?;
+            let mut names = Vec::new();
+            for entry in Dir::read_from(&dir)? {
+                let name = entry?.file_name().to_bytes().to_vec();
+                if name != b"." && name != b".." {
+                    names.push(OsString::from_vec(name));
+                }
             }
+            names.sort();
+            for name in &names {
+                let path = input.path.join(name);
+                let node = Node {
+                    dir: dir.as_fd(),
+                    name,
+                    path: &path,
+                };
+                restore_node(node, &output.join(name), rewriter, state, depth + 1)?;
+            }
+            Ok(())
         }
-        Ok(())
-    } else {
-        Err(invalid(format!(
+        FileType::Symlink => {
+            let mut target = rfs::readlinkat(input.dir, input.name, Vec::new())?.into_bytes();
+            let changed = rewriter.rewrite(&mut target).map_err(context)?;
+            symlink(OsStr::from_bytes(&target), output)?;
+            state.restored.links_changed += usize::from(changed);
+            Ok(())
+        }
+        FileType::RegularFile => {
+            let executable = meta.st_mode & 0o111 != 0;
+            // Non-blocking, so that a FIFO swapped in cannot stall the open.
+            let mut reader = File::from(input.open(OFlags::RDONLY | OFlags::NONBLOCK, &meta)?);
+            let (changed, image) = {
+                let mut writer = File::create_new(output)?;
+                let result = rewriter.stream(&mut reader, &mut writer).map_err(context)?;
+                writer.set_permissions(Permissions::from_mode(if executable {
+                    0o755
+                } else {
+                    0o644
+                }))?;
+                writer.sync_all()?;
+                result
+            };
+            if changed {
+                state.restored.files_changed += 1;
+                if image {
+                    // Compare against the bytes just read, never the path.
+                    reader.seek(SeekFrom::Start(0))?;
+                    let mut original = Vec::new();
+                    (&mut reader)
+                        .take(crate::tree::INPUT_LIMIT + 1)
+                        .read_to_end(&mut original)?;
+                    if original.len() as u64 > crate::tree::INPUT_LIMIT {
+                        return Err(unsupported(format!(
+                            "{} is too large to sign again",
+                            input.path.display()
+                        )));
+                    }
+                    binary::sign_from(&original, output).map_err(context)?;
+                    state.restored.macho_files_signed += 1;
+                    #[cfg(target_os = "macos")]
+                    state.signed.push(output.to_owned());
+                }
+            }
+            Ok(())
+        }
+        _ => Err(invalid(format!(
             "unexpected special file in build output: {}",
-            input.display()
-        )))
+            input.path.display()
+        ))),
     }
 }
 

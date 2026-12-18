@@ -113,17 +113,7 @@ fn realize(
         let plan = plan_in(&closure, &dir, &builds, None, hidden);
         let planned = planning.elapsed();
         let executing = Instant::now();
-        let report = plan
-            .execute_trusted(
-                &mut BuildCache::default(),
-                |url| {
-                    downloads.push(url.to_owned());
-                    upstream(&cache, url)
-                },
-                &prefix,
-                &prefix,
-            )
-            .unwrap();
+        let report = execute(&plan, &cache, &prefix, &mut downloads);
         eprintln!(
             "{package} {label}: evaluate {:.2}s, plan {:.2}s ({} objects), build and relocate {:.2}s",
             evaluated.as_secs_f64(),

@@ -225,6 +225,38 @@ fn plan_in(
     plan
 }
 
+/// Execute `plan`, relocating into `prefix` and reading upstream downloads
+/// from the mirror. Records each URL fetched in `downloads`.
+fn execute(
+    plan: &ClosurePlan,
+    cache: &Path,
+    prefix: &Path,
+    downloads: &mut Vec<String>,
+) -> ClosureReport {
+    let mut fresh = Vec::new();
+    let result = plan.execute_trusted(
+        &mut BuildCache::default(),
+        |url| {
+            downloads.push(url.to_owned());
+            let path = upstream_path(cache, url);
+            if !path.exists() {
+                fresh.push(path);
+            }
+            upstream(cache, url)
+        },
+        prefix,
+        prefix,
+    );
+    // A download is checked only after it is saved. Never keep one this run
+    // added if the build failed, as it may be the bytes that were rejected.
+    result.unwrap_or_else(|error| {
+        for path in &fresh {
+            let _ = fs::remove_file(path);
+        }
+        panic!("{error}")
+    })
+}
+
 /// Build the planned package alone, downloading any planned fetches into
 /// the mirror's `upstream/`, and relocate it into `<dir>/p`. Also return
 /// every URL requested.
@@ -232,28 +264,7 @@ fn build(dir: &Path, plan: &ClosurePlan, drv: &str, out: &str) -> (ClosureReport
     let prefix = dir.join("p");
     let cache = setting("MISE_PKG_TEST_CACHE");
     let mut downloads = Vec::new();
-    let mut fresh = Vec::new();
-    let result = plan.execute_trusted(
-        &mut BuildCache::default(),
-        |url| {
-            downloads.push(url.to_owned());
-            let path = upstream_path(&cache, url);
-            if !path.exists() {
-                fresh.push(path);
-            }
-            upstream(&cache, url)
-        },
-        &prefix,
-        &prefix,
-    );
-    // A download is checked only after it is saved. Never keep one this run
-    // added if the build failed, as it may be the bytes that were rejected.
-    let report = result.unwrap_or_else(|error| {
-        for path in &fresh {
-            let _ = fs::remove_file(path);
-        }
-        panic!("{error}")
-    });
+    let report = execute(plan, &cache, &prefix, &mut downloads);
     assert_eq!(report.built.len(), 1);
     let built = &report.built[0];
     assert_eq!((built.drv.as_str(), built.store_path.as_str()), (drv, out));

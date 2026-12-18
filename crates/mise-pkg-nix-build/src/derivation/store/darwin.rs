@@ -7,12 +7,17 @@
 use super::{Built, STORE, StorePlan, references, relocation_trees, remove_tree};
 use crate::BuildError::{self, Invalid, Unsupported};
 use crate::{SandboxError, output, sandbox};
+use rustix::process::{Pid, Signal};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 /// The build directory inside the private store directory. It cannot name a
 /// store object, and anything a build records about it is restored as
@@ -21,6 +26,16 @@ const BUILD: &str = ".build";
 
 #[cfg(test)]
 mod tests;
+
+/// Where the outputs move inside the private store directory once the
+/// builder exits. The sandbox cannot write there, so a process the builder
+/// left running can no longer change them, even through an open directory:
+/// Seatbelt checks each path when it is used.
+const DONE: &str = ".done";
+
+/// The extended attribute that marks a private store directory as this
+/// executor's. Only a directory carrying it is ever emptied and reused.
+const MARKER: &str = "dev.mise-pkg.store";
 
 impl StorePlan {
     pub(super) fn run(&self) -> Result<Built, BuildError> {
@@ -42,9 +57,11 @@ impl StorePlan {
     /// first five characters of its first output's hash: exactly as long as
     /// `/nix/store`. Every build of a derivation sees the same directory, so
     /// tools that hash the paths they see, such as linkers computing Mach-O
-    /// UUIDs, still produce the same bytes. Another build of the derivation
-    /// waits for the lock, and a directory that a stopped build left behind
-    /// is emptied. Only this user may own the directory, with mode 0700.
+    /// UUIDs, still produce the same bytes, even through `realpath`. A new
+    /// directory is marked as this executor's before it is moved into place.
+    /// Another build of the derivation waits for the lock, and a marked
+    /// directory that a stopped build left behind is emptied. Anything else
+    /// at the path fails the build untouched.
     fn reserve(&self) -> Result<(PathBuf, fs::File), BuildError> {
         let first = self.outputs.values().next();
         let name = first
@@ -54,17 +71,35 @@ impl StorePlan {
         // The plan created the build's directory, so it shows this user.
         let uid = fs::metadata(&self.directory)?.uid();
         loop {
-            match fs::DirBuilder::new().mode(0o700).create(&store) {
-                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
-                _ => (),
+            let fresh = tempfile::Builder::new()
+                .prefix("mise-pkg-store-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")?;
+            rustix::fs::setxattr(fresh.path(), MARKER, b"1", rustix::fs::XattrFlags::empty())
+                .map_err(io::Error::from)?;
+            let cwd = rustix::fs::CWD;
+            match rustix::fs::renameat_with(
+                cwd,
+                fresh.path(),
+                cwd,
+                &store,
+                rustix::fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {
+                    // Now at `store`: keep the guard from removing it.
+                    let _ = fresh.keep();
+                }
+                Err(rustix::io::Errno::EXIST) => (),
+                Err(e) => return Err(io::Error::from(e).into()),
             }
             let found = match store.symlink_metadata() {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 found => found?,
             };
-            if !found.is_dir() || found.uid() != uid || found.mode() & 0o7777 != 0o700 {
+            let marked = rustix::fs::lgetxattr_query(&store, MARKER).is_ok();
+            if !found.is_dir() || found.uid() != uid || found.mode() & 0o7777 != 0o700 || !marked {
                 return Err(Invalid(format!(
-                    "{} is not a private directory of this user",
+                    "{} is not a private store directory of this user",
                     store.display()
                 )));
             }
@@ -158,30 +193,51 @@ impl StorePlan {
         sandboxed
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
-            .stderr(writer);
+            .stderr(writer)
+            .process_group(0);
         let mut child = sandboxed.spawn().map_err(SandboxError::Launch)?;
         // Close the parent's write ends so the log ends with the build.
         drop(sandboxed);
-        forward(log);
+        let (finished, logged) = mpsc::channel();
+        thread::spawn(move || {
+            forward(log);
+            let _ = finished.send(());
+        });
         let status = child.wait().map_err(SandboxError::Launch)?;
+        // Stop what the builder left running in its process group. One that
+        // left the group may still run, and hold the log open: stop waiting
+        // for its output after a moment. The outputs move out of its reach.
+        let _ = rustix::process::kill_process_group(Pid::from_child(&child), Signal::KILL);
+        let _ = logged.recv_timeout(Duration::from_secs(1));
         if !status.success() {
             return Err(BuildError::Failed(status));
         }
 
+        let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
+        let done = physical.join(DONE);
+        fs::DirBuilder::new().mode(0o700).create(&done)?;
+        for name in &outputs {
+            match fs::rename(physical.join(name), done.join(name)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                result => result?,
+            }
+        }
         // The sandbox lets the builder create only its outputs, but check
         // the directory as Linux does.
-        let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
         for entry in fs::read_dir(physical)? {
             let name = entry?.file_name();
             let known = name.to_str().is_some_and(|name| {
-                name == BUILD || outputs.contains(name) || self.closure.contains_key(name)
+                name == BUILD
+                    || name == DONE
+                    || outputs.contains(name)
+                    || self.closure.contains_key(name)
             });
             if !known {
                 return Err(BuildError::Output(physical.join(name)));
             }
         }
         for name in &outputs {
-            let built = physical.join(name);
+            let built = done.join(name);
             let target = self.directory.join(name);
             let meta = built
                 .symlink_metadata()
