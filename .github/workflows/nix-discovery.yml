@@ -42,6 +42,7 @@ jobs:
         run: /usr/bin/python3 -B -m catalog.discovery.scheduled restore "$RUNNER_TEMP/discovery"
       - name: Verify the baseline and collect public metadata
         env:
+          RECOVER_RUN: ${{ inputs.recover_run }}
           NIX_NATIVE_VERIFY_ENABLED: ${{ vars.NIX_NATIVE_VERIFY_ENABLED }}
         run: |
           /usr/bin/python3 -B -m unittest discover -s catalog/discovery

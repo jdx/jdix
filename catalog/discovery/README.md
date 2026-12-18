@@ -302,6 +302,14 @@ passes carry forward. Disabling native verification drops the queue on
 the next collection. An offer does not guarantee a completed check. For
 missed workflows or failed workers, dispatch against the retained checkpoint.
 
+If the planner refused a changed approval digest, use a fresh **discovery**
+dispatch with native verification enabled and `recover_run` set to the refused
+discovery run. This discards any later progress. Discovery replays that
+checkpoint's offered and deferred names against the current approval before
+resuming collection. Only still-eligible jobs are offered. Use the new
+discovery run ID for retries. A verification retry against the original
+checkpoint still refuses the old digest.
+
 Workers run two at a time on hosted x86-64 Linux and Apple Silicon. The
 `xcode-27` runner provides macOS 27. Each has 45
 minutes including compilation and downloads. Staging allows six minutes

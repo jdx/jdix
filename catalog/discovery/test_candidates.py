@@ -206,6 +206,33 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "deferred native source"):
             scheduled.scan(self.root, None, native=True)
 
+    def test_recovery_reoffers_rejected_jobs_under_fresh_approval(self):
+        checkpoint, result = self.native_checkpoint()
+        job = "new." + self.system
+        checkpoint.write_bytes(encode(dict(result=result, signed_jobs=[job])))
+        workspace = self.root / "workspace"
+        workspace.chmod(0o700)
+        self.approved.write_bytes(encode([dict(self.demo_row, tool="other", attr="other")]))
+        current = digest(self.approved.read_bytes())
+        self.assertNotEqual(current, self.approved_hash)
+        path = workspace / "baselines" / f"{current}.json"
+        shutil.copy(self.approved, path)
+        with (
+            patch.object(native_plan, "review_digest", return_value=current),
+            patch.object(scheduled, "review_digest", return_value=current),
+            patch.object(scheduled, "collect_pages", side_effect=AssertionError("must replay")),
+            patch.object(daily_scan, "reviewed_baseline", return_value=(path, current)),
+        ):
+            with self.assertRaisesRegex(ValueError, "baseline has changed"):
+                native_plan.prepare(self.root, self.root / "stale", None)
+            scheduled.scan(self.root, None, native=True, recovering=True)
+            replay = json.loads(checkpoint.read_bytes())
+            self.assertEqual(replay["result"]["approval_sha256"], current)
+            self.assertEqual(replay["signed_jobs"], [job])
+            self.assertFalse((workspace / "native-queue.json").exists())
+            matrix = native_plan.prepare(self.root, self.root / "fresh", None)
+            self.assertEqual([worker["system"] for worker in matrix], [self.system])
+
     def test_paired_retry_keeps_one_origin_even_when_pages_differ(self):
         checkpoint, result = self.native_checkpoint()
         checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["new." + self.system])))

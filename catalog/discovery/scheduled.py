@@ -11,6 +11,8 @@ from tempfile import TemporaryFile
 import time
 from zipfile import ZipFile
 
+from catalog import rows
+from catalog.r2 import review_digest
 from catalog.discovery import daily_scan, native_pages
 from catalog.discovery.capture import decode, read
 from catalog.discovery.discover import require
@@ -207,10 +209,24 @@ def replay_queue(workspace, report, cli, queued):
     return result, set(queued["jobs"])
 
 
-def scan(root, cli, *, started=None, native=False):
+def recover_offers(root, queue):
+    # An explicit recovery can target a checkpoint whose planner refused
+    # the old approval. Its signed_jobs include both offered and deferred
+    # jobs. Retain only names and source, never old eligibility or passes.
+    checkpoint = decode(read(root / "checkpoint.json", daily_scan.STATE_LIMIT))
+    result = checkpoint["result"]
+    jobs = checkpoint.get("signed_jobs")
+    if jobs and result["approval_sha256"] != review_digest(rows.REVIEW):
+        require(result["approved"] is False, "expected an unapproved discovery checkpoint")
+        daily_scan.document(queue, dict(source=result["source"], jobs=jobs))
+
+
+def scan(root, cli, *, started=None, native=False, recovering=False):
     workspace = root / "workspace"
     report = root / "report"
     queue = workspace / "native-queue.json"
+    if native and recovering:
+        recover_offers(root, queue)
     draining = native and queue.exists()
     if draining:
         result, signed = replay_queue(workspace, report, cli, decode(read(queue, daily_scan.STATE_LIMIT)))
@@ -240,6 +256,7 @@ if __name__ == "__main__":
         restore(Path(sys.argv[2]))
     elif len(sys.argv) == 4 and sys.argv[1] == "scan":
         scan(Path(sys.argv[2]), Path(sys.argv[3]), started=float(os.environ.get("DISCOVERY_STARTED", time.time())),
-             native=os.environ.get("NIX_NATIVE_VERIFY_ENABLED") == "true")
+             native=os.environ.get("NIX_NATIVE_VERIFY_ENABLED") == "true",
+             recovering=bool(os.environ.get("RECOVER_RUN", "").strip()))
     else:
         sys.exit("usage: scheduled restore ROOT | scheduled scan ROOT CLI")
