@@ -2,19 +2,22 @@ name: Nix catalog proposal
 on:
   # A schedule, not workflow_run: this job holds the bucket credential, so
   # it only runs trusted main code and finds the verification run itself.
+  # Hours apart from the daily nix-index run at 06:23.
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "37 3,9,15,21 * * *"
   workflow_dispatch:
     inputs:
       native_run:
         type: string
         default: ""
-        description: Successful main verification run ID (default the newest with current receipts)
+        description: One successful main verification run ID (default every run from the last day)
 
 permissions: {}
 
+# Its own group: a pending proposal must never displace a pending publish
+# in the nix-index group. Both kinds of proposal check for an open one first.
 concurrency:
-  group: nix-index
+  group: nix-propose
   cancel-in-progress: false
 
 jobs:
@@ -51,7 +54,7 @@ jobs:
           cli=$(python3 -B -m catalog.build)
           echo "CATALOG_CLI=$cli" >>"$GITHUB_ENV"
           /usr/bin/python3 -B -m catalog.discovery.propose_new fetch "$NATIVE_RUN" "$RUNNER_TEMP/evidence"
-          test -d "$RUNNER_TEMP/evidence" || { echo "No successful verification run."; exit 0; }
+          test -d "$RUNNER_TEMP/evidence" || { echo "No verification run with worker evidence in the last day."; exit 0; }
           /usr/bin/python3 -B -m catalog.discovery.propose_new discovery "$RUNNER_TEMP/evidence" "$RUNNER_TEMP/discovery"
           python3 -B -m catalog.rows fetch "$cli" >"$RUNNER_TEMP/approved.json"
           /usr/bin/python3 -B -m catalog.discovery.propose_new propose \

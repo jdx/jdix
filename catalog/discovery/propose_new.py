@@ -1,12 +1,15 @@
 """Propose new catalog tools that passed native checks on both platforms.
 
-Input is one successful first-attempt run of the main verification
-workflow. Its receipts are unauthenticated observations: they only choose
+Input is every successful first-attempt run of the main verification
+workflow whose receipts may still be current, or one run given by ID. Each
+run is checked on its own; the newest current pass wins for a tool and
+platform. Receipts are unauthenticated observations: they only choose
 which candidates enter a proposal. The proposal adds unsigned rows for
 review. Buildkite installs every proposed row natively on both platforms
 before the PR can merge, and the publisher signs only reviewed rows on main.
 """
 
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -29,6 +32,8 @@ WORKFLOW = ".github/workflows/nix-native.yml"
 WORKER = re.compile(r"native-(x86_64-linux|aarch64-darwin)-([0-9]+)-1")
 MAX_ARTIFACT = 64 << 20
 DOCUMENTS = ("summary", "plan", "policy", "receipts")
+# Receipts expire a day after the check, so older runs cannot contribute.
+RECEIPT_SECONDS = 86400
 
 
 def usable(run):
@@ -46,22 +51,28 @@ def verified_run(run_id):
     return run
 
 
-def latest_run():
-    """The newest usable verification run, or None."""
-    runs = scheduled.api("workflows/nix-native.yml/runs?branch=main&status=success&per_page=20")
-    return next((run["id"] for run in runs["workflow_runs"] if usable(run)), None)
+def recent_runs(now):
+    """Usable verification runs whose receipts may still be current, newest first."""
+    runs = scheduled.api("workflows/nix-native.yml/runs?branch=main&status=success&per_page=100")
+    return [run["id"] for run in runs["workflow_runs"] if usable(run)
+            and datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).timestamp() > now - RECEIPT_SECONDS]
 
 
-def fetch(run_id, destination):
-    """Download each worker's evidence after checking the API digest."""
+def fetch(run_id, destination, *, required=True):
+    """Download each worker's evidence after checking the API digest.
+
+    A run that started no workers (a seed or an empty selection) leaves
+    nothing behind unless it was asked for by ID. Returns whether it had any.
+    """
     run = verified_run(run_id)
     items = scheduled.api(f"runs/{run_id}/artifacts?per_page=100")
     require(items["total_count"] == len(items["artifacts"]), "too many verification artifacts")
+    workers = [item for item in items["artifacts"] if WORKER.fullmatch(item["name"])]
+    if not workers and not required:
+        return False
+    require(workers, "verification run has no worker evidence")
     destination.mkdir(mode=0o700)
-    workers = 0
-    for item in items["artifacts"]:
-        if not WORKER.fullmatch(item["name"]):
-            continue
+    for item in workers:
         require(item["expired"] is False and item["workflow_run"]["id"] == run_id
                 and item["workflow_run"]["head_sha"] == run["head_sha"]
                 and 0 < item["size_in_bytes"] <= MAX_ARTIFACT, f"unusable artifact {item['name']}")
@@ -82,9 +93,14 @@ def fetch(run_id, destination):
                         "unexpected worker evidence")
                 for name in DOCUMENTS:
                     (target / f"{name}.json").write_bytes(bundle.read(f"{name}.json"))
-        workers += 1
-    require(workers > 0, "verification run has no worker evidence")
     scheduled.daily_scan.document(destination / "run.json", dict(run=run_id, commit=run["head_sha"]))
+    return True
+
+
+def runs(evidence):
+    """Fetched run directories, newest first."""
+    return sorted((p for p in evidence.iterdir() if p.is_dir() and p.name.isdecimal()),
+                  key=lambda p: int(p.name), reverse=True)
 
 
 def passes(evidence, now):
@@ -110,9 +126,21 @@ def passes(evidence, now):
             if receipt["passed"] is True and receipt["status"] == 0 and receipt["expires_at"] > now:
                 require((pin["tool"], pin["system"]) not in found, "duplicate pass")
                 found[(pin["tool"], pin["system"])] = job
-    # Never combine passes from different discovery checkpoints.
+    # Within a run, never combine passes from different discovery checkpoints.
     require(len(origins) == 1, "workers verified different discovery checkpoints")
     return found, origins.pop()
+
+
+def gather(evidence, now):
+    """Current passes across runs, the newest per tool and platform, with their origin run."""
+    found, origins = {}, {}
+    for directory in runs(evidence):
+        require(decode((directory / "run.json").read_bytes())["run"] == int(directory.name), "run directory mismatch")
+        jobs, (origin, _) = passes(directory, now)
+        for key, job in jobs.items():
+            if key not in found:
+                found[key], origins[key] = job, origin
+    return found, origins
 
 
 def select(found, approved):
@@ -153,23 +181,30 @@ def inventory(discovery):
 
 def propose(evidence, discovery, approved_path, output, now):
     approved = json.loads(approved_path.read_bytes())
-    found, (origin, manifest) = passes(evidence, now)
-    require(origin == decode((discovery / "origin.json").read_bytes())["run"], "discovery run mismatch")
+    found, origins = gather(evidence, now)
     added, skipped = select(found, approved)
-    packages, source = inventory(discovery) if added else ({}, {})
+    inventories = {}
+
+    def describe(jobs):
+        pin = jobs[0]["resolution"]
+        origin = origins[(pin["tool"], pin["system"])]
+        if origin not in inventories:
+            checkout = discovery / str(origin)
+            require(decode((checkout / "origin.json").read_bytes())["run"] == origin, "discovery run mismatch")
+            inventories[origin] = inventory(checkout)
+        packages, source = inventories[origin]
+        package = packages.get(pin["attr"], {})
+        return dict(tool=pin["tool"], version=pin["version"], attr=pin["attr"], program=jobs[0]["program"],
+                    homepage=package.get("homepage"), position=package.get("position"), discovery_run=origin,
+                    evaluation=source.get("evaluation"), revision=source.get("revision", ""),
+                    store_paths={job["resolution"]["system"]: job["resolution"]["store_path"] for job in jobs})
+
     proposed = approved + [job["resolution"] for jobs in added for job in jobs]
     output.mkdir(mode=0o700)
     (output / "proposed.json").write_text(json.dumps(proposed, indent=2, sort_keys=True) + "\n")
     report = dict(
-        verification_run=decode((evidence / "run.json").read_bytes())["run"], discovery_run=origin,
-        manifest=manifest, source=source, approved_rows=len(approved), proposed_rows=len(proposed),
-        added=[dict(tool=jobs[0]["resolution"]["tool"], version=jobs[0]["resolution"]["version"],
-                    attr=jobs[0]["resolution"]["attr"], program=jobs[0]["program"],
-                    homepage=packages.get(jobs[0]["resolution"]["attr"], {}).get("homepage"),
-                    position=packages.get(jobs[0]["resolution"]["attr"], {}).get("position"),
-                    store_paths={job["resolution"]["system"]: job["resolution"]["store_path"] for job in jobs})
-               for jobs in added],
-        skipped=skipped,
+        verification_runs=[int(p.name) for p in runs(evidence)], approved_rows=len(approved),
+        proposed_rows=len(proposed), added=[describe(jobs) for jobs in added], skipped=skipped,
     )
     scheduled.daily_scan.document(output / "report.json", report)
     return report
@@ -181,29 +216,30 @@ def link(text, url):
 
 
 def body(report, before, after):
-    source = report["source"]
-    revision = source.get("revision", "")
     repo = "https://github.com/" + scheduled.REPO
+    verification = ", ".join(f"[{run}]({repo}/actions/runs/{run})" for run in report["verification_runs"])
     lines = [
         f"Adds **{len(report['added'])} tools** on Linux x64 and Apple Silicon. "
         f"The [current rows](https://nix.jdx.dev/rows/{before}.json) ({report['approved_rows']}) stay unchanged in the "
         f"[proposed rows](https://nix.jdx.dev/rows/{after}.json) ({report['proposed_rows']}).",
         "",
-        f"Selected from [verification run]({repo}/actions/runs/{report['verification_run']}) of "
-        f"[discovery run]({repo}/actions/runs/{report['discovery_run']}), Hydra evaluation "
-        f"{source.get('evaluation', '')}, nixpkgs `{revision[:12]}`. Each tool passed the hosted install "
-        "check on both platforms. Those receipts are unauthenticated and only chose the candidates.",
+        f"Selected from verification runs {verification}. Each tool passed the hosted install check on both "
+        "platforms. Those receipts are unauthenticated and only chose the candidates.",
         "",
-        "| Tool | Version | Recipe | Homepage |",
-        "|---|---|---|---|",
+        "| Tool | Version | Recipe | Homepage | Source |",
+        "|---|---|---|---|---|",
     ]
     for item in report["added"]:
+        revision = item.get("revision") or ""
+        origin = item.get("discovery_run")
         position = item.get("position") or ""
         path, _, line = position.partition(":")
         recipe = (f"https://github.com/NixOS/nixpkgs/blob/{revision}/{path}" + (f"#L{line}" if line.isdecimal() else "")
                   if re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[A-Za-z0-9._/+-]+", path) else None)
         lines.append(f"| {link(item['tool'], None)} | {link(item['version'], None)} | "
-                     f"{link(item['attr'], recipe)} | {link(item.get('homepage') or '', item.get('homepage'))} |")
+                     f"{link(item['attr'], recipe)} | {link(item.get('homepage') or '', item.get('homepage'))} | "
+                     f"Hydra evaluation {link(item.get('evaluation') or '', None)}, nixpkgs `{revision[:12]}`, "
+                     f"[discovery]({repo}/actions/runs/{int(origin)}) |")
     if report["skipped"]:
         lines += ["", "<details><summary>Passed but not proposed</summary>", ""]
         lines += [f"- {link(tool, None)}: {why}" for tool, why in sorted(report["skipped"].items())]
@@ -226,14 +262,25 @@ if __name__ == "__main__":
     os.umask(0o077)
     command, *args = sys.argv[1:]
     if command == "fetch" and len(args) == 2:
-        # An empty run means the newest; with none, leave DEST absent.
-        if run_id := int(args[0]) if args[0] else latest_run():
-            fetch(run_id, Path(args[1]))
+        # One run by ID, or every recent run with workers. With none, DEST stays absent.
+        destination = Path(args[1])
+        destination.mkdir(mode=0o700)
+        if args[0]:
+            fetch(int(args[0]), destination / args[0])
+        else:
+            for run_id in recent_runs(time.time()):
+                fetch(run_id, destination / str(run_id), required=False)
+        if not any(destination.iterdir()):
+            destination.rmdir()
     elif command == "discovery" and len(args) == 2:
-        evidence = Path(args[0])
-        first = next(p for p in sorted(evidence.iterdir()) if p.is_dir() and WORKER.fullmatch(p.name))
-        run = decode(read(first / "summary.json", MAX_ARTIFACT))
-        native_plan.fetch(int(run["origin"]["run"]), Path(args[1]))
+        # Each distinct discovery checkpoint the fetched workers verified.
+        destination = Path(args[1])
+        destination.mkdir(mode=0o700)
+        for directory in runs(Path(args[0])):
+            for worker in sorted(p for p in directory.iterdir() if p.is_dir() and WORKER.fullmatch(p.name)):
+                origin = int(decode(read(worker / "summary.json", MAX_ARTIFACT))["origin"]["run"])
+                if not (destination / str(origin)).exists():
+                    native_plan.fetch(origin, destination / str(origin))
     elif command == "propose" and len(args) == 4:
         report = propose(Path(args[0]), Path(args[1]), Path(args[2]), Path(args[3]), int(time.time()))
         print(json.dumps(dict(added=[a["tool"] for a in report["added"]], skipped=report["skipped"]), sort_keys=True))

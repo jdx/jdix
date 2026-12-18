@@ -38,9 +38,13 @@ field() {
 if [[ $1 == pr && $2 == create ]]; then
   [[ ${FAIL_STEP:-} != pr ]] || exit 1
   shift 2
+  body=-
+  for ((i = 1; i < $#; i++)); do
+    if [[ ${!i} == --body-file ]]; then j=$((i + 1)); body=${!j}; fi
+  done
   while [[ $1 != --head ]]; do shift; done
   git show-ref --verify --quiet "refs/heads/$2"
-  cat > "$RUNNER_TEMP/body"
+  if [[ $body == - ]]; then cat > "$RUNNER_TEMP/body"; else cp "$body" "$RUNNER_TEMP/body"; fi
   printf '%s\n' "$2" > "$RUNNER_TEMP/open-pr"
   exit 0
 fi
@@ -108,7 +112,23 @@ proposal_ref() {
   [ "$(cat "$RUNNER_TEMP/commits")" = commit ]
 
   run -0 "${propose[@]}"
-  [ "$output" = 'An index refresh is already open.' ]
+  [ "$output" = 'A catalog proposal is already open: #1' ]
+
+  run -0 "${propose[@]}" --open
+  [ "$output" = 1 ]
+}
+
+@test "a new-tool proposal uses its own prefix, title and body" {
+  printf 'Adds **1 tools**\n' > "$RUNNER_TEMP/new-body.md"
+  run -0 env PROPOSAL_PREFIX=codex/nix-catalog-new PROPOSAL_TITLE='feat(catalog): new tools' \
+    PROPOSAL_BODY="$RUNNER_TEMP/new-body.md" "${propose[@]}"
+  branch=$(cat "$RUNNER_TEMP/open-pr")
+  [[ $branch == codex/nix-catalog-new-$GITHUB_SHA-* ]]
+  cmp "$RUNNER_TEMP/new-body.md" "$RUNNER_TEMP/body"
+  [ -z "$(proposal_ref)" ]
+
+  run -1 env PROPOSAL_PREFIX=feature/x "${propose[@]}"
+  [[ $output == *'unexpected proposal prefix'* ]]
 }
 
 @test "a changed candidate can be proposed after a failed PR request" {

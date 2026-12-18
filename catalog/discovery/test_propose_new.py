@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -78,55 +79,91 @@ class Propose(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "policy"):
             propose.passes(self.root, NOW)
 
+    def verification(self, number, *workers):
+        directory = self.root / "evidence" / str(number)
+        directory.mkdir(parents=True)
+        (directory / "run.json").write_text(json.dumps(dict(run=number)))
+        for system, results, origin in workers:
+            worker(directory, system, results, origin=origin)
+        return directory
+
     def test_proposal_keeps_every_approved_row_and_reports_identity(self):
-        worker(self.root, "x86_64-linux", [("new", "1.0", True)])
-        worker(self.root, "aarch64-darwin", [("new", "1.0", True)])
-        (self.root / "run.json").write_text(json.dumps(dict(run=42)))
+        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7), ("aarch64-darwin", [("new", "1.0", True)], 7))
         discovery = self.root / "discovery"
-        discovery.mkdir()
-        (discovery / "origin.json").write_text(json.dumps(dict(run=7)))
+        (discovery / "7").mkdir(parents=True)
+        (discovery / "7" / "origin.json").write_text(json.dumps(dict(run=7)))
         approved = [pin("old", "x86_64-linux"), {"preferred": pin("old", "aarch64-darwin")}]
         (self.root / "approved.json").write_text(json.dumps(approved))
         package = dict(attr="new", homepage="https://example.org/new", position="pkgs/by-name/ne/new/package.nix:3")
         source = dict(evaluation=5, revision="b" * 40)
         with patch.object(propose, "inventory", return_value=({"new": package}, source)):
-            report = propose.propose(self.root, discovery, self.root / "approved.json", self.root / "out", NOW)
+            report = propose.propose(self.root / "evidence", discovery, self.root / "approved.json",
+                                     self.root / "out", NOW)
         proposed = json.loads((self.root / "out" / "proposed.json").read_text())
         self.assertEqual(proposed[:2], approved)
         self.assertEqual(sorted(row["system"] for row in proposed[2:]), ["aarch64-darwin", "x86_64-linux"])
         self.assertEqual((report["approved_rows"], report["proposed_rows"]), (2, 4))
+        self.assertEqual((report["verification_runs"], report["added"][0]["discovery_run"]), ([42], 7))
         text = propose.body(report, "c" * 64, "d" * 64)
         self.assertIn("[new](https://github.com/NixOS/nixpkgs/blob/" + "b" * 40 + "/pkgs/by-name/ne/new/package.nix#L3)", text)
         self.assertIn("[https://example.org/new](https://example.org/new)", text)
+        self.assertIn("Hydra evaluation 5, nixpkgs `bbbbbbbbbbbb`", text)
         self.assertIn("Adds **1 tools**", text)
-        (discovery / "origin.json").write_text(json.dumps(dict(run=8)))
+        (discovery / "7" / "origin.json").write_text(json.dumps(dict(run=8)))
         with self.assertRaisesRegex(ValueError, "discovery run mismatch"):
-            propose.propose(self.root, discovery, self.root / "approved.json", self.root / "out2", NOW)
+            propose.propose(self.root / "evidence", discovery, self.root / "approved.json", self.root / "out2", NOW)
+
+    def test_newer_runs_win_and_older_runs_still_contribute(self):
+        # The older run verified a full page from checkpoint 7; a newer retry
+        # from checkpoint 8 rechecked only one tool on Linux.
+        self.verification(41, ("x86_64-linux", [("a", "1.0", True), ("b", "1.0", True)], 7),
+                 ("aarch64-darwin", [("a", "1.0", True), ("b", "1.0", True)], 7))
+        self.verification(43, ("x86_64-linux", [("b", "2.0", True)], 8))
+        found, origins = propose.gather(self.root / "evidence", NOW)
+        self.assertEqual({key: job["resolution"]["version"] for key, job in found.items()},
+                         {("a", "x86_64-linux"): "1.0", ("a", "aarch64-darwin"): "1.0",
+                          ("b", "x86_64-linux"): "2.0", ("b", "aarch64-darwin"): "1.0"})
+        self.assertEqual(origins[("b", "x86_64-linux")], 8)
+        added, skipped = propose.select(found, [])
+        self.assertEqual([jobs[0]["resolution"]["tool"] for jobs in added], ["a"])
+        self.assertEqual(skipped, {"b": "platforms differ in version, attribute or source"})
 
     def test_untrusted_links_are_not_rendered(self):
-        report = dict(source={}, approved_rows=0, proposed_rows=1, verification_run=1, discovery_run=2, skipped={},
-                      added=[dict(tool="x|y", version="1", attr="x", homepage="javascript:alert(1)", position="../x")])
+        report = dict(approved_rows=0, proposed_rows=1, verification_runs=[1], skipped={},
+                      added=[dict(tool="x|y", version="1", attr="x", homepage="javascript:alert(1)", position="../x",
+                                  discovery_run=2, evaluation=None, revision="")])
         text = propose.body(report, "c" * 64, "d" * 64)
         self.assertIn("| x\\|y | 1 | x | javascript:alert(1) |", text)
         self.assertNotIn("](javascript", text)
 
+    def test_only_recent_trusted_first_attempts_on_main_are_used(self):
+        now = 1_800_000_000
 
-    def test_only_trusted_first_attempts_on_main_are_used(self):
-        def run(number, **changes):
+        def run(number, age=3600, **changes):
+            created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
             value = dict(id=number, path=propose.WORKFLOW, head_branch="main", event="workflow_run",
-                         run_attempt=1, conclusion="success",
+                         run_attempt=1, conclusion="success", created_at=created,
                          repository=dict(full_name="jdx/mise-pkg"), head_repository=dict(full_name="jdx/mise-pkg"))
             value.update(changes)
             return value
 
         runs = [run(9, run_attempt=2), run(8, head_branch="feature"), run(7, event="pull_request"),
-                run(6, head_repository=dict(full_name="fork/mise-pkg")), run(5), run(4)]
+                run(6, head_repository=dict(full_name="fork/mise-pkg")), run(5), run(4, event="workflow_dispatch"),
+                run(3, age=propose.RECEIPT_SECONDS + 1)]
         with patch.object(propose.scheduled, "api", return_value=dict(workflow_runs=runs)):
-            self.assertEqual(propose.latest_run(), 5)
-        with patch.object(propose.scheduled, "api", return_value=dict(workflow_runs=runs[:4])):
-            self.assertIsNone(propose.latest_run())
+            self.assertEqual(propose.recent_runs(now), [5, 4])
         with patch.object(propose.scheduled, "api", return_value=runs[0]), self.assertRaises(ValueError):
             propose.verified_run(9)
+
+    def test_a_run_without_workers_is_skipped_unless_requested(self):
+        verified = dict(id=5, head_sha="a" * 40)
+        artifacts = dict(total_count=1, artifacts=[dict(name="native-inputs-1")])
+        with (patch.object(propose, "verified_run", return_value=verified),
+              patch.object(propose.scheduled, "api", return_value=artifacts)):
+            self.assertFalse(propose.fetch(5, self.root / "5", required=False))
+            self.assertFalse((self.root / "5").exists())
+            with self.assertRaisesRegex(ValueError, "no worker evidence"):
+                propose.fetch(5, self.root / "5")
 
 
 if __name__ == "__main__":

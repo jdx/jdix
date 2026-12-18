@@ -387,11 +387,13 @@ Never feed them directly to publishing or a reviewed export.
 
 `.github/workflows/nix-propose.yml` turns the receipts into a review. Every
 six hours while the `NIX_PROPOSE_ENABLED` repository variable is `true`, or
-when dispatched, it takes the newest successful first-attempt verification
-run on main (or the dispatched `native_run`):
+when dispatched, it reads every successful first-attempt verification run on
+main from the last day that started workers (or only the dispatched
+`native_run`). Each run is checked on its own, and the newest current pass
+wins for each tool and platform:
 
 ```sh
-python3 -B -m catalog.discovery.propose_new fetch "$RUN" "$evidence"
+python3 -B -m catalog.discovery.propose_new fetch "$RUN" "$evidence"  # empty RUN: every recent run
 python3 -B -m catalog.discovery.propose_new discovery "$evidence" "$discovery"
 python3 -B -m catalog.discovery.propose_new propose "$evidence" "$discovery" approved.json "$proposal"
 ```
