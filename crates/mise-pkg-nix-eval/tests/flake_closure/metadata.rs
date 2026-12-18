@@ -173,31 +173,82 @@ fn private_structured_metadata_preserves_json_and_dependencies() {
 }
 
 #[test]
-fn structured_metadata_does_not_enable_experimental_controls() {
-    for attrs in [
-        "__contentAddressed = false;",
-        "__impure = false;",
-        "__ignoreNulls = true; __impure = null;",
+fn ordinary_private_attributes_match_nix_2_36() {
+    // The diffimg dependency of KiCad uses __structureAttrs without the d.
+    // Only __structuredAttrs switches the derivation to structured mode.
+    for (attrs, hash, expected) in [
+        (
+            "__structureAttrs = true;",
+            "izxagm85m9sximh0xw5vbgb6g0izdanp",
+            json!({"__structureAttrs": "1"}),
+        ),
+        (
+            r#"__custom = true; __hidden = [ "hello" 9 ];"#,
+            "5gizvs6zlwq6vz6yv1qh827s6840c7hc",
+            json!({"__custom": "1", "__hidden": "hello 9"}),
+        ),
+        (
+            "__structuredAttrs = false;",
+            "vwf29ybpcz6fw2f4msc8rc84b6jlr889",
+            json!({"__structuredAttrs": ""}),
+        ),
+        (
+            r#"__custom = "string"; __contentAddressed = false;"#,
+            "5dwm1zv13fi1yazwa3l4y5cny3qlzsin",
+            json!({"__custom": "string"}),
+        ),
     ] {
-        let result = plan(&format!("__structuredAttrs = true; {attrs}")).unwrap();
+        let result = plan(attrs).unwrap();
         assert_eq!(
             result.drv_path,
-            "/nix/store/h88j1zxnp38573rbm411ma542y0y1ylr-structured-case.drv"
+            format!("/nix/store/{hash}-structured-case.drv")
         );
+        let record = &result.derivations[&result.drv_path].json;
+        assert!(record.get("structuredAttrs").is_none());
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(record["env"][key], *value);
+        }
     }
-    for attrs in [
-        "__structuredAttrs = true; __contentAddressed = true;",
-        "__structuredAttrs = true; __impure = true;",
-        "__structuredAttrs = true; __noChroot = true;",
-        "__structuredAttrs = true; __functor = true;",
-        "__structuredAttrs = true; __toString = true;",
-        "__custom = true;",
+    assert!(plan(r#"__custom = { name = "x"; };"#).is_err());
+}
+
+#[test]
+fn experimental_controls_are_consumed_in_both_modes() {
+    for (mode, hash) in [
+        ("", "phx3ybbmnh1rw52vw1mprzczgvvhwjr6"),
+        (
+            "__structuredAttrs = true;",
+            "h88j1zxnp38573rbm411ma542y0y1ylr",
+        ),
     ] {
-        assert_eq!(
-            plan(attrs).unwrap_err().root(),
-            &Error::Unsupported("special derivation attributes"),
-            "{attrs}"
-        );
+        for attrs in [
+            "__contentAddressed = false;",
+            "__impure = false;",
+            "__ignoreNulls = true; __impure = null;",
+            "__ignoreNulls = true; __foo = null;",
+        ] {
+            let result = plan(&format!("{mode} {attrs}")).unwrap();
+            assert_eq!(
+                result.drv_path,
+                format!("/nix/store/{hash}-structured-case.drv")
+            );
+        }
+        for attrs in [
+            "__contentAddressed = true;",
+            "__impure = true;",
+            "__noChroot = true;",
+            "__functor = true;",
+            "__toString = true;",
+        ] {
+            assert_eq!(
+                plan(&format!("{mode} {attrs}")).unwrap_err().root(),
+                &Error::Unsupported("special derivation attributes"),
+                "{mode} {attrs}"
+            );
+        }
+        for attrs in [r#"__impure = "";"#, r#"__contentAddressed = "1";"#] {
+            assert!(plan(&format!("{mode} {attrs}")).is_err());
+        }
     }
 }
 
