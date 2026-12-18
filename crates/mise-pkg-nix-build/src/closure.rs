@@ -329,9 +329,6 @@ impl ClosurePlan {
             fixed_nars,
             public_go_proxy,
         } = inputs;
-        if !(sources.is_empty() && fixed_nars.0.is_empty()) && !cfg!(target_os = "linux") {
-            return Err(Unsupported("local closure sources require Linux".into()));
-        }
         for path in sources.keys() {
             if !closure.sources.contains(path) {
                 return Err(Invalid(format!("undeclared local source {path}")));

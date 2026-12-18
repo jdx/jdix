@@ -1,29 +1,43 @@
 //! Substitute or build a synthetic flake closure against a fake, signed
-//! binary cache.
-#![cfg(target_os = "linux")]
+//! binary cache. The submodules and BusyBox cases are Linux only; macOS runs
+//! the planning cases and builds `src = self` under Seatbelt.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
 
+#[cfg(target_os = "linux")]
 #[path = "closure/develop.rs"]
 mod develop;
+#[cfg(target_os = "linux")]
 #[path = "closure/directory.rs"]
 mod directory;
+#[cfg(target_os = "linux")]
 #[path = "closure/fixed.rs"]
 mod fixed;
+#[cfg(target_os = "linux")]
 #[path = "closure/fixed_nars.rs"]
 mod fixed_nars;
+#[cfg(target_os = "linux")]
 #[path = "closure/go_proxy.rs"]
 mod go_proxy;
+#[cfg(target_os = "linux")]
 #[path = "closure/go_vendor.rs"]
 mod go_vendor;
+#[cfg(target_os = "linux")]
 #[path = "closure/ifd.rs"]
 mod ifd;
+#[cfg(target_os = "linux")]
 #[path = "closure/linked.rs"]
 mod linked;
+#[cfg(target_os = "linux")]
 #[path = "closure/multi.rs"]
 mod multi;
+#[cfg(target_os = "linux")]
 #[path = "closure/program.rs"]
 mod program;
+#[cfg(target_os = "linux")]
 #[path = "closure/replay.rs"]
 mod replay;
+#[cfg(target_os = "linux")]
 #[path = "closure/shallow.rs"]
 mod shallow;
 
@@ -45,6 +59,12 @@ use std::io::{self, Cursor};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+
+/// The host's system suffix: fixture derivations build only on their host.
+#[cfg(target_os = "linux")]
+const OS: &str = "linux";
+#[cfg(target_os = "macos")]
+const OS: &str = "darwin";
 
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
@@ -275,7 +295,7 @@ fn populate(cache: &mut FakeCache, shell: &[u8], wanted: &[&str]) {
 }
 
 fn derivation(name: &str, output: Option<&str>, env: Value, drvs: &[&str], srcs: &[&str]) -> Value {
-    let system = format!("{}-linux", std::env::consts::ARCH);
+    let system = format!("{}-{}", std::env::consts::ARCH, OS);
     let builder = format!("{BUSYBOX}/bin/sh");
     let mut full_env = json!({ "builder": builder, "name": name, "system": system });
     full_env
@@ -403,9 +423,15 @@ struct Dirs {
 
 impl Dirs {
     fn new() -> Self {
+        // macOS's per-user temporary directory is longer than the store
+        // paths here, which the relocation prefix must not be.
+        let parent = match cfg!(target_os = "macos") {
+            true => PathBuf::from("/tmp"),
+            false => std::env::temp_dir(),
+        };
         let tmp = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(parent)
             .unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let [store, builds, prefix] = ["store", "builds", "p"].map(|name| {
@@ -972,7 +998,7 @@ fn local_app(shell: &[u8]) -> (FlakeClosure, FakeCache, String, Vec<u8>) {
     use mise_pkg_nix_eval::verified::flake_closure;
     use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 
-    let system = format!("{}-linux", std::env::consts::ARCH);
+    let system = format!("{}-{}", std::env::consts::ARCH, OS);
     let flake = r#"{
       outputs = { self }:
         let
@@ -1068,10 +1094,34 @@ fn src_self_binds_the_verified_root_without_a_cache_request() {
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
 }
 
+/// A trusted shell for the sandbox: a static BusyBox on Linux, and on macOS
+/// a copy of the host's `dash`, which needs only libSystem. macOS kills a
+/// copied platform binary at exec unless it is signed again.
+fn build_shell() -> Vec<u8> {
+    if cfg!(target_os = "linux") {
+        return fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sh");
+    fs::write(&path, fs::read("/bin/dash").unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let signed = std::process::Command::new("/usr/bin/codesign")
+        .env_clear()
+        .args(["--force", "--sign", "-", "--timestamp=none"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(signed.success());
+    fs::read(path).unwrap()
+}
+
 #[test]
-#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"
+)]
 fn src_self_build_reads_snapshot_and_reports_its_origin() {
-    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let shell = build_shell();
     let (app, mut cache, path, nar) = local_app(&shell);
     for expected in [Origin::LocalSource, Origin::Cache] {
         if expected == Origin::Cache {
@@ -1151,5 +1201,6 @@ fn local_sources_never_replace_signed_cache_references_or_the_shell() {
     assert!(!dirs.store.join(base(&path)).exists());
 }
 
+#[cfg(target_os = "linux")]
 #[path = "closure/generated.rs"]
 mod generated;
