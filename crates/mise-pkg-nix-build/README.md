@@ -562,6 +562,18 @@ let plan = saved.replay(&root, &closure, &client, &store)?;
 
 Replay checks the selected `.drv`, verifies cache signatures and rehashes installed inputs offline. The snapshot and evaluator provide the local source archives, including filtered paths. Keep objects immutable and protected from collection while using the plan. Neither operation runs setup or evaluates `shellHook`. On macOS, call `plan.run_relocated_trusted(&scratch, &argv)` to run the verified shell in a fresh private prefix.
 
+On Linux, an explicitly selected group of installed libraries can share the
+shell's original store namespace. Pass independently pinned output paths and
+their saved signed narinfos to `Client::replay_group` on the regular private
+store. Give that result and the caller's open generation lease to
+`DevShellLibraries::from_store`, then call `plan.status_trusted_in_with_libraries`.
+Keep the private trees immutable through command completion.
+
+The shell sees the verified closure read-only. Only selected outputs add
+pkg-config and CMake search paths. Matching objects keep the shell's existing
+mount. Conflicting names, NAR hashes or references fail before launch.
+The shell must supply its own build tools. No compiler flags or hooks are added.
+
 ### Run a cached package at its original store paths on Linux
 
 Use `CachedProgram` for an explicit Bubblewrap invocation with the runtime closure at its original `/nix/store` paths. This preserves ELF interpreters, loader paths and links when a package requires those paths. Stage the independently selected output and relative executable with the ordered signing clients and a transport that routes each request to the corresponding cache.
