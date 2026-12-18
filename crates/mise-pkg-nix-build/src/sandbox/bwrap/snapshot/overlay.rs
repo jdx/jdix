@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -35,20 +35,17 @@ pub(in crate::sandbox::bwrap) fn overlay(
             "expected a private per-user runtime mount".into(),
         ));
     }
-    let temp = tempfile::Builder::new()
-        .prefix("mise-develop-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(base)?;
-    let root = File::open(temp.path())?;
-    let stat = fstatfs(&root).map_err(io::Error::from)?;
+    let area = base.join(".mise-pkg-snapshots");
+    let staging = lock_area(&area, parent.dev(), uid)?;
+    let stat = fstatfs(&staging).map_err(io::Error::from)?;
     const TMPFS_MAGIC: u64 = 0x0102_1994;
     if stat.f_type as u64 != TMPFS_MAGIC {
         return Err(BuildError::Unsupported(
             "large development snapshots require per-user tmpfs".into(),
         ));
     }
-    // Leave headroom for the user's other processes. This is an admission
-    // check, not a reservation. Concurrent changes can still fail staging.
+    // Subtract a fixed reserve from total capacity. Repeated admissions
+    // against a fraction of free space alone could consume the entire mount.
     let block = stat.f_bsize as u64;
     let blocks: u64 = source
         .entries()
@@ -57,22 +54,62 @@ pub(in crate::sandbox::bwrap) fn overlay(
             _ => 1,
         })
         .sum();
-    if blocks > stat.f_bavail / 2 || source.entries().count() as u64 > stat.f_ffree / 2 {
+    if !fits(blocks, stat.f_bavail, stat.f_blocks)
+        || !fits(source.entries().count() as u64, stat.f_ffree, stat.f_files)
+    {
         return Err(BuildError::Unsupported(
             "insufficient per-user tmpfs space for development snapshot".into(),
         ));
     }
+    let temp = tempfile::Builder::new()
+        .prefix("input-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(area)?;
+    let root = File::open(temp.path())?;
     let mut contents = Contents {
         root,
         entries: Vec::new(),
     };
     contents.populate(source)?;
+    drop(staging);
     let lower = Lower { contents, temp };
     sandbox
         .arg("--overlay-src")
         .arg(lower.temp.path())
         .args(["--tmp-overlay", "/workspace"]);
     Ok(lower)
+}
+
+fn fits(needed: u64, free: u64, total: u64) -> bool {
+    needed <= free.saturating_sub(total.div_ceil(2))
+}
+
+// All supervisors on the same mount lock this one stable directory before
+// measuring availability and keep it locked until their copy is accounted
+// for by tmpfs. Cleanup can only increase available space. Never hold this
+// lock during a command or remove the coordination directory on exit.
+fn lock_area(area: &Path, device: u64, uid: u32) -> io::Result<File> {
+    match fs::DirBuilder::new().mode(0o700).create(area) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let directory = File::options()
+        .read(true)
+        .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
+        .open(area)?;
+    let metadata = directory.metadata()?;
+    if metadata.dev() != device || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "expected a private snapshot staging directory",
+        ));
+    }
+    directory.lock()?;
+    let current = fs::symlink_metadata(area)?;
+    if current.dev() != device || current.ino() != metadata.ino() {
+        return Err(io::Error::other("snapshot staging directory changed"));
+    }
+    Ok(directory)
 }
 
 pub(crate) struct Lower {
@@ -172,4 +209,31 @@ fn parent<'a>(root: &File, path: &'a Path) -> io::Result<(OwnedFd, &'a OsStr)> {
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
     )?;
     Ok((dir, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::TryLockError;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn overlapping_copies_cannot_spend_the_same_free_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let area = tmp.path().join("staging");
+        let meta = tmp.path().metadata().unwrap();
+        let first = lock_area(&area, meta.dev(), meta.uid()).unwrap();
+        let second = File::open(&area).unwrap();
+        assert!(matches!(second.try_lock(), Err(TryLockError::WouldBlock)));
+        assert!(fits(40, 100, 100));
+        drop(first);
+        second.try_lock().unwrap();
+        assert!(!fits(40, 60, 100));
+        assert!(fits(10, 60, 100));
+        assert!(!fits(1, 49, 100));
+        drop(second);
+        let alias = tmp.path().join("link");
+        symlink(&area, &alias).unwrap();
+        assert!(lock_area(&alias, meta.dev(), meta.uid()).is_err());
+    }
 }

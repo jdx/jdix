@@ -311,6 +311,8 @@ impl DevShellPlan {
     /// file and at most 1 MiB of metadata. Larger snapshots require Linux
     /// openat2, a private tmpfs mounted at `/run/user/<uid>` and Bubblewrap
     /// --tmp-overlay. Links in large snapshots must resolve within the source.
+    /// Copies serialize under `.mise-pkg-snapshots`. Staging requires room
+    /// to leave half the mount’s blocks and inodes free. Commands run unlocked.
     /// A killed supervisor can leave a private input copy there.
     /// Supply external memory and runtime limits as for [Self::run_trusted].
     pub fn status_trusted_in_snapshot(
