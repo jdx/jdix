@@ -239,6 +239,17 @@ fn copy_node(
         })
         .map(Copied::Ready)
     } else if meta.is_symlink() {
+        // CPython reads a cache through a link at its name, but the linked
+        // file is relocated under its own name and keeps its recorded hash.
+        if let Some(py) = python_source(input, depth, source)? {
+            let mut text = read_file(&py, INPUT_LIMIT)?;
+            if paths.rewrite(&mut text)? {
+                return Err(unsupported(format!(
+                    "{}: linked CPython cache whose source is relocated",
+                    input.display()
+                )));
+            }
+        }
         let old = fs::read_link(input)?;
         let target = paths.link(&old, depth)?;
         if let Some(existing) = state.existing {

@@ -489,6 +489,12 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
             relocate(source.path(), private().path(), private().path(), &objects).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
     }
+    // So is a linked cache for a relocated source, which keeps its old hash.
+    let source = tree(text.as_bytes(), "x.py");
+    let cache = input(source.path(), jq).join("lib/__pycache__");
+    symlink("x.cpython-312.pyc", cache.join("x.cpython-312.opt-2.pyc")).unwrap();
+    let error = relocate(source.path(), private().path(), private().path(), &objects).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
 }
 
 #[test]
