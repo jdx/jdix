@@ -3,7 +3,7 @@
 use super::invalid;
 use crate::nar::{MAX_DEPTH, MAX_NODES};
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, readlinkat, statat, unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, Stat, fchmod, fstat, readlinkat, statat, unlinkat,
 };
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -13,6 +13,23 @@ use std::{collections::HashSet, fs::File, io};
 
 type Stamp = [u8; 32];
 type Nodes = HashSet<Stamp>;
+
+// Device numbers can change on remount. Keep device and mount checks
+// local to each walk. The journal binds every node to its inode and
+// ancestry starting at the private store directory, plus content below.
+fn node_hash(ancestry: Stamp, name: Option<&OsStr>, stat: &Stat) -> Sha256 {
+    let mut hash = Sha256::new_with_prefix(ancestry);
+    if let Some(name) = name {
+        hash.update((name.len() as u64).to_be_bytes());
+        hash.update(name.as_bytes());
+    }
+    hash.update(stat.st_ino.to_be_bytes());
+    hash
+}
+
+fn store_stamp(store: &File) -> io::Result<Stamp> {
+    Ok(node_hash([0; 32], None, &fstat(store)?).finalize().into())
+}
 
 pub(super) fn present(store: &File, name: &str) -> io::Result<bool> {
     match statat(store, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -29,7 +46,7 @@ pub(super) fn capture(store: &File, name: &str, size: u64) -> io::Result<Nodes> 
         remove: false,
         remaining: MAX_NODES - 1,
     };
-    scan.visit(store, OsStr::new(name), 0, [0; 32])?;
+    scan.visit(store, OsStr::new(name), 0, store_stamp(store)?)?;
     Ok(scan.nodes)
 }
 
@@ -40,7 +57,7 @@ pub(super) fn purge(store: &File, name: &str, size: u64, nodes: Nodes) -> io::Re
         remove: true,
         remaining: MAX_NODES - 1,
     };
-    pass.visit(store, OsStr::new(name), 0, [0; 32])
+    pass.visit(store, OsStr::new(name), 0, store_stamp(store)?)
 }
 
 fn open_child(
@@ -95,14 +112,8 @@ impl Walk {
         if stat.st_dev != fstat(parent)?.st_dev {
             return Err(invalid("unexpected reclamation device"));
         }
-        let mut hash = Sha256::new_with_prefix(ancestry);
-        // The root changes name on detach. Descendant names are raw bytes.
-        if depth != 0 {
-            hash.update((name.len() as u64).to_be_bytes());
-            hash.update(name.as_bytes());
-        }
-        hash.update(stat.st_dev.to_be_bytes());
-        hash.update(stat.st_ino.to_be_bytes());
+        // Only the root changes name on detach.
+        let mut hash = node_hash(ancestry, (depth != 0).then_some(name), &stat);
         let kind = FileType::from_raw_mode(stat.st_mode);
         if kind != FileType::Directory && stat.st_nlink != 1 {
             return Err(invalid("hard link in detached tree"));
@@ -193,4 +204,17 @@ impl Walk {
         }
         Ok(())
     }
+}
+
+#[test]
+fn remount_can_renumber_devices_but_not_replace_inodes() -> io::Result<()> {
+    let file = tempfile::tempfile()?;
+    let mut stat = fstat(&file)?;
+    let stamp = |stat: &Stat| node_hash([0; 32], Some(OsStr::new("bin")), stat).finalize();
+    let expected = stamp(&stat);
+    stat.st_dev ^= 1;
+    assert_eq!(stamp(&stat), expected);
+    stat.st_ino ^= 1;
+    assert_ne!(stamp(&stat), expected);
+    Ok(())
 }
