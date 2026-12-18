@@ -183,11 +183,7 @@ impl<'a> Eval<'a> {
             copied
         };
         let mut output = StringBuffer::default();
-        output
-            .context
-            .entry(copied.as_str().into())
-            .or_default()
-            .path = true;
+        output.context.dependencies(copied.as_str().into()).path = true;
         output.text = copied;
         Ok(output.finish())
     }

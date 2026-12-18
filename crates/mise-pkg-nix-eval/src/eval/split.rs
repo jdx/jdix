@@ -1,6 +1,5 @@
 use super::{Eval, Head, Id, Thunk, class::Class};
 use crate::{Error, Result};
-use std::rc::Rc;
 
 enum Delimiter {
     Literal(String),
@@ -287,7 +286,7 @@ impl<'a> Eval<'a> {
                     .map_or(Head::Null, |start| Head::String(matched[start..].into()));
                 captures.push(self.push(Thunk::Done(last)));
             }
-            ids.push(self.push(Thunk::Done(Head::List(Rc::new(captures)))));
+            ids.push(self.push(Thunk::Done(self.list(captures))));
             tail = rest;
             // A start anchor applies only once. An end-anchored star can
             // match again at the end of a nonempty match. Nix emits that
@@ -300,10 +299,10 @@ impl<'a> Eval<'a> {
         // fragments and captures are new context-free strings.
         if ids.is_empty() && matches!(input, Head::ContextString(..)) {
             self.charge(128)?;
-            return Ok(Head::List(Rc::new(vec![arg])));
+            return Ok(self.list(vec![arg]));
         }
         self.charge(128 + tail.len())?;
         ids.push(self.push(Thunk::Done(Head::String(tail.into()))));
-        Ok(Head::List(Rc::new(ids)))
+        Ok(self.list(ids))
     }
 }

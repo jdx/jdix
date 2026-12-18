@@ -1,6 +1,5 @@
 use super::{Eval, Head, Id};
 use crate::{Error, Result};
-use std::rc::Rc;
 
 impl<'a> Eval<'a> {
     pub(in crate::eval) fn sort(
@@ -16,7 +15,7 @@ impl<'a> Eval<'a> {
             return Ok(Head::List(items));
         }
         let func = self.list_function(compare, depth, "function argument to sort")?;
-        let bytes = size_of_val(items.as_slice());
+        let bytes = size_of_val(items.as_ref());
         self.charge(bytes)?;
         // Demand the outer values in input order, even for a singleton or
         // a comparator that ignores one of its arguments.
@@ -31,7 +30,7 @@ impl<'a> Eval<'a> {
         // contradict itself, so don't rely on a total order or a Rust sort
         // callback that cannot return an error. Keep the original thunk IDs.
         self.charge(2 * bytes)?;
-        let mut sorted = items.as_ref().clone();
+        let mut sorted = items.to_vec();
         let mut merged = Vec::with_capacity(items.len());
         let mut width = 1;
         while width < sorted.len() {
@@ -61,6 +60,6 @@ impl<'a> Eval<'a> {
             std::mem::swap(&mut sorted, &mut merged);
             width *= 2;
         }
-        Ok(Head::List(Rc::new(sorted)))
+        Ok(self.list(sorted))
     }
 }

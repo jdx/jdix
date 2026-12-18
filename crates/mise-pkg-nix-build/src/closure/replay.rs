@@ -1,12 +1,12 @@
 //! Offline reuse of an explicitly authorized local build.
-use super::{Body, Transport, private_dir};
+use super::{Body, Transport, execute::Realization, private_dir};
 use crate::{
     BuildCache, BuildError, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, LocalFlake,
     PublicGoProxy,
 };
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
-use mise_pkg_store::Client;
+use mise_pkg_store::{Client, source::DirectorySnapshot};
 use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,12 +24,13 @@ struct Inputs {
     snapshot: String,
     attribute: String,
     drv: String,
+    target: Target,
     store_path: String,
     // None records an actual NotFound. An absent key is always an error.
     narinfos: BTreeMap<String, Option<String>>,
 }
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 5;
 
 /// Only the version, read before the rest of a receipt.
 #[derive(Deserialize)]
@@ -49,32 +50,65 @@ struct Record {
 }
 
 /// A plan with the cache responses needed to verify its inputs again.
-/// Review [Self::plan] before authorizing [Self::execute_trusted].
+/// Review [Self::plan] before authorizing [Self::execute_trusted] for a package
+/// or [Self::execute_directory_trusted] for [Self::for_directory].
 pub struct RecordedPlan {
     plan: ClosurePlan,
     inputs: Inputs,
 }
 
-/// A successful local build, either just authorized or independently authenticated.
+/// A recorded package or directory, just authorized or independently authenticated.
 /// Keep this private. It contains cache metadata, including unsigned transport
 /// fields. It holds no lease on the original objects and grants no execution rights.
 pub struct LocalBuildReceipt(Record);
 
+#[derive(Serialize, Deserialize, PartialEq)]
+enum Target {
+    Package(String),
+    Directory(String),
+}
+
+impl Target {
+    fn directory(producer: &FlakeClosure) -> Result<Self, BuildError> {
+        producer
+            .output_name
+            .as_ref()
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .map(Self::Directory)
+            .ok_or_else(|| Invalid("missing producer output name".into()))
+    }
+
+    fn output(&self) -> &str {
+        match self {
+            Self::Package(name) | Self::Directory(name) => name,
+        }
+    }
+}
+
 impl LocalFlake {
-    /// Like [Self::plan] for a local `out` build, retaining signed metadata and
-    /// definite cache misses for offline replay. Supports multi-output
+    /// Like [Self::plan] for a selected `(closure, output_name)`. Retain signed
+    /// metadata and definite cache misses for offline replay. Supports multi-output
     /// builds and native fixed-output downloads. Inspect [ClosurePlan::fetches]
     /// before authorizing downloads via [RecordedPlan::execute_trusted_with_downloads].
     /// For fully cached packages use [ClosurePlan::substitute_recorded].
     pub fn plan_recorded<R: Read>(
         &self,
-        closure: &FlakeClosure,
+        (closure, output): (&FlakeClosure, &str),
         client: &Client,
         store: &Path,
         builds: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<RecordedPlan, BuildError> {
-        self.plan_recorded_with_policy(closure, client, (store, builds), None, fetch)
+        RecordedPlan::prepare(
+            self,
+            closure,
+            Target::Package(output.to_owned()),
+            client,
+            (store, builds),
+            None,
+            fetch,
+        )
     }
 
     /// Like [Self::plan_recorded], with the host's explicit public Go module
@@ -83,23 +117,58 @@ impl LocalFlake {
     /// upstream to [RecordedPlan::execute_trusted_with_downloads].
     pub fn plan_recorded_with_public_go_proxy<R: Read>(
         &self,
-        closure: &FlakeClosure,
+        (closure, output): (&FlakeClosure, &str),
         client: &Client,
         directories: (&Path, &Path),
         proxy: &PublicGoProxy,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<RecordedPlan, BuildError> {
-        self.plan_recorded_with_policy(closure, client, directories, Some(proxy), fetch)
+        RecordedPlan::prepare(
+            self,
+            closure,
+            Target::Package(output.to_owned()),
+            client,
+            directories,
+            Some(proxy),
+            fetch,
+        )
+    }
+}
+
+impl RecordedPlan {
+    /// Record the exact named output requested by a generated import.
+    /// Authenticate the snapshot and producer as for [LocalFlake::plan].
+    /// Planning installs signed cache hits but never starts a builder.
+    /// A fully cached directory can also be recorded without relocation.
+    pub fn for_directory<R: Read>(
+        root: &LocalFlake,
+        producer: &FlakeClosure,
+        client: &Client,
+        store: &Path,
+        builds: &Path,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        Self::prepare(
+            root,
+            producer,
+            Target::directory(producer)?,
+            client,
+            (store, builds),
+            None,
+            fetch,
+        )
     }
 
-    fn plan_recorded_with_policy<R: Read>(
-        &self,
+    fn prepare<R: Read>(
+        root: &LocalFlake,
         closure: &FlakeClosure,
+        target: Target,
         client: &Client,
         directories: (&Path, &Path),
         proxy: Option<&PublicGoProxy>,
         fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<RecordedPlan, BuildError> {
+    ) -> Result<Self, BuildError> {
+        let output = target.output();
         let mut transport = Transport::new(fetch);
         let mut remaining = LIMIT;
         let fetch = |key: &str| {
@@ -115,24 +184,27 @@ impl LocalFlake {
             body
         };
         let plan = match proxy {
-            Some(proxy) => self.plan_with_public_go_proxy(
+            Some(proxy) => root.plan_with_public_go_proxy(
                 closure,
-                Some("out"),
+                Some(output),
                 client,
                 directories,
                 proxy,
                 fetch,
             )?,
-            None => self.plan(
+            None => root.plan(
                 closure,
-                Some("out"),
+                Some(output),
                 client,
                 directories.0,
                 directories.1,
                 fetch,
             )?,
         };
-        if plan.builds().is_empty() && plan.fetches().is_empty() {
+        if matches!(target, Target::Package(_))
+            && plan.builds().is_empty()
+            && plan.fetches().is_empty()
+        {
             return Err(Unsupported(
                 "fully cached packages use substitution receipts".into(),
             ));
@@ -146,9 +218,10 @@ impl LocalFlake {
             narinfos.insert(key, text);
         }
         let inputs = Inputs {
-            snapshot: self.nar_hash().to_owned(),
+            snapshot: root.nar_hash().to_owned(),
             attribute: closure.attribute.clone(),
             drv: closure.drv_path.clone(),
+            target,
             store_path: plan.store_path().to_owned(),
             narinfos,
         };
@@ -198,9 +271,7 @@ impl LocalFlake {
             inputs: preview.inputs,
         })
     }
-}
 
-impl RecordedPlan {
     /// Inspect every builder and input before explicitly authorizing this plan.
     pub fn plan(&self) -> &ClosurePlan {
         &self.plan
@@ -215,16 +286,17 @@ impl RecordedPlan {
         output: &Path,
         prefix: &Path,
     ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
+        self.require_no_downloads()?;
+        self.execute_trusted_with_downloads(no_upstream, output, prefix)
+    }
+
+    fn require_no_downloads(&self) -> Result<(), BuildError> {
         if !self.plan.fetches().is_empty() {
             return Err(Unsupported(
                 "local plan requires explicit fixed-output downloads".into(),
             ));
         }
-        self.execute_trusted_with_downloads(
-            |_| Err::<io::Empty, _>(io::Error::other("unexpected download")),
-            output,
-            prefix,
-        )
+        Ok(())
     }
 
     /// As [Self::execute_trusted], also authorizing the plan's native
@@ -236,21 +308,62 @@ impl RecordedPlan {
         output: &Path,
         prefix: &Path,
     ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
+        if !matches!(self.inputs.target, Target::Package(_)) {
+            return Err(Invalid("expected a package plan".into()));
+        }
         let mut cache = BuildCache::recording();
         let report = self
             .plan
             .execute_trusted(&mut cache, upstream, output, prefix)?;
-        let receipt = LocalBuildReceipt(Record {
+        let receipt = self.receipt(cache, report.fetched.clone());
+        Ok((report, receipt))
+    }
+
+    /// Capture a trusted producer's original directory as in
+    /// [ClosurePlan::execute_directory_trusted]. Authorize all builders in
+    /// [Self::plan] first. Refuses downloads before any builder starts.
+    pub fn execute_directory_trusted(
+        self,
+    ) -> Result<(DirectorySnapshot, LocalBuildReceipt), BuildError> {
+        self.require_no_downloads()?;
+        self.execute_directory_trusted_with_downloads(no_upstream)
+    }
+
+    /// Also authorize the native downloads in [Self::plan]. Apply the
+    /// transport policy of [Self::execute_trusted_with_downloads].
+    pub fn execute_directory_trusted_with_downloads<R: Read>(
+        self,
+        upstream: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<(DirectorySnapshot, LocalBuildReceipt), BuildError> {
+        if !matches!(self.inputs.target, Target::Directory(_)) {
+            return Err(Invalid("expected a directory plan".into()));
+        }
+        let mut cache = BuildCache::recording();
+        let result = self.plan.realize(&mut cache, upstream)?;
+        let snapshot = self.plan.capture_directory(&result.closure)?;
+        Ok((snapshot, self.receipt(cache, result.fetched)))
+    }
+
+    fn receipt(self, cache: BuildCache, fetched: Vec<FetchedOutput>) -> LocalBuildReceipt {
+        LocalBuildReceipt(Record {
             version: VERSION,
             inputs: self.inputs,
             built: cache.recording.expect("recorded execution"),
-            fetched: report.fetched.clone(),
-        });
-        Ok((report, receipt))
+            fetched,
+        })
     }
 }
 
+fn no_upstream(_: &str) -> io::Result<io::Empty> {
+    Err(io::Error::other("unexpected download"))
+}
+
 impl LocalBuildReceipt {
+    /// Original, logical store path of the exact selected output.
+    pub fn store_path(&self) -> &str {
+        &self.0.inputs.store_path
+    }
+
     /// Atomically publish a new, private receipt of at most 16 MiB without
     /// replacing any existing file. Supply a canonical, caller-controlled
     /// parent outside the project, build directories and store. Persist the
@@ -291,22 +404,22 @@ impl LocalBuildReceipt {
         Ok(Self(serde_json::from_slice(&bytes)?))
     }
 
-    /// Re-plan offline with the independently authenticated snapshot, closure
-    /// and trusted signing keys. Recheck every recipe and original output
-    /// before relocating into a fresh `(output, prefix)` as in
+    /// Re-plan offline with the independently authenticated snapshot,
+    /// selected `(closure, output_name)` and trusted signing keys. Recheck every
+    /// recipe and original output before relocating into a fresh `(output, prefix)` as in
     /// [ClosurePlan::execute_trusted]. Keep the same private store and builds
     /// exclusively held, immutable and protected from GC. No builder or
     /// download is available, including on any verification failure.
     pub fn replay(
         &self,
         root: &LocalFlake,
-        closure: &FlakeClosure,
+        package: (&FlakeClosure, &str),
         client: &Client,
         store: &Path,
         builds: &Path,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
-        self.replay_with_policy(root, closure, client, (store, builds), None, destination)
+        self.replay_with_policy(root, package, client, (store, builds), None, destination)
     }
 
     /// Like [Self::replay], with current host approvals for the Go recipes
@@ -316,7 +429,7 @@ impl LocalBuildReceipt {
     pub fn replay_with_public_go_proxy(
         &self,
         root: &LocalFlake,
-        closure: &FlakeClosure,
+        package: (&FlakeClosure, &str),
         client: &Client,
         directories: (&Path, &Path),
         proxy: &PublicGoProxy,
@@ -328,7 +441,7 @@ impl LocalBuildReceipt {
         let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
         self.replay_with_policy(
             root,
-            closure,
+            package,
             client,
             directories,
             Some(&selected),
@@ -339,55 +452,108 @@ impl LocalBuildReceipt {
     fn replay_with_policy(
         &self,
         root: &LocalFlake,
-        closure: &FlakeClosure,
+        package: (&FlakeClosure, &str),
         client: &Client,
         directories: (&Path, &Path),
         proxy: Option<&PublicGoProxy>,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
+        let (plan, result) = self.restore(
+            root,
+            package.0,
+            Target::Package(package.1.to_owned()),
+            client,
+            directories,
+            proxy,
+        )?;
+        plan.relocate(
+            &result.closure,
+            result.cached,
+            result.fetched,
+            result.built,
+            destination.0,
+            destination.1,
+        )
+    }
+
+    /// Recheck the exact producer output against the independently trusted
+    /// snapshot, graph and cache keys. As in [Self::replay], retain the raw
+    /// private trees exclusively. No builder, download or relocation runs.
+    pub fn replay_directory(
+        &self,
+        root: &LocalFlake,
+        producer: &FlakeClosure,
+        client: &Client,
+        store: &Path,
+        builds: &Path,
+    ) -> Result<DirectorySnapshot, BuildError> {
+        let (plan, result) = self.restore(
+            root,
+            producer,
+            Target::directory(producer)?,
+            client,
+            (store, builds),
+            None,
+        )?;
+        plan.capture_directory(&result.closure)
+    }
+
+    fn restore(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        target: Target,
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: Option<&PublicGoProxy>,
+    ) -> Result<(ClosurePlan, Realization), BuildError> {
         let inputs = &self.0.inputs;
-        if root.nar_hash() != inputs.snapshot
+        let output = inputs.target.output();
+        if target != inputs.target
+            || root.nar_hash() != inputs.snapshot
             || closure.attribute != inputs.attribute
             || closure.drv_path != inputs.drv
             || closure
                 .derivations
                 .get(&closure.drv_path)
-                .and_then(|d| d.outputs.get("out"))
+                .and_then(|d| d.outputs.get(output))
                 != Some(&inputs.store_path)
         {
             return Err(Invalid("local receipt selection mismatch".into()));
         }
-        let recorded = root.plan_recorded_with_policy(
-            closure,
-            client,
-            directories,
-            proxy,
-            |key| match inputs.narinfos.get(key) {
-                Some(Some(body)) if key.ends_with(".narinfo") => Ok(body.as_bytes()),
-                Some(None) if key.ends_with(".narinfo") => Err(io::ErrorKind::NotFound.into()),
-                _ => Err(io::Error::other(format!("missing offline input {key}"))),
-            },
-        )?;
+        let recorded =
+            RecordedPlan::prepare(root, closure, target, client, directories, proxy, |key| {
+                match inputs.narinfos.get(key) {
+                    Some(Some(body)) if key.ends_with(".narinfo") => Ok(body.as_bytes()),
+                    Some(None) if key.ends_with(".narinfo") => Err(io::ErrorKind::NotFound.into()),
+                    _ => Err(io::Error::other(format!("missing offline input {key}"))),
+                }
+            })?;
         if &recorded.inputs != inputs {
             return Err(Invalid("changed local receipt inputs".into()));
         }
         let plan = recorded.plan;
-        let graph = plan
-            .graph
-            .as_ref()
-            .ok_or_else(|| Invalid("missing local graph".into()))?;
-        let (mut root, built) = graph.replay(&self.0.built, &self.0.fetched)?;
-        let root = root
-            .remove("out")
-            .ok_or_else(|| Invalid("missing local root output".into()))?;
-        plan.relocate(
-            &root.runtime_closure,
-            plan.cached.clone(),
-            self.0.fetched.clone(),
+        let (objects, built) = if let Some(graph) = &plan.graph {
+            let (mut outputs, built) = graph.replay(&self.0.built, &self.0.fetched)?;
+            let root = outputs
+                .remove(output)
+                .ok_or_else(|| Invalid("missing local root output".into()))?;
+            (root.runtime_closure, built)
+        } else {
+            if !self.0.built.is_empty() || !self.0.fetched.is_empty() {
+                return Err(Invalid(
+                    "unexpected local outputs for cached directory".into(),
+                ));
+            }
+            (plan.runtime_closure()?, Vec::new())
+        };
+        let result = Realization {
+            closure: objects,
+            cached: plan.cached.clone(),
+            fetched: self.0.fetched.clone(),
             built,
-            destination.0,
-            destination.1,
-        )
+        };
+        Ok((plan, result))
     }
 }
 
@@ -453,6 +619,7 @@ mod tests {
                 snapshot,
                 attribute: String::new(),
                 drv: String::new(),
+                target: Target::Package("out".into()),
                 store_path: String::new(),
                 narinfos: BTreeMap::new(),
             },

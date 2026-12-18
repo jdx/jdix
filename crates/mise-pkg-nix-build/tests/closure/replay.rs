@@ -60,14 +60,22 @@ fn only_definite_misses_can_be_recorded() {
     let mut cache = cache(&closure, b"not executed".to_vec());
     let dirs = Dirs::new();
     let client = cache.client();
-    let result = root.plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |_| {
-        Err::<io::Empty, _>(io::ErrorKind::TimedOut.into())
-    });
+    let result = root.plan_recorded(
+        (&closure, "out"),
+        &client,
+        &dirs.store,
+        &dirs.builds,
+        |_| Err::<io::Empty, _>(io::ErrorKind::TimedOut.into()),
+    );
     assert!(matches!(result, Err(BuildError::Fetch { .. })));
     let record = |c: &FakeCache| {
-        root.plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |key| {
-            c.fetch(key)
-        })
+        root.plan_recorded(
+            (&closure, "out"),
+            &client,
+            &dirs.store,
+            &dirs.builds,
+            |key| c.fetch(key),
+        )
     };
     assert_eq!(record(&cache).unwrap().plan().builds().len(), 2);
     let mut inconsistent = closure.clone();
@@ -77,9 +85,13 @@ fn only_definite_misses_can_be_recorded() {
         .unwrap()
         .outputs
         .insert("out".into(), super::OUT.into());
-    let changed = root.plan_recorded(&inconsistent, &client, &dirs.store, &dirs.builds, |key| {
-        cache.fetch(key)
-    });
+    let changed = root.plan_recorded(
+        (&inconsistent, "out"),
+        &client,
+        &dirs.store,
+        &dirs.builds,
+        |key| cache.fetch(key),
+    );
     assert!(matches!(changed, Err(BuildError::Invalid(reason)) if reason.contains("inconsistent")));
     cache.add(&closure.outputs()["out"], Node::File(vec![], false), &[]);
     assert!(matches!(record(&cache), Err(BuildError::Unsupported(_))));
@@ -95,7 +107,7 @@ fn planning_reserves_space_for_the_complete_encoded_receipt() {
     // inputs, JSON escaping and local records must fit alongside it.
     closure.attribute = "x".repeat(16 * 1024 * 1024 - 4096) + &"\n".repeat(1800);
     let result = root.plan_recorded(
-        &closure,
+        (&closure, "out"),
         &cache.client(),
         &dirs.store,
         &dirs.builds,
@@ -123,7 +135,7 @@ fn fresh_process() {
         let replay = |source: &LocalFlake, graph: &FlakeClosure, client: &super::Client| {
             receipt.replay(
                 source,
-                graph,
+                (graph, "out"),
                 client,
                 &dir.join("store"),
                 &dir.join("builds"),
@@ -176,9 +188,13 @@ fn fresh_process() {
     let dir = dirs.store.parent().unwrap();
     let client = cache.client();
     let planned = root
-        .plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |key| {
-            cache.fetch(key)
-        })
+        .plan_recorded(
+            (&closure, "out"),
+            &client,
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
         .unwrap();
     assert_eq!(planned.plan().builds().len(), 2);
     let (first, receipt) = planned.execute_trusted(&dirs.prefix, &dirs.prefix).unwrap();
@@ -198,7 +214,7 @@ fn fresh_process() {
     let replay = || {
         receipt.replay(
             &root,
-            &closure,
+            (&closure, "out"),
             &client,
             &dirs.store,
             &dirs.builds,
@@ -238,9 +254,13 @@ fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
     let client = cache.client();
     let dirs = Dirs::new();
     let plan = || {
-        root.plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |key| {
-            cache.fetch(key)
-        })
+        root.plan_recorded(
+            (&closure, "out"),
+            &client,
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
         .unwrap()
     };
     let planned = plan();
@@ -274,7 +294,7 @@ fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
     let replay = |r: &LocalBuildReceipt, dst: &Dirs| {
         r.replay(
             &root,
-            &closure,
+            (&closure, "out"),
             &client,
             &dirs.store,
             &dirs.builds,
@@ -292,9 +312,9 @@ fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
     );
     // Supply a matching test pin to reach the checks past authentication.
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["version"], 3);
+    assert_eq!(json["version"], 5);
     let mut downgraded = json.clone();
-    downgraded["version"] = 2.into();
+    downgraded["version"] = 4.into();
     let bytes = serde_json::to_vec(&downgraded).unwrap();
     fs::write(&path, &bytes).unwrap();
     assert!(matches!(
@@ -346,9 +366,13 @@ fn mixed_downloads_replay() {
     let client = cache.client();
     let dirs = Dirs::new();
     let plan = || {
-        root.plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |key| {
-            cache.fetch(key)
-        })
+        root.plan_recorded(
+            (&closure, "out"),
+            &client,
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
         .unwrap()
     };
     let recorded = plan();
@@ -368,7 +392,7 @@ fn mixed_downloads_replay() {
     let again = receipt
         .replay(
             &root,
-            &closure,
+            (&closure, "out"),
             &client,
             &dirs.store,
             &dirs.builds,
@@ -380,4 +404,38 @@ fn mixed_downloads_replay() {
     assert_eq!(report.built, again.built);
     assert_eq!(report.fetched, again.fetched);
     assert_eq!(report.cached, again.cached);
+
+    // The same graph can produce an import. Its download must survive replay
+    // and the embedded path must keep its logical store spelling.
+    let raw = Dirs::new();
+    let plan = mise_pkg_nix_build::RecordedPlan::for_directory(
+        &root,
+        &closure,
+        &client,
+        &raw.store,
+        &raw.builds,
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    let upstream = super::Upstream::new(SRC_URL, SRC_TEXT);
+    let (snapshot, receipt) = plan
+        .execute_directory_trusted_with_downloads(|url| upstream.get(url))
+        .unwrap();
+    assert_eq!(upstream.requested(), [SRC_URL]);
+    let replay = || receipt.replay_directory(&root, &closure, &client, &raw.store, &raw.builds);
+    let restored = replay().unwrap();
+    assert_eq!(restored.nar(), snapshot.nar());
+    assert_eq!(
+        restored.index().unwrap().file("share/src-path").unwrap(),
+        format!("{}\n", src()).as_bytes()
+    );
+    let download = raw
+        .builds
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(base(src())))
+        .find(|path| path.is_file())
+        .unwrap();
+    fs::rename(download, raw.builds.join("removed")).unwrap();
+    assert!(replay().is_err());
 }

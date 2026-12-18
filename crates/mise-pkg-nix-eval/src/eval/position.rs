@@ -2,6 +2,39 @@ use super::{Eval, Head, Id, Thunk};
 use crate::Result;
 use crate::parse::Position;
 
+// Positions are recorded in increasing thunk ID order. Keep one bit per
+// thunk and a starting index per block instead of repeating the ID next
+// to every position. A present entry with no position is an internal field.
+#[derive(Default)]
+pub(super) struct Positions<'a> {
+    blocks: Vec<(usize, u64)>,
+    entries: Vec<Option<&'a Position>>,
+}
+
+impl<'a> Positions<'a> {
+    fn push(&mut self, id: Id, pos: Option<&'a Position>) {
+        let index = id / 64;
+        if index >= self.blocks.len() {
+            self.blocks.resize(index + 1, (self.entries.len(), 0));
+        }
+        let bit = 1u64 << (id % 64);
+        let mask = &mut self.blocks[index].1;
+        debug_assert!(*mask < bit);
+        *mask |= bit;
+        self.entries.push(pos);
+    }
+
+    pub(super) fn get(&self, id: Id) -> Option<Option<&'a Position>> {
+        let &(start, mask) = self.blocks.get(id / 64)?;
+        let bit = 1u64 << (id % 64);
+        if mask & bit == 0 {
+            return None;
+        }
+        let before = (mask & (bit - 1)).count_ones() as usize;
+        Some(self.entries[start + before])
+    }
+}
+
 impl<'a> Eval<'a> {
     // Keep the original field ID, even after forcing its value installs an
     // alias. Set updates and listToAttrs preserve IDs, mapAttrs creates new ones.
@@ -9,7 +42,7 @@ impl<'a> Eval<'a> {
         if let Some(pos) = pos {
             debug_assert!(!pos.file.is_empty());
             self.charge(32)?;
-            self.positions.push((self.heap.len(), Some(pos)));
+            self.positions.push(self.heap.len(), Some(pos));
         }
         Ok(())
     }
@@ -20,7 +53,7 @@ impl<'a> Eval<'a> {
         #[cfg(feature = "verified-sources")]
         if self.archive_mode() {
             self.charge(32)?;
-            self.positions.push((self.heap.len(), None));
+            self.positions.push(self.heap.len(), None);
         }
         Ok(self.push(value))
     }
@@ -45,13 +78,11 @@ impl<'a> Eval<'a> {
         let Some(id) = self.lookup(&fields, &name)? else {
             return Ok(Head::Null);
         };
-        self.charge(2 + (self.positions.len() + 1).ilog2() as usize)?;
-        let Ok(index) = self.positions.binary_search_by_key(&id, |(id, _)| *id) else {
+        self.charge(2 + (self.positions.entries.len() + 1).ilog2() as usize)?;
+        let Some(pos) = self.positions.get(id) else {
             return Ok(Head::Null);
         };
-        let pos = self.positions[index]
-            .1
-            .ok_or(Error::Unsupported("internal derivation position"))?;
+        let pos = pos.ok_or(Error::Unsupported("internal derivation position"))?;
         self.position_value(pos)
     }
 
@@ -61,19 +92,52 @@ impl<'a> Eval<'a> {
         // A logical filename is plain text, without source path authority.
         self.charge(3 * 128 + 2 * pos.file.len())?;
         let file = pos.file.clone();
-        Ok(Head::Set(Rc::new(vec![
-            (
-                "column".into(),
-                self.push(Thunk::Done(Head::Int(pos.column.into()))),
-            ),
-            (
-                "file".into(),
-                self.push(Thunk::Done(Head::String(file.into()))),
-            ),
-            (
-                "line".into(),
-                self.push(Thunk::Done(Head::Int(pos.line.into()))),
-            ),
-        ])))
+        Ok(Head::Set(Rc::new(
+            vec![
+                (
+                    "column".into(),
+                    self.push(Thunk::Done(Head::Int(pos.column.into()))),
+                ),
+                (
+                    "file".into(),
+                    self.push(Thunk::Done(Head::String(file.into()))),
+                ),
+                (
+                    "line".into(),
+                    self.push(Thunk::Done(Head::Int(pos.line.into()))),
+                ),
+            ]
+            .into(),
+        )))
+    }
+}
+
+#[test]
+fn positions_distinguish_missing_internal_and_parsed_fields_across_blocks() {
+    let mut positions = Positions::default();
+    let sources = [1, 2, 3].map(|line| Position {
+        file: "file.nix".into(),
+        line,
+        column: 2,
+    });
+    for (id, pos) in [
+        (0, Some(&sources[0])),
+        (1, None),
+        (63, None),
+        (64, Some(&sources[1])),
+        (127, None),
+        (500, Some(&sources[2])),
+        (501, None),
+    ] {
+        positions.push(id, pos);
+    }
+    for id in 0..600 {
+        match id {
+            0 => assert_eq!(positions.get(id).unwrap().unwrap().line, 1),
+            64 => assert_eq!(positions.get(id).unwrap().unwrap().line, 2),
+            500 => assert_eq!(positions.get(id).unwrap().unwrap().line, 3),
+            1 | 63 | 127 | 501 => assert!(matches!(positions.get(id), Some(None))),
+            _ => assert!(positions.get(id).is_none()),
+        }
     }
 }

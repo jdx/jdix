@@ -284,7 +284,13 @@ fn enforces_source_and_graph_limits_before_matching_inputs() {
 #[test]
 fn github_names_match_exactly_without_changing_the_pin() {
     let graph = resolve(&lock().to_string()).unwrap();
-    for name in ["nixpkgs-unstable", "nixos-unstable", "nixos-26.05"] {
+    for name in [
+        "nixpkgs-unstable",
+        "nixos-unstable",
+        "nixos-26.05",
+        "24.05",
+        "2.6.0",
+    ] {
         let mut named = lock();
         named["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
         let raw = named.to_string();
@@ -297,6 +303,9 @@ fn github_names_match_exactly_without_changing_the_pin() {
             "",
             "/other",
             "/nixOS-unstable",
+            "/24.5",
+            "?ref=24.5",
+            "?rev=24.05",
             "?ref=other",
             "?rev=nixos-unstable",
         ] {
@@ -346,6 +355,11 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
         "deadbeef",
         REV,
         ".hidden",
+        "1234567",
+        ".24",
+        "24.",
+        "24..05",
+        "24.05/branch",
         "-flag",
         "a..b",
         "a.",

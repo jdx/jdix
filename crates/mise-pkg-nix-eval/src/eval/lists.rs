@@ -4,9 +4,18 @@ mod sort;
 use super::{Env, Eval, Head, Id, Thunk};
 use crate::parse::Expr;
 use crate::{Error, Result};
-use std::rc::Rc;
 
 impl<'a> Eval<'a> {
+    // A list is immutable after construction. Share the empty slice and
+    // keep other lists in a single allocation with their reference counts.
+    pub(super) fn list(&self, ids: Vec<Id>) -> Head<'a> {
+        Head::List(if ids.is_empty() {
+            self.empty_list.clone()
+        } else {
+            ids.into()
+        })
+    }
+
     // All concatenation operations preserve the identities of the element thunks.
     // Charge for every copy, including repeated references to the same list.
     fn append_list(&mut self, ids: &mut Vec<Id>, items: &[Id]) -> Result<()> {
@@ -24,7 +33,7 @@ impl<'a> Eval<'a> {
             .ok_or(Error::Type("non-empty list for tail"))?;
         let mut ids = Vec::new();
         self.append_list(&mut ids, rest)?;
-        Ok(Head::List(Rc::new(ids)))
+        Ok(self.list(ids))
     }
 
     pub(super) fn concat(
@@ -40,7 +49,7 @@ impl<'a> Eval<'a> {
             };
             self.append_list(&mut ids, &items)?;
         }
-        Ok(Head::List(Rc::new(ids)))
+        Ok(self.list(ids))
     }
 
     pub(super) fn concat_lists(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
@@ -56,7 +65,7 @@ impl<'a> Eval<'a> {
             };
             self.append_list(&mut ids, &items)?;
         }
-        Ok(Head::List(Rc::new(ids)))
+        Ok(self.list(ids))
     }
 
     pub(super) fn list_function(
@@ -92,7 +101,7 @@ impl<'a> Eval<'a> {
         for index in 0..count {
             items.push(self.push(Thunk::Generated { function, index }));
         }
-        Ok(Head::List(Rc::new(items)))
+        Ok(self.list(items))
     }
 
     pub(super) fn concat_map(&mut self, function: Id, list: Id, depth: usize) -> Result<Head<'a>> {
@@ -109,7 +118,7 @@ impl<'a> Eval<'a> {
             };
             self.append_list(&mut ids, &part)?;
         }
-        Ok(Head::List(Rc::new(ids)))
+        Ok(self.list(ids))
     }
 
     pub(super) fn map(&mut self, function: Id, list: Id, depth: usize) -> Result<Head<'a>> {
@@ -127,7 +136,7 @@ impl<'a> Eval<'a> {
             .iter()
             .map(|&argument| self.push(Thunk::Mapped { function, argument }))
             .collect();
-        Ok(Head::List(Rc::new(mapped)))
+        Ok(self.list(mapped))
     }
 
     pub(super) fn fold_left(
@@ -170,7 +179,7 @@ impl<'a> Eval<'a> {
                 kept.push(id);
             }
         }
-        Ok(Head::List(Rc::new(kept)))
+        Ok(self.list(kept))
     }
 }
 
@@ -195,4 +204,21 @@ fn generated_indices_allocate_once_on_demand_even_after_a_caught_error() {
     };
     assert!(matches!(eval.heap[argument], Thunk::Done(Head::Int(7))));
     assert!(matches!(eval.force(item, 0), Err(Error::AssertionFailed)));
+}
+
+#[test]
+fn empty_lists_share_storage_across_literals_and_builtins() {
+    let (expr, order) = crate::parse::parse("[ [] (builtins.tail [ (throw \"lazy\") ]) ]").unwrap();
+    let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+    let Head::List(items) = eval.evaluate(&expr, &env, 0).unwrap() else {
+        panic!("expected a list");
+    };
+    let Head::List(literal) = eval.force(items[0], 0).unwrap() else {
+        panic!("expected an empty literal");
+    };
+    let Head::List(tail) = eval.force(items[1], 0).unwrap() else {
+        panic!("expected an empty tail");
+    };
+    assert!(literal.is_empty());
+    assert!(std::rc::Rc::ptr_eq(&literal, &tail));
 }

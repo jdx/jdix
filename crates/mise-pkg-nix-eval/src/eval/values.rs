@@ -1,4 +1,4 @@
-use super::{Eval, Fields, Head, MAX_DATA_DEPTH, Thunk};
+use super::{Eval, Head, MAX_DATA_DEPTH, Thunk};
 use crate::{Error, Result, Value};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -19,13 +19,13 @@ impl<'a> Eval<'a> {
         if depth >= MAX_DATA_DEPTH {
             return Err(Error::Limit);
         }
-        let mut fields = Fields::new();
+        let mut fields = Vec::new();
         for (name, value) in input {
             self.charge(128 + name.len())?;
             let head = self.input(value, depth + 1)?;
             fields.push((name.as_str().into(), self.push(Thunk::Done(head))));
         }
-        Ok(Head::Set(Rc::new(fields)))
+        Ok(Head::Set(Rc::new(fields.into())))
     }
 
     fn input(&mut self, value: &'a Value, depth: usize) -> Result<Head<'a>> {
@@ -48,7 +48,7 @@ impl<'a> Eval<'a> {
                     let head = self.input(item, depth + 1)?;
                     ids.push(self.push(Thunk::Done(head)));
                 }
-                Head::List(Rc::new(ids))
+                self.list(ids)
             }
         })
     }

@@ -6,11 +6,11 @@ use mise_pkg_store::source::DirectorySnapshot;
 use std::io::{self, Read};
 use std::path::Path;
 
-struct Realization {
-    closure: Vec<LocalObject>,
-    cached: Vec<CachedOutput>,
-    fetched: Vec<FetchedOutput>,
-    built: Vec<LocalBuild>,
+pub(super) struct Realization {
+    pub(super) closure: Vec<LocalObject>,
+    pub(super) cached: Vec<CachedOutput>,
+    pub(super) fetched: Vec<FetchedOutput>,
+    pub(super) built: Vec<LocalBuild>,
 }
 
 impl ClosurePlan {
@@ -64,8 +64,14 @@ impl ClosurePlan {
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<DirectorySnapshot, BuildError> {
         let result = self.realize(cache, upstream)?;
-        let root = result
-            .closure
+        self.capture_directory(&result.closure)
+    }
+
+    pub(super) fn capture_directory(
+        &self,
+        closure: &[LocalObject],
+    ) -> Result<DirectorySnapshot, BuildError> {
+        let root = closure
             .iter()
             .find(|object| object.store_path == self.store_path)
             .ok_or_else(|| BuildError::Invalid("missing directory output".into()))?;
@@ -85,7 +91,7 @@ impl ClosurePlan {
         Ok(snapshot)
     }
 
-    fn realize<R: Read>(
+    pub(super) fn realize<R: Read>(
         &self,
         cache: &mut BuildCache,
         upstream: impl FnMut(&str) -> io::Result<R>,

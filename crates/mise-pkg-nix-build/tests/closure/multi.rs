@@ -320,18 +320,29 @@ fn replay_rechecks_rebuilt_siblings_but_retains_signed_cache_origins() {
     fs::write(src.path().join("flake.nix"), "{}").unwrap();
     let root = LocalFlake::snapshot(src.path(), |_| true).unwrap();
     let plan = root
-        .plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |key| {
-            cache.fetch(key)
-        })
+        .plan_recorded(
+            (&closure, "doc"),
+            &client,
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
         .unwrap();
     let (first, receipt) = plan.execute_trusted(&dirs.prefix, &dirs.prefix).unwrap();
     let path = dirs.builds.parent().unwrap().join("receipt");
     let pin = receipt.publish(&path).unwrap();
     let saved = LocalBuildReceipt::open(&path, pin).unwrap();
+    assert_eq!(saved.store_path(), APP_DOC);
+    let wrong = Dirs::new();
+    assert!(matches!(
+        saved.replay(&root, (&closure, "out"), &client, &dirs.store, &dirs.builds, (&wrong.prefix, &wrong.prefix)),
+        Err(BuildError::Invalid(reason)) if reason.contains("selection mismatch")
+    ));
+    assert_eq!(wrong.prefix.read_dir().unwrap().count(), 0);
     let replay = |dst: &Dirs| {
         saved.replay(
             &root,
-            &closure,
+            (&closure, "doc"),
             &client,
             &dirs.store,
             &dirs.builds,
@@ -340,6 +351,7 @@ fn replay_rechecks_rebuilt_siblings_but_retains_signed_cache_origins() {
     };
     let dst = Dirs::new();
     let second = replay(&dst).unwrap();
+    assert_eq!(second.relocation.objects[0].source.store_path, APP_DOC);
     assert_eq!(second.origins[LIB], Origin::Cache);
     assert_eq!(second.origins, first.origins);
     assert_eq!(second.built, first.built);
@@ -371,11 +383,27 @@ fn recording_checks_unrequested_outputs_before_authorizing_a_build() {
     fs::write(src.path().join("flake.nix"), "{}").unwrap();
     let root = mise_pkg_nix_build::LocalFlake::snapshot(src.path(), |_| true).unwrap();
     let plan = |closure: &FlakeClosure| {
-        root.plan_recorded(closure, &cache.client(), &dirs.store, &dirs.builds, |key| {
-            cache.fetch(key)
-        })
+        root.plan_recorded(
+            (closure, "out"),
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
     };
     assert_eq!(plan(&closure).unwrap().plan().builds(), [LIB_DRV, APP_DRV]);
+    let policy = mise_pkg_nix_build::PublicGoProxy::default();
+    let record = |name| {
+        root.plan_recorded_with_public_go_proxy(
+            (&closure, name),
+            &cache.client(),
+            (&dirs.store, &dirs.builds),
+            &policy,
+            |key| cache.fetch(key),
+        )
+    };
+    assert_eq!(record("doc").unwrap().plan().store_path(), APP_DOC);
+    assert!(record("missing").is_err());
     closure
         .derivations
         .get_mut(APP_DRV)
@@ -405,4 +433,93 @@ fn captures_the_requested_build_output_without_relocating_sibling_references() {
         format!("docs for {APP}\n").as_bytes()
     );
     assert!(source.file("share/x.h").is_err());
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn directory_replay_reopens_named_sibling_in_a_fresh_process() {
+    use mise_pkg_nix_build::{LocalBuildReceipt, LocalFlake, RecordedPlan};
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("flake.nix"), "{}").unwrap();
+    let root = LocalFlake::snapshot(src.path(), |_| true).unwrap();
+    let mut producer = multi_closure(&["dev", "out"]);
+    producer.output_name = Some("doc".into());
+    if let Some(pin) = std::env::var_os("MISE_PKG_TEST_DIRECTORY_PIN") {
+        let pin = hex::decode(pin.as_encoded_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let dir = std::env::current_dir().unwrap();
+        let saved = LocalBuildReceipt::open(&dir.join("receipt"), pin).unwrap();
+        assert_eq!(saved.store_path(), APP_DOC);
+        let client = FakeCache::new().client();
+        let replay = |closure| {
+            saved.replay_directory(
+                &root,
+                closure,
+                &client,
+                &dir.join("store"),
+                &dir.join("builds"),
+            )
+        };
+        let mut sibling = producer.clone();
+        sibling.output_name = Some("out".into());
+        assert!(replay(&sibling).is_err());
+        let snapshot = replay(&producer).unwrap();
+        let source = snapshot.index().unwrap();
+        assert_eq!(
+            source.file("README").unwrap(),
+            format!("docs for {APP}\n").as_bytes()
+        );
+        assert!(source.file("share/x.h").is_err());
+        fs::write(dir.join("verified"), snapshot.nar()).unwrap();
+        return;
+    }
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate_multi(&mut cache, &shell, &[BUSYBOX, STDENV, SCRIPT2, LIB]);
+    let dirs = Dirs::new();
+    let client = cache.client();
+    let plan = RecordedPlan::for_directory(
+        &root,
+        &producer,
+        &client,
+        &dirs.store,
+        &dirs.builds,
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert_eq!(plan.plan().output(), "doc");
+    let (snapshot, receipt) = plan.execute_directory_trusted().unwrap();
+    let dir = dirs.store.parent().unwrap();
+    let pin = receipt.publish(&dir.join("receipt")).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "multi::directory_replay_reopens_named_sibling_in_a_fresh_process",
+        ])
+        .env_clear()
+        .env("MISE_PKG_TEST_DIRECTORY_PIN", hex::encode(pin))
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read(dir.join("verified")).unwrap(), snapshot.nar());
+    assert_eq!(dirs.prefix.read_dir().unwrap().count(), 0);
+
+    let path = dirs
+        .builds
+        .read_dir()
+        .unwrap()
+        .map(|d| d.unwrap().path().join(base(APP_DOC)))
+        .find(|p| p.is_dir())
+        .unwrap();
+    fs::rename(&path, dir.join("moved")).unwrap();
+    assert!(
+        receipt
+            .replay_directory(&root, &producer, &client, &dirs.store, &dirs.builds)
+            .is_err()
+    );
+    assert!(!path.exists());
 }

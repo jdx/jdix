@@ -26,3 +26,131 @@ fn directory_snapshot_keeps_logical_paths_and_rechecks_verbatim_bytes() {
         expected.as_bytes()
     );
 }
+
+#[test]
+fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
+    use mise_pkg_nix_build::{LocalBuildReceipt, LocalFlake, RecordedPlan};
+
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("flake.nix"), "{}").unwrap();
+    let root = LocalFlake::snapshot(src.path(), |_| true).unwrap();
+    let producer = super::closure();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"unused", &[BUSYBOX, OUT]);
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let plan = RecordedPlan::for_directory(
+        &root,
+        &producer,
+        &client,
+        &dirs.store,
+        &dirs.builds,
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert!(plan.plan().builds().is_empty() && plan.plan().fetches().is_empty());
+    let (original, receipt) = plan.execute_directory_trusted().unwrap();
+    let path = dirs.builds.parent().unwrap().join("receipt");
+    let pin = receipt.publish(&path).unwrap();
+    assert!(LocalBuildReceipt::open(&path, [0; 32]).is_err());
+    let saved = LocalBuildReceipt::open(&path, pin).unwrap();
+    assert_eq!(saved.store_path(), OUT);
+    assert!(matches!(
+        saved.replay(&root, (&producer, "out"), &client, &dirs.store, &dirs.builds, (&dirs.prefix, &dirs.prefix)),
+        Err(mise_pkg_nix_build::BuildError::Invalid(reason)) if reason.contains("selection mismatch")
+    ));
+    let replay = |root: &LocalFlake,
+                  producer: &mise_pkg_nix_eval::verified::FlakeClosure,
+                  client: &super::Client| {
+        saved.replay_directory(root, producer, client, &dirs.store, &dirs.builds)
+    };
+    let verified = replay(&root, &producer, &client).unwrap();
+    assert_eq!(verified.nar(), original.nar());
+    assert!(replay(&root, &producer, &super::Client::default()).is_err());
+
+    let mut changed = producer.clone();
+    changed.output_name = None;
+    assert!(replay(&root, &changed, &client).is_err());
+    changed.output_name = Some("other".into());
+    changed
+        .derivations
+        .get_mut(&producer.drv_path)
+        .unwrap()
+        .outputs
+        .insert("other".into(), OUT.into());
+    assert!(replay(&root, &changed, &client).is_err());
+    let mut changed = producer.clone();
+    changed
+        .derivations
+        .get_mut(&producer.drv_path)
+        .unwrap()
+        .outputs
+        .insert("out".into(), BUSYBOX.into());
+    assert!(replay(&root, &changed, &client).is_err());
+    fs::write(src.path().join("flake.nix"), "{ changed = true; }").unwrap();
+    let other = LocalFlake::snapshot(src.path(), |_| true).unwrap();
+    assert!(replay(&other, &producer, &client).is_err());
+
+    let file = dirs.store.join(base(OUT)).join("bin/hello");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&file, b"changed").unwrap();
+    assert!(replay(&root, &producer, &client).is_err());
+    assert_eq!(
+        verified.index().unwrap().file("bin/hello").unwrap(),
+        format!("#!{BUSYBOX}/bin/sh\necho cached\n").as_bytes()
+    );
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+    assert_eq!(dirs.prefix.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn directory_recording_requires_explicit_download_and_refuses_file_outputs() {
+    use mise_pkg_nix_build::{BuildError, LocalFlake, RecordedPlan};
+
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("flake.nix"), "{}").unwrap();
+    let root = LocalFlake::snapshot(src.path(), |_| true).unwrap();
+    let mut producer = super::closure();
+    producer.drv_path = super::SRC_DRV.into();
+    let cache = FakeCache::new();
+    let dirs = Dirs::new();
+    let plan = || {
+        RecordedPlan::for_directory(
+            &root,
+            &producer,
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        plan().execute_directory_trusted(),
+        Err(BuildError::Unsupported(_))
+    ));
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+    assert!(matches!(
+        plan().execute_trusted_with_downloads(super::no_upstream, &dirs.prefix, &dirs.prefix),
+        Err(BuildError::Invalid(reason)) if reason.contains("expected a package plan")
+    ));
+    let package = root
+        .plan_recorded(
+            (&producer, "out"),
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert!(matches!(
+        package.execute_directory_trusted_with_downloads(super::no_upstream),
+        Err(BuildError::Invalid(reason)) if reason.contains("expected a directory plan")
+    ));
+    let file = plan().execute_directory_trusted_with_downloads(|url| {
+        assert_eq!(url, super::SRC_URL);
+        Ok(super::SRC_TEXT)
+    });
+    assert!(matches!(file, Err(BuildError::Invalid(reason)) if reason.contains("cannot capture")));
+    assert_eq!(dirs.prefix.read_dir().unwrap().count(), 0);
+}

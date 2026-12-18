@@ -95,16 +95,19 @@ impl<'a> Eval<'a> {
         // Pay for scanning the input, copying both parts and their thunks.
         self.charge(2 * text.len() + 2 * 128)?;
         let (name, version) = split_drv_name(&text);
-        Ok(Head::Set(Rc::new(vec![
-            (
-                "name".into(),
-                self.push(Thunk::Done(Head::String(name.into()))),
-            ),
-            (
-                "version".into(),
-                self.push(Thunk::Done(Head::String(version.into()))),
-            ),
-        ])))
+        Ok(Head::Set(Rc::new(
+            vec![
+                (
+                    "name".into(),
+                    self.push(Thunk::Done(Head::String(name.into()))),
+                ),
+                (
+                    "version".into(),
+                    self.push(Thunk::Done(Head::String(version.into()))),
+                ),
+            ]
+            .into(),
+        )))
     }
 
     pub(super) fn split_version(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
@@ -117,6 +120,6 @@ impl<'a> Eval<'a> {
             self.charge(128 + item.len())?;
             ids.push(self.push(Thunk::Done(Head::String(item.into()))));
         }
-        Ok(Head::List(Rc::new(ids)))
+        Ok(self.list(ids))
     }
 }

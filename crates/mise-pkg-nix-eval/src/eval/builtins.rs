@@ -480,10 +480,9 @@ impl<'a> Eval<'a> {
                     None => (false, self.push(super::Thunk::Done(Head::Bool(false)))),
                 };
                 let success = self.push(super::Thunk::Done(Head::Bool(success)));
-                Ok(Head::Set(std::rc::Rc::new(vec![
-                    ("success".into(), success),
-                    ("value".into(), value),
-                ])))
+                Ok(Head::Set(std::rc::Rc::new(
+                    vec![("success".into(), success), ("value".into(), value)].into(),
+                )))
             }
             Primitive::Throw => match self.force(arg, depth)?.without_context() {
                 Head::String(message) => Err(Error::Throw(message.to_string())),

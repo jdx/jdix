@@ -143,7 +143,7 @@ impl<'a> Eval<'a> {
         let source = self
             .lookup(&globals, "builtins")?
             .ok_or_else(|| Error::Missing("builtins".into()))?;
-        let mut fields = Fields::with_capacity(PURE_NAMES.len());
+        let mut fields = Vec::with_capacity(PURE_NAMES.len());
         for &name in PURE_NAMES {
             self.charge(192 + name.len())?;
             let id = if let Some(id) = self.lookup(&globals, name)? {
@@ -155,7 +155,7 @@ impl<'a> Eval<'a> {
             };
             fields.push((FieldName::from(name), id));
         }
-        let fields = Rc::new(fields);
+        let fields = Rc::new(Fields::Flat(fields));
         self.builtin_fields = Some(fields.clone());
         Ok(fields)
     }

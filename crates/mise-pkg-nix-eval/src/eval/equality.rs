@@ -41,7 +41,7 @@ impl<'a> Eval<'a> {
     // been forced and inspecting it would do nothing. In particular,
     // recipes may have deferred output checks even when cached.
     fn cached_fields_equal(&mut self, fields: &Fields<'a>) -> Result<bool> {
-        for (_, id) in fields {
+        for (_, id) in fields.iter() {
             self.charge(32)?;
             let Thunk::Done(value) = &self.heap[self.identity(*id)] else {
                 return Ok(false);
@@ -219,7 +219,7 @@ impl<'a> Eval<'a> {
         fields: &'s Fields<'a>,
     ) -> Result<Vec<(&'s str, Id)>> {
         let mut sorted = Vec::new();
-        for (name, id) in fields {
+        for (name, id) in fields.iter() {
             self.charge(64 + name.len())?;
             sorted.push((name.as_ref(), *id));
         }
@@ -262,7 +262,7 @@ fn shared_fields_still_charge_each_check_and_inspect_recipes() {
     let (mut eval, _) = Eval::new(&Expr::Int(0), &order, true, None).unwrap();
     let value = eval.push(Thunk::Done(Head::Int(42)));
     let alias = eval.push(Thunk::Alias(value));
-    let mut fields = vec![("a".into(), value), ("b".into(), alias)];
+    let fields = Fields::Flat(vec![("a".into(), value), ("b".into(), alias)]);
 
     eval.budget = 64;
     assert!(eval.cached_fields_equal(&fields).unwrap());
@@ -270,7 +270,8 @@ fn shared_fields_still_charge_each_check_and_inspect_recipes() {
     eval.budget = 63;
     assert_eq!(eval.cached_fields_equal(&fields), Err(Error::Limit));
 
-    fields[1].1 = eval.push(Thunk::Done(Head::Recipe(value)));
+    let recipe = eval.push(Thunk::Done(Head::Recipe(value)));
+    let fields = Fields::Flat(vec![("a".into(), value), ("b".into(), recipe)]);
     eval.budget = 64;
     assert!(!eval.cached_fields_equal(&fields).unwrap());
 }

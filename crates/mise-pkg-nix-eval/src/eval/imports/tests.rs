@@ -24,7 +24,9 @@ fn paired(app: &Files, dep: &Files) -> Result<Value> {
 
     let app = eval.evaluate(root, &globals, 0)?;
     let outputs = eval.select(app, "outputs", 0)?;
-    let args = eval.push(Thunk::Done(Head::Set(Rc::new(vec![("dep".into(), dep)]))));
+    let args = eval.push(Thunk::Done(Head::Set(Rc::new(
+        vec![("dep".into(), dep)].into(),
+    ))));
     let result = eval.apply(outputs, args, 0)?;
     eval.materialize(result, &mut Vec::new())
 }

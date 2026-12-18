@@ -1,8 +1,8 @@
 //! Retain authenticated object metadata independently of prefix ownership.
 //! The store directory determines membership. A narinfo is never a live root.
 use super::{
-    Registry, StoreLock, identity, invalid, metadata, pending_record, read_private_record, store,
-    sync_directory,
+    Observation, Registry, StoreLock, identity, invalid, metadata, pending_record,
+    read_private_record, store, sync_directory,
 };
 use crate::{Client, Error, Installed, MAX_INFO, Object};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -85,12 +85,17 @@ impl Registry {
     /// empty inventory. Older registry readers reject the new metadata
     /// directory, so only use compatible readers and writers in this store.
     pub fn objects(&self, client: &Client) -> io::Result<Vec<Object>> {
-        let _activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
-        let registry = self.store.join(super::DIRECTORY);
+        self.observation()?.objects(client)
+    }
+}
+
+impl Observation<'_> {
+    pub(super) fn objects(&self, client: &Client) -> io::Result<Vec<Object>> {
+        let registry = self.registry.store.join(super::DIRECTORY);
         store::open_private(&registry)?;
         let directory = registry.join(DIRECTORY);
         let mut objects = Vec::new();
-        for entry in fs::read_dir(&self.store)? {
+        for entry in fs::read_dir(&self.registry.store)? {
             let entry = entry?;
             let name = entry.file_name();
             if name == super::DIRECTORY {
@@ -111,7 +116,9 @@ impl Registry {
         objects.sort_unstable_by(|a, b| a.store_path.cmp(&b.store_path));
         Ok(objects)
     }
+}
 
+impl Registry {
     // Only collect bounded narinfos, never buffer an archive. The installer's
     // normal per-closure limits apply. Persist the exact bytes it authenticated.
     pub(super) fn install_recorded<R: Read>(

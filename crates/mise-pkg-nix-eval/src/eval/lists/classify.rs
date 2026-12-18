@@ -6,12 +6,7 @@ use std::rc::Rc;
 impl<'a> Eval<'a> {
     // All four builtins check the callback before looking at the list,
     // including for empty lists. Only application demands a __functor hook.
-    fn classifier(
-        &mut self,
-        function: Id,
-        list: Id,
-        depth: usize,
-    ) -> Result<(Head<'a>, Rc<Vec<Id>>)> {
+    fn classifier(&mut self, function: Id, list: Id, depth: usize) -> Result<(Head<'a>, Rc<[Id]>)> {
         let func = self.list_function(function, depth, "function argument to list operation")?;
         let Head::List(items) = self.force(list, depth)? else {
             return Err(Error::Type("list argument to list operation"));
@@ -63,12 +58,11 @@ impl<'a> Eval<'a> {
             }
         }
         self.charge(2 * 128)?;
-        let right = self.push(Thunk::Done(Head::List(Rc::new(right))));
-        let wrong = self.push(Thunk::Done(Head::List(Rc::new(wrong))));
-        Ok(Head::Set(Rc::new(vec![
-            ("right".into(), right),
-            ("wrong".into(), wrong),
-        ])))
+        let right = self.push(Thunk::Done(self.list(right)));
+        let wrong = self.push(Thunk::Done(self.list(wrong)));
+        Ok(Head::Set(Rc::new(
+            vec![("right".into(), right), ("wrong".into(), wrong)].into(),
+        )))
     }
 
     pub(in crate::eval) fn group_by(
@@ -90,9 +84,9 @@ impl<'a> Eval<'a> {
         let mut fields = Vec::new();
         for (name, values) in groups {
             self.charge(128 + name.len())?;
-            let list = self.push(Thunk::Done(Head::List(Rc::new(values))));
+            let list = self.push(Thunk::Done(self.list(values)));
             fields.push((name.to_string().into(), list));
         }
-        Ok(Head::Set(Rc::new(fields)))
+        Ok(Head::Set(Rc::new(fields.into())))
     }
 }

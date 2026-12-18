@@ -51,7 +51,7 @@ pub(crate) fn graph_package<'a>(
             continue;
         }
         let entry = eval.module(tree, ROOT)?;
-        let mut inputs = Fields::new();
+        let mut inputs = Vec::new();
         for (key, target) in &node.inputs {
             eval.charge(128 + key.len())?;
             inputs.push((key.as_str().into(), ids[target]));
@@ -59,7 +59,7 @@ pub(crate) fn graph_package<'a>(
         eval.heap[ids[label]] = Thunk::Flake(Rc::new(Call {
             entry,
             nar_hash,
-            inputs: Rc::new(inputs),
+            inputs: Rc::new(Fields::Flat(inputs)),
         }));
     }
     let root = eval.force(ids[&graph.root], 0)?;
@@ -82,10 +82,10 @@ impl<'a> Eval<'a> {
         self.charge(256 + 128 * call.inputs.len())?;
         let root = self.force(call.entry, depth + 1)?;
         let outputs = self.select(root, "outputs", depth + 1)?;
-        let mut args = call.inputs.to_vec();
+        let mut args = call.inputs.iter().cloned().collect::<Vec<_>>();
         let at = args.partition_point(|(key, _)| key.as_ref() < "self");
         args.insert(at, ("self".into(), this));
-        let arg = self.push(Thunk::Done(Head::Set(Rc::new(args))));
+        let arg = self.push(Thunk::Done(Head::Set(Rc::new(args.into()))));
         let Head::Set(fields) = self.apply(outputs, arg, depth + 1)? else {
             return Err(Error::Type("flake outputs attribute set"));
         };

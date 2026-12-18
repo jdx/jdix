@@ -25,7 +25,7 @@ mise-pkg-relocate = { version = "=0.0.2", path = "../mise-pkg-relocate" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 command-fds = "0.3"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "param", "process"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 agent-bridle-fdguard = "=0.8.0-rc.8"

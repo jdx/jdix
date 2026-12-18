@@ -143,6 +143,27 @@ python3 -B -m catalog.discovery.daily_scan "$release" "$workspace" "$output" "$c
   --trusted x86_64-linux "$receipts" "$receipt_digest"
 ```
 
+For scheduled runs, use `current` in place of `"$release"`. On the first run
+for a shard (or the full sweep) and approval digest, the scan resolves the
+nixpkgs-unstable redirect and full revision over HTTPS. It compares that
+revision with the verified capture before saving the release, evaluation,
+commit tree, input ledger digest and capture generation. The sweep starts
+when that pin is saved, before the first batch. Earlier failures can trigger
+another channel lookup. Once pinned, interrupted sweeps resume even if the
+channel has moved. The next invocation after completion checks the channel
+again. An unchanged release reuses its completed checkpoint.
+
+Use `current` with a durable private workspace mounted across runs. Serialize
+jobs sharing it. A missing or changed pinned capture stops the scan. Restore
+the original workspace or use a fresh one to start over.
+
+If runners have only snapshots, persist an immutable release name in trusted
+storage **before** starting collection. Pass that name explicitly to every
+run until completion. A runner lost before its first snapshot would otherwise
+lose the new `current` pin. Restore the entire workspace from trusted storage
+and save it after each run, including failures. Preserve dotfiles and directory
+permissions.
+
 Keep the private workspace between invocations and choose a new output
 directory for each run. The scan verifies the checkout's reviewed rows,
 collects one bounded page and checkpoints progress for the release,

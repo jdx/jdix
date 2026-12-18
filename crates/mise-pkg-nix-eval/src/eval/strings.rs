@@ -282,7 +282,7 @@ impl<'a> Eval<'a> {
                     }
                 }
                 output.text.push_str(&copied);
-                let deps = output.context.entry(copied.into()).or_default();
+                let deps = output.context.dependencies(copied.into());
                 deps.path = true;
                 if literal.target_len() == 0 {
                     deps.archive_copy = Some(super::context::ArchiveCopy::Root(tree));
