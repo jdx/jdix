@@ -13,6 +13,13 @@ use std::io::{self, Read};
 use std::path::Path;
 
 mod persistence;
+mod shallow;
+
+#[derive(Clone, Copy)]
+enum Extra<'a> {
+    Go(&'a PublicGoProxy),
+    Git(&'a crate::ShallowGitSources<'a>),
+}
 
 // Bound the complete wire format, including JSON escaping and local records.
 const LIMIT: usize = 16 * 1024 * 1024;
@@ -24,6 +31,8 @@ pub use go_vendor::GoVendorPackage;
 #[serde(deny_unknown_fields)]
 struct Inputs {
     snapshot: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<[u8; 32]>,
     attribute: String,
     drv: String,
     target: Target,
@@ -131,7 +140,7 @@ impl LocalFlake {
             Target::Package(output.to_owned()),
             client,
             directories,
-            Some(proxy),
+            Some(Extra::Go(proxy)),
             fetch,
         )
     }
@@ -167,7 +176,7 @@ impl RecordedPlan {
         target: Target,
         client: &Client,
         directories: (&Path, &Path),
-        proxy: Option<&PublicGoProxy>,
+        extra: Option<Extra<'_>>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
         let output = target.output();
@@ -185,8 +194,26 @@ impl RecordedPlan {
                 .ok_or_else(|| io::Error::other("local receipt too large"))?;
             body
         };
-        let plan = match proxy {
-            Some(proxy) => root.plan_with_public_go_proxy(
+        let mut git = None;
+        let plan = match extra {
+            Some(Extra::Git(trees)) => {
+                git = Some(trees.verify_selection(
+                    root,
+                    closure,
+                    matches!(target, Target::Source(_)),
+                )?);
+                let sources = trees.plan_sources(root, closure)?;
+                ClosurePlan::with_sources(
+                    closure,
+                    Some(output),
+                    client,
+                    directories.0,
+                    directories.1,
+                    &sources,
+                    fetch,
+                )?
+            }
+            Some(Extra::Go(proxy)) => root.plan_with_public_go_proxy(
                 closure,
                 Some(output),
                 client,
@@ -224,6 +251,7 @@ impl RecordedPlan {
         }
         let inputs = Inputs {
             snapshot: root.nar_hash().to_owned(),
+            git,
             attribute: closure.attribute.clone(),
             drv: closure.drv_path.clone(),
             target,
@@ -410,7 +438,7 @@ impl LocalBuildReceipt {
             package,
             client,
             directories,
-            Some(&selected),
+            Some(Extra::Go(&selected)),
             destination,
         )
     }
@@ -421,7 +449,7 @@ impl LocalBuildReceipt {
         package: (&FlakeClosure, &str),
         client: &Client,
         directories: (&Path, &Path),
-        proxy: Option<&PublicGoProxy>,
+        extra: Option<Extra<'_>>,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
         let (plan, result) = self.restore(
@@ -430,7 +458,7 @@ impl LocalBuildReceipt {
             Target::Package(package.1.to_owned()),
             client,
             directories,
-            proxy,
+            extra,
         )?;
         plan.relocate(
             &result.closure,
@@ -471,11 +499,16 @@ impl LocalBuildReceipt {
         target: Target,
         client: &Client,
         directories: (&Path, &Path),
-        proxy: Option<&PublicGoProxy>,
+        extra: Option<Extra<'_>>,
     ) -> Result<(ClosurePlan, Realization), BuildError> {
         let inputs = &self.0.inputs;
         let output = inputs.target.output();
-        if target != inputs.target
+        let git = match extra {
+            Some(Extra::Git(trees)) => trees.binding,
+            _ => None,
+        };
+        if git != inputs.git
+            || target != inputs.target
             || root.nar_hash() != inputs.snapshot
             || closure.attribute != inputs.attribute
             || closure.drv_path != inputs.drv
@@ -488,7 +521,7 @@ impl LocalBuildReceipt {
             return Err(Invalid("local receipt selection mismatch".into()));
         }
         let recorded =
-            RecordedPlan::prepare(root, closure, target, client, directories, proxy, |key| {
+            RecordedPlan::prepare(root, closure, target, client, directories, extra, |key| {
                 match inputs.narinfos.get(key) {
                     Some(Some(body)) if key.ends_with(".narinfo") => Ok(body.as_bytes()),
                     Some(None) if key.ends_with(".narinfo") => Err(io::ErrorKind::NotFound.into()),

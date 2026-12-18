@@ -173,3 +173,47 @@ fn zip_checksum_work_uses_the_expansion_budget() {
     );
     assert_eq!(expanded, 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reviewed_sum_checks_the_snapshot_before_parsing() {
+    use crate::LocalFlake;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::write(root.join("flake.nix"), "{}").unwrap();
+    let snapshot = || LocalFlake::snapshot(root, |_| true).unwrap();
+    let file = root.join("go.sum");
+    let text = format!("{SUM}{METADATA_SUM}{SUM}");
+    let pin = Sha256::digest(text.as_bytes()).into();
+    assert!(snapshot().reviewed_go_modules(pin).is_err());
+    fs::write(root.join("other"), &text).unwrap();
+    symlink("other", &file).unwrap();
+    assert!(snapshot().reviewed_go_modules(pin).is_err());
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, &text).unwrap();
+    let approved = snapshot();
+    fs::write(&file, text.replace('\n', "\r\n")).unwrap();
+    assert!(snapshot().reviewed_go_modules(pin).is_err());
+    assert_eq!(
+        approved.reviewed_go_modules(pin).unwrap(),
+        [
+            "example.org/metadata@v1.0.0",
+            "github.com/Example/Lib@v1.2.3"
+        ]
+    );
+    for invalid in [b"private.invalid/secret bad token".as_slice(), b"\xff"] {
+        fs::write(&file, invalid).unwrap();
+        let current = snapshot();
+        let error = current.reviewed_go_modules(pin).unwrap_err().to_string();
+        assert!(error.contains("does not match"));
+        let error = current
+            .reviewed_go_modules(Sha256::digest(invalid).into())
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private"));
+        assert!(!error.contains("secret"));
+    }
+}

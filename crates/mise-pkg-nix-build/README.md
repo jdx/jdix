@@ -434,9 +434,29 @@ Replay verifies the receipt against the independent SHA-256 before parsing. It c
 
 Local build receipts use **version 7**. They distinguish package, generated source and Go vendor targets and include a `fetched` list, empty for builds without downloads. `LocalBuildReceipt::open` rejects other versions before decoding the target.
 
+### Build with approved shallow Git inputs on Linux
+
+When a flake needs Git trees, retain the result of `resolve_with_sources_trusted` through planning. A package build requires exactly the pins demanded by the selected expression. A Git pin grants read access to that tree. Review the builders and inputs separately before allowing execution.
+
+```rust,ignore
+let trees = resolution.sources()?;
+let package = (&resolution.resolved.closure, "out");
+let dirs = (&store, &builds);
+let recorded = trees.plan_recorded(&root, package, &client, dirs, cache_get)?;
+// Review recorded.plan() and authorize any required builders.
+let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
+let pin = receipt.publish(&receipt_path)?;
+```
+
+Include `trees.selection_key()?` in the host lookup key so distinct Git approvals can coexist even when they produce the same output path. Keep the independent pin in private host state. To replay offline, resolve the selection again with the current approvals, cached packs and all network transport disabled. Pass the authenticated receipt to `trees.replay` on the new resolution. A changed root, graph or demanded pin fails verification. Never fall back to an ordinary plan after a Git policy error.
+
+A generated input can be needed before evaluation has requested all the Git trees. In the approved producer callback, use `trees.plan_source` and `trees.replay_source` for the trees demanded so far. If `trees.is_empty()`, use the ordinary generated input methods below. The final package still requires the full set of demanded pins.
+
 ### Record a package with a pinned Go vendor input on Linux
 
 For a direct `goModules` input from the same root-module snapshot, independently approve the exact vendor derivation, signed Go store path and every public module/version pair. The package and vendor recipes must use ordinary environment attributes. A project’s `go.sum` supplies checksums and cannot grant permission to share module names.
+
+For a large list, a user can review the complete root `go.sum` once and save its SHA-256 outside the project. Call `root.reviewed_go_modules(expected_sha256)` with that independent digest to get the exact module and version pairs from the snapshot. Every name, including a module with only a `go.mod` checksum, must be safe to send to the public proxy. Never derive approval from the checkout at launch. Changing one byte requires a new review.
 
 ```rust,ignore
 let policy = PublicGoProxy::new(approved_versions)?;

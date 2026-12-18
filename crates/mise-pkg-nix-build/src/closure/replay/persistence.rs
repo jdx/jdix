@@ -118,6 +118,7 @@ mod tests {
             version: VERSION,
             inputs: Inputs {
                 snapshot,
+                git: None,
                 attribute: String::new(),
                 drv: String::new(),
                 target: Target::Package("out".into()),

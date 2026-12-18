@@ -44,13 +44,18 @@ pub struct ShallowGitPolicy<'a> {
 pub struct ShallowGitResolution {
     /// Untrusted build metadata and, for apps, a logical program path.
     pub resolved: ResolvedInstallable,
+    #[cfg(target_os = "linux")]
+    binding: Option<[u8; 32]>,
     snapshots: Vec<(FetchPin, PinnedArchive)>,
 }
 
 impl ShallowGitResolution {
     /// Recover the same verified source bytes for [ShallowGitSources::plan_sources].
     pub fn sources(&self) -> Result<ShallowGitSources<'_>, BuildError> {
-        sources(&self.snapshots)
+        let trees = sources(&self.snapshots)?;
+        #[cfg(target_os = "linux")]
+        let trees = trees.bound(self.binding);
+        Ok(trees)
     }
 
     /// The subset of the granted pins that was actually used, in demand order.
@@ -120,6 +125,8 @@ fn sources(snapshots: &[(FetchPin, PinnedArchive)]) -> Result<ShallowGitSources<
 
 #[derive(Default)]
 pub(crate) struct GitDemands<'a> {
+    #[cfg(target_os = "linux")]
+    root: &'a str,
     pending: BTreeMap<(Box<str>, Box<str>), Grant<'a>>,
     snapshots: Vec<(FetchPin, PinnedArchive)>,
     packs: usize,
@@ -157,6 +164,8 @@ impl<'a> GitDemands<'a> {
             }
         }
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            root: policy.root_nar_hash,
             pending,
             packs: MAX_PACK_BYTES,
             ..Self::default()
@@ -213,15 +222,46 @@ impl<'a> GitDemands<'a> {
         Ok(())
     }
 
-    pub(crate) fn sources(&self) -> Result<ShallowGitSources<'_>, BuildError> {
-        sources(&self.snapshots)
+    #[cfg(target_os = "linux")]
+    fn binding(
+        &self,
+        graph: &crate::FlakeClosure,
+        producer: bool,
+    ) -> Result<Option<[u8; 32]>, BuildError> {
+        // A producer can precede other demands. The completed package may
+        // not carry unused permissions, even if resolution tolerated them.
+        if self.snapshots.is_empty() || (!producer && !self.pending.is_empty()) {
+            return Ok(None);
+        }
+        ShallowGitSources::identity(
+            self.root,
+            graph,
+            producer,
+            self.snapshots.iter().map(|(pin, _)| pin),
+        )
+        .map(Some)
     }
 
-    pub(crate) fn finish(self, resolved: ResolvedInstallable) -> ShallowGitResolution {
-        ShallowGitResolution {
+    pub(crate) fn sources(
+        &self,
+        _producer: &crate::FlakeClosure,
+    ) -> Result<ShallowGitSources<'_>, BuildError> {
+        let trees = sources(&self.snapshots)?;
+        #[cfg(target_os = "linux")]
+        let trees = trees.bound(self.binding(_producer, true)?);
+        Ok(trees)
+    }
+
+    pub(crate) fn finish(
+        self,
+        resolved: ResolvedInstallable,
+    ) -> Result<ShallowGitResolution, BuildError> {
+        Ok(ShallowGitResolution {
+            #[cfg(target_os = "linux")]
+            binding: self.binding(&resolved.closure, false)?,
             resolved,
             snapshots: self.snapshots,
-        }
+        })
     }
 }
 
