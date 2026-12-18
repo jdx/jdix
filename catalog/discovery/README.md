@@ -217,13 +217,20 @@ also include `report/result.json` and `report/candidates/` for independent
 review. All evidence comes from public sources. Treat artifacts as public,
 unapproved data. Never add secrets or private receipts to this workspace.
 
-Artifacts expire after three days. Use a new dispatch to retry a failed
-run. Only the first attempt of a run can upload a checkpoint. Rerunning the
-workflow leaves the original attempt as the source of progress. Disabled
-schedule ticks with a confirmed skipped job are ignored.
-If the last successful artifact has expired or is missing, recovery
-stops. Dispatch with `restart` only to abandon that progress and begin
-again. The workflow limits the uncompressed upload to 1 GiB.
+Artifacts expire after three days. Use a **new dispatch** to retry. The
+workflow queues up to 100 waiting runs so another dispatch cannot replace
+a pending restart. Disabled schedule ticks with a confirmed skipped job
+are ignored.
+
+Avoid GitHub's **Re-run all jobs**. Only the first attempt can upload a
+checkpoint, and a rerun can remove that artifact. Restore checks the
+original attempt and stops if a successful checkpoint is missing or
+expired. To recover, find an earlier successful main run with a retained
+artifact. Enter the numeric ID from its Actions run URL in `recover_run`
+on a new dispatch. This discards progress after that checkpoint and
+applies the same identity and digest checks as an automatic resume.
+If no checkpoint remains, use `restart` to begin again. The two inputs
+are mutually exclusive. The upload limit is 1 GiB uncompressed.
 
 ## Compare pinned releases for updates
 

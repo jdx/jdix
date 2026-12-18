@@ -8,6 +8,10 @@ on:
         type: boolean
         description: Start a fresh sweep instead of restoring the last successful checkpoint
         default: false
+      recover_run:
+        type: string
+        description: Resume a specific retained main run ID and discard any later progress
+        default: ""
 
 permissions:
   actions: read
@@ -15,7 +19,7 @@ permissions:
 
 concurrency:
   group: nix-discovery
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   scan:
@@ -33,6 +37,7 @@ jobs:
       - name: Restore the last successful main sweep
         env:
           GH_TOKEN: ${{ github.token }}
+          RECOVER_RUN: ${{ inputs.recover_run }}
           RESTART: ${{ inputs.restart || false }}
         run: /usr/bin/python3 -B -m catalog.discovery.scheduled restore "$RUNNER_TEMP/discovery"
       - name: Verify the baseline and collect public metadata

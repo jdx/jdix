@@ -27,11 +27,16 @@ def api(path):
     return decode(subprocess.check_output(["gh", "api", f"repos/{REPO}/actions/{path}"]))
 
 
-def previous(run_id, run_number):
+def previous(run_id, run_number, *, recover=None):
     current = api(f"runs/{run_id}")
     require(current["path"] == WORKFLOW and current["run_number"] == run_number, "wrong discovery workflow")
-    runs = api(f"workflows/{current['workflow_id']}/runs?branch=main&per_page=100")
-    for run in runs["workflow_runs"]:
+    if recover is not None:
+        selected = api(f"runs/{recover}")
+        require(selected["id"] == recover, "unexpected recovery run")
+        runs = [selected]
+    else:
+        runs = api(f"workflows/{current['workflow_id']}/runs?branch=main&per_page=100")["workflow_runs"]
+    for run in runs:
         if run["id"] == run_id:
             continue
         # A rerun changes the run-level conclusion. Only attempt one can upload.
@@ -58,15 +63,16 @@ def previous(run_id, run_number):
                     continue
         break
     else:
-        raise ValueError("no successful checkpoint; dispatch with restart to initialize")
-    require(items["total_count"] == len(items["artifacts"]) == 1, "expected one checkpoint artifact")
+        raise ValueError("no successful checkpoint; dispatch with recover_run or restart to initialize")
+    recovery = f"checkpoint for run {run['id']} is unavailable; dispatch with an older retained recover_run or restart"
+    require(items["total_count"] == len(items["artifacts"]) == 1, recovery)
     item = items["artifacts"][0]
     require(
         item["name"] == f"discovery-{run['id']}" and item["expired"] is False
         and item["workflow_run"]["id"] == run["id"]
         and item["workflow_run"]["head_sha"] == run["head_sha"]
         and 0 < item["size_in_bytes"] <= MAX_ARCHIVE,
-        "expired or invalid discovery checkpoint",
+        recovery,
     )
     return item
 
@@ -100,10 +106,16 @@ def unpack(archive, root):
 def restore(root):
     require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "dispatch a new run instead of rerunning an old checkpoint")
     root.mkdir(mode=0o700)
-    if os.environ["RESTART"] == "true":
-        require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "restart requires manual dispatch")
-        return
-    item = previous(int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_NUMBER"]))
+    recover = os.environ.get("RECOVER_RUN", "").strip()
+    restart = os.environ["RESTART"] == "true"
+    if restart or recover:
+        require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "recovery requires manual dispatch")
+        require(not (restart and recover), "choose either recover_run or restart")
+        if restart:
+            return
+        require(recover.isascii() and recover.isdecimal() and int(recover) > 0, "expected a positive run ID")
+    item = previous(int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_NUMBER"]),
+                    recover=int(recover) if recover else None)
     with TemporaryFile() as archive:
         subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{item['id']}/zip"], stdout=archive, check=True)
         require(archive.tell() == item["size_in_bytes"], "wrong checkpoint length")

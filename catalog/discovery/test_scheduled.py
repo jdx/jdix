@@ -69,8 +69,26 @@ class Checkpoints(unittest.TestCase):
                 if conclusion == "skipped":
                     self.assertEqual(scheduled.previous(22, 3), self.item)
                 else:
-                    with self.assertRaisesRegex(ValueError, "expected one checkpoint"):
+                    with self.assertRaisesRegex(ValueError, "recover_run"):
                         scheduled.previous(22, 3)
+
+    @patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="22", GITHUB_RUN_NUMBER="2",
+                RECOVER_RUN="11", RESTART="false")
+    def test_explicit_recovery_requires_dispatch_and_trusted_original(self):
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="schedule"), self.assertRaisesRegex(ValueError, "manual"):
+            scheduled.restore(self.root.parent / "scheduled")
+        with (
+            patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", RESTART="true"),
+            self.assertRaisesRegex(ValueError, "either"),
+        ):
+            scheduled.restore(self.root.parent / "ambiguous")
+        with patch.object(scheduled, "api", side_effect=[self.current, self.run, self.responses()[-1]]) as api:
+            self.assertEqual(scheduled.previous(22, 2, recover=11), self.item)
+            self.assertEqual(api.call_args_list[1].args, ("runs/11",))
+        for overrides in [dict(head_branch="other"), dict(workflow_id=8), dict(conclusion="failure"), dict(id=9)]:
+            with patch.object(scheduled, "api", side_effect=[self.current, dict(self.run, **overrides)]):
+                with self.assertRaises(ValueError):
+                    scheduled.previous(22, 2, recover=11)
 
     def archive(self, path, *, data=b"seed"):
         buf = BytesIO()
@@ -80,7 +98,7 @@ class Checkpoints(unittest.TestCase):
             bundle.writestr("report/result.json", b"obsolete")
         return buf.getvalue()
 
-    @patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="22", GITHUB_RUN_NUMBER="2", RESTART="false")
+    @patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="22", GITHUB_RUN_NUMBER="2", RESTART="false", RECOVER_RUN="")
     def test_restore(self):
         data = self.archive("workspace/capture/.generation")
         self.item.update(size_in_bytes=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
