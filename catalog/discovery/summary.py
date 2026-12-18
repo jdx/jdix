@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sys
 
-from catalog.discovery.daily_scan import RETRY_ONCE, RETRYABLE
+from catalog.discovery.outcomes import RETRY_ONCE, RETRYABLE
 
 # Why discovery kept a job out of native verification, or will try it again.
 OUTCOMES = {

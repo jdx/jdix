@@ -24,6 +24,7 @@ from catalog.discovery.collect import (
     MAX_JOBS, MAX_NARINFO, collect, initialize, private_capture, replace_bytes, sync_directory,
 )
 from catalog.discovery.discover import SYSTEMS, require
+from catalog.discovery.outcomes import RETRY_ONCE, RETRYABLE
 from catalog.discovery.release import BASE, RELEASE, release_inputs
 from catalog.r2 import review_digest
 from tools import native_batches
@@ -31,9 +32,6 @@ from tools import native_batches
 
 FORMAT = "mise-pkg-daily-progress-v1"
 STATE_LIMIT = 16 << 20
-RETRYABLE = ("transport_failure_", "http_5")
-# Failures a page retries once before holding the job.
-RETRY_ONCE = frozenset({"http_403", "http_429", "unsuccessful_build", "finished_build_failure"})
 
 
 def document(path, value):

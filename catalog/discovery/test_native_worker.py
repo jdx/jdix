@@ -91,6 +91,8 @@ class NativeWorker(unittest.TestCase):
         for i, (message, retried) in enumerate([
             ("OSError: [Errno 104] Connection reset by peer", True),
             ("RemoteDisconnected: Remote end closed connection without response", True),
+            ("SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol", True),
+            ("SSLCertVerificationError: certificate verify failed", False),
             (f"ValueError: unexpected cache response for {self.url}: 503", True),
             (f"ValueError: unexpected cache response for {self.url}: 429", True),
             (f"ValueError: unexpected cache response for {self.url}: 404", False),

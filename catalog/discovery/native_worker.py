@@ -30,6 +30,7 @@ TIMEOUT = 60
 # MiB, up to five minutes.
 TIMEOUT_BYTES_PER_SECOND = 1 << 20
 MAX_TIMEOUT = 300
+POLICY_TIMEOUT = dict(base=TIMEOUT, bytes_per_second=TIMEOUT_BYTES_PER_SECOND, max=MAX_TIMEOUT)
 WORKERS = 2
 MAX_RETRIES = 2
 # Each archive may retry once after a transient transport error: a stalled
@@ -39,7 +40,8 @@ MAX_FETCH_RETRIES = 8
 TRANSIENT_STATUS = re.compile(r": (?:429|5[0-9][0-9])$")
 TRANSIENT_ERRORS = ("OSError", "TimeoutError", "ConnectionError", "ConnectionResetError",
                     "ConnectionRefusedError", "ConnectionAbortedError", "BrokenPipeError",
-                    "RemoteDisconnected", "IncompleteRead", "socket.timeout", "gaierror")
+                    "RemoteDisconnected", "IncompleteRead", "socket.timeout", "gaierror",
+                    "SSLEOFError")
 
 
 def costs(records):
@@ -166,6 +168,14 @@ REASONS = (
 )
 
 
+def reason_counts(results):
+    counts = {}
+    for result in results:
+        if not result["passed"]:
+            counts[result["reason"]] = counts.get(result["reason"], 0) + 1
+    return dict(sorted(counts.items()))
+
+
 def reason(result):
     if isinstance(result["status"], str):
         return result["status"]
@@ -213,8 +223,7 @@ def verify(work, checker, output, image, *, started):
     host = {"Linux": "x86_64-linux", "Darwin": "aarch64-darwin"}[platform.system()]
     if system != host or platform.machine() != {"x86_64-linux": "x86_64", "aarch64-darwin": "arm64"}[host]:
         raise ValueError("wrong native host")
-    timeout = dict(base=TIMEOUT, bytes_per_second=TIMEOUT_BYTES_PER_SECOND, max=MAX_TIMEOUT)
-    policy = dict(system=system, image=image, kernel=platform.release(), timeout=timeout, workers=WORKERS,
+    policy = dict(system=system, image=image, kernel=platform.release(), timeout=POLICY_TIMEOUT, workers=WORKERS,
                   budget=BUDGET, fetcher=native.sha(FETCHER.read_bytes()), runner=native.sha(Path(__file__).read_bytes()),
                   sandbox=native.sha(PROFILE.read_bytes() if system == "aarch64-darwin"
                                      else Path("/usr/bin/bwrap").read_bytes()))
@@ -276,12 +285,8 @@ def verify(work, checker, output, image, *, started):
     for result in results:
         if not result["passed"]:
             result["reason"] = reason(result)
-    reasons = {}
-    for result in results:
-        if not result["passed"]:
-            reasons[result["reason"]] = reasons.get(result["reason"], 0) + 1
     summary.update(native_passes=sum(r["passed"] for r in results), checked=len(results) - blocked, blocked=blocked,
-                   reasons=dict(sorted(reasons.items())))
+                   reasons=reason_counts(results))
     output.mkdir(mode=0o700)
     for name, value in (("summary", summary), ("plan", plan), ("policy", policy), ("receipts", results)):
         (output / f"{name}.json").write_text(json.dumps(value, sort_keys=True) + "\n")

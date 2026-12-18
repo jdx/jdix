@@ -262,9 +262,13 @@ def scan(root, cli, *, started=None, native=False, recovering=False, prioritize=
     # The job page shows what this run collected and held, and why. It
     # lives outside the checkpoint, so resuming never depends on it. Only
     # the CLI passes the page, so unit tests in the same step never write it.
+    # A reporting failure must not keep a valid checkpoint from being uploaded.
     if step_summary:
-        with open(step_summary, "a", encoding="utf-8") as stream:
-            stream.write(summary.discovery(result, signed, outcomes, offered, deferred))
+        try:
+            with open(step_summary, "a", encoding="utf-8") as stream:
+                stream.write(summary.discovery(result, signed, outcomes, offered, deferred))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"job summary skipped: {type(error).__name__}: {error}", file=sys.stderr)
 
 
 if __name__ == "__main__":
