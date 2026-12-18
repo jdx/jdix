@@ -592,7 +592,13 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
         if !imported_outputs.is_empty() {
             // Also check filtered builtins.path copies. A link can be
             // valid in the authenticated output but escape the new root.
-            for nar in graph.generated_sources.values() {
+            // A copy of a locked input could instead come from a cache,
+            // and installing it locally checks its links the same way.
+            for (_, nar) in graph
+                .generated_sources
+                .iter()
+                .filter(|(path, _)| !graph.locked_copies.contains(*path))
+            {
                 mise_pkg_store::source::check_local_links(nar)
                     .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
             }

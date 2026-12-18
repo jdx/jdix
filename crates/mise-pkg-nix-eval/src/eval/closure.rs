@@ -51,6 +51,9 @@ pub(crate) struct Evaluated {
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
     pub generated_sources: BTreeMap<String, Vec<u8>>,
+    /// The generated sources copied from a locked input. Installing one
+    /// checks its links, so only the others need checking earlier.
+    pub locked_copies: BTreeSet<String>,
 }
 
 pub(crate) struct Inputs<'s> {
@@ -384,9 +387,15 @@ impl<'a> Eval<'a> {
             rebuilt.insert(Rc::as_ptr(&copy), path.clone());
             generated_sources.insert(path, nar);
         }
+        let mut locked_copies = BTreeSet::new();
         for (path, (tree, relative)) in std::mem::take(&mut self.identities.copied_subpaths) {
             if !sources.contains(&path) || generated_sources.contains_key(&path) {
                 continue;
+            }
+            if self.imports.as_ref().is_some_and(|i| {
+                i.bundle.is_locked_input_tree(tree) && !i.bundle.is_import_tree(tree)
+            }) {
+                locked_copies.insert(path.clone());
             }
             let (archive, _) = self.archive(tree)?;
             let nar = archive
@@ -421,6 +430,7 @@ impl<'a> Eval<'a> {
             derivations,
             sources,
             generated_sources,
+            locked_copies,
         })
     }
 }

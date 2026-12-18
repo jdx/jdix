@@ -566,3 +566,79 @@ fn an_imported_copy_of_a_filtered_input_view_link_is_returned_in_either_order() 
         assert!(!closure.generated_sources.contains_key(&src), "{order}");
     }
 }
+
+// A copy of a locked input's subtree whose link escapes it is exported, as
+// without imported outputs. Reading an unrelated imported output does not
+// reject it: a cache can supply it, and installing it locally checks the
+// link instead.
+#[test]
+fn locked_input_copies_skip_the_imported_output_link_check() {
+    use super::nar::{entry, file, link, tokens};
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "src.nix", br#""${./sub}""#);
+    entry(&mut nar, "sub", b"directory");
+    link(&mut nar, "unvisited", b"../src.nix");
+    tokens(&mut nar, &[b")", b")", b")"]);
+    let data = super::Archive {
+        hash: super::nar_hash(&nar),
+        nar,
+    };
+    let data_source = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    let lock = super::linked_input_lock(&data);
+    let inputs = BTreeMap::from([("data".to_owned(), &data_source)]);
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "default.nix", br#""imported""#);
+    tokens(&mut nar, &[b")"]);
+    let generated = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    let flake = r#"{
+  inputs.data = { url = "github:example/data"; flake = false; };
+  outputs = { self, data }: let
+    imported = import (derivation { name = "make"; system = "x86_64-linux"; builder = "/never"; });
+  in { packages.x86_64-linux.default = builtins.seq imported (derivation {
+    name = "fixture";
+    system = "x86_64-linux";
+    builder = "/ignore";
+    src = import "${data}/src.nix";
+  }); };
+}"#;
+    let root = super::archive(&[("flake.nix", flake), ("flake.lock", &lock)]);
+    let source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let resolve = |imports: &[ImportedOutput<'_>]| {
+        plan_installable_at(
+            &lock,
+            &source,
+            "",
+            &inputs,
+            SYSTEM,
+            Installable::Package("default"),
+            mise_pkg_nix_eval::verified::SourceOptions {
+                imports,
+                ..Default::default()
+            },
+        )
+    };
+    let EvaluationStep::NeedsOutput { producer, .. } = resolve(&[]).unwrap() else {
+        panic!("expected a generator")
+    };
+    let imported =
+        ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &generated)
+            .unwrap();
+    let EvaluationStep::Resolved(ResolvedInstallable { closure, .. }) =
+        resolve(&[imported]).unwrap()
+    else {
+        panic!("expected a closure")
+    };
+    let src = data_source.copied_path_metered("sub", |_| Ok(())).unwrap();
+    let expected = data_source
+        .copied_nar_metered("sub", |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        closure.derivations[&closure.drv_path].json["env"]["src"],
+        src
+    );
+    assert_eq!(closure.generated_sources.get(&src), Some(&expected));
+    assert!(mise_pkg_store::source::check_local_links(&expected).is_err());
+}
