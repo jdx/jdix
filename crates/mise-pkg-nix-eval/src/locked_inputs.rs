@@ -27,7 +27,7 @@ pub(crate) const MAX_NODES: usize = 512;
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use declarations::reconcile;
+pub use declarations::{reconcile, requests_submodules};
 pub use fetch::{FetchPin, Location, fetch_pins};
 pub use release::nixos_release_path;
 #[cfg(feature = "verified-sources")]

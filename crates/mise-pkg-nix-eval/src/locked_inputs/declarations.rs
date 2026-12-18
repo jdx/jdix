@@ -61,7 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// the lock pins the root of GitHub's `numtide/flake-utils`,
 /// `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs` respectively, or the matching
 /// bare nixpkgs archive or cached path described above. No registry is consulted.
-/// Other implicit inputs are unsupported. Only the root may declare
+/// Other implicit inputs are unsupported. The root and its shared ancestor may declare
 /// `inputs.self.submodules`, and it must be a literal boolean. This check
 /// never activates Git fetching. Evaluation requires a matching snapshot
 /// supplied by the caller. One direct ancestor input may declare an exact
@@ -100,12 +100,39 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         &expr,
         &raw,
         &urls,
-        &raw.nodes[&raw.root].inputs,
+        &raw.nodes[&raw.root],
         &[],
         &BTreeSet::new(),
         &mut BTreeSet::new(),
     )?;
     Ok(graph)
+}
+
+/// Read the literal `inputs.self.submodules` flag from a root manifest.
+/// Missing means false. This is a bounded syntax query only. It does not
+/// evaluate outputs, resolve the lock or authorize collecting any files.
+pub fn requests_submodules(source: &str) -> Result<bool, Error> {
+    let state = ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
+    let expr = parse::parse_file(source, Some(Origin::root()), &state).map_err(Error::Flake)?;
+    let Some(binding) = literal_fields(&expr)?.get("inputs") else {
+        return Ok(false);
+    };
+    Ok(submodule_flag(nested_fields(value(binding)?)?)?.unwrap_or(false))
+}
+
+fn submodule_flag(inputs: &Fields) -> Result<Option<bool>, Error> {
+    let Some(binding) = inputs.get("self") else {
+        return Ok(None);
+    };
+    let fields = nested_fields(value(binding)?)?;
+    if fields.len() == 1
+        && let Some(option) = fields.get("submodules")
+        && let Expr::Var(flag, _) = value(option)?
+        && matches!(flag.as_str(), "true" | "false")
+    {
+        return Ok(Some(flag == "true"));
+    }
+    Err(unsupported("local flake self option"))
 }
 
 pub(super) struct CheckedInputs {
@@ -116,28 +143,24 @@ pub(super) fn check_inputs(
     expr: &Expr,
     raw: &Lock,
     urls: &BTreeMap<&str, String>,
-    edges: &BTreeMap<String, Input>,
+    node: &wire::Node,
     prefix: &[&str],
     overridden: &BTreeSet<String>,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<CheckedInputs, Error> {
+    let edges = &node.inputs;
     let mut children = BTreeMap::new();
     let empty = BTreeMap::new();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
-    let mut submodules = None;
-    for (name, binding) in inputs {
-        if name == "self" && prefix.is_empty() {
-            let fields = nested_fields(value(binding)?)?;
-            if fields.len() == 1
-                && let Some(option) = fields.get("submodules")
-                && let Expr::Var(flag, _) = value(option)?
-                && matches!(flag.as_str(), "true" | "false")
-            {
-                submodules = Some(flag == "true");
-                continue;
-            }
-            return Err(unsupported("local flake self option"));
+    let submodules = if prefix.is_empty() || node.ancestor().is_some() {
+        submodule_flag(inputs)?
+    } else {
+        None
+    };
+    for name in inputs.keys() {
+        if name == "self" && submodules.is_some() {
+            continue;
         }
         if !edges.contains_key(name) {
             return Err(Error::DeclarationMismatch(name.clone()));

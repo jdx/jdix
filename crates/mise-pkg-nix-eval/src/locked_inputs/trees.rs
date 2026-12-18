@@ -130,8 +130,16 @@ fn check_declarations<'e>(
         }
         let expr = load(id).map_err(|e| at_node(id, Error::Flake(e)))?;
         let edges = &raw.nodes[id].inputs;
-        let mut checked = check_inputs(expr, raw, urls, edges, &prefix, &overridden, &mut ignored)
-            .map_err(|e| at_node(id, e))?;
+        let mut checked = check_inputs(
+            expr,
+            raw,
+            urls,
+            &raw.nodes[id],
+            &prefix,
+            &overridden,
+            &mut ignored,
+        )
+        .map_err(|e| at_node(id, e))?;
         if checked
             .submodules
             .is_some_and(|requested| requested != submodules)

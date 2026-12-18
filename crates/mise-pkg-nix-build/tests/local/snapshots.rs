@@ -13,17 +13,21 @@ const NESTED: &str = r#"{ inputs.nucleus.url = "path:../.."; outputs = {self,nuc
 const GIT: &str = r#"{ inputs.self.submodules = true; outputs = {self}: { packages.x86_64-linux.default = derivation { name="probe"; system="x86_64-linux"; builder="/bin/sh"; metadata=builtins.toJSON (builtins.removeAttrs self.sourceInfo ["outPath"]); files = builtins.toJSON (builtins.readDir ./lib); src = self; }; }; }"#;
 
 fn project(lock: &str, flake: &str) -> LocalFlake {
+    with_ancestor(
+        lock,
+        flake,
+        "{ outputs = {self}: { name = self.outPath; }; }",
+    )
+}
+
+fn with_ancestor(lock: &str, flake: &str, parent: &str) -> LocalFlake {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let nested = root.join(DIR);
     fs::create_dir_all(&nested).unwrap();
     fs::write(nested.join("flake.nix"), flake).unwrap();
     fs::write(nested.join("flake.lock"), lock).unwrap();
-    fs::write(
-        root.join("flake.nix"),
-        "{ outputs = {self}: { name = self.outPath; }; }",
-    )
-    .unwrap();
+    fs::write(root.join("flake.nix"), parent).unwrap();
     fs::write(root.join("hello"), "ping").unwrap();
     LocalFlake::snapshot_at(root, DIR, |_| true).unwrap()
 }
@@ -219,4 +223,63 @@ fn verified_git_metadata_cannot_move_to_another_snapshot() {
         Some(&git),
     );
     assert!(result.is_err());
+}
+
+#[test]
+fn query_reads_the_selected_manifest_without_forcing_outputs_or_opening_the_checkout() {
+    for (declaration, expected) in [
+        ("", false),
+        ("# inputs.self.submodules = true;\n", false),
+        ("inputs.self.submodules = false;", false),
+        ("inputs.self.submodules = true;", true),
+        (r#"inputs = { "self" = { submodules = true; }; };"#, true),
+    ] {
+        let flake = format!(r#"{{ {declaration} outputs = _: throw "never evaluate"; }}"#);
+        let nested = project("not a lock", &flake);
+        assert_eq!(nested.requests_submodules().unwrap(), expected);
+    }
+    let root = checkout(GIT);
+    let links = BTreeSet::from([PathBuf::from("lib")]);
+    let initial = LocalFlake::snapshot_at_with_gitlinks(root.path(), "", tracked, &links).unwrap();
+    root.close().unwrap();
+    assert!(initial.requests_submodules().unwrap());
+}
+
+#[test]
+fn query_rejects_unsupported_self_options_and_nonliteral_values() {
+    for declaration in [
+        "inputs.self.submodules = !false;",
+        "inputs.self.submodules = throw \"unsupported\";",
+        "inputs.self.submodules = true; inputs.self.lfs = true;",
+        "inputs.self.submodules = \"true\";",
+        "inputs.self = {};",
+        "inputs = rec { self.submodules = true; };",
+        "inputs.self.submodules = true; inputs.self.submodules = false;",
+        "inputs.self.submodules = ;",
+    ] {
+        let flake = format!("{{ {declaration} outputs = _: {{}}; }}");
+        assert!(
+            project(LOCK, &flake).requests_submodules().is_err(),
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn ancestor_declarations_check_the_same_snapshot_mode() {
+    let flake = "{ inputs.self.submodules = false; outputs = {self}: { name = self.outPath; }; }";
+    let snapshot = with_ancestor(LOCK, NESTED, flake);
+    assert!(!snapshot.requests_submodules().unwrap());
+    assert_eq!(
+        selected(&snapshot).unwrap(),
+        "/nix/store/pb9ws4z7fhp1plapjggciq2zfvbrfad8-probe.drv"
+    );
+    let incompatible = with_ancestor(LOCK, NESTED, &flake.replace("false", "true"));
+    assert!(!incompatible.requests_submodules().unwrap());
+    assert!(selected(&incompatible).is_err());
+    let hash = incompatible.nar_hash().to_owned();
+    let expanded = incompatible
+        .with_git_submodules(REV, TIME, Some(1), &hash)
+        .unwrap();
+    assert!(selected(&expanded).is_ok());
 }
