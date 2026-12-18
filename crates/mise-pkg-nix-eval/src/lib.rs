@@ -258,8 +258,9 @@ pub enum Error {
     Index(i64),
     InvalidLock,
     Inputs(Box<locked_inputs::Error>),
-    /// Evaluation tried to read a recorded derivation output. The
-    /// evaluator never runs a builder or looks in the host store.
+    /// Evaluation tried to read a derivation output it was not given.
+    /// The evaluator never runs a builder or looks in the host store.
+    /// The message is Nix's for `allow-import-from-derivation = false`.
     UnrealizedOutput {
         drv_path: String,
         output: String,
@@ -345,9 +346,11 @@ impl fmt::Display for Error {
             Self::AssertionFailed => f.write_str("assertion failed"),
             Self::Recursion => f.write_str("infinite recursion"),
             Self::Limit => f.write_str("Nix expression exceeds evaluator limits"),
+            // Nix 2.36's message with `allow-import-from-derivation = false`.
             Self::UnrealizedOutput { drv_path, output } => write!(
                 f,
-                "evaluation requires {drv_path}^{output} (import from derivation is disabled)"
+                "cannot build '{drv_path}^{output}' during evaluation because the option \
+                 'allow-import-from-derivation' is disabled"
             ),
             Self::UnsupportedBuiltin(name) => write!(f, "unsupported Nix built-in builtins.{name}"),
             Self::At {

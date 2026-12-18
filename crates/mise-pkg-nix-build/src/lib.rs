@@ -66,7 +66,9 @@ mod sources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::SubstitutionReceipt;
 #[cfg(target_os = "linux")]
-pub use closure::{GoVendorPackage, LocalBuildReceipt, LocalPackage, RecordedPlan};
+pub use closure::{
+    DerivationImports, GoVendorPackage, LocalBuildReceipt, LocalPackage, RecordedPlan,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

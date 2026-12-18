@@ -12,13 +12,18 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
 
+mod imports;
 mod persistence;
 mod shallow;
+pub use imports::DerivationImports;
 
 #[derive(Clone, Copy)]
 enum Extra<'a> {
     Go(&'a PublicGoProxy),
     Git(&'a crate::ShallowGitSources<'a>),
+    // Trees fetched during evaluation, as [crate::LockedFetches::plan_sources]
+    // selects them for this closure. The planner verifies each store identity.
+    Sources(&'a BTreeMap<String, &'a [u8]>),
 }
 
 // Bound the complete wire format, including JSON escaping and local records.
@@ -268,6 +273,21 @@ impl RecordedPlan {
                     fetch,
                 )?
             }
+            Some(Extra::Sources(fetched)) => {
+                let mut sources = root.plan_sources(closure)?;
+                for (path, nar) in fetched {
+                    sources.entry(path.clone()).or_insert(nar);
+                }
+                ClosurePlan::with_sources(
+                    closure,
+                    Some(output),
+                    client,
+                    directories.0,
+                    directories.1,
+                    &sources,
+                    fetch,
+                )?
+            }
             Some(Extra::Go(proxy)) => root.plan_with_public_go_proxy(
                 closure,
                 Some(output),
@@ -472,6 +492,27 @@ impl LocalBuildReceipt {
     /// Original, logical store path of the exact selected output.
     pub fn store_path(&self) -> &str {
         &self.0.inputs.store_path
+    }
+
+    /// The `.drv` path of the selected package or evaluation source.
+    pub fn drv_path(&self) -> &str {
+        &self.0.inputs.drv
+    }
+
+    /// The selected output name.
+    pub fn output(&self) -> &str {
+        self.0.inputs.target.output()
+    }
+
+    /// Every output the recorded run built locally. Empty when signed cache
+    /// objects supplied the whole closure.
+    pub fn built(&self) -> &[LocalBuild] {
+        &self.0.built
+    }
+
+    /// Every fixed output the recorded run downloaded.
+    pub fn fetched(&self) -> &[FetchedOutput] {
+        &self.0.fetched
     }
 
     /// Re-plan offline with the independently authenticated snapshot,
