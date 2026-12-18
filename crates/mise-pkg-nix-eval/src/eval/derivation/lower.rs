@@ -8,6 +8,8 @@ use mise_pkg_store::derivation::{Derivation, FixedHash, Input};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+mod deep;
+
 // Cache only the identities needed by dependents, never the full ATerm.
 struct Computed {
     drv_path: String,
@@ -18,6 +20,7 @@ struct Computed {
 #[derive(Default)]
 pub(in crate::eval) struct Identities {
     recipes: BTreeMap<Id, Rc<Computed>>,
+    pub(in crate::eval) text_references: BTreeMap<Rc<str>, Vec<Rc<str>>>,
     hashes: BTreeMap<Rc<str>, [u8; 32]>,
     /// When enabled, every lowered derivation needed to assemble version 4 JSON,
     /// keyed by its `.drv` store path.
@@ -54,7 +57,7 @@ pub(in crate::eval) struct Recorded {
     fixed: Option<FixedHash>,
     pub(in crate::eval) outputs: Rc<BTreeMap<String, String>>,
     inputs: Vec<(String, Vec<serde_json::Value>)>,
-    sources: Vec<String>,
+    pub(in crate::eval) sources: Vec<String>,
 }
 
 fn bare(path: &str) -> &str {
@@ -293,12 +296,13 @@ impl<'a> Eval<'a> {
         if outputs.is_empty() {
             outputs.insert(Rc::from("out"));
         }
+        if context.iter().any(|(_, deps)| deps.all_outputs) {
+            self.identities
+                .expand_deep(&mut context, &mut self.budget)?;
+        }
         let mut inputs = BTreeMap::new();
         let mut sources = BTreeSet::new();
         for (path, deps) in context.iter() {
-            if deps.all_outputs {
-                return Err(Error::Unsupported("deep derivation dependency"));
-            }
             if deps.path {
                 sources.insert(path.as_ref());
             }

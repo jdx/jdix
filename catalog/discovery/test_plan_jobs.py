@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from catalog.discovery import daily_scan, schedule
 from catalog.discovery.capture import digest
 from catalog.discovery.discover import NIXPKGS
 from catalog.discovery.plan_jobs import bucket_for, plan
@@ -126,3 +127,51 @@ class PlanJobs(unittest.TestCase):
             self.plan(manifest)
         with self.assertRaisesRegex(ValueError, "job limit"):
             self.plan(manifest, limit=21)
+
+    def test_registry_order_survives_turnover_after_a_raw_key_reversal(self):
+        names = sorted((f"tool{i}" for i in range(45)), key=lambda a: (bucket_for(a), a))
+        keys = [(bucket_for(a), a, system) for a in names for system in (MAC, LINUX)]
+        raw = schedule.freeze(self.source, keys, set(names[-8:]))
+        anchors = schedule.restore(raw, digest(raw), self.source)
+        self.assertEqual(set(anchors), set(names[-8:]))
+        manifest = self.manifest([row(attr, system) for _, attr, system in keys])
+        batches = []
+        cursor = None
+        while True:
+            page = self.plan(manifest, anchors=anchors, after=cursor)
+            batch = page["jobs"]
+            self.assertLessEqual(len(batch), 20)
+            self.assertLessEqual(sum(job.split(".")[0] in anchors for job in batch), 4)
+            for a, b in zip(batch[::2], batch[1::2], strict=True):
+                self.assertEqual(a.split(".")[0], b.split(".")[0])
+            batches.append(batch)
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        expected = [f"{a}.{system}" for _, a, system in keys]
+        jobs = [job for batch in batches for job in batch]
+        self.assertCountEqual(jobs, expected)
+        self.assertEqual(batches[0][:16], expected[:16])
+        self.assertEqual(set(job.split(".")[0] for job in batches[0][16:]), set(names[-8:-6]))
+        ordinary = [job for job in jobs if job.split(".")[0] not in anchors]
+        self.assertEqual(ordinary, expected[:-16])
+
+        # The next ordinary key sorts before the last promoted key in raw
+        # order. Remove both insertion points and the last visited attribute.
+        def key(job):
+            attr, system = job.split(".")
+            return f"{bucket_for(attr)}/{attr}/{system}"
+
+        identity = dict(source=self.source, shard=None, format="fixture", approval_sha256="new")
+        previous = self.tree / "state.json"
+        boundary = key(jobs[20])
+        self.assertLess(boundary, key(jobs[19]))
+        previous.write_bytes(encode(dict(identity, approval_sha256="old", complete=False, after=None,
+                                         start_after=key(jobs[19]), pending=dict(visited=boundary))))
+        start = daily_scan.scheduling_boundary((previous, "old"), identity, anchors)
+        self.assertEqual(start, boundary)
+        removed = {names[7], names[8], names[15]}
+        manifest = self.manifest([row(a, system) for _, a, system in keys if a not in removed])
+        resumed = self.plan(manifest, anchors=anchors, start_after=start)
+        tail = [job for job in jobs[21:] if job.split(".")[0] not in removed]
+        self.assertEqual(resumed["jobs"], tail[:20])

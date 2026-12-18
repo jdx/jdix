@@ -29,6 +29,10 @@ fn resolve(package: &str) -> (LocalFlake, FlakeClosure, FakeCache) {
           packages.SYSTEM.copy = app { copy = ./.; };
           packages.SYSTEM.repeated = app { copy = builtins.path { path = "${./.}"; }; };
           packages.SYSTEM.combined = app { root = self; copy = ./.; };
+          packages.SYSTEM.named = app {
+            copy = builtins.path { path = ./.; name = "named-root"; };
+            again = builtins.path { path = "${./.}"; name = "named-again"; };
+          };
           packages.SYSTEM.subtree = app {
             directory = ./data;
             file = ./data/keep;
@@ -313,4 +317,39 @@ fn copied_root_requires_the_original_snapshot_and_preserves_supplied_bytes() {
     let other = LocalFlake::snapshot(changed.path(), |_| true).unwrap();
     assert!(matches!(stage(&other, &shell), Err(BuildError::Unsupported(m)) if m.contains(&copy)));
     assert!(cache.requested(&copy));
+}
+
+#[test]
+fn whole_copies_of_the_root_under_any_name_are_staged() {
+    // nix-direnv uses `builtins.path { path = ./.; name = pname; }`.
+    let (snapshot, closure, cache) = resolve("named");
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    let copy = env["copy"].as_str().unwrap();
+    let again = env["again"].as_str().unwrap();
+    assert!(copy.ends_with("-named-root") && again.ends_with("-named-again"));
+    assert!(!closure.generated_sources.contains_key(copy));
+    assert!(!closure.generated_sources.contains_key(again));
+    let dirs = Dirs::new();
+    let plan = snapshot
+        .plan(
+            &closure,
+            None,
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
+        .unwrap();
+    assert_eq!(plan.builds(), [closure.drv_path.as_str()]);
+    let object = |path| plan.objects().find(|o| o.store_path == path).unwrap();
+    assert_eq!(
+        fs::read(object(copy).path.join("data/drop")).unwrap(),
+        b"excluded"
+    );
+    assert_eq!(
+        fs::read(object(again).path.join("data/keep")).unwrap(),
+        b"captured"
+    );
+    assert!(!cache.requested(copy));
+    assert!(!cache.requested(again));
 }
