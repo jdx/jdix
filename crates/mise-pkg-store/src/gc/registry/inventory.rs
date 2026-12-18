@@ -4,6 +4,7 @@ use super::{
     Observation, Registry, StoreLock, identity, invalid, metadata, pending_record,
     read_private_record, store, sync_directory,
 };
+use crate::gc::{Entry, Inventory, Plan, Root};
 use crate::{Client, Error, Installed, MAX_INFO, Object};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::cell::RefCell;
@@ -67,6 +68,10 @@ fn parse(record: &str, client: &Client, logical: &str) -> io::Result<Object> {
     Ok(object)
 }
 
+pub(super) fn authenticated(directory: &Path, client: &Client, path: &str) -> io::Result<Object> {
+    parse(&read_record(&directory.join(key(path)?))?, client, path)
+}
+
 impl Registry {
     /// Read signed metadata for every installed object, including unowned
     /// dependencies. Uses no network, prefix metadata or live-root assumptions.
@@ -90,6 +95,31 @@ impl Registry {
 }
 
 impl Observation<'_> {
+    pub(super) fn with_plan<T>(
+        &self,
+        client: &Client,
+        now: u64,
+        grace: u64,
+        roots: &[Root<'_>],
+        inspect: impl FnOnce(Plan<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let objects = self.objects(client)?;
+        let entries: Vec<_> = objects
+            .iter()
+            .map(|object| Entry {
+                object,
+                unreferenced_since: None,
+            })
+            .collect();
+        let inventory = Inventory {
+            complete: true,
+            entries: &entries,
+            roots,
+        };
+        let plan = self.observe(&inventory, now, grace)?;
+        inspect(plan)
+    }
+
     pub(super) fn objects(&self, client: &Client) -> io::Result<Vec<Object>> {
         let registry = self.registry.store.join(super::DIRECTORY);
         store::open_private(&registry)?;
@@ -98,7 +128,7 @@ impl Observation<'_> {
         for entry in fs::read_dir(&self.registry.store)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == super::DIRECTORY {
+            if self.skip(&name) {
                 continue;
             }
             let kind = entry.file_type()?;
@@ -110,8 +140,7 @@ impl Observation<'_> {
             }
             let name = name.to_str().ok_or_else(|| invalid("invalid store name"))?;
             let path = format!("{}{name}", metadata::PREFIX);
-            let record = read_record(&directory.join(key(&path)?))?;
-            objects.push(parse(&record, client, &path)?);
+            objects.push(authenticated(&directory, client, &path)?);
         }
         objects.sort_unstable_by(|a, b| a.store_path.cmp(&b.store_path));
         Ok(objects)
