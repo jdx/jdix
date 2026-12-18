@@ -86,6 +86,19 @@ class Registry(unittest.TestCase):
 
 
 class Order(unittest.TestCase):
+    def test_pairs_only_move_forward(self):
+        systems = ("aarch64-darwin", "x86_64-linux")
+        attrs = sorted((schedule.bucket_for(f"tool{i}"), f"tool{i}") for i in range(22))
+        queue = [(bucket, attr, system) for bucket, attr in attrs for system in systems]
+        head, tail = attrs[0][1], attrs[-1][1]
+        anchors = json.loads(schedule.freeze({}, queue, {head, tail}))["anchors"]
+        # The head pair is already ahead of the protected block. The tail
+        # pair moves up to follow it.
+        self.assertEqual(anchors, {tail: attrs[8][1]})
+        names = [attr for _, attr, _ in schedule.ordered(queue, anchors)]
+        self.assertEqual(names[:2], [head, head])
+        self.assertEqual(names[18:20], [tail, tail])
+
     def test_checkpoint_binding(self):
         source = {"evaluation": 88}
         raw = schedule.freeze(source, [], set())

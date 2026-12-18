@@ -25,23 +25,30 @@ def groups(queue):
 
 
 def freeze(source, queue, preferred):
-    # Protect the first 15–16 ordinary slots. Only promote intact host pairs.
-    grouped = list(groups(queue))
-    urgent = [(a, jobs) for a, jobs in grouped if a in preferred and len(jobs) == 2]
-    promoted = {a for a, _ in urgent}
-    ordinary = [(a, jobs) for a, jobs in grouped if a not in promoted]
+    # Protect the first 15–16 ordinary slots. Only promote intact host pairs,
+    # and only forward: a pair already ahead of its slot keeps its place.
+    urgent = []
+    ordinary = []
+    for attr, jobs in groups(queue):
+        if attr in preferred and len(jobs) == 2:
+            urgent.append((attr, len(ordinary)))
+        else:
+            ordinary.append((attr, jobs))
     anchors = {}
     start = 0
-    for idx in range(0, len(urgent), 2):
-        count = 0
-        while start < len(ordinary) and count + len(ordinary[start][1]) <= 16:
-            count += len(ordinary[start][1])
-            start += 1
-        if count < 15:
-            break
-        anchor = ordinary[start - 1][0]
-        for name, _ in urgent[idx:idx + 2]:
-            anchors[name] = anchor
+    used = 2
+    for name, before in urgent:
+        if used == 2:
+            count = 0
+            while start < len(ordinary) and count + len(ordinary[start][1]) <= 16:
+                count += len(ordinary[start][1])
+                start += 1
+            if count < 15:
+                break
+            used = 0
+        if before > start:
+            anchors[name] = ordinary[start - 1][0]
+            used += 1
     encoded = dict(order=FORMAT, source=source, registry=registry_hints.REVISION, anchors=anchors)
     raw = json.dumps(encoded, sort_keys=True, separators=(",", ":")).encode()
     require(len(raw) <= LIMIT, "oversized discovery order")
