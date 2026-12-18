@@ -309,7 +309,7 @@ impl FetchedSources {
     /// whose limits can reject an archive that [Self::fetch] accepted: in
     /// particular, symlink targets across the whole archive may total at
     /// most 8 MiB, even outside the selected `dir`. Evaluation supports GitHub and GitLab
-    /// inputs on their default hosts and pinned official unstable-channel
+    /// inputs on their default hosts and pinned official stable and unstable
     /// nixexprs archives. A supported pin still needs a verified NAR or a
     /// supported archive decoder. See [verified::flake_closure] for
     /// the evaluation, its limits and errors. The closure is an untrusted

@@ -25,6 +25,7 @@ use std::fmt;
 
 pub use declarations::reconcile;
 pub use fetch::{FetchPin, Location, fetch_pins};
+pub use release::nixos_release_path;
 pub use source::{Forge, Source};
 pub(crate) use trees::Prepared;
 #[cfg(feature = "verified-sources")]
@@ -133,7 +134,7 @@ impl std::error::Error for Error {
 ///
 /// Accepts up to 256 KiB, 512 nodes, 4096 edges, 256 bytes per label or
 /// input name and 64 components per follows path. Supports default-host GitHub
-/// and GitLab sources and official unstable-channel nixexprs release archives.
+/// and GitLab sources and official stable and unstable nixexprs release archives.
 /// All require a full revision and a SHA-256 NAR pin.
 /// This includes public GitHub smart HTTPS Git trees without submodules,
 /// Git LFS, export filtering or a subdirectory selector.

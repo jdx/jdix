@@ -23,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `repo` and any `ref`, `rev` and `dir` fields exactly as in the original.
 /// Git inputs use a literal `git+https://github.com/OWNER/REPO` URL, optionally
 /// with one matching `?shallow=1`, `?ref=REF` or `?rev=FULL_REV` query.
-/// The unstable channels `nixos-unstable` and `nixpkgs-unstable` may also
-/// pin an official nixexprs release tarball. A literal channels.nixos.org
+/// Stable `nixos-YY.MM`, `nixos-unstable` and `nixpkgs-unstable` channels
+/// can pin an official nixexprs release tarball. A literal channels.nixos.org
 /// URL must match the locked channel and compression. An indirect
 /// `nixpkgs/CHANNEL` must match the original ID and channel.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
