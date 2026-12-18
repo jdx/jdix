@@ -70,7 +70,7 @@ runs and no project files are exposed. It writes `develop.json`.
 ## Run it
 
 Use Linux x86-64 with working Bubblewrap user namespaces, Rust and Cargo,
-Git, curl, Python 3, GNU time, `prlimit` and `pgrep`. The tool builds offline, so
+Git, curl, Python 3, GNU time, `prlimit` and `ps`. The tool builds offline, so
 run `cargo fetch --locked` in the repository first. Get the official
 `nix-2.36.0-x86_64-linux.tar.xz`. Its digest is checked before anything runs.
 
@@ -118,9 +118,9 @@ recorded official derivations. `--realize` and `--develop` then run there:
 builds use the library's Seatbelt sandbox, and the smoke test uses a
 deny-by-default Seatbelt profile with only dyld, the read-only prefix and
 an empty home under `/tmp`. macOS needs Python 3.9 or later, curl and Rust,
-plus its own `/usr/bin/time`, `/usr/bin/sandbox-exec` and `pgrep`. The driver
-enforces time limits itself and stops each command's whole process group,
-which it finds with `pgrep`.
+plus its own `/usr/bin/time`, `/usr/bin/sandbox-exec` and `ps`. The driver
+enforces time limits itself. It stops each command's whole process group and
+the groups its builders start, which it finds with `ps`.
 The runs here used macOS 27.2.1.
 
 ```sh

@@ -216,17 +216,6 @@ def leader_exited(proc):
         kqueue.close()
 
 
-def group_members(pgid):
-    found = subprocess.run(["pgrep", "-g", str(pgid)], capture_output=True, text=True).stdout
-    return {int(pid) for pid in found.split()}
-
-
-def group_running(proc):
-    """Whether any process of the group `proc` leads still runs. The leader
-    stays a zombie in its group until reaped, so count it only while it runs."""
-    return not leader_exited(proc) or bool(group_members(proc.pid) - {proc.pid})
-
-
 def descendant_groups(pgids):
     """The groups of descendants of the members of `pgids` that left their
     group, as the library's local builders do on macOS. Seatbelt does not
@@ -248,6 +237,21 @@ def descendant_groups(pgids):
     return found - set(pgids) - {os.getpgrp()}
 
 
+def stopped(pgids, limit=2):
+    """Wait up to `limit` seconds until every process in `pgids` is stopped
+    or a zombie. `killpg` returns before a signal lands, and a process
+    still running could start another group after a scan."""
+    deadline = time.monotonic() + limit
+    while True:
+        table = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True).stdout
+        states = [line.split() for line in table.splitlines()]
+        if all(state[0] in "TZ" for pgid, state in states if int(pgid) in pgids):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+
+
 def stop_groups(procs, grace):
     """SIGTERM each process's group and the groups its descendants started,
     then SIGKILL the groups still running once `grace` seconds have passed.
@@ -255,11 +259,14 @@ def stop_groups(procs, grace):
     not the leaders. The leaders must not have been reaped, or their pids
     could name an unrelated group.
 
-    Every group found is stopped, and the groups its members started are
-    found and stopped in turn, until none appears, so no process can start
-    another group unseen. This happens before SIGTERM and before SIGKILL.
-    In between, the groups that any tracked group starts are found on every
-    poll. A descendant group is signalled only while it has members."""
+    Every group found is stopped, and once its members are, the groups they
+    started are found and stopped in turn, until none appears, so no
+    process can start another group unseen. This happens before SIGTERM
+    and before SIGKILL. In between, the groups that any tracked group
+    starts are found on every poll, the first right after the groups are
+    continued. A process that starts a group and is reaped between two
+    polls leaves no link to find it by. A descendant group is signalled
+    only while it has members."""
     def kill(pgid, sig):
         try:
             os.killpg(pgid, sig)
@@ -272,32 +279,44 @@ def stop_groups(procs, grace):
     others = set()
 
     def live():
-        running = [pgid for pgid in sorted(others) if group_members(pgid)]
-        return running + [proc.pid for proc in procs if group_running(proc)]
+        # One snapshot for every group, as there can be many.
+        table = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True).stdout
+        members = {}
+        for line in table.splitlines():
+            pid, pgid = map(int, line.split())
+            members.setdefault(pgid, set()).add(pid)
+        running = [pgid for pgid in sorted(others) if members.get(pgid)]
+        # A leader stays a zombie in its group until reaped.
+        return running + [proc.pid for proc in procs
+                          if not leader_exited(proc) or members.get(proc.pid, set()) - {proc.pid}]
 
     def freeze():
         nonlocal others
         while True:
-            for pgid in live():
+            groups = live()
+            for pgid in groups:
                 kill(pgid, signal.SIGSTOP)
+            stopped(set(groups))
             found = descendant_groups(leaders | others) - others
             if not found:
                 return live()
             others |= found
 
-    stopped = freeze()
-    for pgid in stopped:
+    frozen = freeze()
+    for pgid in frozen:
         kill(pgid, signal.SIGTERM)
     # A stopped process acts on SIGTERM once continued.
-    for pgid in stopped:
+    for pgid in frozen:
         kill(pgid, signal.SIGCONT)
     deadline = time.monotonic() + grace
-    while live() and time.monotonic() < deadline:
-        time.sleep(0.1)
+    while True:
         found = descendant_groups(leaders | others) - others
         for pgid in sorted(found):
             kill(pgid, signal.SIGTERM)
         others |= found
+        if not live() or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
     for pgid in freeze():
         kill(pgid, signal.SIGKILL)
 
@@ -892,9 +911,9 @@ def main():
                         help="compare with the network, so both sides can fetch and cache "
                              "sources that evaluation locks itself")
     args = parser.parse_args()
-    # Every command's cleanup looks up its process group.
-    if not shutil.which("pgrep"):
-        sys.exit("pgrep is required to stop each command's process group")
+    # Every command's cleanup looks up its process groups.
+    if not shutil.which("ps"):
+        sys.exit("ps is required to stop each command's process groups")
     # A closed terminal or a plain kill stops the commands as Ctrl-C does.
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)
