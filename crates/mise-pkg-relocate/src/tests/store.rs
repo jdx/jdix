@@ -529,9 +529,7 @@ fn store_relocation_streams_files_above_the_input_limit() {
 
     // A streamed tar archive is refused like a small one.
     fs::remove_file(&archive).unwrap();
-    let mut tar = vec![0; 512];
-    tar[257..262].copy_from_slice(b"ustar");
-    write(&archive, &tar);
+    write(&archive, &tar_header(false));
     let error = relocate_store(&trees, store_dir().path()).unwrap_err();
     assert!(error.to_string().contains("tar archive"), "{error}");
 
@@ -775,6 +773,37 @@ fn store_relocation_requires_a_plain_directory() {
     }
 }
 
+/// A tar header with a valid checksum, with or without `ustar` magic.
+fn tar_header(ustar: bool) -> Vec<u8> {
+    let mut header = vec![0; 512];
+    header[..4].copy_from_slice(b"file");
+    if ustar {
+        header[257..263].copy_from_slice(b"ustar\0");
+    }
+    header[148..156].fill(b' ');
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    header
+}
+
+/// A ZIP behind a script stub, as self-extracting archives are: an entry,
+/// its central directory record, and the end record pointing at it.
+fn prefixed_zip() -> Vec<u8> {
+    let mut zip = b"#!/bin/sh\nexit 0\n".to_vec();
+    zip.extend(b"PK\x03\x04");
+    zip.extend([0; 26]);
+    let central = zip.len();
+    zip.extend(b"PK\x01\x02");
+    zip.extend([0; 42]);
+    let size = (zip.len() - central) as u32;
+    zip.extend(b"PK\x05\x06");
+    zip.extend([0; 8]);
+    zip.extend(size.to_le_bytes());
+    zip.extend((central as u32).to_le_bytes());
+    zip.extend([0; 2]);
+    zip
+}
+
 /// ZIP and tar archives check their bytes, which a rename would leave
 /// stale, so a store mention in one fails at the copy. Without one, they
 /// copy unchanged.
@@ -782,9 +811,13 @@ fn store_relocation_requires_a_plain_directory() {
 fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
     let mut zip = b"PK\x03\x04".to_vec();
     zip.extend([0; 26]);
-    let mut tar = vec![0; 512];
-    tar[257..262].copy_from_slice(b"ustar");
-    for (kind, header) in [("ZIP", zip), ("tar", tar)] {
+    let archives = [
+        ("ZIP", zip),
+        ("ZIP", prefixed_zip()),
+        ("tar", tar_header(true)),
+        ("tar", tar_header(false)),
+    ];
+    for (kind, header) in archives {
         let mut mentioning = header.clone();
         mentioning.extend(format!("{TOOL}/bin/sh\n").as_bytes());
         let source = tempfile::tempdir().unwrap();
@@ -804,6 +837,20 @@ fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
             .join("archive");
         assert_eq!(fs::read(copy).unwrap(), header);
     }
+}
+
+/// The archive check reads the original bytes. A store directory can write
+/// `ustar` where a tar header has its magic, or a damaged header's bytes,
+/// and neither makes another file an archive.
+#[test]
+fn store_renaming_finds_archives_in_the_original_bytes() {
+    let paths = crate::paths::Paths::store(Path::new("/tmp/ustar"), &[object(LIB)]).unwrap();
+    let mut report = crate::Report::default();
+    let mut data = format!("{}{LIB}/lib\n", " ".repeat(252)).into_bytes();
+    data.resize(600, b' ');
+    crate::binary::rewrite(&mut data, &paths, &mut report).unwrap();
+    assert_eq!(&data[257..262], b"ustar");
+    assert_eq!(report.text_files_changed, 1);
 }
 
 /// Only an ASCII directory keeps ASCII-only strings, such as CPython's short

@@ -145,6 +145,10 @@ impl CopyState {
                 INPUT_LIMIT >> 20
             )));
         }
+        // From the original bytes, which the rename could make look like one.
+        let archive = binary::checksummed_archive(size, |at, buffer| {
+            std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), buffer, at)
+        })?;
         let mut file = File::create_new(output)?;
         let mut hash = file_digest(executable);
         let renamed = rename_stream(&mut reader, &mut file, &mut hash, paths)?;
@@ -152,7 +156,10 @@ impl CopyState {
             return Err(invalid("file size changed during relocation"));
         }
         if renamed.changed {
-            binary::count_renamed(&renamed.head, || renamed.text, &mut self.report)?;
+            if let Some(kind) = archive {
+                return Err(binary::stale_archive(kind));
+            }
+            binary::count_renamed(&renamed.head, || renamed.text, &mut self.report);
         }
         file.set_permissions(Permissions::from_mode(if executable {
             0o755
@@ -596,9 +603,8 @@ pub(super) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 // overlap by one byte less see every reference. A reference that reaches the
 // end of a chunk waits for the next one, so its whole name is checked.
 pub(crate) const CHUNK: usize = 1 << 20;
-// Long enough for every format [binary::count_renamed] recognizes, up to
-// the end of a tar header.
-const HEAD: usize = 512;
+// Long enough for every format [binary::count_renamed] recognizes.
+const HEAD: usize = 64;
 
 pub(crate) struct Renamed {
     pub(crate) changed: bool,
