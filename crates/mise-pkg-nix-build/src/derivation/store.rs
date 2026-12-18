@@ -765,7 +765,65 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
 }
 
 /// Let the owner remove every directory below `path`, however deep a builder
+/// nested it. Symlinks are never followed: each directory is changed and
+/// opened through its parent's descriptor, and checked against what was
+/// found, so a process the builder left running cannot redirect the walk.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn make_writable(path: &Path) -> io::Result<()> {
+    use rustix::fs::{self as rfs, Dir};
+
+    let Some(root) = writable_dir(rfs::CWD, path)? else {
+        return Ok(());
+    };
+    let mut pending = vec![root];
+    while let Some(dir) = pending.pop() {
+        for entry in Dir::read_from(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name != c"." && name != c".." {
+                pending.extend(writable_dir(&dir, name)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Give the owner full access to `name` in `dir` and open it, if it is a
+/// directory. Linux builds leave no process behind, as Bubblewrap's PID
+/// namespace ends with them, and Linux cannot change a mode without
+/// following a link.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn writable_dir<Fd: std::os::fd::AsFd, P: rustix::path::Arg + Copy>(
+    dir: Fd,
+    name: P,
+) -> io::Result<Option<std::os::fd::OwnedFd>> {
+    use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags};
+
+    let found = rfs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(found.st_mode as rfs::RawMode) != FileType::Directory {
+        return Ok(None);
+    }
+    #[cfg(target_os = "macos")]
+    let flags = AtFlags::SYMLINK_NOFOLLOW;
+    #[cfg(not(target_os = "macos"))]
+    let flags = AtFlags::empty();
+    rfs::chmodat(&dir, name, Mode::RWXU, flags)?;
+    let opened = rfs::openat(
+        &dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let now = rfs::fstat(&opened)?;
+    if (now.st_dev, now.st_ino) != (found.st_dev, found.st_ino) {
+        return Err(io::Error::other("directory changed during removal"));
+    }
+    Ok(Some(opened))
+}
+
+/// Let the owner remove every directory below `path`, however deep a builder
 /// nested it. Symlinks are never followed.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn make_writable(path: &Path) -> io::Result<()> {
     let mut pending = vec![path.to_path_buf()];
     while let Some(dir) = pending.pop() {

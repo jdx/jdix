@@ -178,3 +178,60 @@ fn store_directories_must_be_private_short_and_empty() {
         ErrorKind::InvalidData
     );
 }
+
+/// A process the builder left running may swap an output's directory for a
+/// link to host files while it is restored. However the walk interleaves
+/// with the swaps, it fails or copies what the builder wrote, never the
+/// host's files.
+#[test]
+fn restore_never_follows_entries_swapped_for_links() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = store_dir();
+    let host = tempfile::tempdir().unwrap();
+    fs::write(host.path().join("secret"), "host").unwrap();
+    let built = store.path().join(&OUT[11..]);
+    fs::create_dir_all(built.join("sub")).unwrap();
+    fs::write(built.join("sub/secret"), "build").unwrap();
+    symlink(host.path(), built.join("link")).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = std::thread::spawn({
+        let (stop, built) = (stop.clone(), built.clone());
+        move || {
+            let (sub, parked, link) = (built.join("sub"), built.join("parked"), built.join("link"));
+            while !stop.load(Ordering::Relaxed) {
+                let _ = fs::rename(&sub, &parked);
+                let _ = fs::rename(&link, &sub);
+                let _ = fs::rename(&sub, &link);
+                let _ = fs::rename(&parked, &sub);
+            }
+        }
+    });
+    fn contents(path: &Path, found: &mut Vec<String>) {
+        let meta = path.symlink_metadata().unwrap();
+        if meta.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                contents(&entry.unwrap().path(), found);
+            }
+        } else if meta.is_file() {
+            found.push(fs::read_to_string(path).unwrap());
+        }
+    }
+    let targets = tempfile::tempdir().unwrap();
+    let mut restored = 0;
+    for round in 0..500 {
+        let target = targets.path().join(round.to_string());
+        if restore_store(&built, &target, store.path()).is_ok() {
+            restored += 1;
+            let mut found = Vec::new();
+            contents(&target, &mut found);
+            assert!(!found.iter().any(|text| text == "host"), "{found:?}");
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().unwrap();
+    // The walk raced the swaps rather than only ever failing early.
+    assert!(restored > 0);
+}

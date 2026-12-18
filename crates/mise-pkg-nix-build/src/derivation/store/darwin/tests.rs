@@ -116,7 +116,7 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
 /// `attrs` uses structured attributes and both of its outputs.
 const MULTI_SCRIPT: &str = r#"
 test "${#NIX_STORE}" = 10
-test "$NIX_BUILD_TOP" = "$NIX_STORE/.build"
+test "$NIX_BUILD_TOP" = "$NIX_STORE/.build-88888888888888888888888888888888"
 test "$TMPDIR" = "$NIX_BUILD_TOP" && test "$PWD" = "$NIX_BUILD_TOP"
 test "$HOME" = /homeless-shelter
 test "$out" = "$NIX_STORE/77777777777777777777777777777777-multi"
@@ -241,7 +241,12 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(
         lines[..4],
-        [DEV, &format!("{TOOL}/data"), "/nix/store/.build/x", "plain"]
+        [
+            DEV,
+            &format!("{TOOL}/data"),
+            "/nix/store/.build-88888888888888888888888888888888/x",
+            "plain"
+        ]
     );
     // The private store directory is gone.
     assert_eq!(format!("/tmp/{}", lines[4]), MULTI_STORE);
@@ -315,8 +320,20 @@ fn failed_builders_report_their_status() {
     ));
 }
 
-/// Removes whatever a test placed at [MULTI_STORE], even on a panic.
-struct Placed;
+/// Removes whatever a test placed at [MULTI_STORE], even on a panic. Only
+/// [Placed::claim] makes one, when nothing else is there.
+struct Placed(());
+
+impl Placed {
+    fn claim() -> Self {
+        let path = Path::new(MULTI_STORE);
+        assert!(
+            path.symlink_metadata().is_err(),
+            "{MULTI_STORE} exists; remove it to run this test"
+        );
+        Placed(())
+    }
+}
 
 impl Drop for Placed {
     fn drop(&mut self) {
@@ -350,7 +367,7 @@ fn mark(store: &Path) {
 #[test]
 fn stale_store_directories_are_emptied_and_others_left_alone() {
     let _serial = serial();
-    let _placed = Placed;
+    let _placed = Placed::claim();
     let json = multi(None);
     let store = Path::new(MULTI_STORE);
     let rejected = |result: Result<String, BuildError>| {
@@ -394,7 +411,7 @@ fn stale_store_directories_are_emptied_and_others_left_alone() {
 #[test]
 fn processes_left_running_are_stopped_or_left_behind() {
     let _serial = serial();
-    let _placed = Placed;
+    let _placed = Placed::claim();
     // A background job of the first builder would write the second
     // build's output if it survived. Another process leaves the group and
     // holds the log open for 30 seconds.

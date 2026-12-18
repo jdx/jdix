@@ -15,14 +15,18 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-/// The build directory inside the private store directory. It cannot name a
-/// store object, and anything a build records about it is restored as
-/// `/nix/store/.build`, the same for every build.
-const BUILD: &str = ".build";
+/// The build directory inside the private store directory is this and the
+/// hash part of the first output, the same in every build of a derivation.
+/// It cannot name a store object, and anything a build records about it is
+/// restored as `/nix/store/.build-<hash>`. A process that outlived a build
+/// of another derivation whose store directory has the same name cannot
+/// reach it.
+const BUILD: &str = ".build-";
 
 #[cfg(test)]
 mod tests;
@@ -144,6 +148,15 @@ impl StorePlan {
         Ok(host_shell)
     }
 
+    /// See [BUILD].
+    fn build_name(&self) -> Result<String, BuildError> {
+        let first = self.outputs.values().next();
+        let hash = first
+            .and_then(|name| name.get(..32))
+            .ok_or_else(|| Invalid("no outputs".into()))?;
+        Ok(format!("{BUILD}{hash}"))
+    }
+
     fn run_in(&self, store: &Path, physical: &Path, host_shell: bool) -> Result<Built, BuildError> {
         let store_text = store
             .to_str()
@@ -151,14 +164,15 @@ impl StorePlan {
         let trees = relocation_trees(self.closure.values());
         mise_pkg_relocate::relocate_store(&trees, store)?;
 
-        let build = physical.join(BUILD);
+        let build_name = self.build_name()?;
+        let build = physical.join(&build_name);
         fs::DirBuilder::new().mode(0o700).create(&build)?;
         for (file, text) in &self.build_files {
             let path = build.join(file);
             fs::write(&path, self.local(text, store_text)?)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         }
-        let top = format!("{store_text}/{BUILD}");
+        let top = format!("{store_text}/{build_name}");
         let mut command = Command::new(self.local(&self.builder, store_text)?);
         command.env_clear();
         for arg in &self.args {
@@ -199,9 +213,13 @@ impl StorePlan {
         // Close the parent's write ends so the log ends with the build.
         drop(sandboxed);
         let (finished, logged) = mpsc::channel();
-        thread::spawn(move || {
-            forward(log);
-            let _ = finished.send(());
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = thread::spawn({
+            let stop = stop.clone();
+            move || {
+                forward(log, &stop);
+                let _ = finished.send(());
+            }
         });
         let status = child.wait().map_err(SandboxError::Launch)?;
         // Stop what the builder left running in its process group, then
@@ -218,7 +236,10 @@ impl StorePlan {
                 result => result?,
             }
         }
-        let _ = logged.recv_timeout(Duration::from_secs(1));
+        if logged.recv_timeout(Duration::from_secs(1)).is_err() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let _ = reader.join();
         if !status.success() {
             return Err(BuildError::Failed(status));
         }
@@ -228,7 +249,7 @@ impl StorePlan {
         for entry in fs::read_dir(physical)? {
             let name = entry?.file_name();
             let known = name.to_str().is_some_and(|name| {
-                name == BUILD
+                name == build_name
                     || name == DONE
                     || outputs.contains(name)
                     || self.closure.contains_key(name)
@@ -275,12 +296,26 @@ impl StorePlan {
     }
 }
 
-/// Copy a build log to stderr until every writer has exited. A failed write
-/// drops the rest rather than stall the builder.
-fn forward(mut log: impl Read) {
+/// Copy a build log to stderr until every writer has exited, or until
+/// `stop` once the builder has, when a process that left its group holds
+/// the pipe open. A failed write drops the rest rather than stall the
+/// builder.
+fn forward(mut log: io::PipeReader, stop: &AtomicBool) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
     let mut stderr = io::stderr();
     let mut buffer = [0; 8192];
-    loop {
+    let wait = Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000,
+    };
+    while !stop.load(Ordering::Relaxed) {
+        match poll(&mut [PollFd::new(&log, PollFlags::IN)], Some(&wait)) {
+            Ok(0) => continue,
+            Ok(_) => (),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+        }
         match log.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
