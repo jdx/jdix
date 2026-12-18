@@ -71,7 +71,7 @@ case $(uname -sm) in
     mise_checksum=05e5e54d05d5babc491f7eae3173a55d73a17101c0391d0d9102b09578db1119
     rust_target=x86_64-unknown-linux-gnu
     rustup_checksum=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
-    # jactionlint uses shellcheck for workflow scripts. Native tests need
+    # arbitre uses shellcheck for workflow scripts. Native tests need
     # pkg-config and a C toolchain. Install only what the image lacks.
     packages=()
     missing cc && packages+=(build-essential)
