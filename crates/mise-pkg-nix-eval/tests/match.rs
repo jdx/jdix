@@ -517,3 +517,15 @@ fn nested_and_counted_matches_are_bounded_before_forcing_the_subject() {
         Err(Error::Limit)
     );
 }
+
+#[test]
+fn whole_subject_capture_fits_the_default_budget() {
+    for (pattern, size) in [("(.*)", 120_000), ("^(.*)$", 200_000)] {
+        let text = "x".repeat(size);
+        let source = format!(r#"builtins.match "{pattern}" "{text}""#);
+        assert_eq!(
+            evaluate(&source),
+            Ok(Value::List(vec![Value::String(text)]))
+        );
+    }
+}

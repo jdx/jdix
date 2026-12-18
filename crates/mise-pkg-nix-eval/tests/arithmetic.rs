@@ -267,3 +267,14 @@ fn numeric_builtins_are_curried_and_never_concatenate() {
         assert_eq!(evaluate(expr), Err(Error::Overflow), "{expr}");
     }
 }
+
+#[test]
+fn builtin_add_preserves_negative_zero_while_infix_add_starts_at_positive_zero() {
+    // A negative literal uses unary subtraction. JSON preserves the sign.
+    let source = r#"let z = builtins.fromJSON "-0.0"; in
+        builtins.toJSON (builtins.add z z) == "-0.0"
+        && builtins.toJSON (__add z z) == "-0.0"
+        && builtins.toJSON (builtins.add z 0) == "0.0"
+        && builtins.toJSON (z + z) == "0.0""#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+}

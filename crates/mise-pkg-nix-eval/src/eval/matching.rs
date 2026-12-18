@@ -127,6 +127,7 @@ struct Pattern {
     start: usize,
     captures: usize,
     order: Vec<usize>,
+    whole_captures: usize,
 }
 
 impl Pattern {
@@ -140,11 +141,30 @@ impl Pattern {
             captures: 0,
             charge,
         };
-        let expr = parser.expression(0)?;
+        let mut expr = parser.expression(0)?;
         if parser.bytes.next().is_some() {
             return Err(INVALID);
         }
+        // A capture enclosing the entire expression always participates
+        // and spans the subject. Its endpoints need no table rows.
+        let mut whole_captures = 0;
+        while let [terms] = expr.0.as_mut_slice() {
+            // Match always consumes the whole subject. Anchors around
+            // this sole branch are redundant, even inside a full capture.
+            if matches!(terms.first(), Some(Term::Begin)) {
+                terms.remove(0);
+            }
+            if matches!(terms.last(), Some(Term::End)) {
+                terms.pop();
+            }
+            let [Term::Capture(_, inner, None)] = terms.as_mut_slice() else {
+                break;
+            };
+            whole_captures += 1;
+            expr = std::mem::take(inner);
+        }
         let mut result = Self {
+            whole_captures,
             steps: vec![Step::Accept],
             start: 0,
             captures: parser.captures,
@@ -266,6 +286,7 @@ impl Pattern {
         // Only walk the winning path. A capture skipped by a later
         // iteration retains its most recent participating match.
         let mut slots = vec![[None; 2]; self.captures];
+        slots[..self.whole_captures].fill([Some(0), Some(text.len())]);
         let mut i = self.start;
         let mut pos = 0;
         loop {
@@ -314,9 +335,19 @@ impl<'a> Eval<'a> {
         };
         let width = text.len() + 1;
         let cells = width.checked_mul(pattern.steps.len()).ok_or(Error::Limit)?;
-        // Charge each cell for both reachability and the walk that
-        // reconstructs captures. Only one boolean is retained per cell.
-        self.charge(cells.checked_mul(16).ok_or(Error::Limit)?)?;
+        // Precharge every cell. A split tests reachability in the same
+        // column. Byte tests and capture writes do more work. In particular,
+        // a byte, its greedy split and the accepting state still cost the
+        // same 32 units per offset as a single repeated atom did previously.
+        let work: usize = pattern
+            .steps
+            .iter()
+            .map(|step| match step {
+                Step::Accept | Step::Split(..) => 8,
+                Step::Save(..) | Step::Anchor(..) | Step::Byte(..) => 16,
+            })
+            .sum();
+        self.charge(width.checked_mul(work).ok_or(Error::Limit)?)?;
         let Some(captures) = pattern.boundaries(text.as_bytes(), cells) else {
             return Ok(Head::Null);
         };

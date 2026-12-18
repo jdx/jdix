@@ -6,9 +6,8 @@ use crate::{Error, Result};
 #[cfg(feature = "verified-sources")]
 use std::rc::Rc;
 
-// Nix starts a floating sum with positive zero, even for two negative zeros.
 fn float_sum<'a>(x: f64, y: f64) -> Result<Head<'a>> {
-    let sum = 0.0 + x + y;
+    let sum = x + y;
     if !sum.is_finite() {
         return Err(Error::Unsupported("non-finite sum"));
     }
@@ -57,6 +56,9 @@ impl<'a> Eval<'a> {
         _depth: usize,
     ) -> Result<Head<'a>> {
         Ok(match (op, left, right) {
+            // Infix addition starts with positive zero. The numeric
+            // builtin adds directly, preserving the sign of -0.0 + -0.0.
+            (Arithmetic::Add, Head::Float(x), Head::Float(y)) => return float_sum(0.0 + x, y),
             (
                 Arithmetic::Add,
                 x @ (Head::String(_) | Head::ContextString(..)),
