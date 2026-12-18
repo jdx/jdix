@@ -392,6 +392,9 @@ fn check_signed_rpath(arch_flags: &[&str]) {
             .unwrap()
             .success()
     );
+    let plain = binary::Unsigned::prepare(&binary, &binary)
+        .unwrap()
+        .unwrap();
     let plist = source.path().join("entitlements.plist");
     fs::write(
         &plist,
@@ -418,6 +421,13 @@ fn check_signed_rpath(arch_flags: &[&str]) {
         assert!(!result.stdout.is_empty());
         result.stdout
     };
+    // Even a valid signature cannot introduce entitlements into a batch.
+    assert!(plain.read_signed().is_err());
+    assert!(
+        binary::Unsigned::prepare(&binary, &binary)
+            .unwrap()
+            .is_none()
+    );
     let original = entitlements(&binary);
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     assert_eq!(report.macho_files_signed, 1);
@@ -514,4 +524,53 @@ fn separate_trees_relocate_like_one_extracted_store() {
     fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
     let pairs = [(jq.clone(), first.path().to_owned())];
     assert!(relocate_trees(&pairs, &nested, &nested).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn scratch_signing_matches_individual_images_at_the_same_paths() {
+    use std::process::Command;
+
+    let source = private();
+    let output = private();
+    let object = jq().remove(0);
+    let tree = input(source.path(), &object);
+    fs::create_dir(&tree).unwrap();
+    let file = source.path().join("main.c");
+    fs::write(&file, "int main(void) { return 0; }").unwrap();
+    let image = tree.join("00");
+    assert!(
+        Command::new("/usr/bin/cc")
+            .arg(&file)
+            .arg("-o")
+            .arg(&image)
+            .arg(format!("-Wl,-rpath,{}/lib", object.store_path))
+            .status()
+            .unwrap()
+            .success()
+    );
+    // More than one batch, including other node types in digest order.
+    for i in 1..35 {
+        fs::copy(&image, tree.join(format!("{i:02}"))).unwrap();
+    }
+    fs::write(tree.join("03-text"), &object.store_path).unwrap();
+    symlink("00", tree.join("05-link")).unwrap();
+    fs::create_dir(tree.join("07-dir")).unwrap();
+    fs::copy(&image, tree.join("07-dir/inner")).unwrap();
+    let prefix = output.path();
+    // A single image at a store object root has no sibling directory.
+    let single = jq().remove(1);
+    let standalone = input(source.path(), &single);
+    fs::copy(&image, &standalone).unwrap();
+    let trees = [(object, tree), (single, standalone)];
+    let serial = relocate_trees(&trees, prefix, prefix).unwrap();
+    assert_eq!(serial.macho_files_signed, 37);
+    let root = &serial.objects[0].path;
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_file(&serial.objects[1].path).unwrap();
+    let batch = crate::relocate_scratch(&trees, prefix).unwrap();
+    assert_eq!(serial.objects, batch);
+    serial.verify_at(prefix).unwrap();
+    // An individual signature must still verify on a partial final batch.
+    binary::verify(&[root.join("34")]).unwrap();
 }
