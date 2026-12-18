@@ -112,7 +112,7 @@ fn rejects_a_toolchain_outside_the_declared_vendor_inputs() {
 }
 
 #[test]
-#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
+#[ignore = "requires Linux Bubblewrap, /dev/shm tmpfs and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
 fn runs_the_vetted_vendor_command_and_checks_the_fixed_output() {
     const CHILD: &str = "MISE_PKG_TEST_GO_VENDOR_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -163,14 +163,34 @@ printf 'example.org/module\n' > "$4/modules.txt"
     );
     let tool = tool(&dirs, &go, script.as_bytes(), Some(&shell));
     let proxy = proxy();
+    // Use the existing tmpfs for this tiny synthetic fixture and test the
+    // capacity boundary without trying to fill it.
+    let work = tempfile::tempdir_in("/dev/shm").unwrap();
+    let volume = rustix::fs::statfs(work.path()).unwrap();
+    let limits = GoVendorLimits {
+        work_bytes: volume.f_blocks * volume.f_bsize as u64,
+        ..GoVendorLimits::default()
+    };
+    let rejected = root.vendor_go_modules_trusted(
+        &closure,
+        &closure.drv_path,
+        &tool,
+        &proxy,
+        (&dirs.store, work.path()),
+        GoVendorLimits {
+            work_bytes: limits.work_bytes - 1,
+            ..limits
+        },
+    );
+    assert!(matches!(rejected, Err(BuildError::Invalid(message)) if message.contains("tmpfs")));
     let result = root
         .vendor_go_modules_trusted(
             &closure,
             &closure.drv_path,
             &tool,
             &proxy,
-            (&dirs.store, &dirs.builds),
-            GoVendorLimits::default(),
+            (&dirs.store, work.path()),
+            limits,
         )
         .unwrap();
     assert_eq!(result.store_path, output);
@@ -179,12 +199,12 @@ printf 'example.org/module\n' > "$4/modules.txt"
     let wrong = script.replace("example.org/module", "example.org/changed");
     let slow = format!("#!{BUSYBOX}/bin/sh\nwhile :; do :; done\n");
     for (script, limits, expected_error) in [
-        (wrong, GoVendorLimits::default(), io::ErrorKind::InvalidData),
+        (wrong, limits, io::ErrorKind::InvalidData),
         (
             slow,
             GoVendorLimits {
                 wall_time: Duration::from_millis(100),
-                ..GoVendorLimits::default()
+                ..limits
             },
             io::ErrorKind::TimedOut,
         ),
@@ -196,11 +216,11 @@ printf 'example.org/module\n' > "$4/modules.txt"
             &closure.drv_path,
             &tool,
             &proxy,
-            (&dirs.store, &dirs.builds),
+            (&dirs.store, work.path()),
             limits,
         );
         assert!(matches!(error, Err(BuildError::Io(err)) if err.kind() == expected_error));
         assert!(!dirs.store.join(base(&output)).exists());
-        assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+        assert_eq!(work.path().read_dir().unwrap().count(), 0);
     }
 }

@@ -25,6 +25,8 @@ pub struct GoVendorLimits {
     pub address_space_bytes: u64,
     /// Maximum size of one file written by the tool.
     pub file_bytes: u64,
+    /// Maximum total capacity of the dedicated work tmpfs.
+    pub work_bytes: u64,
 }
 
 impl Default for GoVendorLimits {
@@ -34,6 +36,7 @@ impl Default for GoVendorLimits {
             cpu_seconds: 45,
             address_space_bytes: 4 << 30,
             file_bytes: 128 << 20,
+            work_bytes: 512 << 20,
         }
     }
 }
@@ -57,12 +60,20 @@ impl LocalFlake {
     /// authenticated flake closure. This supports the ordinary root-module
     /// `go mod vendor` recipe using a source tree carried by the closure.
     ///
+    /// Structured attributes are unsupported. The recipe and its native
+    /// inputs must be recorded as ordinary environment strings.
+    ///
     /// Supply the declared Go toolchain as an authenticated [CachedProgram]
     /// selecting its `bin/go`. The source, proxy input and signed toolchain
     /// are read-only during execution. Use a private store and work directory
     /// under trusted, stable ancestors. Keep the cached program and its
     /// closure immutable throughout the call. The isolated command uses a
     /// local file proxy and runs under Linux Bubblewrap and `prlimit`.
+    ///
+    /// Pass (store, work) as directories. Provide a dedicated size-limited
+    /// Linux tmpfs for work (512 MiB by default, e.g. a private Bubblewrap
+    /// `--size 536870912 --tmpfs /work` mount). Its filesystem capacity
+    /// bounds all output files together before the NAR is checked.
     ///
     /// The successful NAR matches the derivation's exact output digest and
     /// store path. It can be passed to [Self::plan_with_fixed_nars].
@@ -81,6 +92,7 @@ impl LocalFlake {
                 limits.cpu_seconds,
                 limits.address_space_bytes,
                 limits.file_bytes,
+                limits.work_bytes,
             ]
             .into_iter()
             .any(|value| value == 0 || value > max_scalar)
@@ -183,6 +195,7 @@ impl LocalFlake {
             ));
         }
 
+        check_work_volume(work, limits.work_bytes)?;
         check_sandbox()?;
         let source = install_source(store, source, source_nar)?;
         let proxy_path =
@@ -219,6 +232,23 @@ impl LocalFlake {
             nar,
         })
     }
+}
+
+fn check_work_volume(work: &Path, limit: u64) -> Result<(), BuildError> {
+    // Linux TMPFS_MAGIC (linux/magic.h). Check the capacity, not free
+    // space, which could increase while Go is running. An unlimited tmpfs
+    // reports zero blocks.
+    let volume = rustix::fs::statfs(work).map_err(io::Error::from)?;
+    if volume.f_type != 0x0102_1994
+        || volume.f_bsize <= 0
+        || volume.f_blocks == 0
+        || volume.f_blocks > limit / volume.f_bsize as u64
+    {
+        return Err(BuildError::Invalid(format!(
+            "Go vendor work requires a dedicated tmpfs limited to {limit} bytes or less"
+        )));
+    }
+    Ok(())
 }
 
 fn unsupported() -> BuildError {
