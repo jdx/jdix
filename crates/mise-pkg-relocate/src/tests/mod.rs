@@ -497,6 +497,50 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
     assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
 }
 
+// Only verbatim references are relocated. CPython folds an indexed path
+// literal into a constant without the path, so the cache keeps `'n'` while
+// recording the relocated source's hash, as for any compiled artifact.
+#[test]
+fn checked_cpython_bytecode_keeps_constants_folded_from_a_path() {
+    let objects = jq();
+    let jq = &objects[5];
+    let text = format!("CHAR = \"{}\"[1]\n", objects[0].store_path);
+    let pyc = |source: &[u8]| {
+        let magic = 3531 | 0x0a0d << 16;
+        let mut data = u32::to_le_bytes(magic).to_vec();
+        data.extend([3, 0, 0, 0]);
+        data.extend(binary::python::source_hash(magic, source));
+        data.extend(b"\xe3");
+        data.extend([0; 20]);
+        data.extend(b"s\0\0\0\0)\x01z\x01n)\0)\0s\0\0\0\0z\x04x.pyz\x01xz\x01x");
+        data.extend([1, 0, 0, 0]);
+        data.extend(b"s\0\0\0\0s\0\0\0\0");
+        data
+    };
+    let source = private();
+    for object in &objects {
+        fs::create_dir(input(source.path(), object)).unwrap();
+    }
+    let lib = input(source.path(), jq).join("lib");
+    fs::create_dir_all(lib.join("__pycache__")).unwrap();
+    fs::write(lib.join("x.py"), &text).unwrap();
+    fs::write(
+        lib.join("__pycache__/x.cpython-312.pyc"),
+        pyc(text.as_bytes()),
+    )
+    .unwrap();
+    let output = private();
+    let report = relocate(source.path(), output.path(), private().path(), &objects).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 1);
+    let alias = report.objects[5].path.file_name().unwrap();
+    let lib = output.path().join(alias).join("lib");
+    let relocated = fs::read(lib.join("x.py")).unwrap();
+    assert_ne!(relocated, text.as_bytes());
+    let cache = fs::read(lib.join("__pycache__/x.cpython-312.pyc")).unwrap();
+    assert_eq!(cache, pyc(&relocated));
+    assert_eq!(cache[16..], pyc(text.as_bytes())[16..]);
+}
+
 #[test]
 fn preserve_store_mentions_and_directory_required_link_suffixes() {
     let objects = jq();
