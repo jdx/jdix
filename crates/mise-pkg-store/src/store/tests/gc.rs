@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 mod history;
 mod install;
 mod locked;
+mod reclaim;
 
 fn fixture() -> Cache {
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);

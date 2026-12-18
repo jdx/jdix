@@ -242,7 +242,7 @@ fn read(history: &Path, count: usize, now: u64) -> io::Result<HashMap<[u8; 32], 
     Ok(ages)
 }
 
-fn save(history: &Path, plan: &Plan<'_>, now: u64) -> io::Result<()> {
+pub(super) fn save(history: &Path, plan: &Plan<'_>, now: u64) -> io::Result<()> {
     let mut bytes = now.to_be_bytes().to_vec();
     for entry in &plan.objects {
         if let Some(since) = entry.unreferenced_since {

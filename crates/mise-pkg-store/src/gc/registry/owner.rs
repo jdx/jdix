@@ -287,7 +287,7 @@ fn ensure_archive(directory: &Path, dir: &File) -> io::Result<File> {
     Ok(archive)
 }
 
-fn open_history(directory: &Path) -> io::Result<Option<File>> {
+pub(super) fn open_history(directory: &Path) -> io::Result<Option<File>> {
     match store::open_private(&directory.join(RETIRED)) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),

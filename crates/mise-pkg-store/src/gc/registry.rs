@@ -1,5 +1,5 @@
 use super::{
-    CandidateOrder, Entry, Error, Graph, Inventory, Object, Plan, Root, RootKind, decide, validate,
+    CandidateOrder, Error, Graph, Inventory, Object, Plan, Root, RootKind, decide, validate,
 };
 use crate::{
     Client, metadata,
@@ -17,7 +17,11 @@ use std::path::{Path, PathBuf};
 mod history;
 mod install;
 mod inventory;
+mod reclaim;
 pub use install::LeasedInstall;
+#[cfg(test)]
+pub(crate) use reclaim::INTERRUPT;
+pub use reclaim::Reclaimed;
 
 const DIRECTORY: &str = ".mise-pkg-roots-v1";
 const PENDING: &str = ".pending-";
@@ -127,7 +131,7 @@ pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<St
 /// first individual owner is recorded, earlier readers cannot plan and
 /// earlier writers cannot arbitrate conflicting identities.
 /// Pins and [Lease::record_receipt] are permanent. Installations and
-/// applications can retire individual records. No objects are removed.
+/// applications can retire individual records. Only [Self::reclaim] removes objects.
 /// A durable root commits to the signed metadata of the root object. Callers
 /// still authenticate the full transitive inventory for every snapshot.
 /// In an initialized store, publication checks the new name against existing
@@ -143,7 +147,7 @@ pub struct Registry {
 // One acquisition must span both operations and the candidate inspection.
 struct Observation<'a> {
     registry: &'a Registry,
-    _activity: StoreLock,
+    activity: StoreLock,
 }
 
 /// Keep this guard alive from before using an object through publication of
@@ -236,7 +240,9 @@ impl Registry {
 
     /// Lease a verified identity before installation or use. A live lease
     /// for a still-missing object prevents a complete plan. If inventory
-    /// evidence exists, the lease must match its signed identity.
+    /// evidence exists, the lease must match its signed identity. After
+    /// reclamation a retained proof with no tree returns NotFound. Reinstall
+    /// before retrying. A lease alone never verifies an installed tree.
     pub fn lease<'a>(&'a self, object: &'a Object) -> io::Result<Lease<'a>> {
         Ok(Lease {
             registry: self,
@@ -302,7 +308,12 @@ impl Registry {
             let guard = StoreLock::shared(dir)?;
             // A concurrent inventory writer checks live leases under the
             // exclusive side of this lock. Check the reverse order here.
-            inventory::check_identity(&directory, object)?;
+            if inventory::check_identity(&directory, object)?.is_some() {
+                // The collector may have won the lock while this reader waited.
+                self.store
+                    .join(&object.store_path[metadata::PREFIX.len()..])
+                    .symlink_metadata()?;
+            }
             guard
         } else {
             self.prepare_durable(object, &activity, dir)?
@@ -337,7 +348,7 @@ impl Registry {
         let activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
         Ok(Observation {
             registry: self,
-            _activity: activity,
+            activity,
         })
     }
 
@@ -366,21 +377,9 @@ impl Registry {
     ) -> io::Result<T> {
         let observation = self.observation()?;
         let roots = external_roots()?;
-        let objects = observation.objects(client)?;
-        let entries: Vec<_> = objects
-            .iter()
-            .map(|object| Entry {
-                object,
-                unreferenced_since: None,
-            })
-            .collect();
-        let inventory = Inventory {
-            complete: true,
-            entries: &entries,
-            roots: &roots,
-        };
-        let plan = observation.observe(&inventory, now, grace)?;
-        inspect(&plan, plan.candidate_order())
+        observation.with_plan(client, now, grace, &roots, |plan| {
+            inspect(&plan, plan.candidate_order())
+        })
     }
 
     /// Dry run against caller-authenticated entries and all external roots.
@@ -462,7 +461,10 @@ impl Registry {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == history::DIRECTORY || name == inventory::DIRECTORY {
+            if name == history::DIRECTORY
+                || name == inventory::DIRECTORY
+                || name == reclaim::DIRECTORY
+            {
                 store::open_private(&entry.path())?;
                 continue;
             }

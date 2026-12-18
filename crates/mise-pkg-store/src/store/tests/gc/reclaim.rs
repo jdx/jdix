@@ -1,0 +1,181 @@
+use super::*;
+use crate::gc::{INTERRUPT, Reclaimed};
+
+mod recovery;
+
+const TRASH: &str = ".mise-pkg-reclaim-v1";
+const RECORD: &str = ".mise-pkg-roots-v1/reclaim-v1/record";
+
+fn package() -> Cache {
+    let bytes = tree("bin", "bin");
+    Cache::new(&bytes, &bytes)
+}
+
+fn install(registry: &Registry, cache: &Cache) -> Object {
+    registry
+        .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+        .unwrap()
+        .root()
+        .clone()
+}
+
+#[test]
+fn committed_prefix_preserves_unrelated_ages_and_rechecks_consumers() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let library = fixture();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let dependent = Cache::signed(DEP, ROOT, &bytes, &bytes);
+    let guard = registry
+        .install(&dependent.client, DEP, |key| {
+            Ok(if key.starts_with('0') {
+                library.fetch(key)
+            } else {
+                dependent.fetch(key)
+            })
+        })
+        .unwrap();
+    let output = guard.root().clone();
+    let dependency = guard.objects()[1].object.clone();
+    let run = |now, limit| registry.reclaim(&dependent.client, now, 10, limit, || Ok(vec![]));
+    assert_eq!(run(1, 2)?.objects, 0);
+    drop(guard);
+    assert_eq!(run(2, 2)?.objects, 0);
+    assert_eq!(
+        run(12, 1)?,
+        Reclaimed {
+            objects: 1,
+            nar_bytes: output.nar_size
+        }
+    );
+    assert_eq!(
+        registry.objects(&library.client)?,
+        std::slice::from_ref(&dependency)
+    );
+    assert_eq!(run(13, 1)?.objects, 1);
+    assert!(registry.objects(&library.client)?.is_empty());
+    assert!(registry.lease(&output).is_err());
+    let reinstalled = install(&registry, &library);
+    assert_eq!(reinstalled, dependency);
+    assert_eq!(run(14, 1)?.objects, 0);
+    let lease = registry.lease(&dependency)?;
+    assert_eq!(run(24, 1)?.objects, 0);
+    let app = registry.start_application(&dependency).unwrap();
+    drop(lease);
+    assert_eq!(run(35, 1)?.objects, 0);
+    let id = registry.record_installation(&dependency).unwrap();
+    app.finish()?;
+    assert_eq!(run(46, 1)?.objects, 0);
+    registry.retire_installation(&dependency, &id)?;
+    assert_eq!(run(47, 1)?.objects, 0);
+    let pin = Root {
+        kind: RootKind::Pin,
+        store_path: ROOT,
+        nar_hash: &dependency.nar_hash,
+    };
+    assert_eq!(
+        registry
+            .reclaim(&library.client, 57, 10, 1, || Ok(vec![pin]))?
+            .objects,
+        0
+    );
+    assert_eq!(run(58, 1)?.objects, 0);
+    registry.pin(&dependency)?;
+    assert_eq!(run(68, 1)?.objects, 0);
+    assert_eq!(fs::read(store.join(NAME))?, b"data");
+    Ok(())
+}
+
+#[test]
+fn competing_reader_cannot_get_a_lease_on_a_reclaimed_tree() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = package();
+    let object = install(&registry, &cache);
+    std::thread::scope(|scope| -> io::Result<()> {
+        let (entered, wait) = std::sync::mpsc::sync_channel(0);
+        let (resume, proceed) = std::sync::mpsc::sync_channel(0);
+        let registry = &registry;
+        let cache = &cache;
+        let gc = scope.spawn(move || {
+            registry.reclaim(&cache.client, 1, 0, 1, || {
+                entered.send(()).unwrap();
+                proceed.recv().unwrap();
+                Ok(vec![])
+            })
+        });
+        wait.recv().unwrap();
+        let locked = File::open(&store)?.try_lock_shared();
+        resume.send(()).unwrap();
+        assert!(matches!(locked, Err(fs::TryLockError::WouldBlock)));
+        assert_eq!(
+            registry.lease(&object).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(gc.join().unwrap()?.objects, 1);
+        Ok(())
+    })?;
+    assert!(!store.join(NAME).try_exists()?);
+    assert!(!store.join(TRASH).try_exists()?);
+    assert!(!store.join(RECORD).parent().unwrap().try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn bad_inputs_and_an_active_publisher_veto_the_entire_batch() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = fixture();
+    let object = install(&registry, &cache);
+    let run = || registry.reclaim(&cache.client, 1, 0, 2, || Ok(vec![]));
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    drop(
+        registry
+            .install(&dep.client, DEP, |key| {
+                assert_eq!(run().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                Ok(dep.fetch(key))
+            })
+            .unwrap(),
+    );
+    assert!(
+        registry
+            .reclaim(&cache.client, 1, 0, 2, || Err(io::Error::other(
+                "missing usage"
+            )))
+            .is_err()
+    );
+    assert!(
+        registry
+            .reclaim(&cache.client, 1, 0, 2, || Ok(vec![Root {
+                kind: RootKind::Receipt,
+                store_path: ROOT,
+                nar_hash: "wrong"
+            }]))
+            .is_err()
+    );
+    let unknown = store.join(TRASH);
+    fs::write(&unknown, b"foreign")?;
+    assert!(run().is_err());
+    assert_eq!(fs::read(&unknown)?, b"foreign");
+    fs::remove_file(unknown)?;
+    let proof =
+        store.join(".mise-pkg-roots-v1/narinfo-v1/11111111111111111111111111111111.narinfo");
+    let signed = fs::read_to_string(&proof)?;
+    fs::write(&proof, signed.replace("Sig: test:", "Sig: bad:"))?;
+    assert!(run().is_err());
+    fs::write(proof, signed)?;
+    let data = store.join(DEP.strip_prefix(PREFIX).unwrap());
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o600))?;
+    fs::write(&data, b"bad!")?;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o444))?;
+    assert!(run().is_err());
+    assert_eq!(fs::read(&data)?, b"bad!");
+    assert_eq!(fs::read(store.join(NAME))?, b"data");
+    assert!(registry.lease(&object).is_ok());
+    assert!(!store.join(RECORD).try_exists()?);
+    Ok(())
+}

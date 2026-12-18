@@ -1,4 +1,4 @@
-//! Dry-run reachability for one private store. No deletion.
+//! Reachability and explicit, locked reclamation for one private store.
 //!
 //! [plan] is purely in memory. On Linux and macOS, the optional registry
 //! reconciles a snapshot with installed objects and persistent root records.
@@ -16,13 +16,15 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use registry::{Lease, LeasedInstall, Registry};
+pub use registry::{Lease, LeasedInstall, Reclaimed, Registry};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use registry::{check_reuse, lock_publication, preflight};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{ApplicationLease, ClaimError};
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use registry::INTERRUPT;
 #[cfg(test)]
 mod tests;
 
