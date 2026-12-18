@@ -89,8 +89,12 @@ pub use derivation::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits};
-pub use mise_pkg_nix_eval::locked_inputs::nixos_release_path;
-pub use mise_pkg_nix_eval::verified::{Installable, ResolvedInstallable};
+pub use mise_pkg_nix_eval::locked_inputs::{
+    FetchPin, Location as FetchLocation, nixos_release_path,
+};
+pub use mise_pkg_nix_eval::verified::{
+    EvaluationStep, FetchTree, FlakeClosure, ImportedOutput, Installable, ResolvedInstallable,
+};
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FetchedSources, FlakeSources, GitSourceInfo, Request, SourceCache};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -424,7 +424,7 @@ fn captures_the_requested_build_output_without_relocating_sibling_references() {
     let dirs = Dirs::new();
     let plan = plan_multi(&closure, Some("doc"), &cache, &dirs).unwrap();
     let snapshot = plan
-        .execute_directory_trusted(&mut BuildCache::default(), no_upstream)
+        .execute_source_trusted(&mut BuildCache::default(), no_upstream)
         .unwrap();
     assert_eq!(plan.store_path(), APP_DOC);
     let source = snapshot.index().unwrap();
@@ -454,7 +454,7 @@ fn directory_replay_reopens_named_sibling_in_a_fresh_process() {
         assert_eq!(saved.store_path(), APP_DOC);
         let client = FakeCache::new().client();
         let replay = |closure| {
-            saved.replay_directory(
+            saved.replay_source(
                 &root,
                 closure,
                 &client,
@@ -480,7 +480,7 @@ fn directory_replay_reopens_named_sibling_in_a_fresh_process() {
     populate_multi(&mut cache, &shell, &[BUSYBOX, STDENV, SCRIPT2, LIB]);
     let dirs = Dirs::new();
     let client = cache.client();
-    let plan = RecordedPlan::for_directory(
+    let plan = RecordedPlan::for_source(
         &root,
         &producer,
         &client,
@@ -490,7 +490,7 @@ fn directory_replay_reopens_named_sibling_in_a_fresh_process() {
     )
     .unwrap();
     assert_eq!(plan.plan().output(), "doc");
-    let (snapshot, receipt) = plan.execute_directory_trusted().unwrap();
+    let (snapshot, receipt) = plan.execute_source_trusted().unwrap();
     let dir = dirs.store.parent().unwrap();
     let pin = receipt.publish(&dir.join("receipt")).unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -518,7 +518,7 @@ fn directory_replay_reopens_named_sibling_in_a_fresh_process() {
     fs::rename(&path, dir.join("moved")).unwrap();
     assert!(
         receipt
-            .replay_directory(&root, &producer, &client, &dirs.store, &dirs.builds)
+            .replay_source(&root, &producer, &client, &dirs.store, &dirs.builds)
             .is_err()
     );
     assert!(!path.exists());

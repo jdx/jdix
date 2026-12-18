@@ -3,7 +3,13 @@ mod inputs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod plan;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod retry;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod shallow;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use fetch::GitDemands;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use retry::retry;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};

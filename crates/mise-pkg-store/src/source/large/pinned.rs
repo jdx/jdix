@@ -1,6 +1,6 @@
 use super::{LargeSource, MAX_LINK_BYTES, VerifiedSource};
 use crate::nar;
-use crate::source::{Scan, TarballLimits};
+use crate::source::{RootPolicy, Scan, TarballLimits};
 use std::io;
 
 /// Immutable bytes verified against a caller-supplied pin. No digest or
@@ -18,7 +18,7 @@ impl TarballLimits {
     pub fn verify_nar(self, nar: Vec<u8>, nar_hash: &str) -> io::Result<PinnedArchive> {
         let max = self.nar_bytes.min(LargeSource::MAX_NAR);
         let digest = VerifiedSource::check_digest(&nar, nar_hash, max)?;
-        let entries = Scan::<false>::decode(&nar, nar.len())?.count;
+        let entries = Scan::<false>::decode(&nar, nar.len(), RootPolicy::Directory)?.count;
         if entries > self.entries.min(nar::MAX_NODES) {
             return Err(nar::invalid("source archive exceeds entry limit"));
         }
@@ -43,6 +43,12 @@ impl PinnedArchive {
 
     /// Index for evaluation with the stricter aggregate link target limit.
     pub fn index(&self) -> io::Result<LargeSource<'_>> {
-        VerifiedSource::index(&self.nar, self.digest, MAX_LINK_BYTES).map(LargeSource)
+        VerifiedSource::index(
+            &self.nar,
+            self.digest,
+            MAX_LINK_BYTES,
+            RootPolicy::Directory,
+        )
+        .map(LargeSource)
     }
 }

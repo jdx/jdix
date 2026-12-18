@@ -1,20 +1,20 @@
 use super::{LargeSource, MAX_LINK_BYTES, VerifiedSource};
-use crate::source::nar_from_directory_with_empty_dirs;
+use crate::source::{RootPolicy, nar_from_directory_with_empty_dirs};
 use base64::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Immutable local directory bytes and their SHA-256 identity. The identity
-/// describes the selected working tree. It is not an external trust pin.
-pub struct DirectorySnapshot {
+/// Immutable bytes from a local source tree or generated output. The
+/// SHA-256 identity describes these bytes and is not an external trust pin.
+pub struct SourceSnapshot {
     nar: Vec<u8>,
     digest: [u8; 32],
     hash: String,
 }
 
-impl DirectorySnapshot {
+impl SourceSnapshot {
     /// Capture the same selection as [nar_from_directory_with_empty_dirs].
     /// Keep the digest with the exact bytes used to compute it. External
     /// archives must still use [LargeSource::verify] with a trusted pin.
@@ -24,9 +24,21 @@ impl DirectorySnapshot {
         empty_dirs: &BTreeSet<PathBuf>,
     ) -> io::Result<Self> {
         let nar = nar_from_directory_with_empty_dirs(root, include, empty_dirs)?;
+        Ok(Self::from_nar(nar))
+    }
+
+    /// Capture an entire private derivation output, including a single
+    /// regular file written directly to the output path. The caller must
+    /// keep the parent stable and check the digest against the expected
+    /// output before trusting it. Symlink roots are rejected.
+    pub fn capture_output(root: &Path) -> io::Result<Self> {
+        crate::source::directory::output_nar(root).map(Self::from_nar)
+    }
+
+    fn from_nar(nar: Vec<u8>) -> Self {
         let digest = Sha256::digest(&nar).into();
         let hash = format!("sha256-{}", BASE64_STANDARD.encode(digest));
-        Ok(Self { nar, digest, hash })
+        Self { nar, digest, hash }
     }
 
     /// The exact canonical archive, independent of subsequent filesystem edits.
@@ -47,6 +59,62 @@ impl DirectorySnapshot {
     /// Rebuild a bounded index borrowing the immutable snapshot. Capture
     /// already enforced the large archive byte limit and hashed these bytes.
     pub fn index(&self) -> io::Result<LargeSource<'_>> {
-        VerifiedSource::index(&self.nar, self.digest, MAX_LINK_BYTES).map(LargeSource)
+        VerifiedSource::index(&self.nar, self.digest, MAX_LINK_BYTES, RootPolicy::Output)
+            .map(LargeSource)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::{Entry, TarballLimits};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn generated_files_keep_their_own_nar_and_do_not_become_flake_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("generated");
+        let bytes = b"\0foo\xff";
+        fs::write(&file, bytes).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        let archive = SourceSnapshot::capture_output(&file).unwrap();
+        assert!(SourceSnapshot::capture(&file, |_| true, &BTreeSet::new()).is_err());
+        let parent = SourceSnapshot::capture_output(dir.path()).unwrap();
+        let copy = parent
+            .index()
+            .unwrap()
+            .copied_nar_metered("generated", |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(archive.nar(), copy);
+        fs::write(&file, b"changed").unwrap();
+        let source = archive.index().unwrap();
+        assert_eq!(
+            source.resolve("").unwrap().1,
+            &Entry::Regular {
+                contents: bytes,
+                executable: true
+            }
+        );
+        assert!(source.file("default.nix").is_err());
+        assert!(LargeSource::verify(archive.nar(), archive.nar_hash()).is_err());
+        assert!(VerifiedSource::verify(archive.nar(), archive.nar_hash()).is_err());
+        assert!(
+            TarballLimits::default()
+                .verify_nar(copy, archive.nar_hash())
+                .is_err()
+        );
+        let link = dir.path().join("link");
+        symlink(&file, &link).unwrap();
+        assert!(SourceSnapshot::capture_output(&link).is_err());
+        let socket = dir.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(SourceSnapshot::capture_output(&socket).is_err());
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(LargeSource::MAX_NAR as u64 + 1)
+            .unwrap();
+        assert!(SourceSnapshot::capture_output(&file).is_err());
     }
 }

@@ -1,7 +1,8 @@
 //! Demand-driven shallow Git fetchTree resolution outside the evaluator.
 use super::{Fetch, Remote, failure, pack, packfile, tree, verify_tree};
 use crate::{
-    BuildError, FetchedSources, Installable, Request, ResolvedInstallable, ShallowGitSources,
+    BuildError, EvaluationStep, FetchTree, FetchedSources, Installable, Request,
+    ResolvedInstallable, ShallowGitSources,
 };
 use mise_pkg_nix_eval::Error;
 use mise_pkg_nix_eval::locked_inputs::FetchPin;
@@ -49,12 +50,7 @@ pub struct ShallowGitResolution {
 impl ShallowGitResolution {
     /// Recover the same verified source bytes for [ShallowGitSources::plan_sources].
     pub fn sources(&self) -> Result<ShallowGitSources<'_>, BuildError> {
-        let pairs = self
-            .snapshots
-            .iter()
-            .map(|(pin, a)| (pin, a.nar()))
-            .collect::<Vec<_>>();
-        ShallowGitSources::from_trusted_pins(&pairs)
+        sources(&self.snapshots)
     }
 
     /// The subset of the granted pins that was actually used, in demand order.
@@ -85,9 +81,54 @@ impl FetchedSources {
         system: &str,
         installable: Installable<'_>,
         policy: ShallowGitPolicy<'_>,
-        mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<ShallowGitResolution, BuildError> {
-        if policy.root_nar_hash != root.nar_hash() {
+        let git = GitDemands::new(root.nar_hash(), policy)?;
+        self.with_sources(|sources| {
+            crate::sources::retry(
+                installable,
+                git,
+                send,
+                |trees, _| {
+                    verified::resolve_installable_at_with_sources(
+                        &self.lock,
+                        root,
+                        "",
+                        sources,
+                        system,
+                        installable,
+                        SourceOptions {
+                            fetch_trees: trees,
+                            ..Default::default()
+                        },
+                    )
+                    .map(EvaluationStep::Resolved)
+                },
+                |_, _| Err(BuildError::Unsupported("generated imports disabled".into())),
+            )
+        })
+    }
+}
+
+fn sources(snapshots: &[(FetchPin, PinnedArchive)]) -> Result<ShallowGitSources<'_>, BuildError> {
+    let pairs = snapshots
+        .iter()
+        .map(|(pin, a)| (pin, a.nar()))
+        .collect::<Vec<_>>();
+    ShallowGitSources::from_trusted_pins(&pairs)
+}
+
+#[derive(Default)]
+pub(crate) struct GitDemands<'a> {
+    pending: BTreeMap<(Box<str>, Box<str>), Grant<'a>>,
+    snapshots: Vec<(FetchPin, PinnedArchive)>,
+    packs: usize,
+    limits: TarballLimits,
+}
+
+impl<'a> GitDemands<'a> {
+    pub(crate) fn new(root_hash: &str, policy: ShallowGitPolicy<'a>) -> Result<Self, BuildError> {
+        if policy.root_nar_hash != root_hash {
             return Err(BuildError::Invalid(
                 "shallow Git policy root hash mismatch".into(),
             ));
@@ -102,6 +143,7 @@ impl FetchedSources {
                 .ok_or_else(|| BuildError::Invalid("invalid shallow Git grant".into()))?;
             let grant = Grant {
                 pin,
+                cache: policy.cache,
                 url,
                 time,
                 rev: tree::hex_id(rev.as_bytes())
@@ -114,74 +156,77 @@ impl FetchedSources {
                 return Err(BuildError::Invalid("duplicate shallow Git grant".into()));
             }
         }
-        let indexed = self
-            .nars
+        Ok(Self {
+            pending,
+            packs: MAX_PACK_BYTES,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn with_trees<T>(
+        &self,
+        evaluate: impl FnOnce(&[FetchTree<'_>]) -> T,
+    ) -> Result<T, BuildError> {
+        let trees = self
+            .snapshots
             .iter()
-            .map(PinnedArchive::index)
+            .map(|(_, archive)| archive.index())
             .collect::<io::Result<Vec<_>>>()?;
-        let sources = self
-            .labels
+        let grants = self
+            .snapshots
             .iter()
-            .map(|(label, &i)| (label.clone(), &indexed[i]))
-            .collect();
-        let mut snapshots: Vec<(FetchPin, PinnedArchive)> = vec![];
-        let mut packs = MAX_PACK_BYTES;
-        let mut limits = TarballLimits::default();
-        loop {
-            let trees = snapshots
-                .iter()
-                .map(|(_, archive)| archive.index())
-                .collect::<io::Result<Vec<_>>>()?;
-            let grants = snapshots
-                .iter()
-                .zip(&trees)
-                .map(|((pin, _), index)| {
-                    verified::FetchTree::from_trusted_shallow_git(pin, index)
-                        .map_err(|err| BuildError::Invalid(err.to_string()))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let err = match verified::resolve_installable_at_with_sources(
-                &self.lock,
-                root,
-                "",
-                &sources,
-                system,
-                installable,
-                SourceOptions {
-                    fetch_trees: &grants,
-                    ..Default::default()
-                },
-            ) {
-                Ok(resolved) => {
-                    return Ok(ShallowGitResolution {
-                        resolved,
-                        snapshots,
-                    });
-                }
-                Err(err) => err,
-            };
-            let Error::MissingShallowGit(request) = err.root() else {
-                return Err(BuildError::Invalid(err.to_string()));
-            };
-            let Some(grant) = pending.remove(&(request.url.clone(), request.rev.clone())) else {
-                return Err(BuildError::Invalid(err.to_string()));
-            };
-            if request
-                .nar_hash
-                .as_deref()
-                .is_some_and(|hash| hash != grant.pin.nar_hash)
-            {
-                return Err(BuildError::Invalid(
-                    "builtins.fetchTree narHash mismatch".into(),
-                ));
-            }
-            let archive = load(&grant, policy.cache, &mut send, &mut packs, &mut limits)?;
-            snapshots.push((grant.pin.clone(), archive));
+            .zip(&trees)
+            .map(|((pin, _), index)| {
+                FetchTree::from_trusted_shallow_git(pin, index)
+                    .map_err(|err| BuildError::Invalid(err.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(evaluate(&grants))
+    }
+
+    pub(crate) fn demand<R: Read>(
+        &mut self,
+        err: Error,
+        installable: Installable<'_>,
+        send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<(), BuildError> {
+        let Error::MissingShallowGit(request) = err.root() else {
+            return Err(FetchedSources::selection_error(installable, err));
+        };
+        let Some(grant) = self
+            .pending
+            .remove(&(request.url.clone(), request.rev.clone()))
+        else {
+            return Err(FetchedSources::selection_error(installable, err));
+        };
+        if request
+            .nar_hash
+            .as_deref()
+            .is_some_and(|hash| hash != grant.pin.nar_hash)
+        {
+            return Err(BuildError::Invalid(
+                "builtins.fetchTree narHash mismatch".into(),
+            ));
+        }
+        let archive = load(&grant, send, &mut self.packs, &mut self.limits)?;
+        self.snapshots.push((grant.pin.clone(), archive));
+        Ok(())
+    }
+
+    pub(crate) fn sources(&self) -> Result<ShallowGitSources<'_>, BuildError> {
+        sources(&self.snapshots)
+    }
+
+    pub(crate) fn finish(self, resolved: ResolvedInstallable) -> ShallowGitResolution {
+        ShallowGitResolution {
+            resolved,
+            snapshots: self.snapshots,
         }
     }
 }
 
 struct Grant<'a> {
+    cache: &'a dyn ShallowGitCache,
     pin: &'a FetchPin,
     url: &'a str,
     rev: super::Oid,
@@ -190,12 +235,12 @@ struct Grant<'a> {
 
 fn load<R: Read>(
     grant: &Grant<'_>,
-    cache: &dyn ShallowGitCache,
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     packs: &mut usize,
     limits: &mut TarballLimits,
 ) -> Result<PinnedArchive, BuildError> {
     let Grant {
+        cache,
         pin,
         url,
         rev,

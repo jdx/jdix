@@ -9,7 +9,7 @@ fn directory_snapshot_keeps_logical_paths_and_rechecks_verbatim_bytes() {
     let dirs = Dirs::new();
     let plan = dirs.plan(&cache).unwrap();
     assert!(plan.builds().is_empty() && plan.fetches().is_empty());
-    let capture = || plan.execute_directory_trusted(&mut BuildCache::default(), no_upstream);
+    let capture = || plan.execute_source_trusted(&mut BuildCache::default(), no_upstream);
     let snapshot = capture().unwrap();
     assert_eq!(plan.store_path(), OUT);
     let expected = format!("#!{BUSYBOX}/bin/sh\necho cached\n");
@@ -39,7 +39,7 @@ fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
     populate(&mut cache, b"unused", &[BUSYBOX, OUT]);
     let client = cache.client();
     let dirs = Dirs::new();
-    let plan = RecordedPlan::for_directory(
+    let plan = RecordedPlan::for_source(
         &root,
         &producer,
         &client,
@@ -49,7 +49,7 @@ fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
     )
     .unwrap();
     assert!(plan.plan().builds().is_empty() && plan.plan().fetches().is_empty());
-    let (original, receipt) = plan.execute_directory_trusted().unwrap();
+    let (original, receipt) = plan.execute_source_trusted().unwrap();
     let path = dirs.builds.parent().unwrap().join("receipt");
     let pin = receipt.publish(&path).unwrap();
     assert!(LocalBuildReceipt::open(&path, [0; 32]).is_err());
@@ -62,7 +62,7 @@ fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
     let replay = |root: &LocalFlake,
                   producer: &mise_pkg_nix_eval::verified::FlakeClosure,
                   client: &super::Client| {
-        saved.replay_directory(root, producer, client, &dirs.store, &dirs.builds)
+        saved.replay_source(root, producer, client, &dirs.store, &dirs.builds)
     };
     let verified = replay(&root, &producer, &client).unwrap();
     assert_eq!(verified.nar(), original.nar());
@@ -104,7 +104,7 @@ fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
 }
 
 #[test]
-fn directory_recording_requires_explicit_download_and_refuses_file_outputs() {
+fn file_recording_requires_explicit_download_and_replays_offline() {
     use mise_pkg_nix_build::{BuildError, LocalFlake, RecordedPlan};
 
     let src = tempfile::tempdir().unwrap();
@@ -115,7 +115,7 @@ fn directory_recording_requires_explicit_download_and_refuses_file_outputs() {
     let cache = FakeCache::new();
     let dirs = Dirs::new();
     let plan = || {
-        RecordedPlan::for_directory(
+        RecordedPlan::for_source(
             &root,
             &producer,
             &cache.client(),
@@ -126,7 +126,7 @@ fn directory_recording_requires_explicit_download_and_refuses_file_outputs() {
         .unwrap()
     };
     assert!(matches!(
-        plan().execute_directory_trusted(),
+        plan().execute_source_trusted(),
         Err(BuildError::Unsupported(_))
     ));
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
@@ -144,13 +144,18 @@ fn directory_recording_requires_explicit_download_and_refuses_file_outputs() {
         )
         .unwrap();
     assert!(matches!(
-        package.execute_directory_trusted_with_downloads(super::no_upstream),
-        Err(BuildError::Invalid(reason)) if reason.contains("expected a directory plan")
+        package.execute_source_trusted_with_downloads(super::no_upstream),
+        Err(BuildError::Invalid(reason)) if reason.contains("expected an evaluation source plan")
     ));
-    let file = plan().execute_directory_trusted_with_downloads(|url| {
+    let file = plan().execute_source_trusted_with_downloads(|url| {
         assert_eq!(url, super::SRC_URL);
         Ok(super::SRC_TEXT)
     });
-    assert!(matches!(file, Err(BuildError::Invalid(reason)) if reason.contains("cannot capture")));
+    let (original, receipt) = file.unwrap();
+    assert_eq!(original.index().unwrap().file("").unwrap(), super::SRC_TEXT);
+    let replay = receipt
+        .replay_source(&root, &producer, &cache.client(), &dirs.store, &dirs.builds)
+        .unwrap();
+    assert_eq!(replay.nar(), original.nar());
     assert_eq!(dirs.prefix.read_dir().unwrap().count(), 0);
 }

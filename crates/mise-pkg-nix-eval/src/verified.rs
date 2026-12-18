@@ -14,7 +14,7 @@ mod import;
 mod plan;
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
-pub use import::ImportedOutput;
+pub use import::{ImportRequest, ImportedOutput};
 pub use plan::{EvaluationStep, plan_installable_at};
 
 use crate::archive::{Limits, on_worker};

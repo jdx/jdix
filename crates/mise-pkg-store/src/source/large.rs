@@ -22,7 +22,7 @@ pub use pinned::PinnedArchive;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use snapshot::DirectorySnapshot;
+pub use snapshot::SourceSnapshot;
 
 impl<'a> LargeSource<'a> {
     /// Maximum uncompressed NAR size. Bound the transfer before buffering it.

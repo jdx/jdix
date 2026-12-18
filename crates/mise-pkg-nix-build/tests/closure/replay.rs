@@ -1,7 +1,7 @@
 use super::{Dirs, FakeCache, Node, base};
 use mise_pkg_nix_build::{BuildError, LocalBuildReceipt, LocalFlake, Origin};
 use mise_pkg_nix_eval::verified::FlakeClosure;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::{fs, io, process::Command};
 
 fn package(message: &str) -> (LocalFlake, FlakeClosure) {
@@ -199,7 +199,10 @@ fn fresh_process() {
     assert_eq!(planned.plan().builds().len(), 2);
     let (first, receipt) = planned.execute_trusted(&dirs.prefix, &dirs.prefix).unwrap();
     let pin = receipt.publish(&dir.join("receipt")).unwrap();
-    fs::create_dir(dir.join("again")).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.join("again"))
+        .unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "replay::fresh_process"])
         .env_clear()
@@ -210,7 +213,7 @@ fn fresh_process() {
     assert!(status.success());
     assert_eq!(fs::read(dir.join("verified")).unwrap(), b"ok");
     let dest = dir.join("fresh");
-    fs::create_dir(&dest).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&dest).unwrap();
     let replay = || {
         receipt.replay(
             &root,
@@ -312,9 +315,10 @@ fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
     );
     // Supply a matching test pin to reach the checks past authentication.
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["version"], 6);
+    assert_eq!(json["version"], 7);
     let mut downgraded = json.clone();
-    downgraded["version"] = 5.into();
+    downgraded["version"] = 6.into();
+    downgraded["inputs"]["target"] = serde_json::json!({"Directory": "out"});
     let bytes = serde_json::to_vec(&downgraded).unwrap();
     fs::write(&path, &bytes).unwrap();
     assert!(matches!(
@@ -408,7 +412,7 @@ fn mixed_downloads_replay() {
     // The same graph can produce an import. Its download must survive replay
     // and the embedded path must keep its logical store spelling.
     let raw = Dirs::new();
-    let plan = mise_pkg_nix_build::RecordedPlan::for_directory(
+    let plan = mise_pkg_nix_build::RecordedPlan::for_source(
         &root,
         &closure,
         &client,
@@ -419,10 +423,10 @@ fn mixed_downloads_replay() {
     .unwrap();
     let upstream = super::Upstream::new(SRC_URL, SRC_TEXT);
     let (snapshot, receipt) = plan
-        .execute_directory_trusted_with_downloads(|url| upstream.get(url))
+        .execute_source_trusted_with_downloads(|url| upstream.get(url))
         .unwrap();
     assert_eq!(upstream.requested(), [SRC_URL]);
-    let replay = || receipt.replay_directory(&root, &closure, &client, &raw.store, &raw.builds);
+    let replay = || receipt.replay_source(&root, &closure, &client, &raw.store, &raw.builds);
     let restored = replay().unwrap();
     assert_eq!(restored.nar(), snapshot.nar());
     assert_eq!(

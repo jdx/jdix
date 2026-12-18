@@ -2,7 +2,7 @@
 //! private Seatbelt write boundary. No checkout path enters the runner.
 
 use crate::{BuildError, BuildError::Invalid, sandbox::snapshot_links};
-use mise_pkg_store::source::{DirectorySnapshot, Entry, LargeSource};
+use mise_pkg_store::source::{Entry, LargeSource, SourceSnapshot};
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::io::Write;
@@ -55,7 +55,7 @@ impl<'a> Snapshot<'a> {
         }
         // Reject lossy name normalization or any other change in the
         // materialized selection before setup can observe the workspace.
-        let staged = DirectorySnapshot::capture(root, |_| true, &Default::default())?;
+        let staged = SourceSnapshot::capture(root, |_| true, &Default::default())?;
         if staged.nar_hash() != self.source.nar_hash() {
             return Err(Invalid(
                 "development snapshot changed during staging".into(),
