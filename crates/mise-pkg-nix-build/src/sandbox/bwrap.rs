@@ -104,7 +104,10 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
 }
 
 fn sandbox_command() -> Command {
-    let mut command = Command::new(LAUNCHER);
+    guarded_sandbox(Command::new(LAUNCHER))
+}
+
+fn guarded_sandbox(mut command: Command) -> Command {
     command.env_clear().args(ISOLATION);
     // Mark ambient descriptors before adding any explicit mount mappings.
     #[cfg(target_os = "linux")]
@@ -179,6 +182,18 @@ pub(crate) fn program_command(
         "TMPDIR",
         "/tmp",
     ]);
+    mount_verified_objects(&mut sandbox, objects)?;
+    sandbox
+        .args(["--remount-ro", "/", "--chdir", "/tmp", "--"])
+        .arg(executable);
+    Ok(sandbox)
+}
+
+#[cfg(target_os = "linux")]
+fn mount_verified_objects(
+    sandbox: &mut Command,
+    objects: &[mise_pkg_store::Installed],
+) -> Result<(), BuildError> {
     for entry in objects {
         let meta = entry.path.symlink_metadata()?;
         if !meta.is_file() && !meta.is_dir() {
@@ -192,9 +207,80 @@ pub(crate) fn program_command(
             .arg(&entry.path)
             .arg(&entry.object.store_path);
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn go_vendor_command(
+    executable: &Path,
+    objects: &[mise_pkg_store::Installed],
+    inputs: (&Path, &Path),
+    output: &Path,
+    env: &crate::closure::GoVendorEnv<'_>,
+    limits: crate::GoVendorLimits,
+) -> Result<Command, BuildError> {
+    let (source, proxy) = inputs;
+    let mut limited = Command::new("/usr/bin/prlimit");
+    limited
+        .arg(format!("--as={}", limits.address_space_bytes))
+        .arg(format!("--cpu={}", limits.cpu_seconds))
+        .arg(format!("--fsize={}", limits.file_bytes))
+        .args(["--core=0", "--", LAUNCHER]);
+    let mut sandbox = guarded_sandbox(limited);
+    sandbox.args([
+        "--clearenv",
+        "--disable-userns",
+        "--remount-ro",
+        "/proc",
+        "--dir",
+        "/nix/store",
+        "--size",
+        "536870912",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/tmp/home",
+    ]);
+    for (key, value) in [
+        ("HOME", "/tmp/home"),
+        ("TMPDIR", "/tmp"),
+        ("GOPATH", "/tmp/gopath"),
+        ("GOMODCACHE", "/tmp/modcache"),
+        ("GOCACHE", "/tmp/gocache"),
+        ("GOPROXY", "file:///proxy"),
+        ("GOSUMDB", "off"),
+        ("GOVCS", "*:off"),
+        ("GOTOOLCHAIN", "local"),
+        ("GOENV", "off"),
+        ("GO111MODULE", "on"),
+        ("GOWORK", "off"),
+        ("GOOS", "linux"),
+        ("GOARCH", env.arch),
+        ("CGO_ENABLED", env.cgo),
+        ("GOMAXPROCS", "2"),
+    ] {
+        sandbox.args(["--setenv", key, value]);
+    }
     sandbox
-        .args(["--remount-ro", "/", "--chdir", "/tmp", "--"])
-        .arg(executable);
+        .args(["--setenv", "GOROOT"])
+        .arg(env.root.join("share/go"))
+        .args(["--setenv", "PATH"])
+        .arg(env.root.join("bin"));
+    mount_verified_objects(&mut sandbox, objects)?;
+    sandbox
+        .arg("--ro-bind")
+        .arg(source)
+        .arg("/project")
+        .arg("--ro-bind")
+        .arg(proxy)
+        .arg("/proxy")
+        .arg("--bind")
+        .arg(output)
+        .arg("/output")
+        .args(["--remount-ro", "/", "--chdir", "/project", "--"])
+        .arg(executable)
+        .args(["mod", "vendor", "-o", "/output/vendor"])
+        .stdin(Stdio::null());
     Ok(sandbox)
 }
 

@@ -15,7 +15,7 @@ use seatbelt as backend;
 
 use backend::{LAUNCH_ADVICE, LAUNCHER, NAME};
 #[cfg(target_os = "linux")]
-pub(crate) use bwrap::program_command;
+pub(crate) use bwrap::{go_vendor_command, program_command};
 
 #[cfg(target_os = "linux")]
 pub(crate) enum Workspace<'a> {
