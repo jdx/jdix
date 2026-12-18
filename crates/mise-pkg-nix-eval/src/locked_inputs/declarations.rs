@@ -39,13 +39,17 @@ use std::collections::{BTreeMap, BTreeSet};
 /// No branch or tag is resolved or checked for current membership.
 /// A direct flake may override an immediate dependency with
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
+/// If the child has no such lock edge, a literal `DEP.follows = "DEP"`
+/// naming another direct input of the parent is inert. It adds no child
+/// input. [super::reconcile_all] still checks every child declaration.
 /// [super::reconcile_all] also checks the replaced literal forge URL in the
 /// child, including an optional revision, supported GitHub ref or subdirectory.
 /// A checked parent override may supply a required child output parameter
 /// with no input declaration.
-/// A required `flake-utils` outputs argument can omit its declaration when
-/// the original is exactly the indirect ID `flake-utils` and the lock pins
-/// the root of GitHub's `numtide/flake-utils`. No registry is consulted.
+/// A required `flake-utils` or `nixpkgs` outputs argument can omit its
+/// declaration when the original is exactly the matching indirect ID and
+/// the lock pins the root of GitHub's `numtide/flake-utils` or `NixOS/nixpkgs`
+/// respectively. No registry is consulted.
 /// Other implicit inputs are unsupported.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// underscores or hyphens. Direct edges require distinct nodes.
@@ -136,15 +140,23 @@ pub(super) fn check_inputs(
                     if !flake || overrides.is_empty() {
                         return Err(mismatch());
                     }
+                    let mut replaced = BTreeSet::new();
                     for (dep, binding) in overrides {
-                        let Some(Input::Follows(path)) = raw.nodes[id].inputs.get(dep) else {
-                            return Err(mismatch());
-                        };
-                        if !follows(nested_fields(value(binding)?)?, prefix, path)? {
-                            return Err(mismatch());
+                        let fields = nested_fields(value(binding)?)?;
+                        match raw.nodes[id].inputs.get(dep) {
+                            Some(Input::Follows(path)) if follows(fields, prefix, path)? => {
+                                replaced.insert(dep.clone());
+                            }
+                            // Nix warns about stale overrides. Ignore only a
+                            // same-name sibling pin, never invent an edge or
+                            // grant an override when checking the child.
+                            None if dep != name
+                                && matches!(edges.get(dep), Some(Input::Direct(_)))
+                                && follows(fields, &[], std::slice::from_ref(dep))? => {}
+                            _ => return Err(mismatch()),
                         }
                     }
-                    children.insert(id.clone(), overrides.keys().cloned().collect());
+                    children.insert(id.clone(), replaced);
                 }
                 direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
             }
@@ -386,24 +398,22 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     };
     // Recognize a pinned shorthand without resolving a registry entry.
     if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
-        if original.len() == 2
-            && original.get("id").and_then(|v| v.as_str()) == Some("flake-utils")
-            && source.forge == Forge::Github
-            && source.owner == "numtide"
-            && source.repo == "flake-utils"
-            && source.dir.is_none()
-        {
-            return Ok("flake-utils".into());
+        let name = match original.get("id").and_then(|v| v.as_str()) {
+            Some("flake-utils") if source.owner == "numtide" => "flake-utils",
+            Some("nixpkgs") if source.owner == "NixOS" => "nixpkgs",
+            _ => return Err(Error::UnsupportedSource(id.into())),
+        };
+        if source.forge != Forge::Github || source.repo != name || source.dir.is_some() {
+            return Err(Error::UnsupportedSource(id.into()));
         }
-        if original
-            .keys()
-            .any(|key| !matches!(key.as_str(), "type" | "id" | "ref"))
-            || original.get("id").and_then(|v| v.as_str()) != Some("nixpkgs")
-            || source.forge != Forge::Github
-            || source.owner != "NixOS"
-            || source.repo != "nixpkgs"
-            || source.dir.is_some()
-        {
+        // Only type and id are present in a bare indirect reference.
+        if original.len() == 2 {
+            if source.rev.bytes().all(|b| b == b'0') {
+                return Err(Error::InvalidSource(id.into()));
+            }
+            return Ok(name.into());
+        }
+        if name != "nixpkgs" || original.len() != 3 {
             return Err(Error::UnsupportedSource(id.into()));
         }
         return Ok(format!("nixpkgs/{}", named_ref(id, source, original)?));

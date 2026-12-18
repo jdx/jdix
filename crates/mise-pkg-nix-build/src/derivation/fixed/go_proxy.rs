@@ -29,7 +29,11 @@ const FETCH_SCRIPT: &str = "q76cvp13zqrwsa3mg29zxf3171f15w2s-fetch.sh";
 /// from proxy.golang.org. Supply only module and version pairs the host
 /// allows sharing with that service.
 #[derive(Clone, Debug, Default)]
-pub struct PublicGoProxy(BTreeSet<GoModule>);
+pub struct PublicGoProxy {
+    approved: BTreeSet<GoModule>,
+    // Offline replay can only enable Go for producers selected at recording.
+    recorded: Option<BTreeSet<String>>,
+}
 
 impl PublicGoProxy {
     pub fn new<'a>(
@@ -43,11 +47,28 @@ impl PublicGoProxy {
                 })
             })
             .collect::<Result<_, _>>()
-            .map(Self)
+            .map(|approved| Self {
+                approved,
+                recorded: None,
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restricted_to(&self, drvs: impl Iterator<Item = String>) -> Self {
+        Self {
+            approved: self.approved.clone(),
+            recorded: Some(drvs.collect()),
+        }
+    }
+
+    pub(crate) fn permits_derivation(&self, drv: &str) -> bool {
+        self.recorded
+            .as_ref()
+            .is_none_or(|recorded| recorded.contains(drv))
     }
 
     pub(super) fn allows(&self, module: &GoModule) -> bool {
-        self.0.contains(module)
+        self.approved.contains(module)
     }
 }
 

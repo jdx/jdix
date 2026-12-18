@@ -102,12 +102,25 @@ fn install_recursive_nar(
         dependencies: HashSet::new(),
         verbatim: false,
     };
-    if let Publication::Reused =
-        install_archive(&path, &links, nar.len() as u64, &nar_hash, || Ok(nar))?
-    {
+    if let Publication::Reused = install_archive(
+        &path,
+        &links,
+        nar.len() as u64,
+        &nar_hash,
+        || Ok(()),
+        || Ok(nar),
+    )? {
         crate::gc::check_reuse(store, basename)?;
     }
     Ok(InstalledSource { path, nar_hash })
+}
+
+pub(crate) enum InstallEvent<'a> {
+    Selected(&'a [crate::CachedObject]),
+    // Both the admission check and the proof for a newly published tree
+    // are serialized with other writers by the same publication lock.
+    Publishing(&'a Object),
+    Verified(&'a Object, Option<&'a StoreLock>),
 }
 
 impl Client {
@@ -135,7 +148,7 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_roots(&[root], store, fetch, false)
+        self.install_roots(&[root], store, fetch, false, |_| Ok(()))
     }
 
     /// Like [Self::install], but keep every symlink target exactly as
@@ -165,20 +178,21 @@ impl Client {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Vec<Installed>, Error> {
-        self.install_roots(roots, store, fetch, true)
+        self.install_roots(roots, store, fetch, true, |_| Ok(()))
     }
 
-    fn install_roots<R: Read>(
+    pub(crate) fn install_roots<R: Read>(
         &self,
         roots: &[&str],
         store: &Path,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
         verbatim: bool,
+        check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
     ) -> Result<Vec<Installed>, Error> {
         let mut caches = [CacheSource::new(self, &mut fetch)];
         require_root(
             roots.first().copied().unwrap_or_default(),
-            Self::install_with(roots, store, &mut caches, verbatim)?,
+            Self::install_with(roots, store, &mut caches, verbatim, check)?,
         )
     }
 
@@ -196,7 +210,7 @@ impl Client {
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
     ) -> Result<Option<Vec<Installed>>, Error> {
-        Self::install_with(&[root], store, caches, true)
+        Self::install_with(&[root], store, caches, true, |_| Ok(()))
     }
 
     fn install_with<R: Read>(
@@ -204,6 +218,7 @@ impl Client {
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
         verbatim: bool,
+        mut check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
     ) -> Result<Option<Vec<Installed>>, Error> {
         // Anchor before any callback can change the working directory. Trim
         // trailing slashes and /. without resolving the final symlink.
@@ -228,6 +243,10 @@ impl Client {
                 .map(|record| &record.object.store_path[PREFIX.len()..]),
         )
         .map_err(|source| Error::Store {
+            path: store.display().to_string(),
+            source,
+        })?;
+        check(InstallEvent::Selected(&objects)).map_err(|source| Error::Store {
             path: store.display().to_string(),
             source,
         })?;
@@ -268,15 +287,26 @@ impl Client {
                 path: object.store_path.clone(),
                 source,
             };
-            if let Publication::Reused =
-                install_one(object, &path, &links, &mut caches[record.cache_index].fetch)
-                    .map_err(local)?
-                && missing.contains(name)
-            {
-                // A concurrent writer won since preflight. Matching bytes
-                // alone cannot distinguish a case-folded path alias.
-                crate::gc::check_reuse(&store, name).map_err(local)?;
-            }
+            let publication = install_one(
+                object,
+                &path,
+                &links,
+                &mut caches[record.cache_index].fetch,
+                || check(InstallEvent::Publishing(object)),
+            )
+            .map_err(local)?;
+            let lock = match publication {
+                Publication::Reused => {
+                    if missing.contains(name) {
+                        // A concurrent writer won since preflight. Matching bytes
+                        // alone cannot distinguish a case-folded path alias.
+                        crate::gc::check_reuse(&store, name).map_err(local)?;
+                    }
+                    None
+                }
+                Publication::Published(lock) => lock,
+            };
+            check(InstallEvent::Verified(object, lock.as_ref())).map_err(local)?;
             verified.insert(object.store_path.as_str());
         }
         let installed = objects
@@ -438,7 +468,7 @@ impl Stage {
 
 enum Publication {
     Reused,
-    Published,
+    Published(Option<StoreLock>),
 }
 
 fn install_one<R: Read>(
@@ -446,8 +476,9 @@ fn install_one<R: Read>(
     path: &Path,
     links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
+    admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Publication> {
-    install_archive(path, links, object.nar_size, &object.nar_hash, || {
+    let open = || {
         let store = links.store;
         let transfer = verified_file(
             store,
@@ -474,7 +505,8 @@ fn install_one<R: Read>(
             }
         };
         Ok(BufReader::new(archive))
-    })
+    };
+    install_archive(path, links, object.nar_size, &object.nar_hash, admit, open)
 }
 
 fn install_archive<R: Read>(
@@ -482,6 +514,7 @@ fn install_archive<R: Read>(
     links: &nar::Links,
     nar_size: u64,
     nar_hash: &str,
+    admit: impl FnOnce() -> io::Result<()>,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<Publication> {
     let basename = path
@@ -497,6 +530,7 @@ fn install_archive<R: Read>(
     let store_dir = File::open(links.store)?;
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories)?;
+    let mut publication = None;
     let published = directories
         .iter()
         // Extraction records directories in postorder. Flush their entries
@@ -510,10 +544,12 @@ fn install_archive<R: Read>(
         // filesystems that normalize Unicode, before exposing the final path.
         .and_then(|()| verify(&tree))
         .and_then(|()| {
-            let _publication = crate::gc::lock_publication(links.store, basename)?;
+            publication = crate::gc::lock_publication(links.store, basename)?;
+            admit()?;
             renameat_with(CWD, &tree, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
         });
     if let Err(error) = published {
+        drop(publication);
         // Restore writable staging directories so TempDir can remove the tree.
         for dir in directories {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -531,7 +567,7 @@ fn install_archive<R: Read>(
         drop(stage);
     }
     fsync(&store_dir)?;
-    Ok(Publication::Published)
+    Ok(Publication::Published(publication))
 }
 
 // The registry validates all paths and matches the exact installed name

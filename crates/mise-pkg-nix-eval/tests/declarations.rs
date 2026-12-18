@@ -452,6 +452,41 @@ fn implicit_flake_utils_requires_the_exact_indirect_pin_and_required_argument() 
 }
 
 #[test]
+fn bare_nixpkgs_requires_a_matching_indirect_pin_without_a_ref() {
+    let root = "{ outputs = { self, nixpkgs }: {}; }";
+    let mut graph = lock();
+    graph["nodes"]["app"]["inputs"] = json!({"nixpkgs":"helpers_2"});
+    let node = &mut graph["nodes"]["helpers_2"];
+    node["original"] = json!({"type":"indirect","id":"nixpkgs"});
+    node["locked"]["owner"] = json!("NixOS");
+    node["locked"]["repo"] = json!("nixpkgs");
+    let lock = graph.to_string();
+    reconcile(root, &lock).unwrap();
+    let explicit = flake(r#"nixpkgs.url = "nixpkgs";"#);
+    reconcile(&explicit, &lock).unwrap();
+    assert!(reconcile(&flake(r#"nixpkgs.url = "nixpkgs/main";"#), &lock).is_err());
+    for (part, key, value) in [
+        ("original", "ref", json!("main")),
+        ("original", "ref", json!(false)),
+        ("original", "id", json!("flake-utils")),
+        ("original", "rev", json!(REV)),
+        ("locked", "owner", json!("numtide")),
+        ("locked", "repo", json!("other")),
+        ("locked", "dir", json!("sub")),
+        ("locked", "rev", json!("0".repeat(40))),
+    ] {
+        let mut changed = graph.clone();
+        changed["nodes"]["helpers_2"][part][key] = value;
+        for source in [root, &explicit] {
+            assert!(
+                reconcile(source, &changed.to_string()).is_err(),
+                "{part}.{key}"
+            );
+        }
+    }
+}
+
+#[test]
 fn nixpkgs_shorthand_requires_the_exact_indirect_ref_and_official_forge_pin() {
     let input = |url: &str| flake(&format!(r#"lib.url = "{url}";"#));
     let root = input("nixpkgs/nixos-unstable");

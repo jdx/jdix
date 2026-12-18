@@ -12,7 +12,8 @@
 mod fetch_tree;
 mod import;
 mod plan;
-pub use fetch_tree::{GitHubTree, SourceOptions};
+pub(crate) use fetch_tree::TreePin;
+pub use fetch_tree::{FetchTree, SourceOptions};
 pub use import::ImportedOutput;
 pub use plan::{EvaluationStep, plan_installable_at};
 
@@ -330,11 +331,11 @@ pub fn resolve_installable_at_with_git(
     )
 }
 
-/// Like [resolve_installable_at_with_git], with opt-in non-flake GitHub
-/// archives. The caller must authenticate every [GitHubTree] independently.
+/// Like [resolve_installable_at_with_git], with opt-in non-flake
+/// archives. The caller must authenticate every [FetchTree] independently.
 /// An exact `fetchTree` request can read its entire archive, including from
 /// transitive code. Extra trees cannot replace lock inputs, overlap an
-/// existing GitHub pin, or be selected by a plain store path. The root,
+/// existing pin for the same fetcher, or be selected by a plain store path. The root,
 /// locked nodes, additional trees and imported outputs together may number
 /// at most 512. Supplying an [ImportedOutput] explicitly authorizes the
 /// evaluator to read that output for an exact derivation reference.
@@ -481,11 +482,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
 
 // Revision metadata for a locked input.
 pub(crate) fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
-    let mut info = vec![
-        ("narHash", Meta::Text(pin.nar_hash.clone())),
-        ("rev", Meta::Text(pin.rev.clone())),
-        ("shortRev", Meta::Text(pin.rev.chars().take(7).collect())),
-    ];
+    let mut info = revision_fields(&pin.rev, &pin.nar_hash);
     if pin.forge == locked_inputs::Forge::GithubGit {
         info.push(("submodules", Meta::Bool(false)));
     }
@@ -496,6 +493,14 @@ pub(crate) fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Met
         info.push(("revCount", Meta::Int(count.try_into().unwrap_or(i64::MAX))));
     }
     info
+}
+
+fn revision_fields(rev: &str, hash: &str) -> Vec<(&'static str, Meta)> {
+    vec![
+        ("narHash", Meta::Text(hash.to_owned())),
+        ("rev", Meta::Text(rev.to_owned())),
+        ("shortRev", Meta::Text(rev.chars().take(7).collect())),
+    ]
 }
 
 fn modified_fields(time: u64) -> [(&'static str, Meta); 2] {

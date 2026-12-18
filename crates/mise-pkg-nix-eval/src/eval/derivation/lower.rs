@@ -19,7 +19,7 @@ struct Computed {
 pub(in crate::eval) struct Identities {
     recipes: BTreeMap<Id, Rc<Computed>>,
     hashes: BTreeMap<Rc<str>, [u8; 32]>,
-    /// When enabled, every lowered derivation in Nix's version 4 JSON,
+    /// When enabled, every lowered derivation needed to assemble version 4 JSON,
     /// keyed by its `.drv` store path.
     pub(in crate::eval) records: Option<BTreeMap<String, Recorded>>,
     pub(in crate::eval) generated_sources: BTreeMap<String, Vec<u8>>,
@@ -27,12 +27,13 @@ pub(in crate::eval) struct Identities {
     pub(in crate::eval) copied_subpaths: BTreeMap<String, Rc<crate::bundle::SourcePath>>,
 }
 
-/// A lowered derivation as `nix derivation show` reports it.
+/// Keep each input as its path and output array until closure traversal.
+/// A separate JSON object per edge would overlap the evaluator heap.
 pub(in crate::eval) struct Recorded {
-    pub(in crate::eval) json: serde_json::Value,
+    json: serde_json::Value,
     pub(in crate::eval) outputs: BTreeMap<String, String>,
-    pub(in crate::eval) inputs: Vec<String>,
-    pub(in crate::eval) sources: Vec<String>,
+    inputs: Vec<(String, Vec<serde_json::Value>)>,
+    sources: Vec<String>,
 }
 
 fn bare(path: &str) -> &str {
@@ -56,11 +57,29 @@ fn supports_metadata(key: &str, structured: bool) -> bool {
 }
 
 impl Recorded {
+    pub(in crate::eval) fn finish(
+        mut self,
+        pending: &mut Vec<String>,
+        sources: &mut BTreeSet<String>,
+    ) -> (BTreeMap<String, String>, serde_json::Value) {
+        use serde_json::{Value, json};
+        let mut drvs = serde_json::Map::new();
+        for (path, outputs) in self.inputs {
+            let mut input = json!({ "dynamicOutputs": {} });
+            input["outputs"] = Value::Array(outputs);
+            drvs.insert(bare(&path).to_owned(), input);
+            pending.push(path);
+        }
+        sources.extend(self.sources);
+        self.json["inputs"]["drvs"] = Value::Object(drvs);
+        (self.outputs, self.json)
+    }
+
     // Version 4 names store objects by their base names. Structured
     // attributes appear as an object, with only the outputs left in env.
     fn new(
         recipe: &Derivation<'_>,
-        structured: Option<&serde_json::Map<String, serde_json::Value>>,
+        structured: Option<serde_json::Map<String, serde_json::Value>>,
         outputs: &BTreeMap<String, String>,
         fixed: Option<&FixedHash>,
     ) -> Self {
@@ -84,17 +103,6 @@ impl Recorded {
                 },
             );
         }
-        let drvs: Map<String, Value> = recipe
-            .inputs
-            .iter()
-            .map(|(path, input)| {
-                let outputs: Vec<&str> = input.outputs.iter().copied().collect();
-                (
-                    bare(path).to_owned(),
-                    json!({ "dynamicOutputs": {}, "outputs": outputs }),
-                )
-            })
-            .collect();
         let srcs: Vec<&str> = recipe.sources.iter().map(|path| bare(path)).collect();
         let mut json = json!({
             "version": 4,
@@ -102,20 +110,30 @@ impl Recorded {
             "system": recipe.system,
             "builder": recipe.builder,
             "args": recipe.args,
-            "env": env,
-            "inputs": { "drvs": drvs, "srcs": srcs },
-            "outputs": paths,
+            "inputs": { "srcs": srcs },
         });
+        // Move the completed subtrees into place. json! would serialize them again.
+        json["env"] = Value::Object(env);
+        json["outputs"] = Value::Object(paths);
         if let Some(attrs) = structured {
-            json["structuredAttrs"] = Value::Object(attrs.clone());
+            json["structuredAttrs"] = Value::Object(attrs);
         }
         Self {
             json,
             outputs: outputs.clone(),
             inputs: recipe
                 .inputs
-                .keys()
-                .map(|path| (*path).to_owned())
+                .iter()
+                .map(|(path, input)| {
+                    (
+                        (*path).to_owned(),
+                        input
+                            .outputs
+                            .iter()
+                            .map(|name| Value::from(*name))
+                            .collect(),
+                    )
+                })
                 .collect(),
             sources: recipe
                 .sources
@@ -322,7 +340,7 @@ impl<'a> Eval<'a> {
         };
         let algo = env.get("outputHashAlgo").map(String::as_str);
         let mode = env.get("outputHashMode").map(String::as_str);
-        let structured = structured.then_some(&json);
+        let structured = structured.then_some(json);
         if let Some(hash) = env.get("outputHash") {
             // Nix accepts one extra '=' in SHA-256 SRI (for example
             // nixpkgs' Python 3.13.16). Keep the original spelling in the

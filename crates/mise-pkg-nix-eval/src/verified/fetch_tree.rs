@@ -1,20 +1,50 @@
 //! Additional, explicitly authorized fetchTree sources. They have no flake
 //! labels, edges or outputs and cannot satisfy a missing lock input.
 
-use super::LocalGitRevision;
-use crate::locked_inputs::{Forge, Graph, MAX_NODES, Source};
+use super::{LocalGitRevision, Meta};
+use crate::locked_inputs::{FetchPin, Forge, Graph, MAX_NODES, Source};
 use crate::{Error, Result};
 use mise_pkg_store::source::LargeSource;
 use std::collections::BTreeSet;
 
-/// A caller-authenticated GitHub archive for non-flake `builtins.fetchTree`
+/// A caller-authenticated archive for non-flake `builtins.fetchTree`
 /// requests. Supplying it grants access to the whole tree for this evaluation.
-pub struct GitHubTree<'a> {
-    pub(crate) pin: &'a Source,
+pub struct FetchTree<'a> {
+    pub(crate) pin: TreePin<'a>,
     pub(super) archive: &'a LargeSource<'a>,
 }
 
-impl<'a> GitHubTree<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum TreePin<'a> {
+    GitHub(&'a Source),
+    ShallowGit {
+        url: &'a str,
+        rev: &'a str,
+        hash: &'a str,
+        modified: u64,
+    },
+}
+
+impl TreePin<'_> {
+    pub(crate) fn info(self) -> Vec<(&'static str, Meta)> {
+        match self {
+            Self::GitHub(pin) => super::source_info(pin),
+            Self::ShallowGit {
+                rev,
+                hash,
+                modified,
+                ..
+            } => {
+                let mut info = super::revision_fields(rev, hash);
+                info.push(("submodules", Meta::Bool(false)));
+                info.extend(super::modified_fields(modified));
+                info
+            }
+        }
+    }
+}
+
+impl<'a> FetchTree<'a> {
     /// Bind a trusted, default-host GitHub archive pin to verified NAR bytes.
     ///
     /// The caller must independently authenticate the owner, repository,
@@ -28,7 +58,41 @@ impl<'a> GitHubTree<'a> {
                 "invalid GitHub fetchTree pin or archive",
             ));
         }
-        Ok(Self { pin, archive })
+        Ok(Self {
+            pin: TreePin::GitHub(pin),
+            archive,
+        })
+    }
+
+    /// Bind a caller-authenticated shallow Git snapshot for an explicit
+    /// `ref = "HEAD"` request with a full revision. HEAD is never resolved.
+    /// Accepts literal HTTPS URLs of owner/repo on GitLab.com, Codeberg.org
+    /// and ~owner/repo on git.sr.ht, without submodules, LFS or filtering.
+    ///
+    /// Independently authenticate the exact URL, commit, committer time
+    /// and NAR hash together before calling. Neither the expression nor a
+    /// matching digest alone proves the binding. No Git operations occur.
+    pub fn from_trusted_shallow_git(
+        pin: &'a FetchPin,
+        archive: &'a LargeSource<'a>,
+    ) -> Result<Self> {
+        let Some((url, rev, modified)) = pin
+            .shallow_git_tree()
+            .filter(|_| pin.nar_hash == archive.nar_hash())
+        else {
+            return Err(Error::InvalidPackage(
+                "invalid shallow Git fetchTree pin or archive",
+            ));
+        };
+        Ok(Self {
+            pin: TreePin::ShallowGit {
+                url,
+                rev,
+                modified,
+                hash: &pin.nar_hash,
+            },
+            archive,
+        })
     }
 }
 
@@ -38,8 +102,8 @@ impl<'a> GitHubTree<'a> {
 pub struct SourceOptions<'a> {
     /// Caller-authenticated Git metadata for the local root.
     pub git: Option<&'a LocalGitRevision>,
-    /// Extra non-flake GitHub archives for exact fetchTree requests only.
-    pub fetch_trees: &'a [GitHubTree<'a>],
+    /// Extra non-flake archives for exact fetchTree requests only.
+    pub fetch_trees: &'a [FetchTree<'a>],
     /// Directory outputs that may be read through exact derivation references.
     pub imports: &'a [super::ImportedOutput<'a>],
 }
@@ -64,10 +128,21 @@ impl SourceOptions<'_> {
                 keys.insert((&pin.owner, &pin.repo, &pin.rev));
             }
         }
+        // Locked Git sources currently only support github.com, which
+        // shallow_git_tree excludes. Git and forge archives are distinct.
+        let mut git_keys = BTreeSet::new();
         for tree in self.fetch_trees {
-            let pin = tree.pin;
-            if !keys.insert((&pin.owner, &pin.repo, &pin.rev)) {
-                return Err(Error::InvalidPackage("duplicate GitHub fetchTree pin"));
+            match tree.pin {
+                TreePin::GitHub(pin) => {
+                    if !keys.insert((&pin.owner, &pin.repo, &pin.rev)) {
+                        return Err(Error::InvalidPackage("duplicate GitHub fetchTree pin"));
+                    }
+                }
+                TreePin::ShallowGit { url, rev, .. } => {
+                    if !git_keys.insert((url, rev)) {
+                        return Err(Error::InvalidPackage("duplicate Git fetchTree pin"));
+                    }
+                }
             }
         }
         Ok(())

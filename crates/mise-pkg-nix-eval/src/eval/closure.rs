@@ -7,7 +7,7 @@ mod selector;
 use super::context::{Context, Dependencies, contextual};
 use super::{Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::bundle::{Bundle, TreeId};
-use crate::verified::Installable;
+use crate::verified::{Installable, TreePin};
 use crate::{Error, Result};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,7 +54,7 @@ pub(crate) struct Evaluated {
 pub(crate) struct Inputs<'s> {
     pub nodes: &'s BTreeMap<String, LockedNode<'s>>,
     pub root: &'s str,
-    pub extras: &'s [crate::verified::GitHubTree<'s>],
+    pub extras: &'s [crate::verified::FetchTree<'s>],
 }
 
 pub(crate) enum Selection {
@@ -78,12 +78,7 @@ pub(crate) fn evaluate<'a>(
     // sourceInfo, without adding names, inputs or callable flakes.
     for (offset, extra) in inputs.extras.iter().enumerate() {
         let tree = TreeId::archive(inputs.nodes.len() + offset);
-        eval.source_overlay(
-            tree,
-            "",
-            Some(extra.pin),
-            &crate::verified::source_info(extra.pin),
-        )?;
+        eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
     match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
         Ok(found) => Ok(Selection::Ready(found)),
@@ -180,7 +175,7 @@ impl<'a> Eval<'a> {
         &mut self,
         tree: TreeId,
         dir: &str,
-        pin: Option<&crate::locked_inputs::Source>,
+        pin: Option<TreePin<'_>>,
         metadata: &[(&'static str, Meta)],
     ) -> Result<BTreeMap<FieldName<'a>, Id>> {
         let (_, store_path) = self.archive(tree)?;
@@ -236,7 +231,14 @@ impl<'a> Eval<'a> {
         node: &LockedNode<'_>,
         ids: &BTreeMap<&str, Id>,
     ) -> Result<Thunk<'a>> {
-        let mut overlay = self.source_overlay(node.tree, node.dir, node.pin, &node.info)?;
+        let mut overlay = self.source_overlay(
+            node.tree,
+            node.dir,
+            node.pin
+                .filter(|p| p.forge == crate::locked_inputs::Forge::Github)
+                .map(TreePin::GitHub),
+            &node.info,
+        )?;
         if !node.flake {
             return Ok(Thunk::Done(Head::Set(Rc::new(
                 overlay.into_iter().collect(),
@@ -310,6 +312,9 @@ impl<'a> Eval<'a> {
         output_name: Option<String>,
         program: Option<String>,
     ) -> Result<Evaluated> {
+        // Selection has forced all required paths. Release the thunks before
+        // expanding each reachable input edge into its version 4 JSON object.
+        self.heap = Vec::new();
         let mut records = self.identities.records.take().unwrap_or_default();
         let mut derivations = BTreeMap::new();
         let mut sources = BTreeSet::new();
@@ -321,9 +326,7 @@ impl<'a> Eval<'a> {
             let record = records
                 .remove(&path)
                 .ok_or(Error::Unsupported("unknown input derivation"))?;
-            pending.extend(record.inputs);
-            sources.extend(record.sources);
-            derivations.insert(path, (record.outputs, record.json));
+            derivations.insert(path, record.finish(&mut pending, &mut sources));
         }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));

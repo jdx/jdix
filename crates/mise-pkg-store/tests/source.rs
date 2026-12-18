@@ -441,6 +441,35 @@ fn directory_iteration_skips_only_the_nested_prefix() {
         ]
     );
     assert_eq!(list("foo"), [b"sub".as_slice()]);
+
+    // Decoder order visits foo/sub before foo-file. Raw path order puts
+    // it after foo.z, and every path must retain its own canonical bytes.
+    assert_eq!(
+        source.entries().map(|(key, _)| key).collect::<Vec<_>>(),
+        [
+            b"".as_slice(),
+            b"foo",
+            b"foo-file",
+            b"foo.z",
+            b"foo/sub",
+            b"foo0",
+            b"foo@",
+            b"\xff"
+        ]
+    );
+    let empty = pack(&[b"nix-archive-1", b"(", b"type", b"directory", b")"]);
+    let mut subtree = pack(&[b"nix-archive-1", b"(", b"type", b"directory"]);
+    subtree.extend(entry(b"sub", b"directory"));
+    subtree.extend(pack(&[b")", b")", b")"]));
+    for (path, expected) in [("foo", &subtree), ("foo/sub", &empty), ("foo.z", &empty)] {
+        assert_eq!(
+            source
+                .copied_nar_metered(path, |_| Ok(()))
+                .unwrap()
+                .as_ref(),
+            Some(expected)
+        );
+    }
 }
 
 #[test]

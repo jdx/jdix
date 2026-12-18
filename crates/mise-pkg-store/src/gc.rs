@@ -94,6 +94,68 @@ pub struct Plan<'a> {
     pub candidate_nar_bytes: u64,
 }
 
+/// Dry-run ordering of the candidates in a single [Plan].
+/// Both lists count toward [Plan::candidate_nar_bytes].
+#[derive(Debug, PartialEq, Eq)]
+pub struct CandidateOrder<'a> {
+    /// Dependents before dependencies, breaking ties by store path.
+    pub ordered: Vec<&'a Object>,
+    /// Cycles spanning multiple objects and all candidate dependencies
+    /// still needed by those cycles, in store path order.
+    pub deferred: Vec<&'a Object>,
+}
+
+impl<'a> Plan<'a> {
+    /// Preview which candidates could leave the inventory one at a time.
+    /// After any prefix of this order, every remaining reference still
+    /// resolves. A self-reference disappears with its object. A cycle of
+    /// distinct objects needs a separate recovery protocol and is deferred.
+    ///
+    /// This neither changes the store nor authorizes deletion. A lease can
+    /// start immediately after planning. Never act on a saved order.
+    pub fn candidate_order(&self) -> CandidateOrder<'a> {
+        let mut remaining = BTreeMap::new();
+        for decision in &self.objects {
+            if decision.is_candidate() {
+                let object = decision.object;
+                remaining.insert(object.store_path.as_str(), (object, 0usize));
+            }
+        }
+        for decision in &self.objects {
+            for dependency in &decision.object.references {
+                if dependency != &decision.object.store_path
+                    && let Some((_, users)) = remaining.get_mut(dependency.as_str())
+                {
+                    *users += 1;
+                }
+            }
+        }
+
+        let mut ready: BTreeSet<_> = remaining
+            .iter()
+            .filter_map(|(&path, &(_, users))| (users == 0).then_some(path))
+            .collect();
+        let mut ordered = Vec::new();
+        while let Some(path) = ready.pop_first() {
+            let (object, _) = remaining.remove(path).expect("ready candidate");
+            ordered.push(object);
+            for dependency in &object.references {
+                // The object is already absent, including for self-edges.
+                if let Some((_, users)) = remaining.get_mut(dependency.as_str()) {
+                    *users -= 1;
+                    if *users == 0 {
+                        ready.insert(dependency.as_str());
+                    }
+                }
+            }
+        }
+        CandidateOrder {
+            ordered,
+            deferred: remaining.into_values().map(|(object, _)| object).collect(),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
     #[error("incomplete private store inventory")]

@@ -71,17 +71,24 @@ fn invalid(reason: &'static str) -> Error {
 }
 
 fn quote(value: &str) -> String {
-    let mut s = String::from("\"");
-    for c in value.chars() {
-        match c {
-            '\n' => s.push_str("\\n"),
-            '\r' => s.push_str("\\r"),
-            '\t' => s.push_str("\\t"),
-            '"' => s.push_str("\\\""),
-            '\\' => s.push_str("\\\\"),
-            _ => s.push(c),
-        }
+    let mut s = String::with_capacity(value.len() + 2);
+    s.push('"');
+    let mut start = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        let escape = match byte {
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            _ => continue,
+        };
+        // Only ASCII bytes need escaping, so each split is a UTF-8 boundary.
+        s.push_str(&value[start..index]);
+        s.push_str(escape);
+        start = index + 1;
     }
+    s.push_str(&value[start..]);
     s.push('"');
     s
 }
@@ -560,6 +567,12 @@ mod tests {
         let spaced = format!(" {attrs}");
         spec.env.insert("__json", &spaced);
         assert_ne!(spec.compute().unwrap().input_hash, drv.input_hash);
+    }
+
+    #[test]
+    fn quote_preserves_utf8_around_adjacent_escapes() {
+        assert_eq!(super::quote(""), "\"\"");
+        assert_eq!(super::quote("λ\n\r\t\"\\🦀"), r#""λ\n\r\t\"\\🦀""#);
     }
 
     #[test]

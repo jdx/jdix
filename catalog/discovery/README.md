@@ -134,6 +134,44 @@ If rebuilding a capture without its old observations, replay the replacement
 capture into a fresh candidate directory first. Use that directory and its
 new manifest digest to restart the sweep without `--after`.
 
+## Advance a daily discovery scan
+
+```sh
+python3 -B -m catalog.discovery.daily_scan "$release" "$workspace" "$output" "$catalog_cli" \
+  --shard "$bucket" --jobs 20 --narinfos 64 \
+  --native x86_64-linux "$policy_digest" "$installer_digest" \
+  --trusted x86_64-linux "$receipts" "$receipt_digest"
+```
+
+Keep the private workspace between invocations and choose a new output
+directory for each run. The scan verifies the checkout's reviewed rows,
+collects one bounded page and checkpoints progress for the release,
+approval digest, scope and capture generation. On interruption, rerun with
+the same workspace and scope to resume the recorded page. The scan records
+batch outcomes before generating the report and syncs the output before
+advancing the checkpoint. If an output ancestor denies the read access
+needed for syncing, the scan retains a complete copy in an `output-*`
+directory beside its checkpoint and reports its path in `retained_output`.
+Retained reports share unchanged files through hard links where supported.
+On filesystems that restrict links, each report keeps independent copies.
+Identical reruns reuse the same retained directory. A completed sweep retains a new
+copy only when clearing holds requires a checkpoint and an ancestor denies sync. A stop before an outcome is recorded can
+repeat the bounded request. An exhausted request budget keeps the job
+pending without consuming its retry.
+A completed sweep makes no further collection requests. For a whole-release
+sweep, omit `--shard`.
+
+Repeat `--native` for Apple Silicon with that worker's policy and installer
+digests. Repeat `--trusted` for independently pinned receipt batches for
+either platform, or omit it until checks have run. A current receipt must
+match the exact platform, closure, policy and installer. An active failing
+receipt holds the matching job even if another file records a pass. Each
+platform's work order contains up to ten unchecked jobs, the distinct closure's
+object count and byte totals, and the number of remaining jobs.
+
+Use the independent approval path to review project identity and verify
+serving-cache evidence before exporting rows.
+
 ## Compare pinned releases for updates
 
 To locate archived releases for reviewed nixpkgs revisions, pass their full

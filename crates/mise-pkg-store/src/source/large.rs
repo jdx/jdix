@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::Write;
 
-const MAX_LINK_BYTES: usize = 8 << 20;
+pub(super) const MAX_LINK_BYTES: usize = 8 << 20;
 
 /// Opt-in reader for large pinned source trees such as nixpkgs. The whole NAR
 /// is verified and indexed up front. File bodies stay in the caller's buffer.
@@ -84,7 +84,7 @@ impl<'a> LargeSource<'a> {
         if resolved.is_empty() || matches!(entry, Entry::Symlink { .. }) {
             return Ok(None);
         }
-        let node = self.0.entries[resolved.as_bytes()].node;
+        let node = self.indexed(&resolved)?.node;
         let len = 8 + nar::MAGIC.len() + nar::padding(nar::MAGIC.len() as u64).len() + node.len();
         charge(len)?;
         let mut bytes = Vec::with_capacity(len);
@@ -126,7 +126,7 @@ impl<'a> LargeSource<'a> {
         if matches!(entry, Entry::Directory) {
             self.write_filtered_dir(resolved.as_bytes(), &mut out, &mut include)?;
         } else {
-            out.write_all(self.0.entries[resolved.as_bytes()].node)?;
+            out.write_all(self.indexed(&resolved)?.node)?;
         }
         let path = crate::identity::nar(name, Sha256::digest(&out.bytes).into(), &[])
             .map_err(|_| invalid("invalid copied source name"))?;
@@ -190,7 +190,7 @@ impl<'a> LargeSource<'a> {
         if resolved.is_empty() {
             return Ok((self.0.digest, self.0.nar_size));
         }
-        let node = self.0.entries[resolved.as_bytes()].node;
+        let node = self.indexed(resolved)?.node;
         let len = nar::MAGIC.len() as u64;
         let padding = nar::padding(len);
         let size = 8 + nar::MAGIC.len() + padding.len() + node.len();
@@ -299,10 +299,12 @@ impl<'a> LargeSource<'a> {
     }
 
     fn lookup(&self, path: &str) -> io::Result<&Entry<'a>> {
+        Ok(&self.indexed(path)?.entry)
+    }
+
+    fn indexed(&self, path: &str) -> io::Result<&Indexed<'a>> {
         self.0
-            .entries
             .get(path.as_bytes())
-            .map(|v| &v.entry)
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
@@ -332,13 +334,11 @@ impl<'a> LargeSource<'a> {
         if !dir.is_empty() {
             prefix.push(b'/');
         }
-        let prefix = prefix.into_boxed_slice();
-        let entries = &self.0.entries;
-        let mut range = entries.range(prefix.clone()..);
+        let mut range = self.0.entries_from(&prefix);
         std::iter::from_fn(move || {
             loop {
                 let (key, entry) = range.next()?;
-                let name = key.strip_prefix(prefix.as_ref())?;
+                let name = key.strip_prefix(prefix.as_slice())?;
                 if name.is_empty() {
                     continue; // archive root
                 }
@@ -350,7 +350,7 @@ impl<'a> LargeSource<'a> {
                 // first possible key after foo/… is foo0 (inclusive).
                 let mut next = key[..prefix.len() + slash].to_vec();
                 next.push(b'/' + 1);
-                range = entries.range(next.into_boxed_slice()..);
+                range = self.0.entries_from(&next);
             }
         })
     }

@@ -25,7 +25,6 @@ pub use tarball::{TarballLimits, TarballNar, nar_from_files, nar_from_tarball};
 use crate::nar::{self, Root, Sink, invalid};
 use base64::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::io;
 
 const MAX_NAR: usize = 64 << 20;
@@ -71,13 +70,17 @@ struct Indexed<'a> {
     node: &'a [u8],
 }
 
+// Build by appending in decoder order so end_child can complete a node
+// by position. After decoding, sort by raw path for lookups and ranges.
+type Node<'a> = (Box<[u8]>, Indexed<'a>);
+
 /// Read-only index over a verified directory archive. Regular file contents
 /// borrow the input and retain their original bytes, including NULs.
 pub struct VerifiedSource<'a> {
     nar_hash: String,
     digest: [u8; 32],
     nar_size: usize,
-    entries: BTreeMap<Box<[u8]>, Indexed<'a>>,
+    entries: Vec<Node<'a>>,
 }
 
 impl<'a> VerifiedSource<'a> {
@@ -120,7 +123,10 @@ impl<'a> VerifiedSource<'a> {
 
     // Only after checking the size and computing the digest over these exact bytes.
     fn index(nar: &'a [u8], digest: [u8; 32], link_bytes: usize) -> io::Result<Self> {
-        let index = Scan::<true>::decode(nar, link_bytes)?;
+        let mut index = Scan::<true>::decode(nar, link_bytes)?;
+        // Archive order is depth first. The sibling foo-x sorts between
+        // foo and foo/file, for example. The decoder rejects duplicates.
+        index.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(Self {
             nar_hash: format!("sha256-{}", BASE64_STANDARD.encode(digest)),
             digest,
@@ -139,18 +145,30 @@ impl<'a> VerifiedSource<'a> {
         self.nar_size
     }
 
+    fn get(&self, path: &[u8]) -> Option<&Indexed<'a>> {
+        self.entries
+            .binary_search_by(|(key, _)| key.as_ref().cmp(path))
+            .ok()
+            .map(|i| &self.entries[i].1)
+    }
+
+    fn entries_from(&self, path: &[u8]) -> std::slice::Iter<'_, Node<'a>> {
+        let start = self.entries.partition_point(|(key, _)| key.as_ref() < path);
+        self.entries[start..].iter()
+    }
+
     /// Look up a regular file by its exact slash-separated relative path.
     /// Reject aliases, traversal, directories and links (including ancestors).
     pub fn file(&self, path: &str) -> io::Result<&'a [u8]> {
         validate_path(path)?;
         for (i, _) in path.match_indices('/') {
-            match self.entries.get(&path.as_bytes()[..i]).map(|v| &v.entry) {
+            match self.get(&path.as_bytes()[..i]).map(|v| &v.entry) {
                 Some(Entry::Directory) => {}
                 Some(_) => return Err(invalid("expected a source directory")),
                 None => return Err(io::ErrorKind::NotFound.into()),
             }
         }
-        match self.entries.get(path.as_bytes()).map(|v| &v.entry) {
+        match self.get(path.as_bytes()).map(|v| &v.entry) {
             Some(Entry::Regular { contents, .. }) => Ok(contents),
             Some(_) => Err(invalid("expected a regular source file")),
             None => Err(io::ErrorKind::NotFound.into()),
@@ -192,9 +210,9 @@ fn validate_path(path: &str) -> io::Result<()> {
 // immediately discarded. Only evaluation needs the borrowed tree.
 struct Scan<'a, const INDEX: bool> {
     count: usize,
-    // One start slice per active ancestor, bounded by the decoder depth.
-    starts: Vec<&'a [u8]>,
-    entries: BTreeMap<Box<[u8]>, Indexed<'a>>,
+    // The start slice and entry slot of each open node, bounded by decoder depth.
+    starts: Vec<(&'a [u8], usize)>,
+    entries: Vec<Node<'a>>,
     remaining: usize,
     link_bytes: usize,
 }
@@ -204,7 +222,7 @@ impl<'a, const INDEX: bool> Scan<'a, INDEX> {
         nar::decode(nar, |root| match root {
             Root::Directory => Ok(Self {
                 count: 0,
-                entries: BTreeMap::new(),
+                entries: Vec::new(),
                 remaining: MAX_PATH_BYTES,
                 starts: Vec::new(),
                 link_bytes,
@@ -221,7 +239,7 @@ impl<'a, const INDEX: bool> Scan<'a, INDEX> {
         self.count += 1;
         if INDEX {
             self.entries
-                .insert(path.into(), Indexed { entry, node: &[] });
+                .push((path.into(), Indexed { entry, node: &[] }));
         }
         Ok(())
     }
@@ -230,7 +248,7 @@ impl<'a, const INDEX: bool> Scan<'a, INDEX> {
 impl<'a, const INDEX: bool> Sink<&'a [u8]> for Scan<'a, INDEX> {
     fn begin_child(&mut self, input: &&'a [u8]) {
         if INDEX {
-            self.starts.push(input);
+            self.starts.push((input, self.entries.len()));
         }
     }
 
@@ -238,8 +256,9 @@ impl<'a, const INDEX: bool> Sink<&'a [u8]> for Scan<'a, INDEX> {
         if !INDEX {
             return;
         }
-        let start = self.starts.pop().expect("balanced NAR node callbacks");
-        let indexed = self.entries.get_mut(path).expect("decoded child");
+        let (start, index) = self.starts.pop().expect("balanced NAR node callbacks");
+        let (key, indexed) = &mut self.entries[index];
+        debug_assert_eq!(key.as_ref(), path);
         indexed.node = &start[..start.len() - input.len()];
     }
 

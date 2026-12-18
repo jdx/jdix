@@ -160,11 +160,12 @@ impl Client {
     }
 }
 
+const MAX_INFO: u64 = 64 * 1024;
+
 fn resolve_caches<R: Read>(
     roots: &[&str],
     caches: &mut [CacheSource<'_, R>],
 ) -> Result<Option<Vec<CachedObject>>, Error> {
-    const MAX_INFO: u64 = 64 * 1024;
     const MAX_PATHS: usize = 4096;
     let mut pending = VecDeque::new();
     let mut seen = HashSet::new();

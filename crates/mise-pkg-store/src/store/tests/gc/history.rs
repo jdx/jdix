@@ -57,8 +57,14 @@ fn transient_root_restarts_grace_for_its_closure_only() {
         }
     }
     assert!(observe(40).objects.iter().all(|d| d.is_candidate()));
-    // An intervening identity with other edges is absent from this graph.
-    let changed = identity(&Cache::signed(ROOT, ROOT, &bytes, &bytes));
+    // OTHER was installed directly and has no retained proof. A transient
+    // identity with other signed edges is absent from this graph.
+    let variant = Cache::signed(OTHER, OTHER, &bytes, &bytes);
+    let changed = variant
+        .client
+        .resolve(OTHER, |key| Ok(variant.fetch(key)))
+        .unwrap()
+        .remove(0);
     drop(registry.lease(&changed).unwrap());
     assert!(
         observe(50)
@@ -71,7 +77,7 @@ fn transient_root_restarts_grace_for_its_closure_only() {
     let mut changed_objects = objects.clone();
     *changed_objects
         .iter_mut()
-        .find(|o| o.store_path == ROOT)
+        .find(|o| o.store_path == OTHER)
         .unwrap() = changed;
     let changed_records = entries(&changed_objects);
     let replaced = registry
