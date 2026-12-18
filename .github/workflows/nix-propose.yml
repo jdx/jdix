@@ -48,7 +48,7 @@ jobs:
           NATIVE_RUN: ${{ inputs.native_run }}
         run: |
           /usr/bin/python3 -B -m unittest discover -s catalog/discovery
-          # One review at a time: wait while any catalog proposal is open.
+          # One review at a time: skip this run while any catalog proposal is open.
           open=$(bash catalog/propose.sh --open)
           if [[ -n $open ]]; then
             echo "A catalog proposal is already open: #$open"
