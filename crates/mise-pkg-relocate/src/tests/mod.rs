@@ -4,6 +4,7 @@ mod compact;
 mod existing;
 mod fuzz;
 mod gnu_archive;
+mod sealed;
 mod store;
 mod support;
 mod sync;
@@ -21,11 +22,42 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use tempfile::{Builder, TempDir};
 
-fn private() -> TempDir {
+/// A temporary directory removed with [crate::remove_tree], since
+/// relocation leaves read-only trees in it.
+struct Temp(Option<TempDir>);
+
+impl Temp {
+    fn path(&self) -> &Path {
+        self.0.as_ref().unwrap().path()
+    }
+
+    fn keep(mut self) -> PathBuf {
+        self.0.take().unwrap().keep()
+    }
+}
+
+impl From<TempDir> for Temp {
+    fn from(dir: TempDir) -> Self {
+        Self(Some(dir))
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let removed = crate::remove_tree(dir.path());
+            if !std::thread::panicking() {
+                removed.unwrap();
+            }
+        }
+    }
+}
+
+fn private() -> Temp {
     private_prefix(25) // Fits the original 26-byte hash for every jq object.
 }
 
-fn private_prefix(len: usize) -> TempDir {
+fn private_prefix(len: usize) -> Temp {
     let parent = Path::new("/tmp").canonicalize().unwrap();
     let dir = Builder::new()
         .prefix("r")
@@ -34,7 +66,7 @@ fn private_prefix(len: usize) -> TempDir {
         .tempdir_in(parent)
         .unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    dir
+    dir.into()
 }
 
 fn jq() -> Vec<StoreObject> {
@@ -70,7 +102,7 @@ fn jq_closure_relocates_loader_text_and_links_without_mutating_sources() {
     }
 }
 
-fn check_jq_relocation(prefix: TempDir) {
+fn check_jq_relocation(prefix: Temp) {
     let objects = jq();
     let source = private();
     let output = private();
@@ -648,7 +680,7 @@ fn output_modes_match_the_receipt_even_with_a_restrictive_umask() {
     }
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     let dest = &report.objects[0].path;
-    for (name, mode) in [(".", 0o700), ("program", 0o755), ("data", 0o644)] {
+    for (name, mode) in [(".", 0o555), ("program", 0o555), ("data", 0o444)] {
         assert_eq!(
             fs::metadata(dest.join(name)).unwrap().permissions().mode() & 0o777,
             mode
@@ -910,7 +942,7 @@ fn scratch_signing_matches_individual_images_at_the_same_paths() {
     let serial = relocate_trees(&trees, prefix, prefix).unwrap();
     assert_eq!(serial.macho_files_signed, 37);
     let root = &serial.objects[0].path;
-    fs::remove_dir_all(root).unwrap();
+    crate::remove_tree(root).unwrap();
     fs::remove_file(&serial.objects[1].path).unwrap();
     let batch = crate::relocate_scratch(&trees, prefix).unwrap();
     assert_eq!(serial.objects, batch);
@@ -926,7 +958,7 @@ fn unicode_prefix_preserves_loader_wrapper_and_link_bytes() {
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
         .unwrap();
-    check_jq_relocation(prefix);
+    check_jq_relocation(prefix.into());
 }
 
 #[test]

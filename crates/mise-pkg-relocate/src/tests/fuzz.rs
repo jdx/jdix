@@ -58,7 +58,7 @@ fn assemble(pieces: &[Piece], closure: &[String]) -> Vec<u8> {
     bytes
 }
 
-fn fixture() -> (tempfile::TempDir, Paths, Vec<String>) {
+fn fixture() -> (super::Temp, Paths, Vec<String>) {
     let prefix = private();
     let closure = jq();
     let paths = Paths::new(prefix.path(), &closure).unwrap();

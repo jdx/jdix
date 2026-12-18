@@ -153,11 +153,11 @@ fn replays_approved_go_module_from_authenticated_receipt_offline() {
     let (closure, path) = fixture();
     let dirs = Dirs::new();
     fs::write(
-        dirs._tmp.path().join("flake.nix"),
+        dirs.tmp.path().join("flake.nix"),
         "{ outputs = { self }: {}; }",
     )
     .unwrap();
-    let root = LocalFlake::snapshot(dirs._tmp.path(), |p| p == Path::new("flake.nix")).unwrap();
+    let root = LocalFlake::snapshot(dirs.tmp.path(), |p| p == Path::new("flake.nix")).unwrap();
     let cache = FakeCache::new();
     let client = cache.client();
     let proxy = PublicGoProxy::new([(MODULE, VERSION)]).unwrap();
@@ -193,11 +193,11 @@ fn replays_approved_go_module_from_authenticated_receipt_offline() {
         .unwrap();
     assert_eq!(upstream.requested(), [URL]);
     assert_eq!(first.origins[&path], Origin::Fetched);
-    let receipt_path = dirs._tmp.path().join("receipt.json");
+    let receipt_path = dirs.tmp.path().join("receipt.json");
     let pin = receipt.publish(&receipt_path).unwrap();
     let receipt = LocalBuildReceipt::open(&receipt_path, pin).unwrap();
 
-    let prefix = dirs._tmp.path().join("r");
+    let prefix = dirs.tmp.path().join("r");
     fs::create_dir(&prefix).unwrap();
     fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(
@@ -239,7 +239,7 @@ fn replays_approved_go_module_from_authenticated_receipt_offline() {
         .unwrap()
         .path();
     let module = recipe.join(base(&path));
-    let hidden = dirs._tmp.path().join("removed");
+    let hidden = dirs.tmp.path().join("removed");
     fs::rename(&recipe, &hidden).unwrap();
     let next = Dirs::new();
     assert!(replay(&proxy, &next.prefix).is_err());
@@ -292,8 +292,8 @@ fn broader_approval_does_not_switch_shared_output_on_replay() {
     let client = cache.client();
     let dirs = Dirs::new();
     let directories = (&*dirs.store, &*dirs.builds);
-    fs::write(dirs._tmp.path().join("flake.nix"), "{}").unwrap();
-    let root = LocalFlake::snapshot(dirs._tmp.path(), |p| p == Path::new("flake.nix")).unwrap();
+    fs::write(dirs.tmp.path().join("flake.nix"), "{}").unwrap();
+    let root = LocalFlake::snapshot(dirs.tmp.path(), |p| p == Path::new("flake.nix")).unwrap();
     let record = |policy| {
         root.plan_recorded_with_public_go_proxy(
             (&closure, "out"),

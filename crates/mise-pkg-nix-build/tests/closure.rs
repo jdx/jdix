@@ -415,7 +415,7 @@ fn closure() -> FlakeClosure {
 }
 
 struct Dirs {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     store: PathBuf,
     builds: PathBuf,
     prefix: PathBuf,
@@ -441,7 +441,7 @@ impl Dirs {
             path
         });
         Self {
-            _tmp: tmp,
+            tmp,
             store,
             builds,
             prefix,
@@ -470,15 +470,10 @@ impl Dirs {
 
 impl Drop for Dirs {
     fn drop(&mut self) {
-        // Cached objects are sealed read-only.
-        let mut stack = vec![self.store.clone(), self.builds.clone()];
-        while let Some(dir) = stack.pop() {
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(entry.path());
-                }
-            }
+        // Cached objects and relocated trees are sealed read-only.
+        let removed = mise_pkg_relocate::remove_tree(self.tmp.path());
+        if !std::thread::panicking() {
+            removed.unwrap();
         }
     }
 }
