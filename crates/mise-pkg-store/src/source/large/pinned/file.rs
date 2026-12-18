@@ -110,6 +110,11 @@ impl FileNar {
                 let checked = self
                     .file
                     .read_exact_at(&mut ahead.buf, from as u64)
+                    // A file shortened since verification changed too.
+                    .map_err(|err| match err.kind() {
+                        io::ErrorKind::UnexpectedEof => invalid("verified NAR file was truncated"),
+                        _ => err,
+                    })
                     .and_then(|()| self.check(from, &ahead.buf));
                 if let Err(err) = checked {
                     ahead.buf.clear();

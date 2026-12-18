@@ -14,6 +14,16 @@ const MAX_ENTRIES: usize = 400_000;
 // memory, so a large lock cannot exhaust the process's descriptors.
 const MAX_FILES: usize = 64;
 
+// At most a quarter of the soft descriptor limit, so later cache opens,
+// evaluation and builds keep room even under a low limit.
+fn max_files() -> usize {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(soft) = rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
+        return MAX_FILES.min(usize::try_from(soft / 4).unwrap_or(MAX_FILES));
+    }
+    MAX_FILES
+}
+
 mod cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod declarations;
@@ -127,7 +137,7 @@ impl FetchedSources {
             lock_sha256,
             cache,
             false,
-            MAX_FILES,
+            max_files(),
             |request: &Request<'_>| fetch(request.url),
         )
     }
@@ -159,7 +169,7 @@ impl FetchedSources {
         cache: &dyn SourceCache,
         send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        Self::fetch_inner(lock, lock_sha256, cache, true, MAX_FILES, send)
+        Self::fetch_inner(lock, lock_sha256, cache, true, max_files(), send)
     }
 
     /// The `sourceInfo` metadata of a fetched `git` node, or `None` for
@@ -263,7 +273,9 @@ impl FetchedSources {
             let cached = if absent {
                 None
             } else {
-                cache::open(cache, nar_hash, file, files > 0)?
+                with_room(&mut nars, &mut files, |files| {
+                    cache::open(cache, nar_hash, file, files > 0)
+                })?
             };
             let (archive, count) = if let Some(cached) = cached {
                 cache::verify(cached, nar_hash, limits, shared[0], file)?
@@ -297,7 +309,9 @@ impl FetchedSources {
                         download(&mut send, &url, nar_hash, limits, shared[0], file)?
                     }
                 };
-                cache.store(nar_hash, &input.0.nar()?)?;
+                let nar = input.0.nar()?;
+                with_room(&mut nars, &mut files, |_| cache.store(nar_hash, &nar))?;
+                drop(nar);
                 downloads += 1;
                 if files > 0 {
                     reopen(cache, nar_hash, limits, file).unwrap_or(input)
@@ -369,6 +383,33 @@ impl FetchedSources {
     /// Number of distinct downloads, excluding cache hits.
     pub fn downloads(&self) -> usize {
         self.downloads
+    }
+}
+
+// Run a cache operation. While it fails for lack of descriptors, read a
+// retained archive into memory, close its file and stop retaining more.
+fn with_room<T>(
+    nars: &mut [PinnedArchive],
+    files: &mut usize,
+    mut op: impl FnMut(usize) -> io::Result<T>,
+) -> Result<T, BuildError> {
+    loop {
+        match op(*files) {
+            Err(err) if cache::exhausted(&err) => {
+                *files = 0;
+                let Some(archive) = nars.iter_mut().rev().find(|nar| !nar.is_resident()) else {
+                    return Err(err.into());
+                };
+                // The same verified bytes, checked again against the pin.
+                let limits = TarballLimits {
+                    nar_bytes: archive.nar_size(),
+                    entries: archive.entries(),
+                };
+                let nar = archive.nar()?.into_owned();
+                *archive = limits.verify_nar(nar, &archive.nar_hash())?;
+            }
+            result => return Ok(result?),
+        }
     }
 }
 

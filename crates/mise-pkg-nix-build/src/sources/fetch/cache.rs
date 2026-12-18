@@ -66,7 +66,8 @@ pub(super) enum Cached<'a> {
 /// A regular-file input is small and always read into memory, as is a
 /// directory input once no more files may stay open: its file is then read
 /// like a stream and closed. A failed [SourceCache::open_file] falls back
-/// to [SourceCache::open], which is verified the same way.
+/// to [SourceCache::open], which is verified the same way, unless the
+/// process is out of descriptors: the caller can free some and retry.
 pub(super) fn open<'a>(
     cache: &'a dyn SourceCache,
     hash: &str,
@@ -74,15 +75,37 @@ pub(super) fn open<'a>(
     keep: bool,
 ) -> io::Result<Option<Cached<'a>>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if !file && let Ok(Some(entry)) = cache.open_file(hash) {
-        return Ok(Some(if keep {
-            Cached::File(entry)
-        } else {
-            Cached::Reader(Box::new(entry))
-        }));
+    if !file
+        && let Some(mut entry) = cache
+            .open_file(hash)
+            .or_else(|err| if exhausted(&err) { Err(err) } else { Ok(None) })?
+    {
+        if keep {
+            return Ok(Some(Cached::File(entry)));
+        }
+        // Positional reads ignore the cursor; a stream starts from it.
+        io::Seek::rewind(&mut entry)?;
+        return Ok(Some(Cached::Reader(Box::new(entry))));
     }
     let _ = (file, keep);
     Ok(cache.open(hash)?.map(Cached::Reader))
+}
+
+/// Whether an open failed because the process or system has no free
+/// descriptors.
+pub(super) fn exhausted(err: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::io::Errno;
+        [Errno::MFILE, Errno::NFILE]
+            .iter()
+            .any(|errno| err.raw_os_error() == Some(errno.raw_os_error()))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 pub(super) fn verify(

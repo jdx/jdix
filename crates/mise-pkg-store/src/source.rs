@@ -71,22 +71,33 @@ pub enum Entry<'a> {
 /// the index. An archive read from a reopenable cache file loads each body
 /// on first use, checks it, and keeps it for the archive's lifetime.
 #[derive(Clone, Copy)]
-pub struct Contents<'a> {
-    backing: Backing<'a>,
-    offset: u32,
-    len: u32,
-    slot: u32,
+pub struct Contents<'a>(Body<'a>);
+
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    // A caller's buffer, of any length.
+    Bytes(&'a [u8]),
+    // A range of an indexed archive, which is at most 256 MiB.
+    Indexed {
+        backing: Backing<'a>,
+        offset: u32,
+        len: u32,
+        slot: u32,
+    },
 }
 
 impl<'a> Contents<'a> {
     /// Length in bytes. This never reads the body.
     pub fn len(&self) -> usize {
-        self.len as usize
+        match self.0 {
+            Body::Bytes(bytes) => bytes.len(),
+            Body::Indexed { len, .. } => len as usize,
+        }
     }
 
     /// Whether the file is empty. This never reads the body.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     /// The exact verified bytes, including NULs. A body read from a cache
@@ -94,19 +105,22 @@ impl<'a> Contents<'a> {
     /// authenticated. A file changed since then fails rather than returning
     /// other bytes, and so does a read failure.
     pub fn bytes(&self) -> io::Result<&'a [u8]> {
-        self.backing.contents(self.offset, self.len, self.slot)
+        match self.0 {
+            Body::Bytes(bytes) => Ok(bytes),
+            Body::Indexed {
+                backing,
+                offset,
+                len,
+                slot,
+            } => backing.contents(offset, len, slot),
+        }
     }
 }
 
 /// Contents held in a caller's buffer, for example to compare entries.
 impl<'a> From<&'a [u8]> for Contents<'a> {
     fn from(bytes: &'a [u8]) -> Self {
-        Self {
-            backing: Backing::Slice(bytes),
-            offset: 0,
-            len: u32::try_from(bytes.len()).expect("contents fit an indexed archive"),
-            slot: 0,
-        }
+        Self(Body::Bytes(bytes))
     }
 }
 
@@ -114,13 +128,16 @@ impl<'a> From<&'a [u8]> for Contents<'a> {
 /// to load equals nothing, itself included.
 impl PartialEq for Contents<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && matches!((self.bytes(), other.bytes()), (Ok(a), Ok(b)) if a == b)
+        self.len() == other.len()
+            && matches!((self.bytes(), other.bytes()), (Ok(a), Ok(b)) if a == b)
     }
 }
 
 impl std::fmt::Debug for Contents<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Contents").field("len", &self.len).finish()
+        f.debug_struct("Contents")
+            .field("len", &self.len())
+            .finish()
     }
 }
 
@@ -162,12 +179,12 @@ impl Raw {
                 len,
                 slot,
             } => Entry::Regular {
-                contents: Contents {
+                contents: Contents(Body::Indexed {
                     backing,
                     offset,
                     len,
                     slot,
-                },
+                }),
                 executable,
             },
             RawKind::Symlink { offset, len } => Entry::Symlink {

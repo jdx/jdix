@@ -163,7 +163,8 @@ fn a_changed_or_truncated_file_fails_closed_after_verification() {
     // Untouched blocks still read.
     assert_eq!(source.file("run").unwrap(), b"#!/bin/sh\n");
     file.set_len(at as u64 / 2).unwrap();
-    assert!(source.file("lib/f39").is_err());
+    let err = source.file("lib/f39").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]

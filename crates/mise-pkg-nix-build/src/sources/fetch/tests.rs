@@ -794,19 +794,109 @@ fn reopenable_caches_keep_a_bounded_number_of_files_open() {
         "other": github(&sri(&nars[1]), json!({})),
     }})
     .to_string();
-    for (files, kept) in [(0, 0), (1, 1), (2, 2)] {
-        let fetched = FetchedSources::fetch_inner::<&[u8]>(
-            &lock,
-            digest(&lock),
-            &cache,
-            false,
-            files,
-            |_| panic!("unexpected network"),
-        )
+    // A file handed over with its cursor at the end reads the same.
+    let at_end = AtEnd(&cache);
+    for cache in [&cache as &dyn super::SourceCache, &at_end] {
+        for (files, kept) in [(0, 0), (1, 1), (2, 2)] {
+            let fetched = FetchedSources::fetch_inner::<&[u8]>(
+                &lock,
+                digest(&lock),
+                cache,
+                false,
+                files,
+                |_| panic!("unexpected network"),
+            )
+            .unwrap();
+            let open = fetched.nars.iter().filter(|nar| !nar.is_resident());
+            assert_eq!(open.count(), kept);
+            assert_eq!(fetched.nar("lib").unwrap().unwrap(), nars[0]);
+            assert_eq!(fetched.nar("other").unwrap().unwrap(), nars[1]);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct AtEnd<'a>(&'a FileCache);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl super::SourceCache for AtEnd<'_> {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        self.0.open(hash)
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.0.store(hash, nar)
+    }
+
+    fn open_file(&self, hash: &str) -> io::Result<Option<std::fs::File>> {
+        let mut file = self.0.open_file(hash)?;
+        if let Some(file) = &mut file {
+            io::Seek::seek(file, io::SeekFrom::End(0))?;
+        }
+        Ok(file)
+    }
+}
+
+// Under a descriptor limit lower than the open-file allowance, a cache open
+// that fails for lack of descriptors reads a retained archive into memory,
+// closes its file and retries. The limit applies to this test alone, in a
+// child process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_low_descriptor_limit_degrades_to_resident_inputs() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const CHILD: &str = "MISE_PKG_TEST_LOW_NOFILE_CHILD";
+    const NAME: &str = "sources::fetch::tests::a_low_descriptor_limit_degrades_to_resident_inputs";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let cache = FileCache(tempfile::tempdir().unwrap());
+    let nars: Vec<Vec<u8>> = (0..12)
+        .map(|i| {
+            let flake = format!("{{ outputs = _: {{ n = {i}; }}; }}\n");
+            let tarball = github_tarball(flake.as_bytes());
+            mise_pkg_store::source::nar_from_unpinned_tarball(&tarball, Default::default())
+                .unwrap()
+                .0
+                .archive
+                .nar()
+                .unwrap()
+                .into_owned()
+        })
+        .collect();
+    let mut nodes = serde_json::Map::new();
+    let mut inputs = serde_json::Map::new();
+    for (i, nar) in nars.iter().enumerate() {
+        super::SourceCache::store(&cache, &sri(nar), nar).unwrap();
+        nodes.insert(format!("n{i}"), github(&sri(nar), json!({})));
+        inputs.insert(format!("n{i}"), json!(format!("n{i}")));
+    }
+    nodes.insert("root".into(), json!({"inputs": inputs}));
+    let lock = json!({"version": 7, "root": "root", "nodes": nodes}).to_string();
+    // Room for four more descriptors than are open now.
+    let open = std::fs::read_dir("/dev/fd").unwrap().count() as u64;
+    let maximum = getrlimit(Resource::Nofile).maximum;
+    let current = Some(open + 4);
+    setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
+    assert_eq!(
+        super::max_files() as u64,
+        (open + 4) / 4,
+        "a quarter of the soft limit"
+    );
+    let fetched =
+        FetchedSources::fetch_inner::<&[u8]>(&lock, digest(&lock), &cache, false, 64, |_| {
+            panic!("unexpected network")
+        })
         .unwrap();
-        let open = fetched.nars.iter().filter(|nar| !nar.is_resident());
-        assert_eq!(open.count(), kept);
-        assert_eq!(fetched.nar("lib").unwrap().unwrap(), nars[0]);
-        assert_eq!(fetched.nar("other").unwrap().unwrap(), nars[1]);
+    let retained = fetched.nars.iter().filter(|nar| !nar.is_resident()).count();
+    assert!(retained < nars.len(), "{retained} files retained");
+    for (i, nar) in nars.iter().enumerate() {
+        assert_eq!(fetched.nar(&format!("n{i}")).unwrap().unwrap(), *nar);
     }
 }
