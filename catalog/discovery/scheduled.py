@@ -20,7 +20,7 @@ REPO = "jdx/mise-pkg"
 WORKFLOW = ".github/workflows/nix-discovery.yml"
 MAX_ARCHIVE = 2 << 30
 MAX_STATE = 1 << 30
-PAGES = 6
+PAGES = 12
 
 
 def api(path):
@@ -171,7 +171,7 @@ def scan(root, cli, *, started=None):
         if page:
             shutil.rmtree(report)
         result = daily_scan.run("current", workspace, report, cli, shard=None, jobs=20, narinfos=128,
-                                checks=[], receipts={}, defer_new=True)
+                                checks=[], receipts={}, defer_new=True, follow_pin=True)
         signed.update(result.get("repaired", []))
         signed.update(job for job, outcome in result.get("attempted", {}).items() if outcome == "signed_closure")
         print(json.dumps(result, sort_keys=True), flush=True)

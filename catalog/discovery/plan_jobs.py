@@ -29,6 +29,10 @@ def cursor(value, context, shard):
     source, scope, position = value.split(":")
     require(source == context, "job cursor belongs to a different release or approval baseline")
     require(scope == (shard or "all"), "job cursor belongs to a different shard scope")
+    return order_key(position, shard)
+
+
+def order_key(position, shard):
     bucket, attr, system = position.split("/")
     require(
         TOKEN.fullmatch(attr) and "." not in attr and bucket == bucket_for(attr)
@@ -74,7 +78,8 @@ def pending(tree, files, approved, occupied, after, shard):
         yield from sorted(queued)
 
 
-def plan(tree, manifest_sha256, approvals, approved_sha256, *, shard=None, after=None, limit=MAX_JOBS):
+def plan(tree, manifest_sha256, approvals, approved_sha256, *, shard=None, after=None, limit=MAX_JOBS,
+         start_after=None):
     require(0 < limit <= MAX_JOBS, f"job limit must be between 1 and {MAX_JOBS}")
     require(shard is None or BUCKET.fullmatch(shard), "expected a two-digit hexadecimal shard")
     manifest = checked(tree / "manifest.json", manifest_sha256, limit=16 << 20)
@@ -95,6 +100,9 @@ def plan(tree, manifest_sha256, approvals, approved_sha256, *, shard=None, after
     )
     context = f"{revision}/{source['evaluation']}/{approved_sha256}"
     position = cursor(after, context, shard) if after is not None else None
+    if start_after is not None:
+        require(position is None, "cannot combine a scheduling boundary with a job cursor")
+        position = order_key(start_after, shard)
     approved, occupied = approved_rows(approvals, approved_sha256)
     page = list(islice(pending(tree, manifest["files"], approved, occupied, position, shard), limit + 1))
     batch = page[:limit]

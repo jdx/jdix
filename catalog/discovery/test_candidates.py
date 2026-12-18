@@ -351,6 +351,81 @@ class Replay(unittest.TestCase):
             scan("next")
         channel.assert_called_once_with()
 
+    def test_scheduled_baseline_changes_keep_order_but_rebuild_proof(self):
+        workspace = self.root / "worker"
+        release = workspace / self.release
+        workspace.mkdir(mode=0o700)
+        release.mkdir(mode=0o700)
+        self.capture.rename(release / "capture")
+        baseline = self.stack.enter_context(patch.object(daily_scan, "reviewed_baseline"))
+        channel = self.stack.enter_context(patch.object(daily_scan.release_locations, "current_release",
+                                                       return_value=self.release))
+        self.stack.enter_context(patch.object(daily_scan.release_locations, "revision_at", return_value=self.revision))
+        collect_page = self.stack.enter_context(patch.object(daily_scan, "collect"))
+
+        def scan(name):
+            # Distinct verified bytes with the same eligible jobs.
+            path = self.root / f"{name}.json"
+            data = self.approved.read_bytes() + b" " * len(name)
+            path.write_bytes(data)
+            baseline.return_value = path, digest(data)
+            result = daily_scan.run("current", workspace, self.root / name, None, shard=None,
+                                    jobs=1, narinfos=0, checks=[], receipts={}, defer_new=True, follow_pin=True)
+            self.assertEqual(result["approval_sha256"], digest(data))
+            if not result.get("prepared"):
+                manifest = (self.root / name / "candidates/manifest.json").read_bytes()
+                self.assertEqual(digest(manifest), result["candidate_manifest_sha256"])
+                self.assertEqual(json.loads(manifest)["inputs"]["approved_sha256"], digest(data))
+            return result
+
+        self.assertTrue(scan("a")["prepared"])
+        channel.side_effect = OSError("channel moved")
+        pin, = workspace.glob("current-*-all.json")
+        duplicate = workspace / f"current-{'0' * 64}-all.json"
+        shutil.copy(pin, duplicate)
+        with self.assertRaisesRegex(ValueError, "ambiguous scheduled"):
+            scan("ambiguous")
+        duplicate.unlink()
+        marker = release / "capture" / ".generation"
+        generation = marker.read_bytes()
+        marker.write_bytes(b"0" * 32)
+        with self.assertRaisesRegex(ValueError, "pinned sweep identity changed"):
+            scan("changed")
+        marker.write_bytes(generation)
+        collect_page.assert_not_called()
+        darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"
+        collect_page.return_value = {darwin: "http_404"}
+        self.assertEqual(scan("bb")["held"], 1)
+        journal, = release.glob("scan-*/state.json")
+        state = json.loads(journal.read_bytes())
+        cursor = state["after"]
+        state["after"] = cursor.replace(state["approval_sha256"], "0" * 64)
+        journal.write_bytes(encode(state))
+        with self.assertRaisesRegex(ValueError, "different release or approval"):
+            scan("tamper")
+        state["after"] = cursor
+        journal.write_bytes(encode(state))
+        collect_page.return_value = {linux: "request_budget_cache.nixos.org"}
+        blocked = scan("ccc")
+        self.assertEqual(blocked["pending_jobs"], [linux])
+        self.assertEqual(blocked["held"], 0)
+        collect_page.return_value = {linux: "http_503"}
+        self.assertEqual(scan("dddd")["retry_jobs"], [linux])
+        collect_page.return_value = {"demo.aarch64-darwin": "http_404"}
+        last = scan("eeeee")
+        self.assertTrue(last["complete"])
+        self.assertEqual(last["retry_jobs"], [])
+        self.assertEqual([call.args[1] for call in collect_page.call_args_list],
+                         [[darwin], [linux], [linux], ["demo.aarch64-darwin"]])
+        self.assertEqual(channel.call_count, 1)
+        with self.assertRaisesRegex(OSError, "channel moved"):
+            scan("ffffff")
+        channel.side_effect = None
+        self.assertTrue(scan("ggggg")["prepared"])
+        collect_page.return_value = {darwin: "http_404"}
+        self.assertFalse(scan("hhhhh")["complete"])
+        self.assertEqual(collect_page.call_args.args[1], [darwin])
+
     def test_daily_checkpoint_resumes_exact_jobs_after_interruption(self):
         self.narinfo(self.new, [])
         with patch.object(daily_scan, "collect", side_effect=OSError("interrupted")):

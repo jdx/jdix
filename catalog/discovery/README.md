@@ -204,12 +204,25 @@ signing or native execution steps.
 
 Each run restores the latest successful main run of this workflow, checks
 the artifact digest and the inventory of workspace files, then advances up
-to six pages of 20 jobs and 128 cache requests each. Throttling and pending
+to twelve pages of 20 jobs and 128 cache requests each. Throttling and pending
 retries stop the run early. No new page starts after the first 20 minutes
 of the 45-minute job, leaving time for the final page and artifact upload.
-The runner carries only the active release into
-the next artifact. A new approval digest starts a new sweep. A completed
-sweep allows a fresh channel lookup on the next run.
+The runner carries only the active release into the next artifact.
+
+Scheduled runs keep the verified release pinned through the end of the
+ordered queue, even when the approved rows change. A new approval digest
+starts a fresh journal. The runner verifies the new baseline, replays the
+capture and plans eligible jobs after the last visited position. Only that
+ordering boundary crosses journals. Holds, retries and previous results
+do not count as evidence for the new approval. A request budget gap stays
+eligible. The report records the boundary in `start_after` when present.
+
+Completion of a suffix means the scheduled pass reached the end, even
+if some earlier jobs became eligible during the pass. The next run checks
+the channel and starts from the beginning, including when the channel
+still points to the same release. A completed full pass on an unchanged
+release and baseline remains reusable. Manual shard scans and explicit
+`--after` cursors keep their original approval binding.
 
 Download `discovery-<run id>` from the successful run. Its `checkpoint.json`
 describes the last page, the files used for resumption and the union of
@@ -411,3 +424,10 @@ report may ask for the older release tag after seeing the current one.
 Each comparison produces a proposal for review and native verification.
 
 Run the offline fixtures with `python3 -B -m unittest discover -s catalog/discovery`.
+
+## Review paired installations
+
+After native verification, [compare passing Linux and Apple Silicon results](../../tools/native_review.md)
+with their pinned nixpkgs recipes and upstream releases. The report lists
+each new tool with its repository and version. Publishing still requires
+independent approval and private installation checks.

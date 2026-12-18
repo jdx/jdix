@@ -63,6 +63,7 @@ jobs:
           PAGE: ${{ github.event_name == 'workflow_run' && 'auto' || inputs.page || 0 }}
         run: |
           /usr/bin/python3 -B -m unittest discover -s catalog/discovery
+          /usr/bin/python3 -B -m unittest discover -s tools
           mkdir "$RUNNER_TEMP/replay-home"
           env -i HOME="$RUNNER_TEMP/replay-home" PATH="$PATH" ALL_ROWS="$ALL_ROWS" PAGE="$PAGE" RETRY_JOB="$RETRY_JOB" GITHUB_OUTPUT="$GITHUB_OUTPUT" \
             /usr/bin/python3 -B -m catalog.discovery.native_plan prepare "$RUNNER_TEMP/source" "$RUNNER_TEMP/plans"
