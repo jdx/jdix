@@ -2,6 +2,7 @@
 //! sourceInfo, including its archive context. No output thunk is forced.
 
 use super::{Eval, Head, Id};
+use crate::locked_inputs::FetchPin;
 use crate::verified::TreePin;
 use crate::{Error, Result};
 
@@ -83,13 +84,21 @@ impl<'a> Eval<'a> {
                 }
                 self.charge((128 + url.len() + rev.len()).saturating_mul(self.git_trees.len()))?;
                 // SourceOptions rejects duplicate URL/revision pairs before evaluation.
-                let tree = self
+                let Some(tree) = self
                     .git_trees
                     .iter()
                     .find(|p| p.url == url.as_ref() && p.rev == rev.as_ref())
-                    .ok_or(Error::Unsupported(
-                        "builtins.fetchTree without a matching verified Git input",
-                    ))?;
+                else {
+                    // Keep arbitrary locations out of typed requests and diagnostics.
+                    FetchPin::shallow_request(&url, &rev, hash.as_deref()).ok_or(REQUEST)?;
+                    return Err(Error::MissingShallowGit(Box::new(
+                        crate::ShallowGitRequest {
+                            url: url.as_ref().into(),
+                            rev: rev.as_ref().into(),
+                            nar_hash: hash.as_deref().map(Into::into),
+                        },
+                    )));
+                };
                 (tree.hash.as_str(), tree.info)
             }
             _ => return Err(REQUEST),

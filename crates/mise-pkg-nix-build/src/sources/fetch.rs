@@ -14,6 +14,8 @@ const MAX_ENTRIES: usize = 400_000;
 mod cache;
 mod git;
 pub use cache::SourceCache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,
 /// downloaded through a caller-supplied transport and checked against each
