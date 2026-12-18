@@ -49,17 +49,20 @@ def select(records):
     return groups, dict(pages=len(groups), oversized=held)
 
 
-def prepare(root, output, page, *, all_rows=False):
+def prepare(root, output, page, *, all_rows=False, retry_job=""):
+    require(not retry_job or page is not None, "retry requires a manual page")
     require(page is None or page >= 0, "expected a nonnegative verification page")
     output.mkdir(mode=0o700)
     checkpoint = decode((root / "checkpoint.json").read_bytes())
     result = checkpoint["result"]
     require(result["approved"] is False, "expected an unapproved discovery checkpoint")
     if result.get("prepared"):
+        require(not retry_job, "no candidates on a seed run")
         return []
     require(all_rows or "signed_jobs" in checkpoint, "older checkpoint requires all_rows")
     selected = None if all_rows else set(checkpoint["signed_jobs"])
     if selected == set():
+        require(not retry_job, "no candidates selected for retry")
         return []
     approval = review_digest(rows.REVIEW)
     require(result["approval_sha256"] == approval, "discovery approval baseline has changed")
@@ -91,6 +94,12 @@ def prepare(root, output, page, *, all_rows=False):
                 if index >= len(groups):
                     continue
                 jobs = groups[index]
+                if retry_job:
+                    # Preserve original page boundaries, then stage only the
+                    # requested closure with its own full time budget.
+                    jobs = [j for j in jobs if f"{j['resolution']['attr']}.{system}" == retry_job]
+                    if not jobs:
+                        continue
                 metadata = {}
                 for job in jobs:
                     for store, obj in job["closure"].items():
@@ -100,12 +109,13 @@ def prepare(root, output, page, *, all_rows=False):
                             require(digest(data) == obj["sha256"], "cache metadata changed after replay")
                             metadata[store] = data.decode("ascii")
                 work = dict(origin=origin, manifest=manifest, approved=False, system=system, page=index,
-                            all_rows=all_rows, eligible=len(eligible), limits=limits, costs=costs(jobs),
+                            all_rows=all_rows, retry_job=retry_job, eligible=len(eligible), limits=limits, costs=costs(jobs),
                             budget=BUDGET, records=jobs, metadata=metadata)
                 path = output / f"{system}-{index}.json"
                 scheduled.daily_scan.document(path, work)
                 matrix.append(dict(system=system, page=index, runner="ubuntu-latest" if system == "x86_64-linux" else "macos-15",
                                    digest=digest(path.read_bytes())))
+    require(not retry_job or len(matrix) == 1, "retry job not found on this verification page")
     return matrix
 
 
@@ -115,7 +125,7 @@ if __name__ == "__main__":
         fetch(int(os.environ["DISCOVERY_RUN"]), Path(sys.argv[2]))
     elif sys.argv[1] == "prepare":
         jobs = prepare(Path(sys.argv[2]), Path(sys.argv[3]), None if os.environ["PAGE"] == "auto" else int(os.environ["PAGE"]),
-                       all_rows=os.environ["ALL_ROWS"] == "true")
+                       all_rows=os.environ["ALL_ROWS"] == "true", retry_job=os.environ.get("RETRY_JOB", ""))
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("workers=" + json.dumps(jobs), file=output)
     else:

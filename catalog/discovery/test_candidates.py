@@ -135,7 +135,7 @@ class Replay(unittest.TestCase):
         candidates.run(self.capture, dest, self.approved, self.approved_hash)
         return dest
 
-    def test_native_plan_replays_against_current_review_and_selects_new_pins(self):
+    def native_checkpoint(self):
         self.narinfo(self.new, [])
         manifest = (self.run_tree() / "manifest.json").read_bytes()
         workspace = self.root / "workspace"
@@ -145,7 +145,39 @@ class Replay(unittest.TestCase):
         (self.root / "origin.json").write_bytes(encode({"run": 123}))
         result = dict(source=json.loads(manifest)["source"], approved=False,
                       candidate_manifest_sha256=digest(manifest), approval_sha256=self.approved_hash)
-        checkpoint = self.root / "checkpoint.json"
+        return self.root / "checkpoint.json", result
+
+    def test_native_retry_isolates_exact_closure_after_selection_and_pagination(self):
+        self.approved.write_bytes(encode([dict(self.demo_row, tool="old", attr="old")]))
+        self.approved_hash = digest(self.approved.read_bytes())
+        checkpoint, result = self.native_checkpoint()
+        retry = "new." + self.system
+        checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["demo." + self.system, retry])))
+        with patch.object(native_plan, "review_digest", return_value=self.approved_hash):
+            def prepare(name, page, job):
+                output = self.root / name
+                matrix = native_plan.prepare(self.root, output, page, retry_job=job)
+                self.assertEqual(len(matrix), 1)
+                return json.loads((output / f"{self.system}-{page}.json").read_bytes())
+
+            full = prepare("full", 0, "")
+            self.assertEqual(len(full["records"]), 2)
+            isolated = prepare("retry", 0, retry)
+            self.assertEqual(isolated["records"], [full["records"][1]])
+            self.assertEqual(isolated["metadata"], {self.new: full["metadata"][self.new]})
+            self.assertEqual(isolated["costs"]["jobs"], 1)
+            with self.assertRaisesRegex(ValueError, "not found"):
+                prepare("wrong-system", 0, "new.aarch64-darwin")
+            with patch.dict(native_plan.BUDGET, jobs=1):
+                with self.assertRaisesRegex(ValueError, "not found"):
+                    prepare("wrong-page", 0, retry)
+                self.assertEqual(prepare("second", 1, retry)["records"], isolated["records"])
+            checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["demo." + self.system])))
+            with self.assertRaisesRegex(ValueError, "not found"):
+                prepare("unselected", 0, retry)
+
+    def test_native_plan_replays_against_current_review_and_selects_new_pins(self):
+        checkpoint, result = self.native_checkpoint()
         checkpoint.write_bytes(encode(dict(result=result)))
         with patch.object(native_plan, "review_digest", return_value=self.approved_hash):
             with self.assertRaisesRegex(ValueError, "all_rows"):

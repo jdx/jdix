@@ -251,6 +251,14 @@ snapshot or to inspect checkpoints created before `signed_jobs`. Check the
 planner log for page counts and oversized holds before requesting another
 page. Plans use deterministic attribute order within each platform.
 
+If a stalled archive used the shared staging budget, retry an independent
+closure by keeping the same `discovery_run`, `all_rows` and `page` and setting
+`retry_job` to its exact attribute and system, for example `age.x86_64-linux`.
+Read the attribute and system from the resolution in `plan.json`. The planner
+applies the filter after replay and pagination. An absent job fails planning.
+Only the matching row and its original pinned dependencies use the fresh
+worker budget. A missing dependency of that row still blocks it.
+
 Automatic verification requires the separate repository variable
 `NIX_NATIVE_VERIFY_ENABLED=true`. After each successful discovery it
 checks up to two pages per platform of newly collected jobs. A seed-only
