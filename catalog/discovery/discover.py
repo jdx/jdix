@@ -152,7 +152,7 @@ def latest(row):
     return build
 
 
-def snapshot(eid, builds):
+def snapshot(eid):
     # All new proposals must share a snapshot. Check membership both ways.
     evaluation = fetch(HYDRA, f"/eval/{eid}", 4_000_000)
     src = evaluation["jobsetevalinputs"]["nixpkgs"]
@@ -164,9 +164,8 @@ def snapshot(eid, builds):
         "unexpected Hydra evaluation",
     )
     members = set(evaluation["builds"])
-    require(all(b["id"] in members for b in builds), "build missing from Hydra evaluation")
     print(f"Hydra evaluation {eid}, nixpkgs {src['revision']}", file=sys.stderr)
-    return src["revision"]
+    return src["revision"], members
 
 
 def release_time(release):
@@ -256,17 +255,45 @@ def references(text, path):
     return cache_record(text, path)["references"]
 
 
-def verify_cache(paths):
-    pending = list(paths)
-    seen = set()
+def walk_cache(root, records):
+    pending, seen = [root], set()
     while pending:
         path = pending.pop()
         if path in seen:
             continue
-        require(len(seen) < 256, "cache metadata budget exceeded")
         seen.add(path)
-        key = STORE.fullmatch(path)[1]
-        pending.extend(references(fetch("cache.nixos.org", f"/{key}.narinfo", 65536), path))
+        if path not in records:
+            require(len(records) < 256, "cache metadata budget exceeded")
+            # A failed fetch counts against the budget too. Every proposal
+            # sharing that dependency must also fail verification.
+            records[path] = None
+            key = STORE.fullmatch(path)[1]
+            records[path] = references(fetch("cache.nixos.org", f"/{key}.narinfo", 65536), path)
+        require(records[path] is not None, "unverified cache dependency")
+        pending.extend(records[path])
+        yield
+
+
+def verified_roots(paths):
+    # Share requests and interleave walks so a large closure can't exhaust
+    # the whole run before smaller proposals have had a chance to finish.
+    records, verified = {}, set()
+    walks = {path: walk_cache(path, records) for path in paths}
+    failure = None
+    while walks:
+        for path, walk in list(walks.items()):
+            try:
+                next(walk)
+                continue
+            except StopIteration:
+                verified.add(path)
+            except METADATA_ERRORS as error:
+                failure = error
+                print(f"Holding {path}: cache check failed ({type(error).__name__})", file=sys.stderr)
+            del walks[path]
+    if failure and not verified:
+        raise failure
+    return verified
 
 
 def approved_groups(rows):
@@ -341,12 +368,15 @@ def eligible_updates(batch):
         return
     # Prefer the most eligible updates, then the newest evaluation on ties.
     eid = max(coverage, key=lambda key: (coverage[key], key))
-    revision = snapshot(eid, [build for _, _, build, _ in updates if eid in build["jobsetevals"]])
+    revision, members = snapshot(eid)
+    confirmed = False
     for index, row, build, candidate in updates:
-        if eid not in build["jobsetevals"]:
+        if eid not in build["jobsetevals"] or build["id"] not in members:
             print(f"Keeping {row['tool']} {row['system']}: outside evaluation {eid}", file=sys.stderr)
             continue
+        confirmed = True
         yield index, row, build, dict(candidate, flake=dict(NIXPKGS, rev=revision))
+    require(confirmed, "build missing from Hydra evaluation")
 
 
 def verify_ancestry(comparison, old):
@@ -365,9 +395,8 @@ def discover(rows):
     )
     if not batch:
         return rows.copy()
-    proposed, checked = rows.copy(), {}
+    candidates, checked = [], {}
     for index, row, build, candidate in eligible_updates(batch):
-        version = candidate["version"]
         revision = candidate["flake"]["rev"]
         old = row["flake"]["rev"]
         pair = old, revision
@@ -385,16 +414,20 @@ def discover(rows):
         if not checked[pair]:
             print(f"Keeping {row['tool']} {row['system']}: unproven ancestry", file=sys.stderr)
             continue
+        candidates.append((index, row, build, candidate))
+    require(not checked or any(checked.values()), "no update has verified nixpkgs ancestry")
+    # Rehearsal and signing still verify every historical pin.
+    verified = verified_roots(candidate["store_path"] for _, _, _, candidate in candidates)
+    proposed = rows.copy()
+    for index, row, build, candidate in candidates:
+        if candidate["store_path"] not in verified:
+            continue
         print(
-            f"{row['tool']} {row['system']} {row['version']} -> {version}, build {build['id']}",
+            f"{row['tool']} {row['system']} {row['version']} -> {candidate['version']}, build {build['id']}",
             file=sys.stderr,
         )
         proposed[index] = row
         proposed.append(dict(preferred=candidate))
-    require(not checked or any(checked.values()), "no update has verified nixpkgs ancestry")
-    # Only appended entries are new. Rehearsal and signing still verify
-    # the entire approved catalog, including every historical pin.
-    verify_cache(item["preferred"]["store_path"] for item in proposed[len(rows):])
     return proposed
 
 

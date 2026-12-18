@@ -171,6 +171,38 @@ class Discovery(unittest.TestCase):
                 self.assertEqual(len(proposed), 3)
                 self.assertEqual(proposed[2]["preferred"]["system"], self.old["system"])
 
+    def test_inconsistent_member_or_incomplete_closure_holds_only_that_update(self):
+        mac = dict(self.old, system="aarch64-darwin", store_path=output("2", "jq-1.8.2-bin"))
+        job = "jq.aarch64-darwin"
+        root = output("4", "jq-1.10.0-bin")
+        self.responses[d.HYDRA, f"/job/nixpkgs/unstable/{job}/latest"] = 92
+        self.responses[d.HYDRA, "/build/92"] = dict(
+            self.build, id=92, system=mac["system"], job=job, buildoutputs={"bin": {"path": root}}
+        )
+        rows = [dict(preferred=mac), self.old]
+        expected = [rows[0], *d.discover([self.old])]
+        self.cache(root)
+        self.assertEqual(d.discover(rows), expected)
+        self.evaluation["builds"].append(92)
+        self.cache(root, [output("5", "missing")])
+        self.assertEqual(d.discover(rows), expected)
+        paths = [f"/nix/store/{i:032d}-dep" for i in range(16, 271)]
+        for path in paths:
+            self.cache(path)
+        self.cache(root, paths)
+        self.fetch.reset_mock()
+        self.assertEqual(d.discover(rows), expected)
+        self.assertEqual(sum(args[0] == "cache.nixos.org" for args, _ in self.fetch.call_args_list), 256)
+
+    def test_shared_unverified_dependency_disqualifies_both_roots(self):
+        other = output("5", "other")
+        self.cache(other, [self.dep])
+        key = self.cache(self.dep)
+        del self.responses[key]
+        with self.assertRaisesRegex(ValueError, "unverified cache dependency"):
+            d.verified_roots([self.new, other])
+        self.assertEqual(sum(args[:2] == key for args, _ in self.fetch.call_args_list), 1)
+
     def test_unproven_ancestry_holds_only_that_transition(self):
         old = "d" * 40
         mac = dict(self.old, system="aarch64-darwin", flake=dict(d.NIXPKGS, rev=old),

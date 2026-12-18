@@ -28,7 +28,10 @@ updates wait for a future run. Discovery checks the upstream stable release, pub
 nixpkgs ancestry and cache signatures. An unavailable or inconsistent
 comparison holds all updates sharing that pair of revisions. If no
 comparison succeeds, discovery fails. Only new proposals consume the
-256-object discovery budget. Pins from other flakes stay unchanged.
+256-object discovery budget. Discovery checks each build against the
+evaluation's member list and interleaves cache walks across eligible roots.
+Only proposals with complete verified closures advance. Discovery fails
+if all candidates at either check fail. Pins from other flakes stay unchanged.
 Rehearsal and renewal verify every approved version, including history.
 If an old closure becomes unavailable or the catalog exceeds publication
 limits, renewal fails. Review the affected locks before explicitly removing
