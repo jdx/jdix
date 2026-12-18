@@ -461,6 +461,41 @@ fn renamed_copies_of_filtered_views_are_charged_for_their_archives() {
     assert_eq!(evaluate(160).unwrap_err().root(), &Error::Limit);
 }
 
+// A filter that keeps a whole directory under its basename has the same
+// store path as an ordinary copy. When a string carries both, the ordinary
+// grant, which can copy a subdirectory, wins in either order.
+#[test]
+fn ordinary_grants_win_over_filtered_grants_for_one_store_path() {
+    let flake = r#"{
+      outputs = { self }: let
+        all = builtins.path { path = ./lib; name = "lib"; filter = p: t: true; };
+        ordinary = "${./lib}";
+        filtered = "${all}${builtins.substring 0 0 ordinary}";
+        plain = "${ordinary}${builtins.substring 0 0 "${all}"}";
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        values = VALUES;
+      }; };
+    }"#;
+    let evaluate = |values: &str| {
+        let flake = flake.replace("VALUES", values);
+        let root = archive(&[("flake.nix", &flake), ("lib/child/default.nix", "./.")]);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"]["values"].clone())
+    };
+    let child = |string: &str| evaluate(&format!(r#""${{import "${{{string}}}/child"}}""#));
+    // The ordinary copy of the child directory.
+    let copied = child("ordinary").unwrap();
+    assert_eq!(child("plain").unwrap(), copied);
+    assert_eq!(child("filtered").unwrap(), copied);
+    // The filtered view alone keeps no bytes for its subdirectories.
+    assert!(child("all").is_err());
+}
+
 // A module inside a filtered copy that interpolates its own root makes a
 // renamed copy of the filtered archive, which the closure exports.
 #[test]

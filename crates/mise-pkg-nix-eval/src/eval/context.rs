@@ -156,14 +156,34 @@ impl<'a> Head<'a> {
 }
 
 impl Eval<'_> {
+    /// Whether a grant reaches only a filtered view, which cannot copy its
+    /// subdirectories.
+    #[cfg(feature = "verified-sources")]
+    fn restricted_grant(&self, copy: &Option<ArchiveCopy>) -> bool {
+        match copy {
+            Some(ArchiveCopy::Filtered(_)) => true,
+            Some(ArchiveCopy::Root(tree)) => self
+                .imports
+                .as_ref()
+                .is_some_and(|i| i.bundle.filtered_copy(*tree).is_some()),
+            _ => false,
+        }
+    }
+
     pub(super) fn merge_context(&mut self, dest: &mut Context, source: &Context) -> Result<()> {
         for (path, deps) in source.iter() {
             // Charge even repeated dependencies and output comparisons.
             self.charge_insert(path, dest.len())?;
             let entry = dest.dependencies(path.clone());
             entry.path |= deps.path;
+            // An ordinary grant can copy anything a filtered one with the
+            // same store path can, so it wins whichever came first.
             #[cfg(feature = "verified-sources")]
-            if entry.archive_copy.is_none() {
+            if deps.archive_copy.is_some()
+                && (entry.archive_copy.is_none()
+                    || (self.restricted_grant(&entry.archive_copy)
+                        && !self.restricted_grant(&deps.archive_copy)))
+            {
                 entry.archive_copy = deps.archive_copy.clone();
             }
             entry.all_outputs |= deps.all_outputs;
