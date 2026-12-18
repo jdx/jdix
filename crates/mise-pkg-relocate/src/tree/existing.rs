@@ -21,7 +21,7 @@ impl Existing {
         let target = Self {
             mount: checked_mount(prefix)?,
         };
-        target.directory(prefix)?;
+        target.directory_mode(prefix, 0o700)?;
         names(
             prefix,
             paths.by_source.values().map(|p| p.file_name().unwrap()),
@@ -40,9 +40,14 @@ impl Existing {
         Ok(meta)
     }
 
+    /// A directory of a published object, which [super::seal] left read-only.
     pub(super) fn directory(self, path: &Path) -> io::Result<()> {
+        self.directory_mode(path, 0o555)
+    }
+
+    fn directory_mode(self, path: &Path, mode: u32) -> io::Result<()> {
         let meta = self.metadata(path)?;
-        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 {
+        if !meta.is_dir() || meta.mode() & 0o7777 != mode {
             return Err(mismatch(path));
         }
         Ok(())

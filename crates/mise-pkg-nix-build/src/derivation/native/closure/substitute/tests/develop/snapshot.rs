@@ -31,15 +31,11 @@ set -- discarded
 cd "$stdenv"
 "#,
     );
-    let host = fixture._tmp.path().canonicalize().unwrap().join("project");
+    let host = fixture.tmp.path().canonicalize().unwrap().join("project");
     let sub = "a $(exit 98)";
     let selected = host.join(sub);
     fs::create_dir_all(&selected).unwrap();
-    fs::copy(
-        fixture._tmp.path().join("flake.nix"),
-        host.join("flake.nix"),
-    )
-    .unwrap();
+    fs::copy(fixture.tmp.path().join("flake.nix"), host.join("flake.nix")).unwrap();
     fs::write(host.join(".git"), "gitdir: ignored").unwrap();
     fs::write(host.join("untracked"), "private").unwrap();
     fs::write(selected.join("file"), "original").unwrap();

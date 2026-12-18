@@ -36,7 +36,7 @@ const FLAKE: &str = r#"{
 }"#;
 
 struct Fixture {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     closure: FlakeClosure,
     store: PathBuf,
     prefix: PathBuf,
@@ -66,7 +66,7 @@ impl Fixture {
         let key = SigningKey::from_bytes(&[7; 32]);
         let public = BASE64_STANDARD.encode(key.verifying_key().as_bytes());
         Self {
-            _tmp: tmp,
+            tmp,
             closure,
             store,
             prefix,
@@ -124,9 +124,11 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // The store publishes read-only trees. Each fixture has one level.
-        for entry in self.store.read_dir().into_iter().flatten().flatten() {
-            let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700));
+        // The store and every prefix a test relocated into hold read-only
+        // trees.
+        let removed = mise_pkg_relocate::remove_tree(self.tmp.path());
+        if !std::thread::panicking() {
+            removed.unwrap();
         }
     }
 }

@@ -1,5 +1,6 @@
 use super::{input, jq, private, relocate};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn completed_trees_match_the_ordered_report_before_publication() {
@@ -25,6 +26,7 @@ fn completed_trees_match_the_ordered_report_before_publication() {
         }
     }
     let last = report.objects.last().unwrap().path.join("2");
+    fs::set_permissions(&last, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(last, "bad").unwrap();
     assert!(report.verify_at(prefix).is_err());
 }
@@ -33,7 +35,6 @@ fn completed_trees_match_the_ordered_report_before_publication() {
 #[test]
 fn scratch_never_reuses_an_existing_tree() {
     use crate::{relocate_scratch, relocate_trees};
-    use std::os::unix::fs::PermissionsExt;
 
     let object = jq().remove(0);
     let source = private();
@@ -49,11 +50,16 @@ fn scratch_never_reuses_an_existing_tree() {
     let tool = dir.join("tool");
     let expected = fs::read(&tool).unwrap();
     assert!(relocate_scratch(&trees, prefix).is_err());
+    assert_eq!(
+        tool.metadata().unwrap().permissions().mode() & 0o7777,
+        0o555
+    );
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(&tool, "edited").unwrap();
     assert!(relocate_scratch(&trees, prefix).is_err());
     assert_eq!(fs::read(&tool).unwrap(), b"edited");
 
-    fs::remove_dir_all(dir).unwrap();
+    crate::remove_tree(dir).unwrap();
     fs::set_permissions(prefix, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(relocate_scratch(&trees, prefix).is_err());
     fs::set_permissions(prefix, fs::Permissions::from_mode(0o700)).unwrap();

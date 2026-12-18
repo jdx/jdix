@@ -1,10 +1,15 @@
-//! BSD static libraries produced by Apple's toolchain. Offsets in the
-//! archive index and member relocation records must remain valid. Validate
-//! every change against the original bytes before mapping a single path.
+//! Static libraries: GNU archives of ELF relocatable objects, and BSD
+//! archives of arm64 Mach-O objects as produced by Apple's toolchain.
+//! Nothing moves. A path is only rewritten in place, at the same width, in an
+//! object's string literals, so member sizes, header fields, symbol table
+//! offsets and each object's own offsets and relocation records stay valid.
+//! Validate the entire archive against the original bytes before mapping a
+//! single path.
 use crate::paths::{Paths, next_reference};
 use crate::unsupported;
+use object::read::elf::{FileHeader, SectionHeader};
 use object::read::macho::MachHeader;
-use object::{LittleEndian as LE, macho, pod};
+use object::{LittleEndian as LE, SectionIndex, elf, macho, pod};
 use std::io;
 use std::ops::Range;
 
@@ -13,9 +18,36 @@ pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
         return Ok(false);
     };
     check(bytes, first).ok_or_else(|| {
-        unsupported("unsupported static archive or store reference outside object C strings")
+        unsupported("unsupported static archive or store reference outside object strings")
     })?;
     paths.rewrite(bytes)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Style {
+    /// `name/` and `/offset` into the `//` member, with an optional `/` or
+    /// `/SYM64/` symbol table, members aligned to two bytes.
+    Gnu,
+    /// `#1/length` with the name at the start of the data, an optional
+    /// `__.SYMDEF` table, members aligned to eight bytes.
+    Bsd,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Kind {
+    Symbols,
+    Symbols64,
+    Ranlib,
+    Names,
+    Object,
+}
+
+struct Member {
+    header: usize,
+    data: Range<usize>,
+    /// The start of the next header.
+    next: usize,
+    kind: Kind,
 }
 
 fn decimal(field: &[u8]) -> Option<usize> {
@@ -24,54 +56,262 @@ fn decimal(field: &[u8]) -> Option<usize> {
     digits.parse().ok()
 }
 
-// Accept only regular, eight-byte-aligned BSD members with inline names.
-// Never follow thin members or interpret GNU name-table offsets.
-fn check(bytes: &[u8], mut reference: Range<usize>) -> Option<()> {
-    let mut rest = bytes.strip_prefix(b"!<arch>\n")?;
-    let mut first = true;
-    while !rest.is_empty() {
-        let (header, body) = rest.split_at_checked(60)?;
+// GNU ar leaves the dates, owners and mode of its `//` member blank.
+fn blank_or(field: &[u8], digit: impl Fn(&u8) -> bool) -> Option<()> {
+    let digits = field.trim_ascii_end();
+    (field.first() != Some(&b' ') || digits.is_empty()).then_some(())?;
+    digits.iter().all(digit).then_some(())
+}
+
+// GHC names the objects in its profiling libraries `*.p_o`.
+fn object_name(name: &[u8]) -> Option<()> {
+    ((name.ends_with(b".o") || name.ends_with(b".p_o"))
+        && !name.contains(&b'/')
+        && !name.contains(&0))
+    .then_some(())
+}
+
+// Accept only regular members with names and alignment as their own style
+// writes them. Never follow thin members or a name outside the `//` member.
+fn members(bytes: &[u8]) -> Option<(Style, Vec<Member>)> {
+    bytes.starts_with(b"!<arch>\n").then_some(())?;
+    let mut at = 8;
+    let mut style = None;
+    let mut names: Option<&[u8]> = None;
+    let mut members: Vec<Member> = Vec::new();
+    while at < bytes.len() {
+        let header = bytes.get(at..at + 60)?;
         (header[58..] == *b"`\n").then_some(())?;
-        let name_len = decimal(header[..16].strip_prefix(b"#1/")?)?;
-        let (member, tail) = body.split_at_checked(decimal(&header[48..58])?)?;
-        let (name, object) = member.split_at_checked(name_len)?;
-        let (name, padding) =
-            name.split_at(name.iter().position(|&b| b == 0).unwrap_or(name.len()));
-        if padding.iter().any(|&b| b != 0) || name.contains(&b'/') {
-            return None;
-        }
-        let end = bytes.len() - tail.len();
-        let base = end - object.len();
-        if !base.is_multiple_of(8) || !end.is_multiple_of(8) || name.is_empty() {
-            return None;
-        }
-        if first && matches!(name, b"__.SYMDEF" | b"__.SYMDEF SORTED") {
-            (reference.start >= end).then_some(())?;
-        } else {
-            let header = macho::MachHeader64::<LE>::parse(object, 0).ok()?;
-            if !name.ends_with(b".o")
-                || !header.is_little_endian()
-                || header.cputype(LE) != macho::CPU_TYPE_ARM64
-                || header.filetype(LE) != macho::MH_OBJECT
+        // GNU ar writes a timestamp before the epoch as a negative number.
+        let (negative, mtime) = match header[16..28].strip_prefix(b"-") {
+            Some(digits) => (true, digits),
+            None => (false, &header[16..28]),
+        };
+        blank_or(mtime, u8::is_ascii_digit)?;
+        (!negative || mtime[0].is_ascii_digit()).then_some(())?;
+        blank_or(&header[28..34], u8::is_ascii_digit)?;
+        blank_or(&header[34..40], u8::is_ascii_digit)?;
+        blank_or(&header[40..48], |b| (b'0'..=b'7').contains(b))?;
+        let start = at + 60;
+        let end = start.checked_add(decimal(&header[48..58])?)?;
+        let member = bytes.get(start..end)?;
+        let first = members.is_empty();
+        let no_objects = members.iter().all(|m| m.kind != Kind::Object);
+        let (this, kind, data) = if let Some(len) = header[..16].strip_prefix(b"#1/") {
+            let (name, _) = member.split_at_checked(decimal(len)?)?;
+            let (name, padding) =
+                name.split_at(name.iter().position(|&b| b == 0).unwrap_or(name.len()));
+            let base = start + name.len() + padding.len();
+            if padding.iter().any(|&b| b != 0) || !base.is_multiple_of(8) || !end.is_multiple_of(8)
             {
                 return None;
             }
-            if reference.start < end {
-                let strings = cstrings(header, object)?;
-                while reference.start < end {
-                    if reference.start < base + strings.start || reference.end > base + strings.end
-                    {
-                        return None;
-                    }
-                    reference =
-                        next_reference(bytes, reference.end).unwrap_or(bytes.len()..bytes.len());
+            let kind = if first && matches!(name, b"__.SYMDEF" | b"__.SYMDEF SORTED") {
+                Kind::Ranlib
+            } else {
+                object_name(name)?;
+                Kind::Object
+            };
+            (Style::Bsd, kind, base..end)
+        } else {
+            let field = header[..16].trim_ascii_end();
+            let kind = match field {
+                b"/" if first => Kind::Symbols,
+                b"/SYM64/" if first => Kind::Symbols64,
+                b"//" if names.is_none() && no_objects => {
+                    names = Some(member);
+                    Kind::Names
                 }
-            }
+                _ => {
+                    let name = if let Some(offset) = field.strip_prefix(b"/") {
+                        let (names, offset) = (names?, decimal(offset)?);
+                        (offset == 0 || names.get(offset - 1) == Some(&b'\n')).then_some(())?;
+                        let entry = names.get(offset..)?;
+                        let line = &entry[..memchr::memchr(b'\n', entry)?];
+                        line.strip_suffix(b"/")?
+                    } else {
+                        field.strip_suffix(b"/")?
+                    };
+                    object_name(name)?;
+                    Kind::Object
+                }
+            };
+            (Style::Gnu, kind, start..end)
+        };
+        (*style.get_or_insert(this) == this).then_some(())?;
+        let mut next = end;
+        if !next.is_multiple_of(2) {
+            (bytes.get(next) == Some(&b'\n')).then_some(())?;
+            next += 1;
         }
-        first = false;
-        rest = tail;
+        members.push(Member {
+            header: at,
+            data,
+            next,
+            kind,
+        });
+        at = next;
+    }
+    Some((style?, members))
+}
+
+fn check(bytes: &[u8], mut reference: Range<usize>) -> Option<()> {
+    let (style, members) = members(bytes)?;
+    let objects: Vec<usize> = members
+        .iter()
+        .filter(|m| m.kind == Kind::Object)
+        .map(|m| m.header)
+        .collect();
+    for member in &members {
+        let data = &bytes[member.data.clone()];
+        match (member.kind, style) {
+            (Kind::Symbols, _) => symbols::<4>(data, &objects)?,
+            (Kind::Symbols64, _) => symbols::<8>(data, &objects)?,
+            (Kind::Ranlib, _) => ranlib(data, &objects)?,
+            (Kind::Names, _) => {}
+            (Kind::Object, Style::Gnu) => elf_object(data).map(drop)?,
+            (Kind::Object, Style::Bsd) => macho_object(data).map(drop)?,
+        }
+        if reference.start >= member.next {
+            continue;
+        }
+        if member.kind != Kind::Object {
+            return None;
+        }
+        let strings = match style {
+            Style::Gnu => elf_strings(data)?,
+            Style::Bsd => vec![cstrings(macho_object(data)?, data)?],
+        };
+        // The ranges are disjoint and sorted by start, so only the last one
+        // starting at or before a reference can contain it.
+        let base = member.data.start;
+        while reference.start < member.next {
+            let after = strings.partition_point(|s| base + s.start <= reference.start);
+            let range = &strings[after.checked_sub(1)?];
+            (reference.end <= base + range.end).then_some(())?;
+            reference = next_reference(bytes, reference.end).unwrap_or(bytes.len()..bytes.len());
+        }
     }
     Some(())
+}
+
+// The GNU symbol table: a big-endian count, that many member offsets, then as
+// many NUL-terminated names. Each offset must be an object member's header.
+fn symbols<const N: usize>(data: &[u8], objects: &[usize]) -> Option<()> {
+    let word = |at: usize| -> Option<usize> {
+        let mut be = [0; 8];
+        be[8 - N..].copy_from_slice(data.get(at..at + N)?);
+        usize::try_from(u64::from_be_bytes(be)).ok()
+    };
+    let count = word(0)?;
+    let table = count.checked_add(1)?.checked_mul(N)?;
+    let strings = data.get(table..)?;
+    for i in 1..=count {
+        objects.binary_search(&word(i * N)?).ok()?;
+    }
+    (memchr::memchr_iter(0, strings).count() >= count).then_some(())
+}
+
+// The BSD symbol table: a byte length of (name, offset) pairs, the pairs, then
+// a byte length of names and the names, all little-endian on Apple systems.
+fn ranlib(data: &[u8], objects: &[usize]) -> Option<()> {
+    let word =
+        |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize);
+    let len = word(0)?;
+    len.is_multiple_of(8).then_some(())?;
+    let names = word(4 + len)?;
+    // Every name must end at a NUL inside the pool.
+    let last = memchr::memrchr(0, data.get(8 + len..8 + len + names)?);
+    for at in (4..4 + len).step_by(8) {
+        let name = word(at)?;
+        last.is_some_and(|nul| name <= nul).then_some(())?;
+        objects.binary_search(&word(at + 4)?).ok()?;
+    }
+    Some(())
+}
+
+fn elf_object(data: &[u8]) -> Option<&elf::FileHeader64<LE>> {
+    let header = elf::FileHeader64::<LE>::parse(data).ok()?;
+    (header.is_little_endian()
+        && header.e_type(LE) == elf::ET_REL
+        && matches!(header.e_machine(LE), elf::EM_X86_64 | elf::EM_AARCH64)
+        && header.e_phnum(LE) == 0)
+        .then_some(header)
+}
+
+// Uncompressed, read-only, non-executable string sections that no
+// relocation writes to and that share no bytes with another section or the
+// ELF headers. Compressed sections, such as GCC's LTO bytecode, are not
+// inspected and keep their original bytes.
+fn elf_strings(data: &[u8]) -> Option<Vec<Range<usize>>> {
+    let header = elf_object(data)?;
+    let sections = header.sections(LE, data).ok()?;
+    // Section names are never rewritten.
+    let names = sections.section(SectionIndex(header.shstrndx(LE, data).ok()? as usize));
+    (names.ok()?.sh_type(LE) == elf::SHT_STRTAB).then_some(())?;
+    let table = usize::try_from(header.e_shoff(LE)).ok()?;
+    let mut used = vec![
+        (0..size_of_val(header), false),
+        (
+            table..table.checked_add(size_of_val(sections.iter().as_slice()))?,
+            false,
+        ),
+    ];
+    let mut relocated = vec![false; sections.len()];
+    for section in sections.iter() {
+        if matches!(
+            section.sh_type(LE),
+            elf::SHT_REL | elf::SHT_RELA | elf::SHT_CREL
+        ) && let Some(target) = relocated.get_mut(section.sh_info(LE) as usize)
+        {
+            *target = true;
+        }
+    }
+    // Header zero holds extended counts rather than describing file data.
+    for (index, section) in sections.iter().enumerate().skip(1) {
+        let Some((offset, size)) = section.file_range(LE) else {
+            continue;
+        };
+        let range =
+            usize::try_from(offset).ok()?..usize::try_from(offset.checked_add(size)?).ok()?;
+        let bytes = data.get(range.clone())?;
+        if bytes.is_empty() {
+            continue;
+        }
+        let flags = section.sh_flags(LE).0;
+        let strings_only = elf::SHF_MERGE.0 | elf::SHF_STRINGS.0;
+        let mutable = elf::SHF_WRITE.0 | elf::SHF_EXECINSTR.0 | elf::SHF_COMPRESSED.0;
+        let string = section.sh_type(LE) == elf::SHT_PROGBITS
+            && flags & strings_only == strings_only
+            && flags & mutable == 0
+            && section.sh_entsize(LE) == 1
+            && bytes.last() == Some(&0)
+            && !relocated[index];
+        used.push((range, string));
+    }
+    // After sorting by start, a range overlaps another exactly when an
+    // earlier range reaches past its start or the next one starts before
+    // its end.
+    used.sort_unstable_by_key(|(range, _)| (range.start, range.end));
+    let mut reach = 0;
+    let mut strings = Vec::new();
+    for (i, (range, string)) in used.iter().enumerate() {
+        if *string {
+            let next = used.get(i + 1).map_or(usize::MAX, |(next, _)| next.start);
+            (reach <= range.start && range.end <= next).then_some(())?;
+            strings.push(range.clone());
+        }
+        reach = reach.max(range.end);
+    }
+    Some(strings)
+}
+
+fn macho_object(object: &[u8]) -> Option<&macho::MachHeader64<LE>> {
+    let header = macho::MachHeader64::<LE>::parse(object, 0).ok()?;
+    (header.is_little_endian()
+        && header.cputype(LE) == macho::CPU_TYPE_ARM64
+        && header.filetype(LE) == macho::MH_OBJECT)
+        .then_some(header)
 }
 
 // Require a single, unnamed object segment followed only by metadata whose
