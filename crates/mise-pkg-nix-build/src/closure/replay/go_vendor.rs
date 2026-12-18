@@ -1,5 +1,5 @@
 //! A root-module buildGoModule dependency with explicit host approvals.
-use super::{LocalBuildReceipt, RecordedPlan, Target};
+use super::{LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
 use crate::closure::Transport;
 use crate::derivation::store::{private_dir, store_name};
 use crate::{
@@ -156,14 +156,23 @@ impl<'a> GoVendorPackage<'a> {
         directories: (&Path, &Path),
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
+        self.restore_package(receipt, client, directories)?
+            .relocate(destination.0, destination.1)
+    }
+
+    /// As [Self::replay], retaining the verified package for a sandboxed app.
+    pub fn restore_package(
+        &self,
+        receipt: &LocalBuildReceipt,
+        client: &Client,
+        directories: (&Path, &Path),
+    ) -> Result<LocalPackage, BuildError> {
         if matches!(receipt.0.inputs.target, Target::Package(_)) {
-            return receipt.replay(
+            return receipt.restore_package(
                 self.root,
                 (self.closure, self.name),
                 client,
-                directories.0,
-                directories.1,
-                destination,
+                directories,
             );
         }
         let (plan, result) = receipt.restore(
@@ -174,14 +183,7 @@ impl<'a> GoVendorPackage<'a> {
             directories,
             None,
         )?;
-        plan.relocate(
-            &result.closure,
-            result.cached,
-            result.fetched,
-            result.built,
-            destination.0,
-            destination.1,
-        )
+        Ok(LocalPackage::new(plan, result, &receipt.0.inputs))
     }
 }
 

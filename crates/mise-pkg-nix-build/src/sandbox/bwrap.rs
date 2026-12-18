@@ -162,7 +162,7 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
 #[cfg(target_os = "linux")]
 pub(crate) fn program_command(
     executable: &Path,
-    objects: &[mise_pkg_store::Installed],
+    objects: &[crate::LocalObject],
 ) -> Result<Command, BuildError> {
     let mut sandbox = sandbox_command();
     sandbox.args([
@@ -192,7 +192,7 @@ pub(crate) fn program_command(
 #[cfg(target_os = "linux")]
 fn mount_verified_objects(
     sandbox: &mut Command,
-    objects: &[mise_pkg_store::Installed],
+    objects: &[crate::LocalObject],
 ) -> Result<(), BuildError> {
     for entry in objects {
         let meta = entry.path.symlink_metadata()?;
@@ -205,7 +205,7 @@ fn mount_verified_objects(
         sandbox
             .arg("--ro-bind")
             .arg(&entry.path)
-            .arg(&entry.object.store_path);
+            .arg(&entry.store_path);
     }
     Ok(())
 }
@@ -225,7 +225,7 @@ fn vendor_tmpfs_size(limit: u64) -> Result<u64, BuildError> {
 #[cfg(target_os = "linux")]
 pub(crate) fn go_vendor_command(
     executable: &Path,
-    objects: &[mise_pkg_store::Installed],
+    objects: &[crate::LocalObject],
     inputs: (&Path, &Path),
     work: &Path,
     env: &crate::closure::GoVendorEnv<'_>,
