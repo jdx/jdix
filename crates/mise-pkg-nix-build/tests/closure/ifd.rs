@@ -322,3 +322,117 @@ fn check(generator: &str) {
     assert_eq!(replayed.closure.to_json(), expected.to_json());
     assert_eq!(cache.requests.borrow().len(), requests);
 }
+
+#[test]
+fn replay_picks_the_receipt_of_its_own_snapshot() {
+    // Two snapshots read the same producer's output.
+    let first = substituted("import generated");
+    let second = substituted(r#"import generated + """#);
+    let producer = producer(&first.0, &first.1, &first.2);
+    assert_eq!(
+        producer.drv_path,
+        self::producer(&second.0, &second.1, &second.2).drv_path
+    );
+    let mut cache = FakeCache::new();
+    cache.add(
+        &producer.outputs()["out"],
+        Node::File(br#""answer""#.to_vec(), false),
+        &[],
+    );
+    let dirs = Dirs::new();
+    let client = cache.client();
+    let directories = (dirs.store.as_path(), dirs.builds.as_path());
+    let mut imports =
+        DerivationImports::realize(&client, directories, |key| cache.fetch(key), no_upstream);
+    for (root, sources, system) in [&first, &second] {
+        root.resolve_with_derivation_imports(sources, system, DEFAULT, &mut imports)
+            .unwrap();
+    }
+    let receipts = imports.into_receipts();
+    assert_eq!(receipts.len(), 2);
+    for (root, sources, system) in [&first, &second] {
+        let mut replay = DerivationImports::replay(&client, directories, &receipts);
+        root.resolve_with_derivation_imports(sources, system, DEFAULT, &mut replay)
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn two_producers_reuse_one_local_build_and_replay_offline() {
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    // Neither the tool nor the generators are cached. Both generators
+    // need the tool, so the second must reuse the first's build of it.
+    let flake = r#"{
+      outputs = { self }: let
+        system = "SYSTEM";
+        boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+        shell = "${boot}/bin/sh";
+        stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        tool = derivation {
+          name = "tool"; inherit system stdenv; builder = shell;
+          args = [ "-ec" ''echo '"ans"' > "$out"'' ];
+        };
+        generate = name: script: derivation {
+          inherit name system stdenv tool; builder = shell; args = [ "-ec" script ];
+        };
+        first = generate "first" ''read -r x < "$tool"; echo "$x" > "$out"'';
+        second = generate "second" ''read -r x < "$tool"; echo '"wer"' > "$out"'';
+        package = name: derivation { inherit name system stdenv; builder = shell; };
+      in {
+        packages.SYSTEM.default = package (import first + import second);
+        packages.SYSTEM.expected = package "answer";
+      };
+    }"#
+    .replace("SYSTEM", &system);
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("flake.nix"), flake).unwrap();
+    let snapshot = LocalFlake::snapshot(root.path(), |_| true).unwrap();
+    let sources = snapshot
+        .fetch::<io::Empty>(|_| panic!("no inputs"))
+        .unwrap();
+    let first = producer(&snapshot, &sources, &system);
+    let env = &first.derivations[&first.drv_path].json["env"];
+    let boot = env["builder"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("/bin/sh")
+        .unwrap();
+    let tool = env["tool"].as_str().unwrap().to_owned();
+    let mut cache = FakeCache::new();
+    let bin = Node::Dir(vec![("sh", Node::File(shell, true))]);
+    cache.add(boot, Node::Dir(vec![("bin", bin)]), &[]);
+    cache.add(
+        env["stdenv"].as_str().unwrap(),
+        Node::Dir(vec![("setup", Node::File(b"exit 1".to_vec(), false))]),
+        &[boot],
+    );
+    let dirs = Dirs::new();
+    let client = cache.client();
+    let directories = (dirs.store.as_path(), dirs.builds.as_path());
+    let mut imports =
+        DerivationImports::realize(&client, directories, |key| cache.fetch(key), no_upstream);
+    let resolved = snapshot
+        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut imports)
+        .unwrap();
+    let expected = snapshot.closure(&sources, &system, "expected").unwrap();
+    assert_eq!(resolved.closure.to_json(), expected.to_json());
+    let receipts = imports.into_receipts();
+    // Each receipt lists the tool, which was built once and then reused.
+    let built: Vec<Vec<_>> = receipts
+        .iter()
+        .map(|r| r.built().iter().map(|b| b.store_path.as_str()).collect())
+        .collect();
+    assert_eq!(built.len(), 2);
+    assert!(
+        built
+            .iter()
+            .all(|paths| paths.len() == 2 && paths[0] == tool)
+    );
+    let mut replay = DerivationImports::replay(&client, directories, &receipts);
+    let replayed = snapshot
+        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut replay)
+        .unwrap();
+    assert_eq!(replayed.closure.to_json(), expected.to_json());
+}

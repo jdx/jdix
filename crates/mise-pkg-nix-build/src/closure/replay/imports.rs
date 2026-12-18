@@ -1,7 +1,7 @@
 //! Import from derivation: realize each derivation output evaluation reads.
 use super::{Extra, LocalBuildReceipt, RecordedPlan, Target};
-use crate::{BuildError, LocalFlake, LockedFetcher, LockedFetches, Request};
-use mise_pkg_nix_eval::verified::FlakeClosure;
+use crate::{BuildCache, BuildError, LocalFlake, LockedFetcher, LockedFetches, Request};
+use mise_pkg_nix_eval::verified::{FetchedArchive, FlakeClosure, LockedFetch};
 use mise_pkg_store::{Client, source::SourceSnapshot};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -12,6 +12,7 @@ type Get<'a> = Box<dyn FnMut(&str) -> io::Result<Box<dyn Read + 'a>> + 'a>;
 // Trees fetched during evaluation, with the NARs a producer plan needs.
 trait Fetched: Sync {
     fn fetcher(&self) -> &dyn LockedFetcher;
+    fn holds(&self, request: &LockedFetch) -> bool;
     fn sources<'s>(
         &'s self,
         closure: &FlakeClosure,
@@ -27,11 +28,31 @@ where
         self
     }
 
+    fn holds(&self, request: &LockedFetch) -> bool {
+        self.fetched().any(|(held, _)| held == request)
+    }
+
     fn sources<'s>(
         &'s self,
         closure: &FlakeClosure,
     ) -> Result<BTreeMap<String, &'s [u8]>, BuildError> {
         self.plan_sources(closure)
+    }
+}
+
+/// The evaluator's fetcher. Replay serves only trees already verified and
+/// held, so it never reaches the caller's transport.
+pub(crate) struct ImportFetcher<'a> {
+    fetches: &'a dyn Fetched,
+    offline: bool,
+}
+
+impl LockedFetcher for ImportFetcher<'_> {
+    fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+        if self.offline && !self.fetches.holds(request) {
+            return Err(format!("offline replay has not fetched {request}"));
+        }
+        self.fetches.fetcher().fetch(request)
     }
 }
 
@@ -47,6 +68,8 @@ enum Mode<'a> {
         store: Store<'a>,
         cache: Get<'a>,
         upstream: Get<'a>,
+        // Shared by every producer, so one reuses another's builds.
+        builds: BuildCache,
     },
     Replay {
         store: Store<'a>,
@@ -110,6 +133,7 @@ impl<'a> DerivationImports<'a> {
             },
             cache: Box::new(move |key| cache(key).map(|r| Box::new(r) as Box<dyn Read + 'a>)),
             upstream: Box::new(move |url| upstream(url).map(|r| Box::new(r) as Box<dyn Read + 'a>)),
+            builds: BuildCache::default(),
         })
     }
 
@@ -148,7 +172,8 @@ impl<'a> DerivationImports<'a> {
 
     /// Let evaluation fetch the sources it locks itself, as
     /// [LocalFlake::resolve_installable_with_fetches] does. A producer
-    /// built from such a tree gets its verified NAR.
+    /// built from such a tree gets its verified NAR. On [Self::replay],
+    /// evaluation only receives the trees `fetches` already holds.
     #[must_use]
     pub fn with_fetches<F, R>(mut self, fetches: &'a LockedFetches<'a, F>) -> Self
     where
@@ -170,8 +195,11 @@ impl<'a> DerivationImports<'a> {
         self.receipts
     }
 
-    pub(crate) fn fetcher(&self) -> Option<&'a dyn LockedFetcher> {
-        self.fetches.map(|fetches| fetches.fetcher())
+    pub(crate) fn fetcher(&self) -> Option<ImportFetcher<'a>> {
+        self.fetches.map(|fetches| ImportFetcher {
+            fetches,
+            offline: matches!(self.mode, Mode::Replay { .. }),
+        })
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -199,6 +227,7 @@ impl<'a> DerivationImports<'a> {
                 store,
                 cache,
                 upstream,
+                builds,
             } => {
                 let plan = RecordedPlan::prepare(
                     root,
@@ -210,7 +239,7 @@ impl<'a> DerivationImports<'a> {
                     |key| cache(key),
                 )?;
                 let (snapshot, receipt) =
-                    plan.execute_source_trusted_with_downloads(|url| upstream(url))?;
+                    plan.execute_source_with_cache(builds, |url| upstream(url))?;
                 let path = receipt.store_path().to_owned();
                 self.receipts.push(receipt);
                 Ok((path, snapshot))
@@ -219,8 +248,11 @@ impl<'a> DerivationImports<'a> {
                 let receipt = receipts
                     .iter()
                     .find(|receipt| {
-                        receipt.0.inputs.drv == producer.drv_path
-                            && receipt.0.inputs.target == target
+                        let inputs = &receipt.0.inputs;
+                        inputs.snapshot == root.nar_hash()
+                            && inputs.git.is_none()
+                            && inputs.drv == producer.drv_path
+                            && inputs.target == target
                     })
                     .ok_or_else(|| {
                         BuildError::Invalid(format!(
@@ -241,5 +273,55 @@ impl<'a> DerivationImports<'a> {
                 Ok((receipt.store_path().to_owned(), snapshot))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Holds no tree. Any request would reach the caller's transport.
+    struct Transport;
+
+    impl LockedFetcher for Transport {
+        fn fetch(&self, _: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+            Err("sent".into())
+        }
+    }
+
+    impl Fetched for Transport {
+        fn fetcher(&self) -> &dyn LockedFetcher {
+            self
+        }
+
+        fn holds(&self, _: &LockedFetch) -> bool {
+            false
+        }
+
+        fn sources<'s>(
+            &'s self,
+            _: &FlakeClosure,
+        ) -> Result<BTreeMap<String, &'s [u8]>, BuildError> {
+            Ok(BTreeMap::new())
+        }
+    }
+
+    #[test]
+    fn replay_serves_only_held_trees() {
+        let request = LockedFetch::Tarball {
+            url: "https://example.invalid/source.tar.gz".into(),
+            nar_hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        };
+        let fetch = |offline| {
+            ImportFetcher {
+                fetches: &Transport,
+                offline,
+            }
+            .fetch(&request)
+            .map(|_| ())
+            .unwrap_err()
+        };
+        assert_eq!(fetch(false), "sent");
+        assert!(fetch(true).starts_with("offline replay has not fetched"));
     }
 }

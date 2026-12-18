@@ -461,13 +461,33 @@ impl RecordedPlan {
         self,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
+        self.execute_source_with_cache(&mut BuildCache::recording(), upstream)
+    }
+
+    // As above, reusing the builds of earlier recorded runs in `cache`.
+    // The receipt still lists every build in this plan's graph.
+    fn execute_source_with_cache<R: Read>(
+        self,
+        cache: &mut BuildCache,
+        upstream: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
         if !matches!(self.inputs.target, Target::Source(_)) {
             return Err(Invalid("expected an evaluation source plan".into()));
         }
-        let mut cache = BuildCache::recording();
-        let result = self.plan.realize(&mut cache, upstream)?;
+        cache.recording = Some(Vec::new());
+        let result = self.plan.realize(cache, upstream);
+        let built = cache.recording.take().expect("recorded execution");
+        let result = result?;
         let snapshot = self.plan.capture_source(&result.closure)?;
-        Ok((snapshot, Self::receipt(self.inputs, cache, result.fetched)))
+        Ok((
+            snapshot,
+            LocalBuildReceipt(Record {
+                version: VERSION,
+                inputs: self.inputs,
+                built,
+                fetched: result.fetched,
+            }),
+        ))
     }
 
     fn receipt(

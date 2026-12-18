@@ -102,7 +102,8 @@ impl LocalFlake {
         installable: Installable<'_>,
         imports: &mut DerivationImports<'_>,
     ) -> Result<ResolvedInstallable, BuildError> {
-        let fetcher = imports.fetcher();
+        let fetches = imports.fetcher();
+        let fetcher = fetches.as_ref().map(|f| f as &dyn LockedFetcher);
         if !imports.enabled() {
             // The evaluator reports a read of an output with Nix's message.
             let root = self.bound_source(inputs)?;
