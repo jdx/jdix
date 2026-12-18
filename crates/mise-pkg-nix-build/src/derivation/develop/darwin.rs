@@ -187,8 +187,22 @@ fn environment_value(value: &str, names: &BTreeMap<&str, &str>) -> Result<String
     for (start, name) in references(value)? {
         let bound = bound_name(name, |name| names.contains_key(name))
             .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?;
+        // Relocated aliases are chosen per width, so an alias followed by
+        // that text could spell another selected object's path. The text
+        // then means something other than in the store: refuse it.
+        let relocated = names[bound];
+        let text = &name[bound.len()..];
+        if !text.is_empty()
+            && names
+                .values()
+                .any(|path| path.strip_prefix(relocated) == Some(text))
+        {
+            return Err(Invalid(format!(
+                "{STORE}{name} would name another relocated object"
+            )));
+        }
         result.push_str(&value[copied..start]);
-        result.push_str(names[bound]);
+        result.push_str(relocated);
         copied = start + STORE.len() + bound.len();
     }
     result.push_str(&value[copied..]);
@@ -211,4 +225,11 @@ fn rewrites_only_complete_selected_references() {
     );
     let other = "cccccccccccccccccccccccccccccccc-tool";
     assert!(environment_value(&format!("{STORE}{other}"), &names).is_err());
+    // Text that would turn one alias into another selected one is refused.
+    let names = BTreeMap::from([(name, "/private/AB"), (other, "/private/ABX")]);
+    assert!(environment_value(&format!("{STORE}{name}X"), &names).is_err());
+    assert_eq!(
+        environment_value(&format!("{STORE}{name}Y"), &names).unwrap(),
+        "/private/ABY"
+    );
 }
