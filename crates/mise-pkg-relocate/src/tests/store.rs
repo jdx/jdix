@@ -330,6 +330,10 @@ fn store_relocation_renames_references_in_any_format() {
     let mut pyc = b"\x03\xf3\r\n\0\0\0\0c\0\0\0\0s".to_vec();
     pyc.extend_from_slice(format!("{LIB}/lib\0\0").as_bytes());
     fs::write(tool.join("module.pyc"), &pyc).unwrap();
+    // A CPython 3.12 hash-based file is still counted as bytecode.
+    let mut pyc3 = b"\xcb\x0d\r\n\x01\0\0\0\0\0\0\0\0\0\0\0\xe3".to_vec();
+    pyc3.extend_from_slice(format!("{LIB}/lib\0").as_bytes());
+    fs::write(tool.join("module3.pyc"), &pyc3).unwrap();
     // Prefix relocation still refuses it.
     let prefix = super::private_prefix(20);
     let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
@@ -337,7 +341,11 @@ fn store_relocation_renames_references_in_any_format() {
 
     let store = store_dir();
     let dir = store.path();
-    relocate_store(&trees, dir).unwrap();
+    let report = relocate_store(&trees, dir).unwrap();
+    // Counted with the files that changed, though no format check ran.
+    assert_eq!(report.text_files_changed, 1);
+    assert_eq!(report.elf_files_changed, 1);
+    assert_eq!(report.python_bytecode_changed, 1);
     let relocated = fs::read(dir.join(&TOOL["/nix/store/".len()..]).join("module.pyc")).unwrap();
     let expected = String::from_utf8_lossy(&pyc).replace("/nix/store", dir.to_str().unwrap());
     assert_eq!(relocated.len(), pyc.len());

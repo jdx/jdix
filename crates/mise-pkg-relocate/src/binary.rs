@@ -70,7 +70,11 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     if !paths.rewrite(bytes)? {
         return Ok(false);
     }
-    if bytes.starts_with(b"\x7fELF") {
+    if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
+        report.archives_changed += 1;
+    } else if python_bytecode(bytes) {
+        report.python_bytecode_changed += 1;
+    } else if bytes.starts_with(b"\x7fELF") {
         report.elf_files_changed += 1;
     } else if matches!(
         magic(bytes),
