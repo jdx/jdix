@@ -14,7 +14,7 @@ pub(crate) const MAX_PATH: usize = 512;
 // The arena owns parsed expressions for one plan. Closures can borrow a file
 // even after its import returns. No source or result is shared between callers.
 struct Source<'a> {
-    text: &'a str,
+    bytes: &'a [u8],
     expr: OnceCell<Result<Expr>>,
 }
 
@@ -111,7 +111,7 @@ impl<'a> Bundle<'a> {
             files.insert(
                 path.as_str(),
                 Source {
-                    text: text.as_str(),
+                    bytes: text.as_bytes(),
                     expr: OnceCell::new(),
                 },
             );
@@ -132,7 +132,7 @@ impl<'a> Bundle<'a> {
         tree: TreeId,
         path: &str,
         #[cfg(feature = "verified-sources")] index_catalog: impl FnOnce(&'a str) -> bool,
-    ) -> Result<&str> {
+    ) -> Result<&'a [u8]> {
         #[cfg(feature = "verified-sources")]
         if let Some(archive) = &self.archive {
             return archive.read(tree, path, index_catalog);
@@ -140,7 +140,7 @@ impl<'a> Bundle<'a> {
         self.trees
             .get(tree.0)
             .and_then(|tree| tree.files.get(path))
-            .map(|source| source.text)
+            .map(|source| source.bytes)
             .ok_or_else(|| Error::MissingSource(path.to_owned()))
     }
 
@@ -192,7 +192,9 @@ impl Source<'_> {
                     tree,
                     path: name.into(),
                 };
-                parse::parse_module(self.text, Some(origin), state, Some(file))
+                let text = std::str::from_utf8(self.bytes)
+                    .map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
+                parse::parse_module(text, Some(origin), state, Some(file))
             })
             .as_ref()
             .map_err(Clone::clone)

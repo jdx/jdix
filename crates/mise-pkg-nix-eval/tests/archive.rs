@@ -11,6 +11,8 @@ mod derivation;
 mod directory;
 #[path = "archive/fetch_url.rs"]
 mod fetch_url;
+#[path = "archive/hashing.rs"]
+mod hashing;
 #[path = "archive/input.rs"]
 mod input;
 #[path = "archive/interpolation.rs"]

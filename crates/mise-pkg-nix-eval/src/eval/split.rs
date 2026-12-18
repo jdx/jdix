@@ -3,6 +3,10 @@ use crate::{Error, Result};
 
 enum Delimiter {
     Literal(String),
+    Escaped {
+        open: char,
+        close: char,
+    },
     Either(char, char),
     Edge {
         start: bool,
@@ -25,6 +29,22 @@ impl Delimiter {
     // position. Only an edge can match the empty string.
     fn next<'s>(&self, text: &'s str) -> Option<(&'s str, &'s str, &'s str)> {
         let (start, length) = match self {
+            Self::Escaped { open, close } => {
+                // The body accepts every non-backslash byte, including both
+                // delimiters. From the first opening byte the last unescaped
+                // close therefore wins. No later start can reach a later end.
+                let start = text.find(*open)?;
+                let mut end = None;
+                let mut bytes = text[start + 1..].bytes().enumerate();
+                while let Some((i, b)) = bytes.next() {
+                    if b == b'\\' {
+                        bytes.next();
+                    } else if i > 0 && b == *close as u8 {
+                        end = Some(i + 2);
+                    }
+                }
+                (start, end?)
+            }
             Self::Literal(literal) => (text.find(literal)?, literal.len()),
             Self::Either(a, b) => (text.find([*a, *b])?, 1),
             Self::Edge { start, atom } => {
@@ -213,12 +233,26 @@ fn separated(pattern: &str) -> Option<Delimiter> {
         .then_some(Delimiter::Separated { atom, separator })
 }
 
+// Captured literals around a nonempty run of escaped or ordinary
+// bytes, as used by nix-gitignore to protect bracket expressions.
+fn escaped(body: &str) -> Option<Delimiter> {
+    let mut chars = body.chars();
+    let open = literal(&mut chars)?;
+    let mut rest = chars.as_str().strip_prefix(r"([^\\]|\\.)+")?.chars();
+    let close = literal(&mut rest)?;
+    (open != '\\' && close != '\\' && rest.as_str().is_empty())
+        .then_some(Delimiter::Escaped { open, close })
+}
+
 fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
     let unsupported = Error::Unsupported("split regular expression");
     if let Some(delimiter) = separated(pattern) {
         return Ok((delimiter, false));
     }
     let group = capture(pattern);
+    if let Some(pair) = group.and_then(escaped) {
+        return Ok((pair, true));
+    }
     let body = group.unwrap_or(pattern);
     if let Some(result) = edge(body, group.is_some()) {
         return Ok(result);
@@ -292,6 +326,22 @@ impl<'a> Eval<'a> {
             if capture {
                 self.charge(128 + matched.len())?;
                 captures.push(self.push(Thunk::Done(Head::String(matched.into()))));
+                if matches!(delimiter, Delimiter::Escaped { .. }) {
+                    // The inner capture is the last byte or escaped pair.
+                    let body = &matched[1..matched.len() - 1];
+                    let last = body.len() - 1;
+                    let escaped = body.as_bytes()[..last]
+                        .iter()
+                        .rev()
+                        .take_while(|&&b| b == b'\\')
+                        .count()
+                        % 2;
+                    let part = body
+                        .get(last - escaped..)
+                        .ok_or(Error::Unsupported("non-UTF-8 split capture"))?;
+                    self.charge(128 + part.len())?;
+                    captures.push(self.push(Thunk::Done(Head::String(part.into()))));
+                }
             } else if let Delimiter::Separated { separator, .. } = delimiter {
                 // A group that didn't participate is null. For a repeated
                 // group, Nix returns the final iteration including the separator.

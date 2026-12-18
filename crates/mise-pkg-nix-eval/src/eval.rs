@@ -323,6 +323,15 @@ impl<'a> Eval<'a> {
         let numeric = |op| Thunk::Done(Head::Primitive(Primitive::Numeric(op, None)));
         let mut globals = BTreeMap::from([
             (
+                "__hashFile",
+                Thunk::Done(Head::Primitive(Primitive::HashFile(None))),
+            ),
+            #[cfg(feature = "verified-sources")]
+            (
+                "__convertHash",
+                Thunk::Done(Head::Primitive(Primitive::ConvertHash)),
+            ),
+            (
                 "__hashString",
                 Thunk::Done(Head::Primitive(Primitive::HashString(None))),
             ),

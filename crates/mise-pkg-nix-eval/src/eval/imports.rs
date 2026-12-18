@@ -80,48 +80,47 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn read_file(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        match self.force(arg, depth)? {
-            Head::Path(literal) => {
-                let (tree, path) = literal.target();
-                self.read_text(tree, &path)
-            }
-            Head::RawPath(tree, path) => self.read_text(tree, &path),
-            #[cfg(feature = "verified-sources")]
-            Head::String(text) if text.origin.is_some() => {
-                let (tree, path) = self.lexical_source_path(&text)?.target();
-                self.read_text(tree, &path)
-            }
-            #[cfg(feature = "verified-sources")]
-            value => match self.archive_string_path(value, depth)? {
-                Some(literal) => {
-                    let (tree, path) = literal.target();
-                    self.read_text(tree, &path)
-                }
-                None => Err(Error::Unsupported("readFile requires a source path")),
-            },
-            #[cfg(not(feature = "verified-sources"))]
-            _ => Err(Error::Unsupported("readFile requires a source path")),
-        }
-    }
-
-    fn read_text(&mut self, tree: TreeId, path: &str) -> Result<Head<'a>> {
-        self.charge(128 + path.len())?;
-        let imports = self
-            .imports
-            .as_ref()
-            .ok_or(Error::Unsupported("readFile"))?;
-        let bundle = imports.bundle;
-        let text = bundle.read(
-            tree,
-            path,
-            #[cfg(feature = "verified-sources")]
-            |source| self.index_manifest(source),
-        )?;
-        self.charge(text.len())?;
+        let bytes = self.source_bytes(arg, depth, "readFile requires a source path")?;
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
         if text.contains('\0') {
             return Err(Error::Unsupported("NUL in readFile"));
         }
         Ok(Head::String(text.into()))
+    }
+
+    pub(super) fn source_bytes(
+        &mut self,
+        arg: Id,
+        depth: usize,
+        invalid: &'static str,
+    ) -> Result<&'a [u8]> {
+        let (tree, path) = match self.force(arg, depth)? {
+            Head::Path(literal) => literal.target(),
+            Head::RawPath(tree, path) => (tree, path.to_string()),
+            #[cfg(feature = "verified-sources")]
+            Head::String(text) if text.origin.is_some() => {
+                self.lexical_source_path(&text)?.target()
+            }
+            #[cfg(feature = "verified-sources")]
+            value => match self.archive_string_path(value, depth)? {
+                Some(literal) => literal.target(),
+                None => return Err(Error::Unsupported(invalid)),
+            },
+            #[cfg(not(feature = "verified-sources"))]
+            _ => return Err(Error::Unsupported(invalid)),
+        };
+        self.charge(128 + path.len())?;
+        let imports = self.imports.as_ref().ok_or(Error::Unsupported(invalid))?;
+        let bundle = imports.bundle;
+        let bytes = bundle.read(
+            tree,
+            &path,
+            #[cfg(feature = "verified-sources")]
+            |source| self.index_manifest(source),
+        )?;
+        self.charge(bytes.len())?;
+        Ok(bytes)
     }
 
     pub(super) fn module(&mut self, tree: TreeId, path: &str) -> Result<Id> {

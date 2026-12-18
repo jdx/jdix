@@ -13,6 +13,25 @@ impl FixedHash {
         }
     }
 
+    /// Format the digest using a Nix hash format name.
+    pub fn encode(&self, format: &str) -> Result<String> {
+        let bytes: &[u8] = match self {
+            Self::Flat(h) | Self::Nar(h) => h,
+            Self::FlatSha512(h) | Self::NarSha512(h) => h,
+        };
+        match format {
+            "sri" => Ok(self.sri()),
+            "base16" => Ok(crate::identity::hex(bytes)),
+            "base64" => Ok(BASE64_STANDARD.encode(bytes)),
+            "nix32" | "base32" => {
+                let mut encoded = String::with_capacity((bytes.len() * 8).div_ceil(5));
+                crate::identity::append_nix32(&mut encoded, bytes);
+                Ok(encoded)
+            }
+            _ => Err(invalid("unsupported hash format")),
+        }
+    }
+
     /// The content-addressing method name in Nix's derivation JSON.
     pub fn method(&self) -> &'static str {
         match self {
