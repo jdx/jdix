@@ -35,7 +35,10 @@ MAX_ARTIFACT = 64 << 20
 DOCUMENTS = ("summary", "plan", "policy", "receipts")
 # Receipts expire a day after the check, so older runs cannot contribute.
 RECEIPT_SECONDS = 86400
-MAX_RUN_PAGES = 10
+# GitHub ends every workflow run within 35 days, so a run created earlier
+# than this cannot have finished, or checked anything, inside the window.
+RUN_LIFETIME_SECONDS = 35 * 86400
+MAX_RUN_PAGES = 20
 
 
 def usable(run):
@@ -63,17 +66,16 @@ def recent_runs(now):
     def at(run, field):
         return datetime.fromisoformat(run[field].replace("Z", "+00:00")).timestamp()
 
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - RECEIPT_SECONDS - RUN_LIFETIME_SECONDS))
     found = []
     for page in range(1, MAX_RUN_PAGES + 1):
-        runs = scheduled.api(f"workflows/nix-native.yml/runs?branch=main&status=success&per_page=100&page={page}")
+        runs = scheduled.api(f"workflows/nix-native.yml/runs?branch=main&status=success&created=%3E%3D{since}"
+                             f"&per_page=100&page={page}")
         found += [run["id"] for run in runs["workflow_runs"]
                   if usable(run) and at(run, "updated_at") > now - RECEIPT_SECONDS]
-        # Runs are listed newest created first. Past a page whose runs were all
-        # created before the window, none can have finished inside it.
-        if len(runs["workflow_runs"]) < 100 or all(at(run, "created_at") <= now - RECEIPT_SECONDS
-                                                    for run in runs["workflow_runs"]):
+        if len(runs["workflow_runs"]) < 100:
             return found
-    raise ValueError("too many verification runs to read")
+    raise ValueError("too many verification runs to read; dispatch with a native_run ID")
 
 
 def fetch(run_id, destination, *, required=True):
