@@ -405,6 +405,7 @@ class Replay(unittest.TestCase):
         collect_batch.assert_not_called()
         self.assertTrue(result["complete"])
         self.assertEqual(result["held"], 1)
+        self.assertEqual(result["repaired"], [linux])
         state = candidates.decode((self.root / "daily-progress" / "state.json").read_bytes())
         self.assertEqual(state["held"], {darwin: "http_404"})
 

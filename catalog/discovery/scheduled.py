@@ -172,6 +172,7 @@ def scan(root, cli, *, started=None):
             shutil.rmtree(report)
         result = daily_scan.run("current", workspace, report, cli, shard=None, jobs=20, narinfos=128,
                                 checks=[], receipts={}, defer_new=True)
+        signed.update(result.get("repaired", []))
         signed.update(job for job, outcome in result.get("attempted", {}).items() if outcome == "signed_closure")
         print(json.dumps(result, sort_keys=True), flush=True)
         if result.get("prepared") or result["complete"] or result["retry_jobs"]:

@@ -213,7 +213,7 @@ sweep allows a fresh channel lookup on the next run.
 
 Download `discovery-<run id>` from the successful run. Its `checkpoint.json`
 describes the last page, the files used for resumption and the union of
-`signed_jobs` collected across all pages in this run. Collection runs
+`signed_jobs` collected or repaired across all pages in this run. Collection runs
 also include `report/result.json` and `report/candidates/` for independent
 review. All evidence comes from public sources. Treat artifacts as public,
 unapproved data. Never add secrets or private receipts to this workspace.
@@ -267,7 +267,10 @@ at a time in fresh directories with a 60-second timeout each. Bubblewrap on
 Linux and a sandbox profile on macOS restrict access. The checker verifies
 signatures, installs and relocates files, and inspects the expected executable.
 It never starts the candidate. macOS permits the system codesign tool.
-A sandbox probe failure or corrupt archive stops the worker.
+A failed sandbox probe stops the worker. A missing or corrupt archive
+blocks every dependent row with `archive_unavailable`. Independent
+closures on the same page still run. The summary counts `blocked` rows
+separately from `checked` installs.
 
 Each `native-<system>-<page>-<attempt>` artifact has a summary, plan, policy
 and receipts. Check `native_passes` and individual diagnostics even when

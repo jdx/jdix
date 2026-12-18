@@ -56,7 +56,7 @@ def stage(work, cache):
     # the upstream signatures and NAR contents again during every installation.
     if work["costs"] != costs(work["records"]) or not within_budget(work["costs"]):
         raise ValueError("native verification exceeds budget")
-    archives = {}
+    archives, keys = {}, {}
     (cache / "nar").mkdir()
     for record in work["records"]:
         for path, obj in record["closure"].items():
@@ -71,6 +71,7 @@ def stage(work, cache):
             if (info["StorePath"] != path or str(size) != info["FileSize"]
                     or not re.fullmatch(rf"nar/[01][{ALPHABET}]{{51}}\.nar(?:\.zst)?", key)):
                 raise ValueError("unexpected cache path or size")
+            keys[path] = key
             spec = size, info["FileHash"]
             if archives.setdefault(key, spec) != spec:
                 raise ValueError("conflicting archive metadata")
@@ -78,11 +79,18 @@ def stage(work, cache):
             if target.exists() and target.read_bytes() != data:
                 raise ValueError("conflicting store path hash")
             target.write_bytes(data)
+    failures = {}
     for key, (size, checksum) in archives.items():
-        data = fetch(key, size)
+        try:
+            data = fetch(key, size)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            failures[key] = f"{key}: {type(error).__name__}: {error}"[:512]
+            continue
         if len(data) != size or nix_hash(data) != checksum:
-            raise ValueError(f"incorrect archive length or digest for {key}")
+            failures[key] = f"incorrect archive length or digest for {key}"
+            continue
         (cache / key).write_bytes(data)
+    return {path: failures[key] for path, key in keys.items() if key in failures}
 
 
 def sandbox(system, checker, cache, work):
@@ -132,9 +140,13 @@ def verify(work, checker, output, image):
         probe = check(system, checker, cache, [])
         if probe.returncode == 0 or b"no approved outputs for" not in probe.stderr:
             raise RuntimeError("offline installation checker sandbox probe failed")
-        stage(work, cache)
+        failures = stage(work, cache)
 
         def install(job):
+            for path in job["closure"]:
+                if path in failures:
+                    return dict(test_sha256=job["test_sha256"], passed=False, expires_at=int(time.time()) + 86400,
+                                seconds=0, status="archive_unavailable", diagnostic=failures[path])
             start = time.monotonic()
             pin = job["resolution"]
             try:
@@ -153,7 +165,8 @@ def verify(work, checker, output, image):
     if native.sha(checker.read_bytes()) != plan["installer_sha256"]:
         raise ValueError("checker changed during verification")
     summary = {key: value for key, value in work.items() if key not in ("records", "metadata")}
-    summary.update(native_passes=sum(r["passed"] for r in results), checked=len(results))
+    blocked = sum(r["status"] == "archive_unavailable" for r in results)
+    summary.update(native_passes=sum(r["passed"] for r in results), checked=len(results) - blocked, blocked=blocked)
     output.mkdir(mode=0o700)
     for name, value in (("summary", summary), ("plan", plan), ("policy", policy), ("receipts", results)):
         (output / f"{name}.json").write_text(json.dumps(value, sort_keys=True) + "\n")

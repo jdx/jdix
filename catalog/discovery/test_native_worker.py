@@ -38,9 +38,41 @@ class NativeWorker(unittest.TestCase):
         self.assertEqual((self.root / self.url).read_bytes(), b"data")
 
     def test_reject_archive_substitution(self):
-        with patch.object(worker, "fetch", return_value=b"evil"), self.assertRaisesRegex(ValueError, "digest"):
-            worker.stage(self.work, self.root)
+        with patch.object(worker, "fetch", return_value=b"evil"):
+            self.assertIn("digest", worker.stage(self.work, self.root)[self.path])
         self.assertFalse((self.root / self.url).exists())
+
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_unavailable_shared_dependency_blocks_only_dependent_jobs(self, machine, system):
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        output = self.root / "out"
+        path = "/nix/store/" + "2" * 32 + "-other"
+        url = "nar/" + "1" * 52 + ".nar.zst"
+        raw = self.raw.replace(self.path, path).replace(self.url, url)
+        self.work["metadata"][path] = raw
+        row = self.row("c")
+        row["resolution"]["store_path"] = path
+        row["closure"] = {path: dict(self.obj, sha256=native.sha(raw.encode()))}
+        self.work["records"].append(row)
+        self.work["costs"] = worker.costs(self.work["records"])
+        probe = subprocess.CompletedProcess([], 1, b"", b"no approved outputs for")
+        message = f"Checking {self.system} c@1 ({path})\n1 verified objects,"
+        success = subprocess.CompletedProcess([], 0, message.encode(), b"")
+        with (
+            patch.object(worker, "fetch", side_effect=[TimeoutError(), b"data"]) as fetch,
+            patch.object(worker, "check", side_effect=[probe, success]) as check,
+        ):
+            worker.verify(self.work, checker, output, "fixture")
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(check.call_args.args[-1], [row["resolution"]])
+        receipts = json.loads((output / "receipts.json").read_bytes())
+        self.assertEqual([r["status"] for r in receipts], ["archive_unavailable", "archive_unavailable", 0])
+        self.assertEqual(native.passes(receipts, 0), {receipts[-1]["test_sha256"]})
+        summary = json.loads((output / "summary.json").read_bytes())
+        self.assertEqual((summary["checked"], summary["blocked"], summary["native_passes"]), (1, 2, 1))
 
     def test_reject_paths_and_changed_metadata_before_download(self):
         for i, key in enumerate(["https://example.org", "../outside", "nar/../../x", self.url]):
@@ -101,13 +133,13 @@ class NativeWorker(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, message.encode(), b"")
 
         self.work["records"].append(self.row("c"))
-        with patch.object(worker, "stage"), patch.object(worker, "check", side_effect=response):
+        with patch.object(worker, "stage", return_value={}), patch.object(worker, "check", side_effect=response):
             worker.verify(self.work, checker, output, "fixture")
         receipts = json.loads((output / "receipts.json").read_bytes())
         policy = json.loads((output / "policy.json").read_bytes())
         context = native.test_context(native.sha(json.dumps(policy, sort_keys=True).encode()), native.sha(b"trusted"))
         self.assertEqual(native.passes(receipts, 0), {native.test_key(context, self.row("a"))})
-        self.assertFalse(native.passes(receipts, receipts[-1]["expires_at"]))
+        self.assertFalse(native.passes(receipts, max(r["expires_at"] for r in receipts)))
         self.assertEqual(receipts[-1]["status"], "timeout")
         self.assertEqual(json.loads((output / "summary.json").read_bytes())["native_passes"], 1)
 

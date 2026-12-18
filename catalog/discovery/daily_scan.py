@@ -250,17 +250,18 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
     sha256 = digest(manifest)
     files = decode(manifest)["files"]
     # Export only writes row files for complete signed closures.
-    previous_holds = len(state["held"])
+    repaired = []
     for job in tuple(state["held"]):
         attr, system = job.rsplit(".", 1)
         if f"rows/{attr}-{system}.json" in files:
+            repaired.append(job)
             del state["held"][job]
     native_orders(tree, sha256, approval, approval_sha256, checks, receipts, output)
     summary = dict(identity, approved=False, candidate_manifest_sha256=sha256,
-                   attempted=attempted, held=len(state["held"]), complete=state["complete"],
+                   attempted=attempted, repaired=sorted(repaired), held=len(state["held"]), complete=state["complete"],
                    pending_jobs=state["pending"]["jobs"] if state["pending"] else [],
                    retry_jobs=state["pending"]["retries"] if state["pending"] else [])
-    if already_complete and previous_holds == summary["held"]:
+    if already_complete and not repaired:
         document(output / "result.json", summary)
         return summary
     write_report(output, progress, files, summary)
