@@ -68,3 +68,42 @@ fn copies_cannot_open_parent_files_or_transfer_authority_to_forged_context() {
     let escaping = NESTED.replace("./name.nix", "../name.nix");
     assert!(plan(FLAKE, &escaping).is_err());
 }
+
+#[test]
+fn fileset_can_reconstruct_its_own_archive_from_typed_ancestors() {
+    // lib.path.splitRoot walks to /, then lib.path.append reconstructs
+    // the common base before lib.fileset enumerates its files.
+    let rebuilt = r#"let
+        root = dirOf (dirOf (dirOf (dirOf ./dev)));
+        base = root + ("/." + toString ./.);
+    in if (builtins.readDir base).dev == "directory"
+       then import (base + "/dev/name.nix")
+       else throw "missing directory""#;
+    let flake = FLAKE.replace("nested.name", &format!("({rebuilt})"));
+    let result = plan(&flake, NESTED).unwrap();
+    assert!(result.drv_path.ends_with("-flattened-root.drv"));
+}
+
+#[test]
+fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
+    for invalid in [
+        r#"(/. + ("/." + toString ./.))"#,
+        r#"(dirOf (dirOf (dirOf ./.)) + ("/." + nested.lexical))"#,
+        r#"(dirOf (dirOf (dirOf ./.)) + (toString ./. + "/dev"))"#,
+    ] {
+        let flake = FLAKE.replace(
+            "nested.name",
+            &format!(
+                r#"builtins.seq nested.name (builtins.seq (builtins.readDir {invalid}) "leak")"#
+            ),
+        );
+        let err = plan(&flake, NESTED).expect_err("forged path was readable");
+        assert!(
+            matches!(
+                err.root(),
+                Error::InvalidSourcePath | Error::Unsupported("expected an archive path")
+            ),
+            "{invalid} gave {err:?}"
+        );
+    }
+}

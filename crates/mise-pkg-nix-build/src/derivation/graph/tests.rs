@@ -83,7 +83,7 @@ fn replay_checks_every_recipe_and_output_in_dependency_order() {
         })
         .unwrap();
     assert_eq!(
-        graph.replay(&records, &[]).unwrap()["out"].object,
+        graph.replay(&records, &[]).unwrap().0["out"].object,
         result["out"].object
     );
     assert!(graph.replay(&records[1..], &[]).is_err());

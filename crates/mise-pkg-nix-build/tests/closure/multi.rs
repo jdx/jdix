@@ -308,6 +308,86 @@ fn builds_missing_outputs_and_relocates_the_requested_one() {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn replay_rechecks_rebuilt_siblings_but_retains_signed_cache_origins() {
+    use mise_pkg_nix_build::{LocalBuildReceipt, LocalFlake};
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate_multi(&mut cache, &shell, &[BUSYBOX, STDENV, SCRIPT2, LIB]);
+    let closure = multi_closure(&["dev", "out"]);
+    let dirs = Dirs::new();
+    let client = cache.client();
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("flake.nix"), "{}").unwrap();
+    let root = LocalFlake::snapshot(src.path(), |_| true).unwrap();
+    let plan = root
+        .plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |key| {
+            cache.fetch(key)
+        })
+        .unwrap();
+    let (first, receipt) = plan.execute_trusted(&dirs.prefix, &dirs.prefix).unwrap();
+    let path = dirs.builds.parent().unwrap().join("receipt");
+    let pin = receipt.publish(&path).unwrap();
+    let saved = LocalBuildReceipt::open(&path, pin).unwrap();
+    let replay = |dst: &Dirs| {
+        saved.replay(
+            &root,
+            &closure,
+            &client,
+            &dirs.store,
+            &dirs.builds,
+            (&dst.prefix, &dst.prefix),
+        )
+    };
+    let dst = Dirs::new();
+    let second = replay(&dst).unwrap();
+    assert_eq!(second.origins[LIB], Origin::Cache);
+    assert_eq!(second.origins, first.origins);
+    assert_eq!(second.built, first.built);
+    assert_eq!(second.cached, first.cached);
+    assert_eq!(second.built.len(), 3);
+    let discarded = dirs
+        .builds
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(base(LIB)).join("lib/libx"))
+        .find(|p| p.is_file())
+        .unwrap();
+    assert_eq!(fs::read(&discarded).unwrap(), b"built lib\n");
+    fs::set_permissions(&discarded, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&discarded, b"changed\n").unwrap();
+    fs::set_permissions(&discarded, fs::Permissions::from_mode(0o444)).unwrap();
+    let dst = Dirs::new();
+    assert!(matches!(replay(&dst), Err(BuildError::Output(_))));
+    assert_eq!(dst.prefix.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn recording_checks_unrequested_outputs_before_authorizing_a_build() {
+    let mut cache = FakeCache::new();
+    populate_multi(&mut cache, b"", &[BUSYBOX, STDENV, SCRIPT2, LIB]);
+    let mut closure = multi_closure(&["dev", "out"]);
+    let dirs = Dirs::new();
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("flake.nix"), "{}").unwrap();
+    let root = mise_pkg_nix_build::LocalFlake::snapshot(src.path(), |_| true).unwrap();
+    let plan = |closure: &FlakeClosure| {
+        root.plan_recorded(closure, &cache.client(), &dirs.store, &dirs.builds, |key| {
+            cache.fetch(key)
+        })
+    };
+    assert_eq!(plan(&closure).unwrap().plan().builds(), [LIB_DRV, APP_DRV]);
+    closure
+        .derivations
+        .get_mut(APP_DRV)
+        .unwrap()
+        .outputs
+        .remove("doc");
+    assert!(plan(&closure).is_err());
+    assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn captures_the_requested_build_output_without_relocating_sibling_references() {
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let mut cache = FakeCache::new();

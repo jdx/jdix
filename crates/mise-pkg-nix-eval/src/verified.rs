@@ -213,6 +213,9 @@ impl FlakeClosure {
 /// only `outPath` and `narHash`, like a `path:` flake without
 /// modification time. `import`, `builtins.readFile`, `pathExists` and
 /// `readDir` accept an input, its `outPath` or a string below it.
+/// When `lib.fileset` walks up to `/` with `dirOf`, appending the exact
+/// original archive root restores the typed path. A literal `/.` or an
+/// ancestor of another archive cannot grant access to that root.
 /// `builtins.path` can also compute the store identity of a regular file
 /// from its exact logical path in a verified archive. Such plain strings
 /// support no filters, links, directory copies, reads or imports.

@@ -706,8 +706,9 @@ impl StorePlan {
             .collect()
     }
 
-    /// Run synchronously under Bubblewrap, inheriting stdout and stderr. The
-    /// caller must trust the plan, keep the mounted objects immutable and hold
+    /// Run synchronously under Bubblewrap. Both builder output streams go to
+    /// the caller's stderr so stdout stays available for the result path.
+    /// The caller must trust the plan, keep the mounted objects immutable and hold
     /// the build directory exclusively. Builders must wait for their children.
     ///
     /// An existing build directory is never reused or deleted. After the build,
@@ -771,6 +772,7 @@ impl StorePlan {
         let status = self
             .isolate(&store, &build, &etc)?
             .stdin(std::process::Stdio::null())
+            .stdout(io::stderr())
             .status()
             .map_err(crate::SandboxError::Launch)?;
         if !status.success() {
