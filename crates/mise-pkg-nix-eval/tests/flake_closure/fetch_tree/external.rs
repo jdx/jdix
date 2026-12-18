@@ -18,7 +18,7 @@ fn pin() -> Source {
     }
 }
 
-fn evaluate(trees: &[GitHubTree<'_>], value: &str) -> Result<FlakeClosure, Error> {
+pub(super) fn evaluate(trees: &[GitHubTree<'_>], value: &str) -> Result<FlakeClosure, Error> {
     let flake = r#"{
         outputs = {self}: {
             packages.x86_64-linux.default = assert self.inputs == {}; let

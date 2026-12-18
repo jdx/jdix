@@ -46,6 +46,38 @@ pub struct FetchPin {
     pub nar_hash: String,
 }
 
+#[cfg(feature = "verified-sources")]
+impl FetchPin {
+    // Narrow literal identities only. The caller may construct a FetchPin
+    // directly, so do not assume it went through parse_git.
+    pub(crate) fn shallow_git_tree(&self) -> Option<(&str, &str, u64)> {
+        let Location::Git {
+            url,
+            rev,
+            shallow: true,
+            last_modified: Some(time),
+            rev_count: None,
+        } = &self.location
+        else {
+            return None;
+        };
+        let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+        let (owner, repo) = path.split_once('/')?;
+        let owner = match host {
+            "gitlab.com" | "codeberg.org" => owner,
+            "git.sr.ht" => owner.strip_prefix('~')?,
+            _ => return None,
+        };
+        (url.len() <= 4096
+            && component(owner)
+            && component(repo.strip_suffix(".git").unwrap_or(repo))
+            && super::source::revision(rev)
+            && !rev.bytes().all(|b| b == b'0')
+            && i64::try_from(*time).is_ok())
+        .then_some((url, rev, *time))
+    }
+}
+
 /// List the fetchable pin of every non-root node in a v7 lock, keyed by node
 /// label. Unlike [super::resolve], this accepts `github` and `gitlab` nodes on
 /// any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
