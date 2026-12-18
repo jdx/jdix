@@ -328,6 +328,25 @@ impl<'a> Eval<'a> {
             let record = records
                 .remove(&path)
                 .ok_or(Error::Unsupported("unknown input derivation"))?;
+            // Recursive listings visit recipes referenced as sources, even
+            // indirectly via toFile. Follow each recorded text object once.
+            // This changes neither the direct edges nor access to the store.
+            let text = &mut self.identities.text_references;
+            let mut indirect = Vec::new();
+            for source in &record.sources {
+                if source.ends_with(".drv") && records.contains_key(source) {
+                    pending.push(source.clone());
+                } else if let Some(refs) = text.remove(source.as_str()) {
+                    indirect.extend(refs);
+                }
+            }
+            while let Some(source) = indirect.pop() {
+                if records.contains_key(source.as_ref()) {
+                    pending.push(source.to_string());
+                } else if let Some(refs) = text.remove(&source) {
+                    indirect.extend(refs);
+                }
+            }
             derivations.insert(path, record.finish(&mut pending, &mut sources));
         }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);

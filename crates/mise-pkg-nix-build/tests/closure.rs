@@ -616,6 +616,67 @@ fn mixed_cache_builds_only_what_it_cannot_substitute() {
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
 }
 
+/// The package builds with a stdenv that is a plain file, as numtide/devshell's
+/// `naked-stdenv` is: written by [STDENV], with no shell of its own. `edit`
+/// changes that file stdenv's environment.
+fn with_file_stdenv(edit: impl FnOnce(&mut Value)) -> FlakeClosure {
+    const NAKED: &str = "/nix/store/llllllllllllllllllllllllllllllll-naked-stdenv";
+    const NAKED_DRV: &str = "/nix/store/mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm-naked-stdenv.drv";
+    let mut closure = closure();
+    let mut naked = derivation(
+        "naked-stdenv",
+        Some(NAKED),
+        json!({ "stdenv": STDENV }),
+        &[BUSYBOX_DRV, STDENV_DRV],
+        &[BUILDER],
+    );
+    edit(&mut naked["env"]);
+    closure.derivations.insert(
+        NAKED_DRV.to_owned(),
+        ClosureDerivation {
+            outputs: BTreeMap::from([("out".to_owned(), NAKED.to_owned())]),
+            json: naked,
+        },
+    );
+    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+    root["env"]["stdenv"] = json!(NAKED);
+    root["inputs"]["drvs"][base(NAKED_DRV)] = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+    closure
+}
+
+#[test]
+fn a_file_stdenv_uses_the_shell_of_the_stdenv_that_wrote_it() {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, src()]);
+    let dirs = Dirs::new();
+    let plan = dirs
+        .plan_closure(&with_file_stdenv(|_| {}), &cache)
+        .unwrap();
+    assert!(plan.builds().iter().any(|drv| drv == ROOT_DRV));
+    assert!(
+        plan.builds()
+            .iter()
+            .any(|drv| drv.ends_with("-naked-stdenv.drv"))
+    );
+
+    // Without a stdenv to follow, or with one that leads back to itself,
+    // there is still no shell.
+    let no_shell = |edit: fn(&mut Value)| {
+        let error = dirs
+            .plan_closure(&with_file_stdenv(edit), &cache)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains("no /bin/sh")),
+            "{error}"
+        );
+    };
+    no_shell(|env| {
+        env.as_object_mut().unwrap().remove("stdenv");
+    });
+    no_shell(|env| env["stdenv"] = env["out"].clone());
+}
+
 /// The fixture with the package also using [SRC2_DRV].
 fn with_second_source() -> FlakeClosure {
     let mut closure = closure();

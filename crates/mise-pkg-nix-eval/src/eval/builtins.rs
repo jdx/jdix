@@ -86,6 +86,10 @@ pub(super) enum Primitive {
     #[cfg(feature = "verified-sources")]
     AppendContext(Option<Id>),
     #[cfg(feature = "verified-sources")]
+    AddDrvOutputDependencies,
+    #[cfg(feature = "verified-sources")]
+    DiscardOutputDependency,
+    #[cfg(feature = "verified-sources")]
     DiscardStringContext,
     #[cfg(feature = "verified-sources")]
     UnsafeGetAttrPos(Option<Id>),
@@ -274,7 +278,9 @@ impl<'a> Eval<'a> {
                 self.string_context(op, arg, depth)
             }
             #[cfg(feature = "verified-sources")]
-            Primitive::DiscardStringContext => {
+            Primitive::DiscardStringContext
+            | Primitive::DiscardOutputDependency
+            | Primitive::AddDrvOutputDependencies => {
                 let value = self.force(arg, depth)?;
                 let mut text = StringBuffer::default();
                 self.stringify(
@@ -284,7 +290,14 @@ impl<'a> Eval<'a> {
                     depth + 1,
                     Coercion::StringOnly,
                 )?;
-                Ok(Head::String(text.text.into()))
+                match op {
+                    Primitive::AddDrvOutputDependencies => {
+                        self.identities.add_output_dependencies(&mut text.context)?
+                    }
+                    Primitive::DiscardOutputDependency => text.context.discard_output_dependency(),
+                    _ => return Ok(Head::String(text.text.into())),
+                }
+                Ok(text.finish())
             }
             #[cfg(feature = "verified-sources")]
             Primitive::UnsafeGetAttrPos(name) => match name {
