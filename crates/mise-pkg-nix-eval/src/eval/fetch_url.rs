@@ -66,7 +66,7 @@ impl<'a> Eval<'a> {
             let id = self.push(text);
             self.deferred_call(Primitive::BaseNameOf, id)
         };
-        let mut fields = Fields::new();
+        let mut fields = Vec::new();
         // Fields must be sorted for the evaluator's metered binary search.
         for (key, thunk) in [
             (
@@ -100,7 +100,7 @@ impl<'a> Eval<'a> {
         ] {
             fields.push((key.into(), self.internal_field(thunk)?));
         }
-        let recipe = self.push(Thunk::Done(Head::Set(Rc::new(fields))));
+        let recipe = self.push(Thunk::Done(Head::Set(Rc::new(fields.into()))));
         self.derivation_metadata(recipe, depth)
     }
 

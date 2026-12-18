@@ -1,4 +1,4 @@
-use super::{Eval, Fields, Head, Id, Thunk};
+use super::{Eval, Head, Id, Thunk};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -7,7 +7,7 @@ impl<'a> Eval<'a> {
     pub(in crate::eval) fn attr_values(&mut self, set: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(set, depth)?;
         // Fields already have the same key order as attrNames.
-        self.charge(size_of_val(fields.as_slice()))?;
+        self.charge(fields.len() * size_of::<(super::FieldName, super::Id)>())?;
         let values = fields.iter().map(|(_, value)| *value).collect();
         Ok(self.list(values))
     }
@@ -59,13 +59,13 @@ impl<'a> Eval<'a> {
             }
         }
         self.charge(32 * groups.len())?;
-        let mut result = Fields::with_capacity(groups.len());
+        let mut result = Vec::with_capacity(groups.len());
         for (name, values) in groups {
             self.charge(128)?;
             let list = self.push(Thunk::Done(self.list(values)));
             let value = self.mapped_field(function, &name, list)?;
             result.push((name, value));
         }
-        Ok(Head::Set(Rc::new(result)))
+        Ok(Head::Set(Rc::new(result.into())))
     }
 }

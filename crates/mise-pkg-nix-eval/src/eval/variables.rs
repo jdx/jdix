@@ -1,4 +1,4 @@
-use super::{Env, Eval, FieldName, Frame, Head, Id, Scope};
+use super::{Env, Eval, Fields, Frame, Head, Id, Scope};
 use crate::parse::LexicalSlot;
 use crate::{Error, Result};
 use std::cell::Cell;
@@ -9,13 +9,17 @@ fn frames<'s, 'a>(env: &'s Env<'a>) -> impl Iterator<Item = &'s Scope<'a>> {
 }
 
 impl<'a> Eval<'a> {
-    pub(super) fn lookup(
-        &mut self,
-        fields: &[(FieldName<'_>, Id)],
-        name: &str,
-    ) -> Result<Option<Id>> {
-        let (index, found) = self.field_index(fields, name)?;
-        Ok(found.then(|| fields[index].1))
+    pub(super) fn lookup(&mut self, fields: &Fields<'a>, name: &str) -> Result<Option<Id>> {
+        match fields {
+            Fields::Flat(v) => {
+                let (index, found) = self.field_index(v, name)?;
+                Ok(found.then(|| v[index].1))
+            }
+            _ => {
+                let (index, found) = fields.index_from(self, 0, name)?;
+                Ok(found.then(|| fields[index].1))
+            }
+        }
     }
 
     // Charge before each comparison, including repeated long common prefixes.
@@ -25,11 +29,20 @@ impl<'a> Eval<'a> {
         fields: &[(impl AsRef<str>, T)],
         name: &str,
     ) -> Result<(usize, bool)> {
-        let mut start = 0;
-        let mut end = fields.len();
+        self.key_index(0, fields.len(), name, |i| fields[i].0.as_ref())
+    }
+
+    #[inline]
+    pub(super) fn key_index<'s>(
+        &mut self,
+        mut start: usize,
+        mut end: usize,
+        name: &str,
+        at: impl Fn(usize) -> &'s str,
+    ) -> Result<(usize, bool)> {
         while start < end {
             let mid = start.midpoint(end);
-            let key = fields[mid].0.as_ref();
+            let key = at(mid);
             self.charge(1 + key.len().min(name.len()))?;
             match name.cmp(key) {
                 Ordering::Equal => return Ok((mid, true)),
@@ -92,7 +105,7 @@ impl<'a> Eval<'a> {
                     (index, base + index)
                 }
                 Frame::Shared(fields) => {
-                    let (index, true) = self.field_index(fields, name)? else {
+                    let (index, true) = fields.index_from(self, 0, name)? else {
                         continue;
                     };
                     (index, fields[index].1)
@@ -156,7 +169,7 @@ fn an_argument_costs_the_same_to_search_as_one_shared_field() {
     let (expr, order) = crate::parse::parse("1").unwrap();
     let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
     let single = env.extend(Frame::Argument("param", 0));
-    let shared = env.extend(Frame::Shared(Rc::new(vec![("param".into(), 0)])));
+    let shared = env.extend(Frame::Shared(Rc::new(vec![("param".into(), 0)].into())));
     for name in ["param", "par", "parameter", "builtins"] {
         let before = eval.budget;
         let arg = eval.lexical(name, &single).unwrap();

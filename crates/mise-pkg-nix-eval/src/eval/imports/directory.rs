@@ -1,7 +1,7 @@
 use super::{Eval, Head, Id, Thunk};
 use crate::bundle::{SourcePath, TreeId};
+use crate::eval::Primitive;
 use crate::eval::context::ArchiveCopy;
-use crate::eval::{Fields, Primitive};
 use crate::{Error, Result};
 use mise_pkg_store::source::{Entry, LargeSource};
 use std::io::ErrorKind;
@@ -186,7 +186,7 @@ impl<'a> Eval<'a> {
         let children = source
             .read_dir(&dir)
             .map_err(|_| Error::InvalidSourcePath)?;
-        let mut fields = Fields::new();
+        let mut fields = Vec::new();
         for (name, child) in children {
             self.charge(192 + dir.len() + 2 * name.len())?;
             let key = std::str::from_utf8(name)
@@ -196,7 +196,7 @@ impl<'a> Eval<'a> {
             let id = self.push(Thunk::Done(Head::String(kind.into())));
             fields.push((key.into(), id));
         }
-        Ok(Head::Set(Rc::new(fields)))
+        Ok(Head::Set(Rc::new(fields.into())))
     }
 
     // Pure evaluation denies access to absolute paths outside its inputs,

@@ -8,7 +8,67 @@ use std::rc::Rc;
 
 // String dependencies describe store identities without authorizing reads.
 // Only the evaluator may introduce derivation output references.
-pub(super) type Context = BTreeMap<Rc<str>, Dependencies>;
+// Most contextual strings name a single derivation output or copied path.
+// Keep that entry alone until concatenation adds another dependency.
+#[derive(Default)]
+pub(super) struct Context {
+    first: Option<Box<(Rc<str>, Dependencies)>>,
+    rest: BTreeMap<Rc<str>, Dependencies>,
+}
+
+impl Context {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn first_key_value(&self) -> Option<(&Rc<str>, &Dependencies)> {
+        self.first.as_deref().map(|(path, deps)| (path, deps))
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&Rc<str>, &Dependencies)> {
+        self.first
+            .as_deref()
+            .map(|(path, deps)| (path, deps))
+            .into_iter()
+            .chain(&self.rest)
+    }
+
+    pub(super) fn dependencies(&mut self, path: Rc<str>) -> &mut Dependencies {
+        use std::cmp::Ordering;
+        let first = self
+            .first
+            .get_or_insert_with(|| Box::new((path.clone(), Dependencies::default())));
+        match path.cmp(&first.0) {
+            Ordering::Less => {
+                // Keep iteration in path order even if a smaller key arrives later.
+                let (old, deps) =
+                    std::mem::replace(first.as_mut(), (path, Dependencies::default()));
+                self.rest.insert(old, deps);
+                &mut first.1
+            }
+            Ordering::Equal => &mut first.1,
+            Ordering::Greater => self.rest.entry(path).or_default(),
+        }
+    }
+}
+
+impl From<[(Rc<str>, Dependencies); 1]> for Context {
+    fn from([entry]: [(Rc<str>, Dependencies); 1]) -> Self {
+        Self {
+            first: Some(Box::new(entry)),
+            rest: BTreeMap::new(),
+        }
+    }
+}
 
 #[cfg(feature = "verified-sources")]
 #[derive(Clone)]
@@ -71,10 +131,10 @@ impl<'a> Head<'a> {
 
 impl Eval<'_> {
     pub(super) fn merge_context(&mut self, dest: &mut Context, source: &Context) -> Result<()> {
-        for (path, deps) in source {
+        for (path, deps) in source.iter() {
             // Charge even repeated dependencies and output comparisons.
             self.charge_insert(path, dest.len())?;
-            let entry = dest.entry(path.clone()).or_default();
+            let entry = dest.dependencies(path.clone());
             entry.path |= deps.path;
             #[cfg(feature = "verified-sources")]
             if entry.archive_copy.is_none() {
@@ -92,7 +152,7 @@ impl Eval<'_> {
 
 #[cfg(feature = "verified-sources")]
 mod operations {
-    use super::{Context, Dependencies, Eval, Head, contextual};
+    use super::{Context, Eval, Head, contextual};
     use crate::eval::{Fields, Id, Primitive, Thunk};
     use crate::{Error, Result};
     use std::rc::Rc;
@@ -118,7 +178,7 @@ mod operations {
             self.charge(512 + name.len() + text.len())?;
             let mut references = Vec::new();
             if let Some(context) = context {
-                for (path, deps) in context {
+                for (path, deps) in context.iter() {
                     self.charge(192 + path.len())?;
                     if !deps.path || deps.all_outputs || !deps.outputs.is_empty() {
                         return Err(Error::Unsupported("text object depends on a derivation"));
@@ -130,7 +190,7 @@ mod operations {
                 .map_err(|_| Error::Type("text object name or reference"))?
                 .into();
             let mut context = Context::new();
-            context.entry(path.clone()).or_default().path = true;
+            context.dependencies(path.clone()).path = true;
             Ok(contextual(path, context))
         }
 
@@ -198,13 +258,7 @@ mod operations {
             let mut result = Context::new();
             for root in roots {
                 self.charge(128 + root.len())?;
-                result.insert(
-                    root.as_ref().into(),
-                    Dependencies {
-                        path: true,
-                        ..Default::default()
-                    },
-                );
+                result.dependencies(root.as_ref().into()).path = true;
             }
             if let Some(old) = context {
                 self.merge_context(&mut result, old)?;
@@ -223,10 +277,10 @@ mod operations {
         }
 
         fn context_fields(&mut self, context: &Context) -> Result<Head<'a>> {
-            let mut result = Fields::new();
-            for (path, deps) in context {
+            let mut result = Vec::new();
+            for (path, deps) in context.iter() {
                 self.charge(5 * 128 + path.len())?;
-                let mut attrs = Fields::new();
+                let mut attrs = Vec::new();
                 if deps.all_outputs {
                     attrs.push((
                         "allOutputs".into(),
@@ -246,10 +300,10 @@ mod operations {
                 }
                 result.push((
                     path.to_string().into(),
-                    self.push(Thunk::Done(Head::Set(Rc::new(attrs)))),
+                    self.push(Thunk::Done(Head::Set(Rc::new(attrs.into())))),
                 ));
             }
-            Ok(Head::Set(Rc::new(result)))
+            Ok(Head::Set(Rc::new(result.into())))
         }
     }
 }
@@ -259,6 +313,23 @@ mod tests {
     use super::{Context, Dependencies, Eval, StringBuffer, contextual};
     use crate::eval::{Primitive, Thunk};
     use crate::{Error, Value, parse};
+
+    #[test]
+    fn dependencies_stay_sorted_when_the_first_path_changes() {
+        let mut context = Context::new();
+        context.dependencies("c".into()).path = true;
+        context.dependencies("a".into()).all_outputs = true;
+        context.dependencies("b".into()).path = true;
+        context.dependencies("c".into()).all_outputs = true;
+        assert_eq!(context.len(), 3);
+        assert_eq!(
+            context
+                .iter()
+                .map(|(key, deps)| (key.as_ref(), deps.path, deps.all_outputs))
+                .collect::<Vec<_>>(),
+            [("a", false, true), ("b", true, false), ("c", true, true)]
+        );
+    }
 
     #[test]
     fn internal_derivation_dependencies_are_sorted_merged_and_metered() {

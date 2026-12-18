@@ -49,13 +49,13 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Rc<Fields<'a>>> {
         self.charge(128 * fields.named.len())?;
-        let mut ids = Fields::with_capacity(fields.named.len());
+        let mut ids = Vec::with_capacity(fields.named.len());
         for (name, id) in fields.named.keys().zip(self.heap.len()..) {
             self.charge(name.len())?;
             ids.push((self.names.parsed(name), id));
         }
         // Only static names introduce lexical bindings, even in a recursive set.
-        let ids = Rc::new(ids);
+        let ids = Rc::new(Fields::Flat(ids));
         let scope = if recursive {
             env.extend(Frame::Shared(ids.clone()))
         } else {
@@ -124,63 +124,86 @@ impl<'a> Eval<'a> {
         if right.is_empty() {
             return Ok(left);
         }
-        self.merge_fields(&left, &right)
+        // Charge the full logical vector before any merge, including shared
+        // ranges. The binary and linear paths compare the same keys as if
+        // both sets were contiguous.
+        self.charge((left.len() + right.len()) * size_of::<(FieldName, Id)>())?;
+        let large = left.len().max(right.len());
+        let small = left.len().min(right.len());
+        if small.saturating_mul(large.ilog2() as usize + 1) < large {
+            // Keep small, frequent updates contiguous. Large nixpkgs overlays
+            // commonly update a handful of keys in tens of thousands.
+            if large < 4096
+                && let (Fields::Flat(a), Fields::Flat(b)) = (left.as_ref(), right.as_ref())
+            {
+                return self.small_update(a, b);
+            }
+            return self.sparse_update(left, right);
+        }
+        if let (Fields::Flat(a), Fields::Flat(b)) = (left.as_ref(), right.as_ref()) {
+            return self.merge_dense(a.iter(), b.iter(), left.len() + right.len());
+        }
+        self.merge_dense(left.iter(), right.iter(), left.len() + right.len())
     }
 
-    fn merge_fields(
+    pub(super) fn small_update(
         &mut self,
-        mut left: &[(FieldName<'a>, Id)],
-        mut right: &[(FieldName<'a>, Id)],
+        left: &[(FieldName<'a>, Id)],
+        right: &[(FieldName<'a>, Id)],
     ) -> Result<Rc<Fields<'a>>> {
-        // Reserve once, accounting for both slices even when keys overlap.
-        self.charge(size_of_val(left) + size_of_val(right))?;
-        let mut result = Fields::with_capacity(left.len() + right.len());
-        // Prefer binary searches when even their worst-case comparison
-        // count is smaller than a linear scan of the larger set.
         let small_is_right = left.len() >= right.len();
         let (mut large, small) = if small_is_right {
             (left, right)
         } else {
             (right, left)
         };
-        if small.len().saturating_mul(large.len().ilog2() as usize + 1) < large.len() {
-            for field in small {
-                let (index, found) = self.field_index(large, &field.0)?;
-                let (prefix, rest) = large.split_at(index);
-                // The reservation charged every field copied here. Names
-                // are shared or borrowed, so copying a run reads no bytes
-                // from the strings themselves.
-                result.extend_from_slice(prefix);
-                if !found || small_is_right {
-                    result.push(field.clone());
-                    large = &rest[usize::from(found)..];
-                } else {
-                    large = rest;
-                }
+        let mut result = Vec::with_capacity(left.len() + right.len());
+        for field in small {
+            let (index, found) = self.field_index(large, &field.0)?;
+            let (prefix, rest) = large.split_at(index);
+            result.extend_from_slice(prefix);
+            if !found || small_is_right {
+                result.push(field.clone());
+                large = &rest[usize::from(found)..];
+            } else {
+                large = rest;
             }
-            result.extend_from_slice(large);
-            return Ok(Rc::new(result));
         }
-        while let (Some((a, xs)), Some((b, ys))) = (left.split_first(), right.split_first()) {
+        result.extend_from_slice(large);
+        Ok(Rc::new(Fields::Flat(result)))
+    }
+
+    fn merge_dense<'s>(
+        &mut self,
+        left: impl Iterator<Item = &'s (FieldName<'a>, Id)>,
+        right: impl Iterator<Item = &'s (FieldName<'a>, Id)>,
+        cap: usize,
+    ) -> Result<Rc<Fields<'a>>>
+    where
+        'a: 's,
+    {
+        let mut result = Vec::with_capacity(cap);
+        let (mut left, mut right) = (left.peekable(), right.peekable());
+        while let (Some(&a), Some(&b)) = (left.peek(), right.peek()) {
             self.charge(1 + a.0.len().min(b.0.len()))?;
             let order = a.0.cmp(&b.0);
             if order != Ordering::Greater {
-                left = xs;
+                left.next();
             }
             let field = if order == Ordering::Less {
                 a
             } else {
-                right = ys;
+                right.next();
                 b
             };
             self.charge(field.0.len())?;
             result.push(field.clone());
         }
-        for field in left.iter().chain(right) {
+        for field in left.chain(right) {
             self.charge(field.0.len())?;
             result.push(field.clone());
         }
-        Ok(Rc::new(result))
+        Ok(Rc::new(Fields::Flat(result)))
     }
 
     pub(super) fn apply(&mut self, func: Head<'a>, arg: Id, depth: usize) -> Result<Head<'a>> {
@@ -229,21 +252,20 @@ impl<'a> Eval<'a> {
                     Head::FlakeSelf(flake) if *open => {
                         // An open pattern needs only the requested keys. Keep the
                         // original thunk IDs and leave the alias bound to arg.
-                        let mut requested = Fields::new();
+                        let mut requested = Vec::new();
                         for name in names.keys() {
                             self.charge(64 + name.len())?;
                             if let Some(id) = self.flake_field(&flake, name)? {
                                 requested.push((self.names.parsed(name), id));
                             }
                         }
-                        Rc::new(requested)
+                        Rc::new(Fields::Flat(requested))
                     }
                     Head::FlakeSelf(_) => return Err(Error::Unsupported("closed flake pattern")),
                     _ => return Err(Error::Type("attribute set argument")),
                 };
                 self.charge(64 * names.len())?;
-                let mut bindings =
-                    Fields::with_capacity(names.len() + usize::from(alias.is_some()));
+                let mut bindings = Vec::with_capacity(names.len() + usize::from(alias.is_some()));
                 for (name, (default, _)) in names {
                     self.charge(name.len())?;
                     let id = match self.lookup(&fields, name)? {
@@ -262,7 +284,7 @@ impl<'a> Eval<'a> {
                 }
                 if !open && fields.len() != names.len() - defaults.len() {
                     for (name, _) in fields.iter() {
-                        if self.lookup(&bindings, name)?.is_none() {
+                        if !self.field_index(&bindings, name)?.1 {
                             return Err(Error::Unexpected(name.to_string()));
                         }
                     }
@@ -280,7 +302,7 @@ impl<'a> Eval<'a> {
         };
         // Install all parameters before capturing the scope for defaults.
         // A missing field can refer to any sibling, including a later default.
-        let scope = env.extend(Frame::Shared(Rc::new(bindings)));
+        let scope = env.extend(Frame::Shared(Rc::new(Fields::Flat(bindings))));
         self.heap.extend(
             defaults
                 .into_iter()

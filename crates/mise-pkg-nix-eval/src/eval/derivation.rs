@@ -86,8 +86,8 @@ impl<'a> Eval<'a> {
         path: Id,
     ) -> Result<Head<'a>> {
         self.charge(64 * fields.len())?;
-        let mut result = Fields::with_capacity(fields.len());
-        for (key, id) in fields {
+        let mut result = Vec::with_capacity(fields.len());
+        for (key, id) in fields.iter() {
             self.charge(key.len())?;
             result.push((
                 key.clone(),
@@ -98,6 +98,6 @@ impl<'a> Eval<'a> {
                 },
             ));
         }
-        Ok(Head::Set(Rc::new(result)))
+        Ok(Head::Set(Rc::new(result.into())))
     }
 }

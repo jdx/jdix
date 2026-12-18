@@ -60,10 +60,9 @@ impl<'a> Eval<'a> {
         self.charge(2 * 128)?;
         let right = self.push(Thunk::Done(self.list(right)));
         let wrong = self.push(Thunk::Done(self.list(wrong)));
-        Ok(Head::Set(Rc::new(vec![
-            ("right".into(), right),
-            ("wrong".into(), wrong),
-        ])))
+        Ok(Head::Set(Rc::new(
+            vec![("right".into(), right), ("wrong".into(), wrong)].into(),
+        )))
     }
 
     pub(in crate::eval) fn group_by(
@@ -88,6 +87,6 @@ impl<'a> Eval<'a> {
             let list = self.push(Thunk::Done(self.list(values)));
             fields.push((name.to_string().into(), list));
         }
-        Ok(Head::Set(Rc::new(fields)))
+        Ok(Head::Set(Rc::new(fields.into())))
     }
 }

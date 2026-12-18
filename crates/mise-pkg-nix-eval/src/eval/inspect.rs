@@ -1,4 +1,4 @@
-use super::{Eval, Fields, Head, Id, Primitive, Thunk};
+use super::{Eval, Head, Id, Primitive, Thunk};
 use crate::parse::Param;
 use crate::{Error, Result};
 use std::collections::HashSet;
@@ -154,7 +154,7 @@ impl<'a> Eval<'a> {
     }
 
     pub(super) fn function_args(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
-        let mut fields = Fields::new();
+        let mut fields = Vec::new();
         match self.inspect(arg, depth)? {
             Head::Closure(Param::Fields { names, .. }, ..) => {
                 // Formal names are already sorted. Neither the alias nor
@@ -186,6 +186,6 @@ impl<'a> Eval<'a> {
             Head::Closure(Param::Name(_), ..) | Head::Primitive(_) => {}
             _ => return Err(Error::Type("function argument to functionArgs")),
         }
-        Ok(Head::Set(Rc::new(fields)))
+        Ok(Head::Set(Rc::new(fields.into())))
     }
 }
