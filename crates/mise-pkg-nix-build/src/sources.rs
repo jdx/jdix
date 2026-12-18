@@ -124,6 +124,7 @@ impl<'a> BoundSource<'a> {
     }
 
     /// Read an exact relative regular file, without traversing symlinks.
+    /// For a raw file input the only valid path is the empty string.
     pub fn file(&self, path: &str) -> io::Result<&'a [u8]> {
         if self.dir.is_empty() {
             return self.tree.file(path);
@@ -141,9 +142,14 @@ impl<'a> BoundSource<'a> {
         flake: bool,
         budget: &mut IndexBudget,
     ) -> io::Result<Self> {
-        let tree = VerifiedSource::verify(nar, &pin.nar_hash)?;
+        let file = pin.forge == locked_inputs::Forge::GithubFile;
+        let tree = if file {
+            VerifiedSource::verify_file(nar, &pin.nar_hash)?
+        } else {
+            VerifiedSource::verify(nar, &pin.nar_hash)?
+        };
         let dir = pin.dir.as_deref().unwrap_or_default();
-        budget.check(&tree, dir)?;
+        budget.check(&tree, dir, file)?;
         let mut source = BoundSource {
             tree,
             dir: dir.into(),
@@ -174,7 +180,7 @@ struct IndexBudget {
 }
 
 impl IndexBudget {
-    fn check(&mut self, tree: &VerifiedSource<'_>, dir: &str) -> io::Result<()> {
+    fn check(&mut self, tree: &VerifiedSource<'_>, dir: &str, file: bool) -> io::Result<()> {
         let mut found = false;
         for (path, entry) in tree.entries() {
             self.entries += 1;
@@ -182,7 +188,10 @@ impl IndexBudget {
             if self.entries > 100_000 || self.paths > 8 << 20 {
                 return Err(io::Error::other("source indexes exceed limits"));
             }
-            if path == dir.as_bytes() && matches!(entry, Entry::Directory) {
+            if path == dir.as_bytes()
+                && (matches!(entry, Entry::Directory)
+                    || file && path.is_empty() && matches!(entry, Entry::Regular { .. }))
+            {
                 found = true;
             }
         }

@@ -15,6 +15,7 @@ mod archives;
 mod cached_path;
 mod declarations;
 mod fetch;
+mod file;
 mod git;
 mod release;
 mod source;
@@ -138,10 +139,13 @@ impl std::error::Error for Error {
 /// Accepts up to 256 KiB, 512 nodes, 4096 edges, 256 bytes per label or
 /// input name and 64 components per follows path. Supports default-host GitHub
 /// and GitLab sources and official stable and unstable nixexprs release archives.
-/// All require a full revision and a SHA-256 NAR pin.
+/// All require a SHA-256 NAR pin. The archive forms described in [reconcile],
+/// non-flake raw GitHub JSON files and verified cache-only nixpkgs paths
+/// can also be resolved, even when revision metadata is absent.
 /// This includes public GitHub smart HTTPS Git trees without submodules,
 /// Git LFS, export filtering or a subdirectory selector.
-/// The `original` reference is descriptive and never used for resolution.
+/// Raw files and cached paths require matching original declarations.
+/// No input is fetched and no registry lookup is performed.
 /// A resolved `follows` can refer back to the root or a direct ancestor
 /// along an unambiguous parent chain. Other cycles are rejected.
 ///

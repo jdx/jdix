@@ -1,0 +1,139 @@
+//! Expected store paths from offline Nix 2.36.0 with the same preloaded
+//! NARs and --no-update-lock-file. No package builder is needed.
+use super::{FetchedSources, FlakeSources, MemoryCache, REV, digest, flake_tarball};
+use mise_pkg_store::source::{nar_from_files, nar_hash};
+use serde_json::{Value, json};
+use std::io;
+
+const DATA: &[u8] = br#"{"example":1}"#;
+const HASH: &str = "sha256-nmmgzFQ32Jad9OstGKQiLskQ5FcrB7m4iPysE/TgdKY=";
+const URL: &str = "https://github.com/demo/repo/raw/abcdef1/macosx-amd64/list.json";
+
+fn file() -> Value {
+    json!({"version":7,"root":"root","nodes":{"root":{"inputs":{"file":"child"}},"child":{"flake":false,"original":{"type":"file","url":URL},"locked":{"type":"file","url":URL,"narHash":HASH}}}})
+}
+
+fn check(inputs: &FetchedSources, flake: &str, expected: &str) {
+    let root = nar_from_files([
+        ("flake.lock", inputs.lock().as_bytes(), false),
+        ("flake.nix", flake.as_bytes(), false),
+    ])
+    .unwrap();
+    let result = inputs
+        .closure(&root, &nar_hash(&root), "x86_64-linux", "default")
+        .unwrap();
+    assert_eq!(result.drv_path, expected);
+}
+
+#[test]
+fn reads_a_pinned_file_without_turning_it_into_a_directory() {
+    let lock = file().to_string();
+    let cache = MemoryCache::default();
+    let inputs = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |url| {
+        assert_eq!(url, URL);
+        Ok(DATA)
+    })
+    .unwrap();
+    let bound = FlakeSources::verify(&lock, digest(&lock), &inputs.archives()).unwrap();
+    assert_eq!(bound.source("child").unwrap().file("").unwrap(), DATA);
+    let hit =
+        FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |_| -> io::Result<io::Empty> {
+            panic!("cache miss")
+        })
+        .unwrap();
+    for (input, prefix) in [(&inputs, "file+"), (&hit, "")] {
+        assert_eq!(
+            input.source("child").unwrap().source_path().unwrap(),
+            "/nix/store/xxmpw8903fhxs85flfqldv3yl2z6w1wy-source"
+        );
+        let flake=r#"{ inputs.file = { url = "URL"; flake = false; }; outputs = {self,file}: { packages.x86_64-linux.default = derivation { name="probe"; system="x86_64-linux"; builder="/bin/sh"; data=builtins.readFile file; src=file; metadata=builtins.toJSON (builtins.removeAttrs file.sourceInfo ["outPath"]); }; }; }"#.replace("URL",&format!("{prefix}{URL}"));
+        let root = std::collections::BTreeMap::from([("flake.nix".to_owned(), flake.clone())]);
+        bound
+            .check_declarations(&root, crate::LockedFlakeBundle::digest(&root).unwrap())
+            .unwrap();
+        check(
+            input,
+            &flake,
+            "/nix/store/xpfz4fmndvafwbnjbkvaswz3kpg48viy-probe.drv",
+        );
+    }
+}
+
+#[test]
+fn legacy_indirect_revisions_and_quoted_names() {
+    let bytes = flake_tarball(br#"{ outputs = {self}: { name = self.rev or "no-rev"; }; }"#);
+    let pin = |owner: &str, repo: &str, original: Value| json!({"locked":{"type":"github","owner":owner,"repo":repo,"rev":REV,"lastModified":1727825735,"narHash":"sha256-NB5oMeGIWt0KOJHHbV/SfRqHjI6D/OQWHUj80Iz8glA="},"original":original});
+    let mut ghc = pin(
+        "input-output-hk",
+        "ghc",
+        json!({"type":"github","owner":"input-output-hk","repo":"ghc","ref":"release/8.6.5-iohk"}),
+    );
+    ghc["flake"] = json!(false);
+    let lock = json!({"version":7,"root":"root","nodes":{
+        "root":{"inputs":{"ghc-8.6.5-iohk":"ghc","hydra":"hydra","pkgs":"pkgs"}},
+        "ghc":ghc,
+        "hydra":pin("NixOS","hydra",json!({"type":"indirect","id":"hydra"})),
+        "pkgs":pin("NixOS","nixpkgs",json!({"type":"indirect","id":"nixpkgs","rev":REV}))
+    }})
+    .to_string();
+    let inputs = FetchedSources::fetch(&lock, digest(&lock), |_| Ok(bytes.as_slice())).unwrap();
+    let flake=r#"{ inputs."ghc-8.6.5-iohk" = {url="github:input-output-hk/ghc/release/8.6.5-iohk"; flake=false;}; inputs.pkgs.url = "nixpkgs/REV"; outputs = inputs@{self,pkgs,hydra,...}: { packages.x86_64-linux.default = derivation { name="probe"; system="x86_64-linux"; builder="/bin/sh"; src=inputs."ghc-8.6.5-iohk"; data=hydra.name+pkgs.name; }; }; }"#.replace("REV",REV);
+    check(
+        &inputs,
+        &flake,
+        "/nix/store/cva8lnsw7a86fgp8bn69wkrwvildcdg3-probe.drv",
+    );
+}
+
+#[test]
+fn reject_untrusted_or_mismatched_file_pins_before_transport() {
+    let reject = |lock: Value| {
+        let lock = lock.to_string();
+        assert!(
+            FetchedSources::fetch(&lock, digest(&lock), |_| -> io::Result<io::Empty> {
+                panic!("unexpected download")
+            })
+            .is_err()
+        );
+    };
+    for url in [
+        URL.replace("demo/", "../"),
+        URL.replace("github.com", "github.com@other.org"),
+        URL.replace("abcdef1", "0000000"),
+        URL.replace("abcdef1", "branch"),
+        URL.replace("macosx-amd64", "."),
+        URL.replace("macosx-amd64", "%2e%2e"),
+        URL.replace("list.json", "file.tar.gz"),
+        format!("{URL}?token=test.json"),
+    ] {
+        let mut data = file();
+        for side in ["locked", "original"] {
+            data["nodes"]["child"][side]["url"] = json!(url);
+        }
+        reject(data);
+    }
+    let mut data = file();
+    data["nodes"]["child"]["flake"] = json!(true);
+    reject(data);
+    for (side, key, value) in [
+        ("locked", "narHash", json!("bad")),
+        ("locked", "name", json!("other")),
+        ("original", "url", json!(URL.replace("demo", "other"))),
+    ] {
+        let mut data = file();
+        data["nodes"]["child"][side][key] = value;
+        reject(data);
+    }
+}
+
+#[test]
+fn file_and_tarball_groups_cannot_share_a_transport_result() {
+    let mut data = file();
+    data["nodes"]["root"]["inputs"]["tar"] = json!("tar");
+    data["nodes"]["tar"] =
+        json!({"flake":false,"locked":{"type":"tarball","url":URL,"narHash":HASH}});
+    let lock = data.to_string();
+    assert!(FetchedSources::fetch(&lock, digest(&lock), |_| Ok(DATA)).is_err());
+    let lock = file().to_string();
+    assert!(FetchedSources::fetch(&lock, digest(&lock), |_| Ok(b"changed".as_slice())).is_err());
+}

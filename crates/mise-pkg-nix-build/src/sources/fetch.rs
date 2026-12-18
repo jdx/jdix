@@ -82,10 +82,11 @@ impl FetchedSources {
     /// SHA-256 of the exact lock text.
     ///
     /// `fetch` receives an HTTPS URL. Set timeouts, send no credentials and
-    /// restrict redirects to trusted origins. Only `github` and `gitlab` nodes
-    /// (on any host) and `tarball` nodes are supported. `git` nodes need
-    /// [Self::fetch_with]. Other input types fail with
-    /// [BuildError::Unsupported] before any request is made. The first
+    /// restrict redirects to trusted origins. Supports `github` and `gitlab`
+    /// nodes (on any host), `tarball` nodes and pinned GitHub raw JSON files.
+    /// Files have a 64 MiB NAR limit and are never unpacked. Use
+    /// [Self::fetch_with] for Git or [Self::fetch_cached] for cache-only
+    /// nixpkgs store paths. Unsupported input types fail before transfer. The first
     /// transport, unpacking or hash failure stops the whole set.
     ///
     /// Each archive is limited to 256 MiB of NAR bytes and 100,000 entries,
@@ -209,7 +210,11 @@ impl FetchedSources {
                 );
             }
             unique
-                .entry((download_key(label, pin)?, pin.nar_hash.as_str()))
+                .entry((
+                    download_key(label, pin)?,
+                    pin.nar_hash.as_str(),
+                    matches!(pin.location, Location::File { .. }),
+                ))
                 .or_insert_with(|| (pin, Vec::new()))
                 .1
                 .push(label);
@@ -234,7 +239,7 @@ impl FetchedSources {
             let absent = claims && cache.open(key.1)?.is_none();
             groups.push((key, pin, shared, absent));
         }
-        for ((url, nar_hash), pin, shared, absent) in groups {
+        for ((url, nar_hash, file), pin, shared, absent) in groups {
             let copies = shared.len();
             let limits = TarballLimits {
                 nar_bytes: (nar_bytes / copies).min(LargeSource::MAX_NAR),
@@ -243,7 +248,7 @@ impl FetchedSources {
             // A group present at the start that has since gone is downloaded.
             let cached = if absent { None } else { cache.open(nar_hash)? };
             let (archive, count) = if let Some(reader) = cached {
-                cache::verify(reader, nar_hash, limits, shared[0])?
+                cache::verify(reader, nar_hash, limits, shared[0], file)?
             } else {
                 let input = match &pin.location {
                     Location::Git {
@@ -271,7 +276,7 @@ impl FetchedSources {
                                 shared[0]
                             ))
                         })?;
-                        download(&mut send, &url, nar_hash, limits, shared[0])?
+                        download(&mut send, &url, nar_hash, limits, shared[0], file)?
                     }
                 };
                 cache.store(nar_hash, input.0.nar())?;
@@ -339,11 +344,16 @@ fn download<R: Read>(
     nar_hash: &str,
     limits: TarballLimits,
     label: &str,
+    file: bool,
 ) -> Result<(PinnedArchive, usize), BuildError> {
     // One transfer serves every label sharing the pin. A compressed
     // archive can exceed its NAR through headers, padding and
     // incompressible content, so allow a quarter more plus 1 MiB.
-    let max_transfer = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
+    let max_transfer = if file {
+        limits.nar_bytes.min(64 << 20)
+    } else {
+        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20)
+    };
     let mut archive = Vec::new();
     send(&Request {
         url,
@@ -360,6 +370,12 @@ fn download<R: Read>(
             "source node {:?}: download exceeds the remaining budget",
             label
         )));
+    }
+    if file {
+        let pinned = limits
+            .pin_file(&archive, nar_hash)
+            .map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))?;
+        return Ok((pinned, 1));
     }
     let unpacked = nar_from_tarball(&archive, nar_hash, limits).map_err(|err| {
         let message = format!("source node {:?}: {err}", label);
@@ -401,7 +417,7 @@ fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildErro
             "https://{}/api/v4/projects/{owner}%2F{repo}/repository/archive.tar.gz?sha={rev}",
             host.as_deref().unwrap_or("gitlab.com")
         ),
-        Location::Tarball { url } => url.clone(),
+        Location::Tarball { url } | Location::File { url } => url.clone(),
         // A grouping key only. Requests go to the repository URL. Labels
         // share a download only when every checked claim is identical, so
         // each label's lastModified and revCount are verified.

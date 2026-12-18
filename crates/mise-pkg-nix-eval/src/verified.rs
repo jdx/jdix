@@ -431,7 +431,19 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
         let archive = inputs
             .get(label)
             .ok_or_else(|| invalid(locked_inputs::Error::SourceSet))?;
-        if archive.nar_hash() != pin.nar_hash {
+        let file = pin.forge == locked_inputs::Forge::GithubFile;
+        if archive.nar_hash() != pin.nar_hash
+            || !matches!(
+                (file, archive.resolve("").map(|(_, entry)| entry)),
+                (
+                    true,
+                    Ok(Entry::Regular {
+                        executable: false,
+                        ..
+                    })
+                ) | (false, Ok(Entry::Directory))
+            )
+        {
             return Err(invalid(locked_inputs::Error::InvalidSource(label.clone())));
         }
         let path = match &pin.dir {
@@ -615,7 +627,11 @@ fn with_graph<T>(
             .checked_sub(archive.nar_size())
             .ok_or(Error::Limit)?;
         let files = budget
-            .collect(archive, pin.dir.as_deref().unwrap_or_default())
+            .collect(
+                archive,
+                pin.dir.as_deref().unwrap_or_default(),
+                pin.forge == locked_inputs::Forge::GithubFile,
+            )
             .map_err(|reason| {
                 invalid(locked_inputs::at_node(
                     label,
@@ -643,10 +659,23 @@ struct Budget {
 }
 
 impl Budget {
+    fn charge_text<'a>(
+        &mut self,
+        contents: &'a [u8],
+    ) -> std::result::Result<&'a str, &'static str> {
+        if self.files == 0 || contents.len() > self.bytes {
+            return Err("combined source trees exceed evaluator limits");
+        }
+        self.files -= 1;
+        self.bytes -= contents.len();
+        std::str::from_utf8(contents).map_err(|_| "non-UTF-8 flake source")
+    }
+
     fn collect(
         &mut self,
         source: &VerifiedSource<'_>,
         dir: &str,
+        file: bool,
     ) -> std::result::Result<Files, &'static str> {
         let mut files = BTreeMap::new();
         // Include the separator so selecting sub/ cannot admit submarine/.
@@ -664,6 +693,19 @@ impl Budget {
                 .paths
                 .checked_sub(path.len())
                 .ok_or("source indexes exceed limits")?;
+            if file {
+                // Declaration-only checks never need to expose a file as a
+                // virtual directory. Still enforce the same text budgets.
+                let Entry::Regular {
+                    contents,
+                    executable: false,
+                } = entry
+                else {
+                    return Err("expected a regular file NAR");
+                };
+                self.charge_text(contents)?;
+                return Ok(files);
+            }
             if path == dir.as_bytes() && matches!(entry, Entry::Directory) {
                 found = true;
             }
@@ -686,13 +728,7 @@ impl Budget {
                 Entry::Directory => {}
                 Entry::Symlink { .. } => return Err("symlink in flake source"),
                 Entry::Regular { contents, .. } => {
-                    if self.files == 0 || contents.len() > self.bytes {
-                        return Err("combined source trees exceed evaluator limits");
-                    }
-                    self.files -= 1;
-                    self.bytes -= contents.len();
-                    let text =
-                        std::str::from_utf8(contents).map_err(|_| "non-UTF-8 flake source")?;
+                    let text = self.charge_text(contents)?;
                     files.insert(path.to_owned(), text.to_owned());
                 }
             }

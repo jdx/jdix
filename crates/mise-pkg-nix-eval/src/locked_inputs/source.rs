@@ -16,6 +16,8 @@ pub enum Forge {
     FlakeHub,
     /// An immutable cached source identified by its verified NAR alone.
     CachedPath,
+    /// A raw, non-flake JSON file on GitHub.
+    GithubFile,
 }
 
 impl Forge {
@@ -27,7 +29,11 @@ impl Forge {
                 .flat_map(|s| s.split("%2f"))
                 .all(component),
             Self::GithubGit => github_owner(owner),
-            Self::NixosReleases | Self::GithubTarball | Self::FlakeHub | Self::CachedPath => false, // Release paths have their own grammar.
+            Self::NixosReleases
+            | Self::GithubTarball
+            | Self::FlakeHub
+            | Self::CachedPath
+            | Self::GithubFile => false, // Release paths have their own grammar.
         }
     }
 }
@@ -53,9 +59,10 @@ pub struct Source {
     /// For NixOS releases, the release path relative to the host. For
     /// FlakeHub, the versioned key below nixpkgs-weekly. For a cached
     /// store path, the logical store identity. Never open this path.
+    /// For raw GitHub files, the exact URL path after the owner.
     pub repo: String,
     /// Full revision from the lock or the GitHub archive URL. Empty
-    /// only when a verified cached path supplies no revision.
+    /// for raw files and cached paths without a revision.
     pub rev: String,
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
     /// `dir` selects a flake below the repository root.
@@ -104,6 +111,7 @@ impl Source {
         let forge = match text("type")? {
             #[cfg(feature = "verified-sources")]
             "path" => return super::cached_path::source(id, node),
+            "file" => return super::file::source(id, node),
             "tarball" => return super::archives::source(id, attrs),
             "github" => Forge::Github,
             "gitlab" => Forge::Gitlab,

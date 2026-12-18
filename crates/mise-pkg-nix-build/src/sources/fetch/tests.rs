@@ -555,6 +555,7 @@ fn cached_inputs_obey_both_remaining_budgets() {
             &hash,
             super::TarballLimits { nar_bytes, entries },
             "lib",
+            false,
         )
     };
     let nodes = check(nar.len(), 5).unwrap().1;
@@ -687,4 +688,5 @@ fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
     }
 }
 
+mod files;
 mod pinned;
