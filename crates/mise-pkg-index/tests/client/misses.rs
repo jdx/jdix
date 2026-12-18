@@ -262,3 +262,87 @@ fn recovered_saturation_allows_renewed_locked_shards_but_never_a_false_miss() {
     fs::write(state.join("history"), b"damaged").unwrap();
     hard(client.cached("absent", SYSTEM, 201));
 }
+
+// A host may resolve natively when the catalog proves absence or cannot be
+// reached at all. It must not when the catalog answers with bad signatures.
+// These tests pin which error each case produces, and that none of them
+// disturbs the verified state a later lookup or lock relies on.
+
+#[test]
+fn forged_signatures_are_hard_errors_that_keep_the_verified_floor() {
+    for kind in ["snapshot", "manifest"] {
+        let (_dir, client, feed) = fixture();
+        let first = client.checkpoint().unwrap();
+        let forged = |path: &str| {
+            if path.contains(&format!("/{kind}s/")) && path.ends_with(".sig") {
+                // A valid signature by another key over the same bytes.
+                let other = SigningKey::from_bytes(&[7; 32]);
+                let body = feed.paths[&path.replace(".sig", ".json")].as_slice();
+                return Ok(Cursor::new(other.sign(body).to_bytes().to_vec()));
+            }
+            feed.fetch(path)
+                .map(|c| Cursor::new(c.into_inner().to_vec()))
+        };
+        for tool in ["demo", "absent"] {
+            let result = client.refresh(tool, SYSTEM, NOW, forged);
+            assert!(
+                matches!(
+                    result,
+                    Err(ClientError::Feed(
+                        Error::Signature | Error::Index(mise_pkg_index::Error::Signature)
+                    ))
+                ),
+                "{kind} {tool}: {:?}",
+                result.err()
+            );
+        }
+        assert_eq!(client.checkpoint().unwrap(), first);
+        // The genuine feed still verifies afterwards.
+        assert_demo(
+            &client
+                .refresh("demo", SYSTEM, NOW, |p| feed.fetch(p))
+                .unwrap(),
+            "edge",
+        );
+    }
+}
+
+#[test]
+fn a_channel_outage_is_an_io_error_and_keeps_cached_shards() {
+    let (_dir, client, feed) = fixture();
+    client
+        .refresh("demo", SYSTEM, NOW, |p| feed.fetch(p))
+        .unwrap();
+    let accepted = client.checkpoint().unwrap();
+    for kind in [
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::ConnectionRefused,
+        io::ErrorKind::NotFound,
+        io::ErrorKind::Other,
+    ] {
+        for tool in ["demo", "absent"] {
+            let result = client.refresh(tool, SYSTEM, NOW, |_| Err::<io::Empty, _>(kind.into()));
+            assert!(
+                matches!(&result, Err(ClientError::Io(e)) if e.kind() == kind),
+                "{kind:?} {tool}: {:?}",
+                result.err()
+            );
+        }
+    }
+    assert_eq!(client.checkpoint().unwrap(), accepted);
+    assert_demo(&client.cached("demo", SYSTEM, NOW).unwrap(), "edge");
+    missing(client.cached("absent", SYSTEM, NOW));
+}
+
+#[test]
+fn a_missing_version_is_a_verified_shard_without_that_row() {
+    let (_dir, client, feed) = fixture();
+    let shard = client
+        .refresh("demo", SYSTEM, NOW, |p| feed.fetch(p))
+        .unwrap();
+    assert_eq!(
+        shard.select_install("pkgs.demo", ["9.9.9"], "out").unwrap(),
+        None
+    );
+    assert_demo(&shard, "edge");
+}
