@@ -51,8 +51,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
 /// must reproduce the exact root-relative input path in the lock.
-/// At the root, an empty follows string names the root itself and can
-/// replace a source-only dependency with a literal `flake = false` flag.
+/// At the root, an empty follows string names the root itself. When a
+/// parent replaces an input, the target determines its flake status even
+/// if the child declared a different literal `flake` flag.
 ///
 /// Literal strings or lists of strings under `nixConfig.extra-substituters` and
 /// `nixConfig.extra-trusted-public-keys` are ignored, as are a literal
@@ -149,9 +150,7 @@ pub(super) fn check_inputs(
             }
             // The parent already checked this exact edge. Its replacement
             // has a pin, but the child's original URL does not.
-            Input::Follows(path) if overridden.contains(name) => {
-                replaced_url(declaration, path.is_empty())?
-            }
+            Input::Follows(_) if overridden.contains(name) => replaced_url(declaration)?,
             Input::Follows(path) => follows(declaration, prefix, path)?,
         };
         if !matches {
@@ -177,11 +176,10 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
 
 // The parent already validated the exact replacement edge. The child's
 // original URL has no corresponding pin, so check its syntax alone.
-fn replaced_url(declaration: &Fields, empty_follows: bool) -> Result<bool, Error> {
-    // Nix accepts replacing a source-only dependency with an explicit
-    // reference to the root. The original flake flag does not apply to it.
-    let original_flag = empty_follows
-        && declaration.len() == 2
+fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
+    // A follows edge takes its flake status from the replacement. Still
+    // validate the original flag without evaluating a child expression.
+    let original_flag = declaration.len() == 2
         && matches!(
             declaration.get("flake").map(value).transpose()?,
             Some(Expr::Var(flag, _)) if flag == "true" || flag == "false"
