@@ -33,7 +33,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Both forges accept a literal structured `ref` matching `original.ref`.
 /// Names can be dotted numbers such as `24.05`, or start with a lowercase
 /// ASCII letter followed by ASCII letters, digits, dots, underscores or hyphens.
-/// Pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
+/// GitHub original refs also accept `pull/N/head`, `pull/N/merge`, or
+/// a 12–39 digit hex prefix matching the full locked commit.
+/// Other pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
 /// 255 bytes are unsupported. This only compares declarations. The caller
 /// must authenticate the lock, including the full revision and archive hash.
 /// No branch or tag is resolved or checked for current membership.
@@ -46,9 +48,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// child, including an optional revision, supported GitHub ref or subdirectory.
 /// A checked parent override may supply a required child output parameter
 /// with no input declaration.
-/// A required `flake-utils` or `nixpkgs` outputs argument can omit its
+/// A required `flake-utils`, `systems` or `nixpkgs` outputs argument can omit its
 /// declaration when the original is exactly the matching indirect ID and
-/// the lock pins the root of GitHub's `numtide/flake-utils` or `NixOS/nixpkgs`
+/// the lock pins the root of GitHub's `numtide/flake-utils`,
+/// `nix-systems/default` or `NixOS/nixpkgs`
 /// respectively. No registry is consulted.
 /// Other implicit inputs are unsupported.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
@@ -374,6 +377,21 @@ pub(super) fn direct_urls<'a>(
     Ok(urls)
 }
 
+// Only an explicit GitHub original can use these spellings. Compare
+// locally with the full lock pin. Never use the ref as a fetch URL.
+fn github_archive_ref(name: &str, rev: &str) -> bool {
+    if (12..40).contains(&name.len()) && rev.starts_with(name) {
+        return true;
+    }
+    let Some((number, kind)) = name.strip_prefix("pull/").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    matches!(kind, "head" | "merge")
+        && !number.starts_with('0')
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.parse::<u64>().is_ok()
+}
+
 fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result<&'a str, Error> {
     // Git's null object ID cannot pin a named ref.
     if source.rev.bytes().all(|b| b == b'0') {
@@ -382,7 +400,12 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
     original
         .get("ref")
         .and_then(|value| value.as_str())
-        .filter(|name| github_ref(name))
+        .filter(|name| {
+            github_ref(name)
+                || (source.forge == Forge::Github
+                    && original.get("type").and_then(|v| v.as_str()) == Some("github")
+                    && github_archive_ref(name, &source.rev))
+        })
         .ok_or_else(|| Error::UnsupportedSource(id.into()))
 }
 
@@ -398,14 +421,16 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     };
     // Recognize a pinned shorthand without resolving a registry entry.
     if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
-        let name = match original.get("id").and_then(|v| v.as_str()) {
-            Some("flake-utils") if source.owner == "numtide" => "flake-utils",
-            Some("nixpkgs") if source.owner == "NixOS" => "nixpkgs",
-            _ => return Err(Error::UnsupportedSource(id.into())),
-        };
-        if source.forge != Forge::Github || source.repo != name || source.dir.is_some() {
+        let name = original.get("id").and_then(|v| v.as_str());
+        if source.forge != Forge::Github || source.dir.is_some() {
             return Err(Error::UnsupportedSource(id.into()));
         }
+        let name = match (name, source.owner.as_str(), source.repo.as_str()) {
+            (Some("flake-utils"), "numtide", "flake-utils") => "flake-utils",
+            (Some("nixpkgs"), "NixOS", "nixpkgs") => "nixpkgs",
+            (Some("systems"), "nix-systems", "default") => "systems",
+            _ => return Err(Error::UnsupportedSource(id.into())),
+        };
         // Only type and id are present in a bare indirect reference.
         if original.len() == 2 {
             if source.rev.bytes().all(|b| b == b'0') {

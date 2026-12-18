@@ -579,3 +579,74 @@ fn replay_uses_the_same_link_budget_as_tarball_downloads() {
         assert_eq!(inputs.nar("lib").unwrap(), nar);
     }
 }
+
+#[test]
+fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
+    use mise_pkg_store::source::{nar_from_files, nar_hash};
+    let child: &[u8] = br#"{ outputs = {self}: { name = "verified-" + self.shortRev; }; }"#;
+    let hash = nar_hash(&nar_from_files([("flake.nix", child, false)]).unwrap());
+    let archive = flake_tarball(child);
+    for reference in [
+        Some("pull/41/merge"),
+        Some("pull/41/head"),
+        Some(&REV[..39]),
+        None,
+    ] {
+        let mut node = github(&hash, json!({}));
+        let (declaration, url) = if let Some(name) = reference {
+            node["original"]["ref"] = json!(name);
+            (
+                format!(r#"inputs.systems.url = "github:demo/lib/{name}";"#),
+                URL.to_owned(),
+            )
+        } else {
+            node["original"] = json!({"type":"indirect","id":"systems"});
+            node["locked"]["owner"] = json!("nix-systems");
+            node["locked"]["repo"] = json!("default");
+            (
+                String::new(),
+                format!("https://github.com/nix-systems/default/archive/{REV}.tar.gz"),
+            )
+        };
+        let lock = json!({"version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {"systems": "child"}},
+            "child": node,
+        }})
+        .to_string();
+        let changed = flake_tarball(FLAKE);
+        assert!(FetchedSources::fetch(&lock, digest(&lock), |_| Ok(changed.as_slice())).is_err());
+        let mut requests = 0;
+        let fetched = FetchedSources::fetch(&lock, digest(&lock), |request| {
+            assert_eq!(request, url);
+            requests += 1;
+            Ok(archive.as_slice())
+        })
+        .unwrap();
+        assert_eq!(requests, 1);
+        let flake = format!(
+            r#"{{
+           {declaration}
+           outputs = {{ self, systems }}: {{
+               packages.x86_64-linux.default = derivation {{
+                   name = systems.name;
+                   system = "x86_64-linux";
+                   builder = "/bin/sh";
+               }};
+           }};
+        }}"#
+        );
+        let root = nar_from_files([
+            ("flake.lock", lock.as_bytes(), false),
+            ("flake.nix", flake.as_bytes(), false),
+        ])
+        .unwrap();
+        let closure = fetched
+            .closure(&root, &nar_hash(&root), "x86_64-linux", "default")
+            .unwrap();
+        // Stock Nix 2.36.0 for the derivation using the shortRev from the locked revision.
+        assert_eq!(
+            closure.drv_path,
+            "/nix/store/hw0l0kdpqp7nrivh9qnmj4wncbhj8421-verified-0123456.drv"
+        );
+    }
+}
