@@ -118,26 +118,57 @@ impl<'a> LargeSource<'a> {
         name: &str,
         mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
     ) -> io::Result<(String, Vec<u8>)> {
-        let (resolved, entry) = self.resolve(path)?;
         let mut out = Limited {
             bytes: Vec::new(),
             max: self.nar_size(),
         };
-        nar::write_string(&mut out, nar::MAGIC)?;
-        if matches!(entry, Entry::Directory) {
-            self.write_filtered_dir(resolved.as_bytes(), &mut out, &mut include)?;
-        } else {
-            out.write_all(self.indexed(&resolved)?.node)?;
-        }
+        self.write_filtered(path, &mut out, &mut include)?;
         let path = crate::identity::nar(name, Sha256::digest(&out.bytes).into(), &[])
             .map_err(|_| invalid("invalid copied source name"))?;
         Ok((path, out.bytes))
     }
 
+    /// Like [Self::filtered_path], but hash the canonical NAR as it is
+    /// written instead of keeping it. Return the store path, the NAR's
+    /// SHA-256 and its size. Calling [Self::filtered_path] later with an
+    /// `include` that repeats each decision reproduces exactly these bytes.
+    pub fn filtered_digest(
+        &self,
+        path: &str,
+        name: &str,
+        mut include: impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+    ) -> io::Result<(String, [u8; 32], usize)> {
+        let mut out = Digesting {
+            hash: Sha256::new(),
+            len: 0,
+            max: self.nar_size(),
+        };
+        self.write_filtered(path, &mut out, &mut include)?;
+        let digest = out.hash.finalize().into();
+        let path = crate::identity::nar(name, digest, &[])
+            .map_err(|_| invalid("invalid copied source name"))?;
+        Ok((path, digest, out.len))
+    }
+
+    fn write_filtered(
+        &self,
+        path: &str,
+        out: &mut impl Write,
+        include: &mut impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let (resolved, entry) = self.resolve(path)?;
+        nar::write_string(out, nar::MAGIC)?;
+        if matches!(entry, Entry::Directory) {
+            self.write_filtered_dir(resolved.as_bytes(), out, include)
+        } else {
+            out.write_all(self.indexed(&resolved)?.node)
+        }
+    }
+
     fn write_filtered_dir(
         &self,
         dir: &[u8],
-        out: &mut Limited,
+        out: &mut impl Write,
         include: &mut impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
     ) -> io::Result<()> {
         for token in [b"(".as_slice(), b"type", b"directory"] {
@@ -386,4 +417,26 @@ fn resolve_path<'a>(
     }
     charge(current.len())?;
     Ok(current)
+}
+
+// Hash a NAR as it is written, under the same size limit as [Limited].
+struct Digesting {
+    hash: Sha256,
+    len: usize,
+    max: usize,
+}
+
+impl Write for Digesting {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.len + buf.len() > self.max {
+            return Err(invalid("source NAR exceeds size limit"));
+        }
+        self.hash.update(buf);
+        self.len += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
