@@ -23,7 +23,7 @@ use crate::bundle::{Bundle, TreeId};
 use crate::eval::closure::{self, LockedNode, Meta};
 use crate::locked_inputs::{self, FlakeInput, Prepared};
 use crate::{Error, Result};
-use mise_pkg_store::source::{Entry, LargeSource, VerifiedSource};
+use mise_pkg_store::source::{Contents, Entry, LargeSource, VerifiedSource};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Files = BTreeMap<String, String>;
@@ -736,14 +736,17 @@ struct Budget {
 impl Budget {
     fn charge_text<'a>(
         &mut self,
-        contents: &'a [u8],
+        contents: Contents<'a>,
     ) -> std::result::Result<&'a str, &'static str> {
         if self.files == 0 || contents.len() > self.bytes {
             return Err("combined source trees exceed evaluator limits");
         }
         self.files -= 1;
         self.bytes -= contents.len();
-        std::str::from_utf8(contents).map_err(|_| "non-UTF-8 flake source")
+        let bytes = contents
+            .bytes()
+            .map_err(|_| "unreadable verified flake source")?;
+        std::str::from_utf8(bytes).map_err(|_| "non-UTF-8 flake source")
     }
 
     fn collect(

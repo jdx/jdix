@@ -2,6 +2,7 @@ use crate::BuildError;
 use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use mise_pkg_store::source::{LargeSource, PinnedArchive, TarballLimits, nar_from_tarball};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
@@ -248,9 +249,13 @@ impl FetchedSources {
                 entries: entries / copies,
             };
             // A group present at the start that has since gone is downloaded.
-            let cached = if absent { None } else { cache.open(nar_hash)? };
-            let (archive, count) = if let Some(reader) = cached {
-                cache::verify(reader, nar_hash, limits, shared[0], file)?
+            let cached = if absent {
+                None
+            } else {
+                cache::open(cache, nar_hash, file)?
+            };
+            let (archive, count) = if let Some(cached) = cached {
+                cache::verify(cached, nar_hash, limits, shared[0], file)?
             } else {
                 let input = match &pin.location {
                     Location::Git {
@@ -281,11 +286,11 @@ impl FetchedSources {
                         download(&mut send, &url, nar_hash, limits, shared[0], file)?
                     }
                 };
-                cache.store(nar_hash, input.0.nar())?;
+                cache.store(nar_hash, &input.0.nar()?)?;
                 downloads += 1;
-                input
+                reopen(cache, nar_hash, limits, file).unwrap_or(input)
             };
-            nar_bytes -= archive.nar().len() * copies;
+            nar_bytes -= archive.nar_size() * copies;
             entries -= count * copies;
             for label in shared {
                 labels.insert(label.to_owned(), nars.len());
@@ -306,13 +311,19 @@ impl FetchedSources {
         &self.lock
     }
 
-    /// One borrowed NAR per non-root node label, as expected by
-    /// [super::FlakeSources::verify]. Shared pins borrow the same bytes.
-    pub fn archives(&self) -> BTreeMap<String, &[u8]> {
+    /// One NAR per non-root node label, as expected by
+    /// [super::FlakeSources::verify]. Shared pins share resident bytes. An
+    /// input read from [SourceCache::open_file] is read and checked again.
+    pub fn archives(&self) -> Result<BTreeMap<String, Cow<'_, [u8]>>, BuildError> {
         self.labels
             .iter()
-            .map(|(label, index)| (label.clone(), self.nars[*index].nar()))
+            .map(|(label, index)| Ok((label.clone(), self.nars[*index].nar()?)))
             .collect()
+    }
+
+    /// Every non-root node label with a fetched archive, in order.
+    pub fn labels(&self) -> impl Iterator<Item = &str> {
+        self.labels.keys().map(String::as_str)
     }
 
     /// Index a complete, verified input archive for direct evaluation
@@ -329,15 +340,37 @@ impl FetchedSources {
             .map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))
     }
 
-    /// The verified NAR of one node label.
-    pub fn nar(&self, label: &str) -> Option<&[u8]> {
-        self.labels.get(label).map(|index| self.nars[*index].nar())
+    /// The verified NAR of one node label. See [Self::archives].
+    pub fn nar(&self, label: &str) -> Result<Option<Cow<'_, [u8]>>, BuildError> {
+        self.labels
+            .get(label)
+            .map(|index| self.nars[*index].nar().map_err(BuildError::Io))
+            .transpose()
     }
 
     /// Number of distinct downloads, excluding cache hits.
     pub fn downloads(&self) -> usize {
         self.downloads
     }
+}
+
+// Read a just-stored download back from a reopenable cache so it need not
+// stay in memory. Keep the verified download if the entry cannot be read
+// back or does not verify.
+fn reopen(
+    cache: &dyn SourceCache,
+    nar_hash: &str,
+    limits: TarballLimits,
+    file: bool,
+) -> Option<(PinnedArchive, usize)> {
+    if file {
+        return None;
+    }
+    let cached = cache::open(cache, nar_hash, file).ok()??;
+    if !matches!(cached, cache::Cached::Reader(_)) {
+        return cache::verify(cached, nar_hash, limits, "", file).ok();
+    }
+    None
 }
 
 fn download<R: Read>(

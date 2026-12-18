@@ -359,6 +359,9 @@ impl<'a> Archives<'a> {
                 let index = match entry {
                     Entry::Directory => None,
                     Entry::Regular { contents, .. } => {
+                        let contents = contents
+                            .bytes()
+                            .map_err(|err| Error::SourceRead(err.to_string()))?;
                         Some(self.admit(tree, name, contents, import, index_catalog)?)
                     }
                     Entry::Symlink { .. } => return Err(Error::InvalidSourcePath),

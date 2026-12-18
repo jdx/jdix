@@ -33,7 +33,7 @@ impl Default for TarballLimits {
 }
 
 /// A canonical NAR that matched its pinned `narHash`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct TarballNar {
     /// The complete, authenticated archive and its node count.
     pub archive: super::PinnedArchive,

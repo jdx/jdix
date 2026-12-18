@@ -43,6 +43,15 @@ impl SourceCache for DirCache {
         fs::write(&tmp, nar)?;
         fs::rename(tmp, path)
     }
+
+    // Entries are replaced only by rename, never written in place.
+    fn open_file(&self, nar_hash: &str) -> io::Result<Option<fs::File>> {
+        match fs::File::open(self.path(nar_hash)) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -219,7 +228,7 @@ fn fetch(args: &[String]) -> Value {
             "status": "ok",
             "root_nar_hash": root.nar_hash(),
             "downloads": inputs.downloads(),
-            "inputs": inputs.archives().keys().collect::<Vec<_>>(),
+            "inputs": inputs.labels().collect::<Vec<_>>(),
         }),
         Err(err) => error_json("fetch", &err),
     }

@@ -158,14 +158,14 @@ impl Contents {
                             | OFlags::EXCL
                             | OFlags::CLOEXEC
                             | OFlags::NOFOLLOW,
-                        if *executable {
+                        if executable {
                             Mode::RWXU
                         } else {
                             Mode::RUSR | Mode::WUSR
                         },
                     )?;
                     self.entries.push((path.to_owned(), AtFlags::empty()));
-                    File::from(fd).write_all(contents)?;
+                    File::from(fd).write_all(contents.bytes()?)?;
                     continue;
                 }
                 Entry::Symlink { target } => {

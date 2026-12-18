@@ -1,5 +1,6 @@
 use crate::BuildError;
 use mise_pkg_store::source::{PinnedArchive, ReadNarError, TarballLimits};
+use std::fs::File;
 use std::io::{self, Read};
 
 /// Optional storage for immutable, uncompressed flake input NARs. Keys are
@@ -12,6 +13,19 @@ pub trait SourceCache {
 
     /// Publish a verified input atomically, tolerating concurrent writers.
     fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()>;
+
+    /// Optionally open an entry as a file that supports positional reads,
+    /// so a large directory input need not stay in memory. On Linux and
+    /// macOS the file is read once to authenticate and index it, then read
+    /// on demand, and every block read is checked against a digest taken
+    /// during that pass. Keep the entry unchanged while its sources are in
+    /// use: a changed entry fails evaluation instead of returning other
+    /// bytes. Return None for a miss. The default, None, reads every entry
+    /// into memory through [Self::open].
+    fn open_file(&self, nar_hash: &str) -> io::Result<Option<File>> {
+        let _ = nar_hash;
+        Ok(None)
+    }
 }
 
 pub(super) struct Disabled;
@@ -26,17 +40,40 @@ impl SourceCache for Disabled {
     }
 }
 
+/// A cache entry to verify: a reopenable file or a stream read into memory.
+pub(super) enum Cached<'a> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    File(File),
+    Reader(Box<dyn Read + 'a>),
+}
+
+/// Prefer a file for a directory input. A regular-file input is small and
+/// always read into memory.
+pub(super) fn open<'a>(
+    cache: &'a dyn SourceCache,
+    hash: &str,
+    file: bool,
+) -> io::Result<Option<Cached<'a>>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !file && let Some(entry) = cache.open_file(hash)? {
+        return Ok(Some(Cached::File(entry)));
+    }
+    let _ = file;
+    Ok(cache.open(hash)?.map(Cached::Reader))
+}
+
 pub(super) fn verify(
-    reader: impl Read,
+    cached: Cached<'_>,
     hash: &str,
     limits: TarballLimits,
     label: &str,
     file: bool,
 ) -> Result<(PinnedArchive, usize), BuildError> {
-    let archive = if file {
-        limits.read_file_nar(reader, hash)
-    } else {
-        limits.read_nar(reader, hash)
+    let archive = match cached {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Cached::File(entry) => limits.read_nar_file(entry, hash),
+        Cached::Reader(reader) if file => limits.read_file_nar(reader, hash),
+        Cached::Reader(reader) => limits.read_nar(reader, hash),
     }
     .map_err(|err| source_error(label, err))?;
     let count = archive.entries();

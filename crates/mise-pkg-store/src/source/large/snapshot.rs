@@ -92,8 +92,8 @@ mod tests {
         let source = archive.index().unwrap();
         assert_eq!(
             source.resolve("").unwrap().1,
-            &Entry::Regular {
-                contents: bytes,
+            Entry::Regular {
+                contents: bytes.as_slice().into(),
                 executable: true
             }
         );

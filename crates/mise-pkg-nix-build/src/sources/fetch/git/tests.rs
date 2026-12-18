@@ -494,7 +494,7 @@ fn fetches_a_shallow_git_input() {
     let lock = lock(shallow(&fixture));
     let server = Server::new(fixture.repo);
     let fetched = fetch(&server, &lock).unwrap();
-    assert_eq!(fetched.nar("src").unwrap(), expected_nar());
+    assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
     assert_eq!(fetched.downloads(), 1);
     assert_eq!(
         *server.log.borrow(),
@@ -523,7 +523,7 @@ fn checks_rev_count_against_history() {
     let mut server = Server::new(fixture.repo);
     server.deltas = true;
     let fetched = fetch(&server, &lock(locked.clone())).unwrap();
-    assert_eq!(fetched.nar("src").unwrap(), expected_nar());
+    assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
     assert_eq!(fetched.git_source_info("src").unwrap().rev_count, Some(4));
     assert_eq!(
         server.log.borrow()[2],
@@ -543,7 +543,7 @@ fn checks_rev_count_against_history() {
     server.mode = Mode::Plain;
     server.log.borrow_mut().clear();
     let fetched = fetch(&server, &lock(locked.clone())).unwrap();
-    assert_eq!(fetched.nar("src").unwrap(), expected_nar());
+    assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
     assert_eq!(
         *server.log.borrow(),
         [
@@ -575,7 +575,7 @@ fn keeps_the_whole_tree_for_dir() {
     let server = Server::new(fixture.repo);
     let fetched = fetch(&server, &lock).unwrap();
     // narHash covers the entire repository, as in Nix.
-    assert_eq!(fetched.nar("src").unwrap(), expected_nar());
+    assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
 }
 
 #[test]

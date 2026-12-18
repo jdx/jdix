@@ -179,27 +179,28 @@ fn fetches_github_archive_once_per_pin() {
     .unwrap();
     assert_eq!(requests.into_inner(), [URL]);
     assert_eq!(fetched.downloads(), 1);
-    let archives = fetched.archives();
+    let archives = fetched.archives().unwrap();
     assert_eq!(
         archives.keys().collect::<Vec<_>>(),
         ["lib", "lib_2", "other"]
     );
     assert!(archives.values().all(|nar| *nar == expected_nar()));
 
-    let tree = VerifiedSource::verify(fetched.nar("lib").unwrap(), &nar_hash).unwrap();
+    let lib = fetched.nar("lib").unwrap().unwrap();
+    let tree = VerifiedSource::verify(&lib, &nar_hash).unwrap();
     let entries: BTreeMap<_, _> = tree.entries().collect();
     assert_eq!(
         entries[b"bin/run".as_slice()],
-        &Entry::Regular {
-            contents: RUN,
+        Entry::Regular {
+            contents: RUN.into(),
             executable: true
         }
     );
     assert!(
-        matches!(entries[b"run".as_slice()], Entry::Symlink { target } if &**target == b"bin/run")
+        matches!(entries[b"run".as_slice()], Entry::Symlink { target } if target == b"bin/run")
     );
 
-    let sources = FlakeSources::verify(&lock, digest(&lock), &archives).unwrap();
+    let sources = FlakeSources::verify(&lock, digest(&lock), &borrowed(&archives)).unwrap();
     assert_eq!(
         sources.source("lib_2").unwrap().flake_nix(),
         Some(std::str::from_utf8(FLAKE).unwrap())
@@ -252,7 +253,7 @@ fn fetches_tarball_and_forge_urls() {
             ),
         ]
     );
-    assert_eq!(fetched.archives().len(), 3);
+    assert_eq!(fetched.archives().unwrap().len(), 3);
 }
 
 #[test]
@@ -480,7 +481,7 @@ fn verified_nars_replay_offline_across_projects_by_hash() {
     };
     let cached = offline().unwrap();
     assert_eq!(cached.downloads(), 0);
-    assert_eq!(cached.archives(), fetched.archives());
+    assert_eq!(cached.archives().unwrap(), fetched.archives().unwrap());
     for inputs in [&fetched, &cached] {
         for label in ["lib", "lib_2", "other"] {
             let source = inputs.source(label).unwrap();
@@ -490,6 +491,7 @@ fn verified_nars_replay_offline_across_projects_by_hash() {
             assert!(
                 inputs
                     .nar(label)
+                    .unwrap()
                     .unwrap()
                     .as_ptr_range()
                     .contains(&file.as_ptr())
@@ -551,7 +553,7 @@ fn cached_inputs_obey_both_remaining_budgets() {
     let hash = sri(&nar);
     let check = |nar_bytes, entries| {
         super::cache::verify(
-            nar.as_slice(),
+            super::cache::Cached::Reader(Box::new(nar.as_slice())),
             &hash,
             super::TarballLimits { nar_bytes, entries },
             "lib",
@@ -608,7 +610,7 @@ fn replay_uses_the_same_link_budget_as_tarball_downloads() {
         // charges every link, including ones outside the selected dir.
         let err = inputs.nars[0].index().err().unwrap();
         assert!(err.to_string().contains("link targets exceed limit"));
-        assert_eq!(inputs.nar("lib").unwrap(), nar);
+        assert_eq!(inputs.nar("lib").unwrap().unwrap(), nar);
     }
 }
 
@@ -690,3 +692,81 @@ fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
 
 mod files;
 mod pinned;
+
+// FlakeSources::verify borrows each archive.
+pub(super) fn borrowed<'a>(
+    archives: &'a BTreeMap<String, std::borrow::Cow<'_, [u8]>>,
+) -> BTreeMap<String, &'a [u8]> {
+    archives
+        .iter()
+        .map(|(label, nar)| (label.clone(), nar.as_ref()))
+        .collect()
+}
+
+// Entries as files, reopened for on-demand reads.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct FileCache(tempfile::TempDir);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl FileCache {
+    fn path(&self, hash: &str) -> std::path::PathBuf {
+        self.0.path().join(hex::encode(Sha256::digest(hash)))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl super::SourceCache for FileCache {
+    // Consulted only after open_file misses.
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        assert!(!self.path(hash).exists(), "unexpected in-memory read");
+        Ok(None)
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        std::fs::write(self.path(hash), nar)
+    }
+
+    fn open_file(&self, hash: &str) -> io::Result<Option<std::fs::File>> {
+        match std::fs::File::open(self.path(hash)) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn reopenable_caches_keep_directory_inputs_out_of_memory() {
+    let cache = FileCache(tempfile::tempdir().unwrap());
+    let nar = expected_nar();
+    let hash = sri(&nar);
+    let lock = lock(&hash);
+    let downloaded = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |url| {
+        assert_eq!(url, URL);
+        Ok(io::Cursor::new(github_tarball(FLAKE)))
+    })
+    .unwrap();
+    let cached = FetchedSources::fetch_cached::<&[u8]>(&lock, digest(&lock), &cache, |_| {
+        panic!("unexpected network")
+    })
+    .unwrap();
+    assert_eq!((downloaded.downloads(), cached.downloads()), (1, 0));
+    for inputs in [&downloaded, &cached] {
+        assert!(inputs.nars.iter().all(|archive| !archive.is_resident()));
+        assert_eq!(inputs.nar("lib").unwrap().unwrap(), nar);
+        let source = inputs.source("lib").unwrap();
+        assert_eq!(source.nar_hash(), hash);
+        assert_eq!(source.file("flake.nix").unwrap(), FLAKE);
+    }
+    // Rewriting the entry after verification fails reads of bodies not
+    // yet loaded instead of returning other bytes.
+    let source = cached.source("other").unwrap();
+    let mut tampered = nar.clone();
+    let at = tampered.windows(RUN.len()).position(|w| w == RUN).unwrap();
+    tampered[at] ^= 1;
+    std::fs::write(cache.path(&hash), &tampered).unwrap();
+    let err = source.file("bin/run").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(cached.archives().is_err());
+}
