@@ -68,6 +68,10 @@ def build_evidence(capture, job, evaluation):
     return build, dict(job_url=url, build_url=target, build_sha256=digest(raw))
 
 
+class FailedBuild(ValueError):
+    """A terminal Hydra failure. Keep the same reason in offline reports."""
+
+
 def resolve(hint, system, build, source, members):
     attr, output = hint["attr"], hint["output"]
     require(
@@ -80,9 +84,11 @@ def resolve(hint, system, build, source, members):
     require(build["id"] in members and source["evaluation"] in build["jobsetevals"], "different_evaluation")
     require(
         type(build["finished"]) is int and build["finished"] == 1
-        and type(build["buildstatus"]) is int and build["buildstatus"] == 0,
+        and type(build["buildstatus"]) is int and build["buildstatus"] >= 0,
         "unsuccessful_build",
     )
+    if build["buildstatus"] != 0:
+        raise FailedBuild("unsuccessful_build")
     require(build["nixname"] == hint["name"], "wrong_build_name")
     outputs = build["buildoutputs"]
     require(output in outputs and (output == "bin" or "bin" not in outputs), "wrong_build_output")

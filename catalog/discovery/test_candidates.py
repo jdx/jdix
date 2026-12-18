@@ -464,6 +464,112 @@ class Replay(unittest.TestCase):
             scan("next")
         channel.assert_called_once_with()
 
+    def test_optional_registry_failure_freezes_order_but_invalid_checkpoint_stops(self):
+        root = self.root / "ordinary"
+        root.mkdir()
+        workspace = root / "workspace"
+        upstream = self.upstream()
+        warnings = io.StringIO()
+        with (
+            patch.object(daily_scan, "reviewed_baseline", return_value=(self.approved, self.approved_hash)),
+            patch.object(daily_scan.release_locations, "current_release", return_value=self.release),
+            patch.object(daily_scan.release_locations, "revision_at", return_value=self.revision),
+            patch.object(collect.Transport, "get", side_effect=lambda url, limit: upstream[url]),
+            patch("catalog.discovery.registry_hints.fetch", side_effect=TimeoutError("remote data")) as fetch,
+            patch.object(daily_scan, "collect", return_value={}) as collect_page,
+            patch.object(scheduled, "PAGES", 1),
+            contextlib.redirect_stderr(warnings),
+        ):
+            with patch.object(daily_scan, "release_inputs", side_effect=ValueError("bad release")):
+                with self.assertRaisesRegex(ValueError, "bad release"):
+                    scheduled.scan(root, None, prioritize=True)
+            fetch.assert_not_called()
+            # As on a hosted preparation failure, discard the unpublished workspace.
+            shutil.rmtree(workspace)
+            scheduled.scan(root, None, prioritize=True)
+            self.assertIn("using ordinary order for this sweep", warnings.getvalue())
+            self.assertNotIn("remote data", warnings.getvalue())
+            order, = (workspace / self.release).glob("order-*.json")
+            raw = order.read_bytes()
+            self.assertEqual(json.loads(raw)["anchors"], {})
+            order.write_bytes(raw + b" ")
+            with self.assertRaisesRegex(ValueError, "pinned discovery order changed"):
+                scheduled.scan(root, None, prioritize=True)
+            collect_page.assert_not_called()
+            order.write_bytes(raw)
+            fetch.side_effect = AssertionError("resume fetched hints again")
+            scheduled.scan(root, None, prioritize=True)
+            collect_page.assert_called_once()
+            fetch.assert_called_once_with()
+            self.assertEqual(order.read_bytes(), raw)
+
+    def test_scheduled_finished_failure_retries_and_replays_signed_job(self):
+        self.check_scheduled_retry(initial=dict(buildstatus=1), recover=True)
+
+    def test_scheduled_finished_failure_stops_after_second_attempt(self):
+        self.check_scheduled_retry(initial=dict(buildstatus=1), recover=False)
+
+    def test_scheduled_unfinished_build_keeps_backoff(self):
+        self.check_scheduled_retry(initial=dict(finished=0), recover=True, delayed=True)
+
+    def test_noninteger_failure_keeps_delayed_retry(self):
+        self.check_scheduled_retry(initial=dict(buildstatus=True), recover=True, delayed=True)
+
+    def test_scheduled_last_page_retains_exact_retry(self):
+        self.check_scheduled_retry(initial=dict(buildstatus=1), recover=True, last_page=True)
+
+    def check_scheduled_retry(self, initial, recover, delayed=False, last_page=False):
+        self.narinfo(self.new, [])
+        upstream = self.upstream()
+        build = "https://hydra.nixos.org/build/92"
+        job = "new." + self.system
+        attempts = []
+
+        def request(url, limit):
+            if url == build:
+                attempts.append(url)
+                if not recover or len(attempts) == 1:
+                    return encode(dict(json.loads(upstream[url]), **initial))
+            if url.endswith(".aarch64-darwin"):
+                raise collect.Missing("http_404")
+            return upstream[url]
+
+        root = self.root / "scheduled"
+        root.mkdir()
+        checkpoint = root / "checkpoint.json"
+        with (
+            patch("catalog.discovery.registry_hints.fetch", return_value={}) as fetch,
+            patch.object(daily_scan, "reviewed_baseline", return_value=(self.approved, self.approved_hash)),
+            patch.object(daily_scan.release_locations, "current_release", return_value=self.release) as channel,
+            patch.object(daily_scan.release_locations, "revision_at", return_value=self.revision),
+            patch.object(collect.Transport, "get", side_effect=request),
+        ):
+            scheduled.scan(root, None, native=True, prioritize=True)
+            prepared = json.loads(checkpoint.read_bytes())
+            self.assertTrue(prepared["result"]["prepared"])
+            workspace = root / "workspace"
+            pin = json.loads(next(workspace.glob("current-*.json")).read_bytes())
+            name = f"workspace/{self.release}/order-{pin['order_sha256']}.json"
+            self.assertEqual(prepared["files"][name], pin["order_sha256"])
+            with patch.object(scheduled, "PAGES", 1 if last_page else 3):
+                scheduled.scan(root, None, native=True, prioritize=True)
+            if delayed or last_page:
+                saved = json.loads(checkpoint.read_bytes())
+                self.assertEqual(saved["result"]["retry_jobs"], [job])
+                self.assertEqual(saved["signed_jobs"], [])
+                self.assertEqual(len(attempts), 1)
+                shutil.rmtree(root / "report")
+                scheduled.scan(root, None, native=True, prioritize=True)
+            self.assertEqual(len(attempts), 2)
+            channel.assert_called_once_with()
+            fetch.assert_called_once_with()
+        final = json.loads(checkpoint.read_bytes())
+        self.assertEqual(final["files"], scheduled.inventory(root))
+        self.assertTrue(final["result"]["complete"])
+        self.assertEqual(final["result"]["pending_jobs"], [])
+        self.assertEqual(final["signed_jobs"], [job] if recover else [])
+        self.assertEqual(final["result"]["attempted"], {job: "signed_closure" if recover else "finished_build_failure"})
+
     def test_scheduled_baseline_changes_keep_order_but_rebuild_proof(self):
         workspace = self.root / "worker"
         release = workspace / self.release
@@ -476,6 +582,8 @@ class Replay(unittest.TestCase):
         self.stack.enter_context(patch.object(daily_scan.release_locations, "revision_at", return_value=self.revision))
         collect_page = self.stack.enter_context(patch.object(daily_scan, "collect"))
 
+        self.stack.enter_context(patch("catalog.discovery.registry_hints.fetch", side_effect=AssertionError))
+
         def scan(name):
             # Distinct verified bytes with the same eligible jobs.
             path = self.root / f"{name}.json"
@@ -483,7 +591,8 @@ class Replay(unittest.TestCase):
             path.write_bytes(data)
             baseline.return_value = path, digest(data)
             result = daily_scan.run("current", workspace, self.root / name, None, shard=None,
-                                    jobs=1, narinfos=0, checks=[], receipts={}, defer_new=True, follow_pin=True)
+                                    jobs=1, narinfos=0, checks=[], receipts={}, defer_new=True, follow_pin=True,
+                                    prioritize=name != "a")
             self.assertEqual(result["approval_sha256"], digest(data))
             if not result.get("prepared"):
                 manifest = (self.root / name / "candidates/manifest.json").read_bytes()
