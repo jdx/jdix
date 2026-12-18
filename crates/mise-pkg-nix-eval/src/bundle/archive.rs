@@ -4,7 +4,7 @@ use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::{Error, Result, parse};
 use mise_pkg_store::source::{Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, btree_map};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::io::ErrorKind;
 use std::rc::Rc;
 
@@ -17,6 +17,7 @@ pub(super) struct Archives<'a> {
     // Plain path lookup must never reveal extra fetchTree inputs or their copies.
     visible_sources: usize,
     imports: BTreeMap<(&'a str, &'a str), TreeId>,
+    read_outputs: RefCell<BTreeSet<String>>,
     copy_index: Cell<usize>,
     slots: Vec<OnceCell<(Rc<str>, Source<'a>)>>,
     // Symlinks to one canonical path share a slot. A copied root has
@@ -109,7 +110,28 @@ impl<'a> Bundle<'a> {
             .ok_or(Error::InvalidPackage(
                 "incorrect import from derivation path",
             ))?;
+        let mut read = archives.read_outputs.borrow_mut();
+        if !read.contains(root) {
+            read.insert(root.clone());
+        }
         Ok(Some((tree, rest)))
+    }
+
+    /// A logical path alone cannot pin an input-addressed realization.
+    /// Until build planning checks the evaluated NAR digest on every path,
+    /// keep generated imports separate from inputs to the returned graph.
+    pub(crate) fn check_output_overlap<'p>(
+        &self,
+        paths: impl Iterator<Item = &'p String>,
+    ) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let read = archives.read_outputs.borrow();
+        if !read.is_empty() && paths.into_iter().any(|path| read.contains(path)) {
+            return Err(Error::Unsupported(
+                "a generated import is also required by the build graph",
+            ));
+        }
+        Ok(())
     }
 
     /// Find the archive whose logical store path is `text` or a parent of
@@ -215,6 +237,7 @@ impl<'a> Bundle<'a> {
                     trees,
                     visible_sources: sources.len(),
                     imports,
+                    read_outputs: RefCell::default(),
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),

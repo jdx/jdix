@@ -250,3 +250,38 @@ fn a_second_demand_uses_a_distinct_graph_and_archive() {
         step(r#"mk "answer""#).unwrap()
     );
 }
+
+#[test]
+fn a_build_cannot_choose_another_realization_of_an_import() {
+    let EvaluationStep::NeedsOutput { producer, .. } = step("import generated.dev").unwrap() else {
+        panic!()
+    };
+    let nar = archive(&[("default.nix", "\"answer\"")]);
+    let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
+    let imports =
+        &[
+            ImportedOutput::from_trusted_output(&producer, &producer.outputs()["dev"], &source)
+                .unwrap(),
+        ];
+    // Even if the output is available, lazy branches never ask to read it.
+    assert_eq!(
+        with_imports("let unused = import generated.dev; in generated", imports).unwrap(),
+        step("generated").unwrap()
+    );
+    let consumer = r#"derivation {
+        name = import generated.dev;
+        src = generated.dev;
+        system = "x86_64-linux";
+        builder = "/never-run";
+    }"#;
+    for expr in [consumer.to_string(), format!("mk (import ({consumer}))")] {
+        let error = with_imports(&expr, imports).unwrap_err();
+        assert!(
+            matches!(
+                error.root(),
+                Error::Unsupported("a generated import is also required by the build graph")
+            ),
+            "{error}"
+        );
+    }
+}

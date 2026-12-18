@@ -338,6 +338,8 @@ pub fn resolve_installable_at_with_git(
 /// locked nodes, additional trees and imported outputs together may number
 /// at most 512. Supplying an [ImportedOutput] explicitly authorizes the
 /// evaluator to read that output for an exact derivation reference.
+/// If the returned graph also needs an output read during evaluation,
+/// evaluation fails before a builder can select different bytes for it.
 pub fn resolve_installable_at_with_sources(
     lock: &str,
     root: &LargeSource<'_>,
@@ -459,6 +461,18 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
             installable,
             &limits,
             PLAN_IMPORTS,
+        )?;
+        let graph = match &result {
+            closure::Selection::Ready(found) => found,
+            closure::Selection::NeedsOutput { producer, .. } => producer,
+        };
+        bundle.check_output_overlap(
+            graph.sources.iter().chain(
+                graph
+                    .derivations
+                    .values()
+                    .flat_map(|(outputs, _)| outputs.values()),
+            ),
         )?;
         Ok((result, ignored))
     })?;

@@ -30,7 +30,9 @@ pub enum EvaluationStep {
 /// caller must authenticate the root, lock and supplied sources as for that
 /// function. Only caller-supplied imported outputs are readable. Pass the
 /// same inputs with the additional authenticated output to retry. Nothing
-/// is built or fetched here. Other errors propagate.
+/// is built or fetched here. As with [super::resolve_installable_at_with_sources],
+/// a graph that needs an output read during evaluation is unsupported.
+/// This applies to intermediate producer graphs as well as the final selection.
 pub fn plan_installable_at(
     lock: &str,
     root: &LargeSource<'_>,
