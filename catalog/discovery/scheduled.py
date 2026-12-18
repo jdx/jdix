@@ -27,18 +27,30 @@ def api(path):
     return decode(subprocess.check_output(["gh", "api", f"repos/{REPO}/actions/{path}"]))
 
 
-def previous(run_id, run_number, *, recover=None):
+def history(workflow_id):
+    # Keep this query unfiltered to avoid the API's search-result cap.
+    page = 1
+    while True:
+        runs = api(f"workflows/{workflow_id}/runs?per_page=100&page={page}")["workflow_runs"]
+        yield from runs
+        if len(runs) < 100:
+            return
+        page += 1
+
+
+def previous(run_id, run_number, *, recover=None, restart=False):
     current = api(f"runs/{run_id}")
     require(current["path"] == WORKFLOW and current["run_number"] == run_number, "wrong discovery workflow")
-    if recover is not None:
-        selected = api(f"runs/{recover}")
-        require(selected["id"] == recover, "unexpected recovery run")
-        runs = [selected]
-    else:
-        runs = api(f"workflows/{current['workflow_id']}/runs?branch=main&per_page=100")["workflow_runs"]
-    for run in runs:
-        if run["id"] == run_id:
+    for run in history(current["workflow_id"]):
+        if run["id"] == run_id or run["head_branch"] != "main":
             continue
+        # Queue admission can differ from dispatch order. Even an explicit
+        # restart or recovery must never supersede a newer successful run.
+        if run["run_number"] < run_number:
+            if restart:
+                return None
+            if recover is not None and run["id"] != recover:
+                continue
         # A rerun changes the run-level conclusion. Only attempt one can upload.
         if run["run_attempt"] > 1:
             original = api(f"runs/{run['id']}/attempts/1")
@@ -63,6 +75,8 @@ def previous(run_id, run_number, *, recover=None):
                     continue
         break
     else:
+        if restart:
+            return None
         raise ValueError("no successful checkpoint; dispatch with recover_run or restart to initialize")
     recovery = f"checkpoint for run {run['id']} is unavailable; dispatch with an older retained recover_run or restart"
     require(items["total_count"] == len(items["artifacts"]) == 1, recovery)
@@ -111,11 +125,12 @@ def restore(root):
     if restart or recover:
         require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "recovery requires manual dispatch")
         require(not (restart and recover), "choose either recover_run or restart")
-        if restart:
-            return
-        require(recover.isascii() and recover.isdecimal() and int(recover) > 0, "expected a positive run ID")
+        if recover:
+            require(recover.isascii() and recover.isdecimal() and int(recover) > 0, "expected a positive run ID")
     item = previous(int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_NUMBER"]),
-                    recover=int(recover) if recover else None)
+                    recover=int(recover) if recover else None, restart=restart)
+    if restart:
+        return
     with TemporaryFile() as archive:
         subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{item['id']}/zip"], stdout=archive, check=True)
         require(archive.tell() == item["size_in_bytes"], "wrong checkpoint length")

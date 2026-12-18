@@ -41,6 +41,25 @@ class Checkpoints(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "restart"):
                 scheduled.previous(22, 2)
 
+    def test_all_modes_refuse_to_commit_behind_a_newer_success(self):
+        newer = dict(self.run, id=33, run_number=3)
+        runs = dict(workflow_runs=[newer, self.run])
+        for mode in ({}, dict(restart=True), dict(recover=11)):
+            with patch.object(scheduled, "api", side_effect=[self.current, runs]):
+                with self.assertRaisesRegex(ValueError, "newer"):
+                    scheduled.previous(22, 2, **mode)
+        newer["conclusion"] = None
+        with patch.object(scheduled, "api", side_effect=[self.current, runs]):
+            self.assertIsNone(scheduled.previous(22, 2, restart=True))
+
+    def test_paginate_past_a_full_page_without_checkpoints(self):
+        failed = [dict(self.run, id=i+100, run_number=i, conclusion="failure") for i in range(101, 1, -1)]
+        for mode in ({}, dict(recover=11)):
+            replies = [dict(self.current, run_number=102), dict(workflow_runs=failed), *self.responses()[1:]]
+            with patch.object(scheduled, "api", side_effect=replies) as api:
+                self.assertEqual(scheduled.previous(300, 102, **mode), self.item)
+                self.assertIn("&page=2", api.call_args_list[2].args[0])
+
     def test_reruns_cannot_hide_a_successful_restart_or_a_skipped_tick(self):
         current = dict(self.current, id=22, run_number=5)
         skipped = dict(self.run, id=12, run_number=2)
@@ -82,11 +101,11 @@ class Checkpoints(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "either"),
         ):
             scheduled.restore(self.root.parent / "ambiguous")
-        with patch.object(scheduled, "api", side_effect=[self.current, self.run, self.responses()[-1]]) as api:
+        with patch.object(scheduled, "api", side_effect=self.responses()):
             self.assertEqual(scheduled.previous(22, 2, recover=11), self.item)
-            self.assertEqual(api.call_args_list[1].args, ("runs/11",))
         for overrides in [dict(head_branch="other"), dict(workflow_id=8), dict(conclusion="failure"), dict(id=9)]:
-            with patch.object(scheduled, "api", side_effect=[self.current, dict(self.run, **overrides)]):
+            runs = dict(workflow_runs=[dict(self.run, **overrides)])
+            with patch.object(scheduled, "api", side_effect=[self.current, runs]):
                 with self.assertRaises(ValueError):
                     scheduled.previous(22, 2, recover=11)
 
