@@ -256,6 +256,12 @@ class Discovery(unittest.TestCase):
         for obj, change in [
             (self.build, {"jobset": "stable"}),
             (self.build, {"buildstatus": 1}),
+            (self.build, {"buildstatus": False}),
+            (self.build, {"finished": True}),
+            (self.build, {"id": 91.0}),
+            (self.evaluation, {"id": 43.0}),
+            (self.evaluation, {"builds": [91.0]}),
+            (self.evaluation, {"builds": [91, False]}),
             (self.build, {"system": "aarch64-darwin"}),
             (self.build, {"jobsetevals": []}),
             (self.evaluation, {"builds": []}),

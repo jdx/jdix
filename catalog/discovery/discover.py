@@ -140,13 +140,13 @@ def latest(row):
     build_id = fetch(HYDRA, f"/job/nixpkgs/unstable/{job}/latest")
     build = fetch(HYDRA, f"/build/{build_id}")
     require(
-        build["id"] == build_id
+        type(build["id"]) is int and build["id"] == build_id
         and build["project"] == "nixpkgs"
         and build["jobset"] == "unstable"
         and build["job"] == job
         and build["system"] == row["system"]
-        and build["finished"] == 1
-        and build["buildstatus"] == 0,
+        and type(build["finished"]) is int and build["finished"] == 1
+        and type(build["buildstatus"]) is int and build["buildstatus"] == 0,
         f"unexpected build for {job}",
     )
     return build
@@ -157,13 +157,17 @@ def snapshot(eid):
     evaluation = fetch(HYDRA, f"/eval/{eid}", 4_000_000)
     src = evaluation["jobsetevalinputs"]["nixpkgs"]
     require(
-        evaluation["id"] == eid
+        type(evaluation["id"]) is int and evaluation["id"] == eid
         and src["type"] == "git"
+        and isinstance(src["uri"], str)
         and src["uri"].lower() == "https://github.com/nixos/nixpkgs.git"
         and re.fullmatch("[0-9a-f]{40}", src["revision"]),
         "unexpected Hydra evaluation",
     )
-    members = set(evaluation["builds"])
+    builds = evaluation["builds"]
+    require(isinstance(builds, list) and all(type(i) is int and i > 0 for i in builds),
+            "invalid evaluation build IDs")
+    members = set(builds)
     print(f"Hydra evaluation {eid}, nixpkgs {src['revision']}", file=sys.stderr)
     return src["revision"], members
 
