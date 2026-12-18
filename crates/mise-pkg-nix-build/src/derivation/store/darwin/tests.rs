@@ -116,7 +116,7 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
 /// `attrs` uses structured attributes and both of its outputs.
 const MULTI_SCRIPT: &str = r#"
 test "${#NIX_STORE}" = 10
-test "$NIX_BUILD_TOP" = "$NIX_STORE/.build-88888888888888888888888888888888"
+test "$NIX_BUILD_TOP" = "$NIX_STORE/$BUILD_NAME"
 test "$TMPDIR" = "$NIX_BUILD_TOP" && test "$PWD" = "$NIX_BUILD_TOP"
 test "$HOME" = /homeless-shelter
 test "$out" = "$NIX_STORE/77777777777777777777777777777777-multi"
@@ -173,6 +173,7 @@ fn document(extra: &str) -> Value {
                     "dev": DEV,
                     "tool": TOOL,
                     "probe": PROBE,
+                    "BUILD_NAME": build_name(),
                     "EXTRA": extra,
                     "passAsFile": "selfPath",
                     "selfPath": format!("{OUT}\n"),
@@ -244,7 +245,7 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
         [
             DEV,
             &format!("{TOOL}/data"),
-            "/nix/store/.build-88888888888888888888888888888888/x",
+            &format!("/nix/store/{}/x", build_name()),
             "plain"
         ]
     );
@@ -320,24 +321,38 @@ fn failed_builders_report_their_status() {
     ));
 }
 
+/// The build directory of [MULTI], named after its first output, `dev`.
+fn build_name() -> String {
+    let digest = Sha256::digest(format!("mise-pkg build directory\0{}", &DEV[11..]));
+    format!(".build-{}", hex::encode(&digest[..16]))
+}
+
 /// Removes whatever a test placed at [MULTI_STORE], even on a panic. Only
-/// [Placed::claim] makes one, when nothing else is there.
-struct Placed(());
+/// [Placed::claim] makes one, after taking a lock file no other test run
+/// holds and finding nothing at the path.
+struct Placed(PathBuf);
 
 impl Placed {
     fn claim() -> Self {
-        let path = Path::new(MULTI_STORE);
+        let lock = PathBuf::from(format!("{MULTI_STORE}.lock"));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .unwrap_or_else(|e| panic!("{} is held by another test run: {e}", lock.display()));
+        let placed = Placed(lock);
         assert!(
-            path.symlink_metadata().is_err(),
+            Path::new(MULTI_STORE).symlink_metadata().is_err(),
             "{MULTI_STORE} exists; remove it to run this test"
         );
-        Placed(())
+        placed
     }
 }
 
 impl Drop for Placed {
     fn drop(&mut self) {
         let _ = crate::derivation::store::remove_tree(Path::new(MULTI_STORE));
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -365,7 +380,7 @@ fn mark(store: &Path) {
 }
 
 #[test]
-fn stale_store_directories_are_emptied_and_others_left_alone() {
+fn leftover_and_foreign_store_directories_fail_untouched() {
     let _serial = serial();
     let _placed = Placed::claim();
     let json = multi(None);
@@ -377,12 +392,20 @@ fn stale_store_directories_are_emptied_and_others_left_alone() {
         );
     };
 
-    // A stopped build left a read-only directory behind.
+    // A build that did not finish left its directory, and a process of
+    // it might still write there.
     fs::DirBuilder::new().mode(0o700).create(store).unwrap();
     mark(store);
     fs::create_dir(store.join("left")).unwrap();
     fs::write(store.join("left/file"), "x").unwrap();
     fs::set_permissions(store.join("left"), fs::Permissions::from_mode(0o500)).unwrap();
+    let result = build_multi(&json);
+    assert!(
+        matches!(&result, Err(BuildError::Invalid(message)) if message.contains("did not finish")),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_to_string(store.join("left/file")).unwrap(), "x");
+    crate::derivation::store::remove_tree(store).unwrap();
     build_multi(&json).unwrap();
     assert!(!store.exists());
 

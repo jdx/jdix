@@ -7,10 +7,12 @@
 use super::{Built, STORE, StorePlan, references, relocation_trees, remove_tree};
 use crate::BuildError::{self, Invalid, Unsupported};
 use crate::{SandboxError, output, sandbox};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -20,12 +22,13 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-/// The build directory inside the private store directory is this and the
-/// hash part of the first output, the same in every build of a derivation.
-/// It cannot name a store object, and anything a build records about it is
-/// restored as `/nix/store/.build-<hash>`. A process that outlived a build
-/// of another derivation whose store directory has the same name cannot
-/// reach it.
+/// The build directory inside the private store directory is this and a
+/// digest of the first output's name, the same in every build of a
+/// derivation. It cannot name a store object, and no reference scan takes
+/// it for one, as it is not any object's hash part. Anything a build
+/// records about it is restored as `/nix/store/.build-<digest>`. A process
+/// that outlived a build of another derivation whose store directory has
+/// the same name cannot reach it.
 const BUILD: &str = ".build-";
 
 #[cfg(test)]
@@ -62,10 +65,12 @@ impl StorePlan {
     /// `/nix/store`. Every build of a derivation sees the same directory, so
     /// tools that hash the paths they see, such as linkers computing Mach-O
     /// UUIDs, still produce the same bytes, even through `realpath`. A new
-    /// directory is marked as this executor's before it is moved into place.
-    /// Another build of the derivation waits for the lock, and a marked
-    /// directory that a stopped build left behind is emptied. Anything else
-    /// at the path fails the build untouched.
+    /// directory is marked as this executor's and locked before it is moved
+    /// into place. Another build that finds it waits for the lock. A build
+    /// removes its directory before unlocking it, so one still there once
+    /// the lock is free was left by a build that did not finish, whose
+    /// processes may still be able to write to it: that fails the build, as
+    /// does anything else at the path.
     fn reserve(&self) -> Result<(PathBuf, fs::File), BuildError> {
         let first = self.outputs.values().next();
         let name = first
@@ -81,6 +86,8 @@ impl StorePlan {
                 .tempdir_in("/tmp")?;
             rustix::fs::setxattr(fresh.path(), MARKER, b"1", rustix::fs::XattrFlags::empty())
                 .map_err(io::Error::from)?;
+            let lock = fs::File::open(fresh.path())?;
+            lock.lock()?;
             let cwd = rustix::fs::CWD;
             match rustix::fs::renameat_with(
                 cwd,
@@ -92,8 +99,9 @@ impl StorePlan {
                 Ok(()) => {
                     // Now at `store`: keep the guard from removing it.
                     let _ = fresh.keep();
+                    return Ok((store, lock));
                 }
-                Err(rustix::io::Errno::EXIST) => (),
+                Err(rustix::io::Errno::EXIST) => drop(lock),
                 Err(e) => return Err(io::Error::from(e).into()),
             }
             let found = match store.symlink_metadata() {
@@ -107,28 +115,20 @@ impl StorePlan {
                     store.display()
                 )));
             }
-            let lock = fs::File::open(&store)?;
-            lock.lock()?;
-            // A build removes its directory before unlocking it, and a
-            // link could have replaced it before it was opened.
-            let held = lock.metadata()?;
+            let other = fs::File::open(&store)?;
+            other.lock()?;
             match store.symlink_metadata() {
-                Ok(now) if (now.dev(), now.ino()) == (held.dev(), held.ino()) => (),
+                Ok(now) if (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
+                    return Err(Invalid(format!(
+                        "{} was left by a build that did not finish. Make sure none of its \
+                         processes still run, then remove it.",
+                        store.display()
+                    )));
+                }
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             }
-            if (found.dev(), found.ino()) != (held.dev(), held.ino()) {
-                continue;
-            }
-            for entry in fs::read_dir(&store)? {
-                let path = entry?.path();
-                match path.symlink_metadata()?.is_dir() {
-                    true => remove_tree(&path)?,
-                    false => fs::remove_file(&path)?,
-                }
-            }
-            return Ok((store, lock));
         }
     }
 
@@ -150,11 +150,15 @@ impl StorePlan {
 
     /// See [BUILD].
     fn build_name(&self) -> Result<String, BuildError> {
-        let first = self.outputs.values().next();
-        let hash = first
-            .and_then(|name| name.get(..32))
+        use sha2::{Digest, Sha256};
+
+        let first = self
+            .outputs
+            .values()
+            .next()
             .ok_or_else(|| Invalid("no outputs".into()))?;
-        Ok(format!("{BUILD}{hash}"))
+        let digest = Sha256::digest(format!("mise-pkg build directory\0{first}"));
+        Ok(format!("{BUILD}{}", hex::encode(&digest[..16])))
     }
 
     fn run_in(&self, store: &Path, physical: &Path, host_shell: bool) -> Result<Built, BuildError> {
@@ -298,31 +302,39 @@ impl StorePlan {
 
 /// Copy a build log to stderr until every writer has exited, or until
 /// `stop` once the builder has, when a process that left its group holds
-/// the pipe open. A failed write drops the rest rather than stall the
-/// builder.
-fn forward(mut log: io::PipeReader, stop: &AtomicBool) {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-
-    let mut stderr = io::stderr();
+/// the pipe open or the caller's stderr is full. A failed write drops the
+/// rest rather than stall the builder.
+fn forward(log: io::PipeReader, stop: &AtomicBool) {
     let mut buffer = [0; 8192];
+    while wait(&log, PollFlags::IN, stop) {
+        let read = match (&log).read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        // A pipe that polls writable takes this much without blocking.
+        for chunk in buffer[..read].chunks(512) {
+            if !wait(io::stderr(), PollFlags::OUT, stop) || io::stderr().write_all(chunk).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Wait until `fd` is ready for `events`, checking `stop` every 100 ms.
+/// Returns false once `stop` is set or polling fails.
+fn wait(fd: impl AsFd, events: PollFlags, stop: &AtomicBool) -> bool {
     let wait = Timespec {
         tv_sec: 0,
         tv_nsec: 100_000_000,
     };
     while !stop.load(Ordering::Relaxed) {
-        match poll(&mut [PollFd::new(&log, PollFlags::IN)], Some(&wait)) {
-            Ok(0) => continue,
-            Ok(_) => (),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => break,
-        }
-        match log.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => {
-                let _ = stderr.write_all(&buffer[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-            Err(_) => break,
+        match poll(&mut [PollFd::new(&fd, events)], Some(&wait)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(_) => return true,
+            Err(_) => return false,
         }
     }
+    false
 }
