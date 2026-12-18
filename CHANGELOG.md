@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3](https://github.com/jdx/mise-pkg/compare/v0.0.2...v0.0.3) - 2026-12-18
+
+### Added
+
+- *(catalog)* pin the current nixpkgs release until discovery finishes ([#291](https://github.com/jdx/mise-pkg/pull/291))
+- *(catalog)* resume bounded package discovery batches ([#242](https://github.com/jdx/mise-pkg/pull/242))
+- *(nix-build)* fetch approved Go modules from the public proxy ([#259](https://github.com/jdx/mise-pkg/pull/259))
+- *(catalog)* locate official releases for pinned nixpkgs revisions ([#229](https://github.com/jdx/mise-pkg/pull/229))
+- *(catalog)* acquire missing release update evidence ([#200](https://github.com/jdx/mise-pkg/pull/200))
+- *(nix-build)* fetch locked git inputs over smart HTTP ([#196](https://github.com/jdx/mise-pkg/pull/196))
+- *(catalog)* plan bounded collection across candidate shards ([#208](https://github.com/jdx/mise-pkg/pull/208))
+- *(nix-build)* substitute across explicitly trusted caches ([#193](https://github.com/jdx/mise-pkg/pull/193))
+- *(nix)* stream trusted development commands with optional read-only checkout access ([#191](https://github.com/jdx/mise-pkg/pull/191))
+- *(catalog)* compare pinned releases for approved tool updates ([#185](https://github.com/jdx/mise-pkg/pull/185))
+- *(catalog)* collect bounded candidate metadata ([#161](https://github.com/jdx/mise-pkg/pull/161))
+- *(nix)* select split and out-only libraries in one evaluation ([#178](https://github.com/jdx/mise-pkg/pull/178))
+- *(catalog)* retain reviewed preferences alongside historical pins ([#171](https://github.com/jdx/mise-pkg/pull/171))
+- *(nix)* resolve tools from a pinned nixpkgs snapshot ([#164](https://github.com/jdx/mise-pkg/pull/164))
+- *(catalog)* discover new candidates from pinned Nix release captures ([#138](https://github.com/jdx/mise-pkg/pull/138))
+- *(nix)* discover native libraries from verified nixpkgs outputs ([#146](https://github.com/jdx/mise-pkg/pull/146))
+- *(nix-build)* substitute or build a flake closure into a private prefix ([#122](https://github.com/jdx/mise-pkg/pull/122))
+- *(catalog)* store approved Nix rows in R2 and review their digest ([#118](https://github.com/jdx/mise-pkg/pull/118))
+- *(brew)* [**breaking**] lock and install Apple silicon bottles on macOS ([#113](https://github.com/jdx/mise-pkg/pull/113))
+- *(nix-build)* fetch locked flake inputs through a caller transport ([#106](https://github.com/jdx/mise-pkg/pull/106))
+- *(nix)* install evaluated outputs from pinned nixpkgs archives ([#98](https://github.com/jdx/mise-pkg/pull/98))
+- *(index)* recheck cached Nix snapshots at install time ([#97](https://github.com/jdx/mise-pkg/pull/97))
+- *(nix-eval)* read Cargo metadata and match pinned GitHub inputs ([#80](https://github.com/jdx/mise-pkg/pull/80))
+- *(nix-eval)* resolve sibling outputs and verified input hashes ([#79](https://github.com/jdx/mise-pkg/pull/79))
+- lock and install whole package groups across providers ([#71](https://github.com/jdx/mise-pkg/pull/71))
+- *(catalog)* verify and publish the signed Nix index with usage-rs subcommands ([#52](https://github.com/jdx/mise-pkg/pull/52))
+- *(nix)* match retained catalog outputs against exact installer locks ([#53](https://github.com/jdx/mise-pkg/pull/53))
+- *(index)* share signed feed verification with portable clients ([#51](https://github.com/jdx/mise-pkg/pull/51))
+- *(nix)* verify catalog closures from local metadata ([#43](https://github.com/jdx/mise-pkg/pull/43))
+- *(nix)* expose verified catalog selection on all targets ([#41](https://github.com/jdx/mise-pkg/pull/41))
+- *(nix)* install exact outputs from verified catalog shards ([#31](https://github.com/jdx/mise-pkg/pull/31))
+
+### Fixed
+
+- *(catalog)* verify updates after a package homepage moves ([#237](https://github.com/jdx/mise-pkg/pull/237))
+- *(catalog)* keep daily discovery working with larger approvals ([#125](https://github.com/jdx/mise-pkg/pull/125))
+- *(nix)* resolve library symlinks within verified cache dependencies ([#63](https://github.com/jdx/mise-pkg/pull/63))
+
+### Other
+
+- *(catalog)* scale signed refreshes beyond 1,024 metadata objects ([#169](https://github.com/jdx/mise-pkg/pull/169))
+- *(nix)* remove draft store format compatibility ([#109](https://github.com/jdx/mise-pkg/pull/109))
+- fuzz untrusted input parsers with proptest and cargo-fuzz ([#73](https://github.com/jdx/mise-pkg/pull/73))
+- forbid unsafe code through shared workspace lints ([#69](https://github.com/jdx/mise-pkg/pull/69))
+- *(nix)* separate installer staging and path checks ([#24](https://github.com/jdx/mise-pkg/pull/24))
+
+### Security
+
+- *(nix-build)* close ambient descriptors before launching Bubblewrap ([#210](https://github.com/jdx/mise-pkg/pull/210))
+
 ## 0.0.2 - 2026-12-16
 
 ### Added
