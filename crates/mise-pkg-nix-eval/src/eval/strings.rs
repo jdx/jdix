@@ -272,12 +272,12 @@ impl<'a> Eval<'a> {
                     self.identities
                         .copied_subpaths
                         .entry(copied.clone())
-                        .or_insert_with(|| Rc::clone(&literal));
+                        .or_insert((tree, path));
                 }
                 output.text.push_str(&copied);
                 let deps = output.context.entry(copied.into()).or_default();
                 deps.path = true;
-                if path.is_empty() {
+                if literal.target_len() == 0 {
                     deps.archive_copy = Some(super::context::ArchiveCopy::Root(tree));
                 } else if self.identities.records.is_some() {
                     deps.archive_copy = Some(super::context::ArchiveCopy::Subpath(literal));

@@ -175,11 +175,10 @@ impl<'a> Eval<'a> {
                     })
                     .map_err(source_error)?;
                 self.charge(128 + resolved.len())?;
-                let source_path = SourcePath::archive_entry(tree, &resolved)?;
                 self.identities
                     .copied_subpaths
                     .entry(copied.clone())
-                    .or_insert_with(|| Rc::new(source_path));
+                    .or_insert((tree, resolved));
             }
             copied
         };

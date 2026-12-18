@@ -333,3 +333,49 @@ fn copied_import_sources_survive_evaluation_without_granting_plain_text_access()
         );
     }
 }
+
+#[test]
+fn a_named_copy_follows_a_long_import_link_but_a_standalone_link_fails_closed() {
+    use super::nar::{entry, file, link, tokens};
+    let expr = r#"derivation { name = "pkg"; system = "x86_64-linux";
+        builder = "/never"; src = import generated.dev; }"#;
+    let EvaluationStep::NeedsOutput { producer, .. } = step(expr).unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    let directory = "x".repeat(180);
+    let target = format!("{directory}/{directory}/{directory}/file");
+    let evaluate = |module: &str| {
+        let mut nar = vec![];
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        file(&mut nar, "default.nix", module.as_bytes());
+        link(&mut nar, "link", target.as_bytes());
+        for _ in 0..3 {
+            entry(&mut nar, &directory, b"directory");
+        }
+        file(&mut nar, "file", b"contents");
+        tokens(&mut nar, &[b")".as_slice(); 7]);
+        let source = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+        let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+        with_imports(expr, &[bound])
+    };
+    assert!(matches!(
+        evaluate("./link").unwrap_err().root(),
+        Error::Unsupported("imported symlink as a standalone source")
+    ));
+    let EvaluationStep::Resolved(found) = evaluate("builtins.path { path = ./link; }").unwrap()
+    else {
+        panic!()
+    };
+    let archive = archive(&[("link", "contents")]);
+    let source = LargeSource::verify(&archive.nar, &archive.hash).unwrap();
+    let copied = source.copied_path_metered("link", |_| Ok(())).unwrap();
+    let expected = source
+        .copied_nar_metered("link", |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.closure.generated_sources.get(&copied),
+        Some(&expected)
+    );
+}
