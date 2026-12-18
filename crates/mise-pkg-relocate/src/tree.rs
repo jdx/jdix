@@ -561,7 +561,8 @@ pub(super) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 
 // Renaming the store directory decides each reference within its first
 // SHORTEST_REFERENCE bytes and changes only the directory, so chunks that
-// overlap by one byte less see every reference whole.
+// overlap by one byte less see every reference. A reference that reaches the
+// end of a chunk waits for the next one, so its whole name is checked.
 pub(crate) const CHUNK: usize = 1 << 20;
 // Long enough for every format [binary::count_renamed] recognizes.
 const HEAD: usize = 64;
@@ -596,14 +597,19 @@ pub(crate) fn rename_stream(
         buffer.truncate(start + read);
         renamed.len += read as u64;
         let last = read < CHUNK;
-        renamed.changed |= paths.rewrite(&mut buffer)?;
+        let settled = if last {
+            buffer.len()
+        } else {
+            paths.settled(&buffer)
+        };
+        renamed.changed |= paths.rewrite(&mut buffer[..settled])?;
         if renamed.len == read as u64 {
             renamed.head = buffer[..buffer.len().min(HEAD)].to_vec();
         }
         let mut emit = if last {
             buffer.len()
         } else {
-            buffer.len() - keep
+            (buffer.len() - keep).min(settled)
         };
         if renamed.text {
             if let Err(e) = std::str::from_utf8(&buffer[..emit]) {

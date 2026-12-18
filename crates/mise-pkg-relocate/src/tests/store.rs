@@ -589,3 +589,26 @@ fn store_relocation_refuses_case_aliases_of_closure_objects() {
         )
     );
 }
+
+/// A name cut by a chunk boundary must not decide whether a reference is a
+/// case alias of a closure object.
+#[test]
+fn store_renaming_streams_case_aliases_whole() {
+    use crate::tree::CHUNK;
+    let paths = crate::paths::Paths::store(Path::new("/tmp/abcde"), &[object(LIB)]).unwrap();
+    let stream = |mention: &str, at: usize| {
+        let mut data = vec![b' '; 2 * CHUNK];
+        data[at..at + mention.len()].copy_from_slice(mention.as_bytes());
+        let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+        crate::tree::rename_stream(&mut Trickle(&data), &mut Vec::new(), &mut hash, &paths)
+    };
+    let alias = LIB.replace("lib-1.0", "LIB-1.0");
+    // The first chunk ends inside the alias's name.
+    for cut in [1, 3, 7] {
+        let error = stream(&alias, CHUNK - alias.len() + cut).err().unwrap();
+        assert!(error.to_string().contains("LIB-1.0"), "{error}");
+    }
+    // A longer name, cut right after the part that matches the alias.
+    let longer = format!("{alias}-docs");
+    stream(&longer, CHUNK - alias.len()).unwrap();
+}

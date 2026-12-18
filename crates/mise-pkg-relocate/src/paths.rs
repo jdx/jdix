@@ -206,6 +206,23 @@ impl Paths {
         Some(Cow::Owned(store.join(&source[STORE.len()..])))
     }
 
+    /// How much of `bytes`, a part of a longer stream, [Self::rewrite] can
+    /// rename now. A reference that reaches the end of `bytes` may continue
+    /// past it, and while it is no longer than the longest closure path, its
+    /// full name decides whether it is a case alias of one. Leave it out.
+    pub(super) fn settled(&self, bytes: &[u8]) -> usize {
+        let run = bytes.iter().rev().take_while(|&&b| name_byte(b)).count();
+        let longest = self.by_source.keys().map(String::len).max().unwrap_or(0);
+        match (bytes.len() - run).checked_sub(STORE.len()) {
+            Some(start)
+                if bytes[start..].starts_with(STORE.as_bytes()) && STORE.len() + run <= longest =>
+            {
+                start
+            }
+            _ => bytes.len(),
+        }
+    }
+
     /// Whether `source`, a valid store path outside the closure, differs
     /// from a closure object only in case. macOS volumes usually ignore
     /// case, so it would reach that object, unlike in Nix's store.
