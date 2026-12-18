@@ -65,6 +65,8 @@ impl Identities {
                     pending.push(Rc::from(dep.as_str()));
                 }
             } else if path.ends_with(".drv") {
+                // Nix parses every `.drv`-named object here as a recipe, so a
+                // text object with that name fails there too.
                 return Err(Error::Unsupported("unknown input derivation"));
             } else if let Some(references) = self.text_references.get(&path) {
                 for dep in references {

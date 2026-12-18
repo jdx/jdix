@@ -145,3 +145,17 @@ fn recipe_contexts_reject_reads_and_invalid_promotions() {
         assert!(recipe_reference(expr).is_err(), "{expr}");
     }
 }
+
+#[test]
+fn deep_reference_rejects_text_named_like_a_recipe() {
+    // Nix 2.35.2 reads every `.drv`-named object in a deep closure as a
+    // recipe and fails with "error parsing derivation" on this text object.
+    let named = r#"(mk "named" { src = builtins.toFile "note.drv" "hello"; }).drvPath"#;
+    let error = recipe_reference(named).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown input derivation"),
+        "{error}"
+    );
+    let plain = r#"(mk "named" { src = builtins.toFile "note.txt" "hello"; }).drvPath"#;
+    recipe_reference(plain).unwrap();
+}
