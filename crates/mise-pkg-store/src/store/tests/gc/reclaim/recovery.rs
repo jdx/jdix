@@ -300,3 +300,66 @@ fn prepared_removal_does_not_outlive_a_new_pin() -> io::Result<()> {
     assert!(!store.join(RECORD).try_exists()?);
     Ok(())
 }
+
+#[test]
+fn changed_inode_requires_offline_preservation_before_retry() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = interrupted(tmp.path(), "renamed")?;
+    let registry = Registry::open(&store)?;
+    let cache = package();
+    let live = install(&registry, &cache);
+    let detached = store.join(TRASH);
+    let file = detached.join("bin");
+    // Force another inode with identical bytes and mode, keeping the
+    // original allocated. Recovery must refuse to unlink either one.
+    fs::set_permissions(&detached, fs::Permissions::from_mode(0o700))?;
+    let original = tmp.path().join("original");
+    fs::rename(&file, &original)?;
+    fs::copy(&original, &file)?;
+    fs::set_permissions(&detached, fs::Permissions::from_mode(0o555))?;
+    let retry = || registry.reclaim(&cache.client, 2, 0, 0, || Ok(vec![]));
+    assert_eq!(
+        retry().unwrap_err().to_string(),
+        "unexpected node in detached tree"
+    );
+    assert_eq!(fs::read(&file)?, b"data");
+    assert!(store.join(RECORD).try_exists()?);
+    assert!(registry.objects(&cache.client).is_err());
+
+    // Exercise the documented offline procedure in this private fixture.
+    let saved = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(tmp.path())?;
+    {
+        let lock = StoreLock::try_exclusive(open_private(&store)?)?;
+        let dest = open_private(saved.path())?;
+        // Linux checks write permission on a directory when changing
+        // its parent. Only the operator knows this fixture is theirs.
+        use rustix::fs::{Mode, OFlags, fchmod, openat};
+        let dir = openat(
+            &lock.0,
+            TRASH,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        fchmod(&dir, Mode::from_raw_mode(0o755))?;
+        let moved = rustix::fs::renameat_with(
+            &lock.0,
+            TRASH,
+            &dest,
+            "saved",
+            rustix::fs::RenameFlags::NOREPLACE,
+        );
+        fchmod(&dir, Mode::from_raw_mode(0o555))?;
+        moved?;
+        dest.sync_all()?;
+        lock.0.sync_all()?;
+    }
+    assert_eq!(retry()?.objects, 0);
+    assert!(!store.join(RECORD).parent().unwrap().try_exists()?);
+    assert_eq!(registry.objects(&cache.client)?, [live]);
+    assert_eq!(fs::read(store.join(NAME).join("bin"))?, b"data");
+    assert_eq!(fs::read(saved.path().join("saved/bin"))?, b"data");
+    assert_eq!(fs::read(original)?, b"data");
+    Ok(())
+}
