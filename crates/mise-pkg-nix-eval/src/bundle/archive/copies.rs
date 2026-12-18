@@ -24,12 +24,18 @@ impl<'a> Bundle<'a> {
         self.archive.as_ref()?.tree(tree).ok()?.filtered.clone()
     }
 
-    /// Full root copies share their source and retain independent module caches.
+    /// Full root copies share their source and retain independent module
+    /// caches. A copy of a filtered view stays a filtered view.
     pub(crate) fn register_root_copy(&self, tree: TreeId, root: &str) -> Result<()> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let original = archives.tree(tree)?;
         if !original.copied.get() {
-            archives.mount(original.source, original.storage.clone(), root, None)?;
+            archives.mount(
+                original.source,
+                original.storage.clone(),
+                root,
+                original.filtered.clone(),
+            )?;
             original.copied.set(true);
         }
         Ok(())
@@ -248,4 +254,51 @@ fn filtered_views_and_ordinary_copies_keep_separate_mounts() {
         dir.copied_directory_metered("inner", &mut remaining, |_| Ok(()))
             .is_err()
     );
+}
+
+#[test]
+fn filtered_views_keep_their_tag_and_cannot_be_named_by_text() {
+    use crate::archive::Limits;
+    use crate::eval::FilteredCopy;
+    use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    let bytes = nar_from_files([
+        ("keep", b"1".as_slice(), false),
+        ("drop", b"2".as_slice(), false),
+    ])
+    .unwrap();
+    let source = LargeSource::verify(&bytes, &nar_hash(&bytes)).unwrap();
+    let (bundle, _) = Bundle::from_archives("1", &[&source], &Limits::verified_closure()).unwrap();
+    let mut kept = std::collections::BTreeSet::new();
+    let (root, nar) = source
+        .filtered_path("", "view", |child, _, _| {
+            let keep = child == b"keep";
+            if keep {
+                kept.insert(Box::from(child));
+            }
+            Ok(keep)
+        })
+        .unwrap();
+    let copy = Rc::new(FilteredCopy {
+        tree: TreeId(0),
+        path: String::new(),
+        digest: <sha2::Sha256 as sha2::Digest>::digest(&nar).into(),
+        nar_size: nar.len(),
+        kept,
+    });
+    bundle
+        .register_filtered_copy(&copy, &root, |_| Ok(()))
+        .unwrap();
+    let view = bundle.copy_tree(TreeId(0), &root, true).unwrap();
+    // A plain string cannot reach the view or its retained file.
+    assert!(bundle.archive_tree(&root).is_none());
+    assert!(bundle.archive_tree(&format!("{root}/keep")).is_none());
+    // Copying the view's root makes another filtered view, which ordinary
+    // copies with the same store path do not reuse.
+    let alias = "/nix/store/00000000000000000000000000000000-alias";
+    bundle.register_root_copy(view, alias).unwrap();
+    let copied = bundle.copy_tree(view, alias, true).unwrap();
+    assert!(bundle.filtered_copy(copied).is_some());
+    assert!(bundle.copy_tree(view, alias, false).is_none());
+    assert!(bundle.archive_tree(alias).is_none());
 }
