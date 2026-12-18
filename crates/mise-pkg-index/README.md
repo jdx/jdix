@@ -161,9 +161,12 @@ source only for unlocked automatic selection.
 
 The trusted local checkpoint file now contains the SHA-256 digest of a
 history file binding the publisher namespace, snapshot checkpoint and
-sorted set of all accepted shard digests. Only verified shards enter the set.
-The history is bounded to 16 MiB and fills fail closed at capacity. It is
-local state, separate from publisher signatures. The caller must prevent
+sorted set of accepted shard digests. Only verified shards enter the set.
+If a new digest would exceed the 16 MiB history budget, the same commit
+permanently marks that namespace saturated. Missing files can no longer
+produce `Unfetched`. Signed manifest absences, verified fills, cached reads
+and lock matching continue normally. This is local state, separate from
+publisher signatures. The caller must prevent
 replacement or rollback of the entire state including its trusted checkpoint.
 The old prerelease cache format is rejected. Provision new state under
 exclusive host control with a trusted floor at least as recent as the last

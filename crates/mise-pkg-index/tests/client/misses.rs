@@ -205,3 +205,60 @@ fn interrupted_publication_uses_only_the_history_bound_to_the_durable_root() {
     fs::remove_file(live).unwrap();
     hard(client.cached("demo", SYSTEM, NOW));
 }
+
+#[test]
+fn recovered_saturation_allows_renewed_locked_shards_but_never_a_false_miss() {
+    let (dir, client, feed) = fixture();
+    let previous = client
+        .refresh("demo", SYSTEM, NOW, |p| feed.fetch(p))
+        .unwrap();
+    assert_demo(&previous, "edge");
+    let state = namespace(&dir);
+    // Simulate interruption after publishing the saturated root. The
+    // reduced-capacity unit test exercises the transition to these bytes.
+    let mut staged = format!(
+        "{}:{}\n",
+        state.file_name().unwrap().to_str().unwrap(),
+        feed.checkpoint
+    )
+    .into_bytes();
+    staged.extend_from_slice(b"saturated");
+    fs::write(state.join("history.next"), &staged).unwrap();
+    fs::write(state.join("checkpoint"), sha(&staged)).unwrap();
+    hard(client.cached("other", SYSTEM, NOW));
+    assert!(!state.join("history.next").exists());
+    assert_demo(&client.cached("demo", SYSTEM, NOW).unwrap(), "edge");
+
+    let renewed = Feed::with_rows(
+        &SigningKey::from_bytes(&KEY),
+        3,
+        300,
+        vec![
+            record("demo", "edge"),
+            record("demo", "newer"),
+            record("other", "fixed"),
+        ],
+    );
+    assert_ne!(feed.demo_shard, renewed.demo_shard);
+    // The original lock must still match after its old snapshot expires.
+    let filled = client
+        .refresh("demo", SYSTEM, 201, |p| renewed.fetch(p))
+        .unwrap();
+    assert_demo(&filled, "edge");
+    assert_demo(&client.cached("demo", SYSTEM, 201).unwrap(), "edge");
+    missing(client.cached("absent", SYSTEM, 201));
+    hard(client.cached("other", SYSTEM, 201));
+    client
+        .current("other", SYSTEM, 201, |p| renewed.fetch(p))
+        .unwrap();
+    let path = demo_path(&dir, &renewed);
+    fs::write(&path, b"tampered").unwrap();
+    assert!(matches!(
+        client.cached("demo", SYSTEM, 201),
+        Err(ClientError::Index(mise_pkg_index::Error::Digest))
+    ));
+    fs::remove_file(path).unwrap();
+    hard(client.cached("demo", SYSTEM, 201));
+    fs::write(state.join("history"), b"damaged").unwrap();
+    hard(client.cached("absent", SYSTEM, 201));
+}

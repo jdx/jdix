@@ -75,13 +75,7 @@ impl Cache {
         if target != &saved.floor {
             return Err(Error::Rollback.into());
         }
-        if saved.contains(hash) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "accepted feed shard is missing",
-            )
-            .into());
-        }
+        saved.check_unfetched(hash)?;
         // The second clock callback could have yielded to another fill at
         // this same checkpoint. Reject new files and dangling links alike.
         let path = self.0.join(format!("shards-{}", hex::encode(hash)));
