@@ -36,9 +36,9 @@ pub(super) fn mount(
                 contents,
                 executable,
             } => {
-                let mode = if *executable { "0700" } else { "0600" };
+                let mode = if executable { "0700" } else { "0600" };
                 args.extend_from_slice(format!("--perms\0{mode}\0--file\0{fd}\0").as_bytes());
-                mappings.push(dev_file(fd, contents, false)?);
+                mappings.push(dev_file(fd, contents.bytes()?, false)?);
                 fd = fd
                     .checked_add(1)
                     .ok_or_else(|| BuildError::Unsupported("too many development files".into()))?;

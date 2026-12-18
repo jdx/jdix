@@ -179,27 +179,28 @@ fn fetches_github_archive_once_per_pin() {
     .unwrap();
     assert_eq!(requests.into_inner(), [URL]);
     assert_eq!(fetched.downloads(), 1);
-    let archives = fetched.archives();
+    let archives = fetched.archives().unwrap();
     assert_eq!(
         archives.keys().collect::<Vec<_>>(),
         ["lib", "lib_2", "other"]
     );
     assert!(archives.values().all(|nar| *nar == expected_nar()));
 
-    let tree = VerifiedSource::verify(fetched.nar("lib").unwrap(), &nar_hash).unwrap();
+    let lib = fetched.nar("lib").unwrap().unwrap();
+    let tree = VerifiedSource::verify(&lib, &nar_hash).unwrap();
     let entries: BTreeMap<_, _> = tree.entries().collect();
     assert_eq!(
         entries[b"bin/run".as_slice()],
-        &Entry::Regular {
-            contents: RUN,
+        Entry::Regular {
+            contents: RUN.into(),
             executable: true
         }
     );
     assert!(
-        matches!(entries[b"run".as_slice()], Entry::Symlink { target } if &**target == b"bin/run")
+        matches!(entries[b"run".as_slice()], Entry::Symlink { target } if target == b"bin/run")
     );
 
-    let sources = FlakeSources::verify(&lock, digest(&lock), &archives).unwrap();
+    let sources = FlakeSources::verify(&lock, digest(&lock), &borrowed(&archives)).unwrap();
     assert_eq!(
         sources.source("lib_2").unwrap().flake_nix(),
         Some(std::str::from_utf8(FLAKE).unwrap())
@@ -252,7 +253,7 @@ fn fetches_tarball_and_forge_urls() {
             ),
         ]
     );
-    assert_eq!(fetched.archives().len(), 3);
+    assert_eq!(fetched.archives().unwrap().len(), 3);
 }
 
 #[test]
@@ -480,7 +481,7 @@ fn verified_nars_replay_offline_across_projects_by_hash() {
     };
     let cached = offline().unwrap();
     assert_eq!(cached.downloads(), 0);
-    assert_eq!(cached.archives(), fetched.archives());
+    assert_eq!(cached.archives().unwrap(), fetched.archives().unwrap());
     for inputs in [&fetched, &cached] {
         for label in ["lib", "lib_2", "other"] {
             let source = inputs.source(label).unwrap();
@@ -490,6 +491,7 @@ fn verified_nars_replay_offline_across_projects_by_hash() {
             assert!(
                 inputs
                     .nar(label)
+                    .unwrap()
                     .unwrap()
                     .as_ptr_range()
                     .contains(&file.as_ptr())
@@ -551,7 +553,7 @@ fn cached_inputs_obey_both_remaining_budgets() {
     let hash = sri(&nar);
     let check = |nar_bytes, entries| {
         super::cache::verify(
-            nar.as_slice(),
+            super::cache::Cached::Reader(Box::new(nar.as_slice())),
             &hash,
             super::TarballLimits { nar_bytes, entries },
             "lib",
@@ -608,7 +610,7 @@ fn replay_uses_the_same_link_budget_as_tarball_downloads() {
         // charges every link, including ones outside the selected dir.
         let err = inputs.nars[0].index().err().unwrap();
         assert!(err.to_string().contains("link targets exceed limit"));
-        assert_eq!(inputs.nar("lib").unwrap(), nar);
+        assert_eq!(inputs.nar("lib").unwrap().unwrap(), nar);
     }
 }
 
@@ -690,3 +692,240 @@ fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
 
 mod files;
 mod pinned;
+
+// FlakeSources::verify borrows each archive.
+pub(super) fn borrowed<'a>(
+    archives: &'a BTreeMap<String, std::borrow::Cow<'_, [u8]>>,
+) -> BTreeMap<String, &'a [u8]> {
+    archives
+        .iter()
+        .map(|(label, nar)| (label.clone(), nar.as_ref()))
+        .collect()
+}
+
+// Entries as files, reopened for on-demand reads.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct FileCache(tempfile::TempDir);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl FileCache {
+    fn path(&self, hash: &str) -> std::path::PathBuf {
+        self.0.path().join(hex::encode(Sha256::digest(hash)))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl super::SourceCache for FileCache {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        Ok(self.open_file(hash)?.map(|file| Box::new(file) as _))
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        std::fs::write(self.path(hash), nar)
+    }
+
+    fn open_file(&self, hash: &str) -> io::Result<Option<std::fs::File>> {
+        match std::fs::File::open(self.path(hash)) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn reopenable_caches_keep_directory_inputs_out_of_memory() {
+    let cache = FileCache(tempfile::tempdir().unwrap());
+    let nar = expected_nar();
+    let hash = sri(&nar);
+    let lock = lock(&hash);
+    let downloaded = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |url| {
+        assert_eq!(url, URL);
+        Ok(io::Cursor::new(github_tarball(FLAKE)))
+    })
+    .unwrap();
+    let cached = FetchedSources::fetch_cached::<&[u8]>(&lock, digest(&lock), &cache, |_| {
+        panic!("unexpected network")
+    })
+    .unwrap();
+    assert_eq!((downloaded.downloads(), cached.downloads()), (1, 0));
+    for inputs in [&downloaded, &cached] {
+        assert!(inputs.nars.iter().all(|archive| !archive.is_resident()));
+        assert_eq!(inputs.nar("lib").unwrap().unwrap(), nar);
+        let source = inputs.source("lib").unwrap();
+        assert_eq!(source.nar_hash(), hash);
+        assert_eq!(source.file("flake.nix").unwrap(), FLAKE);
+    }
+    // Rewriting the entry after verification fails reads of bodies not
+    // yet loaded instead of returning other bytes.
+    let source = cached.source("other").unwrap();
+    let mut tampered = nar.clone();
+    let at = tampered.windows(RUN.len()).position(|w| w == RUN).unwrap();
+    tampered[at] ^= 1;
+    std::fs::write(cache.path(&hash), &tampered).unwrap();
+    let err = source.file("bin/run").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(cached.archives().is_err());
+}
+
+// Past the open-file allowance, a cache file is read into memory and closed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn reopenable_caches_keep_a_bounded_number_of_files_open() {
+    let cache = FileCache(tempfile::tempdir().unwrap());
+    let other = github_tarball(b"{ outputs = _: { answer = 42; }; }\n");
+    let other = mise_pkg_store::source::nar_from_unpinned_tarball(&other, Default::default())
+        .unwrap()
+        .0
+        .archive
+        .nar()
+        .unwrap()
+        .into_owned();
+    let nars = [expected_nar(), other];
+    for nar in &nars {
+        super::SourceCache::store(&cache, &sri(nar), nar).unwrap();
+    }
+    let lock = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"lib": "lib", "other": "other"}},
+        "lib": github(&sri(&nars[0]), json!({})),
+        "other": github(&sri(&nars[1]), json!({})),
+    }})
+    .to_string();
+    // Without descriptors for open_file, a stream that needs none serves
+    // the hit.
+    let fetched = FetchedSources::fetch_inner::<&[u8]>(
+        &lock,
+        digest(&lock),
+        &Exhausted(&cache),
+        false,
+        2,
+        |_| panic!("unexpected network"),
+    )
+    .unwrap();
+    assert!(fetched.nars.iter().all(PinnedArchive::is_resident));
+    assert_eq!(fetched.nar("other").unwrap().unwrap(), nars[1]);
+    // A file handed over with its cursor at the end reads the same.
+    let at_end = AtEnd(&cache);
+    for cache in [&cache as &dyn super::SourceCache, &at_end] {
+        for (files, kept) in [(0, 0), (1, 1), (2, 2)] {
+            let fetched = FetchedSources::fetch_inner::<&[u8]>(
+                &lock,
+                digest(&lock),
+                cache,
+                false,
+                files,
+                |_| panic!("unexpected network"),
+            )
+            .unwrap();
+            let open = fetched.nars.iter().filter(|nar| !nar.is_resident());
+            assert_eq!(open.count(), kept);
+            assert_eq!(fetched.nar("lib").unwrap().unwrap(), nars[0]);
+            assert_eq!(fetched.nar("other").unwrap().unwrap(), nars[1]);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Exhausted<'a>(&'a FileCache);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl super::SourceCache for Exhausted<'_> {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        let nar = std::fs::read(self.0.path(hash))?;
+        Ok(Some(Box::new(io::Cursor::new(nar))))
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.0.store(hash, nar)
+    }
+
+    fn open_file(&self, _: &str) -> io::Result<Option<std::fs::File>> {
+        Err(io::Error::from_raw_os_error(
+            rustix::io::Errno::MFILE.raw_os_error(),
+        ))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct AtEnd<'a>(&'a FileCache);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl super::SourceCache for AtEnd<'_> {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        self.0.open(hash)
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.0.store(hash, nar)
+    }
+
+    fn open_file(&self, hash: &str) -> io::Result<Option<std::fs::File>> {
+        let mut file = self.0.open_file(hash)?;
+        if let Some(file) = &mut file {
+            io::Seek::seek(file, io::SeekFrom::End(0))?;
+        }
+        Ok(file)
+    }
+}
+
+// Under a descriptor limit lower than the open-file allowance, a cache open
+// that fails for lack of descriptors reads a retained archive into memory,
+// closes its file and retries. The limit applies to this test alone, in a
+// child process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_low_descriptor_limit_degrades_to_resident_inputs() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const CHILD: &str = "MISE_PKG_TEST_LOW_NOFILE_CHILD";
+    const NAME: &str = "sources::fetch::tests::a_low_descriptor_limit_degrades_to_resident_inputs";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let cache = FileCache(tempfile::tempdir().unwrap());
+    let nars: Vec<Vec<u8>> = (0..12)
+        .map(|i| {
+            let flake = format!("{{ outputs = _: {{ n = {i}; }}; }}\n");
+            let tarball = github_tarball(flake.as_bytes());
+            mise_pkg_store::source::nar_from_unpinned_tarball(&tarball, Default::default())
+                .unwrap()
+                .0
+                .archive
+                .nar()
+                .unwrap()
+                .into_owned()
+        })
+        .collect();
+    let mut nodes = serde_json::Map::new();
+    let mut inputs = serde_json::Map::new();
+    for (i, nar) in nars.iter().enumerate() {
+        super::SourceCache::store(&cache, &sri(nar), nar).unwrap();
+        nodes.insert(format!("n{i}"), github(&sri(nar), json!({})));
+        inputs.insert(format!("n{i}"), json!(format!("n{i}")));
+    }
+    nodes.insert("root".into(), json!({"inputs": inputs}));
+    let lock = json!({"version": 7, "root": "root", "nodes": nodes}).to_string();
+    // Room for four more descriptors than are open now.
+    let open = std::fs::read_dir("/dev/fd").unwrap().count() as u64;
+    let maximum = getrlimit(Resource::Nofile).maximum;
+    let current = Some(open + 4);
+    setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
+    let quarter = usize::try_from((open + 4) / 4).unwrap();
+    assert_eq!(super::max_files(), quarter, "a quarter of the soft limit");
+    let fetched =
+        FetchedSources::fetch_inner::<&[u8]>(&lock, digest(&lock), &cache, false, 64, |_| {
+            panic!("unexpected network")
+        })
+        .unwrap();
+    let retained = fetched.nars.iter().filter(|nar| !nar.is_resident()).count();
+    assert!(retained < nars.len(), "{retained} files retained");
+    for (i, nar) in nars.iter().enumerate() {
+        assert_eq!(fetched.nar(&format!("n{i}")).unwrap().unwrap(), *nar);
+    }
+}

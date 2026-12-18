@@ -81,13 +81,13 @@ fn full_nar_identity_includes_unselected_files_and_modes() {
             .verify_nar(nar.clone(), hash)
             .is_err()
         );
-        assert_eq!(entries[0], (b"".as_slice(), &Entry::Directory));
+        assert_eq!(entries[0], (b"".as_slice(), Entry::Directory));
         assert_eq!(
             entries[5],
             (
                 b"run".as_slice(),
-                &Entry::Regular {
-                    contents: b"payload",
+                Entry::Regular {
+                    contents: b"payload".as_slice().into(),
                     executable: mode
                 }
             )
@@ -153,7 +153,7 @@ fn links_are_data_even_when_the_target_exists() {
     .unwrap();
     assert!(source.file("alias").is_err());
     assert!(
-        matches!(source.entries().nth(1), Some((b"alias",Entry::Symlink{target})) if target.as_ref()==b"../outside")
+        matches!(source.entries().nth(1), Some((b"alias",Entry::Symlink{target})) if target==b"../outside")
     );
 }
 
@@ -303,7 +303,7 @@ fn large_source_verifies_the_whole_tree_and_borrows_selected_files() {
     let root = source.read_dir("").unwrap().collect::<Vec<_>>();
     assert_eq!(root.len(), 4);
     assert!(matches!(root[0], (b"alias", Entry::Symlink { .. })));
-    assert_eq!(root[2], (b"lib".as_slice(), &Entry::Directory));
+    assert_eq!(root[2], (b"lib".as_slice(), Entry::Directory));
     {
         let mut children = source.read_dir("alias").unwrap();
         assert!(matches!(

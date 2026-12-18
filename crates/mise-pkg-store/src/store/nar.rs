@@ -189,7 +189,7 @@ impl<R: Read> Sink<R> for Extraction<'_> {
         file.sync_all()
     }
 
-    fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize) -> io::Result<()> {
+    fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize, _: &R) -> io::Result<()> {
         let target = Path::new(OsStr::from_bytes(&target));
         let path = self.path(path);
         symlink(self.links.local(target, depth)?, &path)?;

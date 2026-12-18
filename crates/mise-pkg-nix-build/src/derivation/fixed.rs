@@ -943,8 +943,8 @@ fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), BuildError> {
                 contents,
                 executable,
             } => {
-                fs::File::create_new(&path)?.write_all(contents)?;
-                set_mode(&path, if *executable { 0o555 } else { 0o444 })?;
+                fs::File::create_new(&path)?.write_all(contents.bytes()?)?;
+                set_mode(&path, if executable { 0o555 } else { 0o444 })?;
             }
             Entry::Symlink { target } => {
                 #[cfg(unix)]

@@ -53,6 +53,15 @@ struct Fetched {
     last_modified: u64,
 }
 
+impl Fetched {
+    // Downloads and cache streams are read into memory, never reopened.
+    fn nar(&self) -> &[u8] {
+        self.archive
+            .resident_nar()
+            .expect("locked fetches stay resident")
+    }
+}
+
 struct Budget {
     fetches: usize,
     nar_bytes: usize,
@@ -119,7 +128,7 @@ where
         self.slots
             .iter()
             .map_while(OnceLock::get)
-            .map(|fetched| (&fetched.request, fetched.archive.nar()))
+            .map(|fetched| (&fetched.request, fetched.nar()))
     }
 
     /// The NARs of fetched trees that `closure` uses as sources, keyed by
@@ -136,7 +145,7 @@ where
             .iter()
             .map_while(OnceLock::get)
             .map(|fetched| {
-                let nar = fetched.archive.nar();
+                let nar = fetched.nar();
                 (Sha256::digest(nar).into(), nar)
             })
             .collect();
@@ -201,7 +210,7 @@ where
             Some(fetched) => fetched,
             None => {
                 let mut fetched = download(&mut *send, request, limits)?;
-                self.cache.store(&fetched.nar_hash, fetched.archive.nar())?;
+                self.cache.store(&fetched.nar_hash, fetched.nar())?;
                 let record = serde_json::json!({
                     "narHash": fetched.nar_hash,
                     "lastModified": fetched.last_modified,
@@ -225,7 +234,7 @@ where
         };
         let exceeded = || BuildError::Unsupported("locked fetches exceed their budget".into());
         budget.nar_bytes = (budget.nar_bytes)
-            .checked_sub(fetched.archive.nar().len())
+            .checked_sub(fetched.archive.nar_size())
             .ok_or_else(exceeded)?;
         budget.entries = (budget.entries)
             .checked_sub(fetched.archive.entries())
@@ -249,7 +258,13 @@ where
         let Some(reader) = self.cache.open(&nar_hash)? else {
             return Ok(None);
         };
-        let (archive, _) = cache::verify(reader, &nar_hash, limits, &request.to_string(), false)?;
+        let (archive, _) = cache::verify(
+            cache::Cached::Reader(reader),
+            &nar_hash,
+            limits,
+            &request.to_string(),
+            false,
+        )?;
         Ok(Some(Fetched {
             request: request.clone(),
             archive,
@@ -286,7 +301,7 @@ where
     fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
         let fetched = self.get(request).map_err(|err| err.to_string())?;
         Ok(FetchedArchive {
-            nar: fetched.archive.nar(),
+            nar: fetched.nar(),
             nar_hash: &fetched.nar_hash,
             last_modified: fetched.last_modified,
         })
