@@ -102,7 +102,9 @@ impl<'a> Eval<'a> {
             .bundle;
         let target = match &deps.archive_copy {
             None => return Ok(None),
-            Some(ArchiveCopy::Root(origin)) => bundle.copy_tree(*origin, root, false),
+            Some(ArchiveCopy::Root(origin)) => {
+                bundle.copy_tree(*origin, root, bundle.filtered_copy(*origin).is_some())
+            }
             Some(ArchiveCopy::Subpath(path)) => {
                 self.charge(512 + path.target_len())?;
                 let (origin, relative) = path.target();

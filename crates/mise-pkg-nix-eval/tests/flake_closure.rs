@@ -367,6 +367,43 @@ fn plain_copies_of_filtered_copies_are_exported() {
     );
 }
 
+// A module inside a filtered copy that interpolates its own root makes a
+// renamed copy of the filtered archive, which the closure exports.
+#[test]
+fn typed_roots_of_filtered_copies_are_exported() {
+    let flake = r#"{
+      outputs = { self }: let
+        tree = builtins.path {
+          path = self.outPath;
+          name = "tree";
+          filter = p: t: builtins.baseNameOf p != "drop" && builtins.baseNameOf p != "flake.nix";
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = import "${tree}/root.nix";
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("drop", "zero"),
+        ("root.nix", r#""${./.}""#),
+    ]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let tree = archive(&[("root.nix", r#""${./.}""#)]);
+    let filtered = LargeSource::verify(&tree.nar, &tree.hash).unwrap();
+    let tree_path = filtered.named_path_metered("", "tree", |_| Ok(())).unwrap();
+    // Nix copies the store path's root again under its complete basename.
+    let copied = filtered
+        .named_path_metered("", tree_path.rsplit('/').next().unwrap(), |_| Ok(()))
+        .unwrap();
+    assert_eq!(result.sources, [copied.clone()].into());
+    assert_eq!(result.generated_sources, [(copied, tree.nar)].into());
+}
+
 const ROOT: &str = include_str!("fixtures/flake-closure/app/flake.nix");
 
 fn root_lock(pkgs: &Archive) -> String {

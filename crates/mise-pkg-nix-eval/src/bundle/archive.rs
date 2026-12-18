@@ -165,7 +165,9 @@ impl<'a> Bundle<'a> {
             .map_while(OnceCell::get)
             .enumerate()
             .find_map(|(i, archive)| {
-                if archive.source >= archives.visible_sources {
+                // A filtered view is reachable only through the typed
+                // path or context the filter issued, never by its name.
+                if archive.source >= archives.visible_sources || archive.filtered.is_some() {
                     return None;
                 }
                 let rest = text.strip_prefix(archive.root.as_str())?;
