@@ -38,7 +38,6 @@ impl LocalFlake {
     /// Like [Self::plan], also supplying the trees `fetches` fetched while
     /// evaluating `closure`, as [crate::LockedFetches::plan_sources] finds
     /// them.
-    #[cfg(target_os = "linux")]
     pub fn plan_with_fetches<R: Read, F, T: Read>(
         &self,
         closure: &FlakeClosure,
