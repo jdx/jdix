@@ -32,7 +32,7 @@ struct Inputs {
     narinfos: BTreeMap<String, Option<String>>,
 }
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
