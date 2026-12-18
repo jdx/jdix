@@ -102,6 +102,11 @@ mod tests {
         assert!(VerifiedSource::verify(archive.nar(), archive.nar_hash()).is_err());
         assert!(
             TarballLimits::default()
+                .read_nar(archive.nar(), archive.nar_hash())
+                .is_err()
+        );
+        assert!(
+            TarballLimits::default()
                 .verify_nar(copy, archive.nar_hash())
                 .is_err()
         );

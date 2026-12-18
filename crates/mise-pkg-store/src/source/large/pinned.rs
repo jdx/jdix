@@ -3,6 +3,9 @@ use crate::nar;
 use crate::source::{RootPolicy, Scan, TarballLimits};
 use std::io;
 
+mod reader;
+pub use reader::ReadNarError;
+
 /// Immutable bytes verified against a caller-supplied pin. No digest or
 /// index from a cache is trusted. Every load must authenticate its own bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +21,10 @@ impl TarballLimits {
     pub fn verify_nar(self, nar: Vec<u8>, nar_hash: &str) -> io::Result<PinnedArchive> {
         let max = self.nar_bytes.min(LargeSource::MAX_NAR);
         let digest = VerifiedSource::check_digest(&nar, nar_hash, max)?;
+        self.checked_archive(nar, digest)
+    }
+
+    fn checked_archive(self, nar: Vec<u8>, digest: [u8; 32]) -> io::Result<PinnedArchive> {
         let entries = Scan::<false>::decode(&nar, nar.len(), RootPolicy::Directory)?.count;
         if entries > self.entries.min(nar::MAX_NODES) {
             return Err(nar::invalid("source archive exceeds entry limit"));

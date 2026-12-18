@@ -19,7 +19,7 @@ mod large;
 mod tarball;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::SourceSnapshot;
-pub use large::{LargeSource, PinnedArchive};
+pub use large::{LargeSource, PinnedArchive, ReadNarError};
 pub use tarball::{TarballLimits, TarballNar, nar_from_files, nar_from_tarball};
 
 use crate::nar::{self, Root, Sink, invalid};
@@ -110,7 +110,10 @@ impl<'a> VerifiedSource<'a> {
         if nar.len() > max_nar {
             return Err(invalid("source NAR exceeds size limit"));
         }
-        let digest = Sha256::digest(nar);
+        Self::check_pin(Sha256::digest(nar).into(), nar_hash)
+    }
+
+    fn check_pin(digest: [u8; 32], nar_hash: &str) -> io::Result<[u8; 32]> {
         let actual = BASE64_STANDARD.encode(digest);
         if nar_hash.strip_prefix("sha256-") != Some(&actual) {
             return Err(io::Error::new(
@@ -118,7 +121,7 @@ impl<'a> VerifiedSource<'a> {
                 format!("source NAR SHA-256 mismatch: got sha256-{actual}"),
             ));
         }
-        Ok(digest.into())
+        Ok(digest)
     }
 
     // Only after checking the size and computing the digest over these exact bytes.
