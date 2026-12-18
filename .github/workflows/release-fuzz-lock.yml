@@ -10,11 +10,12 @@ concurrency:
   group: release-fuzz-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   sync:
+    permissions:
+      contents: write
     if: >-
       github.repository == 'jdx/mise-pkg' && github.actor == 'jdx' &&
       !github.event.deleted && !contains(github.ref_name, '-tmp-') &&
@@ -30,7 +31,9 @@ jobs:
         run: bash scripts/release-fuzz-lock.sh
       - name: Commit to the original release head
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          # release-plz preserves human follow-up commits by closing the PR.
+          # Let GitHub attribute this generated commit to github-actions[bot].
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [[ -f "$RUNNER_TEMP/fuzz-lock-commit.json" ]]; then
             gh api graphql --input "$RUNNER_TEMP/fuzz-lock-commit.json"
