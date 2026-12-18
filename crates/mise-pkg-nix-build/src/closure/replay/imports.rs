@@ -245,32 +245,36 @@ impl<'a> DerivationImports<'a> {
                 Ok((path, snapshot))
             }
             Mode::Replay { store, receipts } => {
-                let receipt = receipts
-                    .iter()
-                    .find(|receipt| {
-                        let inputs = &receipt.0.inputs;
-                        inputs.snapshot == root.nar_hash()
-                            && inputs.git.is_none()
-                            && inputs.drv == producer.drv_path
-                            && inputs.target == target
-                    })
-                    .ok_or_else(|| {
-                        BuildError::Invalid(format!(
-                            "no receipt for import from {}^{}",
-                            producer.drv_path,
-                            target.output()
-                        ))
-                    })?;
-                let (plan, result) = receipt.restore(
-                    root,
-                    producer,
-                    target,
-                    store.client,
-                    (store.store, store.builds),
-                    extra,
-                )?;
-                let snapshot = plan.capture_source(&result.closure)?;
-                Ok((receipt.store_path().to_owned(), snapshot))
+                // Several receipts can match, for example from before and
+                // after a signing key rotation. Use the first that verifies.
+                let mut error = BuildError::Invalid(format!(
+                    "no receipt for import from {}^{}",
+                    producer.drv_path,
+                    target.output()
+                ));
+                for receipt in receipts.iter().filter(|receipt| {
+                    let inputs = &receipt.0.inputs;
+                    inputs.snapshot == root.nar_hash()
+                        && inputs.git.is_none()
+                        && inputs.drv == producer.drv_path
+                        && inputs.target == target
+                }) {
+                    let restored = receipt
+                        .restore(
+                            root,
+                            producer,
+                            Target::source(producer)?,
+                            store.client,
+                            (store.store, store.builds),
+                            extra,
+                        )
+                        .and_then(|(plan, result)| plan.capture_source(&result.closure));
+                    match restored {
+                        Ok(snapshot) => return Ok((receipt.store_path().to_owned(), snapshot)),
+                        Err(err) => error = err,
+                    }
+                }
+                Err(error)
             }
         }
     }

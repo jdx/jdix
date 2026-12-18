@@ -436,3 +436,37 @@ fn two_producers_reuse_one_local_build_and_replay_offline() {
         .unwrap();
     assert_eq!(replayed.closure.to_json(), expected.to_json());
 }
+
+#[test]
+fn replay_uses_the_first_receipt_that_still_verifies() {
+    let (root, sources, system) = substituted("import generated");
+    let producer = producer(&root, &sources, &system);
+    let output = || Node::File(br#""answer""#.to_vec(), false);
+    // The same output, recorded before and after a signing key rotation.
+    let mut retired = FakeCache::new();
+    retired.key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    retired.add(&producer.outputs()["out"], output(), &[]);
+    let mut current = FakeCache::new();
+    current.add(&producer.outputs()["out"], output(), &[]);
+    let dirs = Dirs::new();
+    let directories = (dirs.store.as_path(), dirs.builds.as_path());
+    let mut receipts = Vec::new();
+    for cache in [&retired, &current] {
+        let client = cache.client();
+        let mut imports =
+            DerivationImports::realize(&client, directories, |key| cache.fetch(key), no_upstream);
+        root.resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut imports)
+            .unwrap();
+        receipts.extend(imports.into_receipts());
+    }
+    let client = current.client();
+    let mut replay = DerivationImports::replay(&client, directories, &receipts);
+    root.resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut replay)
+        .unwrap();
+    // With only the retired receipt, replay fails closed.
+    let mut replay = DerivationImports::replay(&client, directories, &receipts[..1]);
+    let error = root
+        .resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut replay)
+        .unwrap_err();
+    assert!(error.to_string().contains("signature"), "{error}");
+}
