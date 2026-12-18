@@ -567,24 +567,34 @@ fn linked_input_lock(data: &Archive) -> String {
     lock(json!({ "data": node }), json!({ "data": "data" }))
 }
 
+/// The store path of the standalone link copy that `closure` names as `src`.
+fn linked_src(closure: &FlakeClosure) -> String {
+    let src = closure.derivations[&closure.drv_path].json["env"]["src"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(src.ends_with("-link"), "{src}");
+    src
+}
+
 // A retained link copied on its own from a filtered view of a locked input
-// has no archive to export, and no snapshot can stage it, so the closure
-// refuses it instead of naming a source nothing can supply.
+// has no archive to export. The closure still names it as a source, so a
+// cache can supply the outputs that need it and a local build that must
+// stage it fails when it is planned.
 #[test]
-fn links_interpolated_in_filtered_views_of_inputs_are_refused() {
+fn links_interpolated_in_filtered_views_of_inputs_are_sources_without_archives() {
     let data = linked_source();
     let flake = LINKED_VIEW.replace("FORCE", "null");
-    let error = closure(
+    let closure = closure(
         &flake,
         &linked_input_lock(&data),
         &[("data", &data)],
         "default",
     )
-    .unwrap_err();
-    assert_eq!(
-        error.root(),
-        &Error::Unsupported("imported symlink as a standalone source")
-    );
+    .unwrap();
+    let src = linked_src(&closure);
+    assert!(closure.sources.contains(&src));
+    assert!(!closure.generated_sources.contains_key(&src));
 }
 
 // The same link copied from a filtered view of the project is the project's

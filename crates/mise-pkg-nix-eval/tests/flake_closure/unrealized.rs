@@ -59,7 +59,7 @@ fn ignores_lazy_imports_and_does_not_infer_dependencies_from_text() {
 
 use super::{LargeSource, SYSTEM, archive};
 use mise_pkg_nix_eval::verified::{
-    EvaluationStep, ImportedOutput, Installable, plan_installable_at,
+    EvaluationStep, ImportedOutput, Installable, ResolvedInstallable, plan_installable_at,
 };
 use std::collections::BTreeMap;
 
@@ -496,10 +496,11 @@ fn unvisited_import_links_are_checked_relative_to_the_copied_root() {
 }
 
 // Importing a build output marks every other copy as one the project or an
-// input might supply. A link from a filtered view of a locked input still
-// has no snapshot to stage it, so the closure refuses it all the same.
+// input might supply. That is true of a filtered view of a locked input, so
+// its link is still returned as a source without an archive, as without the
+// import.
 #[test]
-fn an_import_does_not_excuse_a_link_from_a_filtered_input_view() {
+fn an_import_leaves_a_link_from_a_filtered_input_view_without_an_archive() {
     use super::nar::{file, tokens};
     let data = super::linked_source();
     let data_source = LargeSource::verify(&data.nar, &data.hash).unwrap();
@@ -536,8 +537,12 @@ fn an_import_does_not_excuse_a_link_from_a_filtered_input_view() {
     let imported =
         ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &generated)
             .unwrap();
-    assert_eq!(
-        resolve(&[imported]).unwrap_err().root(),
-        &Error::Unsupported("imported symlink as a standalone source")
-    );
+    let EvaluationStep::Resolved(ResolvedInstallable { closure, .. }) =
+        resolve(&[imported]).unwrap()
+    else {
+        panic!("expected a closure")
+    };
+    let src = super::linked_src(&closure);
+    assert!(closure.sources.contains(&src));
+    assert!(!closure.generated_sources.contains_key(&src));
 }
