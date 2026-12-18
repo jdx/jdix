@@ -63,19 +63,75 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// A store directory as long as `/nix/store` changes only those bytes, so
 /// every offset, length and string width stays valid in any format, as
 /// with Nix's own hash rewriting. Only Mach-O signatures cover the bytes.
-/// The kind of archive whose headers check the bytes a rename changes: a
-/// ZIP's CRC-32 of each entry, or a tar header's sum of its own bytes.
-pub(crate) fn checksummed_archive(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"PK\x03\x04") {
-        Some("ZIP")
-    } else if bytes.get(257..262) == Some(b"ustar") {
-        Some("tar")
-    } else {
-        None
+/// The kind of archive whose checksums cover bytes a rename could change,
+/// read with `read_at` from the `len` bytes of the original file: a rename
+/// could itself write a tar magic number. A ZIP carries each entry's CRC-32.
+/// It starts with a local header or, after a prefix such as a
+/// self-extracting stub, ends with an end record whose central directory
+/// is in place. A tar's first header checks its own sum, `ustar` or not.
+pub(crate) fn checksummed_archive(
+    len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<Option<&'static str>> {
+    let mut head = [0; 512];
+    let read = len.min(512) as usize;
+    read_at(0, &mut head[..read])?;
+    if head.starts_with(b"PK\x03\x04") {
+        return Ok(Some("ZIP"));
     }
+    if read == 512 && tar_header(&head) {
+        return Ok(Some("tar"));
+    }
+    // The end record is 22 bytes, then a comment of at most 65535.
+    let window = len.min(22 + 0xffff);
+    let mut tail = vec![0; window as usize];
+    read_at(len - window, &mut tail)?;
+    for at in memchr::memmem::rfind_iter(&tail, b"PK\x05\x06") {
+        let Some(record) = tail.get(at..at + 22) else {
+            continue;
+        };
+        let size = u32::from_le_bytes(record[12..16].try_into().unwrap());
+        let Some(start) = (len - window + at as u64).checked_sub(size.into()) else {
+            continue;
+        };
+        let mut entry = [0; 4];
+        if size >= 4 {
+            read_at(start, &mut entry)?;
+            if entry == *b"PK\x01\x02" {
+                return Ok(Some("ZIP"));
+            }
+        }
+    }
+    Ok(None)
+}
+
+// The checksum field holds the octal sum of the header's bytes, counting
+// the field itself as eight spaces.
+fn tar_header(header: &[u8; 512]) -> bool {
+    let field = &header[148..156];
+    let start = field.iter().take_while(|&&b| b == b' ').count();
+    let digits = field[start..]
+        .iter()
+        .take_while(|b| (b'0'..=b'7').contains(b))
+        .count();
+    if digits == 0 || !matches!(field.get(start + digits), None | Some(0 | b' ')) {
+        return false;
+    }
+    let recorded = field[start..start + digits]
+        .iter()
+        .fold(0u64, |sum, &b| sum * 8 + u64::from(b - b'0'));
+    let sum: u64 = header.iter().map(|&b| u64::from(b)).sum::<u64>()
+        - field.iter().map(|&b| u64::from(b)).sum::<u64>()
+        + 8 * u64::from(b' ');
+    sum == recorded
 }
 
 fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
+    let archive = checksummed_archive(bytes.len() as u64, |at, buffer| {
+        let at = at as usize;
+        buffer.copy_from_slice(&bytes[at..at + buffer.len()]);
+        Ok(())
+    })?;
     // Strings the marshal walk renamed before the stream failed to parse.
     let mut walked = false;
     if python_bytecode(bytes) {
@@ -102,7 +158,7 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     if !paths.rewrite(bytes)? && !walked {
         return Ok(false);
     }
-    if let Some(kind) = checksummed_archive(bytes) {
+    if let Some(kind) = archive {
         return Err(unsupported(format!(
             "store reference in a {kind} archive, whose checksums a rename leaves stale"
         )));
