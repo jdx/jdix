@@ -161,6 +161,7 @@ REASONS = (
     ("symlink may escape", "unsupported_symlink"),
     ("unsupported dependency symlink", "unsupported_symlink"),
     ("invalid installed Mach-O signature", "invalid_signature"),
+    # Older checkers also report "and a relocated binary" when no file changed.
     ("expected the pinned output", "unexpected_output"),
 )
 
@@ -229,7 +230,9 @@ def verify(work, checker, output, image, *, started):
 
         def install(job):
             start = time.monotonic()
-            if start >= cutoff:
+            # The cutoff leaves room for one base timeout before the job
+            # limit. A larger check must also finish within that room.
+            if start + timeout_for(job) - TIMEOUT >= cutoff:
                 return dict(test_sha256=job["test_sha256"], passed=False, expires_at=int(time.time()) + 86400,
                             seconds=0, status="worker_deadline")
             for path in job["closure"]:
@@ -257,9 +260,9 @@ def verify(work, checker, output, image, *, started):
         remaining = BUDGET["install_bytes"] - costs(jobs)["install_bytes"]
         retries = min(MAX_RETRIES, BUDGET["jobs"] - len(jobs))
         for i, (job, result) in enumerate(zip(jobs, results, strict=True)):
-            if retries <= 0 or time.monotonic() + timeout_for(job) >= cutoff:
+            if retries <= 0:
                 break
-            if result["status"] != "timeout":
+            if result["status"] != "timeout" or time.monotonic() + timeout_for(job) >= cutoff:
                 continue
             size = costs([job])["install_bytes"]
             if size <= remaining:

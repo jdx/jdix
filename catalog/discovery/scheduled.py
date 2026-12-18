@@ -231,7 +231,7 @@ def recover_offers(root, queue):
         daily_scan.document(queue, dict(source=result["source"], jobs=jobs))
 
 
-def scan(root, cli, *, started=None, native=False, recovering=False, prioritize=False):
+def scan(root, cli, *, started=None, native=False, recovering=False, prioritize=False, step_summary=None):
     workspace = root / "workspace"
     report = root / "report"
     queue = workspace / "native-queue.json"
@@ -260,8 +260,9 @@ def scan(root, cli, *, started=None, native=False, recovering=False, prioritize=
     require(sum(path.stat().st_size for path in root.rglob("*") if path.is_file()) <= MAX_STATE,
             "discovery checkpoint exceeds the upload budget")
     # The job page shows what this run collected and held, and why. It
-    # lives outside the checkpoint, so resuming never depends on it.
-    if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+    # lives outside the checkpoint, so resuming never depends on it. Only
+    # the CLI passes the page, so unit tests in the same step never write it.
+    if step_summary:
         with open(step_summary, "a", encoding="utf-8") as stream:
             stream.write(summary.discovery(result, signed, outcomes, offered, deferred))
 
@@ -274,6 +275,7 @@ if __name__ == "__main__":
         scan(Path(sys.argv[2]), Path(sys.argv[3]), started=float(os.environ.get("DISCOVERY_STARTED", time.time())),
              prioritize=os.environ.get("NIX_REGISTRY_ORDER") == "true",
              native=os.environ.get("NIX_NATIVE_VERIFY_ENABLED") == "true",
-             recovering=bool(os.environ.get("RECOVER_RUN", "").strip()))
+             recovering=bool(os.environ.get("RECOVER_RUN", "").strip()),
+             step_summary=os.environ.get("GITHUB_STEP_SUMMARY"))
     else:
         sys.exit("usage: scheduled restore ROOT | scheduled scan ROOT CLI")

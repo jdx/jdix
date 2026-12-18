@@ -17,7 +17,11 @@ class Summary(unittest.TestCase):
         text = summary.discovery(result, {"a.x86_64-linux"}, outcomes, {"a.x86_64-linux"}, set())
         self.assertIn("Signed jobs for native verification: **1** (1 offered now, 0 deferred)", text)
         self.assertIn("| `closure\\_limit` | 1 | held: closure has more than 48 objects |", text)
-        self.assertIn("retry: transient network error", text)
+        self.assertIn("retry once: transient network error", text)
+        for outcome in ("http_403", "http_502", "unsuccessful_build", "finished_build_failure"):
+            self.assertTrue(summary.describe(outcome).startswith("retry once"), outcome)
+        self.assertTrue(summary.describe("request_budget_hydra.nixos.org").startswith("retry: request budget"))
+        self.assertEqual(summary.describe("http_404"), "held: no Hydra job or cache entry")
         self.assertIn("- c.aarch64-darwin: `http\\_404`", text)
         self.assertNotIn("- a.x86_64-linux", text)
 

@@ -207,11 +207,8 @@ class Checkpoints(unittest.TestCase):
             root = self.root / str(calls) / outcome
             root.mkdir(parents=True)
             job_summary = self.root / f"summary-{calls}-{outcome}.md"
-            with (
-                patch.object(scheduled.daily_scan, "run", side_effect=page) as scan,
-                patch.dict(scheduled.os.environ, GITHUB_STEP_SUMMARY=str(job_summary)),
-            ):
-                scheduled.scan(root, None)
+            with patch.object(scheduled.daily_scan, "run", side_effect=page) as scan:
+                scheduled.scan(root, None, step_summary=job_summary)
                 self.assertEqual(scan.call_count, calls)
                 # The job page explains every page's outcomes, outside the checkpoint.
                 text = job_summary.read_text()

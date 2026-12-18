@@ -10,13 +10,13 @@ from pathlib import Path
 import re
 import sys
 
+from catalog.discovery.daily_scan import RETRY_ONCE, RETRYABLE
+
 # Why discovery kept a job out of native verification, or will try it again.
 OUTCOMES = {
     "signed_closure": "collected a complete signed closure",
     "closure_limit": "held: closure has more than 48 objects",
     "http_404": "held: no Hydra job or cache entry",
-    "unsuccessful_build": "held: Hydra build did not succeed",
-    "finished_build_failure": "retry: Hydra build failed, one retry allowed",
     "invalid_build": "held: Hydra build metadata did not verify",
 }
 # Why a native check failed. Each label comes from native_worker.reason.
@@ -29,7 +29,7 @@ REASONS = {
     "reference_outside_closure": "excluded: a file names a store path outside the signed closure",
     "unsupported_symlink": "excluded: a dependency has a link that could leave its store object",
     "invalid_signature": "failed: macOS rejected the re-signed executable",
-    "unexpected_output": "failed: installed a different output than pinned",
+    "unexpected_output": "failed: the install did not produce the pinned output, or relocated no file",
     "timeout": "retry: the check ran out of time",
     "worker_deadline": "retry: the worker reached its install cutoff",
     "archive_unavailable": "retry: a cache archive could not be downloaded",
@@ -45,8 +45,11 @@ def cell(text, limit=160):
 
 
 def describe(outcome):
-    if outcome.startswith(("transport_failure_", "request_budget_")) or outcome in ("http_429", "http_503"):
-        return "retry: transient network error or request budget, next run continues"
+    # Mirrors the page retry rules in daily_scan.
+    if outcome.startswith("request_budget_"):
+        return "retry: request budget reached, the next run continues"
+    if outcome.startswith(RETRYABLE) or outcome in RETRY_ONCE:
+        return "retry once: transient network error or Hydra build failure, then held"
     return OUTCOMES.get(outcome, "held")
 
 

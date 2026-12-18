@@ -121,6 +121,35 @@ class NativeWorker(unittest.TestCase):
         job["closure"] = {self.path: dict(self.obj, nar_bytes=4 << 30)}
         self.assertEqual(worker.timeout_for(job), worker.MAX_TIMEOUT)
 
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_near_the_cutoff_large_checks_wait_and_timeouts_still_retry(self, machine, system):
+        # 150 seconds before the cutoff a 260-second check would overrun
+        # the job, so it never starts, yet a later timeout is retried.
+        big = dict(self.obj, nar_bytes=200 << 20)
+        self.work["records"][0]["closure"] = {self.path: big}
+        self.work["costs"] = worker.costs(self.work["records"])
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        calls = []
+
+        def check(host, binary, cache, pins, timeout=None):
+            if not pins:
+                return subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
+            calls.append((pins[0]["tool"], timeout))
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired([], timeout)
+            message = f"Checking {host} b@1 ({self.path})\n1 verified objects,"
+            return subprocess.CompletedProcess([], 0, message.encode(), b"")
+
+        output = self.root / "out"
+        with patch.object(worker, "stage", return_value={}), patch.object(worker, "check", side_effect=check):
+            worker.verify(self.work, checker, output, "fixture", started=time.time() - worker.INSTALL_CUTOFF + 150)
+        self.assertEqual(calls, [("b", worker.TIMEOUT)] * 2)
+        receipts = json.loads((output / "receipts.json").read_bytes())
+        self.assertEqual([r["status"] for r in receipts], ["worker_deadline", 0])
+        self.assertTrue(receipts[1]["retried_timeout"] and receipts[1]["passed"])
+
     def test_failure_reasons_label_but_never_pass(self):
         cases = [
             ("timeout", "", "timeout"),
