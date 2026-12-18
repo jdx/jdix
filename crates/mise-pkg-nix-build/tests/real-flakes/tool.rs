@@ -3,15 +3,21 @@
 //! `fetch` downloads and verifies every locked input into a NAR cache.
 //! `eval` reads only that cache and fails closed on a miss, unless
 //! `REAL_FLAKES_FETCH=1` lets it download the sources evaluation locks
-//! itself (`fetchTree`, `fetchTarball`) into the same cache. `realize`
+//! itself (`fetchTree`, `fetchTarball`) into the same cache. With
+//! `REAL_FLAKES_IFD=<dir>`, `eval` realizes the outputs evaluation reads
+//! (import from derivation) in private directories under `<dir>`, from
+//! the cache.nixos.org mirror at `REAL_FLAKES_MIRROR` and local builds,
+//! then replays the evaluation offline from the receipts. `realize`
 //! plans and realizes one package through `ClosurePlan` against a local
 //! binary cache mirror.
 use mise_pkg_nix_build::{
-    BuildError, ClosureProfile, Installable, LocalFlake, LockedFetchPolicy, LockedFetches,
-    Request, SourceCache,
+    BuildError, ClosureProfile, DerivationImports, FetchedSources, Installable, LocalFlake,
+    LockedFetchPolicy, LockedFetcher, LockedFetches, Request, ResolvedInstallable, SourceCache,
 };
+use mise_pkg_store::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -74,7 +80,11 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         .map_or(0, |d| d.subsec_nanos());
     for attempt in 0..64u32 {
         let tmp = path.with_extension(format!("tmp{}-{nanos}-{attempt}", std::process::id()));
-        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -270,21 +280,42 @@ fn eval(args: &[String]) -> Value {
     let eval_start = Instant::now();
     let online = std::env::var("REAL_FLAKES_FETCH").as_deref() == Ok("1");
     let transport = move |request: &Request<'_>| {
-        if online { curl(request) } else { offline(request) }
+        if online {
+            curl(request)
+        } else {
+            offline(request)
+        }
     };
     let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
-    let resolved = root.resolve_installable_with_fetches(
-        &inputs,
-        "x86_64-linux",
-        installable(kind, name),
-        &fetches,
-    );
+    let mut imports = Value::Null;
+    let resolved = match std::env::var_os("REAL_FLAKES_IFD") {
+        Some(work) => resolve_with_imports(
+            &root,
+            &inputs,
+            installable(kind, name),
+            &fetches,
+            (Path::new(&work), online),
+            &mut imports,
+        ),
+        None => root.resolve_installable_with_fetches(
+            &inputs,
+            "x86_64-linux",
+            installable(kind, name),
+            &fetches,
+        ),
+    };
     let eval_ms = eval_start.elapsed().as_millis();
     let timing = json!({
+        "imports": imports,
         "snapshot_ms": snapshot_ms,
         "inputs_ms": inputs_ms,
         "eval_ms": eval_ms,
         "locked_fetches": fetches.fetched().count(),
+        // For `run.py --ifd`, which adds these trees to Nix's store.
+        "fetched_nar_hashes": fetches
+            .fetched()
+            .filter_map(|(request, _)| Some(fetches.fetch(request).ok()?.nar_hash.to_owned()))
+            .collect::<Vec<_>>(),
         "locked_downloads": fetches.downloads(),
     });
     match resolved {
@@ -311,6 +342,68 @@ fn eval(args: &[String]) -> Value {
             value
         }
     }
+}
+
+/// Resolve with import from derivation, as Nix does by default, then
+/// resolve again offline from the receipts in the same directories.
+fn resolve_with_imports<F, R>(
+    root: &LocalFlake,
+    inputs: &FetchedSources,
+    selected: Installable<'_>,
+    fetches: &LockedFetches<'_, F>,
+    (work, online): (&Path, bool),
+    report: &mut Value,
+) -> Result<ResolvedInstallable, BuildError>
+where
+    F: FnMut(&Request<'_>) -> io::Result<R> + Send,
+    R: Read,
+{
+    let mirror = std::env::var_os("REAL_FLAKES_MIRROR").expect("REAL_FLAKES_MIRROR");
+    let mirror = RefCell::new(realize::Mirror::new(mirror.into(), online));
+    let client = Client::default();
+    let store = realize::private_dir(&work.join("s"))?;
+    let builds = realize::private_dir(&work.join("b"))?;
+    let directories = (store.as_path(), builds.as_path());
+    let start = Instant::now();
+    let mut imports = DerivationImports::realize(
+        &client,
+        directories,
+        |key| {
+            let url = format!("{}{key}", realize::CACHE);
+            mirror.borrow_mut().get("cache", key, &url)
+        },
+        |url| mirror.borrow_mut().get("upstream", url, url),
+    )
+    .with_fetches(fetches);
+    let resolved =
+        root.resolve_with_derivation_imports(inputs, "x86_64-linux", selected, &mut imports);
+    let receipts = imports.into_receipts();
+    *report = json!({
+        "realize_ms": start.elapsed().as_millis(),
+        "outputs": receipts.iter().map(|r| json!({
+            "drv": r.drv_path(),
+            "output": r.output(),
+            "store_path": r.store_path(),
+            "built": r.built().iter().map(|b| &b.drv).collect::<BTreeSet<_>>(),
+            "fetched": r.fetched().len(),
+        })).collect::<Vec<_>>(),
+    });
+    let resolved = resolved?;
+    if receipts.is_empty() {
+        return Ok(resolved);
+    }
+    // Offline: no cache request, download or builder, only the receipts.
+    let start = Instant::now();
+    let mut replay =
+        DerivationImports::replay(&client, directories, &receipts).with_fetches(fetches);
+    report["replay"] =
+        match root.resolve_with_derivation_imports(inputs, "x86_64-linux", selected, &mut replay) {
+            Ok(again) if again.closure.to_json() == resolved.closure.to_json() => json!("ok"),
+            Ok(again) => json!(format!("replay selected {}", again.closure.drv_path)),
+            Err(err) => json!(err.to_string()),
+        };
+    report["replay_ms"] = json!(start.elapsed().as_millis());
+    Ok(resolved)
 }
 
 fn fetch(args: &[String]) -> Value {

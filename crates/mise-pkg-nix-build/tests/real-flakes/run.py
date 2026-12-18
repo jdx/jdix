@@ -49,6 +49,16 @@ NIX_OPTIONS = [
     "--option", "allow-import-from-derivation", "false",
     "--option", "use-registries", "false",
 ]
+# With `--ifd`, as Nix's defaults: realize what evaluation reads by
+# substitution, then local builds. The substituter is a file:// copy of
+# the signed cache.nixos.org objects in the mirror, so Nix needs no
+# network. Nix cannot create its build sandbox inside Bubblewrap (no
+# nested user namespaces), so its builds run in the outer one.
+IFD_OPTIONS = {
+    "substituters": "file:///ifd-cache",
+    "max-jobs": "1",
+    "allow-import-from-derivation": "true",
+}
 CATEGORY = {"package": "packages", "shell": "devShells", "app": "apps"}
 FLAKE = "git+file:///project?shallow=1"
 # One evaluation per category, so a category that fails to evaluate (for
@@ -115,7 +125,9 @@ ONLINE_MOUNTS = ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
 class Nix:
     """Official Nix in a network-less sandbox with a private chroot store.
     With `online`, the sandbox shares the network so Nix can fill its own
-    fetcher cache for sources that evaluation fetches."""
+    fetcher cache for sources that evaluation fetches. With `ifd`, the
+    same private store is mounted at /nix, where Nix can build without
+    its own sandbox, and Nix's own closure is mounted into it."""
 
     def _unpack(self, data):
         self.data = data
@@ -131,16 +143,37 @@ class Nix:
                  "nix-2.36.0-x86_64-linux/store"],
                 check=True,
             )
+        # Registers Nix's own closure in a store that --ifd mounts at /nix.
+        self.reginfo = data / "nix" / ".reginfo"
+        if not self.reginfo.exists():
+            subprocess.run(
+                ["tar", "-xJf", data / "nix-2.36.0-x86_64-linux.tar.xz", "-C", data / "nix",
+                 "--strip-components=1", "nix-2.36.0-x86_64-linux/.reginfo"],
+                check=True,
+            )
 
-    def __init__(self, data, online=False):
+    def __init__(self, data, online=False, ifd=False):
         self.online = online
+        self.ifd = ifd
         self._unpack(data)
+
+    def store_mounts(self, work):
+        if not self.ifd:
+            return ["--ro-bind", str(self.store), "/nix/store", "--setenv", "NIX_REMOTE", "/work/root"]
+        (work / "root" / "nix" / "store").mkdir(parents=True, exist_ok=True)
+        mounts = ["--bind", str(work / "root" / "nix"), "/nix", "--setenv", "NIX_REMOTE", "local",
+                  "--bind", str(self.data / "ifd-cache"), "/ifd-cache"]
+        for path in sorted(self.store.iterdir()):
+            mounts += ["--ro-bind", str(path), f"/nix/store/{path.name}"]
+        return mounts
 
     def command(self, work, project, args, extra_mounts=(), program=NIX):
         mounts = []
         for source, target in extra_mounts:
             mounts += ["--ro-bind", str(source), target]
         options = NIX_OPTIONS if program == NIX else []
+        if self.ifd and program == NIX:
+            options = ifd_options(options)
         network = []
         if self.online and program == NIX:
             # Only to fill Nix's own fetcher cache in the work directory.
@@ -154,11 +187,10 @@ class Nix:
         return [
             "/usr/bin/bwrap", "--unshare-all", *(["--share-net"] if network else []),
             "--die-with-parent", "--new-session",
-            "--clearenv", "--ro-bind", str(self.store), "/nix/store",
-            "--ro-bind", str(project), "/project", *mounts, *network,
-            "--bind", str(work), "/work", "--chdir", "/work", "--proc", "/proc",
+            "--clearenv", "--ro-bind", str(project), "/project", *mounts, *network,
+            "--bind", str(work), "/work", *self.store_mounts(work), "--chdir", "/work", "--proc", "/proc",
             "--dev", "/dev", "--setenv", "HOME", "/work/home", "--setenv", "TMPDIR", "/work/tmp",
-            "--setenv", "NIX_REMOTE", "/work/root", "--setenv", "NIX_CONFIG", "",
+            "--setenv", "NIX_CONFIG", "",
         ], [program, *options, *args]
 
     def run(self, work, project, args, out, err, extra_mounts=(), program=NIX, stdin=None):
@@ -170,6 +202,21 @@ class Nix:
                 return measured(sandbox, inner, stdout, stderr, stdin=source)
 
 
+def ifd_options(options):
+    # Without network, Nix also disables substitution unless told otherwise.
+    out, rest = ["--option", "sandbox", "false", "--option", "substitute", "true"], list(options)
+    while rest:
+        option = rest.pop(0)
+        if option in ("--no-substitute", "--offline"):
+            continue
+        if option == "--option" and rest[0] in IFD_OPTIONS:
+            out += [option, rest[0], IFD_OPTIONS[rest[0]]]
+            del rest[:2]
+            continue
+        out.append(option)
+    return out
+
+
 def lock_nar_hashes(project):
     lock = json.loads((project / "flake.lock").read_text())
     return sorted({
@@ -179,12 +226,50 @@ def lock_nar_hashes(project):
     })
 
 
-def seed(nix, data, pid, work):
+def ifd_cache(data):
+    """A file:// binary cache of the signed cache.nixos.org objects in the
+    mirror: every narinfo by its hash part, every NAR by its URL. Keys the
+    mirror lacks or recorded as 404 are absent here too."""
+    cache, mirror = data / "ifd-cache", data / "mirror" / "cache"
+    (cache / "nar").mkdir(parents=True, exist_ok=True)
+    (cache / "nix-cache-info").write_text("StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 30\n")
+    if not mirror.is_dir():
+        return
+    for entry in mirror.iterdir():
+        if entry.suffix or entry.stat().st_size > 65536:
+            continue
+        try:
+            text = entry.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not text.startswith("StorePath: /nix/store/"):
+            continue
+        fields = dict(line.split(": ", 1) for line in text.splitlines() if ": " in line)
+        url = fields.get("URL", "")
+        nar = mirror / hashlib.sha256(url.encode()).hexdigest()
+        if not url.startswith("nar/") or "/" in url[4:] or not nar.exists():
+            continue
+        target = cache / url
+        if not target.exists():
+            os.link(nar, target)
+        info = cache / (fields["StorePath"][len("/nix/store/"):][:32] + ".narinfo")
+        if not info.exists():
+            info.write_text(text)
+
+
+def seed(nix, data, pid, work, extra=()):
     """Restore each verified input NAR and add it to the private store under
-    the name every fetcher here uses, `source`."""
+    the name every fetcher here uses, `source`. `extra` lists the trees the
+    native side fetched during evaluation, for Nix without network."""
     project = data / "git" / pid
     log = work / "seed.log"
-    for sri in lock_nar_hashes(project):
+    if nix.ifd and not (work / "seeded" / "reginfo").exists():
+        rc, *_ = nix.run(work, project, ["--load-db"], log, work / "seed.err",
+                         program=NIX.replace("/bin/nix", "/bin/nix-store"), stdin=nix.reginfo)
+        if rc:
+            return f"registering Nix failed: {(work / 'seed.err').read_text()[-500:]}"
+        (work / "seeded" / "reginfo").write_text("")
+    for sri in sorted(set(lock_nar_hashes(project)) | set(extra)):
         key = hashlib.sha256(sri.encode()).hexdigest()
         marker = work / "seeded" / key
         if marker.exists():
@@ -269,6 +354,28 @@ def compare(native_doc, nix_doc, nix_root):
     }
 
 
+def native_ifd(data, binary, pid, kind, name, out, ifd, stdout, stderr):
+    """The native side with import from derivation, outside Bubblewrap: its
+    builds run in the library's own Bubblewrap sandbox, which cannot nest.
+    It may download sources that evaluation locks itself, and fills the
+    cache.nixos.org mirror. Returns (exit code, seconds, peak RSS in MiB)."""
+    project = data / "git" / pid
+    rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
+    (data / "mirror").mkdir(exist_ok=True)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(ifd), "REAL_FLAKES_FETCH": "1",
+           "REAL_FLAKES_MIRROR": str(data / "mirror"), "REAL_FLAKES_IFD": str(ifd)}
+    with tempfile.TemporaryDirectory() as report:
+        cmd = ["timeout", "-k", "5", str(TIMEOUT), *prlimit(), "/usr/bin/time", "-f", "%e %M",
+               "-o", f"{report}/time", str(binary), "eval", str(data / "nars"), kind, name, str(out),
+               str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified]
+        rc = subprocess.run(cmd, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL, env=env).returncode
+        try:
+            fields = Path(report, "time").read_text().split()
+            return rc, float(fields[-2]), round(int(fields[-1]) / 1024)
+        except (OSError, IndexError, ValueError):
+            return rc, None, None
+
+
 def native_command(data, binary, pid, kind, name, out, online=False):
     """With `online`, the tool may download sources that evaluation locks
     itself into the NAR cache. Otherwise it has no network and reads the
@@ -327,8 +434,14 @@ def run_project(data, binary, nix, pid, slug, kinds):
         # Native, with the same selection rule as the CLI.
         native_out = out / f"{kind}.native.json"
         with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
-            rc, secs, rss = measured(*native_command(data, binary, pid, kind, name, native_out, nix.online),
-                                     so, se, mounts=[])
+            if nix.ifd:
+                ifd = work / f"ifd-{kind}"
+                clear(ifd)
+                ifd.mkdir(mode=0o700)
+                rc, secs, rss = native_ifd(data, binary, pid, kind, name, native_out, ifd, so, se)
+            else:
+                rc, secs, rss = measured(*native_command(data, binary, pid, kind, name, native_out, nix.online),
+                                         so, se, mounts=[])
         try:
             native = json.loads((out / f"{kind}.native.out").read_text().splitlines()[-1])
         except (IndexError, json.JSONDecodeError):
@@ -338,6 +451,11 @@ def run_project(data, binary, nix, pid, slug, kinds):
         if nix_root_hash and native.get("root_nar_hash") and native["root_nar_hash"] != nix_root_hash:
             native["root_hash_mismatch"] = nix_root_hash
         row["native"] = native
+        if nix.ifd:
+            ifd_cache(data)
+            error = seed(nix, data, pid, work, native.get("timing", {}).get("fetched_nar_hashes", []))
+            if error:
+                native["seed_error"] = error
         # Official.
         nix_row = {}
         if attribute is None:
@@ -391,6 +509,13 @@ def run_project(data, binary, nix, pid, slug, kinds):
         row["verdict"] = verdict(row, out, kind)
         rows.append(row)
     return rows
+
+
+def clear(path):
+    """Remove a private store, whose objects are read-only."""
+    if path.exists():
+        subprocess.run(["chmod", "-R", "u+w", path], check=False)
+        shutil.rmtree(path)
 
 
 def verdict(row, out, kind):
@@ -521,12 +646,17 @@ def main():
     parser.add_argument("--fetch", action="store_true",
                         help="compare with the network, so both sides can fetch and cache "
                              "sources that evaluation locks itself")
+    parser.add_argument("--ifd", action="store_true",
+                        help="allow import from derivation on both sides: substitution from "
+                             "cache.nixos.org, then local builds (see README)")
     args = parser.parse_args()
     data = args.data.resolve()
     binary = data / "bin" / "real-flakes"
     binary.parent.mkdir(exist_ok=True)
     shutil.copy2(args.binary, binary)
-    nix = Nix(data, online=args.fetch)
+    nix = Nix(data, online=args.fetch, ifd=args.ifd)
+    if args.ifd:
+        ifd_cache(data)
     cohort = [line.split("\t") for line in (data / "cohort.tsv").read_text().splitlines() if line]
     if args.only:
         cohort = [row for row in cohort if row[0] in args.only]

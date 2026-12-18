@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-const CACHE: &str = "https://cache.nixos.org/";
+pub(crate) const CACHE: &str = "https://cache.nixos.org/";
 
-struct Mirror {
+pub(crate) struct Mirror {
     dir: PathBuf,
     online: bool,
     requests: usize,
@@ -26,6 +26,15 @@ struct Mirror {
 }
 
 impl Mirror {
+    pub(crate) fn new(dir: PathBuf, online: bool) -> Self {
+        Self {
+            dir,
+            online,
+            requests: 0,
+            downloads: 0,
+        }
+    }
+
     fn file(&self, namespace: &str, key: &str) -> PathBuf {
         self.dir
             .join(namespace)
@@ -33,7 +42,12 @@ impl Mirror {
     }
 
     /// NotFound only for a definite 404, as the planner requires.
-    fn get(&mut self, namespace: &str, key: &str, url: &str) -> io::Result<Cursor<Vec<u8>>> {
+    pub(crate) fn get(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        url: &str,
+    ) -> io::Result<Cursor<Vec<u8>>> {
         self.requests += 1;
         let file = self.file(namespace, key);
         let missing = file.with_extension("404");
@@ -113,7 +127,7 @@ impl Mirror {
     }
 }
 
-fn private_dir(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn private_dir(path: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     path.canonicalize()

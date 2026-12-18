@@ -75,6 +75,7 @@ export MISE_PKG_TEST_NIX_ARCHIVE=~/Downloads/nix-2.36.0-x86_64-linux.tar.xz
 bin=$(bash $tool/prepare.sh "$data")             # network: Git + locked inputs
 python3 -I $tool/run.py "$data" "$bin"           # compare, about 4 minutes
 python3 -I $tool/run.py "$data" "$bin" --fetch   # compare, fetching during evaluation
+python3 -I $tool/run.py "$data" "$bin" --ifd     # compare, with import from derivation
 python3 -I $tool/run.py "$data" "$bin" --realize # build and run packages
 python3 -I $tool/report.py "$data/results"       # Markdown tables
 ```
@@ -118,8 +119,36 @@ With `--fetch`, the evaluated flakes choose HTTPS URLs that both sides
 request from this machine's network, as `nix` itself would. A hash check
 rejects a wrong response only after the request. Use `--fetch` only on a
 network where that is acceptable, with no private HTTPS services
-reachable that a flake should not reach. The native side also offers explicit `FetchTree` grants, shallow Git demands
-and a trusted import-from-derivation callback. This harness does not
-enable them.
+reachable that a flake should not reach. The native side also offers explicit `FetchTree` grants and shallow
+Git demands. This harness does not enable them.
+
+## Import from derivation
+
+Without `--ifd`, both sides refuse to read a derivation output during
+evaluation. `--ifd` allows it on both sides, as Nix does by default, and
+compares the result:
+
+- **Native**: `DerivationImports::realize` through
+  `LocalFlake::resolve_with_derivation_imports`. Each demanded output
+  comes from the cache.nixos.org mirror (filled online, as in
+  `--realize`), and any miss is built in the library's Bubblewrap sandbox
+  in fresh private directories under `work/<id>/ifd-<kind>`. Evaluation
+  may also fetch the sources it locks itself, as with `--fetch`. Then the
+  same process resolves again with `DerivationImports::replay`, offline
+  from the receipts, and reports in `timing.imports` whether that replay
+  selected the same closure.
+- **Official**: Nix with `allow-import-from-derivation = true` and
+  substitution from a `file://` binary cache that `ifd-cache/` rebuilds
+  from the signed narinfos and NARs in the mirror. Nix's sandbox still has
+  no network. The trees the native side fetched during evaluation are
+  added to Nix's store as `source`, like the locked inputs. Run `--fetch`
+  first for any fetches Nix makes before reaching them.
+
+Unprivileged user namespaces cannot nest inside Bubblewrap on hosts that
+restrict them with AppArmor, as Ubuntu does. So in this mode the native tool
+runs outside the outer sandbox, while its builds still run in the
+library's own sandbox. Nix uses the private store mounted at `/nix` with
+`sandbox = false`, so its builds run directly in the outer, network-less
+sandbox.
 
 The results from 2026-12-18 are in the pull request that added this harness.
