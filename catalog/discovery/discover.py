@@ -20,10 +20,25 @@ HYDRA = "hydra.nixos.org"
 GITHUB = "api.github.com"
 # Attribute -> (official release repository, tag prefix, executable output).
 PROJECTS = {
+    "age": ("FiloSottile/age", "v", "out"),
+    "atlantis": ("runatlantis/atlantis", "v", "out"),
+    "brig": ("sahib/brig", "v", "out"),
+    "dcm2niix": ("rordenlab/dcm2niix", "v", "out"),
+    "diego": ("kent-tokyo/diego", "v", "out"),
+    "ghalint": ("suzuki-shunsuke/ghalint", "v", "out"),
+    "gitcs": ("hrtsegv/gitcs", "v", "out"),
     "gum": ("charmbracelet/gum", "v", "out"),
+    "http-nu": ("cablehead/http-nu", "v", "out"),
     "jq": ("jqlang/jq", "jq-", "bin"),
     "miller": ("johnkerl/miller", "v", "out"),
+    "papilo": ("scipopt/papilo", "v", "out"),
+    "pnpm-shell-completion": ("g-plane/pnpm-shell-completion", "v", "out"),
+    "pspg": ("okbob/pspg", "", "out"),
     "shfmt": ("mvdan/sh", "v", "out"),
+    "sshping": ("spook/sshping", "v", "out"),
+    "terminalmap": ("psmux/TerminalMap", "v", "out"),
+    "tokstat": ("pbek/tokstat", "v", "out"),
+    "url-parser": ("thegeeklab/url-parser", "v", "out"),
     "yq-go": ("mikefarah/yq", "v", "out"),
 }
 NIXPKGS = {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}
