@@ -8,7 +8,7 @@ use std::io;
 mod file;
 mod reader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use file::FileNar;
+pub(crate) use file::{Ahead, FileNar};
 pub use reader::ReadNarError;
 
 /// Immutable bytes verified against a caller-supplied pin. No digest or

@@ -54,36 +54,72 @@ impl FileNar {
         Ok(cell.get().expect("body set above"))
     }
 
-    // Read whole blocks, at most a chunk at a time, and check each one
-    // before passing the requested part of it to `f`.
+    // Read only the blocks a range covers.
     pub(crate) fn each(
         &self,
         offset: u32,
         len: u32,
+        f: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.each_ahead(&mut Ahead::default(), offset, len, offset + len, f)
+    }
+
+    // Pass the bytes of a range to `f` in order. Serve what `ahead` holds
+    // and refill it with whole checked blocks, from the first block still
+    // needed up to `limit` and at most a chunk at a time. A walk in archive
+    // order that shares `ahead` reads and checks each block about once.
+    pub(crate) fn each_ahead(
+        &self,
+        ahead: &mut Ahead,
+        offset: u32,
+        len: u32,
+        limit: u32,
         mut f: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let (start, end) = (offset as usize, offset as usize + len as usize);
-        if end > self.size as usize {
+        let (mut start, end) = (offset as usize, offset as usize + len as usize);
+        let size = self.size as usize;
+        if end > size {
             return Err(invalid("range outside the verified source NAR"));
         }
-        let mut buf = Vec::new();
-        let mut from = start / BLOCK * BLOCK;
-        while from < end {
-            let to = (from + CHUNK)
-                .min(end.next_multiple_of(BLOCK))
-                .min(self.size as usize);
-            buf.resize(to - from, 0);
-            self.file.read_exact_at(&mut buf, from as u64)?;
-            for (i, block) in buf.chunks(BLOCK).enumerate() {
-                if Sha256::digest(block)[..] != self.blocks[from / BLOCK + i] {
-                    return Err(invalid("cached source NAR changed after verification"));
+        let limit = (limit as usize).clamp(end, size);
+        while start < end {
+            if !(ahead.from..ahead.from + ahead.buf.len()).contains(&start) {
+                let from = start / BLOCK * BLOCK;
+                let to = (from + CHUNK).min(limit.next_multiple_of(BLOCK)).min(size);
+                ahead.buf.resize(to - from, 0);
+                let checked = self
+                    .file
+                    .read_exact_at(&mut ahead.buf, from as u64)
+                    .and_then(|()| self.check(from, &ahead.buf));
+                if let Err(err) = checked {
+                    ahead.buf.clear();
+                    return Err(err);
                 }
+                ahead.from = from;
             }
-            f(&buf[start.max(from) - from..end.min(to) - from])?;
-            from = to;
+            let stop = end.min(ahead.from + ahead.buf.len());
+            f(&ahead.buf[start - ahead.from..stop - ahead.from])?;
+            start = stop;
         }
         Ok(())
     }
+
+    // `bytes` starts at a block boundary and ends at one or at the end.
+    fn check(&self, from: usize, bytes: &[u8]) -> io::Result<()> {
+        for (i, block) in bytes.chunks(BLOCK).enumerate() {
+            if Sha256::digest(block)[..] != self.blocks[from / BLOCK + i] {
+                return Err(invalid("cached source NAR changed after verification"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checked bytes kept between reads of one walk. Empty when a read fails.
+#[derive(Default)]
+pub(crate) struct Ahead {
+    from: usize,
+    buf: Vec<u8>,
 }
 
 impl TarballLimits {

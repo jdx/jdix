@@ -3,7 +3,8 @@ mod inspection;
 pub use inspection::SourceIndex;
 
 use super::{
-    Entry, HEADER, Limited, MAX_PATH, Raw, RawKind, VerifiedSource, invalid, io, validate_path,
+    Entry, HEADER, Limited, MAX_PATH, Raw, RawKind, VerifiedSource, Window, invalid, io,
+    validate_path,
 };
 use crate::nar;
 use sha2::{Digest, Sha256};
@@ -23,7 +24,7 @@ pub struct LargeSource<'a>(VerifiedSource<'a>);
 
 mod pinned;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) use pinned::FileNar;
+pub(super) use pinned::{Ahead, FileNar};
 pub use pinned::{PinnedArchive, ReadNarError};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -163,11 +164,19 @@ impl<'a> LargeSource<'a> {
     ) -> io::Result<()> {
         let (resolved, entry) = self.resolve(path)?;
         nar::write_string(out, nar::MAGIC)?;
-        if matches!(entry, Entry::Directory) {
-            self.write_filtered_dir(resolved.as_bytes(), out, include)
-        } else {
-            self.write_node(self.indexed(&resolved)?, out)
+        let node = self.indexed(&resolved)?;
+        if !matches!(entry, Entry::Directory) {
+            return self.write_node(node, out);
         }
+        // Children follow their directory in archive order. Read ahead to
+        // the end of its node, or as far as needed when a filtered view
+        // kept no node for it.
+        let limit = match node.len {
+            0 => u32::MAX,
+            len => node.start + len,
+        };
+        let mut window = Window::new(self.0.backing, limit);
+        self.write_filtered_dir(resolved.as_bytes(), out, include, &mut window)
     }
 
     fn write_filtered_dir(
@@ -175,6 +184,7 @@ impl<'a> LargeSource<'a> {
         dir: &[u8],
         out: &mut impl Write,
         include: &mut impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+        window: &mut Window<'a>,
     ) -> io::Result<()> {
         for token in [b"(".as_slice(), b"type", b"directory"] {
             nar::write_string(out, token)?;
@@ -196,9 +206,9 @@ impl<'a> LargeSource<'a> {
                 nar::write_string(out, token)?;
             }
             if is_dir {
-                self.write_filtered_dir(&child_path, out, include)?;
+                self.write_filtered_dir(&child_path, out, include, window)?;
             } else {
-                self.write_node(child, out)?;
+                window.each(child.start, child.len, |bytes| out.write_all(bytes))?;
             }
             nar::write_string(out, b")")?;
         }

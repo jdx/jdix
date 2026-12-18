@@ -226,6 +226,39 @@ impl<'a> Backing<'a> {
     }
 }
 
+// Reads for a walk that visits nodes in archive order, such as a filtered
+// copy. A file backing reads ahead, but never past `limit`.
+struct Window<'a> {
+    backing: Backing<'a>,
+    limit: u32,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ahead: large::Ahead,
+}
+
+impl<'a> Window<'a> {
+    fn new(backing: Backing<'a>, limit: u32) -> Self {
+        Self {
+            backing,
+            limit,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ahead: large::Ahead::default(),
+        }
+    }
+
+    fn each(
+        &mut self,
+        offset: u32,
+        len: u32,
+        f: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match self.backing {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Backing::File(file) => file.each_ahead(&mut self.ahead, offset, len, self.limit, f),
+            backing => backing.each(offset, len, f),
+        }
+    }
+}
+
 /// Read-only index over a verified directory archive. Regular file contents
 /// retain their original bytes, including NULs.
 pub struct VerifiedSource<'a> {

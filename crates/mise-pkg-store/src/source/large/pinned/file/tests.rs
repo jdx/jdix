@@ -121,6 +121,9 @@ fn a_changed_or_truncated_file_fails_closed_after_verification() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(source.copied_nar_metered("lib", |_| Ok(())).is_err());
     assert!(source.copied_path("lib").is_err());
+    let all = |_: &[u8], _: &Entry<'_>, _| Ok(true);
+    assert!(source.filtered_path("", "source", all).is_err());
+    assert!(source.filtered_digest("lib", "lib", all).is_err());
     assert!(archive.nar().is_err());
     // Bodies loaded before the change stay as verified.
     assert_eq!(source.file("flake.nix").unwrap(), loaded);
