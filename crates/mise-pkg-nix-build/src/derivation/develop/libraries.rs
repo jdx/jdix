@@ -1,16 +1,18 @@
-//! Per-invocation discovery paths for one leased, relocated library group.
+//! Per-invocation discovery paths for one leased library group.
 use crate::BuildError::{self, Invalid};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// A private library group mounted read-only at its relocation prefix.
+mod original;
+use original::Mounts;
+
+/// An explicitly authorized library group for a single invocation.
 /// The caller authenticates the group under a lease before handing it over.
 /// Never included in shell receipts.
 pub struct DevShellLibraries {
-    pub(crate) directory: File,
-    pub(crate) prefix: PathBuf,
+    pub(crate) mounts: Mounts,
     pub(super) pkg_config: String,
     pub(super) cmake: String,
 }
@@ -85,8 +87,10 @@ impl DevShellLibraries {
         Ok(Self {
             pkg_config: paths(pkg_config)?,
             cmake: paths(cmake)?,
-            directory,
-            prefix: prefix.to_owned(),
+            mounts: Mounts::Relocated {
+                directory,
+                prefix: prefix.to_owned(),
+            },
         })
     }
 }

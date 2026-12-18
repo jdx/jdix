@@ -449,11 +449,9 @@ impl StorePlan {
                 });
                 sandbox.args(["--ro-bind-fd", "3", "/workspace"]);
                 if let Some(group) = libraries {
-                    mappings.push(FdMapping {
-                        parent_fd: group.directory.try_clone()?.into(),
-                        child_fd: 4,
-                    });
-                    sandbox.args(["--ro-bind-fd", "4"]).arg(&group.prefix);
+                    group
+                        .mounts
+                        .attach(&self.closure, &mut sandbox, &mut mappings)?;
                 }
             }
             // Skip the root. Keep the descriptor path for small snapshots

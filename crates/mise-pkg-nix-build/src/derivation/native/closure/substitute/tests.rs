@@ -12,6 +12,8 @@ use std::path::PathBuf;
 mod app;
 #[cfg(target_os = "macos")]
 mod develop;
+#[cfg(target_os = "linux")]
+mod libraries;
 
 // Leave room for the canonical macOS temporary directory in both store paths.
 const RUNTIME: &str = "/nix/store/11111111111111111111111111111111-synthetic-runtime-for-the-darwin-flake-binary-substitution-test";
