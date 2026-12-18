@@ -1,4 +1,4 @@
-use super::{Error, Expr, Fields, github_ref, literal, revision, unsupported, value, wire};
+use super::{Error, Expr, Fields, github_archive_ref, literal, revision, unsupported, value, wire};
 
 pub(super) fn direct_matches(
     declaration: &Fields,
@@ -75,7 +75,7 @@ fn github_pin_query(declared: &str, canonical: &str) -> bool {
     };
     let pin = match query.split_once('=') {
         Some(("rev", rev)) if revision(rev) => rev,
-        Some(("ref", name)) if github_ref(name) => name,
+        Some(("ref", name)) if github_archive_ref(name, None) => name,
         _ => return false,
     };
     // A canonical URL without a revision may itself end in a
@@ -87,5 +87,8 @@ fn github_pin_query(declared: &str, canonical: &str) -> bool {
     !owner.is_empty()
         && !repo.is_empty()
         && !repo.contains('/')
-        && canonical.rsplit_once('/') == Some((base, pin))
+        && canonical
+            .strip_prefix(base)
+            .and_then(|tail| tail.strip_prefix('/'))
+            == Some(pin)
 }

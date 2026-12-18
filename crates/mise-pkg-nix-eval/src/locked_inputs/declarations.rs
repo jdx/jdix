@@ -214,6 +214,16 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     };
     let path = match locator.split_once('?') {
         Some((path, query)) if query.strip_prefix("dir=").is_some_and(subdirectory) => path,
+        Some((path, query)) if forge == "github" => {
+            let Some((owner, repo)) = path.split_once('/') else {
+                return Ok(false);
+            };
+            return Ok(component(owner)
+                && component(repo)
+                && query
+                    .strip_prefix("ref=")
+                    .is_some_and(|reference| github_archive_ref(reference, None)));
+        }
         Some(_) => return Ok(false),
         None => locator,
     };
@@ -224,7 +234,7 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     Ok(component(owner)
         && component(repo)
         && components.next().is_none_or(|reference| {
-            revision(reference) || (forge == "github" && github_ref(reference))
+            revision(reference) || (forge == "github" && github_archive_ref(reference, None))
         }))
 }
 
@@ -377,11 +387,18 @@ pub(super) fn direct_urls<'a>(
     Ok(urls)
 }
 
-// Only an explicit GitHub original can use these spellings. Compare
-// locally with the full lock pin. Never use the ref as a fetch URL.
-fn github_archive_ref(name: &str, rev: &str) -> bool {
-    if (12..40).contains(&name.len()) && rev.starts_with(name) {
+// Direct archive declarations must match the full pin. A replaced
+// child has no pin, and a query is checked against the validated URL.
+fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
+    if github_ref(name) {
         return true;
+    }
+    if (12..40).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return rev.is_none_or(|full| full.starts_with(name));
     }
     let Some((number, kind)) = name.strip_prefix("pull/").and_then(|s| s.split_once('/')) else {
         return false;
@@ -401,10 +418,13 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
         .get("ref")
         .and_then(|value| value.as_str())
         .filter(|name| {
-            github_ref(name)
-                || (source.forge == Forge::Github
-                    && original.get("type").and_then(|v| v.as_str()) == Some("github")
-                    && github_archive_ref(name, &source.rev))
+            if source.forge == Forge::Github
+                && original.get("type").and_then(|v| v.as_str()) == Some("github")
+            {
+                github_archive_ref(name, Some(&source.rev))
+            } else {
+                github_ref(name)
+            }
         })
         .ok_or_else(|| Error::UnsupportedSource(id.into()))
 }

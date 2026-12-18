@@ -690,6 +690,12 @@ fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
         let source = ROOT.replace("helpers", &format!("helpers/{name}"));
         let text = graph.to_string();
         assert_eq!(reconcile(&source, &text).unwrap(), resolve(&text).unwrap());
+        let query = ROOT.replace("helpers", &format!("helpers?ref={name}"));
+        assert_eq!(reconcile(&query, &text).unwrap(), resolve(&text).unwrap());
+        for suffix in ["&dir=sub", "&ref=main", "?ref=main", "/extra"] {
+            let wrong = ROOT.replace("helpers", &format!("helpers?ref={name}{suffix}"));
+            assert!(reconcile(&wrong, &text).is_err(), "{wrong}");
+        }
         assert!(reconcile(ROOT, &text).is_err());
         assert!(reconcile(&ROOT.replace("helpers", "helpers/pull/42/merge"), &text).is_err());
         for rev in [name, &"0".repeat(40)] {

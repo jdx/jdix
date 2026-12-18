@@ -595,8 +595,13 @@ fn github_archive_refs_and_implicit_systems_fetch_only_full_commits() {
         let mut node = github(&hash, json!({}));
         let (declaration, url) = if let Some(name) = reference {
             node["original"]["ref"] = json!(name);
+            let separator = if name.ends_with("/head") {
+                "?ref="
+            } else {
+                "/"
+            };
             (
-                format!(r#"inputs.systems.url = "github:demo/lib/{name}";"#),
+                format!(r#"inputs.systems.url = "github:demo/lib{separator}{name}";"#),
                 URL.to_owned(),
             )
         } else {
