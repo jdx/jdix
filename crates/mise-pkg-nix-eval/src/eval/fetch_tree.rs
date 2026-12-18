@@ -160,21 +160,27 @@ impl<'a> Eval<'a> {
         // A tree from the root lock keeps its identity and lock metadata.
         // Only a missing tree may be fetched. Ambiguous pins and exhausted
         // budgets stay errors.
+        // A pin the lock has but cannot serve still fixes the content.
         let fetcher = self.fetched.fetcher;
-        let id = match self.github_tree(&owner, &repo, &rev) {
-            Ok((expected, id)) => {
+        let (pinned, tree) = match self.github_tree(&owner, &repo, &rev) {
+            Ok((expected, tree)) => {
                 if hash.as_deref().is_some_and(|given| given != expected) {
                     return Err(Error::Unsupported("builtins.fetchTree narHash mismatch"));
                 }
-                id
+                (Some(expected.to_owned()), tree)
             }
             Err(err) if fetcher.is_none() || err != MISSING => return Err(err),
-            Err(_) => {
+            Err(_) => (None, None),
+        };
+        let id = match tree {
+            Some(id) => id,
+            None if fetcher.is_none() => return Err(MISSING),
+            None => {
                 let request = LockedFetch::GitHub {
                     owner,
                     repo,
                     rev: rev.clone(),
-                    nar_hash: hash,
+                    nar_hash: hash.or(pinned),
                 };
                 let (tree, modified) = self.locked_fetch(request)?;
                 let (source, _) = self.archive(tree)?;
@@ -353,7 +359,9 @@ impl<'a> Eval<'a> {
         }
     }
 
-    fn github_tree(&mut self, owner: &str, repo: &str, rev: &str) -> Result<(&str, Id)> {
+    // The locked NAR hash of a matching pin, with its tree when the pin's
+    // metadata lets the lock serve it.
+    fn github_tree(&mut self, owner: &str, repo: &str, rev: &str) -> Result<(&str, Option<Id>)> {
         // The graph has at most 512 nodes. Charge for all comparisons even
         // when the first candidate matches. Never select by label order.
         let cost = 128 + owner.len() + repo.len() + rev.len();
@@ -378,9 +386,9 @@ impl<'a> Eval<'a> {
                 .is_none_or(|time| i64::try_from(time).is_err())
             || pin.rev_count.is_some()
         {
-            return Err(MISSING);
+            return Ok((&pin.nar_hash, None));
         }
-        Ok((&pin.nar_hash, *id))
+        Ok((&pin.nar_hash, Some(*id)))
     }
 }
 

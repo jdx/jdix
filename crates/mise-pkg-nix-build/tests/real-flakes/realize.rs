@@ -134,7 +134,7 @@ fn plan_json(plan: &ClosurePlan) -> Value {
 fn attempt(
     root: &LocalFlake,
     closure: &mise_pkg_nix_eval::verified::FlakeClosure,
-    fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<io::Cursor<Vec<u8>>> + Send>,
+    fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
     mirror: &mut Mirror,
     cache: &mut BuildCache,
     work: &Path,

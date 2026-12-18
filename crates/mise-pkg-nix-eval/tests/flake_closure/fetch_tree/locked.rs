@@ -407,3 +407,30 @@ fn lock_trees_win_and_only_a_missing_one_is_fetched() {
     );
     assert!(fetcher.calls().is_empty());
 }
+
+#[test]
+fn a_lock_pin_that_cannot_serve_its_tree_still_fixes_the_fetched_hash() {
+    // Without lastModified the lock cannot supply sourceInfo, so the commit
+    // is fetched, but only with the lock's NAR hash.
+    let files = grammar();
+    let fetcher = Fetcher::new();
+    let flake = r#"{
+        inputs.a = { url = "github:example/grammars"; flake = false; };
+        outputs = { self, ... }: {
+            packages.x86_64-linux.default = derivation {
+                name = "one"; builder = "/ignore"; system = "x86_64-linux";
+                src = builtins.fetchTree { REQUEST };
+            };
+        };
+    }"#
+    .replace("REQUEST", REQUEST);
+    let mut pin = node(&files);
+    pin["locked"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lastModified");
+    let lock = lock(json!({ "a": pin }), json!({ "a": "a" }));
+    let found = resolve(Some(&fetcher), &flake, &lock, &[("a", &files)]).unwrap();
+    assert_eq!(found.sources, [SOURCE.to_owned()].into());
+    assert_eq!(fetcher.calls(), [github(Some(HASH))]);
+}

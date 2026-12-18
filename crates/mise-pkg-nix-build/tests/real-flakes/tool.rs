@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
 mod realize;
@@ -93,8 +93,42 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A transport response read from curl as it arrives, so the caller's
+/// byte limit stops the transfer instead of applying after it.
+pub(crate) type Response = Box<dyn Read + Send>;
+
+struct Curl {
+    child: Child,
+    stdout: ChildStdout,
+    url: String,
+}
+
+impl Read for Curl {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.stdout.read(buf)?;
+        if read == 0 && !buf.is_empty() {
+            let status = self.child.wait()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "curl {} failed: {status}",
+                    self.url
+                )));
+            }
+        }
+        Ok(read)
+    }
+}
+
+impl Drop for Curl {
+    // A reader that stops early abandons the rest of the transfer.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// HTTPS only, no credentials, redirects only to HTTPS.
-fn curl(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
+fn curl(request: &Request<'_>) -> io::Result<Response> {
     let mut cmd = Command::new("curl");
     cmd.args([
         // First, so no .curlrc is read.
@@ -126,17 +160,15 @@ fn curl(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
         stdin.write_all(body)?;
     }
     drop(stdin);
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "curl {} failed: {}",
-            request.url, out.status
-        )));
-    }
-    Ok(Cursor::new(out.stdout))
+    let stdout = child.stdout.take().expect("piped");
+    Ok(Box::new(Curl {
+        child,
+        stdout,
+        url: request.url.to_owned(),
+    }))
 }
 
-pub(crate) fn offline(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
+pub(crate) fn offline(request: &Request<'_>) -> io::Result<Response> {
     Err(io::Error::other(format!(
         "offline: input missing from the cache: {}",
         request.url
