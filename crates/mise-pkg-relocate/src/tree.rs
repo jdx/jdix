@@ -227,7 +227,7 @@ fn copy_node(
             // Creation modes are filtered through the caller's umask.
             fs::set_permissions(output, Permissions::from_mode(0o700))?;
         }
-        copy_directory(input, output, state, |name, state| {
+        copy_directory(input, output, depth, state, |name, state| {
             copy_node(
                 &input.join(name),
                 &output.join(name),
@@ -340,20 +340,51 @@ impl DirectoryDigest {
     }
 }
 
+// Signing a bundle's main executable can inspect and seal sibling files.
+// Preserve traversal and signing order everywhere except conventional
+// top-level package directories without bundle metadata.
+#[cfg(target_os = "macos")]
+fn can_group(dir: &Path, depth: usize, names: &[std::ffi::OsString]) -> bool {
+    depth == 1
+        && matches!(
+            dir.file_name().and_then(|name| name.to_str()),
+            Some("bin" | "sbin" | "lib" | "libexec")
+        )
+        && !names.iter().any(|name| {
+            [
+                "Info.plist",
+                "Contents",
+                "Resources",
+                "Versions",
+                "MacOS",
+                "_CodeSignature",
+            ]
+            .iter()
+            .any(|marker| name.eq_ignore_ascii_case(marker))
+        })
+}
+
 fn copy_directory(
     input: &Path,
     output: &Path,
+    _depth: usize,
     state: &mut CopyState,
     mut child: impl FnMut(&std::ffi::OsStr, &mut CopyState) -> io::Result<Copied>,
 ) -> io::Result<[u8; 32]> {
     let names = directory_names(input, state.existing.map(|_| output))?;
     let mut hash = DirectoryDigest::new();
+    #[cfg(target_os = "macos")]
+    let group_size = if state.scratch && can_group(input, _depth, &names) {
+        VERIFY_BATCH
+    } else {
+        1
+    };
     let mut rest = names.as_slice();
     while let Some((name, tail)) = rest.split_first() {
         let node = child(name, state)?;
         #[cfg(target_os = "macos")]
         if matches!(node, Copied::Image(..)) {
-            let (group, next) = rest.split_at(rest.len().min(VERIFY_BATCH));
+            let (group, next) = rest.split_at(rest.len().min(group_size));
             let mut nodes = Vec::with_capacity(group.len());
             nodes.push(node);
             for name in &group[1..] {
@@ -395,6 +426,33 @@ pub fn digest(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
         Ok(hash.finalize().into())
     } else {
         Err(invalid("unexpected file in relocated tree"))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn never_group_bundle_images() {
+    let plain = ["a".into(), "b".into()];
+    assert!(can_group(Path::new("store/bin"), 1, &plain));
+    assert!(!can_group(Path::new("store"), 0, &plain));
+    assert!(!can_group(
+        Path::new("store/Foo.app/Contents/MacOS"),
+        3,
+        &plain
+    ));
+    assert!(!can_group(Path::new("store/Foo.app/bin"), 2, &plain));
+    for marker in [
+        "INFO.plist",
+        "Contents",
+        "Resources",
+        "versions",
+        "_CodeSignature",
+    ] {
+        assert!(!can_group(
+            Path::new("store/lib"),
+            1,
+            &["a".into(), marker.into()]
+        ));
     }
 }
 

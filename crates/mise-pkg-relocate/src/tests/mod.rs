@@ -535,10 +535,11 @@ fn scratch_signing_matches_individual_images_at_the_same_paths() {
     let output = private();
     let object = jq().remove(0);
     let tree = input(source.path(), &object);
-    fs::create_dir(&tree).unwrap();
+    let bin = tree.join("bin");
+    fs::create_dir_all(&bin).unwrap();
     let file = source.path().join("main.c");
     fs::write(&file, "int main(void) { return 0; }").unwrap();
-    let image = tree.join("00");
+    let image = bin.join("00");
     assert!(
         Command::new("/usr/bin/cc")
             .arg(&file)
@@ -551,12 +552,12 @@ fn scratch_signing_matches_individual_images_at_the_same_paths() {
     );
     // More than one batch, including other node types in digest order.
     for i in 1..35 {
-        fs::copy(&image, tree.join(format!("{i:02}"))).unwrap();
+        fs::copy(&image, bin.join(format!("{i:02}"))).unwrap();
     }
-    fs::write(tree.join("03-text"), &object.store_path).unwrap();
-    symlink("00", tree.join("05-link")).unwrap();
-    fs::create_dir(tree.join("07-dir")).unwrap();
-    fs::copy(&image, tree.join("07-dir/inner")).unwrap();
+    fs::write(bin.join("03-text"), &object.store_path).unwrap();
+    symlink("00", bin.join("05-link")).unwrap();
+    fs::create_dir(bin.join("07-dir")).unwrap();
+    fs::copy(&image, bin.join("07-dir/inner")).unwrap();
     let prefix = output.path();
     // A single image at a store object root has no sibling directory.
     let single = jq().remove(1);
@@ -572,5 +573,5 @@ fn scratch_signing_matches_individual_images_at_the_same_paths() {
     assert_eq!(serial.objects, batch);
     serial.verify_at(prefix).unwrap();
     // An individual signature must still verify on a partial final batch.
-    binary::verify(&[root.join("34")]).unwrap();
+    binary::verify(&[root.join("bin/34")]).unwrap();
 }
