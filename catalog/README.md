@@ -25,9 +25,12 @@ An unavailable Hydra job or release leaves that pin unchanged. When latest
 builds differ, discovery chooses the Hydra evaluation covering the most
 eligible updates, breaking ties in favor of the newest evaluation. Other
 updates wait for a future run. Discovery checks the upstream stable release, publication date,
-nixpkgs ancestry and cache signatures. The discovery walk checks the proposed
-active selections within a shared budget of 256 objects. Publication checks
-the full catalog, including history. Additional tools, outputs and historical
+nixpkgs ancestry and cache signatures. Only new proposals consume the
+256-object discovery budget. Pins from other flakes stay unchanged.
+Rehearsal and renewal verify every approved version, including history.
+If an old closure becomes unavailable or the catalog exceeds publication
+limits, renewal fails. Review the affected locks before explicitly removing
+a version and rehearsing the revised set. Additional tools, outputs and historical
 pins stay in the proposed array for review. A new build of the same version
 needs manual review. [The review descriptor](review.json) pins the exact canonical
 array of approved rows by SHA-256 and count. A fetch reads that immutable

@@ -70,10 +70,11 @@ class Evidence:
 
 
 def tag_prefixes(attr, repo):
+    generic = ("", "v", attr + "-")
     project = PROJECTS.get(attr)
-    if project and project[0].lower() == repo:
-        return (project[1],)
-    return ("", "v", attr + "-")
+    if project and project[0].lower() == repo and project[1] not in generic:
+        return (*generic, project[1])
+    return generic
 
 
 def github_project(hint):

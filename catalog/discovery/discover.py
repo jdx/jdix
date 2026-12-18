@@ -291,7 +291,11 @@ def managed_batch(rows):
         tool = row["tool"]
         if tool not in PROJECTS or row["system"] not in SYSTEMS:
             continue
-        if row["attr"] == tool and row["output"] == PROJECTS[tool][2]:
+        # Only official nixpkgs jobs are eligible. A manual or third-party
+        # pin with the same short name must never be silently redirected.
+        flake = row["flake"]
+        if (row["attr"] == tool and row["output"] == PROJECTS[tool][2]
+                and flake == dict(NIXPKGS, rev=flake.get("rev"))):
             validate(row)
             yield index, row, versions
 
@@ -374,9 +378,9 @@ def discover(rows):
         )
         proposed[index] = row
         proposed.append(dict(preferred=candidate))
-    # Spend discovery's bounded walk on the proposed active selections.
-    # Historical pins stay in the review and the full publication checks.
-    verify_cache(row["store_path"] for _, row, _ in managed_batch(proposed))
+    # Only appended entries are new. Rehearsal and signing still verify
+    # the entire approved catalog, including every historical pin.
+    verify_cache(item["preferred"]["store_path"] for item in proposed[len(rows):])
     return proposed
 
 

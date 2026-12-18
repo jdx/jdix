@@ -92,6 +92,8 @@ class Updates(unittest.TestCase):
         url = f"https://github.com/{repo}/releases/tag/{tag}"
         hint = dict(attr="brush", version="0.5.0", changelog=url)
         self.assertEqual(github_project(hint), repo)
+        for prefix in ("", "v", "brush-"):
+            self.assertEqual(github_project(dict(hint, changelog=url.replace("brush-shell-v", prefix))), repo)
         self.assertIsNone(github_project(dict(hint, attr="other")))
         self.assertIsNone(github_project(dict(hint, changelog=url.replace(repo, "other/brush"))))
 

@@ -157,7 +157,7 @@ class Discovery(unittest.TestCase):
 
     def test_unavailable_failed_or_disjoint_job_does_not_block_other_updates(self):
         mac = dict(self.old, system="aarch64-darwin", store_path=output("2", "jq-1.8.2-bin"))
-        self.cache(mac["store_path"])
+        # No cache metadata for the unchanged Mac pin.
         job = "jq.aarch64-darwin"
         self.responses[d.HYDRA, f"/job/nixpkgs/unstable/{job}/latest"] = 92
         for change in (None, dict(buildstatus=1), dict(jobsetevals=[41, 41, 41])):
@@ -260,6 +260,12 @@ class Discovery(unittest.TestCase):
                 self.assertEqual(d.discover([row]), [row])
         self.fetch.assert_not_called()
 
+    def test_preferred_third_party_flake_cannot_switch_to_the_official_job(self):
+        manual = dict(self.old, flake=dict(self.old["flake"], owner="example"))
+        rows = [dict(preferred=manual)]
+        self.assertEqual(d.discover(rows), rows)
+        self.fetch.assert_not_called()
+
     def test_malformed_manual_row_does_not_escape_validation(self):
         row = dict(self.old, tool="manual")
         del row["store_path"]
@@ -281,13 +287,12 @@ class Discovery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "metadata budget"):
             d.discover([self.old])
 
-    def test_checks_signed_dependencies_and_retained_roots(self):
+    def test_checks_signed_dependencies_and_new_roots(self):
         key = self.cache(self.dep)
         self.responses[key] = self.responses[key].replace("NarSize: 12", "NarSize: 13")
         with self.assertRaisesRegex(ValueError, "signature"):
             d.discover([self.old])
-        self.offer("1.8.2")
-        key = self.cache(self.old["store_path"])
+        key = self.cache(self.new)
         self.responses[key] = self.responses[key].replace("URL: nar/", "URL: ../")
         with self.assertRaisesRegex(ValueError, "transport"):
             d.discover([self.old])
