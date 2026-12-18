@@ -520,7 +520,13 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
 
 // Revision metadata for a locked input.
 pub(crate) fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
-    let mut info = revision_fields(&pin.rev, &pin.nar_hash);
+    // Stock Nix exposes rev only when the lock supplies it. The hash
+    // in a GitHub tarball URL identifies the archive, not a metadata field.
+    let mut info = if pin.forge == locked_inputs::Forge::GithubTarball || pin.rev.is_empty() {
+        vec![("narHash", Meta::Text(pin.nar_hash.clone()))]
+    } else {
+        revision_fields(&pin.rev, &pin.nar_hash)
+    };
     if pin.forge == locked_inputs::Forge::GithubGit {
         info.push(("submodules", Meta::Bool(false)));
     }

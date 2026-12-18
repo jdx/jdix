@@ -10,6 +10,12 @@ pub enum Forge {
     /// A pinned channel archive on releases.nixos.org. The corresponding
     /// download location is [super::Location::Tarball].
     NixosReleases,
+    /// A literal full commit GitHub archive without revision metadata.
+    GithubTarball,
+    /// An immutable nixpkgs-weekly release from api.flakehub.com.
+    FlakeHub,
+    /// An immutable cached source identified by its verified NAR alone.
+    CachedPath,
 }
 
 impl Forge {
@@ -21,12 +27,12 @@ impl Forge {
                 .flat_map(|s| s.split("%2f"))
                 .all(component),
             Self::GithubGit => github_owner(owner),
-            Self::NixosReleases => false, // Release paths have their own grammar.
+            Self::NixosReleases | Self::GithubTarball | Self::FlakeHub | Self::CachedPath => false, // Release paths have their own grammar.
         }
     }
 }
 
-fn github_owner(owner: &str) -> bool {
+pub(super) fn github_owner(owner: &str) -> bool {
     !owner.is_empty()
         && owner.len() <= 39
         && !owner.starts_with('-')
@@ -41,10 +47,15 @@ fn github_owner(owner: &str) -> bool {
 pub struct Source {
     pub forge: Forge,
     /// GitLab subgroup separators stay percent-encoded as supplied by the lock.
-    /// For [Forge::NixosReleases], the channel name.
+    /// For NixOS releases, the channel. For FlakeHub, the organization.
+    /// For a cached store path, the indirect registry ID.
     pub owner: String,
-    /// For [Forge::NixosReleases], the exact release path relative to the host.
+    /// For NixOS releases, the release path relative to the host. For
+    /// FlakeHub, the versioned key below nixpkgs-weekly. For a cached
+    /// store path, the logical store identity. Never open this path.
     pub repo: String,
+    /// Full revision from the lock or the GitHub archive URL. Empty
+    /// only when a verified cached path supplies no revision.
     pub rev: String,
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
     /// `dir` selects a flake below the repository root.
@@ -91,7 +102,9 @@ impl Source {
             return Err(Error::InvalidLock);
         }
         let forge = match text("type")? {
-            "tarball" => return super::release::source(id, attrs),
+            #[cfg(feature = "verified-sources")]
+            "path" => return super::cached_path::source(id, node),
+            "tarball" => return super::archives::source(id, attrs),
             "github" => Forge::Github,
             "gitlab" => Forge::Gitlab,
             "git" => return super::git::source(id, attrs),

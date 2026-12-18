@@ -27,6 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// can pin an official nixexprs release tarball. A literal channels.nixos.org
 /// URL must match the locked channel and compression. An indirect
 /// `nixpkgs/CHANNEL` must match the original ID and channel.
+/// A literal GitHub `/archive/FULL_REV.tar.gz` URL must match the lock
+/// byte for byte. The bare `nixpkgs` shorthand can also use a pinned
+/// FlakeHub nixpkgs-weekly archive or, with `verified-sources`, a source
+/// whose logical store path matches its SHA-256 NAR identity.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
 /// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
 /// Only GitHub URLs accept a named component in place of FULL_REV.
@@ -51,8 +55,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A required `flake-utils`, `systems` or `nixpkgs` outputs argument can omit its
 /// declaration when the original is exactly the matching indirect ID and
 /// the lock pins the root of GitHub's `numtide/flake-utils`,
-/// `nix-systems/default` or `NixOS/nixpkgs`
-/// respectively. No registry is consulted.
+/// `nix-systems/default` or `NixOS/nixpkgs` respectively, or the matching
+/// bare nixpkgs archive or cached path described above. No registry is consulted.
 /// Other implicit inputs are unsupported.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// underscores or hyphens. Direct edges require distinct nodes.
@@ -438,6 +442,10 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::Gitlab => "gitlab",
         Forge::GithubGit => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
+        Forge::CachedPath => return Ok("nixpkgs".into()),
+        Forge::GithubTarball | Forge::FlakeHub => {
+            return super::archives::declaration(id, source, original);
+        }
     };
     // Recognize a pinned shorthand without resolving a registry entry.
     if original.get("type").and_then(|v| v.as_str()) == Some("indirect") {
