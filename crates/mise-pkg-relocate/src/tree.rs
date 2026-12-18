@@ -398,13 +398,15 @@ fn copy_node(
         // Scanning and validating the embedded binary tables needs the whole
         // file. Avoid unbounded allocations for unexpectedly large artifacts.
         let mut data = read_file(input, INPUT_LIMIT)?;
-        // Renaming the store directory keeps every length, so terminfo
-        // records need none of their prefix-mode checks.
-        let sign = if !paths.renames_store()
-            && !executable
-            && depth == 4
-            && crate::terminfo::candidate(input, &data)
-        {
+        let terminfo = !executable && depth == 4 && crate::terminfo::candidate(input, &data);
+        let sign = if terminfo && paths.renames_store() {
+            // Renaming the store directory keeps every length, so terminfo
+            // records need none of their prefix-mode checks.
+            paths.rewrite(&mut data).map(|changed| {
+                state.report.terminfo_files_changed += usize::from(changed);
+                false
+            })
+        } else if terminfo {
             crate::terminfo::rewrite(input, &mut data, paths, source).map(|()| {
                 state.report.terminfo_files_changed += 1;
                 false
