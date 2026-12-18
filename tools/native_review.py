@@ -4,6 +4,7 @@ import argparse
 import base64
 from collections import Counter, defaultdict
 import hashlib
+import http.client
 from io import BytesIO
 import json
 from pathlib import Path
@@ -78,7 +79,7 @@ class Evidence:
             self.budget -= 1
             try:
                 doc = discover.fetch(discover.GITHUB, "/repos/" + path, limit)
-            except (ValueError, OSError) as error:
+            except (ValueError, OSError, http.client.HTTPException) as error:
                 if not str(error).endswith("HTTP 404"):
                     self.budget = 0
                 raise ValueError("unavailable observation") from error

@@ -7,13 +7,12 @@ import sys
 from tempfile import TemporaryDirectory
 
 from catalog import rows
-from catalog.discovery import candidates, scheduled
+from catalog.discovery import candidates, native_pages, scheduled
 from catalog.discovery.capture import decode, digest, read
-from catalog.discovery.discover import STORE, SYSTEMS, require
+from catalog.discovery.discover import STORE, require
 from catalog.discovery.release import BASE, RELEASE
-from catalog.discovery.native_worker import BUDGET, costs, within_budget
+from catalog.discovery.native_worker import BUDGET, costs
 from catalog.r2 import review_digest
-from tools import native_batches
 
 
 def fetch(run_id, destination):
@@ -33,25 +32,12 @@ def fetch(run_id, destination):
     ))
 
 
-def select(records):
-    # Stable pages make deferred jobs addressable without a second cursor.
-    groups, group, held = [], [], []
-    for row in sorted(records, key=lambda r: r["resolution"]["attr"]):
-        if not within_budget(costs([row])):
-            held.append(row["resolution"]["attr"])
-            continue
-        if not within_budget(costs([*group, row])):
-            groups.append(group)
-            group = []
-        group.append(row)
-    if group:
-        groups.append(group)
-    return groups, dict(pages=len(groups), oversized=held)
-
-
 def prepare(root, output, page, *, all_rows=False, retry_job=""):
     require(not retry_job or page is not None, "retry requires a manual page")
     require(page is None or page >= 0, "expected a nonnegative verification page")
+    paired = retry_job.endswith(".both")
+    if paired:
+        require(page == 0, "use page zero for paired retries")
     output.mkdir(mode=0o700)
     checkpoint = decode((root / "checkpoint.json").read_bytes())
     result = checkpoint["result"]
@@ -79,25 +65,34 @@ def prepare(root, output, page, *, all_rows=False, retry_job=""):
         raw = read(tree / "manifest.json", 16 << 20)
         require(digest(raw) == manifest and decode(raw)["source"] == result["source"],
                 "independent discovery replay differs from checkpoint")
-        comparison = decode((tree / "comparison.json").read_bytes())
-        new = set(comparison.get("new_platform", []) + comparison.get("new_tool", []))
-        for system in sorted(SYSTEMS):
-            eligible = []
-            for row in native_batches.candidates(tree, manifest, system):
-                attr = row["resolution"]["attr"]
-                if f"rows/{attr}-{system}.json" in new and (selected is None or f"{attr}.{system}" in selected):
-                    eligible.append(row)
-            groups, limits = select(eligible)
-            pages = range(min(2, len(groups))) if page is None else [page]
-            print(system, len(eligible), "eligible", limits, "requested pages", list(pages))
+        plans = list(native_pages.eligible_pages(tree, manifest, selected))
+        deferred = set()
+        queue = workspace / "native-queue.json"
+        if page is None and not all_rows and queue.exists():
+            _, deferred = native_pages.coverage(plans)
+            queued = decode(read(queue, scheduled.daily_scan.STATE_LIMIT))
+            require(queued == dict(source=result["source"], jobs=sorted(deferred)), "native queue differs from replay")
+        for system, eligible, groups, limits in plans:
+            pages = range(min(native_pages.AUTO_PAGES, len(groups))) if page is None else [page]
+            if paired:
+                # The same attribute can be on different pages across hosts.
+                # Preserve both original page numbers in the new attempt.
+                pages = range(len(groups))
+            print(system, eligible, "eligible", limits, "requested pages", list(pages))
             for index in pages:
                 if index >= len(groups):
                     continue
                 jobs = groups[index]
+                if deferred:
+                    # Filter after pagination to keep manual retry coordinates.
+                    jobs = [j for j in jobs if f"{j['resolution']['attr']}.{system}" not in deferred]
+                    if not jobs:
+                        continue
                 if retry_job:
                     # Preserve original page boundaries, then stage only the
                     # requested closure with its own full time budget.
-                    jobs = [j for j in jobs if f"{j['resolution']['attr']}.{system}" == retry_job]
+                    suffix = "both" if paired else system
+                    jobs = [j for j in jobs if f"{j['resolution']['attr']}.{suffix}" == retry_job]
                     if not jobs:
                         continue
                 metadata = {}
@@ -109,13 +104,17 @@ def prepare(root, output, page, *, all_rows=False, retry_job=""):
                             require(digest(data) == obj["sha256"], "cache metadata changed after replay")
                             metadata[store] = data.decode("ascii")
                 work = dict(origin=origin, manifest=manifest, approved=False, system=system, page=index,
-                            all_rows=all_rows, retry_job=retry_job, eligible=len(eligible), limits=limits, costs=costs(jobs),
+                            all_rows=all_rows, retry_job=retry_job, eligible=eligible, limits=limits, costs=costs(jobs),
                             budget=BUDGET, records=jobs, metadata=metadata)
                 path = output / f"{system}-{index}.json"
                 scheduled.daily_scan.document(path, work)
                 matrix.append(dict(system=system, page=index, runner="ubuntu-latest" if system == "x86_64-linux" else "xcode-27",
                                    digest=digest(path.read_bytes())))
-    require(not retry_job or len(matrix) == 1, "retry job not found on this verification page")
+    if paired:
+        require(len(matrix) == 2 and len({job["system"] for job in matrix}) == 2,
+                "paired retry requires an eligible job on both platforms")
+    else:
+        require(not retry_job or len(matrix) == 1, "retry job not found on this verification page")
     return matrix
 
 

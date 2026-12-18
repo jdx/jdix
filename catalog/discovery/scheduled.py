@@ -11,8 +11,8 @@ from tempfile import TemporaryFile
 import time
 from zipfile import ZipFile
 
-from catalog.discovery import daily_scan
-from catalog.discovery.capture import decode
+from catalog.discovery import daily_scan, native_pages
+from catalog.discovery.capture import decode, read
 from catalog.discovery.discover import require
 from catalog.discovery.release import BASE, RELEASE
 
@@ -156,9 +156,7 @@ def download(item, root):
         unpack(archive, root)
 
 
-def scan(root, cli, *, started=None):
-    workspace = root / "workspace"
-    report = root / "report"
+def collect_pages(workspace, report, cli, started):
     # A final page can spend ten minutes collecting. Leave fifteen more
     # minutes of the 45-minute job for replay, checkpointing and upload.
     if started is None:
@@ -182,12 +180,55 @@ def scan(root, cli, *, started=None):
             break
     active = result["source"]["release"].removeprefix(BASE)
     require(RELEASE.fullmatch(active), "unexpected scheduled release")
-    # Only carry the active release. Prior successful artifacts retain the older reports.
+    # Only prune on collection. Replay may have a new approval and must
+    # leave the prior scan pin untouched until its next collection page.
     for path in workspace.iterdir():
         if RELEASE.fullmatch(path.name) and path.name != active:
             shutil.rmtree(path)
         elif path.name.startswith("current-") and path.name != f"current-{result['approval_sha256']}-all.json":
             path.unlink()
+    return result, signed
+
+
+def replay_queue(workspace, report, cli, queued):
+    source = queued["source"]
+    release = source["release"].removeprefix(BASE)
+    require(RELEASE.fullmatch(release), "unexpected deferred release")
+    report.mkdir(mode=0o700)
+    tree = report / "candidates"
+    with daily_scan.private_capture(workspace):
+        approval, sha = daily_scan.reviewed_baseline(cli, workspace)
+        manifest = daily_scan.snapshot(workspace / release / "capture", tree, approval, sha)
+    require(decode(read(tree / "manifest.json", daily_scan.STATE_LIMIT))["source"] == source,
+            "deferred native source changed")
+    result = dict(source=source, approved=False, approval_sha256=sha, candidate_manifest_sha256=manifest,
+                  verification_only=True, attempted={}, repaired=[])
+    daily_scan.document(report / "result.json", result)
+    return result, set(queued["jobs"])
+
+
+def scan(root, cli, *, started=None, native=False):
+    workspace = root / "workspace"
+    report = root / "report"
+    queue = workspace / "native-queue.json"
+    draining = native and queue.exists()
+    if draining:
+        result, signed = replay_queue(workspace, report, cli, decode(read(queue, daily_scan.STATE_LIMIT)))
+    else:
+        result, signed = collect_pages(workspace, report, cli, started)
+    deferred = set()
+    if native and signed:
+        plans = native_pages.eligible_pages(report / "candidates", result["candidate_manifest_sha256"], signed)
+        offered, deferred = native_pages.coverage(plans)
+        if draining:
+            # Preserve manual access to all remaining pages, but never
+            # report newly ineligible or oversized hints as current work.
+            signed = offered | deferred
+        print("native jobs offered", len(offered), "deferred", len(deferred))
+    if deferred:
+        daily_scan.document(queue, dict(source=result["source"], jobs=sorted(deferred)))
+    else:
+        queue.unlink(missing_ok=True)
     daily_scan.document(root / "checkpoint.json", dict(result=result, files=inventory(root), signed_jobs=sorted(signed)))
     require(sum(path.stat().st_size for path in root.rglob("*") if path.is_file()) <= MAX_STATE,
             "discovery checkpoint exceeds the upload budget")
@@ -198,6 +239,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "restore":
         restore(Path(sys.argv[2]))
     elif len(sys.argv) == 4 and sys.argv[1] == "scan":
-        scan(Path(sys.argv[2]), Path(sys.argv[3]), started=float(os.environ.get("DISCOVERY_STARTED", time.time())))
+        scan(Path(sys.argv[2]), Path(sys.argv[3]), started=float(os.environ.get("DISCOVERY_STARTED", time.time())),
+             native=os.environ.get("NIX_NATIVE_VERIFY_ENABLED") == "true")
     else:
         sys.exit("usage: scheduled restore ROOT | scheduled scan ROOT CLI")

@@ -21,7 +21,7 @@ on:
       retry_job:
         type: string
         default: ""
-        description: Optional exact attr.system to isolate on this page
+        description: Optional attr.system on this page or attr.both with page 0 to retry both platforms
 
 permissions:
   actions: read

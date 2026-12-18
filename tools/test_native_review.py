@@ -1,4 +1,5 @@
 import base64
+import http.client
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -81,6 +82,17 @@ buildGoModule (finalAttrs: {
             api.get.side_effect = altered
             with self.subTest(delta=delta), self.assertRaises(ValueError):
                 review.corroborate(api, "one/two", "v1.2", [url])
+
+    @patch.object(review.discover, "fetch", side_effect=http.client.IncompleteRead(b'{"partial":'))
+    def test_truncated_response_stops_online_work_without_caching_partial_data(self, fetch):
+        with TemporaryDirectory() as directory:
+            api = review.Evidence(Path(directory), 2)
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                api.get("one/two")
+            with self.assertRaisesRegex(ValueError, "missing"):
+                api.get("two/three")
+            fetch.assert_called_once()
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     @patch.object(review.discover, "fetch", return_value={"a": 1})
     def test_request_budget_and_replay(self, fetch):

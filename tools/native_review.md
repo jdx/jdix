@@ -7,8 +7,10 @@ No command here approves, signs, installs, executes or publishes a package.
 Before review, authenticate the discovery run, checkpoint and native run by
 workflow identity on main. Pin all archive digests from the authenticated
 Actions response. Use a single native run and attempt. Independently replay
-the discovery checkpoint with the matching baseline and checkout. Compare
-the rebuilt candidate manifest digest to the checkpoint. Regenerate worker
+the discovery checkpoint with the matching baseline and checkout. Use
+the worker code from the verified native run for the review. Changing
+the runner, fetcher or sandbox policy invalidates its receipt binding.
+Compare the rebuilt candidate manifest digest to the checkpoint. Regenerate worker
 inputs with catalog.discovery.native_plan and compare them byte for byte
 to the native input artifact. Supply the resulting per-file digests in
 lowercase hex, together with the corresponding worker ZIP digests.
@@ -33,7 +35,9 @@ before relying on the offline report. Use a new directory for fresh tag
 and release observations. Keep the observation digests with the report.
 The cache is private input and cannot authenticate itself.
 
-Supply all pages, at most four workers. The report verifies each ZIP and
+Supply all pages, at most four workers. To retry both sides of one pair,
+[dispatch a paired retry](../catalog/discovery/README.md#verify-new-native-candidates)
+and use only the new run's two workers. The report verifies each ZIP and
 recomputes plan keys using the recorded installer digest and worker policy.
 It joins receipts to jobs by test digest regardless of input or receipt
 order and rejects duplicates. It compares each record to the candidate manifest including its closure,

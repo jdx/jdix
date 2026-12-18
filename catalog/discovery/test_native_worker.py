@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from catalog.discovery import native_plan, native_worker as worker
+from catalog.discovery import native_pages, native_plan, native_worker as worker
 from tools import native_batches as native
 
 
@@ -37,6 +37,55 @@ class NativeWorker(unittest.TestCase):
             worker.stage(self.work, self.root)
             fetch.assert_called_once_with(self.url, 4, 30)
         self.assertEqual((self.root / self.url).read_bytes(), b"data")
+
+    def test_retry_stalled_archive_only_within_budget_and_verify_again(self):
+        timeout = subprocess.TimeoutExpired([], 30)
+        for i, (budget, second, ok) in enumerate([
+            ({}, b"data", True), ({}, b"evil", False), ({}, timeout, False),
+            ({"archive_bytes": 7}, None, False), ({"objects": 1}, None, False),
+        ]):
+            cache = self.root / str(i)
+            cache.mkdir()
+            with patch.dict(worker.BUDGET, budget), patch.object(
+                worker, "fetch", side_effect=[timeout, second]
+            ) as fetch:
+                failures = worker.stage(self.work, cache)
+            self.assertEqual(fetch.call_count, 1 if budget else 2)
+            self.assertEqual(not failures, ok)
+            self.assertEqual((cache / self.url).exists(), ok)
+
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_retry_timeout_after_the_page_with_a_fresh_exact_check(self, machine, system):
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        for i, (budget, repeat) in enumerate([({}, False), ({}, True), ({"jobs": 2}, False),
+                                               ({"install_bytes": 23}, False)]):
+            calls = []
+
+            def check(host, binary, cache, pins):
+                if not pins:
+                    return subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
+                tool = pins[0]["tool"]
+                calls.append(tool)
+                if tool == "b":
+                    return subprocess.CompletedProcess([], 1, b"", b"unsupported")
+                if repeat or calls.count(tool) == 1:
+                    raise subprocess.TimeoutExpired([], 60)
+                message = f"Checking {host} a@1 ({self.path})\n1 verified objects,"
+                return subprocess.CompletedProcess([], 0, message.encode(), b"")
+
+            output = self.root / str(i)
+            with (patch.dict(worker.BUDGET, budget), patch.object(worker, "stage", return_value={}),
+                  patch.object(worker, "check", side_effect=check)):
+                worker.verify(self.work, checker, output, "fixture", started=time.time())
+            self.assertCountEqual(calls[:2], ["a", "b"])
+            self.assertEqual(calls[2:], [] if budget else ["a"])
+            receipts = json.loads((output / "receipts.json").read_bytes())
+            self.assertEqual(len(receipts), 2)
+            self.assertEqual(receipts[0].get("retried_timeout", False), not budget)
+            self.assertEqual(receipts[0]["passed"], not (budget or repeat))
+            self.assertFalse(receipts[1]["passed"])
 
     def test_exhausted_staging_budget_stops_requests(self):
         with patch.object(worker, "fetch") as fetch:
@@ -156,9 +205,21 @@ class NativeWorker(unittest.TestCase):
         huge["closure"] = {self.path: dict(self.obj, file_bytes=worker.BUDGET["archive_bytes"] + 1)}
         a, b = self.work["records"]
         with patch.dict(worker.BUDGET, install_bytes=8):
-            self.assertEqual(native_plan.select([b, huge, a]), ([[a], [b]], dict(pages=2, oversized=["c"])))
+            self.assertEqual(native_pages.select([b, huge, a]), ([[a], [b]], dict(pages=2, oversized=["c"])))
             with self.assertRaisesRegex(ValueError, "budget"):
                 worker.stage(self.work, self.root)
+
+    def test_only_unoffered_pages_are_queued(self):
+        rows = [self.row(chr(97 + n)) for n in range(7)]
+        rows[-1]["closure"] = {self.path: dict(self.obj, file_bytes=worker.BUDGET["archive_bytes"] + 1)}
+        with patch.dict(worker.BUDGET, jobs=1):
+            groups, limits = native_pages.select(rows)
+        self.assertEqual(limits, dict(pages=6, oversized=["g"]))
+        pages = [(self.system, len(rows), groups, limits),
+                 ("x86_64-linux", 2, [[self.row("a"), self.row("f")]], dict(pages=1, oversized=[]))]
+        offered, deferred = native_pages.coverage(pages)
+        self.assertEqual(offered, {f"{attr}.{self.system}" for attr in "ab"} | {"a.x86_64-linux"})
+        self.assertEqual(deferred, {f"{attr}.{self.system}" for attr in "cdef"} | {"f.x86_64-linux"})
 
     def test_sandbox_uses_clean_environment_and_cleans_read_only_store(self):
         outside = self.root / "outside"

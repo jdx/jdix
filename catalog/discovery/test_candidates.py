@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_plan, plan_jobs
+from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_pages, native_plan, plan_jobs, scheduled
 from catalog.discovery.capture import digest
 from tools import native_batches
 
@@ -146,6 +146,92 @@ class Replay(unittest.TestCase):
         result = dict(source=json.loads(manifest)["source"], approved=False,
                       candidate_manifest_sha256=digest(manifest), approval_sha256=self.approved_hash)
         return self.root / "checkpoint.json", result
+
+    def test_scheduled_overflow_replays_names_under_the_current_approval(self):
+        self.approved.write_bytes(encode([dict(self.demo_row, tool="old", attr="old")]))
+        self.approved_hash = digest(self.approved.read_bytes())
+        checkpoint, result = self.native_checkpoint()
+        workspace = self.root / "workspace"
+        workspace.chmod(0o700)
+        queue = workspace / "native-queue.json"
+        marker = workspace / f"current-{self.approved_hash}-all.json"
+        marker.write_bytes(b"untouched")
+        demo, new = "demo." + self.system, "new." + self.system
+        report = self.root / "report"
+        report.mkdir()
+        (self.root / "tree").rename(report / "candidates")
+        self.stack.enter_context(patch.dict(native_plan.BUDGET, jobs=1))
+        self.stack.enter_context(patch.object(native_pages, "AUTO_PAGES", 1))
+        baseline = self.stack.enter_context(patch.object(daily_scan, "reviewed_baseline",
+                                                       return_value=(self.approved, self.approved_hash)))
+        collect = self.stack.enter_context(patch.object(scheduled, "collect_pages",
+                                                       return_value=(result, {demo, new})))
+        scheduled.scan(self.root, None, native=True)
+        raw = queue.read_bytes()
+        self.assertEqual(json.loads(raw), dict(source=result["source"], jobs=[new]))
+        self.assertEqual(json.loads(checkpoint.read_bytes())["files"]["workspace/native-queue.json"], digest(raw))
+        collect.assert_called_once()
+        collect.side_effect = AssertionError("must not collect while draining")
+
+        with patch.object(native_plan, "review_digest", return_value=self.approved_hash):
+            queue.write_bytes(encode(dict(source=result["source"], jobs=[demo])))
+            with self.assertRaisesRegex(ValueError, "native queue differs"):
+                native_plan.prepare(self.root, self.root / "tampered", None)
+            queue.write_bytes(raw)
+            for directory, attr in [("first", "demo"), ("second", "new")]:
+                if attr == "new":
+                    shutil.rmtree(report)
+                    scheduled.scan(self.root, None, native=True)
+                    self.assertFalse(queue.exists())
+                    self.assertEqual(json.loads(checkpoint.read_bytes())["signed_jobs"], [new])
+                out = self.root / directory
+                matrix = native_plan.prepare(self.root, out, None)
+                self.assertEqual(len(matrix), 1)
+                row, = json.loads((out / f"{self.system}-0.json").read_bytes())["records"]
+                self.assertEqual(row["resolution"]["attr"], attr)
+
+        # An approval change can make a queued name ineligible. The old
+        # capture cannot confer a new pass or release a different pin.
+        queue.write_bytes(raw)
+        shutil.rmtree(report)
+        self.approved.write_bytes(encode([pin("new", self.system, self.revision, self.new)]))
+        baseline.return_value = self.approved, digest(self.approved.read_bytes())
+        scheduled.scan(self.root, None, native=True)
+        self.assertEqual(json.loads(checkpoint.read_bytes())["signed_jobs"], [])
+        self.assertEqual(marker.read_bytes(), b"untouched")
+        self.assertFalse(queue.exists())
+
+        shutil.rmtree(report)
+        queue.write_bytes(encode(dict(source=dict(result["source"], evaluation=99), jobs=[new])))
+        with self.assertRaisesRegex(ValueError, "deferred native source"):
+            scheduled.scan(self.root, None, native=True)
+
+    def test_paired_retry_keeps_one_origin_even_when_pages_differ(self):
+        checkpoint, result = self.native_checkpoint()
+        checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["new." + self.system])))
+        self.stack.enter_context(patch.object(native_plan, "review_digest", return_value=self.approved_hash))
+        with self.assertRaisesRegex(ValueError, "both platforms"):
+            native_plan.prepare(self.root, self.root / "single", 0, retry_job="new.both")
+        with self.assertRaisesRegex(ValueError, "page zero"):
+            native_plan.prepare(self.root, self.root / "bad-page", 1, retry_job="new.both")
+        original = native_pages.eligible_pages
+
+        def split(tree, manifest, selected):
+            _, linux, = sorted(original(tree, manifest, selected))
+            row, = linux[2][0]
+            apple = dict(row, resolution=dict(row["resolution"], system="aarch64-darwin"))
+            other = dict(apple, resolution=dict(apple["resolution"], attr="first"))
+            yield linux
+            yield "aarch64-darwin", 2, [[other], [apple]], dict(pages=2, oversized=[])
+
+        out = self.root / "paired"
+        with patch.object(native_pages, "eligible_pages", split):
+            matrix = native_plan.prepare(self.root, out, 0, retry_job="new.both")
+        self.assertEqual({w["system"]: w["page"] for w in matrix}, {self.system: 0, "aarch64-darwin": 1})
+        for worker in matrix:
+            work = json.loads((out / f"{worker['system']}-{worker['page']}.json").read_bytes())
+            self.assertEqual(work["origin"], {"run": 123})
+            self.assertEqual([r["resolution"]["attr"] for r in work["records"]], ["new"])
 
     def test_native_retry_isolates_exact_closure_after_selection_and_pagination(self):
         self.approved.write_bytes(encode([dict(self.demo_row, tool="old", attr="old")]))
