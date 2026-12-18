@@ -194,6 +194,19 @@ exit 37
             .status_trusted(&["literal $(exit 99)", name])
             .unwrap();
         assert_eq!(status.code(), Some(37));
+
+        let mut child = program
+            .spawn_trusted(&["literal $(exit 99)", name])
+            .unwrap();
+        // Even a fast child retains its process group until reaped.
+        let stat = fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        let status = child.wait().unwrap();
+        let (_, fields) = stat.rsplit_once(')').unwrap();
+        assert_eq!(
+            fields.split_whitespace().nth(2).unwrap(),
+            child.id().to_string()
+        );
+        assert_eq!(status.code(), Some(37));
     }
     assert_eq!(
         fs::read(dirs.store.join(base(STDENV)).join("file")).unwrap(),
