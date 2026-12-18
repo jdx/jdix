@@ -155,6 +155,22 @@ class Discovery(unittest.TestCase):
         self.offer("1.8.2", year=2028)
         self.assertEqual(d.discover(second), second)
 
+    def test_unavailable_failed_or_disjoint_job_does_not_block_other_updates(self):
+        mac = dict(self.old, system="aarch64-darwin", store_path=output("2", "jq-1.8.2-bin"))
+        self.cache(mac["store_path"])
+        job = "jq.aarch64-darwin"
+        self.responses[d.HYDRA, f"/job/nixpkgs/unstable/{job}/latest"] = 92
+        for change in (None, dict(buildstatus=1), dict(jobsetevals=[41, 41, 41])):
+            with self.subTest(change=change):
+                if change:
+                    self.responses[d.HYDRA, "/build/92"] = dict(
+                        self.build, id=92, system=mac["system"], job=job, **change,
+                    )
+                proposed = d.discover([mac, self.old])
+                self.assertEqual(proposed[:2], [mac, self.old])
+                self.assertEqual(len(proposed), 3)
+                self.assertEqual(proposed[2]["preferred"]["system"], self.old["system"])
+
     def test_release_failure_keeps_that_tool_and_proposes_other_updates(self):
         age = dict(self.old, tool="age", attr="age", output="out", version="1.4.0",
                    store_path=output("4", "age-1.4.0"))

@@ -21,9 +21,10 @@ diff -u <(jq -S . "$work/approved.json") <(jq -S . "$work/proposed.json")
 
 Discovery checks the preferred pin or sole pin for each mapped tool and
 system. An update retains the previous pin and marks the new pin preferred.
-If a project's release metadata is unavailable, its pins stay unchanged.
-The other projects can still receive proposals. Discovery requires one
-Hydra evaluation and checks the upstream stable release, publication date,
+An unavailable Hydra job or release leaves that pin unchanged. When latest
+builds differ, discovery chooses the Hydra evaluation covering the most
+eligible updates, breaking ties in favor of the newest evaluation. Other
+updates wait for a future run. Discovery checks the upstream stable release, publication date,
 nixpkgs ancestry and cache signatures. The discovery walk checks the proposed
 active selections within a shared budget of 256 objects. Publication checks
 the full catalog, including history. Additional tools, outputs and historical

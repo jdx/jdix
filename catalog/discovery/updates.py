@@ -9,7 +9,7 @@ from urllib.parse import unquote
 
 from catalog.discovery.capture import Capture, Missing, decode, digest, read
 from catalog.discovery.discover import (
-    GITHUB, NIXPKGS, SYSTEMS, approved_groups, release_tag_observation, release_tag_segment, release_time, require,
+    GITHUB, NIXPKGS, PROJECTS, SYSTEMS, approved_groups, release_tag_observation, release_tag_segment, release_time, require,
 )
 from catalog.discovery.release import BASE, RELEASE
 from tools.native_batches import CHECKER_PROGRAMS, candidates, checked
@@ -69,6 +69,13 @@ class Evidence:
         return self.decoded[name]
 
 
+def tag_prefixes(attr, repo):
+    project = PROJECTS.get(attr)
+    if project and project[0].lower() == repo:
+        return (project[1],)
+    return ("", "v", attr + "-")
+
+
 def github_project(hint):
     homepage = hint.get("homepage")
     match = GITHUB_REPO.fullmatch(homepage) if isinstance(homepage, str) else None
@@ -78,12 +85,12 @@ def github_project(hint):
         if match is None:
             return None
         version = hint["version"]
-        tags = (version, f"v{version}", f"{hint['attr']}-{version}")
+        prefixes = tag_prefixes(hint["attr"], match[1].lower().removesuffix(".git"))
         try:
             tag = unquote(match[2], errors="strict")
         except UnicodeDecodeError:
             return None
-        if tag not in tags:
+        if not any(tag == prefix + version for prefix in prefixes):
             return None
     repo = match[1].lower().removesuffix(".git")
     return repo if repo.split("/")[1] not in {"", ".", ".."} else None
@@ -116,7 +123,7 @@ def verify_update(evidence, repo, before, after, snapshot):
     base = f"/repos/{repo}/releases"
     latest = evidence.github(f"releases/{repo}/latest.json", base + "/latest")
     tag = latest["tag_name"]
-    prefixes = ("", "v", before["attr"] + "-")
+    prefixes = tag_prefixes(before["attr"], repo)
     prefix = next((value for value in prefixes if tag == value + after["version"]), None)
     require(prefix is not None, "channel version is not the latest stable upstream tag")
     old_tag = prefix + before["version"]

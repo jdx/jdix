@@ -6,7 +6,7 @@ import http.client
 import json
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -24,21 +24,37 @@ PROJECTS = {
     "age": ("FiloSottile/age", "v", "out"),
     "atlantis": ("runatlantis/atlantis", "v", "out"),
     "brig": ("sahib/brig", "v", "out"),
+    "brush": ("reubeno/brush", "brush-shell-v", "out"),
+    "certinfo": ("pete911/certinfo", "v", "out"),
+    "csview": ("wfxr/csview", "v", "out"),
     "dcm2niix": ("rordenlab/dcm2niix", "v", "out"),
     "diego": ("kent-tokyo/diego", "v", "out"),
+    "dts-lsp": ("igor-prusov/dts-lsp", "", "out"),
+    "gci": ("daixiang0/gci", "v", "out"),
     "ghalint": ("suzuki-shunsuke/ghalint", "v", "out"),
     "gitcs": ("hrtsegv/gitcs", "v", "out"),
+    "gleam": ("gleam-lang/gleam", "v", "out"),
     "gum": ("charmbracelet/gum", "v", "out"),
     "http-nu": ("cablehead/http-nu", "v", "out"),
     "jq": ("jqlang/jq", "jq-", "bin"),
+    "matterircd": ("42wim/matterircd", "v", "out"),
+    "miasma": ("austin-weeks/miasma", "v", "out"),
     "miller": ("johnkerl/miller", "v", "out"),
+    "neocmakelsp": ("neocmakelsp/neocmakelsp", "v", "out"),
     "papilo": ("scipopt/papilo", "v", "out"),
     "pnpm-shell-completion": ("g-plane/pnpm-shell-completion", "v", "out"),
+    "protobuf-language-server": ("lasorda/protobuf-language-server", "v", "out"),
     "pspg": ("okbob/pspg", "", "out"),
+    "rancher": ("rancher/cli", "v", "out"),
+    "regex-tui": ("vitor-mariano/regex-tui", "v", "out"),
     "shfmt": ("mvdan/sh", "v", "out"),
     "sshping": ("spook/sshping", "v", "out"),
     "terminalmap": ("psmux/TerminalMap", "v", "out"),
+    "tflint": ("terraform-linters/tflint", "v", "out"),
+    "the-way": ("out-of-cheese-error/the-way", "v", "out"),
+    "theattyr": ("orhun/theattyr", "v", "out"),
     "tokstat": ("pbek/tokstat", "v", "out"),
+    "tuxedo": ("webstonehq/tuxedo", "v", "out"),
     "url-parser": ("thegeeklab/url-parser", "v", "out"),
     "yq-go": ("mikefarah/yq", "v", "out"),
 }
@@ -136,12 +152,8 @@ def latest(row):
     return build
 
 
-def snapshot(builds):
-    # A latest build can be reused in many evaluations. Require one snapshot
-    # containing every approved job, with membership checked in both directions.
-    common = set.intersection(*(set(b["jobsetevals"]) for b in builds))
-    require(common and all(type(i) is int and i > 0 for i in common), "no common Hydra evaluation")
-    eid = max(common)
+def snapshot(eid, builds):
+    # All new proposals must share a snapshot. Check membership both ways.
     evaluation = fetch(HYDRA, f"/eval/{eid}", 4_000_000)
     src = evaluation["jobsetevalinputs"]["nixpkgs"]
     require(
@@ -284,6 +296,55 @@ def managed_batch(rows):
             yield index, row, versions
 
 
+METADATA_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError)
+
+
+def eligible_updates(batch):
+    updates = []
+    coverage = Counter()
+    available = 0
+    for index, row, versions in batch:
+        try:
+            build = latest(row)
+            evaluations = build["jobsetevals"]
+            require(isinstance(evaluations, list) and evaluations
+                    and all(type(eid) is int and eid > 0 for eid in evaluations), "invalid evaluations")
+            prefix = row["attr"] + "-"
+            name = build["nixname"]
+            require(isinstance(name, str) and name.startswith(prefix), "unexpected derivation name")
+            version = name[len(prefix):]
+            path = build["buildoutputs"][row["output"]]["path"]
+            candidate = dict(row, version=version, store_path=path)
+            validate(candidate)
+        except METADATA_ERRORS as error:
+            print(f"Keeping {row['tool']} {row['system']}: Hydra check failed ({type(error).__name__})",
+                  file=sys.stderr)
+            continue
+        available += 1
+        if version in versions:
+            continue
+        try:
+            if not newer_release(row, version):
+                continue
+        except METADATA_ERRORS as error:
+            print(f"Keeping {row['tool']} {row['system']}: release check failed ({type(error).__name__})",
+                  file=sys.stderr)
+            continue
+        updates.append((index, row, build, candidate))
+        coverage.update(set(evaluations))
+    require(available, "no usable Hydra jobs")
+    if not updates:
+        return
+    # Prefer the most eligible updates, then the newest evaluation on ties.
+    eid = max(coverage, key=lambda key: (coverage[key], key))
+    revision = snapshot(eid, [build for _, _, build, _ in updates if eid in build["jobsetevals"]])
+    for index, row, build, candidate in updates:
+        if eid not in build["jobsetevals"]:
+            print(f"Keeping {row['tool']} {row['system']}: outside evaluation {eid}", file=sys.stderr)
+            continue
+        yield index, row, build, dict(candidate, flake=dict(NIXPKGS, rev=revision))
+
+
 def discover(rows):
     batch = list(managed_batch(rows))
     print(
@@ -292,28 +353,10 @@ def discover(rows):
     )
     if not batch:
         return rows.copy()
-    builds = [latest(row) for _, row, _ in batch]
-    revision = snapshot(builds)
     proposed, checked = rows.copy(), set()
-    for (index, row, versions), build in zip(batch, builds):
-        prefix = row["attr"] + "-"
-        require(build["nixname"].startswith(prefix), "unexpected derivation name")
-        version = build["nixname"][len(prefix) :]
-        path = build["buildoutputs"][row["output"]]["path"]
-        candidate = dict(row, version=version, store_path=path, flake=dict(NIXPKGS, rev=revision))
-        validate(candidate)
-        # Neither a rebuild nor an old version should displace the preference.
-        if version in versions:
-            continue
-        try:
-            if not newer_release(row, version):
-                continue
-        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError) as error:
-            # This repository's release metadata is independent of the
-            # shared Hydra evaluation, ancestry and cache checks below.
-            print(f"Keeping {row['tool']} {row['system']}: release check failed ({type(error).__name__})",
-                  file=sys.stderr)
-            continue
+    for index, row, build, candidate in eligible_updates(batch):
+        version = candidate["version"]
+        revision = candidate["flake"]["rev"]
         old = row["flake"]["rev"]
         if old not in checked:
             # Page two omits the potentially large file diff.

@@ -4,11 +4,12 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock
 
 from catalog.discovery.capture import digest
 from catalog.discovery.discover import NIXPKGS
 from catalog.discovery.test_candidates import encode, observe
-from catalog.discovery.updates import Evidence, Snapshot, github_project, propose, run
+from catalog.discovery.updates import Evidence, Snapshot, github_project, propose, run, verify_update
 
 
 SYSTEM = "x86_64-linux"
@@ -84,6 +85,24 @@ class Updates(unittest.TestCase):
         proof, expected = self.proof(**settings)
         return propose(self.rows, {OLD: [Snapshot(self.old, self.old_sha)]},
                        Snapshot(self.new, self.new_sha), Evidence(proof, expected))
+
+    def test_mapped_release_prefix_is_specific_to_the_project_and_attr(self):
+        repo = "reubeno/brush"
+        tag = "brush-shell-v0.5.0"
+        url = f"https://github.com/{repo}/releases/tag/{tag}"
+        hint = dict(attr="brush", version="0.5.0", changelog=url)
+        self.assertEqual(github_project(hint), repo)
+        self.assertIsNone(github_project(dict(hint, attr="other")))
+        self.assertIsNone(github_project(dict(hint, changelog=url.replace(repo, "other/brush"))))
+
+        evidence = Mock()
+        evidence.github.side_effect = [
+            self.ancestry, dict(self.latest, tag_name="brush-shell-v0.6.0"), dict(self.earlier, tag_name=tag),
+        ]
+        result = verify_update(evidence, repo, dict(self.before, attr="brush", version="0.5.0"),
+                               dict(self.after, attr="brush", version="0.6.0"), Mock(revision=NEW))
+        self.assertEqual(result["from_tag"], tag)
+        self.assertEqual(evidence.github.call_args.args[1], f"/repos/{repo}/releases/tags/{tag}")
 
     def test_exact_newer_stable_tag_keeps_old_pins_and_sets_explicit_preference(self):
         proposed, report = self.plan()
