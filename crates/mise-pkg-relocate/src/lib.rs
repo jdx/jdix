@@ -260,7 +260,7 @@ fn copy_all(
     for (source, input) in sources {
         let path = &paths.by_source[&source.store_path];
         let target = output.join(path.file_name().unwrap());
-        let tree_sha256 = tree::copy(input, &target, paths, &source.store_path, &mut state, 0)
+        let tree_sha256 = tree::copy(input, &target, paths, &source.store_path, &mut state)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.report.objects.push(RelocatedObject {
             source: (*source).clone(),

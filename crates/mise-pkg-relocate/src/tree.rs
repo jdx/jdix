@@ -61,8 +61,7 @@ pub struct CopyState {
 }
 
 impl CopyState {
-    // Signing and entitlement comparison are per image. Strict verification
-    // accepts multiple paths, so amortize process startup across the closure.
+    // Strict verification spans directories, independent of signing groups.
     #[cfg(target_os = "macos")]
     fn queue_check(&mut self, path: &Path) -> io::Result<()> {
         self.pending.push(path.to_owned());
@@ -80,7 +79,7 @@ impl CopyState {
         mut data: Vec<u8>,
         executable: bool,
         sign: bool,
-    ) -> io::Result<[u8; 32]> {
+    ) -> io::Result<Copied> {
         let mode = if executable { 0o755 } else { 0o644 };
         if let Some(existing) = self.existing {
             if sign {
@@ -97,16 +96,19 @@ impl CopyState {
             self.sync_file(file)?;
             if sign {
                 drop(data);
+                self.report.macho_files_signed += 1;
+                #[cfg(target_os = "macos")]
+                if self.scratch
+                    && let Some(image) = binary::Unsigned::prepare(input, output)?
+                {
+                    return Ok(Copied::Image(image, executable));
+                }
                 data = binary::sign(input, output)?;
                 #[cfg(target_os = "macos")]
                 self.queue_check(output)?;
-                self.report.macho_files_signed += 1;
             }
         }
-        Ok(file_digest(executable)
-            .chain_update(&data)
-            .finalize()
-            .into())
+        Ok(Copied::file(executable, &data))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -132,18 +134,87 @@ impl CopyState {
     }
 }
 
-// A node's digest commits to its type and payload. Directories contain a
-// sorted sequence of length-prefixed raw names and fixed-width child digests.
-// `source` is the object's declared store path, independent of where its
-// unrelocated tree happens to be.
+enum Copied {
+    Ready([u8; 32]),
+    #[cfg(target_os = "macos")]
+    Image(binary::Unsigned, bool),
+}
+
+impl Copied {
+    fn file(executable: bool, bytes: &[u8]) -> Self {
+        Self::Ready(
+            file_digest(executable)
+                .chain_update(bytes)
+                .finalize()
+                .into(),
+        )
+    }
+
+    fn digest(self) -> io::Result<[u8; 32]> {
+        match self {
+            Self::Ready(hash) => Ok(hash),
+            #[cfg(target_os = "macos")]
+            Self::Image(..) => Err(invalid("unsigned Mach-O in relocated tree")),
+        }
+    }
+}
+
+// Finish siblings together before committing any of their digests. Retain
+// only paths and original slice identities, reading one signed file at a time.
+#[cfg(target_os = "macos")]
+fn sign_images(children: &mut [Copied], state: &mut CopyState) -> io::Result<()> {
+    let paths: Vec<_> = children
+        .iter()
+        .filter_map(|child| match child {
+            Copied::Image(image, _) => Some(image.path.as_path()),
+            Copied::Ready(_) => None,
+        })
+        .collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    binary::Unsigned::sign(&paths)?;
+    for child in children {
+        if let Copied::Image(image, executable) = child {
+            let bytes = image.read_signed()?;
+            state.queue_check(&image.path)?;
+            *child = Copied::file(*executable, &bytes);
+        }
+    }
+    Ok(())
+}
+
 pub fn copy(
     input: &Path,
     output: &Path,
     paths: &Paths,
     source: &str,
     state: &mut CopyState,
-    depth: usize,
 ) -> io::Result<[u8; 32]> {
+    let node = copy_node(input, output, paths, source, state, 0)?;
+    // A file can also be the root of a store object.
+    #[cfg(target_os = "macos")]
+    let node = {
+        let mut nodes = [node];
+        sign_images(&mut nodes, state)?;
+        let [node] = nodes;
+        node
+    };
+    node.digest()
+}
+
+// A node's digest commits to its type and payload. Directories contain a
+// sorted sequence of length-prefixed raw names and fixed-width child digests.
+// `source` is the object's declared store path, independent of where its
+// unrelocated tree happens to be.
+fn copy_node(
+    input: &Path,
+    output: &Path,
+    paths: &Paths,
+    source: &str,
+    state: &mut CopyState,
+    depth: usize,
+) -> io::Result<Copied> {
     if depth > 256 {
         return Err(unsupported("tree is too deep"));
     }
@@ -156,8 +227,8 @@ pub fn copy(
             // Creation modes are filtered through the caller's umask.
             fs::set_permissions(output, Permissions::from_mode(0o700))?;
         }
-        directory_digest(input, state.existing.map(|_| output), |name| {
-            copy(
+        copy_directory(input, output, depth, state, |name, state| {
+            copy_node(
                 &input.join(name),
                 &output.join(name),
                 paths,
@@ -166,6 +237,7 @@ pub fn copy(
                 depth + 1,
             )
         })
+        .map(Copied::Ready)
     } else if meta.is_symlink() {
         let old = fs::read_link(input)?;
         let target = paths.link(&old, depth)?;
@@ -175,7 +247,7 @@ pub fn copy(
             symlink(&target, output)?;
         }
         state.report.links_changed += usize::from(old != target);
-        Ok(link_digest(&target))
+        Ok(Copied::Ready(link_digest(&target)))
     } else if meta.is_file() {
         let executable = meta.mode() & 0o111 != 0;
         // Scanning and validating the embedded binary tables needs the whole
@@ -238,12 +310,7 @@ fn link_digest(target: &Path) -> [u8; 32] {
         .into()
 }
 
-fn directory_digest(
-    dir: &Path,
-    compare: Option<&Path>,
-    mut child: impl FnMut(&std::ffi::OsStr) -> io::Result<[u8; 32]>,
-) -> io::Result<[u8; 32]> {
-    let mut hash = Sha256::new().chain_update(b"directory\0");
+fn directory_names(dir: &Path, compare: Option<&Path>) -> io::Result<Vec<std::ffi::OsString>> {
     let mut names = dir
         .read_dir()?
         .map(|r| r.map(|e| e.file_name()))
@@ -252,12 +319,88 @@ fn directory_digest(
         existing::names(other, names.iter().map(|name| name.as_os_str()))?;
     }
     names.sort();
-    for name in names {
-        hash.update((name.len() as u64).to_be_bytes());
-        hash.update(name.as_bytes());
-        hash.update(child(&name)?);
+    Ok(names)
+}
+
+struct DirectoryDigest(Sha256);
+
+impl DirectoryDigest {
+    fn new() -> Self {
+        Self(Sha256::new().chain_update(b"directory\0"))
     }
-    Ok(hash.finalize().into())
+
+    fn add(&mut self, name: &std::ffi::OsStr, digest: [u8; 32]) {
+        self.0.update((name.len() as u64).to_be_bytes());
+        self.0.update(name.as_bytes());
+        self.0.update(digest);
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+// Signing a bundle's main executable can inspect and seal sibling files.
+// Preserve traversal and signing order everywhere except conventional
+// top-level package directories without bundle metadata.
+#[cfg(target_os = "macos")]
+fn can_group(dir: &Path, depth: usize, names: &[std::ffi::OsString]) -> bool {
+    depth == 1
+        && matches!(
+            dir.file_name().and_then(|name| name.to_str()),
+            Some("bin" | "sbin" | "lib" | "libexec")
+        )
+        && !names.iter().any(|name| {
+            [
+                "Info.plist",
+                "Contents",
+                "Resources",
+                "Versions",
+                "MacOS",
+                "_CodeSignature",
+            ]
+            .iter()
+            .any(|marker| name.eq_ignore_ascii_case(marker))
+        })
+}
+
+fn copy_directory(
+    input: &Path,
+    output: &Path,
+    _depth: usize,
+    state: &mut CopyState,
+    mut child: impl FnMut(&std::ffi::OsStr, &mut CopyState) -> io::Result<Copied>,
+) -> io::Result<[u8; 32]> {
+    let names = directory_names(input, state.existing.map(|_| output))?;
+    let mut hash = DirectoryDigest::new();
+    #[cfg(target_os = "macos")]
+    let group_size = if state.scratch && can_group(input, _depth, &names) {
+        VERIFY_BATCH
+    } else {
+        1
+    };
+    let mut rest = names.as_slice();
+    while let Some((name, tail)) = rest.split_first() {
+        let node = child(name, state)?;
+        #[cfg(target_os = "macos")]
+        if matches!(node, Copied::Image(..)) {
+            let (group, next) = rest.split_at(rest.len().min(group_size));
+            let mut nodes = Vec::with_capacity(group.len());
+            nodes.push(node);
+            for name in &group[1..] {
+                nodes.push(child(name, state)?);
+            }
+            sign_images(&mut nodes, state)?;
+            for (name, node) in group.iter().zip(nodes) {
+                hash.add(name, node.digest()?);
+            }
+            rest = next;
+            continue;
+        }
+        hash.add(name, node.digest()?);
+        rest = tail;
+    }
+    Ok(hash.finish())
 }
 
 /// Recompute the receipt digest without following links or transforming files.
@@ -267,7 +410,11 @@ pub fn digest(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
     }
     let meta = path.symlink_metadata()?;
     if meta.is_dir() {
-        directory_digest(path, None, |name| digest(&path.join(name), depth + 1))
+        let mut hash = DirectoryDigest::new();
+        for name in directory_names(path, None)? {
+            hash.add(&name, digest(&path.join(&name), depth + 1)?);
+        }
+        Ok(hash.finish())
     } else if meta.is_symlink() {
         Ok(link_digest(&fs::read_link(path)?))
     } else if meta.is_file() {
@@ -279,6 +426,33 @@ pub fn digest(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
         Ok(hash.finalize().into())
     } else {
         Err(invalid("unexpected file in relocated tree"))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn never_group_bundle_images() {
+    let plain = ["a".into(), "b".into()];
+    assert!(can_group(Path::new("store/bin"), 1, &plain));
+    assert!(!can_group(Path::new("store"), 0, &plain));
+    assert!(!can_group(
+        Path::new("store/Foo.app/Contents/MacOS"),
+        3,
+        &plain
+    ));
+    assert!(!can_group(Path::new("store/Foo.app/bin"), 2, &plain));
+    for marker in [
+        "INFO.plist",
+        "Contents",
+        "Resources",
+        "versions",
+        "_CodeSignature",
+    ] {
+        assert!(!can_group(
+            Path::new("store/lib"),
+            1,
+            &["a".into(), marker.into()]
+        ));
     }
 }
 
