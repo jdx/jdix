@@ -3,22 +3,14 @@
 # lockfile with path dependencies that inherit the new workspace version.
 set -euo pipefail
 
-branch=$(jq -er 'select(.base_branch == "main") | .head_branch' <<<"$RELEASE_PR")
-[[ "$branch" == release-plz-* ]] && git check-ref-format "refs/heads/$branch" || exit 1
-git fetch --no-tags origin "refs/heads/$branch"
-head=$(git rev-parse FETCH_HEAD)
-# Only the generated release commit on the main revision we checked out.
-if [[ $(git show -s --format=%P "$head") != "$MAIN_SHA" ]]; then
-  echo "::error::Release branch no longer points at the generated release commit"
-  exit 1
-fi
+branch=$GITHUB_REF_NAME
+head=$GITHUB_SHA
+[[ "$branch" == release-plz-* && "$branch" != *-tmp-* ]] || exit 1
+[[ $(git rev-parse HEAD) == "$head" ]] || exit 1
+git diff --quiet HEAD -- fuzz/Cargo.lock || exit 1
 
-work=$(mktemp -d "$RUNNER_TEMP/release.XXXXXXXX")
-git archive "$head" | tar -xf - -C "$work"
-cd "$work"
-cp fuzz/Cargo.lock before.lock
 cargo update --workspace --manifest-path fuzz/Cargo.toml
-cmp -s before.lock fuzz/Cargo.lock && exit 0
+git diff --quiet HEAD -- fuzz/Cargo.lock && exit 0
 
 # GitHub checks the head again when creating the commit. Never overwrite
 # concurrent changes or push to the branch if it has been deleted.

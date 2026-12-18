@@ -3,13 +3,12 @@
 setup() {
   script="$BATS_TEST_DIRNAME/../scripts/release-fuzz-lock.sh"
   export RUNNER_TEMP="$BATS_TEST_TMPDIR" GITHUB_REPOSITORY=fixture/pkg
-  export RELEASE_PR='{"base_branch":"main","head_branch":"release-plz-test"}'
+  export GITHUB_REF_NAME=release-plz-test
   export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.com
   export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
   export CARGO_NET_OFFLINE=true
   git init -q -b main "$RUNNER_TEMP/repo"
   cd "$RUNNER_TEMP/repo" || return 1
-  git remote add origin .
   mkdir -p src fuzz/src
   touch src/lib.rs fuzz/src/lib.rs
   printf '[package]\nname="demo"\nversion="1.0.0"\nedition="2024"\n' > Cargo.toml
@@ -25,12 +24,12 @@ TOML
   cargo generate-lockfile --manifest-path fuzz/Cargo.toml
   git add .
   git commit -qm initial
-  MAIN_SHA=$(git rev-parse HEAD)
-  export MAIN_SHA
   git switch -qc release-plz-test
   sed 's/1.0.0/1.0.1/' Cargo.toml > changed
   mv changed Cargo.toml
   git commit -qam release
+  GITHUB_SHA=$(git rev-parse HEAD)
+  export GITHUB_SHA
 }
 
 @test "release updates only the fuzz lockfile and guards the exact generated head" {
@@ -48,12 +47,20 @@ TOML
 @test "release already carrying the updated lockfile needs no second commit" {
   cargo update --workspace --manifest-path fuzz/Cargo.toml
   git commit --amend --no-edit -qa
+  GITHUB_SHA=$(git rev-parse HEAD)
   bash "$script"
   [ ! -f "$RUNNER_TEMP/fuzz-lock-commit.json" ]
 }
 
 @test "release leaves a changed branch alone" {
-  git commit --allow-empty -qm follow-up
+  git commit --allow-empty --amend -qm replacement
+  run bash "$script"
+  [ "$status" -ne 0 ]
+  [ ! -f "$RUNNER_TEMP/fuzz-lock-commit.json" ]
+}
+
+@test "release ignores temporary branches" {
+  export GITHUB_REF_NAME=release-plz-test-tmp-1
   run bash "$script"
   [ "$status" -ne 0 ]
   [ ! -f "$RUNNER_TEMP/fuzz-lock-commit.json" ]
