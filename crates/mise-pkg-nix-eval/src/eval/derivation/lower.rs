@@ -30,6 +30,11 @@ pub(in crate::eval) struct Identities {
     pub(in crate::eval) persistent_copies: BTreeSet<String>,
     #[cfg(feature = "verified-sources")]
     pub(in crate::eval) copied_subpaths: BTreeMap<String, (crate::bundle::TreeId, String)>,
+    /// Copied paths that some tree other than a locked input recorded. Only
+    /// the others skip the evaluation-time link check, whichever tree
+    /// recorded a path first.
+    #[cfg(feature = "verified-sources")]
+    pub(in crate::eval) checked_copies: BTreeSet<String>,
     /// Filtered copies by store path, with their names. Their NARs are
     /// rebuilt from the recorded decisions only when the closure needs them.
     #[cfg(feature = "verified-sources")]
@@ -37,6 +42,24 @@ pub(in crate::eval) struct Identities {
 }
 
 impl Identities {
+    /// Record a copy of `relative` in `tree` at `path`. The first record
+    /// supplies the bytes; `locked` says whether `tree` is a locked input.
+    #[cfg(feature = "verified-sources")]
+    pub(in crate::eval) fn record_copy(
+        &mut self,
+        path: &str,
+        tree: crate::bundle::TreeId,
+        relative: String,
+        locked: bool,
+    ) {
+        if !locked {
+            self.checked_copies.insert(path.to_owned());
+        }
+        self.copied_subpaths
+            .entry(path.to_owned())
+            .or_insert((tree, relative));
+    }
+
     pub(in crate::eval) fn take_records(&mut self) -> BTreeMap<String, Recorded> {
         // Transfer ownership of shared output paths to the reachable records.
         self.recipes.clear();

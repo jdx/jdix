@@ -24,6 +24,11 @@ impl SourceCache for Cache {
     fn store(&self, _: &str, _: &[u8]) -> io::Result<()> {
         Err(io::ErrorKind::PermissionDenied.into())
     }
+
+    // Read large inputs on demand instead of keeping them resident.
+    fn open_file(&self, sri: &str) -> io::Result<Option<File>> {
+        self.0.get(sri).map(File::open).transpose()
+    }
 }
 
 /// Peak resident set size of this process in KiB, from the kernel.

@@ -146,40 +146,83 @@ mod native {
         }
     }
 
-    fn executable(system: &str, header: &[u8; 20]) -> bool {
-        match system {
-            "x86_64-linux" => {
-                header.starts_with(b"\x7fELF\x02\x01")
-                    && matches!(header[16..20], [2 | 3, 0, 62, 0]) // ET_EXEC or ET_DYN, EM_X86_64
+    fn executable(system: &str, header: &[u8]) -> bool {
+        header.len() >= 20
+            && match system {
+                "x86_64-linux" => {
+                    header.starts_with(b"\x7fELF\x02\x01")
+                        && matches!(header[16..20], [2 | 3, 0, 62, 0]) // ET_EXEC or ET_DYN, EM_X86_64
+                }
+                "aarch64-darwin" => {
+                    header.starts_with(b"\xcf\xfa\xed\xfe\x0c\0\0\x01")
+                        && header[12..16] == 2_u32.to_le_bytes() // MH_EXECUTE
+                }
+                _ => false,
             }
-            "aarch64-darwin" => {
-                header.starts_with(b"\xcf\xfa\xed\xfe\x0c\0\0\x01")
-                    && header[12..16] == 2_u32.to_le_bytes() // MH_EXECUTE
-            }
-            _ => false,
-        }
     }
 
-    // The preview executables all reference their closure. A change to some
-    // other file in the report alone would not establish this.
-    fn relocated(mut reader: impl Read, prefix: &Path) -> io::Result<bool> {
+    // Which paths an executable mentions: the relocated prefix, or any
+    // original store path. A change to some other file in the report alone
+    // would not establish that the executable itself was relocated.
+    #[derive(Debug, Default, PartialEq)]
+    struct Mentions {
+        prefix: bool,
+        store: bool,
+    }
+
+    fn mentions(mut reader: impl Read, prefix: &Path) -> io::Result<Mentions> {
         let path = prefix.join("");
-        let needle = path.as_os_str().as_encoded_bytes();
-        let mut buf = vec![0; 65536 + needle.len()];
+        let needles = [
+            path.as_os_str().as_encoded_bytes(),
+            b"/nix/store/".as_slice(),
+        ];
+        let longest = needles.iter().map(|n| n.len()).max().unwrap();
+        let mut found = Mentions::default();
+        let mut buf = vec![0; 65536 + longest];
         let mut keep = 0;
         loop {
             let n = reader.read(&mut buf[keep..])?;
             if n == 0 {
-                return Ok(false);
+                return Ok(found);
             }
             let end = keep + n;
-            if buf[..end].windows(needle.len()).any(|s| s == needle) {
-                return Ok(true);
+            let window = &buf[..end];
+            found.prefix |= window.windows(needles[0].len()).any(|s| s == needles[0]);
+            found.store |= window.windows(needles[1].len()).any(|s| s == needles[1]);
+            if found.prefix && found.store {
+                return Ok(found);
             }
             // Keep enough bytes to detect a reference spanning two reads.
-            keep = end.min(needle.len() - 1);
+            keep = end.min(longest - 1);
             buf.copy_within(end - keep..end, 0);
         }
+    }
+
+    // A static ELF executable has no PT_INTERP. One without store paths that
+    // names a loader would use the host's, which a closure cannot vouch for.
+    fn has_interpreter(file: &mut File) -> io::Result<bool> {
+        use std::io::{Seek, SeekFrom};
+
+        let mut header = [0; 64];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut header)?;
+        let phoff = u64::from_le_bytes(header[0x20..0x28].try_into().unwrap());
+        let phentsize = u16::from_le_bytes([header[0x36], header[0x37]]);
+        let phnum = u16::from_le_bytes([header[0x38], header[0x39]]);
+        if phentsize != 56 || phnum == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid ELF program headers",
+            ));
+        }
+        let mut table = vec![0; usize::from(phnum) * 56];
+        file.seek(SeekFrom::Start(phoff))?;
+        file.read_exact(&mut table)?;
+        Ok(table
+            .as_chunks::<56>()
+            .0
+            .iter()
+            .any(|entry| entry[..4] == 3_u32.to_le_bytes())) // PT_INTERP
     }
 
     fn check_bin(row: &Resolution, output: &Path, prefix: &Path) -> Result<()> {
@@ -197,9 +240,28 @@ mod native {
             return Err(format!("expected executable file at {}", bin.display()).into());
         }
         let mut file = File::open(&bin)?;
-        let mut header = [0; 20];
-        file.read_exact(&mut header)?;
-        if !executable(&row.system, &header) || !relocated(file, prefix)? {
+        // A short file is still classified, so a tiny script reads as one.
+        let mut header = Vec::with_capacity(20);
+        (&mut file).take(20).read_to_end(&mut header)?;
+        if !executable(&row.system, &header) {
+            let kind = if header.starts_with(b"#!") {
+                "script"
+            } else {
+                "file"
+            };
+            return Err(format!(
+                "expected relocated native executable at {}, found a {kind}",
+                bin.display()
+            )
+            .into());
+        }
+        let found = mentions(&mut file, prefix)?;
+        // An executable that mentions no store path needs no relocation and
+        // loads nothing from its closure. On Linux it must also be static.
+        let self_contained = !found.prefix
+            && !found.store
+            && (row.system != "x86_64-linux" || !has_interpreter(&mut file)?);
+        if !found.prefix && !self_contained {
             return Err(
                 format!("expected relocated native executable at {}", bin.display()).into(),
             );
@@ -238,9 +300,12 @@ mod native {
             for row in batch {
                 private.create(&prefix)?;
                 verify(row, &store, &prefix)?;
-                // Relocation creates writable directories. remove_dir_all
-                // unlinks package symlinks without following them.
-                fs::remove_dir_all(&prefix)?;
+                // Relocation seals each object tree read-only. remove_tree
+                // restores access only to directories inside the prefix and
+                // unlinks package symlinks without following them. It accepts
+                // a missing path, so require the prefix the check created.
+                fs::symlink_metadata(&prefix)?;
+                mise_pkg_relocate::remove_tree(&prefix)?;
             }
             remove_store(&store)?;
         }
@@ -319,12 +384,10 @@ mod native {
                 },
             )?;
             let root = report.objects.first().ok_or("missing installed output")?;
-            if root.source.store_path != row.store_path
-                || root.path.parent() != Some(prefix)
-                || (system == "x86_64-linux" && report.elf_files_changed == 0)
-                || (system == "aarch64-darwin" && report.macho_files_signed == 0)
-            {
-                return Err("expected the pinned output and a relocated binary".into());
+            // check_bin requires the executable to be relocated or to need
+            // no relocation at all, so other files may stay unchanged.
+            if root.source.store_path != row.store_path || root.path.parent() != Some(prefix) {
+                return Err("expected the pinned output".into());
             }
             check_bin(row, &root.path, prefix)?;
             println!(
@@ -486,6 +549,13 @@ mod native {
                 fs::set_permissions(&object, fs::Permissions::from_mode(0o555))?;
                 symlink(&target, prefix.join("link"))?;
                 fs::write(prefix.join("data"), b"relocated")?;
+                // A relocated object is sealed like a published tree.
+                let sealed = prefix.join("object");
+                fs::create_dir(&sealed)?;
+                fs::write(sealed.join("bin"), b"relocated")?;
+                symlink(&target, sealed.join("link"))?;
+                fs::set_permissions(sealed.join("bin"), fs::Permissions::from_mode(0o555))?;
+                fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555))?;
                 checked += 1;
                 Ok(())
             })?;
@@ -541,8 +611,129 @@ mod native {
             let prefix = Path::new("/tmp/p");
             let mut bytes = vec![0; 65540];
             bytes.extend_from_slice(b"/tmp/p/object/bin/demo");
-            assert!(relocated(&bytes[..], prefix).unwrap());
-            assert!(!relocated(&b"/tmp/p2/object/bin/demo"[..], prefix).unwrap());
+            assert!(mentions(&bytes[..], prefix).unwrap().prefix);
+            assert!(
+                !mentions(&b"/tmp/p2/object/bin/demo"[..], prefix)
+                    .unwrap()
+                    .prefix
+            );
+        }
+
+        #[test]
+        fn finds_original_store_paths_across_reads() {
+            let prefix = Path::new("/tmp/p");
+            let found = |bytes: &[u8]| mentions(bytes, prefix).unwrap();
+            assert_eq!(found(b"static"), Mentions::default());
+            let mut bytes = vec![0; 65531];
+            bytes.extend_from_slice(b"/nix/store/0000-lib");
+            assert_eq!(
+                found(&bytes),
+                Mentions {
+                    prefix: false,
+                    store: true
+                }
+            );
+            bytes.extend_from_slice(b" /tmp/p/0000-lib");
+            assert_eq!(
+                found(&bytes),
+                Mentions {
+                    prefix: true,
+                    store: true
+                }
+            );
+        }
+
+        fn elf(interpreter: bool) -> Result<File> {
+            let mut bytes = vec![0; 64 + 2 * 56];
+            bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            bytes[16..20].copy_from_slice(&[2, 0, 62, 0]);
+            bytes[0x20..0x28].copy_from_slice(&64_u64.to_le_bytes());
+            bytes[0x36..0x38].copy_from_slice(&56_u16.to_le_bytes());
+            bytes[0x38..0x3a].copy_from_slice(&2_u16.to_le_bytes());
+            bytes[64..68].copy_from_slice(&1_u32.to_le_bytes()); // PT_LOAD
+            let second = if interpreter { 3_u32 } else { 4 }; // PT_INTERP or PT_NOTE
+            bytes[120..124].copy_from_slice(&second.to_le_bytes());
+            let mut file = tempfile::tempfile()?;
+            io::Write::write_all(&mut file, &bytes)?;
+            Ok(file)
+        }
+
+        #[test]
+        fn a_static_executable_has_no_interpreter() -> Result<()> {
+            assert!(!has_interpreter(&mut elf(false)?)?);
+            assert!(has_interpreter(&mut elf(true)?)?);
+            let mut truncated = tempfile::tempfile()?;
+            io::Write::write_all(&mut truncated, b"\x7fELF\x02\x01")?;
+            assert!(has_interpreter(&mut truncated).is_err());
+            Ok(())
+        }
+
+        fn installed(contents: &[u8], mode: u32) -> Result<tempfile::TempDir> {
+            let dir = tempfile::tempdir()?;
+            fs::create_dir_all(dir.path().join("p0/out/bin"))?;
+            let bin = dir.path().join("p0/out/bin/demo");
+            fs::write(&bin, contents)?;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(mode))?;
+            Ok(dir)
+        }
+
+        #[test]
+        fn accepts_relocated_or_self_contained_linux_executables() -> Result<()> {
+            let check = |contents: &[u8]| -> Result<()> {
+                let dir = installed(contents, 0o555)?;
+                let prefix = dir.path().join("p0").canonicalize()?;
+                let mut row = fixture();
+                row.system = "x86_64-linux".into();
+                row.tool = "demo".into();
+                check_bin(&row, &prefix.join("out"), &prefix)
+            };
+            let mut file = elf(false)?;
+            let mut static_elf = Vec::new();
+            io::Seek::rewind(&mut file)?;
+            file.read_to_end(&mut static_elf)?;
+            check(&static_elf)?;
+
+            let mut file = elf(true)?;
+            let mut dynamic = Vec::new();
+            io::Seek::rewind(&mut file)?;
+            file.read_to_end(&mut dynamic)?;
+            let error = check(&dynamic).unwrap_err().to_string();
+            assert!(
+                error.starts_with("expected relocated native executable"),
+                "{error}"
+            );
+            // A relocated dynamic executable names the prefix, as any path
+            // under it ends up in the installed file.
+            let dir = installed(&dynamic, 0o555)?;
+            let prefix = dir.path().join("p0").canonicalize()?;
+            let mut relocated = dynamic.clone();
+            relocated.extend_from_slice(
+                prefix
+                    .join("0000-glibc/lib/ld.so")
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+            fs::set_permissions(
+                prefix.join("out/bin/demo"),
+                fs::Permissions::from_mode(0o755),
+            )?;
+            fs::write(prefix.join("out/bin/demo"), &relocated)?;
+            let mut row = fixture();
+            row.system = "x86_64-linux".into();
+            row.tool = "demo".into();
+            check_bin(&row, &prefix.join("out"), &prefix)?;
+
+            let mut unrelocated = static_elf.clone();
+            unrelocated.extend_from_slice(b"/nix/store/0000-lib");
+            assert!(check(&unrelocated).is_err());
+
+            let error = check(b"#!/nix/store/0000-bash/bin/bash\n")
+                .unwrap_err()
+                .to_string();
+            assert!(error.ends_with("found a script"), "{error}");
+            let error = check(b"#!/bin/sh\n").unwrap_err().to_string();
+            assert!(error.ends_with("found a script"), "{error}");
+            Ok(())
         }
     }
 }

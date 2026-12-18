@@ -20,6 +20,16 @@ impl StorePlan {
                 return Err(BuildError::Output(path));
             }
             let audit = output::audit_store(&path, &candidates)?;
+            // macOS stages inputs with relocate_store, which keeps store
+            // names and cannot point a dangling reference anywhere safe.
+            // Refuse the output here, before a dependent build would.
+            #[cfg(target_os = "macos")]
+            if let Some(reference) = audit.dangling.first() {
+                return Err(BuildError::Reference {
+                    output: path,
+                    reference: reference.clone(),
+                });
+            }
             audits.insert(name.as_str(), audit);
         }
         self.check_cycles(&audits)?;
@@ -46,7 +56,8 @@ impl StorePlan {
         let mut outputs = BTreeMap::new();
         for (name, audit) in &audits {
             let path = self.outputs[*name].as_str();
-            let output = self.finish(&objects, path);
+            let mut output = self.finish(&objects, path);
+            output.dangling = audit.dangling.clone();
             if self.kept.contains(*name) {
                 // Both the rebuilt copy and the valid object kept in its
                 // place must pass the output's checks.
@@ -159,6 +170,7 @@ impl StorePlan {
             object,
             recipe_id: self.id.clone(),
             runtime_closure,
+            dangling: BTreeSet::new(),
         }
     }
 }

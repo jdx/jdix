@@ -38,8 +38,8 @@ impl<'a> Snapshot<'a> {
                     executable,
                 } => {
                     let mut file = File::create_new(&path)?;
-                    file.write_all(contents)?;
-                    let mode = if *executable { 0o700 } else { 0o600 };
+                    file.write_all(contents.bytes()?)?;
+                    let mode = if executable { 0o700 } else { 0o600 };
                     file.set_permissions(Permissions::from_mode(mode))?;
                 }
                 Entry::Symlink { .. } => {}
