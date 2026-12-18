@@ -217,6 +217,11 @@ pub(super) fn check_references(
         )));
     }
     let attrs = drv.structured_attrs.iter().flat_map(structured::strings);
+    // A reference ends where its name does, but text may follow a store path
+    // directly, as in nixpkgs' Haskell builder: `echo "Build with ${ghc}."`.
+    // Nix finds references by hash, and a hash names one object, so accept
+    // the longest allowed name the greedy match starts with.
+    let bound = |name: &str| (34..=name.len()).rev().any(|end| allowed(&name[..end]));
     for value in drv
         .env
         .values()
@@ -226,7 +231,7 @@ pub(super) fn check_references(
     {
         if let Some((_, name)) = references(value)?
             .into_iter()
-            .find(|(_, name)| !allowed(name))
+            .find(|(_, name)| !bound(name))
         {
             return Err(Invalid(format!("unbound {STORE}{name}")));
         }
