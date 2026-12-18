@@ -55,13 +55,20 @@ impl SourceCache for DirCache {
     fn store_record(&self, key: &str, record: &str) -> io::Result<()> {
         let path = self.record(key);
         fs::create_dir_all(path.parent().expect("records directory"))?;
-        write_atomic(&path, record.as_bytes())
+        // The first record wins: link it into place without replacing one.
+        let tmp = write_temp(&path, record.as_bytes())?;
+        let linked = match fs::hard_link(&tmp, &path) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            linked => linked,
+        };
+        let _ = fs::remove_file(&tmp);
+        linked
     }
 }
 
 // Parallel jobs share the cache from separate PID namespaces, so a process
 // ID alone can collide. Claim each temporary name exclusively.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -75,10 +82,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
         drop(file);
         return written
-            .and_then(|()| fs::rename(&tmp, path))
+            .map(|()| tmp.clone())
             .inspect_err(|_| drop(fs::remove_file(&tmp)));
     }
     Err(io::Error::other("no free temporary name in the cache"))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = write_temp(path, bytes)?;
+    fs::rename(&tmp, path).inspect_err(|_| drop(fs::remove_file(&tmp)))
 }
 
 impl DirCache {

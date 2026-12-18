@@ -41,10 +41,12 @@ impl SourceCache for Cache {
     }
 
     fn store_record(&self, key: &str, record: &str) -> io::Result<()> {
+        // The first record wins, as the trait requires.
         self.records
             .lock()
             .unwrap()
-            .insert(key.into(), record.into());
+            .entry(key.into())
+            .or_insert_with(|| record.into());
         Ok(())
     }
 }
@@ -292,4 +294,32 @@ fn unlocked_fetches_fail_as_in_pure_nix_without_a_request() {
         "{err}"
     );
     assert_eq!(fetches.fetched().count(), 0);
+}
+
+#[test]
+fn a_concurrent_fetch_adopts_the_record_published_first() {
+    // Another process published the record but its NAR is not visible yet:
+    // this one downloads, keeps that record and uses its time.
+    let served = served();
+    let (_dir, root) = snapshot(&flake(&served.data_hash));
+    let cache = Cache::default();
+    let key = format!("locked-fetch-v2 github:example/lib/{REV} -");
+    let first = format!(r#"{{"narHash":"{}","lastModified":7}}"#, served.github_hash);
+    cache.store_record(&key, &first).unwrap();
+    let fetches = LockedFetches::new(
+        &cache,
+        LockedFetchPolicy::default(),
+        |request: &Request<'_>| {
+            Ok(Cursor::new(if request.url == TARBALL {
+                served.data.clone()
+            } else {
+                served.github.clone()
+            }))
+        },
+    );
+    let closure = resolve(&root, &fetches).unwrap();
+    assert_eq!(fetches.downloads(), 2);
+    let env = &closure.derivations[&closure.drv_path].json["env"];
+    assert_eq!(env["modified"], "7");
+    assert_eq!(cache.records.lock().unwrap()[&key], first);
 }

@@ -22,7 +22,8 @@ pub struct LockedFetchPolicy {
     /// Fetch a GitHub commit that has no `narHash`, as Nix does. Only HTTPS
     /// to github.com then authenticates the archive. Its hash and time are
     /// recorded in the cache, which later fetches of the commit trust.
-    /// When false, such requests fail.
+    /// When false, such requests fail. A shallow Git commit needs no hash
+    /// either way: its commit ID authenticates the tree.
     pub github_revisions: bool,
     /// At most this many distinct fetches, up to 512.
     pub fetches: usize,
@@ -194,7 +195,7 @@ where
         let fetched = match self.cached(request, limits)? {
             Some(fetched) => fetched,
             None => {
-                let fetched = download(&mut *send, request, limits)?;
+                let mut fetched = download(&mut *send, request, limits)?;
                 self.cache.store(&fetched.nar_hash, fetched.archive.nar())?;
                 let record = serde_json::json!({
                     "narHash": fetched.nar_hash,
@@ -202,6 +203,17 @@ where
                 });
                 self.cache
                     .store_record(&key(request), &record.to_string())?;
+                // The first record under a key wins. Adopt it, so concurrent
+                // fetches and later cache hits agree on the tree's time.
+                // A cache without records keeps nothing to adopt.
+                if let Some((nar_hash, last_modified)) = self.record(request)? {
+                    if nar_hash != fetched.nar_hash {
+                        return Err(BuildError::Invalid(format!(
+                            "cached record for {request} names a different NAR"
+                        )));
+                    }
+                    fetched.last_modified = last_modified;
+                }
                 budget.downloads += 1;
                 fetched
             }
@@ -227,6 +239,24 @@ where
         request: &LockedFetch,
         limits: TarballLimits,
     ) -> Result<Option<Fetched>, BuildError> {
+        let Some((nar_hash, last_modified)) = self.record(request)? else {
+            return Ok(None);
+        };
+        let Some(reader) = self.cache.open(&nar_hash)? else {
+            return Ok(None);
+        };
+        let (archive, _) = cache::verify(reader, &nar_hash, limits, &request.to_string(), false)?;
+        Ok(Some(Fetched {
+            request: request.clone(),
+            archive,
+            nar_hash,
+            last_modified,
+        }))
+    }
+
+    // The NAR hash and time recorded for `request`, which must agree with
+    // the request's own hash.
+    fn record(&self, request: &LockedFetch) -> Result<Option<(String, u64)>, BuildError> {
         let Some(record) = self.cache.open_record(&key(request))? else {
             return Ok(None);
         };
@@ -240,16 +270,7 @@ where
         if request.nar_hash().is_some_and(|hash| hash != nar_hash) {
             return Err(invalid());
         }
-        let Some(reader) = self.cache.open(nar_hash)? else {
-            return Ok(None);
-        };
-        let (archive, _) = cache::verify(reader, nar_hash, limits, &request.to_string(), false)?;
-        Ok(Some(Fetched {
-            request: request.clone(),
-            archive,
-            nar_hash: nar_hash.to_owned(),
-            last_modified,
-        }))
+        Ok(Some((nar_hash.to_owned(), last_modified)))
     }
 }
 

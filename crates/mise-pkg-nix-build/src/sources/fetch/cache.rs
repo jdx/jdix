@@ -20,8 +20,10 @@ pub trait SourceCache {
         Ok(None)
     }
 
-    /// Publish a record atomically. A record maps a GitHub commit to a NAR
-    /// hash, so the cache must be as trusted as the store.
+    /// Publish a record atomically, keeping any record already under `key`:
+    /// the first one published wins, and concurrent fetches adopt it. A
+    /// record maps a GitHub commit to a NAR hash, so the cache must be as
+    /// trusted as the store.
     fn store_record(&self, _key: &str, _record: &str) -> io::Result<()> {
         Ok(())
     }

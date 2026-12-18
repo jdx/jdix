@@ -113,8 +113,12 @@ uses `LockedFetches`, which downloads each forced request over HTTPS and
 writes the verified NAR and a small record (its hash and `lastModified`)
 to `nars/` and `nars/records/`. Official Nix fills its own fetcher cache
 in `work/<id>/home`. Later runs without `--fetch` are offline again and
-reuse both caches, so a source missing from either fails as before. The
-native side also offers explicit `FetchTree` grants, shallow Git demands
+reuse both caches, so a source missing from either fails as before.
+With `--fetch`, the evaluated flakes choose HTTPS URLs that both sides
+request from this machine's network, as `nix` itself would. A hash check
+rejects a wrong response only after the request. Use `--fetch` only on a
+network where that is acceptable, with no private HTTPS services
+reachable that a flake should not reach. The native side also offers explicit `FetchTree` grants, shallow Git demands
 and a trusted import-from-derivation callback. This harness does not
 enable them.
 
