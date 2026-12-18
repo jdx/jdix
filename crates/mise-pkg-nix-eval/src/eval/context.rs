@@ -239,10 +239,7 @@ mod operations {
                         self.charge(128)?;
                         names.push(self.push(Thunk::Done(Head::String(name.clone().into()))));
                     }
-                    attrs.push((
-                        "outputs".into(),
-                        self.push(Thunk::Done(Head::List(Rc::new(names)))),
-                    ));
+                    attrs.push(("outputs".into(), self.push(Thunk::Done(self.list(names)))));
                 }
                 if deps.path {
                     attrs.push(("path".into(), self.push(Thunk::Done(Head::Bool(true)))));

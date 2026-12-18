@@ -118,7 +118,7 @@ impl<'a> Eval<'a> {
                     let value = self.toml_value(item.into_inner(), depth + 1)?;
                     ids.push(self.push(Thunk::Done(value)));
                 }
-                Head::List(Rc::new(ids))
+                self.list(ids)
             }
             DeValue::Table(table) => {
                 let mut fields = BTreeMap::new();

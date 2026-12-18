@@ -21,7 +21,7 @@ impl<'a> Eval<'a> {
             };
             items
         } else {
-            Rc::new(vec![self.push(Thunk::Done(Head::String("out".into())))])
+            Rc::from([self.push(Thunk::Done(Head::String("out".into())))])
         };
         let mut fields = BTreeMap::new();
         for (name, id) in attrs.iter() {
@@ -43,7 +43,7 @@ impl<'a> Eval<'a> {
         let first = *outputs
             .first()
             .ok_or(Error::Type("non-empty derivation outputs"))?;
-        let outputs = Rc::new(outputs);
+        let outputs: Rc<[Id]> = outputs.into();
         let all = self.internal_field(Thunk::Done(Head::List(outputs.clone())))?;
         let kind = self.internal_field(Thunk::Done(Head::String("derivation".into())))?;
         let path = self.internal_field(Thunk::StorePath {

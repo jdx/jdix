@@ -9,7 +9,7 @@ impl<'a> Eval<'a> {
         // Fields already have the same key order as attrNames.
         self.charge(size_of_val(fields.as_slice()))?;
         let values = fields.iter().map(|(_, value)| *value).collect();
-        Ok(Head::List(Rc::new(values)))
+        Ok(self.list(values))
     }
 
     pub(in crate::eval) fn cat_attrs(
@@ -32,7 +32,7 @@ impl<'a> Eval<'a> {
                 values.push(value);
             }
         }
-        Ok(Head::List(Rc::new(values)))
+        Ok(self.list(values))
     }
 
     pub(in crate::eval) fn zip_attrs_with(
@@ -62,7 +62,7 @@ impl<'a> Eval<'a> {
         let mut result = Fields::with_capacity(groups.len());
         for (name, values) in groups {
             self.charge(128)?;
-            let list = self.push(Thunk::Done(Head::List(Rc::new(values))));
+            let list = self.push(Thunk::Done(self.list(values)));
             let value = self.mapped_field(function, &name, list)?;
             result.push((name, value));
         }

@@ -117,6 +117,6 @@ impl<'a> Eval<'a> {
             self.charge(128 + item.len())?;
             ids.push(self.push(Thunk::Done(Head::String(item.into()))));
         }
-        Ok(Head::List(Rc::new(ids)))
+        Ok(self.list(ids))
     }
 }

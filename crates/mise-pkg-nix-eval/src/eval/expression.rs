@@ -3,7 +3,6 @@ use super::builtins;
 use super::{Env, Eval, Frame, Head, StringBuffer, Thunk, attributes::Access};
 use crate::parse::{Comparison, Expr};
 use crate::{Error, Result};
-use std::rc::Rc;
 
 impl<'a> Eval<'a> {
     fn condition(&mut self, expr: &'a Expr, env: &Env<'a>, depth: usize) -> Result<bool> {
@@ -136,7 +135,7 @@ impl<'a> Eval<'a> {
                         .iter()
                         .map(|e| self.push(Thunk::Pending(e, env.clone())))
                         .collect();
-                    Ok(Head::List(Rc::new(ids)))
+                    Ok(self.list(ids))
                 }
                 Expr::Concat(terms) => self.concat(terms, env, depth),
                 Expr::Interpolate(parts) => {

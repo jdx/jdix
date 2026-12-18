@@ -1,7 +1,6 @@
 use super::{Eval, Head, Id};
 use crate::{Error, Result};
 use std::collections::VecDeque;
-use std::rc::Rc;
 
 impl<'a> Eval<'a> {
     pub(in crate::eval) fn generic_closure(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
@@ -15,7 +14,7 @@ impl<'a> Eval<'a> {
         let op = self.closure_field(arg, "operator", depth)?;
         let operator = self.list_function(op, depth, "genericClosure operator")?;
 
-        self.charge(size_of_val(items.as_slice()))?;
+        self.charge(size_of_val(items.as_ref()))?;
         let mut pending = VecDeque::from_iter(items.iter().copied());
         let mut keys = Vec::new();
         let mut result = Vec::new();
@@ -37,7 +36,7 @@ impl<'a> Eval<'a> {
                 pending.push_back(child);
             }
         }
-        Ok(Head::List(Rc::new(result)))
+        Ok(self.list(result))
     }
 
     fn closure_field(&mut self, set: Id, name: &str, depth: usize) -> Result<Id> {
