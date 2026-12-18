@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "client/misses.rs"]
+mod misses;
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder},
@@ -78,8 +80,16 @@ struct Feed {
 
 impl Feed {
     fn new(key: &SigningKey, sequence: u64, expires: u64, version: &str) -> Self {
-        let bundle =
-            generate_install(vec![record("demo", version), record("other", "fixed")]).unwrap();
+        Self::with_rows(
+            key,
+            sequence,
+            expires,
+            vec![record("demo", version), record("other", "fixed")],
+        )
+    }
+
+    fn with_rows(key: &SigningKey, sequence: u64, expires: u64, rows: Vec<InstallRecord>) -> Self {
+        let bundle = generate_install(rows).unwrap();
         let snapshot = encode_snapshot(sequence, 100, expires, &bundle.manifest).unwrap();
         let snapshot_sha = sha(&snapshot);
         let checkpoint = format!("{sequence}:{snapshot_sha}").parse().unwrap();

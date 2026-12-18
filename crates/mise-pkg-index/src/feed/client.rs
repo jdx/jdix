@@ -17,11 +17,31 @@ pub enum ClientError {
     Feed(#[from] Error),
     #[error(transparent)]
     Index(#[from] crate::Error),
+    /// An offline lookup verified the current manifest and local history.
+    /// This listed shard has never been accepted in this key namespace.
+    #[error("verified feed shard has not been fetched")]
+    Unfetched,
     #[error("feed I/O: {0}")]
     Io(#[from] io::Error),
 }
 
 type Result<T> = std::result::Result<T, ClientError>;
+
+enum Lookup {
+    Found(Shard),
+    Absent,
+    Unfetched([u8; 32]),
+}
+
+impl Lookup {
+    fn shard(self) -> Result<Shard> {
+        match self {
+            Self::Found(shard) => Ok(shard),
+            Self::Absent => Err(crate::Error::Missing.into()),
+            Self::Unfetched(_) => Err(ClientError::Unfetched),
+        }
+    }
+}
 
 /// A single trusted feed. Use an absolute, private, persistent directory
 /// under trusted parents. Keep it outside project-controlled and evictable
@@ -75,16 +95,19 @@ impl Client {
     /// A failed refresh never substitutes the previous selection. A final
     /// sync error can leave the new checkpoint visible. Once storage recovers,
     /// read [Self::checkpoint] and use [Self::current] for each required shard.
+    /// A verified [crate::Error::Missing] also persists the signed proof and
+    /// advances the checkpoint even though there is no shard to return.
     /// Never restore the old floor after an uncertain commit.
     pub fn refresh<R: Read>(
         &self,
         tool: &str,
         system: &str,
         now: u64,
-        fetch: impl FnMut(&str) -> io::Result<R>,
+        mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Shard> {
-        self.load(tool, system, now, true, fetch)
-            .map(|(shard, _)| shard)
+        self.load(tool, system, now, true, |path| fetch(path).map(Some))?
+            .0
+            .shard()
     }
 
     /// Use the accepted checkpoint without consulting the channel. Fetch
@@ -95,15 +118,16 @@ impl Client {
         tool: &str,
         system: &str,
         now: u64,
-        fetch: impl FnMut(&str) -> io::Result<R>,
+        mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Shard> {
-        self.load(tool, system, now, false, fetch)
-            .map(|(shard, _)| shard)
+        self.load(tool, system, now, false, |path| fetch(path).map(Some))?
+            .0
+            .shard()
     }
 
     /// Offline only. Missing, corrupt or expired metadata is an error.
     pub fn cached(&self, tool: &str, system: &str, now: u64) -> Result<Shard> {
-        self.current(tool, system, now, offline)
+        self.read_cached(tool, system, || Ok(now))
     }
 
     /// Reopen the accepted shard offline immediately before use. Supply a
@@ -114,7 +138,9 @@ impl Client {
     /// Only a borrow is provided, so an installer cannot return the verified
     /// shard for later use. A returned record alone is not authorization.
     /// This checks a point in time. Another writer can advance the checkpoint
-    /// during the callback. Never retry a failure against a different source.
+    /// during the callback. [crate::Error::Missing] proves manifest absence.
+    /// [ClientError::Unfetched] is specific to offline reads of a listed but
+    /// never accepted shard. Neither authorizes a different source for a lock.
     ///
     /// ```compile_fail
     /// # use mise_pkg_index::feed::Client;
@@ -126,16 +152,29 @@ impl Client {
         &self,
         tool: &str,
         system: &str,
-        mut clock: impl FnMut() -> io::Result<u64>,
+        clock: impl FnMut() -> io::Result<u64>,
         consume: impl FnOnce(&Shard) -> T,
     ) -> Result<T> {
-        let (shard, snapshot) = self.load(tool, system, clock()?, false, offline)?;
+        Ok(consume(&self.read_cached(tool, system, clock)?))
+    }
+
+    fn read_cached(
+        &self,
+        tool: &str,
+        system: &str,
+        mut clock: impl FnMut() -> io::Result<u64>,
+    ) -> Result<Shard> {
+        let (lookup, snapshot) =
+            self.load(tool, system, clock()?, false, |_| Ok(None::<io::Empty>))?;
         snapshot.doc.check_time(clock()?)?;
-        // The clock callback can itself yield to a concurrent refresh.
-        if snapshot.checkpoint() != &self.floor()? {
+        // The clock callback can itself yield to a concurrent refresh or
+        // a fill at the same checkpoint. Check both before signaling a miss.
+        if let Lookup::Unfetched(hash) = &lookup {
+            self.cache.confirm_unfetched(snapshot.checkpoint(), hash)?;
+        } else if snapshot.checkpoint() != &self.floor()? {
             return Err(Error::Rollback.into());
         }
-        Ok(consume(&shard))
+        lookup.shard()
     }
 
     fn load<R: Read>(
@@ -144,24 +183,28 @@ impl Client {
         system: &str,
         now: u64,
         refresh: bool,
-        mut fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<(Shard, Snapshot)> {
+        mut fetch: impl FnMut(&str) -> io::Result<Option<R>>,
+    ) -> Result<(Lookup, Snapshot)> {
         let previous = self.floor()?;
         let target = if refresh {
-            let reader = fetch(&format!("{}/stable.json", self.prefix))?;
+            let reader =
+                fetch(&format!("{}/stable.json", self.prefix))?.ok_or(Error::Checkpoint)?;
             let next = Checkpoint::from_pointer(&bounded(reader, 256)?)?;
             next.check_floor(&previous)?;
             next
         } else {
             previous.clone()
         };
-        let mut get = |path: String, limit| -> Result<Object> {
+        let mut get = |path: String, limit| {
             self.cache
                 .object(&path, limit, || fetch(&format!("{}/{path}", self.prefix)))
         };
+        let mut proof = |path, limit| -> Result<Object> {
+            get(path, limit)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into())
+        };
         let base = format!("snapshots/{}/snapshot", target.snapshot_sha256());
-        let meta = get(format!("{base}.json"), 4096)?;
-        let sig = get(format!("{base}.sig"), 64)?;
+        let meta = proof(format!("{base}.json"), 4096)?;
+        let sig = proof(format!("{base}.sig"), 64)?;
         let snapshot = target.verify_snapshot(
             &meta.bytes,
             sig.signature()?,
@@ -171,23 +214,30 @@ impl Client {
         )?;
 
         let base = format!("manifests/{}/manifest", snapshot.manifest_sha256());
-        let doc = get(format!("{base}.json"), MAX_BYTES)?;
-        let doc_sig = get(format!("{base}.sig"), 64)?;
+        let doc = proof(format!("{base}.json"), MAX_BYTES)?;
+        let doc_sig = proof(format!("{base}.sig"), 64)?;
         let manifest = snapshot.verify_manifest(&doc.bytes, doc_sig.signature()?)?;
         if manifest.format != crate::INSTALL_FORMAT {
             return Err(crate::Error::MissingInstallMetadata.into());
         }
-        let hash = manifest.digest(tool, system).ok_or(crate::Error::Missing)?;
-        let data = get(format!("shards/{hash}"), MAX_BYTES)?;
-        let shard = manifest.open(tool, system, &data.bytes)?;
+        let (lookup, shard) = match manifest.digest(tool, system) {
+            None => (Lookup::Absent, None),
+            Some(hash) => {
+                let mut id = [0; 32];
+                hex::decode_to_slice(hash, &mut id).map_err(|_| Error::Manifest)?;
+                match get(format!("shards/{hash}"), MAX_BYTES)? {
+                    Some(data) => {
+                        let shard = manifest.open(tool, system, &data.bytes)?;
+                        (Lookup::Found(shard), Some((id, data)))
+                    }
+                    None => (Lookup::Unfetched(id), None),
+                }
+            }
+        };
         self.cache
-            .commit(&target, [meta, sig, doc, doc_sig, data])?;
-        Ok((shard, snapshot))
+            .commit(&target, [meta, sig, doc, doc_sig], shard)?;
+        Ok((lookup, snapshot))
     }
-}
-
-fn offline(_: &str) -> io::Result<io::Empty> {
-    Err(io::ErrorKind::NotFound.into())
 }
 
 fn bounded(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {

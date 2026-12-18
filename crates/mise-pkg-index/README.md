@@ -130,8 +130,11 @@ catalog::select_locked(&cached, "jq", "x86_64-linux", "jq", "1.8.2", "bin", &loc
   state requires trusted recovery. Never infer first use from a failed read.
 - For fresh resolution, `refresh` reads the pointer and reuses verified immutable
   bytes. A cold lookup reads one pointer, two signed documents with detached
-  signatures and one requested shard. It advances the checkpoint only after
-  verifying the shard, under an exclusive lock that rechecks the durable floor.
+  signatures and at most one requested shard. A verified manifest omission
+  returns `ClientError::Index(mise_pkg_index::Error::Missing)` after committing
+  the proofs and checkpoint, so a subsequent offline lookup can verify the
+  absence. A listed shard must pass verification before an online refresh
+  commits. The exclusive publication lock rechecks the durable floor.
   Concurrent fetches run outside the lock. A losing stale refresh fails.
 - For a lock, `current` skips the pointer and reads through immutable cache
   misses at the effective checkpoint. Use `cached` to forbid network access.
@@ -145,6 +148,30 @@ catalog::select_locked(&cached, "jq", "x86_64-linux", "jq", "1.8.2", "bin", &loc
   A failed download or corrupt cached object fails the request. It never
   silently retries with older state. Immutable files accumulate across renewals.
 
+### Distinguish offline misses
+
+`cached` and `with_cached` return `ClientError::Unfetched` only for a shard
+listed by the authenticated manifest whose digest has never been accepted
+and whose file is absent. Use `with_cached` with a live clock to recheck time
+and state immediately before acting. Missing proofs, expiry, rollback,
+damaged objects and deletion of an accepted shard fail verification.
+Online transport errors never become offline misses. Hosts may use verified
+absence or an offline unfetched result to choose an independently trusted
+source only for unlocked automatic selection.
+
+The trusted local checkpoint file now contains the SHA-256 digest of a
+history file binding the publisher namespace, snapshot checkpoint and
+sorted set of accepted shard digests. Only verified shards enter the set.
+If a new digest would exceed the 16 MiB history budget, the same commit
+permanently marks that namespace saturated. Missing files can no longer
+produce `Unfetched`. Signed manifest absences, verified fills, cached reads
+and lock matching continue normally. This is local state, separate from
+publisher signatures. The caller must prevent
+replacement or rollback of the entire state including its trusted checkpoint.
+The old prerelease cache format is rejected. Provision new state under
+exclusive host control with a trusted floor at least as recent as the last
+accepted checkpoint. Do not treat an old directory as a fresh cache.
+
 ### Recover an interrupted update
 
 The checkpoint covers the entire feed. A successful refresh prepares only
@@ -153,8 +180,11 @@ required tool and system, check each saved record with `select_locked` and
 confirm the checkpoint did not change during that pass. Serialize this
 preparation with other refreshes if offline availability is essential.
 
-The writer syncs the selected objects before replacing an advancing checkpoint,
-then syncs the directory again. A final sync error is an **uncertain commit**.
+The writer syncs the selected objects and staged history before replacing
+the checkpoint, even for a new shard at the same sequence. It then syncs the
+directory, promotes the history and syncs again. A reader can finish this
+promotion only when the staged bytes match the trusted checkpoint.
+A final sync error is an **uncertain commit**.
 The new checkpoint may already be visible even though the call failed. Once
 storage recovers, call `checkpoint()` to confirm the effective floor and use
 `current` to fetch any missing objects at that floor. Repeat the exact lock
