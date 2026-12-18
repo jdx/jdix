@@ -43,8 +43,8 @@ unpacked `codeload.github.com` tarball's top directory. The Helix
 ## Run it
 
 Use Linux x86-64 with working Bubblewrap user namespaces, Python 3.10 or
-newer, GNU time at `/usr/bin/time`, and the Rust workspace dependencies
-already cached.
+newer, GNU time at `/usr/bin/time` or `/bin/time` (with `ldd` to find its
+libraries), and the Rust workspace dependencies already cached.
 
 ```sh
 export MISE_PKG_BENCH_INPUTS=$HOME/nix-bench-inputs
@@ -56,7 +56,11 @@ Each native case runs three times by default. The table shows the median
 evaluation time and the highest peak RSS. Official Nix runs once per case,
 and its graph, time and peak RSS are cached under the output directory
 (`target/nix-bench`, or `MISE_PKG_BENCH_OUT`). Delete `official/` to measure
-it again. `--no-official` skips it, and then no graph comparison is made.
+it again. A cached result is evaluated again when its case definition or
+the Nix version changes. `--no-official` skips it, and then no graph
+comparison is made, even with a cached reference. A case shows a result only
+when every native run succeeded, and `Same graph` is `True` only when every
+run matched.
 Each run also writes `results-<label>.json` with every native measurement.
 
 Official Nix runs `nix derivation show --recursive` offline in Bubblewrap

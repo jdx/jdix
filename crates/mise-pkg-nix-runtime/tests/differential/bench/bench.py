@@ -8,6 +8,7 @@ only passes when every `.drv` path and derivation JSON equals Nix's. See
 README.md for the inputs.
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -212,12 +213,44 @@ NIX_OPTIONS = [
 ]
 
 
+def timer_binds() -> list[str]:
+    """Bind GNU time and the shared objects `ldd` reports for it."""
+    time = Path(shutil.which("time", path="/usr/bin:/bin") or "/usr/bin/time")
+    if not time.is_file():
+        sys.exit("GNU time is required; see README.md")
+    binds = ["--ro-bind", str(time.resolve()), "/usr/bin/time"]
+    p = subprocess.run(["ldd", str(time)], capture_output=True, text=True)
+    for line in p.stdout.splitlines():
+        # "libc.so.6 => /path (0x...)" or "/lib64/ld-linux-x86-64.so.2 (0x...)"
+        path = line.split("=>")[-1].split("(")[0].strip()
+        if path.startswith("/"):
+            binds += ["--ro-bind", str(Path(path).resolve()), path]
+    return binds
+
+
+def writable(root: Path):
+    """Let a temporary directory holding Nix's read-only store be removed."""
+    for parent, dirs, _ in os.walk(root):
+        for name in dirs:
+            path = Path(parent) / name
+            if not path.is_symlink():
+                path.chmod(0o755)
+
+
 def official(case: str, spec: dict, inputs: Path, out: Path) -> dict:
     """Run `nix derivation show --recursive` once and cache the result."""
     reference = out / "official" / f"{case}.json"
     metrics = out / "official" / f"{case}.metrics.json"
+    # Reuse a cached result only for the same case definition and Nix.
+    key = hashlib.sha256(
+        json.dumps([spec, NIX_STORE_PATH], sort_keys=True).encode()
+    ).hexdigest()
     if reference.exists() and metrics.exists():
-        return json.loads(metrics.read_text())
+        cached = json.loads(metrics.read_text())
+        if cached.get("key") == key:
+            return cached
+        log(f"official {case}: case or Nix changed, evaluating again")
+        metrics.unlink()
     reference.parent.mkdir(parents=True, exist_ok=True)
     nix_root = out / "nix-2.36.0"
     if not nix_root.exists():
@@ -257,17 +290,14 @@ def official(case: str, spec: dict, inputs: Path, out: Path) -> dict:
     root = project(case, spec, inputs, out)
     binds += ["--ro-bind", str(root), "/project"]
     attribute = spec.get("attribute", "packages.x86_64-linux.default")
-    with tempfile.TemporaryDirectory(dir=out) as work:
-        store = Path(work) / "store"
+    work = Path(tempfile.mkdtemp(dir=out))
+    try:
+        store = work / "store"
         store.mkdir()
         timing = store / "time"
         # Bubblewrap's PID namespace init hides the child's peak RSS from an
         # outside timer, so GNU time runs inside the sandbox around Nix.
-        timer = [
-            "--ro-bind", "/usr/bin/time", "/usr/bin/time",
-            "--ro-bind", "/usr/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/x86_64-linux-gnu/libc.so.6",
-            "--ro-bind", "/lib64/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2",
-        ]
+        timer = timer_binds()
         cmd = [
             *sandbox(nix_root / "store", binds + timer, store),
             "/usr/bin/time",
@@ -291,8 +321,13 @@ def official(case: str, spec: dict, inputs: Path, out: Path) -> dict:
             reference.unlink()
             raise RuntimeError(f"official Nix failed for {case}: {p.stderr.decode()[-2000:]}")
         secs, kib = timing.read_text().split()[-2:]
+    finally:
+        # Nix leaves its store objects read-only.
+        writable(work)
+        shutil.rmtree(work)
     graph = json.loads(reference.read_text())
     result = {
+        "key": key,
         "secs": float(secs),
         "peak_rss_kib": int(kib),
         "derivations": len(graph["derivations"]),
@@ -301,10 +336,17 @@ def official(case: str, spec: dict, inputs: Path, out: Path) -> dict:
     return result
 
 
+def positive(value: str) -> int:
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="*", help="cases to run (default: all non-optional)")
-    parser.add_argument("--repeat", type=int, default=3, help="native runs per case")
+    parser.add_argument("--repeat", type=positive, default=3, help="native runs per case")
     parser.add_argument("--no-official", action="store_true", help="skip official Nix")
     parser.add_argument("--label", default="native", help="name for this native build")
     args = parser.parse_args()
@@ -321,7 +363,9 @@ def main():
     rows = []
     for name in selected:
         spec = CASES[name]
-        reference = out / "official" / f"{name}.json"
+        # Without official Nix there is no comparison, even if an older
+        # reference is cached.
+        reference = None if args.no_official else out / "official" / f"{name}.json"
         nix = None if args.no_official else official(name, spec, inputs, out)
         runs = []
         for i in range(args.repeat):
@@ -329,16 +373,17 @@ def main():
             runs.append(native(probe, name, spec, inputs, out, reference))
             if "error" in runs[-1]:
                 break
-        ok = [r for r in runs if "error" not in r]
         row = {"case": name, "label": args.label, "nix": nix, "runs": runs}
-        if ok:
+        # A case only has a result when every requested run succeeded, and it
+        # only matches when every run matched.
+        if not any("error" in r for r in runs):
             row["native"] = {
-                "eval_secs": statistics.median(r["eval_secs"] for r in ok),
-                "total_secs": statistics.median(r["total_secs"] for r in ok),
-                "peak_rss_kib": max(r["peak_rss_kib"] for r in ok),
-                "derivations": ok[0]["derivations"],
-                "drv_path": ok[0]["drv_path"],
-                "match": ok[0].get("match"),
+                "eval_secs": statistics.median(r["eval_secs"] for r in runs),
+                "total_secs": statistics.median(r["total_secs"] for r in runs),
+                "peak_rss_kib": max(r["peak_rss_kib"] for r in runs),
+                "derivations": runs[0]["derivations"],
+                "drv_path": runs[0]["drv_path"],
+                "match": None if reference is None else all(r.get("match") is True for r in runs),
             }
         rows.append(row)
         log(json.dumps(row.get("native") or runs[-1]))
