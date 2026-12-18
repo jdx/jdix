@@ -298,9 +298,12 @@ mod native {
             for row in batch {
                 private.create(&prefix)?;
                 verify(row, &store, &prefix)?;
-                // Relocation creates writable directories. remove_dir_all
-                // unlinks package symlinks without following them.
-                fs::remove_dir_all(&prefix)?;
+                // Relocation seals each object tree read-only. remove_tree
+                // restores access only to directories inside the prefix and
+                // unlinks package symlinks without following them. It accepts
+                // a missing path, so require the prefix the check created.
+                fs::symlink_metadata(&prefix)?;
+                mise_pkg_relocate::remove_tree(&prefix)?;
             }
             remove_store(&store)?;
         }
@@ -544,6 +547,13 @@ mod native {
                 fs::set_permissions(&object, fs::Permissions::from_mode(0o555))?;
                 symlink(&target, prefix.join("link"))?;
                 fs::write(prefix.join("data"), b"relocated")?;
+                // A relocated object is sealed like a published tree.
+                let sealed = prefix.join("object");
+                fs::create_dir(&sealed)?;
+                fs::write(sealed.join("bin"), b"relocated")?;
+                symlink(&target, sealed.join("link"))?;
+                fs::set_permissions(sealed.join("bin"), fs::Permissions::from_mode(0o555))?;
+                fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555))?;
                 checked += 1;
                 Ok(())
             })?;
