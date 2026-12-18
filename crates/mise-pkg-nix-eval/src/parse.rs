@@ -22,10 +22,140 @@ pub(crate) enum Name {
 
 #[derive(Default)]
 pub(crate) struct Bindings {
-    pub named: BTreeMap<String, Definition>,
+    pub named: Named,
     pub sources: Vec<Expr>,
     pub dynamic: Vec<(Expr, Expr, Option<Position>)>,
 }
+
+/// Static bindings in key order. A B-tree takes inserts and dotted path
+/// merges while a set is parsed. A finished set keeps an exactly sized
+/// sorted slice instead, since most sets have a handful of fields and each
+/// B-tree node reserves room for eleven.
+pub(crate) struct Named(NamedRepr);
+
+enum NamedRepr {
+    Building(BTreeMap<String, Definition>),
+    Frozen(Box<[(String, Definition)]>),
+}
+
+impl Default for Named {
+    fn default() -> Self {
+        Self(NamedRepr::Building(BTreeMap::new()))
+    }
+}
+
+impl Named {
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            NamedRepr::Building(map) => map.len(),
+            NamedRepr::Frozen(slice) => slice.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Definition> {
+        match &self.0 {
+            NamedRepr::Building(map) => map.get(name),
+            NamedRepr::Frozen(slice) => slice
+                .binary_search_by(|(key, _)| key.as_str().cmp(name))
+                .ok()
+                .map(|index| &slice[index].1),
+        }
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    pub fn iter(&self) -> NamedIter<'_> {
+        let (map, slice) = match &self.0 {
+            NamedRepr::Building(map) => (Some(map.iter()), [].iter()),
+            NamedRepr::Frozen(slice) => (None, slice.iter()),
+        };
+        NamedIter { map, slice }
+    }
+
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &String> + Clone {
+        self.iter().map(|(key, _)| key)
+    }
+
+    fn building(&mut self) -> &mut BTreeMap<String, Definition> {
+        if let NamedRepr::Frozen(slice) = &mut self.0 {
+            let thawed = std::mem::take(slice).into_vec().into_iter().collect();
+            self.0 = NamedRepr::Building(thawed);
+        }
+        let NamedRepr::Building(map) = &mut self.0 else {
+            unreachable!()
+        };
+        map
+    }
+
+    // Freeze this set and every nested set a dotted path built or merged
+    // into. A merge thaws each set along its path, so a frozen set never
+    // contains a set that is still building.
+    fn freeze(&mut self) {
+        let NamedRepr::Building(map) = &mut self.0 else {
+            return;
+        };
+        let mut frozen: Box<[_]> = std::mem::take(map).into_iter().collect();
+        for (_, (binding, _)) in frozen.iter_mut() {
+            if let Binding::Value(Expr::Set { fields, .. }) = binding {
+                fields.named.freeze();
+            }
+        }
+        self.0 = NamedRepr::Frozen(frozen);
+    }
+}
+
+impl IntoIterator for Named {
+    type Item = (String, Definition);
+    type IntoIter = std::vec::IntoIter<(String, Definition)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self.0 {
+            NamedRepr::Building(map) => map.into_iter().collect::<Vec<_>>().into_iter(),
+            NamedRepr::Frozen(slice) => slice.into_vec().into_iter(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Named {
+    type Item = (&'a String, &'a Definition);
+    type IntoIter = NamedIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct NamedIter<'a> {
+    map: Option<std::collections::btree_map::Iter<'a, String, Definition>>,
+    slice: std::slice::Iter<'a, (String, Definition)>,
+}
+
+impl<'a> Iterator for NamedIter<'a> {
+    type Item = (&'a String, &'a Definition);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.map {
+            Some(map) => map.next(),
+            None => self.slice.next().map(|(key, value)| (key, value)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.map {
+            Some(map) => map.size_hint(),
+            None => self.slice.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for NamedIter<'_> {}
 
 // Unlike a set, a let expression never has dynamic keys. Freeze the map
 // after combining dotted paths so lexical slots can index it directly.
@@ -754,6 +884,7 @@ impl<'a> Parser<'a> {
             }
             fields.assign(name, expr, pos)?;
         }
+        fields.named.freeze();
         Ok(fields)
     }
 }
@@ -772,9 +903,10 @@ impl Bindings {
     // Dotted bindings and literal sets can both contribute to one subtree.
     // As in Nix 2.35, the first declaration determines that subtree's rec flag.
     fn insert(&mut self, name: String, binding: Binding, pos: Option<Position>) -> Result<()> {
-        match (self.named.get_mut(&name), binding) {
+        let named = self.named.building();
+        match (named.get_mut(&name), binding) {
             (None, value) => {
-                self.named.insert(name, (value, pos));
+                named.insert(name, (value, pos));
             }
             (
                 Some((Binding::Value(Expr::Set { fields, .. }), _)),
@@ -807,4 +939,41 @@ fn identifier_ranks_and_limits_only_count_new_names_across_files() {
     assert_eq!(["z", "a", "b", "c"].map(|s| order.rank(s)), [0, 1, 2, 3]);
     assert_eq!(order.rank("other"), usize::MAX);
     assert_eq!(record("a other", 0), Err(Error::Limit));
+}
+
+#[test]
+fn finished_sets_freeze_their_bindings_including_merged_paths() {
+    fn frozen(fields: &Bindings) -> Vec<String> {
+        let NamedRepr::Frozen(slice) = &fields.named.0 else {
+            panic!("set still building");
+        };
+        assert_eq!(slice.len(), fields.named.len());
+        let mut keys = Vec::new();
+        for (key, (binding, _)) in slice.iter() {
+            keys.push(key.clone());
+            if let Binding::Value(Expr::Set { fields, .. }) = binding {
+                keys.extend(frozen(fields).into_iter().map(|k| format!("{key}.{k}")));
+            }
+        }
+        keys
+    }
+    // A literal set is frozen before the later dotted paths thaw it again.
+    let (expr, _) = parse("{ z = 1; a = { y = 2; }; a.b.c = 3; a.b.d = 4; }").unwrap();
+    let Expr::Set { fields, .. } = &expr else {
+        panic!("expected a set");
+    };
+    assert_eq!(frozen(fields), ["a", "a.b", "a.b.c", "a.b.d", "a.y", "z"]);
+    assert!(fields.named.contains_key("z"));
+    assert!(fields.named.get("b").is_none());
+    let (Expr::Let(fields, _), _) = parse("let a = { y = 2; }; a.b.c = 3; in a").unwrap() else {
+        panic!("expected a let");
+    };
+    let Some((_, (Binding::Value(Expr::Set { fields, .. }), _))) = fields.named.first() else {
+        panic!("expected a nested set");
+    };
+    assert_eq!(frozen(fields), ["b", "b.c", "y"]);
+    assert!(matches!(
+        parse("{ a = { y = 2; }; a.y = 3; }"),
+        Err(Error::Duplicate(name)) if name == "y"
+    ));
 }

@@ -131,6 +131,9 @@ fn validation_rejects_attributes_with_unsupported_effects() {
         json!({"name": "out", "system": "x86_64-linux", "outputs": ["out"]}),
         // Without effect under structured attributes, as in Nix.
         json!({"allowedReferences": [], "maxSize": 1, "env": {"FOO": "bar"}}),
+        // A Nix 2.36 probe: no .attr-text file and no textPath, and both
+        // stay ordinary attributes. nixpkgs' cargo vendor sets this.
+        json!({"passAsFile": ["text"], "text": "hello"}),
         json!({"outputChecks": {"dev": {"maxClosureSize": 1}}}),
         json!({"outputChecks": {"dev": {"allowedReferences": []}}}),
         // Nix 2.36 accepts these for an output the derivation lacks.
@@ -141,7 +144,6 @@ fn validation_rejects_attributes_with_unsupported_effects() {
     for (attrs, unsupported) in [
         (json!({"exportReferencesGraph": {"graph": DEP}}), true),
         (json!({"requiredSystemFeatures": ["kvm"]}), true),
-        (json!({"passAsFile": ["text"]}), true),
         (json!({"unsafeDiscardReferences": {"out": true}}), true),
         (json!({"impureEnvVars": ["HOME"]}), true),
         (json!({"outputHash": "sha256-x"}), true),

@@ -204,10 +204,38 @@ signing or native execution steps.
 
 Each run restores the latest successful main run of this workflow, checks
 the artifact digest and the inventory of workspace files, then advances up
-to twelve pages of 20 jobs and 128 cache requests each. Throttling and pending
-retries stop the run early. No new page starts after the first 20 minutes
+to twelve pages of 20 jobs and 128 cache requests each. If only completed, failed Hydra builds
+need their one retry, the next page can retry them within the same run.
+At the page or time limit they stay pending for the next run. Throttling,
+transport failures and other pending retries still stop the run early.
+No new page starts after the first 20 minutes
 of the 45-minute job, leaving time for the final page and artifact upload.
 The runner carries only the active release into the next artifact.
+
+When preparing a new release capture, the workflow fetches one pinned
+`jdx/mise` source archive from public GitHub codeload without credentials.
+The [registry reader](registry_hints.py) caps the download at 56 MiB and
+the decompressed tar at 112 MiB. It reads only regular registry TOML files
+in memory, checking the aggregate SHA-256 before parsing them. If the archive
+is unavailable or invalid, preparation logs a warning and saves ordinary
+order for the entire sweep. Resume never fetches hints again. A missing
+or changed pinned order still stops the scan. To change the pin, review the
+revision and recompute the digest over sorted filenames (including
+`.toml`), each followed by a zero byte and its raw SHA-256 content digest.
+
+An exact registry name, bin, program and GitHub project match can move a
+pair of host jobs earlier. The scheduler inserts up to two pairs after each
+15–16 ordinary jobs, keeps pairs together when packing pages, and limits
+each page to four promoted jobs. A pair already ahead of its insertion point
+keeps its place. A collection interruption can still split
+the results. Hints only influence order. All eligibility, signature,
+native verification and review requirements still apply.
+
+The checkpoint keeps only the release-specific insertion points and their
+identity. Both the channel pin and journal bind the order digest. Approvals
+can remove jobs, including insertion points, without moving the remaining
+jobs relative to the cursor. Existing captures retain their original order
+until a new release capture or a manual restart.
 
 Scheduled runs keep the verified release pinned through the end of the
 ordered queue, even when the approved rows change. A new approval digest
@@ -254,6 +282,11 @@ If rolling back to a workflow without `start_after`, dispatch it with
 `restart` before resuming scheduled discovery. This discards any in-progress
 suffix an older reader cannot interpret. A finished suffix already
 leaves a fresh cursor for the next pass.
+
+A workflow without registry ordering cannot resume a checkpoint that binds
+an order digest, even one saved after the registry fallback. To roll back,
+dispatch the older workflow with `restart`, or with `recover_run` set to a
+successful run from before the change. Both discard newer sweep progress.
 
 ## Verify new native candidates
 

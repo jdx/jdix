@@ -836,7 +836,9 @@ impl<'a> Derivations<'a> {
     }
 
     /// The shell nixpkgs' stdenv builds with: the `shell` of the derivation
-    /// whose output is the package's `stdenv`.
+    /// whose output is the package's `stdenv`. A stdenv written as a plain
+    /// file, such as numtide/devshell's `naked-stdenv`, has no shell of its
+    /// own, so the stdenv that built it provides one.
     fn shell(&self, root: &str) -> Result<String, BuildError> {
         let missing = || {
             Unsupported(format!(
@@ -851,18 +853,27 @@ impl<'a> Derivations<'a> {
                 .get(key)?
                 .as_str()
         };
-        let stdenv = attr(root, "stdenv").ok_or_else(missing)?;
-        let shell = self
-            .order
-            .iter()
-            .find(|drv| {
-                self.closure.derivations[**drv]
-                    .outputs
-                    .values()
-                    .any(|path| path == stdenv)
-            })
-            .and_then(|drv| attr(drv, "shell"))
-            .ok_or_else(missing)?;
+        let mut stdenv = attr(root, "stdenv").ok_or_else(missing)?;
+        let mut seen = BTreeSet::new();
+        let shell = loop {
+            let drv = self
+                .order
+                .iter()
+                .find(|drv| {
+                    self.closure.derivations[**drv]
+                        .outputs
+                        .values()
+                        .any(|path| path == stdenv)
+                })
+                .ok_or_else(missing)?;
+            if let Some(shell) = attr(drv, "shell") {
+                break shell;
+            }
+            if !seen.insert(*drv) {
+                return Err(missing());
+            }
+            stdenv = attr(drv, "stdenv").ok_or_else(missing)?;
+        };
         let object = format!("{STORE}{}", object_name(shell)?);
         let provided = self.closure.sources.contains(&object)
             || self

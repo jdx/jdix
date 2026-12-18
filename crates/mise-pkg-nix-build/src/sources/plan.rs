@@ -95,25 +95,23 @@ impl LocalFlake {
             .iter()
             .map(|(path, nar)| (path.clone(), nar.as_slice()))
             .collect();
-        if closure
+        let missing: Vec<_> = closure
             .sources
             .iter()
-            .any(|path| !sources.contains_key(path))
-        {
-            let digest = Sha256::digest(self.nar()).into();
-            let mut path = identity::nar("source", digest, &[])?;
-            // Each unnamed copy uses the previous store basename, even
-            // when only the final copy is a direct source. The name grows
-            // by 33 bytes per copy until it exceeds Nix's 211-byte limit.
-            loop {
-                if closure.sources.contains(&path) {
-                    sources.entry(path.clone()).or_insert(self.nar());
-                }
-                let name = crate::derivation::store::store_name(&path)?;
-                if name.len() > 211 {
-                    break;
-                }
-                path = identity::nar(name, digest, &[])?;
+            .filter(|path| !sources.contains_key(*path))
+            .collect();
+        if missing.is_empty() {
+            return Ok(sources);
+        }
+        // Any other source may be a whole copy of the snapshot: `src = ./.`
+        // names it "source", builtins.path may name it anything, and a copy
+        // of a copy takes the previous store base name. A store path fixes
+        // both the name and the NAR digest, so check each by its own name.
+        let digest = Sha256::digest(self.nar()).into();
+        for path in missing {
+            let name = &crate::derivation::store::store_name(path)?[33..];
+            if identity::nar(name, digest, &[])? == *path {
+                sources.insert(path.clone(), self.nar());
             }
         }
         Ok(sources)

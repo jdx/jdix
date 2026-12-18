@@ -14,7 +14,7 @@ mod tests;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use {
-    mise_pkg_relocate::Report,
+    mise_pkg_relocate::{Report, has_safe_prefix_chars},
     mise_pkg_store::{CacheSource, CachedObject, Client, Object, gc},
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
