@@ -30,6 +30,15 @@ fn rejects_replaced_groups_and_escaping_search_paths() {
     assert!(open(&alias, &[alias.join("dev")]).is_err());
     let dirs = [prefix.join("dev")];
     assert!(open(&prefix, &dirs).is_ok());
+    assert!(
+        DevShellLibraries::new(
+            &prefix,
+            File::open(&prefix).unwrap(),
+            &[],
+            std::slice::from_ref(&prefix)
+        )
+        .is_ok()
+    );
     let lease = File::open(&prefix).unwrap();
     fs::rename(&prefix, tmp.path().join("old")).unwrap();
     fs::create_dir_all(&dirs[0]).unwrap();
@@ -62,14 +71,19 @@ set -- changed
     fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(pc.join("demo.pc"), "synthetic").unwrap();
     fs::write(tmp.path().join("secret"), "hidden").unwrap();
-    let group =
-        DevShellLibraries::new(&prefix, File::open(&prefix).unwrap(), &[pc], &[dev]).unwrap();
+    let group = DevShellLibraries::new(
+        &prefix,
+        File::open(&prefix).unwrap(),
+        &[pc],
+        &[dev, prefix.clone()],
+    )
+    .unwrap();
     let path = prefix.to_str().unwrap();
     let argv = [
         "/bin/sh",
         "-ec",
         r#"
-[[ $PKG_CONFIG_PATH == "$1/dev/pkgconfig:/shell/pc" && $CMAKE_PREFIX_PATH == "$1/dev:/shell/cmake" ]]
+[[ $PKG_CONFIG_PATH == "$1/dev/pkgconfig:/shell/pc" && $CMAKE_PREFIX_PATH == "$1/dev:$1:/shell/cmake" ]]
 [[ $(<"$1/dev/pkgconfig/demo.pc") == synthetic && ! -e $1/../secret ]]
 [[ ! -v shellHook && ! -v LD_LIBRARY_PATH && ! -v LIBRARY_PATH && ! -v LDFLAGS ]]
 [[ $2 == '$(exit 99)' && $# == 2 ]]

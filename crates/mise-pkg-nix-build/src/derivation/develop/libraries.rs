@@ -17,7 +17,7 @@ pub struct DevShellLibraries {
 
 impl DevShellLibraries {
     /// Bind discovery to the same directory the caller leased and inspected.
-    /// Only descendants of that directory can become search paths.
+    /// Search paths can name the group itself or directories below it.
     pub fn new(
         prefix: &Path,
         directory: File,
@@ -64,6 +64,11 @@ impl DevShellLibraries {
                     let child = dir
                         .strip_prefix(prefix)
                         .map_err(|_| Invalid("library path outside group".into()))?;
+                    // The group itself is a valid CMake prefix. Its identity
+                    // was checked above. openat2 cannot open an empty path.
+                    if child.as_os_str().is_empty() {
+                        return Ok(path.to_owned());
+                    }
                     openat2(
                         &directory,
                         child,
