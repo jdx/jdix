@@ -479,7 +479,7 @@ impl StorePlan {
                 }
             })?;
         let (name, drv) = doc.derivations.into_iter().next().unwrap();
-        drv.validate(&name)?;
+        drv.validate_store_build(&name)?;
         private_dir(builds)?;
         let pool = Pool::new(&inputs.objects)?;
         check_sandbox_paths(&inputs.sandbox_paths, &pool)?;
@@ -589,7 +589,8 @@ impl StorePlan {
             .collect();
         // Structured attributes reach the builder only through the two files.
         let mut build_files = Vec::new();
-        let checks = match &drv.structured_attrs {
+        let checks = drv.output_checks(&outputs)?;
+        match &drv.structured_attrs {
             Some(attrs) => {
                 // Like Nix, render first and rewrite the text, so keys
                 // keep the order of the attributes as written.
@@ -601,7 +602,6 @@ impl StorePlan {
                     env.insert(name.into(), format!("/build/{file}"));
                     build_files.push((file.into(), resolve(&text)));
                 }
-                OutputChecks::parse(attrs, &outputs)?
             }
             None => {
                 let names: BTreeSet<_> = drv
@@ -623,9 +623,8 @@ impl StorePlan {
                         env.insert(key.clone(), resolve(value));
                     }
                 }
-                BTreeMap::new()
             }
-        };
+        }
         for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
             env.insert(name.into(), "/build".into());
         }

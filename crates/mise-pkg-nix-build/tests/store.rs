@@ -289,3 +289,89 @@ fn runtime_plans_do_not_depend_on_private_locations() {
     assert_eq!(plan(b"not executed", None), id);
     assert_ne!(plan(b"not executed", Some(FOREIGN)), id);
 }
+
+#[test]
+fn validates_legacy_denylists_before_planning_the_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let inputs = inputs(&root.join("objects"), b"not executed");
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let mut job = document(None);
+    for (attr, value) in [
+        ("disallowedReferences", "missing-output"),
+        ("disallowedRequisites", "/tmp/elsewhere"),
+    ] {
+        job["derivations"][DRV]["env"][attr] = json!(value);
+        let error =
+            BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs);
+        assert!(matches!(error, Err(BuildError::Invalid(message)) if message.contains(attr)));
+        job["derivations"][DRV]["env"]
+            .as_object_mut()
+            .unwrap()
+            .remove(attr);
+    }
+    job["derivations"][DRV]["env"]["disallowedReferences"] = json!(format!("{DATA}\t out"));
+    BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs).unwrap();
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn audits_legacy_direct_and_transitive_denylists() {
+    const INDIRECT: &str = "/nix/store/88888888888888888888888888888888-indirect";
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut inputs = inputs(&root.join("objects"), &shell);
+    let indirect = root.join("objects").join(&INDIRECT[11..]);
+    fs::write(&indirect, b"indirect object").unwrap();
+    inputs
+        .objects
+        .iter_mut()
+        .find(|obj| obj.store_path == DATA)
+        .unwrap()
+        .references
+        .insert(INDIRECT.into());
+    inputs.objects.push(object(INDIRECT, indirect, &[]));
+
+    for (name, attr, value, rejected) in [
+        ("direct", "disallowedReferences", DATA, Some(DATA)),
+        ("self", "disallowedReferences", "out", Some(OUT)),
+        ("indirect-only", "disallowedReferences", INDIRECT, None),
+        (
+            "transitive",
+            "disallowedRequisites",
+            INDIRECT,
+            Some(INDIRECT),
+        ),
+    ] {
+        let builds = root.join(name);
+        fs::create_dir(&builds).unwrap();
+        let mut job = document(None);
+        job["derivations"][DRV]["env"][attr] = json!(value);
+        let plan = BuildGraph::from_json(&serde_json::to_vec(&job).unwrap(), DRV, &builds, &inputs)
+            .unwrap();
+        let result = plan.execute_trusted(&mut BuildCache::default());
+        if let Some(rejected) = rejected {
+            assert!(
+                matches!(&result, Err(BuildError::Disallowed { output, paths }) if output == OUT && paths == &[rejected]),
+                "{:?}",
+                result.err()
+            );
+            assert_eq!(builds.read_dir().unwrap().count(), 0);
+        } else {
+            let outputs = result.unwrap();
+            let output = &outputs["out"];
+            assert!(!output.object.references.contains(INDIRECT));
+            assert!(
+                output
+                    .runtime_closure
+                    .iter()
+                    .any(|item| item.store_path == INDIRECT)
+            );
+        }
+    }
+}
