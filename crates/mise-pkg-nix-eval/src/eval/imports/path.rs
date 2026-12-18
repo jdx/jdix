@@ -213,10 +213,10 @@ impl<'a> Eval<'a> {
                     // A regular file keeps its own bytes in the view. The
                     // closure serializes it, metered, only if it is exported.
                     self.charge(128 + resolved.len())?;
-                    self.identities
-                        .copied_subpaths
-                        .entry(copied.clone())
-                        .or_insert((tree, resolved));
+                    let locked = self.imports.as_ref().is_some_and(|i| {
+                        i.bundle.is_locked_input_tree(tree) && !i.bundle.is_import_tree(tree)
+                    });
+                    self.identities.record_copy(&copied, tree, resolved, locked);
                 }
             } else if self.identities.records.is_some()
                 && self.imports.as_ref().is_some_and(|i| {
@@ -232,10 +232,10 @@ impl<'a> Eval<'a> {
                     })
                     .map_err(source_error)?;
                 self.charge(128 + resolved.len())?;
-                self.identities
-                    .copied_subpaths
-                    .entry(copied.clone())
-                    .or_insert((tree, resolved));
+                let locked = self.imports.as_ref().is_some_and(|i| {
+                    i.bundle.is_locked_input_tree(tree) && !i.bundle.is_import_tree(tree)
+                });
+                self.identities.record_copy(&copied, tree, resolved, locked);
             }
             copied
         };

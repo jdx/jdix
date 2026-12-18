@@ -298,10 +298,8 @@ impl<'a> Eval<'a> {
                         bundle.is_local_root_tree(tree) || bundle.filtered_copy(tree).is_some();
                     let input = bundle.is_locked_input_tree(tree);
                     if imported || input || (!flake_root && local) {
-                        self.identities
-                            .copied_subpaths
-                            .entry(copied.clone())
-                            .or_insert((tree, path));
+                        let locked = input && !imported;
+                        self.identities.record_copy(&copied, tree, path, locked);
                     }
                 }
                 output.text.push_str(&copied);

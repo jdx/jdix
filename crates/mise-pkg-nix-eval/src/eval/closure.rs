@@ -392,9 +392,7 @@ impl<'a> Eval<'a> {
             if !sources.contains(&path) || generated_sources.contains_key(&path) {
                 continue;
             }
-            if self.imports.as_ref().is_some_and(|i| {
-                i.bundle.is_locked_input_tree(tree) && !i.bundle.is_import_tree(tree)
-            }) {
+            if !self.identities.checked_copies.contains(&path) {
                 locked_copies.insert(path.clone());
             }
             let (archive, _) = self.archive(tree)?;

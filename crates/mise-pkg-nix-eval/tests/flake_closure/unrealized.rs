@@ -642,3 +642,78 @@ fn locked_input_copies_skip_the_imported_output_link_check() {
     assert_eq!(closure.generated_sources.get(&src), Some(&expected));
     assert!(mise_pkg_store::source::check_local_links(&expected).is_err());
 }
+
+#[test]
+fn a_copy_an_imported_output_also_makes_is_checked_in_either_order() {
+    use super::nar::{entry, file, link, tokens};
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "src.nix", br#""${./sub}""#);
+    entry(&mut nar, "sub", b"directory");
+    link(&mut nar, "unvisited", b"../src.nix");
+    tokens(&mut nar, &[b")", b")", b")"]);
+    let data = super::Archive {
+        hash: super::nar_hash(&nar),
+        nar,
+    };
+    let data_source = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    let lock = super::linked_input_lock(&data);
+    let inputs = BTreeMap::from([("data".to_owned(), &data_source)]);
+    // The imported output copies an identical `sub`, so both copies have
+    // the same store path.
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "default.nix", br#""${./sub}""#);
+    file(&mut nar, "src.nix", br#""unused""#);
+    entry(&mut nar, "sub", b"directory");
+    link(&mut nar, "unvisited", b"../src.nix");
+    tokens(&mut nar, &[b")", b")", b")"]);
+    let generated = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    for (first, second) in [("input", "imported"), ("imported", "input")] {
+        let flake = format!(
+            r#"{{
+  inputs.data = {{ url = "github:example/data"; flake = false; }};
+  outputs = {{ self, data }}: let
+    imported = import (derivation {{ name = "make"; system = "x86_64-linux"; builder = "/never"; }});
+    input = import "${{data}}/src.nix";
+  in {{ packages.x86_64-linux.default = derivation {{
+    name = "fixture";
+    system = "x86_64-linux";
+    builder = "/ignore";
+    src = builtins.seq {first} {second};
+  }}; }};
+}}"#
+        );
+        let root = super::archive(&[("flake.nix", &flake), ("flake.lock", &lock)]);
+        let source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let resolve = |imports: &[ImportedOutput<'_>]| {
+            plan_installable_at(
+                &lock,
+                &source,
+                "",
+                &inputs,
+                SYSTEM,
+                Installable::Package("default"),
+                mise_pkg_nix_eval::verified::SourceOptions {
+                    imports,
+                    ..Default::default()
+                },
+            )
+        };
+        let EvaluationStep::NeedsOutput { producer, .. } = resolve(&[]).unwrap() else {
+            panic!("expected a generator")
+        };
+        let imported =
+            ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &generated)
+                .unwrap();
+        assert!(
+            matches!(
+                resolve(&[imported]),
+                Err(mise_pkg_nix_eval::Error::Unsupported(
+                    "generated source with unconfined links"
+                ))
+            ),
+            "{first} copied first"
+        );
+    }
+}
