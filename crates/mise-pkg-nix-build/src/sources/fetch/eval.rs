@@ -1,7 +1,7 @@
 //! Evaluate using a single verified index for each distinct input.
 use super::FetchedSources;
 use crate::{BuildError, Installable, ResolvedInstallable};
-use mise_pkg_nix_eval::verified::{self, FlakeClosure, LocalGitRevision};
+use mise_pkg_nix_eval::verified::{self, FlakeClosure, SourceOptions};
 use mise_pkg_store::source::LargeSource;
 use std::collections::BTreeMap;
 
@@ -75,7 +75,7 @@ impl FetchedSources {
     ) -> Result<ResolvedInstallable, BuildError> {
         let root = LargeSource::verify(root_nar, root_nar_hash)
             .map_err(|err| BuildError::Invalid(format!("root source: {err}")))?;
-        self.resolve_installable_at(&root, "", system, installable, None)
+        self.resolve_installable_at(&root, "", system, installable, SourceOptions::default())
     }
 
     pub(crate) fn resolve_installable_at(
@@ -84,17 +84,17 @@ impl FetchedSources {
         root_dir: &str,
         system: &str,
         installable: Installable<'_>,
-        git: Option<&LocalGitRevision>,
+        options: SourceOptions<'_>,
     ) -> Result<ResolvedInstallable, BuildError> {
         self.with_sources(|sources| {
-            verified::resolve_installable_at_with_git(
+            verified::resolve_installable_at_with_sources(
                 &self.lock,
                 root,
                 root_dir,
                 sources,
                 system,
                 installable,
-                git,
+                options,
             )
             .map_err(|err| Self::selection_error(installable, err))
         })

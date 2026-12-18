@@ -1,6 +1,6 @@
 //! Bind the local root and its lock to one immutable, in-memory snapshot.
-use crate::{BuildError, FetchedSources, Installable, ResolvedInstallable};
-use mise_pkg_nix_eval::verified::{FlakeClosure, LocalGitRevision};
+use crate::{BuildError, ClosureProfile, FetchedSources, Installable, ResolvedInstallable};
+use mise_pkg_nix_eval::verified::{FlakeClosure, LocalGitRevision, SourceOptions};
 use mise_pkg_store::source::{LargeSource, SourceSnapshot};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -18,6 +18,7 @@ pub struct LocalFlake {
     lock: String,
     flake_dir: String,
     git: Option<LocalGitRevision>,
+    profile: ClosureProfile,
 }
 
 impl LocalFlake {
@@ -91,7 +92,29 @@ impl LocalFlake {
             lock,
             flake_dir: flake_dir.to_owned(),
             git: None,
+            profile: ClosureProfile::default(),
         })
+    }
+
+    /// Choose resource limits for every evaluation of this snapshot, including
+    /// retries with additional Git trees or generated outputs. Each attempt has
+    /// its own budget. Bound concurrency and total time independently.
+    ///
+    /// The default is [ClosureProfile::Standard]. Select [ClosureProfile::Nixpkgs]
+    /// only for authenticated inputs and when memory for a larger evaluation is
+    /// available. This grants no additional source, network or build permissions.
+    #[must_use]
+    pub fn with_closure_profile(mut self, profile: ClosureProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    fn source_options(&self) -> SourceOptions<'_> {
+        SourceOptions {
+            git: self.git.as_ref(),
+            profile: self.profile,
+            ..Default::default()
+        }
     }
 
     /// Attach metadata for a clean Git snapshot without submodules. Supply
@@ -209,7 +232,7 @@ impl LocalFlake {
             &self.flake_dir,
             system,
             installable,
-            self.git.as_ref(),
+            self.source_options(),
         )
     }
 

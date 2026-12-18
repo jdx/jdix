@@ -110,9 +110,9 @@ impl LocalFlake {
                     system,
                     installable,
                     SourceOptions {
-                        git: self.git.as_ref(),
                         fetch_trees: trees,
                         imports,
+                        ..self.source_options()
                     },
                 )
             })

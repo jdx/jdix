@@ -223,3 +223,41 @@ fn git_retry_does_not_reset_the_import_budget() {
     assert_eq!(cache.opens.get(), 1);
     assert_eq!(calls, 8);
 }
+
+#[test]
+fn local_profile_survives_git_and_generated_source_retries() {
+    let root = nested(
+        true,
+        "let go = n: if n == 0 then true else go (n - 1); in assert go 560; import producer",
+    );
+    let inputs = root
+        .fetch::<io::Empty>(|_| panic!("unexpected fetch"))
+        .unwrap();
+    let cache = packs();
+    let pins = [grant(REPO), grant(AFTER)];
+    let resolve = |root: &LocalFlake| {
+        root.resolve_with_sources_trusted(
+            &inputs,
+            SYSTEM,
+            SELECT,
+            ShallowGitPolicy {
+                root_nar_hash: root.nar_hash(),
+                grants: &pins,
+                cache: &cache,
+            },
+            |_| -> io::Result<io::Empty> { panic!("network") },
+            |producer, _| Ok((producer.outputs()["out"].clone(), generated())),
+        )
+    };
+    assert!(
+        matches!(resolve(&root), Err(BuildError::Invalid(message)) if message.contains("evaluator limits"))
+    );
+    assert_eq!(cache.opens.get(), 0);
+    let root = root.with_closure_profile(crate::ClosureProfile::Nixpkgs);
+    let result = resolve(&root).unwrap();
+    assert_eq!(cache.opens.get(), 2);
+    assert_eq!(
+        result.pins().collect::<Vec<_>>(),
+        pins.iter().collect::<Vec<_>>()
+    );
+}

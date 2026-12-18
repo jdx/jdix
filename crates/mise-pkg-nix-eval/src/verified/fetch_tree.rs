@@ -96,10 +96,12 @@ impl<'a> FetchTree<'a> {
     }
 }
 
-/// Optional source authority for [super::resolve_installable_at_with_sources].
-/// The default supplies neither Git metadata nor additional archives.
+/// Caller-supplied limits and source authority for [super::resolve_installable_at_with_sources].
+/// The default uses standard closure limits without Git metadata or extra archives.
 #[derive(Default)]
 pub struct SourceOptions<'a> {
+    /// Aggregate resource profile for this evaluation.
+    pub profile: super::ClosureProfile,
     /// Caller-authenticated Git metadata for the local root.
     pub git: Option<&'a LocalGitRevision>,
     /// Extra non-flake archives for exact fetchTree requests only.

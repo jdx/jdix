@@ -93,7 +93,8 @@ pub use mise_pkg_nix_eval::locked_inputs::{
     FetchPin, Location as FetchLocation, nixos_release_path,
 };
 pub use mise_pkg_nix_eval::verified::{
-    EvaluationStep, FetchTree, FlakeClosure, ImportedOutput, Installable, ResolvedInstallable,
+    ClosureProfile, EvaluationStep, FetchTree, FlakeClosure, ImportedOutput, Installable,
+    ResolvedInstallable,
 };
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FetchedSources, FlakeSources, GitSourceInfo, Request, SourceCache};

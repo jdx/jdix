@@ -373,7 +373,7 @@ impl<'a> Eval<'a> {
 
 #[test]
 fn only_closure_planning_gets_the_larger_work_budget() {
-    use crate::archive::{ArchiveProfile, Limits};
+    use crate::archive::{ArchiveProfile, ClosureProfile};
 
     // Spend the full allowance without constructing an enormous fixture.
     let files = BTreeMap::from([(crate::bundle::ROOT.into(), "{}".into())]);
@@ -381,7 +381,8 @@ fn only_closure_planning_gets_the_larger_work_budget() {
     for (limits, multiplier) in [
         (ArchiveProfile::Standard.limits(), 1),
         (ArchiveProfile::Nixpkgs.limits(), 144),
-        (Limits::verified_closure(), 512),
+        (ClosureProfile::Standard.limits(), 512),
+        (ClosureProfile::Nixpkgs.limits(), 1536),
     ] {
         let (mut eval, _) = Eval::new_archive(
             bundle.root().unwrap(),

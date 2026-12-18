@@ -368,6 +368,8 @@ The result lists every derivation in the closure with its `.drv` path, output pa
 
 An input declared with `flake = false` supplies files without evaluating its `flake.nix`. For example, `builtins.readFile "${inputs.data}/version"` reads the exact text and `import (inputs.data + "/module.nix")` evaluates a module inside that verified tree. Only strings derived from the evaluator's own `outPath` grant access; a matching plain string does not.
 
+For a trusted snapshot with pinned nixpkgs inputs, use `let flake = flake.with_closure_profile(mise_pkg_nix_build::ClosureProfile::Nixpkgs);` before resolution to allow larger evaluations. The choice applies to this snapshot, including each retry after a Git or generated input is supplied. Each attempt gets a fresh work budget and can use over 2 GiB of memory. Bound concurrency and total time separately. The default remains `ClosureProfile::Standard`. The choice grants no source or build permissions.
+
 ## Install a cached flake output on macOS or Linux
 
 Use `ClosurePlan::substitute` with an unmodified closure evaluated from a trusted flake. It requests only the named package output and its signed runtime references. It never plans or runs a build.

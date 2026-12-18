@@ -476,14 +476,15 @@ fn archive_files_borrow_verified_text_and_charge_once_per_tree() {
 
 #[test]
 fn only_verified_closures_get_the_larger_file_and_source_budgets() {
-    use crate::archive::{ArchiveProfile, Limits};
+    use crate::archive::{ArchiveProfile, ClosureProfile};
 
     const CHUNK: usize = 256 * 1024;
     let chunk = vec![b' '; CHUNK];
     for (limits, files, chunks, paths) in [
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
-        (Limits::verified_closure(), 2048, 48, 3072),
+        (ClosureProfile::Standard.limits(), 2048, 48, 3072),
+        (ClosureProfile::Nixpkgs.limits(), 4096, 96, 4096),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.
