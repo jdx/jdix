@@ -122,7 +122,10 @@ def sandbox(system, checker, cache, work):
 def check(system, checker, cache, rows):
     work = Path(mkdtemp(prefix="v.", dir=cache.parent)).resolve()
     try:
-        return subprocess.run(sandbox(system, checker, cache, work), cwd=work, env={"TMPDIR": str(work)},
+        command = sandbox(system, checker, cache, work)
+        if not rows:
+            command.append("--probe-store")
+        return subprocess.run(command, cwd=work, env={"TMPDIR": str(work)},
                               input=json.dumps(rows).encode(), capture_output=True, timeout=TIMEOUT)
     finally:
         # A failed checker may leave read-only store directories. Never follow
@@ -147,8 +150,9 @@ def verify(work, checker, output, image, *, started):
     with TemporaryDirectory(prefix="cache.", dir=os.environ.get("TMPDIR", "/tmp")) as directory:
         cache = Path(directory).resolve()
         probe = check(system, checker, cache, [])
-        if probe.returncode == 0 or b"no approved outputs for" not in probe.stderr:
-            raise RuntimeError("offline installation checker sandbox probe failed")
+        if probe.returncode != 0 or probe.stdout != b"read-only store publication succeeded\n":
+            detail = probe.stderr[:512].decode(errors="replace")
+            raise RuntimeError(f"sandbox cannot publish a read-only store directory: {detail}")
         failures = stage(work, cache, cutoff=cutoff)
 
         def install(job):

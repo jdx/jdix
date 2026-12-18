@@ -54,17 +54,54 @@ class NativeWorker(unittest.TestCase):
 
     @patch.object(worker.platform, "system", return_value="Darwin")
     @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_read_only_publication_failure_stops_before_fetch(self, machine, system):
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        output = self.root / "out"
+        for status in (1, 0):
+            probe = subprocess.CompletedProcess([], status, b"", b"Permission denied")
+            with (
+                patch.object(worker, "stage") as stage,
+                patch.object(worker, "check", return_value=probe),
+                self.assertRaisesRegex(RuntimeError, "read-only store directory: Permission denied"),
+            ):
+                worker.verify(self.work, checker, output, "fixture", started=time.time())
+            stage.assert_not_called()
+            self.assertFalse(output.exists())
+
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
     def test_install_cutoff_preserves_evidence_without_starting_jobs(self, machine, system):
         checker = self.root / "checker"
         checker.write_bytes(b"trusted")
         output = self.root / "out"
-        probe = subprocess.CompletedProcess([], 1, b"", b"no approved outputs for")
+        probe = subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
         with patch.object(worker, "check", return_value=probe) as check:
             worker.verify(self.work, checker, output, "fixture", started=time.time() - worker.INSTALL_CUTOFF)
         self.assertEqual(check.call_count, 1)
         receipts = json.loads((output / "receipts.json").read_bytes())
         self.assertEqual([r["status"] for r in receipts], ["worker_deadline"] * 2)
         self.assertFalse(native.passes(receipts, 0))
+
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_failed_page_provides_diagnostics_but_no_exportable_receipts(self, machine, system):
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        output = self.root / "out"
+        probe = subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
+        failed = subprocess.CompletedProcess([], 1, b"", b"Permission denied")
+        with patch.object(worker, "fetch", return_value=b"data"), patch.object(
+            worker, "check", side_effect=[probe, failed, failed]
+        ):
+            worker.verify(self.work, checker, output, "fixture", started=time.time())
+        summary = json.loads((output / "summary.json").read_bytes())
+        self.assertEqual((summary["checked"], summary["blocked"], summary["native_passes"]), (2, 0, 0))
+        plan = json.loads((output / "plan.json").read_bytes())
+        receipts = json.loads((output / "receipts.json").read_bytes())
+        self.assertEqual([r["diagnostic"] for r in receipts], ["Permission denied"] * 2)
+        with self.assertRaisesRegex(ValueError, "missing current native pass"):
+            native.export_reviewed(self.work["records"], plan["policy_sha256"], plan["installer_sha256"], receipts, None)
 
     def test_reject_archive_substitution(self):
         with patch.object(worker, "fetch", return_value=b"evil"):
@@ -86,7 +123,7 @@ class NativeWorker(unittest.TestCase):
         row["closure"] = {path: dict(self.obj, sha256=native.sha(raw.encode()))}
         self.work["records"].append(row)
         self.work["costs"] = worker.costs(self.work["records"])
-        probe = subprocess.CompletedProcess([], 1, b"", b"no approved outputs for")
+        probe = subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
         message = f"Checking {self.system} c@1 ({path})\n1 verified objects,"
         success = subprocess.CompletedProcess([], 0, message.encode(), b"")
         with (
@@ -130,6 +167,7 @@ class NativeWorker(unittest.TestCase):
 
         def timeout(command, **options):
             self.assertEqual(command[0], "/usr/bin/sandbox-exec")
+            self.assertEqual(command[-1], "--probe-store")
             self.assertEqual(options["env"], {"TMPDIR": str(options["cwd"])})
             self.assertEqual(options["input"], b"[]")
             store = options["cwd"] / "store"
@@ -155,7 +193,7 @@ class NativeWorker(unittest.TestCase):
 
         def response(host, binary, cache, pins):
             if not pins:
-                return subprocess.CompletedProcess([], 1, b"", b"no approved outputs for")
+                return subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
             if pins[0]["tool"] == "c":
                 raise subprocess.TimeoutExpired([], 1)
             message = f"Checking {host} a@1 ({self.path})\n1 verified objects,"
