@@ -232,7 +232,9 @@ pub struct FlakeClosure {
     pub sources: BTreeSet<String>,
     /// Canonical NARs from filtered sources, root flake subpaths and copies
     /// of locked inputs or imported outputs, keyed by their referenced store
-    /// paths. A copy of a whole input has the input's archive. An imported
+    /// paths. A copy of a whole input has the input's archive. A copy of a
+    /// locked input whose links leave its root cannot be staged, so it is
+    /// left to the binary cache like any other source. An imported
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
@@ -592,13 +594,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
         if !imported_outputs.is_empty() {
             // Also check filtered builtins.path copies. A link can be
             // valid in the authenticated output but escape the new root.
-            // A copy of a locked input could instead come from a cache,
-            // and installing it locally checks its links the same way.
-            for (_, nar) in graph
-                .generated_sources
-                .iter()
-                .filter(|(path, _)| !graph.locked_copies.contains(*path))
-            {
+            for nar in graph.generated_sources.values() {
                 mise_pkg_store::source::check_local_links(nar)
                     .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
             }

@@ -572,7 +572,7 @@ fn an_imported_copy_of_a_filtered_input_view_link_is_returned_in_either_order() 
 // reject it: a cache can supply it, and installing it locally checks the
 // link instead.
 #[test]
-fn locked_input_copies_skip_the_imported_output_link_check() {
+fn unconfined_locked_input_copies_are_left_to_the_cache() {
     use super::nar::{entry, file, link, tokens};
     let mut nar = vec![];
     tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
@@ -631,7 +631,7 @@ fn locked_input_copies_skip_the_imported_output_link_check() {
         panic!("expected a closure")
     };
     let src = data_source.copied_path_metered("sub", |_| Ok(())).unwrap();
-    let expected = data_source
+    let nar = data_source
         .copied_nar_metered("sub", |_| Ok(()))
         .unwrap()
         .unwrap();
@@ -639,8 +639,10 @@ fn locked_input_copies_skip_the_imported_output_link_check() {
         closure.derivations[&closure.drv_path].json["env"]["src"],
         src
     );
-    assert_eq!(closure.generated_sources.get(&src), Some(&expected));
-    assert!(mise_pkg_store::source::check_local_links(&expected).is_err());
+    // The copy's link leaves its root, so it cannot be staged locally.
+    assert!(mise_pkg_store::source::check_local_links(&nar).is_err());
+    assert!(closure.sources.contains(&src));
+    assert!(!closure.generated_sources.contains_key(&src));
 }
 
 #[test]

@@ -51,9 +51,6 @@ pub(crate) struct Evaluated {
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
     pub generated_sources: BTreeMap<String, Vec<u8>>,
-    /// The generated sources copied from a locked input. Installing one
-    /// checks its links, so only the others need checking earlier.
-    pub locked_copies: BTreeSet<String>,
 }
 
 pub(crate) struct Inputs<'s> {
@@ -387,13 +384,9 @@ impl<'a> Eval<'a> {
             rebuilt.insert(Rc::as_ptr(&copy), path.clone());
             generated_sources.insert(path, nar);
         }
-        let mut locked_copies = BTreeSet::new();
         for (path, (tree, relative)) in std::mem::take(&mut self.identities.copied_subpaths) {
             if !sources.contains(&path) || generated_sources.contains_key(&path) {
                 continue;
-            }
-            if !self.identities.checked_copies.contains(&path) {
-                locked_copies.insert(path.clone());
             }
             let (archive, _) = self.archive(tree)?;
             let nar = archive
@@ -405,8 +398,17 @@ impl<'a> Eval<'a> {
                     std::io::ErrorKind::QuotaExceeded => Error::Limit,
                     _ => Error::InvalidSourcePath,
                 })?;
+            // A copy made only from locked inputs whose links leave its root
+            // cannot be staged locally. Leave it to the signed cache, which
+            // may serve it verbatim, as for any other source.
+            let unstageable = |nar: &[u8]| {
+                !self.identities.checked_copies.contains(&path)
+                    && mise_pkg_store::source::check_local_links(nar).is_err()
+            };
             if let Some(nar) = nar {
-                generated_sources.insert(path, nar);
+                if !unstageable(&nar) {
+                    generated_sources.insert(path, nar);
+                }
             } else if !self.identities.persistent_copies.contains(&path)
                 && self
                     .imports
@@ -428,7 +430,6 @@ impl<'a> Eval<'a> {
             derivations,
             sources,
             generated_sources,
-            locked_copies,
         })
     }
 }
