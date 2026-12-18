@@ -288,7 +288,11 @@ impl<'a> Eval<'a> {
                         self.charge(128 + copied.len())?;
                         self.identities.persistent_copies.insert(copied.clone());
                     }
-                    if imported || (!flake_root && bundle.is_local_root_tree(tree)) {
+                    // A filtered view of a locked input is neither, but the
+                    // closure must still export its retained files.
+                    let local =
+                        bundle.is_local_root_tree(tree) || bundle.filtered_copy(tree).is_some();
+                    if imported || (!flake_root && local) {
                         self.identities
                             .copied_subpaths
                             .entry(copied.clone())
@@ -298,10 +302,21 @@ impl<'a> Eval<'a> {
                 output.text.push_str(&copied);
                 let deps = output.context.dependencies(copied.into());
                 deps.path = true;
-                if literal.target_len() == 0 {
-                    deps.archive_copy = Some(super::context::ArchiveCopy::Root(tree));
+                let grant = if literal.target_len() == 0 {
+                    Some(super::context::ArchiveCopy::Root(tree))
                 } else if self.identities.records.is_some() {
-                    deps.archive_copy = Some(super::context::ArchiveCopy::Subpath(literal));
+                    Some(super::context::ArchiveCopy::Subpath(literal))
+                } else {
+                    None
+                };
+                // As in merge_context, an ordinary grant wins over a
+                // filtered one for the same store path.
+                if grant.is_some()
+                    && (deps.archive_copy.is_none()
+                        || (self.restricted_grant(&deps.archive_copy)
+                            && !self.restricted_grant(&grant)))
+                {
+                    deps.archive_copy = grant;
                 }
             }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),
