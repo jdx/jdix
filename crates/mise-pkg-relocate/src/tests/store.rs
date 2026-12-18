@@ -259,3 +259,61 @@ fn restore_takes_the_owner_execute_bit() {
     };
     assert_eq!((mode("group"), mode("owner")), (0o644, 0o755));
 }
+
+/// Inputs can mention store paths outside their references: nixpkgs'
+/// sources name bootstrap tools, and setup files name `.drv` paths. Nix
+/// leaves them dangling in its sandbox. The store directory moves them too,
+/// so they stay dangling, and restoring an output maps them back.
+#[test]
+fn store_relocation_moves_mentions_outside_the_closure() {
+    const BOOTSTRAP: &str = "/nix/store/6jysbyhc43sjvfiyh1bpvi1n3zbz212r-bootstrap-tools";
+    const DRV: &str = "/nix/store/0000000000000000000000000000000d-bash-4.4-p23.drv";
+    let source = tempfile::tempdir().unwrap();
+    let mut trees = sources(source.path());
+    let tool = &trees[0].1;
+    fs::write(
+        tool.join("notes"),
+        format!("{BOOTSTRAP}/bin/cctools {DRV}\n{LIB}/lib\n"),
+    )
+    .unwrap();
+    symlink(format!("{BOOTSTRAP}/bin"), tool.join("bootstrap")).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+    relocate_store(&trees, dir).unwrap();
+    let relocated = dir.join(&TOOL["/nix/store/".len()..]);
+    assert_eq!(
+        fs::read_to_string(relocated.join("notes")).unwrap(),
+        format!(
+            "{}/bin/cctools {}\n{}/lib\n",
+            local(BOOTSTRAP),
+            local(DRV),
+            local(LIB)
+        )
+    );
+    assert_eq!(
+        fs::read_link(relocated.join("bootstrap")).unwrap(),
+        Path::new(&format!("{}/bin", local(BOOTSTRAP)))
+    );
+    // Nothing outside the closure is created.
+    assert!(!dir.join(&BOOTSTRAP["/nix/store/".len()..]).exists());
+
+    // An output that keeps the mention restores to the original path.
+    let built = dir.join(&OUT["/nix/store/".len()..]);
+    fs::create_dir_all(&built).unwrap();
+    fs::write(built.join("log"), format!("{}/bin/sh\n", local(BOOTSTRAP))).unwrap();
+    let target = source.path().join("restored");
+    restore_store(&built, &target, dir).unwrap();
+    assert_eq!(
+        fs::read_to_string(target.join("log")).unwrap(),
+        format!("{BOOTSTRAP}/bin/sh\n")
+    );
+
+    // A link to something that is not a store object still fails.
+    let store = store_dir();
+    trees.truncate(1);
+    fs::remove_file(trees[0].1.join("bootstrap")).unwrap();
+    symlink("/nix/store/not-an-object", trees[0].1.join("bootstrap")).unwrap();
+    let error = relocate_store(&trees, store.path()).unwrap_err();
+    assert!(error.to_string().contains("not-an-object"), "{error}");
+}

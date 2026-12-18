@@ -2,6 +2,7 @@ use crate::{StoreObject, invalid, unsupported};
 use data_encoding::BASE32_NOPAD;
 use memchr::memmem;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
@@ -116,6 +117,9 @@ fn sources<'a>(
 
 pub(crate) struct Paths {
     pub by_source: BTreeMap<String, PathBuf>,
+    /// The directory of [Self::store], which renames the store directory
+    /// only, so it maps every store path, not just the closure's.
+    store: Option<PathBuf>,
 }
 
 impl Paths {
@@ -148,11 +152,19 @@ impl Paths {
             }
             paths.insert(path.clone(), prefix.join(alias));
         }
-        Ok(Self { by_source: paths })
+        Ok(Self {
+            by_source: paths,
+            store: None,
+        })
     }
 
     /// Keep every object's own base name under a store directory exactly as
     /// long as `/nix/store`, so hash parts and names stay byte-identical.
+    ///
+    /// A mention of a store path outside the closure, such as a `.drv` path
+    /// or a build-time tool named in a text file, moves with the directory
+    /// too. Like a path absent from Nix's sandbox, it does not resolve, and
+    /// restoring an output maps it back.
     pub fn store(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
         if prefix.as_os_str().len() != STORE.len() - 1 {
             return Err(invalid("expected a store directory as long as /nix/store"));
@@ -161,7 +173,24 @@ impl Paths {
             .into_keys()
             .map(|path| (path.clone(), prefix.join(&path[STORE.len()..])))
             .collect();
-        Ok(Self { by_source })
+        Ok(Self {
+            by_source,
+            store: Some(prefix.to_owned()),
+        })
+    }
+
+    /// The local path of a complete, validated `/nix/store/<hash>-<name>`.
+    fn target(&self, source: &str) -> Option<Cow<'_, Path>> {
+        if let Some(path) = self.by_source.get(source) {
+            return Some(Cow::Borrowed(path));
+        }
+        let store = self.store.as_ref()?;
+        let base = source.strip_prefix(STORE)?.as_bytes();
+        let valid = base.len() > 33
+            && base[32] == b'-'
+            && base[..32].iter().all(|b| NIX32.contains(b))
+            && base[33..].iter().all(|&b| name_byte(b));
+        valid.then(|| Cow::Owned(store.join(&source[STORE.len()..])))
     }
 
     /// Replace complete references at exactly the same byte offsets, including
@@ -174,8 +203,7 @@ impl Paths {
             offset = range.end;
             let key = std::str::from_utf8(&bytes[start..offset]).unwrap();
             let target = self
-                .by_source
-                .get(key)
+                .target(key)
                 .ok_or_else(|| invalid(format!("unmapped store reference {key}")))?;
             bytes[start..offset].copy_from_slice(target.as_os_str().as_bytes());
             changed = true;
@@ -221,8 +249,7 @@ impl Paths {
                 .ok_or_else(|| invalid("invalid store symlink"))?;
             let source = format!("{STORE}{name}");
             let path = self
-                .by_source
-                .get(&source)
+                .target(&source)
                 .ok_or_else(|| invalid(format!("unmapped store symlink to {source}")))?;
             // A validated object name cannot occur within 'nix', 'store' or '.'.
             let raw = target.as_os_str().as_bytes();
