@@ -19,7 +19,7 @@ mod relocated;
 pub(crate) mod store;
 mod structured;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use fixed::{Download, FixedSource, fetch_input, supplied_nar_hash};
+pub(crate) use fixed::{Download, FixedSource, fetch_input, read_list, supplied_nar_hash};
 pub use fixed::{Fetcher, PublicGoProxy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fixed::{GoProxyInput, GoProxyLimits};

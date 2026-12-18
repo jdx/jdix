@@ -1,7 +1,7 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_name};
-use crate::derivation::{Download, fetch_input, supplied_nar_hash};
+use crate::derivation::{Download, fetch_input, read_list, supplied_nar_hash};
 use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -497,26 +497,45 @@ impl ClosurePlan {
                         continue;
                     }
                 };
+                // A list among the local sources is read from its NAR here
+                // and installed with them, after its store identity is checked.
                 let list = match download.mirrors() {
                     None => None,
                     Some(src) => {
                         let path = format!("{STORE}{src}");
-                        if !cache.probe(&path)? {
+                        let text = if let Some(nar) = sources.get(&path) {
+                            match local_file(nar) {
+                                Some(text) => text.to_vec(),
+                                None => {
+                                    reason.get_or_insert_with(|| {
+                                        format!("mirrors list {path} of {drv} is not a file")
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else if cache.probe(&path)? {
+                            cache.install(&path)?;
+                            match read_list(&cache.objects[&path].path) {
+                                Ok(text) => text,
+                                Err(_) => {
+                                    reason.get_or_insert_with(|| {
+                                        format!("{drv}: unsupported mirrors list {path}")
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else {
                             reason.get_or_insert_with(|| {
                                 format!("mirrors list {path} of {drv} is not in the binary cache")
                             });
                             continue;
-                        }
-                        cache.install(&path)?;
-                        Some((src, path))
+                        };
+                        Some((src, path, text))
                     }
                 };
-                let file = list
-                    .as_ref()
-                    .map(|(_, path)| cache.objects[path].path.as_path());
                 // An unusable mirrors list leaves the choice to a sibling, as
                 // the download is hash-checked whichever one is used.
-                match download.has_url(file) {
+                match download.has_url(list.as_ref().map(|(_, _, text)| text.as_slice())) {
                     Ok(true) => {}
                     Ok(false) => {
                         reason.get_or_insert_with(|| {
@@ -530,7 +549,10 @@ impl ClosurePlan {
                     }
                     Err(e) => return Err(e),
                 }
-                if let Some((src, path)) = list {
+                if let Some((src, path, _)) = list {
+                    if sources.contains_key(&path) {
+                        required_sources.insert(path.clone());
+                    }
                     bindings.insert(Input::Source(src.to_owned()), path);
                 }
                 preferred.insert(base(drv).to_owned());
@@ -731,6 +753,15 @@ impl ClosurePlan {
         }
         Ok(closure)
     }
+}
+
+/// The contents of a NAR holding one regular file, as a local mirrors list.
+fn local_file(nar: &[u8]) -> Option<&[u8]> {
+    let hash = mise_pkg_store::source::nar_hash(nar);
+    mise_pkg_store::source::VerifiedSource::verify_file(nar, &hash)
+        .ok()?
+        .file("")
+        .ok()
 }
 
 fn base(path: &str) -> &str {

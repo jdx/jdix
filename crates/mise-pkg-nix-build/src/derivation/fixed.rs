@@ -139,10 +139,30 @@ enum Kind {
 
 struct Recipe {
     urls: Vec<String>,
-    /// Base name of the bound mirrors list, needed for `mirror://` URLs.
-    mirrors: Option<String>,
+    /// The bound mirrors list, needed for `mirror://` URLs.
+    mirrors: Option<MirrorList>,
     kind: Kind,
 }
+
+/// A bound source that expands `mirror://` URLs.
+#[derive(Clone)]
+struct MirrorList {
+    /// Its store base name.
+    name: String,
+    format: ListFormat,
+}
+
+#[derive(Clone, Copy)]
+enum ListFormat {
+    /// nixpkgs' `declare -a _mirror_<site>=(...)` lines.
+    Nixpkgs,
+    /// One base URL per line, each joined to the file with `/`, as the
+    /// reviewed zig-flake fetcher reads them. Its URLs use [LINES_SITE].
+    Lines,
+}
+
+/// The `mirror://` site of a [ListFormat::Lines] list.
+const LINES_SITE: &str = "list";
 
 /// Where a fixed output's bytes came from. A receipt keeps the source of
 /// its first realization, so reuse reports it too.
@@ -248,12 +268,12 @@ pub(crate) struct Download {
 impl Download {
     /// Base name of the mirrors list its `mirror://` URLs need, if any.
     pub(crate) fn mirrors(&self) -> Option<&str> {
-        self.recipe.mirrors.as_deref()
+        self.recipe.mirrors.as_ref().map(|list| list.name.as_str())
     }
 
     /// Whether it has a URL the transport may be asked for, once `mirror://`
-    /// URLs are expanded with the mirrors list at `list`.
-    pub(crate) fn has_url(&self, list: Option<&Path>) -> Result<bool, BuildError> {
+    /// URLs are expanded with the mirrors list's contents `list`.
+    pub(crate) fn has_url(&self, list: Option<&[u8]>) -> Result<bool, BuildError> {
         self.recipe.has_url(&self.drv, list)
     }
 }
@@ -301,10 +321,10 @@ impl Recipe {
             .filter(|url| downloadable(url)))
     }
 
-    /// Whether [Self::urls] is nonempty with the mirrors list at `list`.
-    fn has_url(&self, drv: &str, list: Option<&Path>) -> Result<bool, BuildError> {
+    /// Whether [Self::urls] is nonempty with the mirrors list's contents `list`.
+    fn has_url(&self, drv: &str, list: Option<&[u8]>) -> Result<bool, BuildError> {
         let mirrors = match (&self.mirrors, list) {
-            (Some(name), Some(path)) => read_mirrors(path, name)?,
+            (Some(mirrors), Some(text)) => parse_mirrors(text, mirrors)?,
             _ => BTreeMap::new(),
         };
         Ok(self.urls(drv, &mirrors)?.next().is_some())
@@ -406,10 +426,14 @@ impl Fixed {
             None => {
                 let module = (method == Method::Nar)
                     .then(|| go_proxy::recipe(&json, &inputs))
-                    .flatten();
-                module.ok_or_else(|| {
-                    "unsupported fetcher without structured fetchurl attributes".into()
-                })
+                    .flatten()
+                    .map(Ok);
+                module
+                    .or_else(|| zig_mirrors(&json, method, hash, &inputs))
+                    .or_else(|| unstructured_fetchurl(&json, method, hash, &inputs))
+                    .unwrap_or_else(|| {
+                        Err("unsupported fetcher without structured fetchurl attributes".into())
+                    })
             }
         };
         Ok(Self {
@@ -425,7 +449,10 @@ impl Fixed {
     /// The input this realization reads, if any.
     pub(super) fn mirrors(&self) -> Option<Input> {
         let recipe = self.recipe.as_ref().ok()?;
-        recipe.mirrors.clone().map(Input::Source)
+        recipe
+            .mirrors
+            .as_ref()
+            .map(|list| Input::Source(list.name.clone()))
     }
 
     /// Whether it can be fetched with `inputs`: its fetcher is supported and
@@ -440,18 +467,18 @@ impl Fixed {
         }
         let list = match &recipe.mirrors {
             None => None,
-            Some(name) => {
+            Some(list) => {
                 let object = inputs
                     .bindings
-                    .get(&Input::Source(name.clone()))
+                    .get(&Input::Source(list.name.clone()))
                     .and_then(|path| inputs.objects.iter().find(|o| &o.store_path == path));
-                match object {
-                    Some(object) => Some(object.path.as_path()),
-                    None => return false,
+                match object.map(|object| read_list(&object.path)) {
+                    Some(Ok(text)) => Some(text),
+                    _ => return false,
                 }
             }
         };
-        recipe.has_url(&self.drv, list).unwrap_or(false)
+        recipe.has_url(&self.drv, list.as_deref()).unwrap_or(false)
     }
 
     fn store_path(&self) -> String {
@@ -565,7 +592,7 @@ impl Fixed {
             )));
         }
         let mirrors = match &recipe.mirrors {
-            Some(name) => mirror_list(pool, name)?,
+            Some(list) => mirror_list(pool, list)?,
             None => BTreeMap::new(),
         };
         let urls = recipe.urls(&self.drv, &mirrors)?;
@@ -933,26 +960,70 @@ fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
-/// Read `declare -a _mirror_<site>=(...)` lines written by `lib.toShellVars`
-/// from the bound mirrors list. Only unquoted words are accepted.
-fn mirror_list(pool: &Pool, name: &str) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
+/// Read the bound mirrors list.
+fn mirror_list(
+    pool: &Pool,
+    list: &MirrorList,
+) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
+    let name = &list.name;
     let object = pool
         .get(name)
         .ok_or_else(|| Invalid(format!("missing mirrors list {STORE}{name}")))?;
-    read_mirrors(&object.path, name)
+    let text = read_list(&object.path)
+        .map_err(|_| Invalid(format!("unsupported mirrors list {STORE}{name}")))?;
+    parse_mirrors(&text, list)
 }
 
-/// Parse the mirrors list `name` at `path`, as nixpkgs writes it.
-fn read_mirrors(path: &Path, name: &str) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
-    let bad = || Invalid(format!("unsupported mirrors list {STORE}{name}"));
-    // A list that is not a readable UTF-8 file is as unusable as a malformed
-    // one, so a sibling with the same output can still be fetched instead.
-    let mut text = String::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(MAX_MIRRORS + 1).read_to_string(&mut text))
-        .map_err(|_| bad())?;
+/// The contents of a mirrors list at `path`, if it is a readable file of at
+/// most [MAX_MIRRORS] bytes.
+pub(crate) fn read_list(path: &Path) -> io::Result<Vec<u8>> {
+    let mut text = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_MIRRORS + 1)
+        .read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_MIRRORS {
+        return Err(io::Error::other("mirrors list too large"));
+    }
+    Ok(text)
+}
+
+/// Words that need no shell quoting, so they are plain URLs.
+fn plain_word(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b",._+:@%/-".contains(&b))
+}
+
+/// Parse the mirrors list `list` from its contents. nixpkgs writes
+/// `declare -a _mirror_<site>=(...)` lines with `lib.toShellVars`. Only
+/// unquoted words are accepted.
+fn parse_mirrors(
+    text: &[u8],
+    list: &MirrorList,
+) -> Result<BTreeMap<String, Vec<String>>, BuildError> {
+    let bad = || Invalid(format!("unsupported mirrors list {STORE}{}", list.name));
+    // A list that is not UTF-8 is as unusable as a malformed one, so a
+    // sibling with the same output can still be fetched instead.
+    let text = std::str::from_utf8(text).map_err(|_| bad())?;
     if text.len() as u64 > MAX_MIRRORS {
         return Err(bad());
+    }
+    if let ListFormat::Lines = list.format {
+        // `while read -r mirror` strips blanks around each line and never
+        // reaches a final line without a newline.
+        let mut bases = Vec::new();
+        for line in text.split_inclusive('\n').filter(|l| l.ends_with('\n')) {
+            let line = line[..line.len() - 1].trim_matches([' ', '\t']);
+            if line.is_empty() {
+                continue;
+            }
+            if !plain_word(line) {
+                return Err(bad());
+            }
+            bases.push(format!("{line}/"));
+        }
+        return Ok(BTreeMap::from([(LINES_SITE.to_owned(), bases)]));
     }
     let mut sites = BTreeMap::new();
     for line in text.lines().filter(|line| !line.is_empty()) {
@@ -963,12 +1034,7 @@ fn read_mirrors(path: &Path, name: &str) -> Result<BTreeMap<String, Vec<String>>
             .ok_or_else(bad)?;
         let words: Vec<String> = words.split(' ').map(str::to_owned).collect();
         // Words that needed shell quoting are not plain URLs.
-        if words.iter().any(|word| {
-            word.is_empty()
-                || !word
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b",._+:@%/-".contains(&b))
-        }) {
+        if !words.iter().all(|word| plain_word(word)) {
             return Err(bad());
         }
         sites.insert(site.to_owned(), words);
@@ -1080,7 +1146,10 @@ fn recipe(
             .strip_prefix(STORE)
             .filter(|name| inputs.contains(&Input::Source((*name).to_owned())))
             .ok_or("mirror:// URLs need mirrorsListFile among the sources")?;
-        Some(name.to_owned())
+        Some(MirrorList {
+            name: name.to_owned(),
+            format: ListFormat::Nixpkgs,
+        })
     } else {
         None
     };
@@ -1089,6 +1158,140 @@ fn recipe(
         mirrors,
         kind,
     })
+}
+
+/// Whether `json` runs `script`, a bound source whose base name ends with
+/// `suffix`, through bash and stdenv's `source-stdenv.sh`, as
+/// `mkDerivation` does for a `builder` file. Returns the script's base name.
+fn stdenv_script<'j>(json: &'j Json, suffix: &str, inputs: &BTreeSet<Input>) -> Option<&'j str> {
+    let [flag, wrapper, script] = json.args.as_slice() else {
+        return None;
+    };
+    let wrapper = wrapper.strip_prefix(STORE)?;
+    let script = script.strip_prefix(STORE)?;
+    let shell = json
+        .builder
+        .strip_prefix(STORE)?
+        .strip_suffix("/bin/bash")?;
+    (flag == "-e"
+        && wrapper.ends_with("-source-stdenv.sh")
+        && script.ends_with(suffix)
+        && [wrapper, script, shell]
+            .into_iter()
+            .all(|name| check_name(name).is_ok())
+        && [wrapper, script]
+            .into_iter()
+            .all(|name| inputs.contains(&Input::Source(name.to_owned()))))
+    .then_some(script)
+}
+
+/// Recognize nixpkgs' `fetchurl` before it used structured attributes, from
+/// its environment. Its `builder.sh` reads the same settings as the
+/// structured one, as strings: `urls` is split on blanks and a flag is `1`
+/// or empty. Its mirrors list is a derivation output this fetcher does not
+/// read, so `mirror://` URLs are skipped, as fetchurl skips an unknown site.
+fn unstructured_fetchurl(
+    json: &Json,
+    method: Method,
+    hash: Hash,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    stdenv_script(json, "-builder.sh", inputs)?;
+    let env = &json.env;
+    // The builder reads urls. Without it, this is some other script.
+    let urls = env.get("urls")?;
+    Some((|| {
+        if env.get("passAsFile").is_some_and(|names| !names.is_empty()) {
+            return Err("passAsFile is unsupported".into());
+        }
+        let mut attrs = Map::new();
+        let urls: Vec<&str> = urls.split_ascii_whitespace().collect();
+        let mirrored = urls.iter().any(|url| url.starts_with("mirror://"));
+        let urls: Vec<Value> = urls
+            .into_iter()
+            .filter(|url| !url.starts_with("mirror://"))
+            .map(Value::from)
+            .collect();
+        if urls.is_empty() && mirrored {
+            return Err("mirror:// URLs need a structured mirrors list".to_owned());
+        }
+        attrs.insert("urls".into(), Value::Array(urls));
+        for key in ["executable", "downloadToTemp", "showURLs"] {
+            let value = match env.get(key).map(String::as_str) {
+                None | Some("") => false,
+                Some("1") => true,
+                Some(_) => return Err(format!("{key} is not a boolean")),
+            };
+            attrs.insert(key.into(), Value::Bool(value));
+        }
+        // An empty list is an empty string. Any other value has options.
+        let list = env.get("curlOptsList").map_or("", String::as_str);
+        if !list.is_empty() {
+            return Err("curl options are unsupported".into());
+        }
+        for key in ["curlOpts", "netrcPhase", "postFetch", "outputHashMode"] {
+            if let Some(value) = env.get(key) {
+                attrs.insert(key.into(), Value::from(value.as_str()));
+            }
+        }
+        recipe(&attrs, method, hash, inputs)
+    })())
+}
+
+/// The reviewed `fetch_builder.sh` of silversquirl/zig-flake, by its store
+/// base name, which fixes its contents.
+const ZIG_FETCH_SCRIPTS: &[&str] = &["b1j0yslwwprn0lcgln9ccf4xmbw97g4g-fetch_builder.sh"];
+
+/// Recognize zig-flake's Zig download. Its script tries
+/// `<mirror>/<filename><urlQuery>` for each line of a mirrors list, after
+/// checking a minisign signature that the pinned hash makes redundant. It
+/// first downloads a newer list from `mirrorUrl`. Natively, only the bound
+/// `mirrorFile` is read, so no request depends on a live list.
+fn zig_mirrors(
+    json: &Json,
+    method: Method,
+    hash: Hash,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    let script = stdenv_script(json, "-fetch_builder.sh", inputs)?;
+    if !ZIG_FETCH_SCRIPTS.contains(&script) {
+        return None;
+    }
+    let env = &json.env;
+    Some((|| {
+        if method != Method::Flat || !matches!(hash, Hash::Sha256(_)) {
+            return Err("zig-flake download without a flat SHA-256".to_owned());
+        }
+        if env.get("outputHashMode").map(String::as_str) != Some("flat") {
+            return Err("outputHashMode disagrees with the output".into());
+        }
+        let filename = env.get("filename").map_or("", String::as_str);
+        if filename != json.name || !plain_word(filename) || filename.contains('/') {
+            return Err("zig-flake filename must be the plain derivation name".into());
+        }
+        // The query is appended verbatim, so it must keep the URL plain.
+        let query = env.get("urlQuery").map_or("", String::as_str);
+        let plain_query = query.strip_prefix('?').is_some_and(|rest| {
+            rest.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b",._+:@%/-=&".contains(&b))
+        });
+        if !(query.is_empty() || plain_query) {
+            return Err("unsupported zig-flake urlQuery".into());
+        }
+        let name = env
+            .get("mirrorFile")
+            .and_then(|list| list.strip_prefix(STORE))
+            .filter(|name| inputs.contains(&Input::Source((*name).to_owned())))
+            .ok_or("zig-flake needs mirrorFile among the sources")?;
+        Ok(Recipe {
+            urls: vec![format!("mirror://{LINES_SITE}/{filename}{query}")],
+            mirrors: Some(MirrorList {
+                name: name.to_owned(),
+                format: ListFormat::Lines,
+            }),
+            kind: Kind::File { executable: false },
+        })
+    })())
 }
 
 #[cfg(test)]

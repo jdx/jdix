@@ -797,6 +797,293 @@ fn unsupported_fixed_outputs_name_the_derivation() {
     ));
 }
 
+/// `hello.src` as nixpkgs' `fetchurl` wrote it before it used structured
+/// attributes: every setting is an environment string.
+fn unstructured(env: &[(&str, &str)], hash: FixedHash) -> (Value, String) {
+    let (mut doc, path) = hello(&[], hash);
+    let node = doc["derivations"][HELLO_DRV].as_object_mut().unwrap();
+    node.remove("structuredAttrs");
+    let mut vars = json!({
+        "builder": node["builder"].clone(),
+        "curlOpts": "",
+        "curlOptsList": "",
+        "downloadToTemp": "",
+        "executable": "",
+        "name": "hello-2.12.3.tar.gz",
+        "out": path,
+        "outputHash": "unused",
+        "outputHashAlgo": "sha256",
+        "outputHashMode": "flat",
+        "postFetch": "",
+        "showURLs": "",
+        "system": "x86_64-linux",
+    });
+    for (key, value) in env {
+        vars[*key] = json!(value);
+    }
+    node["env"] = vars;
+    (doc, path)
+}
+
+#[test]
+fn unstructured_fetchurl_downloads_its_https_urls() {
+    let data = b"unstructured download\n";
+    let hash = FixedHash::Flat(sha256(data));
+    // mirror:// needs a list this fetcher does not read, so it is skipped.
+    let urls = "mirror://demo/a https://down.invalid/a\n  https://up.invalid/a";
+    let (doc, path) = unstructured(&[("urls", urls)], hash);
+    let s = scratch();
+    let server = Server::new(&[("https://up.invalid/a", data)]);
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(
+        server.requests(),
+        ["https://down.invalid/a", "https://up.invalid/a"]
+    );
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+    assert_eq!(mode(&output.object.path), 0o444);
+
+    // Other bytes fail closed and leave nothing behind.
+    let s = scratch();
+    let server = Server::new(&[("https://up.invalid/a", b"tampered")]);
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { drv, reason } if drv == HELLO_DRV && reason.contains("mismatch")),
+        "{error}"
+    );
+    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+
+    // An executable download keeps its mode under a recursive hash.
+    let (doc, path) = unstructured(
+        &[
+            ("urls", "https://up.invalid/a"),
+            ("executable", "1"),
+            ("outputHashMode", "recursive"),
+        ],
+        FixedHash::Nar(sha256(&file_nar(data, true))),
+    );
+    let s = scratch();
+    let server = Server::new(&[("https://up.invalid/a", data)]);
+    let output = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(mode(&output.object.path), 0o555);
+
+    // Anything that could change the response, or a setting this recipe
+    // cannot read, is unsupported before any request.
+    let never = |_: &str| -> io::Result<&'static [u8]> { panic!("no request expected") };
+    for env in [
+        vec![("urls", "https://up.invalid/a"), ("curlOptsList", "-H x")],
+        vec![("urls", "https://up.invalid/a"), ("curlOpts", "-k")],
+        vec![("urls", "https://up.invalid/a"), ("postFetch", "rm $out")],
+        vec![("urls", "https://up.invalid/a"), ("showURLs", "1")],
+        vec![("urls", "https://up.invalid/a"), ("executable", "true")],
+        vec![("urls", "https://up.invalid/a"), ("passAsFile", "urls")],
+        vec![("urls", "mirror://demo/a")],
+        vec![("url", "https://up.invalid/a")],
+    ] {
+        let (doc, _) = unstructured(&env, hash);
+        let s = scratch();
+        let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+            .unwrap()
+            .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut Fetcher::new(never))
+            .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains(HELLO_DRV)),
+            "{env:?}: {error}"
+        );
+    }
+    // So is another builder script with the same settings.
+    let (mut doc, _) = unstructured(&[("urls", "https://up.invalid/a")], hash);
+    let node = &mut doc["derivations"][HELLO_DRV];
+    node["args"][2] = json!(STDENV_SETUP);
+    node["inputs"]["srcs"] = json!([STDENV_SETUP[11..], &STDENV_WRAPPER[11..]]);
+    let s = scratch();
+    let error = plan(&doc, HELLO_DRV, &s, &StoreInputs::default())
+        .unwrap()
+        .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut Fetcher::new(never))
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("without structured fetchurl")),
+        "{error}"
+    );
+}
+
+const STDENV_WRAPPER: &str = "/nix/store/l622p70vy8k5sh7y5wizi5f2mic6ynpg-source-stdenv.sh";
+const STDENV_SETUP: &str = "/nix/store/00000000000000000000000000000000-setup.sh";
+const ZIG_SCRIPT: &str = "/nix/store/b1j0yslwwprn0lcgln9ccf4xmbw97g4g-fetch_builder.sh";
+const ZIG_MIRRORS: &str = "/nix/store/b57h7007bss6bil4v3nskpv8i0iqrz4s-community-mirrors.txt";
+const ZIG_FILE: &str = "zig-x86_64-linux-0.1.0.tar.xz";
+
+/// A Zig download as silversquirl/zig-flake's `fetch.nix` writes it, with
+/// a synthetic file name and hash.
+fn zig(hash: FixedHash) -> (Value, String) {
+    let (mut doc, _) = unstructured(&[], hash);
+    let node = doc["derivations"][HELLO_DRV].as_object_mut().unwrap();
+    node["name"] = json!(ZIG_FILE);
+    node["args"] = json!(["-e", STDENV_WRAPPER, ZIG_SCRIPT]);
+    node["inputs"]["srcs"] = json!([&ZIG_SCRIPT[11..], &ZIG_MIRRORS[11..], &STDENV_WRAPPER[11..]]);
+    node["env"] = json!({
+        "builder": node["builder"].clone(),
+        "filename": ZIG_FILE,
+        "minisignPublicKey": "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U",
+        "mirrorFile": ZIG_MIRRORS,
+        "mirrorUrl": "https://ziglang.org/download/community-mirrors.txt",
+        "name": ZIG_FILE,
+        "outputHashMode": "flat",
+        "urlQuery": "?source=https://github.com/silversquirl/zig-flake",
+    });
+    let path = pin(&mut doc, HELLO_DRV, hash);
+    doc["derivations"][HELLO_DRV]
+        .as_object_mut()
+        .unwrap()
+        .remove("structuredAttrs");
+    (doc, path)
+}
+
+/// A bound line-per-mirror list, laid out like a mise-pkg-store file object.
+fn zig_mirrors(s: &Scratch, text: &str) -> StoreInputs {
+    let dir = s.root.join("objects").join(&ZIG_MIRRORS[11..]);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("file"), text).unwrap();
+    StoreInputs {
+        objects: vec![LocalObject {
+            store_path: ZIG_MIRRORS.into(),
+            nar_hash: HASH.into(),
+            path: dir.join("file"),
+            references: Default::default(),
+        }],
+        bindings: BTreeMap::from([(Input::Source(ZIG_MIRRORS[11..].into()), ZIG_MIRRORS.into())]),
+        sandbox_paths: Default::default(),
+    }
+}
+
+#[test]
+fn zig_flake_downloads_try_each_bound_mirror() {
+    let data = b"synthetic zig tarball";
+    let hash = FixedHash::Flat(sha256(data));
+    let (doc, path) = zig(hash);
+    let query = "?source=https://github.com/silversquirl/zig-flake";
+    let good = format!("https://b.invalid/{ZIG_FILE}{query}");
+    // As `while read -r` does, blanks are trimmed and a final line without
+    // a newline is never read.
+    let list = "https://a.invalid/zig\n\n  https://b.invalid\t\nhttps://c.invalid";
+    let s = scratch();
+    let inputs = zig_mirrors(&s, list);
+    let server = Server::new(&[
+        (&good, data),
+        (&format!("https://c.invalid/{ZIG_FILE}{query}"), data),
+    ]);
+    let output = plan(&doc, HELLO_DRV, &s, &inputs)
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap()
+        .remove("out")
+        .unwrap();
+    assert_eq!(
+        server.requests(),
+        [
+            format!("https://a.invalid/zig/{ZIG_FILE}{query}"),
+            good.clone()
+        ]
+    );
+    assert_eq!(output.object.store_path, path);
+    assert_eq!(fs::read(&output.object.path).unwrap(), data);
+
+    // A mirror that serves other bytes fails closed, without trying more.
+    let s = scratch();
+    let inputs = zig_mirrors(&s, "https://b.invalid\nhttps://c.invalid\n");
+    let server = Server::new(&[
+        (&good, b"tampered"),
+        (&format!("https://c.invalid/{ZIG_FILE}{query}"), data),
+    ]);
+    let error = plan(&doc, HELLO_DRV, &s, &inputs)
+        .unwrap()
+        .execute_trusted_with_fetcher(
+            &mut BuildCache::default(),
+            &mut Fetcher::new(|url: &str| server.get(url)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Fixed { reason, .. } if reason.contains("mismatch")),
+        "{error}"
+    );
+    assert_eq!(server.requests(), [good]);
+    assert_eq!(s.builds.read_dir().unwrap().count(), 0);
+
+    // The list must be bound, and a quoted line is not a plain URL.
+    let s = scratch();
+    assert!(matches!(
+        plan(&doc, HELLO_DRV, &s, &StoreInputs::default()),
+        Err(BuildError::Invalid(m)) if m.contains("community-mirrors")
+    ));
+    let error = plan(
+        &doc,
+        HELLO_DRV,
+        &s,
+        &zig_mirrors(&s, "'https://b.invalid'\n"),
+    )
+    .unwrap()
+    .execute_trusted_with_fetcher(
+        &mut BuildCache::default(),
+        &mut Fetcher::new(|url: &str| server.get(url)),
+    )
+    .unwrap_err();
+    assert!(matches!(error, BuildError::Invalid(_)), "{error}");
+
+    // Only the reviewed script, and only a plain flat download, is used.
+    let never = |_: &str| -> io::Result<&'static [u8]> { panic!("no request expected") };
+    let mut cases = Vec::new();
+    let mut doc = zig(hash).0;
+    doc["derivations"][HELLO_DRV]["args"][2] =
+        json!("/nix/store/00000000000000000000000000000000-fetch_builder.sh");
+    doc["derivations"][HELLO_DRV]["inputs"]["srcs"][0] =
+        json!("00000000000000000000000000000000-fetch_builder.sh");
+    cases.push(doc);
+    let mut doc = zig(hash).0;
+    doc["derivations"][HELLO_DRV]["env"]["filename"] = json!("other.tar.xz");
+    cases.push(doc);
+    let mut doc = zig(hash).0;
+    doc["derivations"][HELLO_DRV]["env"]["urlQuery"] = json!("?a=b c");
+    cases.push(doc);
+    cases.push(zig(FixedHash::Nar(sha256(data))).0);
+    for doc in cases {
+        let s = scratch();
+        let error = plan(&doc, HELLO_DRV, &s, &zig_mirrors(&s, "https://b.invalid\n"))
+            .unwrap()
+            .execute_trusted_with_fetcher(&mut BuildCache::default(), &mut Fetcher::new(never))
+            .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains(HELLO_DRV)),
+            "{error}"
+        );
+    }
+}
+
 /// A binary cache signed with a test key, serving uncompressed NARs.
 struct Cache {
     client: Client,
