@@ -28,6 +28,7 @@ jobs:
     concurrency:
       group: nix-catalog-proposal
       cancel-in-progress: false
+      queue: max
     environment: nix-index
     permissions:
       contents: read

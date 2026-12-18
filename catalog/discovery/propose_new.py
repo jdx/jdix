@@ -35,6 +35,7 @@ MAX_ARTIFACT = 64 << 20
 DOCUMENTS = ("summary", "plan", "policy", "receipts")
 # Receipts expire a day after the check, so older runs cannot contribute.
 RECEIPT_SECONDS = 86400
+MAX_RUN_PAGES = 10
 
 
 def usable(run):
@@ -59,9 +60,20 @@ def recent_runs(now):
     receipt lifetime ago holds only expired receipts. A run that queued or ran
     for long may have been created earlier; passes() still checks each expiry.
     """
-    runs = scheduled.api("workflows/nix-native.yml/runs?branch=main&status=success&per_page=100")
-    return [run["id"] for run in runs["workflow_runs"] if usable(run)
-            and datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00")).timestamp() > now - RECEIPT_SECONDS]
+    def at(run, field):
+        return datetime.fromisoformat(run[field].replace("Z", "+00:00")).timestamp()
+
+    found = []
+    for page in range(1, MAX_RUN_PAGES + 1):
+        runs = scheduled.api(f"workflows/nix-native.yml/runs?branch=main&status=success&per_page=100&page={page}")
+        found += [run["id"] for run in runs["workflow_runs"]
+                  if usable(run) and at(run, "updated_at") > now - RECEIPT_SECONDS]
+        # Runs are listed newest created first. Past a page whose runs were all
+        # created before the window, none can have finished inside it.
+        if len(runs["workflow_runs"]) < 100 or all(at(run, "created_at") <= now - RECEIPT_SECONDS
+                                                    for run in runs["workflow_runs"]):
+            return found
+    raise ValueError("too many verification runs to read")
 
 
 def fetch(run_id, destination, *, required=True):

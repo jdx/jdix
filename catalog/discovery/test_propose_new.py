@@ -191,6 +191,14 @@ class Propose(unittest.TestCase):
                 run(3, age=propose.RECEIPT_SECONDS + 1)]
         with patch.object(propose.scheduled, "api", return_value=dict(workflow_runs=runs)):
             self.assertEqual(propose.recent_runs(now), [5, 4])
+        # A full page of recent runs without passes leads to the next page.
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60))
+        busy = [run(1000 + i, run_attempt=2, created_at=recent) for i in range(100)]
+        older = [run(2, age=propose.RECEIPT_SECONDS - 60, created_at="2000-01-01T00:00:00Z")]
+        with patch.object(propose.scheduled, "api", side_effect=[dict(workflow_runs=busy),
+                                                                 dict(workflow_runs=older)]) as api:
+            self.assertEqual(propose.recent_runs(now), [2])
+        self.assertIn("page=2", api.call_args.args[0])
         with patch.object(propose.scheduled, "api", return_value=runs[0]), self.assertRaises(ValueError):
             propose.verified_run(9)
 

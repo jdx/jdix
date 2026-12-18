@@ -385,8 +385,8 @@ Never feed them directly to publishing or a reviewed export.
 
 ### Propose tools that passed on both platforms
 
-`.github/workflows/nix-propose.yml` turns the receipts into a review. Every
-six hours while the `NIX_PROPOSE_ENABLED` repository variable is `true`, or
+`.github/workflows/nix-propose.yml` turns the receipts into a review. Four
+times a day while the `NIX_PROPOSE_ENABLED` repository variable is `true`, or
 when dispatched, it reads every successful first-attempt verification run on
 main from the last day that started workers (or only the dispatched
 `native_run`). Each run is checked on its own, and the most recent current
@@ -394,19 +394,25 @@ pass wins for each tool and platform:
 
 ```sh
 python3 -B -m catalog.discovery.propose_new fetch "$RUN" "$evidence"  # empty RUN: every recent run
-python3 -B -m catalog.discovery.propose_new propose "$evidence" "$discovery" approved.json "$proposal"
+# fetch leaves $evidence absent when no run had worker evidence.
+test -d "$evidence" &&
+  python3 -B -m catalog.discovery.propose_new propose "$evidence" "$discovery" approved.json "$proposal"
 ```
 
 `fetch` checks each worker artifact against the API digest. `propose` counts a
 receipt only when it passed, is unexpired and binds the job its own plan and
 policy describe. It adds a tool only when it is new and passed on
 `x86_64-linux` and `aarch64-darwin` with the same version, attribute and
-source. `report.json` lists what was added and every skipped tool with its
-reason. `propose_new budget proposed.json` then runs the publisher's own
+source. `report.json` lists what was added, and each tool with at least one
+current pass that was not added, with the reason. Tools that failed on every
+platform are not listed; read the worker summaries and diagnostics for those. `propose_new budget proposed.json` then runs the publisher's own
 metadata capture over the whole proposed catalog, so a batch that would push
 the feed past the publisher's object or metadata limit never reaches review. The workflow stages the rows like a release update and opens one
-unsigned `codex/nix-catalog-new-*` PR through `catalog/propose.sh`. It waits
-while any catalog proposal is open. It shares the `nix-catalog-proposal`
+unsigned `codex/nix-catalog-new-*` PR through `catalog/propose.sh`. While
+any catalog proposal is open, a run exits successfully without proposing and
+does not resume when that proposal closes: the next scheduled run proposes
+again, or, with scheduled runs disabled, dispatch the workflow after the
+proposal closes. It shares the `nix-catalog-proposal`
 concurrency group with the `nix-index` discover job, so release updates and
 new tools never open proposals at the same time.
 
