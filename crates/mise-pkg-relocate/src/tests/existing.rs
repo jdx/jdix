@@ -21,6 +21,13 @@ pub(super) fn check_reuse(prefix: &Path, verified: std::io::Result<Report>, expe
     }
 }
 
+/// Check the sealed mode, then let the owner write.
+fn writable(path: &Path, sealed: u32) {
+    assert_eq!(path.symlink_metadata().unwrap().mode() & 0o7777, sealed);
+    let mode = if path.is_dir() { 0o755 } else { 0o644 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
 fn objects() -> [StoreObject; 2] {
     ['1', '2'].map(|id| StoreObject {
         store_path: format!("/nix/store/{}-synthetic", id.to_string().repeat(32)),
@@ -53,7 +60,9 @@ fn compares_rewritten_elf_links_and_file_objects_without_changing_them() {
     // A matching digest in an edited local report cannot vouch for a file.
     let mut changed = fs::read(&file).unwrap();
     *changed.last_mut().unwrap() = 8;
+    writable(&file, 0o444);
     fs::write(&file, &changed).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
     report.objects[1].tree_sha256 = tree::digest(&file, 0).unwrap();
     report.verify_at(prefix).unwrap();
     assert!(verify().is_err());
@@ -76,27 +85,39 @@ fn checks_exact_aliases_entries_modes_and_raw_link_targets() {
     let root = &report.objects[0].path;
     let file = root.join("file");
     let verify = || verify_relocated(source.path(), prefix, &objects);
+    // Relocation left the object read-only. Each edit below first restores
+    // the owner's write access, which verification also rejects.
+    writable(root, 0o555);
+    assert!(verify().is_err());
     for dir in [prefix, root] {
         let extra = dir.join("extra");
         fs::write(&extra, b"").unwrap();
         assert!(verify().is_err());
         fs::remove_file(extra).unwrap();
     }
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
-    assert!(verify().is_err());
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o555)).unwrap();
+    check_reuse(prefix, verify(), &report);
+    for mode in [0o644, 0o555, 0o400] {
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(verify().is_err());
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
     let outside = source.path().join("outside");
     fs::hard_link(&file, &outside).unwrap();
     assert!(verify().is_err());
     fs::remove_file(outside).unwrap();
     check_reuse(prefix, verify(), &report);
+    // Moving a directory to another parent rewrites its `..` entry.
+    writable(root, 0o555);
     let moved = source.path().join("moved");
     fs::rename(root, &moved).unwrap();
     symlink(&moved, root).unwrap();
     assert!(verify().is_err());
     fs::remove_file(root).unwrap();
     fs::rename(&moved, root).unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o555)).unwrap();
     check_reuse(prefix, verify(), &report);
+    writable(root, 0o555);
     let link = root.join("link");
     fs::remove_file(&link).unwrap();
     symlink("file/", &link).unwrap();
@@ -127,7 +148,12 @@ fn rejects_additional_file_metadata() {
         assert!(verify_relocated(source.path(), prefix, &objects).is_err());
         return;
     }
-    match setxattr(file, "user.test", b"extra", XattrFlags::CREATE) {
+    // A read-only file accepts no user attributes, even from its owner.
+    assert!(setxattr(file, "user.test", b"extra", XattrFlags::CREATE).is_err());
+    writable(file, 0o444);
+    let set = setxattr(file, "user.test", b"extra", XattrFlags::CREATE);
+    fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
+    match set {
         Ok(()) => (),
         Err(rustix::io::Errno::NOTSUP) => return,
         Err(e) => panic!("cannot set fixture attribute: {e}"),

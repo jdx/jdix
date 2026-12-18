@@ -52,7 +52,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 8;
+pub const TRANSFORM_VERSION: u32 = 10;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -126,6 +126,12 @@ impl Report {
 /// For staged installs, publish the whole output at the reserved prefix only
 /// on success. Discard the output on any error, as it may be partially written.
 ///
+/// On success every object tree is read-only: directories are 0555 and files
+/// 0444, or 0555 if executable. `output` itself stays 0700, so it can still be
+/// renamed into place. Programs therefore cannot write caches back into a
+/// verified tree. Remove trees and partial output with [remove_tree], which
+/// restores the owner's access to each directory on the way down.
+///
 /// Both directories must already exist, be empty, private (0700), user-owned
 /// and exclusively held by the caller. Use a short, stable absolute prefix
 /// such as `$HOME/.p`. No fallback to shared locations is attempted.
@@ -177,6 +183,14 @@ pub fn relocate(
     let paths = paths::Paths::new(prefix, closure)?;
     check_targets(output, prefix)?;
     walk_store(extracted, output, prefix, &paths, closure, None)
+}
+
+/// Remove a relocated tree, a prefix or partial output, including read-only
+/// directories. Never follows links, including a final link, and restores
+/// owner access only to `path` and the directories below it. A missing path
+/// is not an error. The caller holds exclusive access, as for relocation.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    tree::remove(path)
 }
 
 /// On Linux, verify an existing private prefix against an independently verified,
@@ -360,6 +374,7 @@ fn copy_all(
     mut state: tree::CopyState,
 ) -> io::Result<Report> {
     state.report.transform_version = TRANSFORM_VERSION;
+    let sealing = state.existing.is_none();
     for (source, input) in sources {
         let path = &paths.by_source[&source.store_path];
         let target = output.join(path.file_name().unwrap());
@@ -371,7 +386,13 @@ fn copy_all(
             tree_sha256,
         });
     }
-    state.finish()
+    let report = state.finish()?;
+    if sealing {
+        for object in &report.objects {
+            tree::seal(&output.join(object.path.file_name().unwrap()))?;
+        }
+    }
+    Ok(report)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

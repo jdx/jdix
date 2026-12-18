@@ -81,13 +81,15 @@ impl CopyState {
         executable: bool,
         sign: bool,
     ) -> io::Result<Copied> {
-        let mode = if executable { 0o755 } else { 0o644 };
         if let Some(existing) = self.existing {
             if sign {
                 return Err(unsupported("cannot reproduce a signed Mach-O image"));
             }
-            existing.file(output, mode, &data)?;
+            existing.file(output, sealed_mode(executable), &data)?;
         } else {
+            // Signing rewrites the file. [seal] removes write access once the
+            // entire relocation has been checked.
+            let mode = if executable { 0o755 } else { 0o644 };
             let mut file = File::create_new(output)?;
             file.write_all(&data)?;
             file.set_permissions(Permissions::from_mode(mode))?;
@@ -183,6 +185,79 @@ fn sign_images(children: &mut [Copied], state: &mut CopyState) -> io::Result<()>
         }
     }
     Ok(())
+}
+
+fn sealed_mode(executable: bool) -> u32 {
+    if executable { 0o555 } else { 0o444 }
+}
+
+/// Remove write access from a finished object tree: directories 0555, files
+/// 0444 or 0555. Programs such as CPython otherwise write caches back into
+/// it. Links are never followed. A directory is changed after its entries.
+pub(crate) fn seal(path: &Path) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    let mode = if meta.is_dir() {
+        for entry in path.read_dir()? {
+            seal(&entry?.path())?;
+        }
+        0o555
+    } else if meta.is_file() {
+        sealed_mode(meta.mode() & 0o111 != 0)
+    } else {
+        return Ok(());
+    };
+    fs::set_permissions(path, Permissions::from_mode(mode))
+}
+
+/// Remove a file, link or directory tree, restoring the owner's access to
+/// each directory first, as for sealed trees. Each directory is opened
+/// relative to its parent without following links, and a link is unlinked,
+/// never followed. A missing path is not an error.
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
+    use rustix::fs::CWD;
+    match remove_at(CWD, path.as_os_str()) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn remove_at<Fd: std::os::fd::AsFd>(parent: Fd, name: &OsStr) -> io::Result<()> {
+    use rustix::fs::{
+        AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, openat, statat, unlinkat,
+    };
+    use rustix::io::Errno;
+
+    let stat = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Ok(unlinkat(&parent, name, AtFlags::empty())?);
+    }
+    // An empty directory needs no access of its own, even with mode 0.
+    match unlinkat(&parent, name, AtFlags::REMOVEDIR) {
+        Err(Errno::NOTEMPTY | Errno::EXIST) => {}
+        result => return Ok(result?),
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = openat(&parent, name, flags, Mode::empty())?;
+    let opened = fstat(&fd)?;
+    if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+        return Err(invalid("directory replaced during removal"));
+    }
+    let mode = Mode::from_raw_mode(opened.st_mode);
+    if !mode.contains(Mode::RWXU) {
+        fchmod(&fd, mode | Mode::RWXU)?;
+    }
+    let mut names = Vec::new();
+    for entry in Dir::read_from(&fd)? {
+        let entry = entry?;
+        let entry = entry.file_name().to_bytes();
+        if entry != b"." && entry != b".." {
+            names.push(OsStr::from_bytes(entry).to_owned());
+        }
+    }
+    for entry in names {
+        remove_at(&fd, &entry)?;
+    }
+    Ok(unlinkat(&parent, name, AtFlags::REMOVEDIR)?)
 }
 
 pub fn copy(
