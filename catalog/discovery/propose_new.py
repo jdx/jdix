@@ -251,9 +251,11 @@ def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fet
     added, skipped = select(found, approved)
     inventories = {}
 
-    def origin_of(jobs):
-        pin = jobs[0]["resolution"]
-        return origins[(pin["tool"], pin["system"])]
+    def origins_of(jobs):
+        # Each platform's pass may come from a different checkpoint; any of
+        # them describes the same pin. Try the newest first.
+        return sorted({origins[(job["resolution"]["tool"], job["resolution"]["system"])] for job in jobs},
+                      reverse=True)
 
     def load(origin):
         if origin not in inventories:
@@ -265,17 +267,20 @@ def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fet
             inventories[origin] = inventory(checkout)
         return inventories[origin]
 
-    kept = []
+    kept, chosen = [], {}
     for jobs in added:
-        if load(origin_of(jobs)) is None:
-            skipped[jobs[0]["resolution"]["tool"]] = "discovery checkpoint expired"
+        tool = jobs[0]["resolution"]["tool"]
+        origin = next((origin for origin in origins_of(jobs) if load(origin) is not None), None)
+        if origin is None:
+            skipped[tool] = "discovery checkpoint expired"
         else:
+            chosen[tool] = origin
             kept.append(jobs)
     added = kept
 
     def describe(jobs):
         pin = jobs[0]["resolution"]
-        origin = origin_of(jobs)
+        origin = chosen[pin["tool"]]
         packages, source = inventories[origin]
         package = packages.get(pin["attr"], {})
         return dict(tool=pin["tool"], version=pin["version"], attr=pin["attr"], program=jobs[0]["program"],

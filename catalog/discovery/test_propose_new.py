@@ -173,6 +173,30 @@ class Propose(unittest.TestCase):
         proposed = json.loads((self.root / "out" / "proposed.json").read_text())
         self.assertEqual({row["tool"] for row in proposed}, {"new"})
 
+    def test_another_platforms_checkpoint_describes_a_tool(self):
+        # Linux passed from checkpoint 8, which expired; Apple from 6, which
+        # is retained. Either describes the same pin, so 6 is used.
+        self.verification(40, ("aarch64-darwin", [("new", "1.0", True)], 6))
+        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 8))
+        (self.root / "approved.json").write_text(json.dumps([]))
+        fetched = []
+
+        def fetch(origin, checkout):
+            fetched.append(origin)
+            if origin == 8:
+                return False
+            checkout.mkdir()
+            (checkout / "origin.json").write_text(json.dumps(dict(run=origin)))
+            return True
+
+        (self.root / "discovery").mkdir()
+        with patch.object(propose, "inventory", return_value=({}, {})):
+            report = propose.propose(self.root / "evidence", self.root / "discovery", self.root / "approved.json",
+                                     self.root / "out", NOW, fetch_discovery=fetch)
+        self.assertEqual(fetched, [8, 6])
+        self.assertEqual([(item["tool"], item["discovery_run"]) for item in report["added"]], [("new", 6)])
+        self.assertEqual(report["skipped"], {})
+
     def test_only_an_expired_or_missing_checkpoint_is_skipped(self):
         def listed(**item):
             return dict(artifacts=[dict(name="discovery-6", expired=False) | item])
