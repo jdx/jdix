@@ -104,6 +104,50 @@ impl LocalFlake {
         let (store, work) = directories;
         private_dir(store)?;
         private_dir(work)?;
+        let VendorRecipe {
+            source,
+            source_nar,
+            output,
+            pin,
+            environment,
+        } = self.vendor_recipe(closure, drv, &toolchain.executable)?;
+        check_sandbox()?;
+        let source = install_source(store, source, source_nar)?;
+        let proxy_path =
+            identity::nar("offline-go-proxy", Sha256::digest(proxy.nar()).into(), &[])?;
+        let proxy = install_source(store, &proxy_path, proxy.nar())?;
+        let (mut command, mount) = sandbox::go_vendor_command(
+            &toolchain.executable,
+            &toolchain.objects,
+            (&source.path, &proxy.path),
+            work,
+            &environment,
+            limits,
+        )?;
+        let deadline = Instant::now()
+            .checked_add(limits.wall_time)
+            .ok_or_else(|| BuildError::Invalid("invalid Go vendor wall time".into()))?;
+        let child = command.spawn().map_err(SandboxError::Launch)?;
+        drop(command);
+        let volume = wait(child, mount, deadline)?;
+        let vendor = Path::new(&format!("/proc/self/fd/{}", volume.as_raw_fd())).join("vendor");
+        if !fs::symlink_metadata(&vendor)?.is_dir() {
+            return Err(BuildError::Output(vendor));
+        }
+        let nar = nar_from_directory(&vendor, |_| true)?;
+        install_fixed_nar(store, output, pin, &nar)?;
+        Ok(GoVendorOutput {
+            store_path: output.to_owned(),
+            nar,
+        })
+    }
+
+    pub(in crate::closure) fn vendor_recipe<'a>(
+        &'a self,
+        closure: &'a FlakeClosure,
+        drv: &str,
+        executable: &'a Path,
+    ) -> Result<VendorRecipe<'a>, BuildError> {
         let node = closure
             .derivations
             .get(drv)
@@ -157,14 +201,13 @@ impl LocalFlake {
         let sources = self.plan_sources(closure)?;
         let source_nar = sources.get(source).ok_or_else(unsupported)?;
 
-        let root = toolchain
-            .executable
+        let root = executable
             .parent()
             .and_then(Path::parent)
             .ok_or_else(unsupported)?;
         let root_path = root.to_str().ok_or_else(unsupported)?;
         store_name(root_path)?;
-        if !toolchain.executable.ends_with("bin/go")
+        if !executable.ends_with("bin/go")
             || !env["nativeBuildInputs"].as_str().is_some_and(|inputs| {
                 inputs
                     .split_ascii_whitespace()
@@ -197,37 +240,22 @@ impl LocalFlake {
             ));
         }
 
-        check_sandbox()?;
-        let source = install_source(store, source, source_nar)?;
-        let proxy_path =
-            identity::nar("offline-go-proxy", Sha256::digest(proxy.nar()).into(), &[])?;
-        let proxy = install_source(store, &proxy_path, proxy.nar())?;
-        let environment = GoVendorEnv { root, arch, cgo };
-        let (mut command, mount) = sandbox::go_vendor_command(
-            &toolchain.executable,
-            &toolchain.objects,
-            (&source.path, &proxy.path),
-            work,
-            &environment,
-            limits,
-        )?;
-        let deadline = Instant::now()
-            .checked_add(limits.wall_time)
-            .ok_or_else(|| BuildError::Invalid("invalid Go vendor wall time".into()))?;
-        let child = command.spawn().map_err(SandboxError::Launch)?;
-        drop(command);
-        let volume = wait(child, mount, deadline)?;
-        let vendor = Path::new(&format!("/proc/self/fd/{}", volume.as_raw_fd())).join("vendor");
-        if !fs::symlink_metadata(&vendor)?.is_dir() {
-            return Err(BuildError::Output(vendor));
-        }
-        let nar = nar_from_directory(&vendor, |_| true)?;
-        install_fixed_nar(store, output, pin, &nar)?;
-        Ok(GoVendorOutput {
-            store_path: output.clone(),
-            nar,
+        Ok(VendorRecipe {
+            source,
+            source_nar,
+            output,
+            pin,
+            environment: GoVendorEnv { root, arch, cgo },
         })
     }
+}
+
+pub(in crate::closure) struct VendorRecipe<'a> {
+    pub(in crate::closure) source: &'a str,
+    pub(in crate::closure) source_nar: &'a [u8],
+    pub(in crate::closure) output: &'a str,
+    pin: mise_pkg_store::derivation::FixedHash,
+    environment: GoVendorEnv<'a>,
 }
 
 fn unsupported() -> BuildError {

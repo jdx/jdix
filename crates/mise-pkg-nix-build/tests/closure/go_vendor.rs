@@ -4,9 +4,16 @@ use mise_pkg_nix_build::{CachedProgram, GoVendorLimits, LocalFlake, PublicGoProx
 use mise_pkg_store::source::{nar_from_files, nar_hash};
 use std::{process::Command, time::Duration};
 
+#[path = "go_vendor/recorded.rs"]
+mod recorded;
+
 const MODULES: &[u8] = b"example.org/module\n";
 
 fn fixture() -> (LocalFlake, FlakeClosure, String, Vec<u8>) {
+    select("default", "")
+}
+
+fn select(attribute: &str, sums: &str) -> (LocalFlake, FlakeClosure, String, Vec<u8>) {
     let output = nar_from_files([("modules.txt", MODULES, false)]).unwrap();
     let system = format!("{}-linux", std::env::consts::ARCH);
     let arch = if std::env::consts::ARCH == "aarch64" {
@@ -15,36 +22,51 @@ fn fixture() -> (LocalFlake, FlakeClosure, String, Vec<u8>) {
         "amd64"
     };
     let flake = r#"{
-      outputs = { self }: {
-        packages.SYSTEM.default = let
+      outputs = { self }: let
           go = derivation { name = "go-fixture"; system = "SYSTEM"; builder = "/unused"; };
-        in derivation {
-          name = "example-go-modules";
-          system = "SYSTEM";
-          builder = "/unused";
-          src = ./.;
-          outputHash = "HASH";
-          outputHashMode = "recursive";
-          outputHashAlgo = "sha256";
-          nativeBuildInputs = [ go ];
-          modRoot = "./";
-          CGO_ENABLED = "0";
-          GOOS = "linux";
-          GOARCH = "__ARCH__";
-          buildPhase = "go mod vendor";
+          goModules = derivation {
+            name = "example-go-modules";
+            system = "SYSTEM";
+            builder = "/unused";
+            src = ./.;
+            outputHash = "HASH";
+            outputHashMode = "recursive";
+            outputHashAlgo = "sha256";
+            nativeBuildInputs = [ go ];
+            modRoot = "./";
+            CGO_ENABLED = "0";
+            GOOS = "linux";
+            GOARCH = "__ARCH__";
+            buildPhase = "go mod vendor";
+          };
+          boot = derivation { name = "boot"; system = "SYSTEM"; builder = "/unused"; };
+          shell = "${boot}/bin/sh";
+          stdenv = derivation { name = "stdenv"; system = "SYSTEM"; inherit shell; builder = shell; };
+        in {
+          packages.SYSTEM.default = goModules;
+          packages.SYSTEM.package = derivation {
+            name = "example"; system = "SYSTEM";
+            inherit goModules stdenv;
+            src = ./.;
+            builder = shell;
+            args = [ "-ec" ''
+              IFS= read -r module < "$goModules/modules.txt"
+              echo "$module" > "$out"
+            '' ];
+          };
         };
-      };
     }"#
     .replace("SYSTEM", &system)
     .replace("__ARCH__", arch)
     .replace("HASH", &nar_hash(&output));
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("flake.nix"), flake).unwrap();
+    fs::write(dir.path().join("go.sum"), sums).unwrap();
     let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
     let sources = root
         .fetch::<io::Empty>(|_| panic!("no flake inputs"))
         .unwrap();
-    let closure = root.closure(&sources, &system, "default").unwrap();
+    let closure = root.closure(&sources, &system, attribute).unwrap();
     let toolchain = closure
         .derivations
         .values()
