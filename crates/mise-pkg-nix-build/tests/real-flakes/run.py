@@ -491,6 +491,8 @@ def realize_project(data, results, binary, row, system, develop=False):
     project = data / "git" / pid
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
     out = results / pid
+    # A realize-only run can start from a fresh results directory.
+    out.mkdir(parents=True, exist_ok=True)
     result = {"id": pid, "project": row["project"], "kind": row["kind"], "name": row["name"]}
     # The build library needs exclusive use of its directories, which
     # another invocation for the same project would remove.
