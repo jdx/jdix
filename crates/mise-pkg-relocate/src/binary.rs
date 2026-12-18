@@ -70,22 +70,39 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     if !paths.rewrite(bytes)? {
         return Ok(false);
     }
-    if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
-        report.archives_changed += 1;
-    } else if python_bytecode(bytes) {
-        report.python_bytecode_changed += 1;
-    } else if bytes.starts_with(b"\x7fELF") {
-        report.elf_files_changed += 1;
-    } else if matches!(
-        magic(bytes),
-        Some(macho::MH_CIGAM_64 | macho::FAT_MAGIC | macho::FAT_MAGIC_64)
-    ) {
+    if is_macho(bytes) {
         check_macho(bytes)?;
         return Ok(true);
-    } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+    }
+    count_renamed(
+        bytes,
+        || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+        report,
+    );
+    Ok(false)
+}
+
+/// Count a file other than a Mach-O image that renaming the store directory
+/// changed, by its first bytes, or as text when `text` finds it all NUL-free
+/// UTF-8. Any other format is accepted uncounted.
+pub(crate) fn count_renamed(head: &[u8], text: impl FnOnce() -> bool, report: &mut Report) {
+    if head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n") {
+        report.archives_changed += 1;
+    } else if python_bytecode(head) {
+        report.python_bytecode_changed += 1;
+    } else if head.starts_with(b"\x7fELF") {
+        report.elf_files_changed += 1;
+    } else if text() {
         report.text_files_changed += 1;
     }
-    Ok(false)
+}
+
+/// The magic numbers of the Mach-O images that are signed after relocation.
+pub(crate) fn is_macho(bytes: &[u8]) -> bool {
+    matches!(
+        magic(bytes),
+        Some(macho::MH_CIGAM_64 | macho::FAT_MAGIC | macho::FAT_MAGIC_64)
+    )
 }
 
 // CPython 3.11 to 3.15 bytecode (PEP 552): the 16-bit magic number of a

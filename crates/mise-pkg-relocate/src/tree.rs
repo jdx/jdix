@@ -1,4 +1,8 @@
-use crate::{Report, binary, invalid, paths::Paths, unsupported};
+use crate::{
+    Report, binary, invalid,
+    paths::{self, Paths},
+    unsupported,
+};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
@@ -110,6 +114,45 @@ impl CopyState {
             }
         }
         Ok(Copied::file(executable, &data))
+    }
+
+    /// Rename the store directory in a file too large to read whole. Refuse
+    /// a Mach-O image, which would need the whole file to be signed again.
+    fn stream_store_file(
+        &mut self,
+        input: &Path,
+        output: &Path,
+        paths: &Paths,
+        executable: bool,
+    ) -> io::Result<Copied> {
+        let (mut reader, size) = open_file(input, u64::MAX)?;
+        let mut magic = [0; 4];
+        std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), &mut magic, 0)?;
+        if binary::is_macho(&magic) {
+            return Err(unsupported(format!(
+                "Mach-O image exceeds the {} MiB file limit",
+                INPUT_LIMIT >> 20
+            )));
+        }
+        let mut file = File::create_new(output)?;
+        let mut hash = file_digest(executable);
+        let renamed = rename_stream(&mut reader, &mut file, &mut hash, paths)?;
+        if renamed.len != size {
+            return Err(invalid("file size changed during relocation"));
+        }
+        if renamed.changed {
+            binary::count_renamed(&renamed.head, || renamed.text, &mut self.report);
+        }
+        file.set_permissions(Permissions::from_mode(if executable {
+            0o755
+        } else {
+            0o644
+        }))?;
+        #[cfg(target_os = "linux")]
+        self.writes.sync(file)?;
+        #[cfg(not(target_os = "linux"))]
+        self.sync_file(file)?;
+        Ok(Copied::Ready(hash.finalize().into()))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -253,6 +296,11 @@ fn copy_node(
         Ok(Copied::Ready(link_digest(&target)))
     } else if meta.is_file() {
         let executable = meta.mode() & 0o111 != 0;
+        if paths.renames_store() && state.existing.is_none() && meta.len() > INPUT_LIMIT {
+            return state
+                .stream_store_file(input, output, paths, executable)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())));
+        }
         // Scanning and validating the embedded binary tables needs the whole
         // file. Avoid unbounded allocations for unexpectedly large artifacts.
         let mut data = read_file(input, INPUT_LIMIT)?;
@@ -417,6 +465,86 @@ pub(super) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Renaming the store directory decides each reference within its first
+// SHORTEST_REFERENCE bytes and changes only the directory, so chunks that
+// overlap by one byte less see every reference whole.
+pub(crate) const CHUNK: usize = 1 << 20;
+// Long enough for every format [binary::count_renamed] recognizes.
+const HEAD: usize = 64;
+
+pub(crate) struct Renamed {
+    pub(crate) changed: bool,
+    /// Whether the file is NUL-free UTF-8.
+    pub(crate) text: bool,
+    pub(crate) head: Vec<u8>,
+    pub(crate) len: u64,
+}
+
+/// Rename the store directory in a stream of any length, hashing the output.
+pub(crate) fn rename_stream(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    hash: &mut Sha256,
+    paths: &Paths,
+) -> io::Result<Renamed> {
+    let keep = paths::SHORTEST_REFERENCE - 1;
+    let mut buffer = Vec::with_capacity(CHUNK + keep + 3);
+    let mut renamed = Renamed {
+        changed: false,
+        text: true,
+        head: Vec::new(),
+        len: 0,
+    };
+    loop {
+        let start = buffer.len();
+        buffer.resize(start + CHUNK, 0);
+        let read = fill(reader, &mut buffer[start..])?;
+        buffer.truncate(start + read);
+        renamed.len += read as u64;
+        let last = read < CHUNK;
+        renamed.changed |= paths.rewrite(&mut buffer)?;
+        if renamed.len == read as u64 {
+            renamed.head = buffer[..buffer.len().min(HEAD)].to_vec();
+        }
+        let mut emit = if last {
+            buffer.len()
+        } else {
+            buffer.len() - keep
+        };
+        if renamed.text {
+            if let Err(e) = std::str::from_utf8(&buffer[..emit]) {
+                // Hold back a character split by the chunk boundary.
+                if e.error_len().is_none() && !last {
+                    emit = e.valid_up_to();
+                } else {
+                    renamed.text = false;
+                }
+            }
+            renamed.text &= !buffer[..emit].contains(&0);
+        }
+        hash.update(&buffer[..emit]);
+        writer.write_all(&buffer[..emit])?;
+        buffer.drain(..emit);
+        if last {
+            return Ok(renamed);
+        }
+    }
+}
+
+// Read until `buffer` is full or the stream ends.
+fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
 struct HashWriter<'a>(&'a mut Sha256);
 
 impl io::Write for HashWriter<'_> {
@@ -539,6 +667,11 @@ fn copy_directory(
 
 /// Recompute the receipt digest without following links or transforming files.
 pub fn digest(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
+    digest_within(path, depth, FINAL_LIMIT)
+}
+
+/// [digest] with a different limit for each file.
+pub(crate) fn digest_within(path: &Path, depth: usize, limit: u64) -> io::Result<[u8; 32]> {
     if depth > 256 {
         return Err(unsupported("tree is too deep"));
     }
@@ -546,13 +679,13 @@ pub fn digest(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
     if meta.is_dir() {
         let mut hash = DirectoryDigest::new();
         for name in directory_names(path, None)? {
-            hash.add(&name, digest(&path.join(&name), depth + 1)?);
+            hash.add(&name, digest_within(&path.join(&name), depth + 1, limit)?);
         }
         Ok(hash.finish())
     } else if meta.is_symlink() {
         Ok(link_digest(&fs::read_link(path)?))
     } else if meta.is_file() {
-        let (mut file, size) = open_file(path, FINAL_LIMIT)?;
+        let (mut file, size) = open_file(path, limit)?;
         let mut hash = file_digest(meta.mode() & 0o111 != 0);
         if io::copy(&mut file, &mut HashWriter(&mut hash))? != size {
             return Err(invalid("file size changed during verification"));

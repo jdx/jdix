@@ -290,7 +290,8 @@ pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::R
     let report = copy_all(&sources, &paths, &physical, state)?;
     for object in &report.objects {
         let path = physical.join(object.path.file_name().unwrap());
-        if tree::digest(&path, 0)? != object.tree_sha256 {
+        // Renaming streams files of any size.
+        if tree::digest_within(&path, 0, u64::MAX)? != object.tree_sha256 {
             return Err(invalid(format!(
                 "relocation mismatch for {}",
                 object.source.store_path

@@ -385,3 +385,133 @@ fn store_relocation_keeps_linked_python_caches() {
         Path::new(&format!("{local}/lib/py/__pycache__"))
     );
 }
+
+/// Hand out a few bytes at a time, as a pipe or a network file might.
+struct Trickle<'a>(&'a [u8]);
+
+impl std::io::Read for Trickle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = buf.len().min(self.0.len()).min(4099);
+        buf[..len].copy_from_slice(&self.0[..len]);
+        self.0 = &self.0[len..];
+        Ok(len)
+    }
+}
+
+fn rename_stream(data: &[u8], paths: &crate::paths::Paths) -> (Vec<u8>, crate::tree::Renamed) {
+    use sha2::Digest;
+    let mut out = Vec::new();
+    let mut hash = sha2::Sha256::new();
+    let renamed =
+        crate::tree::rename_stream(&mut Trickle(data), &mut out, &mut hash, paths).unwrap();
+    assert_eq!(
+        <[u8; 32]>::from(hash.finalize()),
+        <[u8; 32]>::from(sha2::Sha256::digest(&out))
+    );
+    assert_eq!(renamed.len, data.len() as u64);
+    (out, renamed)
+}
+
+#[test]
+fn store_renaming_streams_references_across_chunk_boundaries() {
+    use crate::tree::CHUNK;
+    let paths = crate::paths::Paths::store(Path::new("/tmp/abcde"), &[object(LIB)]).unwrap();
+    // The shortest reference the renaming recognizes: a hash part, a dash
+    // and one name byte. Name bytes follow it here, so it runs on.
+    let reference = &LIB[..LIB.len() - "lib-1.0".len() + 1];
+    assert_eq!(reference.len(), crate::paths::SHORTEST_REFERENCE);
+    let len = 3 * CHUNK;
+    let keep = reference.len() - 1;
+    for offset in [
+        0,
+        CHUNK - keep - 1,
+        CHUNK - keep,
+        CHUNK - 30,
+        CHUNK - 11,
+        CHUNK - 1,
+        CHUNK,
+        2 * CHUNK - keep - 4,
+        len - reference.len(),
+    ] {
+        let mut data = vec![b'x'; len];
+        data[offset..offset + reference.len()].copy_from_slice(reference.as_bytes());
+        let mut expected = data.clone();
+        expected[offset..offset + 10].copy_from_slice(b"/tmp/abcde");
+        let (out, renamed) = rename_stream(&data, &paths);
+        assert!(renamed.changed && renamed.text, "{offset}");
+        assert!(out == expected, "{offset}");
+    }
+    // Shorter mentions never match, even where a chunk ends.
+    let mut data = vec![b'x'; 2 * CHUNK];
+    for offset in [CHUNK - keep - 1, CHUNK + 100] {
+        data[offset..offset + keep].copy_from_slice(&reference.as_bytes()[..keep]);
+        data[offset + keep] = b'/';
+    }
+    let (out, renamed) = rename_stream(&data, &paths);
+    assert!(!renamed.changed && out == data);
+}
+
+#[test]
+fn store_renaming_streams_utf8_split_by_a_chunk() {
+    use crate::tree::CHUNK;
+    let paths = crate::paths::Paths::store(Path::new("/tmp/abcde"), &[object(LIB)]).unwrap();
+    let keep = crate::paths::SHORTEST_REFERENCE - 1;
+    // A four-byte character across the first chunk's emitted bytes.
+    for split in 1..4 {
+        let mut data = vec![b'a'; 2 * CHUNK];
+        let at = CHUNK - keep - split;
+        data[at..at + 4].copy_from_slice("𝄞".as_bytes());
+        let (out, renamed) = rename_stream(&data, &paths);
+        assert!(renamed.text && out == data, "{split}");
+    }
+    for bad in [&b"\0"[..], b"\xff", b"\xf0\x9d"] {
+        let mut data = vec![b'a'; 2 * CHUNK];
+        let at = 2 * CHUNK - bad.len();
+        data[at..].copy_from_slice(bad);
+        assert!(!rename_stream(&data, &paths).1.text, "{bad:?}");
+    }
+}
+
+/// GHC's static libraries exceed the limit for reading a file whole.
+/// Renaming the store directory streams them, but not a Mach-O image,
+/// which needs the whole file if it has to be signed again.
+#[test]
+fn store_relocation_streams_files_above_the_input_limit() {
+    let size = crate::tree::INPUT_LIMIT + 1;
+    let tail = format!("{LIB}/lib");
+    let write = |path: &Path, head: &[u8]| {
+        let mut file = fs::File::create(path).unwrap();
+        std::io::Write::write_all(&mut file, head).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, tail.as_bytes(), size - tail.len() as u64)
+            .unwrap();
+        file.set_len(size).unwrap();
+    };
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let archive = trees[1].1.join("lib/libbig.a");
+    write(&archive, format!("!<arch>\n{TOOL}/bin\0").as_bytes());
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    assert_eq!(report.archives_changed, 1);
+    let copy = dir.join(&LIB["/nix/store/".len()..]).join("lib/libbig.a");
+    let mut file = fs::File::open(&copy).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), size);
+    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+    let mut head = vec![0; 8 + TOOL.len()];
+    std::io::Read::read_exact(&mut file, &mut head).unwrap();
+    assert_eq!(head, format!("!<arch>\n{}", local(TOOL)).as_bytes());
+    let mut end = vec![0; tail.len()];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut end, size - tail.len() as u64).unwrap();
+    assert_eq!(end, local(&tail).as_bytes());
+    drop((file, store));
+
+    fs::remove_file(&archive).unwrap();
+    write(&archive, &[0xcf, 0xfa, 0xed, 0xfe]);
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(
+        error.to_string().contains("libbig.a: Mach-O image exceeds"),
+        "{error}"
+    );
+}

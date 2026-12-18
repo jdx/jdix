@@ -12,6 +12,10 @@ use std::path::{Component, Path, PathBuf};
 const STORE: &str = "/nix/store/";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
+/// [next_reference] decides a reference within its first bytes: the store
+/// directory, a 32-character hash part, a dash and one name byte.
+pub(super) const SHORTEST_REFERENCE: usize = STORE.len() + 34;
+
 // Keep existing hash aliases stable across the introduction of compact names.
 const HASH_ALIAS_VERSION: u32 = 1;
 const MIN_HASH_LEN: usize = 26;
