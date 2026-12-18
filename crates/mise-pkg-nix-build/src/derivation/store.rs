@@ -775,14 +775,21 @@ fn make_writable(path: &Path) -> io::Result<()> {
     let Some(root) = writable_dir(rfs::CWD, path)? else {
         return Ok(());
     };
-    let mut pending = vec![root];
-    while let Some(dir) = pending.pop() {
-        for entry in Dir::read_from(&dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name != c"." && name != c".." {
-                pending.extend(writable_dir(&dir, name)?);
-            }
+    // Depth first, holding one descriptor for each directory on the current
+    // path, however wide the tree is, as `fs::remove_dir_all` does.
+    let mut open = vec![Dir::new(root)?];
+    while let Some(dir) = open.last_mut() {
+        let Some(entry) = dir.read() else {
+            open.pop();
+            continue;
+        };
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        if let Some(child) = writable_dir(dir.fd()?, name)? {
+            open.push(Dir::new(child)?);
         }
     }
     Ok(())
@@ -881,6 +888,24 @@ mod tests {
         for dir in dirs.iter().rev() {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
         }
+        remove_tree(&top).unwrap();
+        assert!(!top.exists());
+    }
+
+    #[test]
+    fn scratch_cleanup_removes_wide_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        // More directories than a process may usually hold open at once.
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("build");
+        fs::create_dir(&top).unwrap();
+        for i in 0..3000 {
+            let dir = top.join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("f"), "").unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        fs::set_permissions(&top, fs::Permissions::from_mode(0o555)).unwrap();
         remove_tree(&top).unwrap();
         assert!(!top.exists());
     }
