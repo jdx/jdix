@@ -321,10 +321,13 @@ fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
     Ok(true)
 }
 
+/// The documented input names: dots only singly and inside the name.
 fn input_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && !name.ends_with('.')
+        && !name.contains("..")
 }
 
 fn archive_locator(locator: &str) -> bool {

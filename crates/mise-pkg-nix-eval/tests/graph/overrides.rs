@@ -104,6 +104,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         r#"inputs.dep.inputs.nixpkgs.follows = "a//b";"#,
         r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs/";"#,
         r#"inputs.dep.inputs."1x".follows = "nixpkgs";"#,
+        r#"inputs.dep.inputs."bad..name".follows = "nixpkgs";"#,
+        r#"inputs.dep.inputs."trailing.".follows = "nixpkgs";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "ok.";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "a..b/c";"#,
         r#"inputs.dep.inputs.nixpkgs.follows = (throw "computed");"#,
         r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs"; inputs.dep.flake = 0;"#,
     ] {
