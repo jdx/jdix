@@ -61,12 +61,15 @@ pub enum ClosureProfile {
     /// The default limits documented on [crate::verified::flake_closure].
     #[default]
     Standard,
-    /// For large nixpkgs workloads, allow 4,096 files, 4,096 lookup paths,
+    /// For large nixpkgs workloads, allow 4,096 files, 4,608 lookup paths,
     /// 24 MiB of ordinary source, 2,621,440 tokens, depth 640, 3.5 MiB per
     /// ordinary JSON document and 1,536 times the basic work budget (capped
     /// at `usize::MAX`). The scoped worker still has a 64 MiB stack. Large
     /// evaluations can use over 2 GiB of memory. Bound concurrent evaluations
-    /// independently. Source permissions are unchanged.
+    /// independently. A directory import caches the directory and its
+    /// default.nix file as separate paths. The Proxmox system at 42f17a57
+    /// used 4,298 paths and about 1.8 GiB of peak RSS on x86_64 Linux.
+    /// Source permissions are unchanged.
     Nixpkgs,
 }
 
@@ -84,7 +87,9 @@ impl ClosureProfile {
                 // JSON array, outside the separate catalog table format.
                 json_bytes: 7 << 19,
                 files: 4096,
-                paths: 4096,
+                // Proxmox opens 3,835 distinct files and 463 directories.
+                // Keep both probes bounded without increasing file capacity.
+                paths: 4608,
                 bytes: 24 << 20,
                 tokens: 5 << 19,
                 work: eval::WORK_BUDGET.saturating_mul(1536),

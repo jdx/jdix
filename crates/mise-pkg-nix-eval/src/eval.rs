@@ -34,6 +34,7 @@ mod toml;
 mod values;
 mod variables;
 mod versions;
+mod xml;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
 use crate::parse::validate;
@@ -352,6 +353,7 @@ impl<'a> Eval<'a> {
                 Thunk::Done(Head::Primitive(Primitive::AddErrorContext)),
             ),
             ("__toJSON", Thunk::Done(Head::Primitive(Primitive::ToJson))),
+            ("__toXML", Thunk::Done(Head::Primitive(Primitive::ToXml))),
             ("__add", numeric(Arithmetic::Add)),
             ("__sub", numeric(Arithmetic::Subtract)),
             ("__mul", numeric(Arithmetic::Multiply)),
