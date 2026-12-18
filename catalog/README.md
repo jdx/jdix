@@ -100,7 +100,7 @@ Only the `nix-index` environment on the `main` branch holds the base64
 Ed25519 seed and the R2 credentials for `mise-nix-index`. The Rust signer
 reads a 32-byte seed from stdin. The publisher checks the result against
 [the pinned public key](signing-key.hex). The SHA-256 of the decoded key
-selects the [channel](https://nix.jdx.dev/v1/c03203fe018f50acc8ad27ee840707732bebb7a48acd6b248e6832aa6d63d6e6/stable.json).
+selects the [channel](https://nix.jdx.dev/v1/a55dc89a3f9014a8c32357f7850cee8485690f535fe73db71e2ca09ad20b8d48/stable.json).
 Never obtain the trust key from a channel pointer.
 
 Each snapshot lasts seven days. The publisher reserves a sequence on the
