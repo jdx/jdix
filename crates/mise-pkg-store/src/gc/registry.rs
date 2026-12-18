@@ -562,7 +562,10 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
         RootKind::Pin => "pin",
         RootKind::Lease => "lease",
     };
-    let record = format!("{tag}\n{path}\n{hash}\n{:x}\n", digest.finalize());
+    let record = format!(
+        "{tag}\n{path}\n{hash}\n{}\n",
+        crate::identity::hex(&digest.finalize())
+    );
     let name = if kind == RootKind::Lease {
         lease_name(&record)
     } else {
@@ -578,7 +581,10 @@ fn identity(object: &Object) -> io::Result<[u8; 32]> {
 }
 
 fn lease_name(record: &str) -> String {
-    format!("lease-{:x}", Sha256::digest(record.as_bytes()))
+    format!(
+        "lease-{}",
+        crate::identity::hex(&Sha256::digest(record.as_bytes()))
+    )
 }
 
 fn read_record(path: &Path) -> io::Result<(File, String)> {
