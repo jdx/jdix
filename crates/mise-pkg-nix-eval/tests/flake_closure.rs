@@ -11,6 +11,7 @@ use mise_pkg_nix_eval::verified::{
 };
 use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[path = "flake_closure/copies.rs"]
@@ -323,6 +324,70 @@ fn closure_exports_only_referenced_filtered_nars() {
     assert_eq!(result.generated_sources, [(path, expected.nar)].into());
 }
 
+// Filtered copies are hashed during evaluation and rebuilt from the
+// recorded decisions only for the returned closure. Pruned directories,
+// kept subtrees and a regular root must come out byte for byte.
+#[test]
+fn rebuilt_filtered_nars_repeat_every_decision() {
+    let flake = r#"{
+      outputs = { self }: let
+        name = builtins.baseNameOf;
+        tree = builtins.path {
+          path = self.outPath;
+          name = "tree";
+          filter = p: t: name p != "drop" && name p != "pruned" && name p != "flake.nix";
+        };
+        file = builtins.path {
+          path = self.outPath + "/lib/keep";
+          name = "file";
+          filter = p: t: false;
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ tree file ];
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("drop", "zero"),
+        ("lib/keep", "one"),
+        ("lib/drop", "two"),
+        ("lib/pruned/keep", "three"),
+        ("lib/deeper/keep", "four"),
+    ]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let tree = archive(&[("lib/keep", "one"), ("lib/deeper/keep", "four")]);
+    // A regular root keeps its contents without consulting the filter.
+    let mut file = Vec::new();
+    for token in [
+        "nix-archive-1",
+        "(",
+        "type",
+        "regular",
+        "contents",
+        "one",
+        ")",
+    ] {
+        file.extend((token.len() as u64).to_le_bytes());
+        file.extend(token.as_bytes());
+        file.resize(file.len().next_multiple_of(8), 0);
+    }
+    let file_path =
+        mise_pkg_store::identity::nar("file", Sha256::digest(&file).into(), &[]).unwrap();
+    let tree_path = LargeSource::verify(&tree.nar, &tree.hash)
+        .unwrap()
+        .named_path_metered("", "tree", |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        result.generated_sources,
+        [(tree_path, tree.nar), (file_path, file)].into()
+    );
+}
+
 // A plain copy of a filtered copy, or of a file inside it, still exports
 // its own archive.
 #[test]
@@ -365,6 +430,35 @@ fn plain_copies_of_filtered_copies_are_exported() {
         result.generated_sources,
         [(renamed, tree.nar), (file_path, file)].into()
     );
+}
+
+// Renamed copies of a filtered view reuse its cached digest, but the closure
+// rebuilds each one, so each new name is charged for its archive.
+#[test]
+fn renamed_copies_of_filtered_views_are_charged_for_their_archives() {
+    let flake = r#"{ outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p == "big";
+        };
+        copies = builtins.genList
+          (i: builtins.path { path = view; name = "c${toString i}"; }) COUNT;
+      in { packages.x86_64-linux.default = builtins.deepSeq copies (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/never";
+      }); }; }"#;
+    let big = "x".repeat(32 << 20);
+    let evaluate = |count: usize| {
+        let flake = flake.replace("COUNT", &count.to_string());
+        profiled(
+            &archive(&[("flake.nix", &flake), ("big", &big)]),
+            ClosureProfile::Standard,
+        )
+    };
+    evaluate(4).unwrap();
+    assert_eq!(evaluate(160).unwrap_err().root(), &Error::Limit);
 }
 
 // A filter that keeps a whole directory under its basename has the same
@@ -475,6 +569,70 @@ fn files_interpolated_in_filtered_views_of_inputs_are_exported() {
         file
     );
     assert_eq!(result.generated_sources.get(&file), Some(&nar));
+}
+
+// A plain copy of a file in a filtered view needs only its identity during
+// evaluation. Its archive is built and charged only if the closure exports
+// it, so many unexported copies of a large file stay within the allowance.
+#[test]
+fn file_copies_from_filtered_views_are_charged_only_when_exported() {
+    let flake = r#"{ outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p == "big";
+        };
+        copies = builtins.genList
+          (i: builtins.path { path = "${view}/big"; name = "c${toString i}"; }) 48;
+      in { packages.x86_64-linux.default = builtins.deepSeq copies (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/never";
+        src = builtins.head copies;
+      }); }; }"#;
+    let big = "x".repeat(32 << 20);
+    let result = profiled(
+        &archive(&[("flake.nix", flake), ("big", &big)]),
+        ClosureProfile::Standard,
+    )
+    .unwrap();
+    assert_eq!(result.generated_sources.len(), 1);
+    let nar = result.generated_sources.values().next().unwrap();
+    assert!(nar.len() > big.len());
+}
+
+// Every reachable name of one filtered copy exports the same archive, which
+// the closure rebuilds once.
+#[test]
+fn names_of_one_filtered_copy_share_its_archive() {
+    let flake = r#"{
+      outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p == "keep";
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ view (builtins.path { path = view; name = "a"; }) (builtins.path { path = view; name = "b"; }) ];
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[("flake.nix", flake), ("keep", "one"), ("drop", "two")]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let kept = archive(&[("keep", "one")]);
+    let kept = LargeSource::verify(&kept.nar, &kept.hash).unwrap();
+    let expected: BTreeMap<_, _> = ["view", "a", "b"]
+        .into_iter()
+        .map(|name| {
+            let (path, nar) = kept.filtered_path("", name, |_, _, _| Ok(true)).unwrap();
+            (path, nar)
+        })
+        .collect();
+    assert_eq!(result.generated_sources, expected);
 }
 
 // A subdirectory grant and a root grant can name one store path: a copy of

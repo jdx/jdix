@@ -30,6 +30,10 @@ pub(in crate::eval) struct Identities {
     pub(in crate::eval) persistent_copies: BTreeSet<String>,
     #[cfg(feature = "verified-sources")]
     pub(in crate::eval) copied_subpaths: BTreeMap<String, (crate::bundle::TreeId, String)>,
+    /// Filtered copies by store path, with their names. Their NARs are
+    /// rebuilt from the recorded decisions only when the closure needs them.
+    #[cfg(feature = "verified-sources")]
+    pub(in crate::eval) filtered_copies: BTreeMap<String, (Rc<crate::eval::FilteredCopy>, String)>,
 }
 
 impl Identities {

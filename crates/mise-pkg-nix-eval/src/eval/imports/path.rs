@@ -4,7 +4,6 @@ use crate::eval::StringBuffer;
 use crate::eval::context::{ArchiveCopy, FilteredCopy};
 use crate::{Error, Result};
 use mise_pkg_store::source::Entry;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::rc::Rc;
@@ -150,8 +149,10 @@ impl<'a> Eval<'a> {
                 self.charge(2 * contents.len())?;
             }
             let mut kept = BTreeSet::new();
-            let (copied, nar) = source
-                .filtered_path(&resolved, name, |child, entry, leaf_bytes| {
+            // Hash the copy without keeping its NAR. The decisions recorded
+            // here rebuild it only if the final closure references it.
+            let (copied, digest, nar_size) = source
+                .filtered_digest(&resolved, name, |child, entry, leaf_bytes| {
                     let keep = self
                         .keep_path(&filter, root, child, entry, leaf_bytes, depth)
                         .map_err(io::Error::other)?;
@@ -165,19 +166,23 @@ impl<'a> Eval<'a> {
                 .map_err(source_error)?;
             if directory {
                 // Reading the copy needs its identity, not its bytes.
-                self.charge(nar.len())?;
-                filtered = Some(Rc::new(FilteredCopy {
-                    tree,
-                    path: resolved,
-                    digest: Sha256::digest(&nar).into(),
-                    nar_size: nar.len(),
-                    kept,
-                }));
+                self.charge(nar_size)?;
             }
+            let copy = Rc::new(FilteredCopy {
+                tree,
+                path: resolved,
+                digest,
+                nar_size,
+                kept,
+            });
             if self.identities.records.is_some() {
                 self.identities
-                    .generated_sources
-                    .insert(copied.clone(), nar);
+                    .filtered_copies
+                    .entry(copied.clone())
+                    .or_insert_with(|| (copy.clone(), name.to_owned()));
+            }
+            if directory {
+                filtered = Some(copy);
             }
             copied
         } else {
@@ -189,9 +194,10 @@ impl<'a> Eval<'a> {
                 .as_ref()
                 .and_then(|i| i.bundle.filtered_copy(tree));
             if let Some(view) = view {
-                // A plain copy of a filtered copy has the same contents.
-                // Only its root and its regular files can be copied; its
-                // subdirectories keep no archive bytes.
+                // A plain copy of a filtered copy has the same contents, so
+                // the same decisions rebuild it. Only its root and its
+                // regular files can be copied; its subdirectories keep no
+                // archive bytes.
                 let (resolved, _) = source
                     .resolve_metered(&path, true, |bytes| {
                         self.charge(bytes + 32)
@@ -199,21 +205,13 @@ impl<'a> Eval<'a> {
                     })
                     .map_err(source_error)?;
                 if resolved.is_empty() {
-                    // The view's root has no node bytes. Export the
-                    // filtered copy's archive under the new name too.
-                    if self.identities.records.is_some()
-                        && let Some(nar) = self.identities.generated_sources.get(root)
-                    {
-                        let nar = nar.clone();
-                        self.charge(nar.len())?;
-                        self.identities
-                            .generated_sources
-                            .entry(copied.clone())
-                            .or_insert(nar);
+                    if self.identities.records.is_some() {
+                        self.record_filtered_copy(&copied, &view, name)?;
                     }
                     filtered = Some(view);
                 } else if self.identities.records.is_some() {
-                    // A regular file keeps its own node in the view.
+                    // A regular file keeps its own bytes in the view. The
+                    // closure serializes it, metered, only if it is exported.
                     self.charge(128 + resolved.len())?;
                     self.identities
                         .copied_subpaths
@@ -273,5 +271,26 @@ impl<'a> Eval<'a> {
             self.charge(2 * leaf_bytes)?;
         }
         Ok(keep)
+    }
+}
+
+impl Eval<'_> {
+    /// Record a renamed copy of a filtered view for the closure to rebuild.
+    /// Its digest is cached, so charge the archive the closure will build
+    /// now, once for each new store path.
+    pub(in crate::eval) fn record_filtered_copy(
+        &mut self,
+        copied: &str,
+        view: &Rc<FilteredCopy>,
+        name: &str,
+    ) -> Result<()> {
+        if self.identities.filtered_copies.contains_key(copied) {
+            return Ok(());
+        }
+        self.charge(view.nar_size + copied.len())?;
+        self.identities
+            .filtered_copies
+            .insert(copied.to_owned(), (view.clone(), name.to_owned()));
+        Ok(())
     }
 }

@@ -351,6 +351,39 @@ impl<'a> Eval<'a> {
         }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));
+        // Names of one filtered copy share its archive bytes. Rebuild it
+        // once, since each rebuild visits every entry the filter rejected.
+        let mut rebuilt = std::collections::HashMap::new();
+        for (path, (copy, name)) in std::mem::take(&mut self.identities.filtered_copies) {
+            if !sources.contains(&path) || generated_sources.contains_key(&path) {
+                continue;
+            }
+            if let Some(first) = rebuilt.get(&Rc::as_ptr(&copy)) {
+                // The first rebuild matched its path, so its bytes have
+                // this copy's digest. Only the name differs.
+                let named = mise_pkg_store::identity::nar(&name, copy.digest, &[])
+                    .map_err(|_| Error::InvalidSourcePath)?;
+                if named != path {
+                    return Err(Error::InvalidSourcePath);
+                }
+                let nar = generated_sources[first].clone();
+                generated_sources.insert(path, nar);
+                continue;
+            }
+            // Repeat the filter's decisions. Only a directory's descendants
+            // are ever offered, and a regular root needs none.
+            let (archive, _) = self.archive(copy.tree)?;
+            let (copied, nar) = archive
+                .filtered_path(&copy.path, &name, |child, _, _| {
+                    Ok(copy.kept.contains(child))
+                })
+                .map_err(|_| Error::InvalidSourcePath)?;
+            if copied != path || nar.len() != copy.nar_size {
+                return Err(Error::InvalidSourcePath);
+            }
+            rebuilt.insert(Rc::as_ptr(&copy), path.clone());
+            generated_sources.insert(path, nar);
+        }
         for (path, (tree, relative)) in std::mem::take(&mut self.identities.copied_subpaths) {
             if !sources.contains(&path) || generated_sources.contains_key(&path) {
                 continue;

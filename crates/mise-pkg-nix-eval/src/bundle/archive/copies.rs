@@ -215,8 +215,8 @@ fn filtered_views_and_ordinary_copies_keep_separate_mounts() {
     let (bundle, _) = Bundle::from_archives("1", &[&source], &Limits::verified_closure()).unwrap();
     // A filter that keeps everything gives the ordinary copy's store path.
     let mut kept = std::collections::BTreeSet::new();
-    let (copied, nar) = source
-        .filtered_path("sub", "sub", |child, _, _| {
+    let (copied, digest, nar_size) = source
+        .filtered_digest("sub", "sub", |child, _, _| {
             kept.insert(Box::from(child));
             Ok(true)
         })
@@ -225,8 +225,8 @@ fn filtered_views_and_ordinary_copies_keep_separate_mounts() {
     let copy = Rc::new(FilteredCopy {
         tree: TreeId(0),
         path: "sub".into(),
-        digest: <sha2::Sha256 as sha2::Digest>::digest(&nar).into(),
-        nar_size: nar.len(),
+        digest,
+        nar_size,
         kept,
     });
     bundle
