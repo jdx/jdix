@@ -18,6 +18,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -141,7 +142,36 @@ def read_time(report):
 
 
 def sbpl_string(path):
-    return json.dumps(str(path))
+    """A Seatbelt (SBPL) string literal: only `\\` and `"` are escaped, and
+    other characters, including non-ASCII ones, stand for themselves."""
+    text = str(path)
+    if any(ord(c) < 0x20 or c == "\x7f" for c in text):
+        raise ValueError(f"control character in sandbox path {text!r}")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def run_limited(cmd, limit, grace, **kwargs):
+    """Run `cmd` in a new process group and return its exit status, or 124 as
+    timeout(1) does after `limit` seconds. Then the whole group gets SIGTERM,
+    and SIGKILL `grace` seconds later, so the programs it started stop too.
+    Pass files, not pipes, for output: a descendant that left the group could
+    otherwise hold a pipe open."""
+    proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+    try:
+        return proc.wait(limit)
+    except subprocess.TimeoutExpired:
+        pass
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, None)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.wait(wait)
+        except subprocess.TimeoutExpired:
+            pass
+    proc.wait()
+    return 124
 
 
 def darwin_eval_profile(out):
@@ -325,7 +355,7 @@ def native_command(data, binary, pid, kind, name, out, system, online=False):
     project = data / "git" / pid
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
     if DARWIN:
-        return ["sandbox-exec", "-p", darwin_eval_profile(out.parent)], [
+        return ["/usr/bin/sandbox-exec", "-p", darwin_eval_profile(out.parent)], [
             str(binary), "eval", str(data / "nars"), system, kind, name, str(out),
             str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified,
         ]
@@ -352,9 +382,8 @@ def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, onlin
         if DARWIN:
             with tempfile.TemporaryDirectory() as report:
                 time_file = Path(report, "time")
-                rc = subprocess.run(["timeout", "-k", "5", str(TIMEOUT), *time_command(time_file), *sandbox,
-                                     *inner], stdout=so, stderr=se, stdin=subprocess.DEVNULL,
-                                    env={"PATH": "/usr/bin:/bin"}).returncode
+                rc = run_limited([*time_command(time_file), *sandbox, *inner], TIMEOUT, 5, stdout=so,
+                                 stderr=se, stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
                 secs, rss = read_time(time_file)
         else:
             rc, secs, rss = measured(sandbox, inner, so, se, mounts=[])
@@ -535,7 +564,7 @@ def realize_project(data, results, binary, row, system, develop=False):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return dict(result, online={"status": "error", "error": "another invocation is realizing it"})
+            return dict(result, busy=True, online={"status": "error", "error": "another invocation is realizing it"})
         return realize_locked(data, binary, row, project, rev, last_modified, out, result, system, develop)
 
 
@@ -571,9 +600,8 @@ def realize_locked(data, binary, row, project, rev, last_modified, out, result, 
             try:
                 # Rust's temporary directory falls back to /tmp, which is
                 # short enough for relocated prefixes on macOS too.
-                rc = subprocess.run(["timeout", "-k", "10", str(REALIZE_TIMEOUT), *time_command(time_file), *cmd],
-                                    stdout=so, stderr=se,
-                                    env={"PATH": "/usr/bin:/bin", "HOME": str(work)}).returncode
+                rc = run_limited([*time_command(time_file), *cmd], REALIZE_TIMEOUT, 10, stdout=so, stderr=se,
+                                 env={"PATH": "/usr/bin:/bin", "HOME": str(work)})
             except OSError as error:
                 rc = str(error)
             _, peak = read_time(time_file)
@@ -640,17 +668,19 @@ def smoke(offline, row):
         return {"status": "no-program"}
     prefix = package.parent
     if DARWIN:
-        with tempfile.TemporaryDirectory(dir="/tmp") as home:
+        with tempfile.TemporaryDirectory(dir="/tmp") as home, tempfile.TemporaryFile() as output:
             home = Path(home).resolve()
             profile = darwin_smoke_profile(prefix.resolve(), home, program)
-            # Absolute launchers: the environment's PATH is the package's.
-            cmd = ["/usr/bin/timeout", "-k", "5", "30", "/usr/bin/sandbox-exec", "-p", profile, "--",
-                   program, "--version"]
+            # An absolute launcher: the environment's PATH is the package's.
+            cmd = ["/usr/bin/sandbox-exec", "-p", profile, "--", program, "--version"]
             try:
-                proc = subprocess.run(cmd, capture_output=True, cwd=home, stdin=subprocess.DEVNULL,
-                                      env={"HOME": str(home), "PATH": str(package / "bin"), "TMPDIR": str(home)})
+                rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, cwd=home, stdin=subprocess.DEVNULL,
+                                 env={"HOME": str(home), "PATH": str(package / "bin"), "TMPDIR": str(home)})
             except OSError as error:
                 return {"status": "error", "program": program, "output": f"launch: {error}"}
+            output.seek(0)
+            text = output.read().decode(errors="replace").strip()
+        return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[:300]}
     else:
         cmd = ["timeout", "-k", "5", "30", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent",
                "--new-session", "--clearenv", "--ro-bind", str(prefix), str(prefix), "--proc", "/proc",
@@ -660,6 +690,18 @@ def smoke(offline, row):
     text = (proc.stdout + proc.stderr).decode(errors="replace").strip()
     return {"status": "ok" if proc.returncode == 0 else "error", "exit": proc.returncode,
             "program": program, "output": text[:300]}
+
+
+def publish(path, result):
+    """Add one project's result to `path`, which other invocations update too:
+    merge under a lock and replace the file whole."""
+    with open(path.with_name(path.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        published = json.loads(path.read_text()) if path.exists() else {}
+        published[result["id"]] = result
+        staged = path.with_name(f".{path.name}.{os.getpid()}")
+        staged.write_text(json.dumps(published, indent=1))
+        os.replace(staged, path)
 
 
 def chosen_rows(compared, ids, kinds):
@@ -715,16 +757,16 @@ def main():
         # an app keeps its own selection and program.
         chosen = chosen_rows(compared, ids, ["shell"] if args.develop else ["package", "app"])
         realized_file = results / ("develop.json" if args.develop else "realize.json")
-        realized = json.loads(realized_file.read_text()) if realized_file.exists() else {}
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             for result in pool.map(lambda r: realize_project(data, results, binary, r, args.system, args.develop),
                                    chosen.values()):
-                realized[result["id"]] = result
                 runs = result.get("offline", {}).get("runs", [])
                 print(result["id"], result["project"], result.get("online", {}).get("status"),
                       result.get("offline", {}).get("status"), [r.get("seconds") for r in runs],
                       result.get("smoke", {}).get("status"), file=sys.stderr, flush=True)
-                realized_file.write_text(json.dumps(realized, indent=1))
+                # Another invocation owns that project and publishes it.
+                if not result.get("busy"):
+                    publish(realized_file, result)
         return
     results_file = results / "results.json"
     previous = {}

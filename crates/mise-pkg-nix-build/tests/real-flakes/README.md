@@ -117,10 +117,10 @@ native evaluator, under Seatbelt with no network, and compares it with the
 recorded official derivations. `--realize` and `--develop` then run there:
 builds use the library's Seatbelt sandbox, and the smoke test uses a
 deny-by-default Seatbelt profile with only dyld, the read-only prefix and
-an empty home under `/tmp`. macOS needs Python 3.9 or later, curl and Rust.
-The runs here used macOS 27.2.1, which ships `/usr/bin/timeout` (with
-`-k`), `/usr/bin/time` and `sandbox-exec`; an older macOS without
-`timeout` needs one on `PATH`.
+an empty home under `/tmp`. macOS needs Python 3.9 or later, curl and Rust,
+plus its own `/usr/bin/time` and `/usr/bin/sandbox-exec`. The driver
+enforces time limits itself and stops each command's whole process group.
+The runs here used macOS 27.2.1.
 
 ```sh
 # Linux

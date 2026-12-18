@@ -157,7 +157,10 @@ def realize_table(realized, rows):
 
 
 def develop_table(developed, rows):
-    attributes = {(row["id"], row["kind"]): selection(row) for row in rows}
+    # As for realization, name the compared shell whose derivation ran, so a
+    # result from an earlier selection shows as unmatched.
+    attributes = {(row["id"], row["native"]["drv_path"]): selection(row)
+                  for row in rows if row["kind"] == "shell" and row.get("native", {}).get("drv_path")}
     out = [
         "| Project | Dev shell | Prime | Offline staging | Command (cold / warm) | Peak RSS / disk (store) "
         "| Output | Error |",
@@ -175,10 +178,15 @@ def develop_table(developed, rows):
         disk = offline.get("disk_mib", {}).get("s")
         cost = f"{offline['peak_rss_mib']} MiB / {disk} MiB" if offline.get("peak_rss_mib") is not None else "–"
         output = runs.get("cold", {}).get("stdout", "")
-        error = first_error(r) or next((run.get("stderr", "") for run in offline.get("runs", [])
-                                       if run.get("exit") not in (0, None)), "")
+        # A failed command records its exit and stderr but no error, and a
+        # failure online skips the offline pass.
+        failed = (run for mode in (online, offline) for run in mode.get("runs", [])
+                  if run.get("exit") not in (0, None))
+        error = first_error(r) or next((run.get("stderr", "") for run in failed), "")
+        drv = online.get("drv_path") or offline.get("drv_path")
+        attribute = attributes.get((pid, drv), f"{r['kind']} (unmatched)")
         out.append(
-            f"| {r['project']} | `{attributes.get((pid, 'shell'), r['kind'])}` | {prime} | {staging} | {command} | "
+            f"| {r['project']} | `{attribute}` | {prime} | {staging} | {command} | "
             f"{cost} | {short(output, 30)} | {short(error)} |"
         )
     return "\n".join(out)
