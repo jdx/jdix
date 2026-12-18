@@ -533,71 +533,91 @@ fn root_and_subdirectory_grants_for_one_store_path_resolve_in_either_order() {
     assert_eq!(child(r#"first "${root}${sub}""#).unwrap(), expected);
 }
 
-// A retained link copied on its own from a filtered view has no archive
-// to export, so the closure refuses it instead of naming a source that
-// nothing can stage.
-#[test]
-fn links_interpolated_in_filtered_views_of_inputs_are_refused() {
-    fn token(nar: &mut Vec<u8>, text: &[u8]) {
-        nar.extend((text.len() as u64).to_le_bytes());
-        nar.extend(text);
-        nar.resize(nar.len().next_multiple_of(8), 0);
-    }
+/// A directory archive with `keep`, a `link` to it and `src.nix`, which
+/// interpolates the link on its own.
+fn linked_source() -> Archive {
+    use nar::{file, link, tokens};
     let mut nar = Vec::new();
-    for t in [b"nix-archive-1".as_slice(), b"(", b"type", b"directory"] {
-        token(&mut nar, t);
-    }
-    let entries: [(&str, &str, &[u8]); 3] = [
-        ("keep", "regular", b"one"),
-        ("link", "symlink", b"keep"),
-        ("src.nix", "regular", br#""${./link}""#),
-    ];
-    for (name, kind, body) in entries {
-        for t in [
-            b"entry".as_slice(),
-            b"(",
-            b"name",
-            name.as_bytes(),
-            b"node",
-            b"(",
-        ] {
-            token(&mut nar, t);
-        }
-        token(&mut nar, b"type");
-        token(&mut nar, kind.as_bytes());
-        token(
-            &mut nar,
-            if kind == "symlink" {
-                b"target"
-            } else {
-                b"contents"
-            },
-        );
-        token(&mut nar, body);
-        token(&mut nar, b")");
-        token(&mut nar, b")");
-    }
-    token(&mut nar, b")");
-    let data = Archive {
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "keep", b"one");
+    link(&mut nar, "link", b"keep");
+    file(&mut nar, "src.nix", br#""${./link}""#);
+    tokens(&mut nar, &[b")"]);
+    Archive {
         hash: nar_hash(&nar),
         nar,
-    };
+    }
+}
+
+const LINKED_VIEW: &str = r#"{
+  inputs.data = { url = "github:example/data"; flake = false; };
+  outputs = { self, data }: let
+    view = builtins.path { path = data.outPath; name = "view"; filter = p: t: true; };
+  in { packages.x86_64-linux.default = builtins.seq FORCE (derivation {
+    name = "fixture";
+    system = "x86_64-linux";
+    builder = "/ignore";
+    src = import "${view}/src.nix";
+  }); };
+}"#;
+
+fn linked_input_lock(data: &Archive) -> String {
     let mut node = github("data", &data.hash);
     node["flake"] = json!(false);
-    let lock = lock(json!({ "data": node }), json!({ "data": "data" }));
-    let flake = r#"{
-      inputs.data = { url = "github:example/data"; flake = false; };
-      outputs = { self, data }: let
-        view = builtins.path { path = data.outPath; name = "view"; filter = p: t: true; };
+    lock(json!({ "data": node }), json!({ "data": "data" }))
+}
+
+// A retained link copied on its own from a filtered view of a locked input
+// has no archive to export, and no snapshot can stage it, so the closure
+// refuses it instead of naming a source nothing can supply.
+#[test]
+fn links_interpolated_in_filtered_views_of_inputs_are_refused() {
+    let data = linked_source();
+    let flake = LINKED_VIEW.replace("FORCE", "null");
+    let error = closure(
+        &flake,
+        &linked_input_lock(&data),
+        &[("data", &data)],
+        "default",
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.root(),
+        &Error::Unsupported("imported symlink as a standalone source")
+    );
+}
+
+// The same link copied from a filtered view of the project is the project's
+// own link, which a plain `"${./link}"` already returns.
+#[test]
+fn links_interpolated_in_filtered_views_of_the_project_match_plain_copies() {
+    use nar::{file, link, tokens};
+    let evaluate = |flake: &str| {
+        let mut nar = Vec::new();
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        file(&mut nar, "flake.nix", flake.as_bytes());
+        file(&mut nar, "keep", b"one");
+        link(&mut nar, "link", b"keep");
+        file(&mut nar, "src.nix", br#""${./link}""#);
+        tokens(&mut nar, &[b")"]);
+        let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &source, &BTreeMap::new(), SYSTEM, "default").unwrap()
+    };
+    let derivation = r#"{ outputs = { self }: let
+        view = builtins.path { path = self.outPath; name = "view"; filter = p: t: true; };
       in { packages.x86_64-linux.default = derivation {
         name = "fixture";
         system = "x86_64-linux";
         builder = "/ignore";
-        src = import "${view}/src.nix";
-      }; };
-    }"#;
-    let error = closure(flake, &lock, &[("data", &data)], "default").unwrap_err();
-    assert!(matches!(error.root(), Error::Unsupported(_)), "{error:?}");
+        src = SRC;
+      }; }; }"#;
+    let plain = evaluate(&derivation.replace("SRC", "import ./src.nix"));
+    let filtered = evaluate(&derivation.replace("SRC", r#"import "${view}/src.nix""#));
+    let src =
+        |closure: &FlakeClosure| closure.derivations[&closure.drv_path].json["env"]["src"].clone();
+    assert_eq!(src(&filtered), src(&plain));
+    assert_eq!(filtered.sources, plain.sources);
 }
 
 // A module inside a filtered copy that interpolates its own root makes a

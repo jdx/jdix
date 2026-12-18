@@ -494,3 +494,50 @@ fn unvisited_import_links_are_checked_relative_to_the_copied_root() {
         );
     }
 }
+
+// Importing a build output marks every other copy as one the project or an
+// input might supply. A link from a filtered view of a locked input still
+// has no snapshot to stage it, so the closure refuses it all the same.
+#[test]
+fn an_import_does_not_excuse_a_link_from_a_filtered_input_view() {
+    use super::nar::{file, tokens};
+    let data = super::linked_source();
+    let data_source = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    let lock = super::linked_input_lock(&data);
+    let flake = super::LINKED_VIEW.replace(
+        "FORCE",
+        r#"(import (derivation { name = "make"; system = "x86_64-linux"; builder = "/never"; }))"#,
+    );
+    let root = archive(&[("flake.nix", &flake), ("flake.lock", &lock)]);
+    let source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let inputs = BTreeMap::from([("data".to_owned(), &data_source)]);
+    let resolve = |imports: &[ImportedOutput<'_>]| {
+        plan_installable_at(
+            &lock,
+            &source,
+            "",
+            &inputs,
+            SYSTEM,
+            Installable::Package("default"),
+            mise_pkg_nix_eval::verified::SourceOptions {
+                imports,
+                ..Default::default()
+            },
+        )
+    };
+    let EvaluationStep::NeedsOutput { producer, .. } = resolve(&[]).unwrap() else {
+        panic!("expected a generator")
+    };
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "default.nix", br#""generated""#);
+    tokens(&mut nar, &[b")"]);
+    let generated = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    let imported =
+        ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &generated)
+            .unwrap();
+    assert_eq!(
+        resolve(&[imported]).unwrap_err().root(),
+        &Error::Unsupported("imported symlink as a standalone source")
+    );
+}
