@@ -116,6 +116,92 @@ fn filtered_paths_match_nix_2_36() {
     );
 }
 
+// Nix 2.36 reads a filtered copy like any store path, as in
+// `readFile "${lib.fileset.toSource { ... }}/VERSION"`. Only kept entries
+// are visible.
+#[test]
+fn reads_inside_filtered_copies_see_only_kept_entries() {
+    let nar = filtered_fixture();
+    let source = LargeSource::verify(&nar, &mise_pkg_store::source::nar_hash(&nar)).unwrap();
+    let eval = |expr: &str| {
+        let expr = format!(
+            r#"
+              let
+                copy = path: filter: builtins.path {{ inherit path filter; name = "filtered"; }};
+                name = builtins.baseNameOf;
+                pruned = copy ./. (p: t: name p != "drop" && name p != "child");
+                nested = copy ./. (p: t: name p == "child" || name p == "keep" || name p == "link");
+                source = builtins.filterSource (p: t: name p != "drop") ./.;
+              in {expr}
+            "#
+        );
+        Nix2_36.evaluate_archive(&expr, &source)
+    };
+    assert_eq!(
+        eval(
+            r#"[
+              (builtins.readFile "${pruned}/keep")
+              (builtins.readFile "${pruned}/link")
+              (builtins.readFile "${nested}/child/keep")
+              (builtins.readFile "${source + "/child"}/keep")
+              (builtins.hashFile "sha256" "${nested}/keep")
+              (builtins.pathExists "${pruned}/drop")
+              (builtins.pathExists "${pruned}/child")
+              (builtins.pathExists "${nested}/child/never")
+              (builtins.readFileType "${nested}/child")
+              (builtins.attrNames (builtins.readDir pruned))
+              (builtins.readDir "${nested}/child")
+              (builtins.readDir source)
+            ]"#
+        ),
+        Ok(Value::List(vec![
+            Value::String("one".into()),
+            Value::String("one".into()),
+            Value::String("three".into()),
+            Value::String("three".into()),
+            Value::String(
+                "7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed".into()
+            ),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::String("directory".into()),
+            Value::List(vec![
+                Value::String("alias".into()),
+                Value::String("keep".into()),
+                Value::String("link".into()),
+            ]),
+            Value::Attrs(
+                [("keep".to_owned(), Value::String("regular".into()))]
+                    .into_iter()
+                    .collect()
+            ),
+            Value::Attrs(
+                [
+                    ("alias", "symlink"),
+                    ("child", "directory"),
+                    ("keep", "regular"),
+                    ("link", "symlink")
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), Value::String(v.into())))
+                .collect()
+            ),
+        ])),
+    );
+    for expr in [
+        r#"builtins.readFile "${pruned}/drop""#,
+        r#"builtins.readFile "${pruned}/alias/keep""#,
+        r#"builtins.readFile "${nested}/child/never""#,
+        r#"builtins.readFile "${pruned}/../keep""#,
+        r#"builtins.readFile "${pruned}//keep""#,
+        // A filtered subdirectory has no NAR of its own to copy.
+        r#"import "${nested}/child""#,
+    ] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
+}
+
 #[test]
 fn retained_file_bytes_share_the_evaluation_work_budget() {
     let mut nar = Vec::new();

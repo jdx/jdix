@@ -116,6 +116,18 @@ impl<'a> Eval<'a> {
                     bundle.copy_tree(origin, root)
                 }
             }
+            Some(ArchiveCopy::Filtered(copy)) => {
+                if let Some(tree) = bundle.copy_tree(copy.tree, root) {
+                    Some(tree)
+                } else {
+                    self.charge(512 + copy.path.len())?;
+                    bundle.register_filtered_copy(copy, root, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })?;
+                    bundle.copy_tree(copy.tree, root)
+                }
+            }
         };
         let Some(tree) = target else { return Ok(None) };
         // A fetchTree user can supply "." as the default subdirectory.

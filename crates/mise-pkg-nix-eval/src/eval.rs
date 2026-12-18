@@ -9,6 +9,8 @@ mod class;
 pub(crate) mod closure;
 mod context;
 #[cfg(feature = "verified-sources")]
+pub(crate) use context::FilteredCopy;
+#[cfg(feature = "verified-sources")]
 mod derivation;
 mod equality;
 mod expression;

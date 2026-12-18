@@ -1,8 +1,11 @@
 use super::{Eval, Head, Id, Thunk};
 use crate::bundle::SourcePath;
 use crate::eval::StringBuffer;
+use crate::eval::context::{ArchiveCopy, FilteredCopy};
 use crate::{Error, Result};
 use mise_pkg_store::source::Entry;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::rc::Rc;
 
@@ -135,21 +138,42 @@ impl<'a> Eval<'a> {
                 _ => Error::InvalidSourcePath,
             }
         };
+        let mut filtered = None;
         let copied = if let Some(filter) = filter {
             let (resolved, entry) = source
                 .resolve_metered(&path, true, charge)
                 .map_err(source_error)?;
             self.charge(256 + name.len())?;
+            let directory = matches!(entry, Entry::Directory);
             if let Entry::Regular { contents, .. } = entry {
                 // A regular root is always included without a filter call.
                 self.charge(2 * contents.len())?;
             }
+            let mut kept = BTreeSet::new();
             let (copied, nar) = source
                 .filtered_path(&resolved, name, |child, entry, leaf_bytes| {
-                    self.keep_path(&filter, root, child, entry, leaf_bytes, depth)
-                        .map_err(io::Error::other)
+                    let keep = self
+                        .keep_path(&filter, root, child, entry, leaf_bytes, depth)
+                        .map_err(io::Error::other)?;
+                    if keep && directory {
+                        self.charge(64 + child.len())
+                            .map_err(|_| io::Error::from(ErrorKind::QuotaExceeded))?;
+                        kept.insert(Box::from(child));
+                    }
+                    Ok(keep)
                 })
                 .map_err(source_error)?;
+            if directory {
+                // Reading the copy needs its identity, not its bytes.
+                self.charge(nar.len())?;
+                filtered = Some(FilteredCopy {
+                    tree,
+                    path: resolved,
+                    digest: Sha256::digest(&nar).into(),
+                    nar_size: nar.len(),
+                    kept,
+                });
+            }
             if self.identities.records.is_some() {
                 self.identities
                     .generated_sources
@@ -183,7 +207,9 @@ impl<'a> Eval<'a> {
             copied
         };
         let mut output = StringBuffer::default();
-        output.context.dependencies(copied.as_str().into()).path = true;
+        let deps = output.context.dependencies(copied.as_str().into());
+        deps.path = true;
+        deps.archive_copy = filtered.map(|copy| ArchiveCopy::Filtered(Rc::new(copy)));
         output.text = copied;
         Ok(output.finish())
     }

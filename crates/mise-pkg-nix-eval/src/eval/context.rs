@@ -75,6 +75,22 @@ impl From<[(Rc<str>, Dependencies); 1]> for Context {
 pub(super) enum ArchiveCopy {
     Root(crate::bundle::TreeId),
     Subpath(Rc<crate::bundle::SourcePath>),
+    /// A directory copied through a path filter. Reads go through a view
+    /// of the original tree that the bundle mounts on first use.
+    Filtered(Rc<FilteredCopy>),
+}
+
+/// What a path filter kept when copying a directory.
+#[cfg(feature = "verified-sources")]
+pub(crate) struct FilteredCopy {
+    pub(crate) tree: crate::bundle::TreeId,
+    /// The canonical archive path of the copied directory.
+    pub(crate) path: String,
+    /// SHA-256 and size of the copy's NAR.
+    pub(crate) digest: [u8; 32],
+    pub(crate) nar_size: usize,
+    /// Canonical archive paths the filter accepted.
+    pub(crate) kept: std::collections::BTreeSet<Box<[u8]>>,
 }
 
 #[derive(Default)]

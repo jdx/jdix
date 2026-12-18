@@ -62,6 +62,55 @@ impl<'a> Bundle<'a> {
             root,
         )
     }
+
+    /// Mount a read-only view of a filtered directory copy at its store
+    /// path. Lookups see only entries the filter kept, and copies of its
+    /// subdirectories fail. See [mise_pkg_store::source::LargeSource::filtered_directory_metered].
+    pub(crate) fn register_filtered_copy(
+        &self,
+        copy: &crate::eval::FilteredCopy,
+        root: &str,
+        mut charge: impl FnMut(usize) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let original = archives.tree(copy.tree)?;
+        let mut remaining = archives.copy_index.get();
+        let result = original.storage.source().filtered_directory_metered(
+            &copy.path,
+            copy.digest,
+            copy.nar_size,
+            |path| copy.kept.contains(path),
+            &mut remaining,
+            &mut charge,
+        );
+        archives.copy_index.set(remaining);
+        let Some(directory) = result.map_err(|error| match error.kind() {
+            ErrorKind::QuotaExceeded => Error::Limit,
+            _ => Error::InvalidSourcePath,
+        })?
+        else {
+            return Ok(());
+        };
+        // The copy's store name follows the hash in its basename.
+        let name = root
+            .rsplit('/')
+            .next()
+            .and_then(|base| base.split_once('-'))
+            .map(|(_, name)| name)
+            .ok_or(Error::InvalidSourcePath)?;
+        if directory
+            .named_path_metered("", name, charge)
+            .map_err(|_| Error::InvalidSourcePath)?
+            != root
+        {
+            return Err(Error::InvalidSourcePath);
+        }
+        archives.mount(
+            original.source,
+            Storage::Directory(Rc::new(directory)),
+            root,
+        )
+    }
 }
 
 impl<'a> Archives<'a> {
