@@ -81,6 +81,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
+      - run: echo "NATIVE_STARTED=$(date +%s)" >>"$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -101,7 +102,7 @@ jobs:
         run: |
           umask 077
           mkdir "$RUNNER_TEMP/native-home"
-          env -i HOME="$RUNNER_TEMP/native-home" PATH=/usr/bin:/bin \
+          env -i HOME="$RUNNER_TEMP/native-home" PATH=/usr/bin:/bin NATIVE_STARTED="$NATIVE_STARTED" \
             "$(command -v python3)" -B -m catalog.discovery.native_worker \
             "$RUNNER_TEMP/plans.zip" "$SYSTEM" "$PAGE" "$DIGEST" "$RUNNER_TEMP/target/debug/examples/check_platform" \
             "$RUNNER_TEMP/evidence" "$ImageOS-$ImageVersion"

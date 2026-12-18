@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -37,6 +38,31 @@ class NativeWorker(unittest.TestCase):
             fetch.assert_called_once_with(self.url, 4)
         self.assertEqual((self.root / self.url).read_bytes(), b"data")
 
+    def test_exhausted_staging_budget_stops_requests(self):
+        with patch.object(worker, "fetch") as fetch:
+            failures = worker.stage(self.work, self.root, cutoff=0)
+        fetch.assert_not_called()
+        self.assertIn("budget exhausted", failures[self.path])
+
+    def test_fetch_deadline_interrupts_a_stalled_transfer(self):
+        with patch.object(worker, "fetch", side_effect=lambda *_: time.sleep(2)):
+            with self.assertRaisesRegex(worker.FetchDeadline, "transfer deadline"):
+                worker.timed_fetch(self.url, 4, 0.05)
+
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_install_cutoff_preserves_evidence_without_starting_jobs(self, machine, system):
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        output = self.root / "out"
+        probe = subprocess.CompletedProcess([], 1, b"", b"no approved outputs for")
+        with patch.object(worker, "stage", return_value={}), patch.object(worker, "check", return_value=probe) as check:
+            worker.verify(self.work, checker, output, "fixture", started=time.time() - worker.INSTALL_CUTOFF)
+        self.assertEqual(check.call_count, 1)
+        receipts = json.loads((output / "receipts.json").read_bytes())
+        self.assertEqual([r["status"] for r in receipts], ["worker_deadline"] * 2)
+        self.assertFalse(native.passes(receipts, 0))
+
     def test_reject_archive_substitution(self):
         with patch.object(worker, "fetch", return_value=b"evil"):
             self.assertIn("digest", worker.stage(self.work, self.root)[self.path])
@@ -64,7 +90,7 @@ class NativeWorker(unittest.TestCase):
             patch.object(worker, "fetch", side_effect=[TimeoutError(), b"data"]) as fetch,
             patch.object(worker, "check", side_effect=[probe, success]) as check,
         ):
-            worker.verify(self.work, checker, output, "fixture")
+            worker.verify(self.work, checker, output, "fixture", started=time.time())
         self.assertEqual(fetch.call_count, 2)
         self.assertEqual(check.call_count, 2)
         self.assertEqual(check.call_args.args[-1], [row["resolution"]])
@@ -134,7 +160,7 @@ class NativeWorker(unittest.TestCase):
 
         self.work["records"].append(self.row("c"))
         with patch.object(worker, "stage", return_value={}), patch.object(worker, "check", side_effect=response):
-            worker.verify(self.work, checker, output, "fixture")
+            worker.verify(self.work, checker, output, "fixture", started=time.time())
         receipts = json.loads((output / "receipts.json").read_bytes())
         policy = json.loads((output / "policy.json").read_bytes())
         context = native.test_context(native.sha(json.dumps(policy, sort_keys=True).encode()), native.sha(b"trusted"))

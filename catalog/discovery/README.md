@@ -257,7 +257,10 @@ checks up to two pages per platform of newly collected jobs. A seed-only
 run or an empty selection starts no workers. For remaining pages or failed
 workers, dispatch again against the same retained checkpoint. Workers
 run two at a time on hosted x86-64 Linux and Apple Silicon. Each has 45
-minutes including compilation and downloads. One page permits up to
+minutes including compilation and downloads. Staging allows six minutes
+total and 30 seconds per archive. No installation starts after minute 41,
+leaving time for cleanup and evidence upload. Rows that miss the install
+cutoff get `worker_deadline` and remain blocked. One page permits up to
 60 jobs, 384 distinct objects, 768 MiB of compressed archives, 3 GiB of
 distinct NAR data and 8 GiB of NAR data counting repeated installations.
 

@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, mkdtemp
@@ -21,6 +22,8 @@ from tools import native_batches as native
 BUDGET = dict(jobs=60, objects=384, archive_bytes=768 << 20, nar_bytes=3 << 30, install_bytes=8 << 30)
 ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz"
 PROFILE = Path(__file__).with_name("native.sb")
+FETCH_SECONDS = 6 * 60
+INSTALL_CUTOFF = 41 * 60
 TIMEOUT = 60
 WORKERS = 2
 
@@ -51,7 +54,27 @@ def fetch(key, size):
             return response.read(size + 1)
 
 
-def stage(work, cache):
+class FetchDeadline(Exception):
+    """Bypass socket.create_connection's OSError retries across addresses."""
+
+
+def timed_fetch(key, size, remaining):
+    # Socket timeouts alone reset with every read. Staging runs on the main
+    # thread before the worker pool starts on both supported Unix hosts.
+    def expired(signum, frame):
+        raise FetchDeadline("archive transfer deadline reached")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, min(30, remaining))
+        return fetch(key, size)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def stage(work, cache, *, cutoff=float("inf")):
+    deadline = min(cutoff, time.monotonic() + FETCH_SECONDS)
     # The Linux planner authenticated these exact bytes. check_platform checks
     # the upstream signatures and NAR contents again during every installation.
     if work["costs"] != costs(work["records"]) or not within_budget(work["costs"]):
@@ -81,9 +104,13 @@ def stage(work, cache):
             target.write_bytes(data)
     failures = {}
     for key, (size, checksum) in archives.items():
+        remaining = deadline - time.monotonic()
+        if remaining < 0.01:
+            failures[key] = f"{key}: staging budget exhausted"
+            continue
         try:
-            data = fetch(key, size)
-        except (OSError, http.client.HTTPException, ValueError) as error:
+            data = timed_fetch(key, size, remaining)
+        except (FetchDeadline, OSError, http.client.HTTPException, ValueError) as error:
             failures[key] = f"{key}: {type(error).__name__}: {error}"[:512]
             continue
         if len(data) != size or nix_hash(data) != checksum:
@@ -124,7 +151,8 @@ def check(system, checker, cache, rows):
         shutil.rmtree(work)
 
 
-def verify(work, checker, output, image):
+def verify(work, checker, output, image, *, started):
+    cutoff = time.monotonic() + INSTALL_CUTOFF - max(0, time.time() - started)
     system = work["system"]
     host = {"Linux": "x86_64-linux", "Darwin": "aarch64-darwin"}[platform.system()]
     if system != host or platform.machine() != {"x86_64-linux": "x86_64", "aarch64-darwin": "arm64"}[host]:
@@ -140,7 +168,7 @@ def verify(work, checker, output, image):
         probe = check(system, checker, cache, [])
         if probe.returncode == 0 or b"no approved outputs for" not in probe.stderr:
             raise RuntimeError("offline installation checker sandbox probe failed")
-        failures = stage(work, cache)
+        failures = stage(work, cache, cutoff=cutoff)
 
         def install(job):
             for path in job["closure"]:
@@ -148,6 +176,9 @@ def verify(work, checker, output, image):
                     return dict(test_sha256=job["test_sha256"], passed=False, expires_at=int(time.time()) + 86400,
                                 seconds=0, status="archive_unavailable", diagnostic=failures[path])
             start = time.monotonic()
+            if start >= cutoff:
+                return dict(test_sha256=job["test_sha256"], passed=False, expires_at=int(time.time()) + 86400,
+                            seconds=0, status="worker_deadline")
             pin = job["resolution"]
             try:
                 result = check(system, checker, cache, [pin])
@@ -165,7 +196,7 @@ def verify(work, checker, output, image):
     if native.sha(checker.read_bytes()) != plan["installer_sha256"]:
         raise ValueError("checker changed during verification")
     summary = {key: value for key, value in work.items() if key not in ("records", "metadata")}
-    blocked = sum(r["status"] == "archive_unavailable" for r in results)
+    blocked = sum(r["status"] in {"archive_unavailable", "worker_deadline"} for r in results)
     summary.update(native_passes=sum(r["passed"] for r in results), checked=len(results) - blocked, blocked=blocked)
     output.mkdir(mode=0o700)
     for name, value in (("summary", summary), ("plan", plan), ("policy", policy), ("receipts", results)):
@@ -184,4 +215,4 @@ if __name__ == "__main__":
     work = json.loads(data, object_pairs_hook=native.unique)
     if work["page"] != int(page) or work["system"] != system or work["approved"] is not False or work["budget"] != BUDGET:
         raise ValueError("unexpected native plan")
-    verify(work, Path(checker).resolve(), Path(output), image)
+    verify(work, Path(checker).resolve(), Path(output), image, started=int(os.environ["NATIVE_STARTED"]))
