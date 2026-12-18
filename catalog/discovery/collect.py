@@ -16,7 +16,7 @@ from tempfile import NamedTemporaryFile
 import time
 from urllib.parse import unquote, urlsplit
 
-from catalog.discovery.candidates import Closures, build_evidence, resolve
+from catalog.discovery.candidates import Closures, FailedBuild, build_evidence, resolve
 from catalog.discovery.capture import Capture, LEDGER_LIMIT, Missing, decode, digest, read
 from catalog.discovery.discover import BASE32, GITHUB, HYDRA, SYSTEMS, release_tag_observation, release_tag_segment, require
 from catalog.discovery.release import (
@@ -307,6 +307,8 @@ def collect(root, jobs, narinfos, *, expected_source=None):
                 pin = resolve(hint, system, build, source, members)
             cache.resolve(pin["store_path"])
             observe = "signed_closure"
+        except FailedBuild:
+            observe = "finished_build_failure"
         except (KeyError, TypeError, ValueError, Missing) as error:
             observe = str(error)
         results[job] = observe
