@@ -189,13 +189,16 @@ fn environment_value(value: &str, names: &BTreeMap<&str, &str>) -> Result<String
             .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?;
         // Relocated aliases are chosen per width, so an alias followed by
         // that text could spell another selected object's path. The text
-        // then means something other than in the store: refuse it.
+        // then means something other than in the store: refuse it. Default
+        // macOS volumes ignore case, and store names are ASCII, so compare
+        // ignoring ASCII case; that only refuses more on other volumes.
         let relocated = names[bound];
         let text = &name[bound.len()..];
+        let spelled = format!("{relocated}{text}");
         if !text.is_empty()
             && names
                 .values()
-                .any(|path| path.strip_prefix(relocated) == Some(text))
+                .any(|path| path.eq_ignore_ascii_case(&spelled))
         {
             return Err(Invalid(format!(
                 "{STORE}{name} would name another relocated object"
@@ -228,6 +231,7 @@ fn rewrites_only_complete_selected_references() {
     // Text that would turn one alias into another selected one is refused.
     let names = BTreeMap::from([(name, "/private/AB"), (other, "/private/ABX")]);
     assert!(environment_value(&format!("{STORE}{name}X"), &names).is_err());
+    assert!(environment_value(&format!("{STORE}{name}x"), &names).is_err());
     assert_eq!(
         environment_value(&format!("{STORE}{name}Y"), &names).unwrap(),
         "/private/ABY"
