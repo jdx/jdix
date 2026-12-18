@@ -54,7 +54,7 @@ class Discovery(unittest.TestCase):
         )
         self.source = dict(type="git", uri="https://github.com/NixOS/nixpkgs.git", revision=NEW)
         self.evaluation = dict(id=43, builds=[91], jobsetevalinputs={"nixpkgs": self.source})
-        self.compare = dict(status="ahead", base_commit={"sha": OLD})
+        self.compare = dict(status="ahead", base_commit={"sha": OLD}, merge_base_commit={"sha": OLD})
         self.responses = {
             (d.HYDRA, "/job/nixpkgs/unstable/jq.x86_64-linux/latest"): 91,
             (d.HYDRA, "/build/91"): self.build,
@@ -147,7 +147,7 @@ class Discovery(unittest.TestCase):
         self.cache(self.new)
         self.source["revision"] = "c" * 40
         self.responses[d.GITHUB, f"/repos/NixOS/nixpkgs/compare/{NEW}...{'c' * 40}?page=2&per_page=1"] = dict(
-            status="ahead", base_commit={"sha": NEW}
+            status="ahead", base_commit={"sha": NEW}, merge_base_commit={"sha": NEW}
         )
         second = d.discover(first)
         self.assertEqual(second[:2], [self.old, active])
@@ -170,6 +170,24 @@ class Discovery(unittest.TestCase):
                 self.assertEqual(proposed[:2], [mac, self.old])
                 self.assertEqual(len(proposed), 3)
                 self.assertEqual(proposed[2]["preferred"]["system"], self.old["system"])
+
+    def test_unproven_ancestry_holds_only_that_transition(self):
+        old = "d" * 40
+        mac = dict(self.old, system="aarch64-darwin", flake=dict(d.NIXPKGS, rev=old),
+                   store_path=output("2", "jq-1.8.2-bin"))
+        job = "jq.aarch64-darwin"
+        self.responses[d.HYDRA, f"/job/nixpkgs/unstable/{job}/latest"] = 92
+        self.responses[d.HYDRA, "/build/92"] = dict(self.build, id=92, system=mac["system"], job=job)
+        self.evaluation["builds"].append(92)
+        key = d.GITHUB, f"/repos/NixOS/nixpkgs/compare/{old}...{NEW}?page=2&per_page=1"
+        for comparison in (None, dict(self.compare, status="behind"),
+                           dict(self.compare, base_commit={"sha": old})):
+            with self.subTest(comparison=comparison):
+                if comparison:
+                    self.responses[key] = comparison
+                proposed = d.discover([dict(preferred=mac), self.old])
+                self.assertEqual(proposed[:2], [dict(preferred=mac), self.old])
+                self.assertEqual([r["preferred"]["system"] for r in proposed[2:]], [self.old["system"]])
 
     def test_release_failure_keeps_that_tool_and_proposes_other_updates(self):
         age = dict(self.old, tool="age", attr="age", output="out", version="1.4.0",

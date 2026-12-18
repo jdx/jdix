@@ -349,6 +349,14 @@ def eligible_updates(batch):
         yield index, row, build, dict(candidate, flake=dict(NIXPKGS, rev=revision))
 
 
+def verify_ancestry(comparison, old):
+    require(
+        comparison["status"] == "ahead" and comparison["base_commit"]["sha"] == old
+        and comparison["merge_base_commit"]["sha"] == old,
+        "nixpkgs release does not descend from approved revision",
+    )
+
+
 def discover(rows):
     batch = list(managed_batch(rows))
     print(
@@ -357,27 +365,33 @@ def discover(rows):
     )
     if not batch:
         return rows.copy()
-    proposed, checked = rows.copy(), set()
+    proposed, checked = rows.copy(), {}
     for index, row, build, candidate in eligible_updates(batch):
         version = candidate["version"]
         revision = candidate["flake"]["rev"]
         old = row["flake"]["rev"]
-        if old not in checked:
-            # Page two omits the potentially large file diff.
-            comparison = fetch(
-                GITHUB, f"/repos/NixOS/nixpkgs/compare/{old}...{revision}?page=2&per_page=1"
-            )
-            require(
-                comparison["status"] == "ahead" and comparison["base_commit"]["sha"] == old,
-                "nixpkgs revision is not a descendant of the approved pin",
-            )
-            checked.add(old)
+        pair = old, revision
+        if pair not in checked:
+            try:
+                # Page two omits the potentially large file diff.
+                comparison = fetch(
+                    GITHUB, f"/repos/NixOS/nixpkgs/compare/{old}...{revision}?page=2&per_page=1"
+                )
+                verify_ancestry(comparison, old)
+                checked[pair] = True
+            except METADATA_ERRORS as error:
+                checked[pair] = False
+                print(f"Ancestry check failed for {old}...{revision} ({type(error).__name__})", file=sys.stderr)
+        if not checked[pair]:
+            print(f"Keeping {row['tool']} {row['system']}: unproven ancestry", file=sys.stderr)
+            continue
         print(
             f"{row['tool']} {row['system']} {row['version']} -> {version}, build {build['id']}",
             file=sys.stderr,
         )
         proposed[index] = row
         proposed.append(dict(preferred=candidate))
+    require(not checked or any(checked.values()), "no update has verified nixpkgs ancestry")
     # Only appended entries are new. Rehearsal and signing still verify
     # the entire approved catalog, including every historical pin.
     verify_cache(item["preferred"]["store_path"] for item in proposed[len(rows):])

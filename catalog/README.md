@@ -25,7 +25,9 @@ An unavailable Hydra job or release leaves that pin unchanged. When latest
 builds differ, discovery chooses the Hydra evaluation covering the most
 eligible updates, breaking ties in favor of the newest evaluation. Other
 updates wait for a future run. Discovery checks the upstream stable release, publication date,
-nixpkgs ancestry and cache signatures. Only new proposals consume the
+nixpkgs ancestry and cache signatures. An unavailable or inconsistent
+comparison holds all updates sharing that pair of revisions. If no
+comparison succeeds, discovery fails. Only new proposals consume the
 256-object discovery budget. Pins from other flakes stay unchanged.
 Rehearsal and renewal verify every approved version, including history.
 If an old closure becomes unavailable or the catalog exceeds publication

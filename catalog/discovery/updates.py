@@ -10,6 +10,7 @@ from urllib.parse import unquote
 from catalog.discovery.capture import Capture, Missing, decode, digest, read
 from catalog.discovery.discover import (
     GITHUB, NIXPKGS, PROJECTS, SYSTEMS, approved_groups, release_tag_observation, release_tag_segment, release_time, require,
+    verify_ancestry,
 )
 from catalog.discovery.release import BASE, RELEASE
 from tools.native_batches import CHECKER_PROGRAMS, candidates, checked
@@ -116,11 +117,7 @@ def verify_update(evidence, repo, before, after, snapshot):
         f"ancestry/{earlier}...{later}.json",
         f"/repos/NixOS/nixpkgs/compare/{earlier}...{later}?page=2&per_page=1",
     )
-    require(
-        comparison["status"] == "ahead" and comparison["base_commit"]["sha"] == earlier
-        and comparison["merge_base_commit"]["sha"] == earlier,
-        "nixpkgs release does not descend from approved revision",
-    )
+    verify_ancestry(comparison, earlier)
     base = f"/repos/{repo}/releases"
     latest = evidence.github(f"releases/{repo}/latest.json", base + "/latest")
     tag = latest["tag_name"]
