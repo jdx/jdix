@@ -385,3 +385,42 @@ fn store_relocation_keeps_linked_python_caches() {
         Path::new(&format!("{local}/lib/py/__pycache__"))
     );
 }
+
+/// A Java class starts with the magic number of a universal Mach-O file,
+/// then its version where a universal file has its slice count. Renaming
+/// the store directory moves its constant strings like any other bytes, and
+/// restoring an output maps them back, with no Mach-O checks or signing.
+#[test]
+fn store_relocation_renames_java_classes() {
+    // A Java 17 class whose constant pool names an input.
+    let class = |path: &str| {
+        let mut bytes = b"\xca\xfe\xba\xbe\0\0\0\x3d\0\x02\x01".to_vec();
+        bytes.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(path.as_bytes());
+        bytes
+    };
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    fs::write(trees[0].1.join("Main.class"), class(&format!("{LIB}/lib"))).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    relocate_store(&trees, dir).unwrap();
+    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+    let copy = dir.join(&TOOL["/nix/store/".len()..]).join("Main.class");
+    assert_eq!(
+        fs::read(copy).unwrap(),
+        class(&local(&format!("{LIB}/lib")))
+    );
+
+    let built = dir.join(&OUT["/nix/store/".len()..]);
+    fs::create_dir(&built).unwrap();
+    fs::write(built.join("Out.class"), class(&local(&format!("{OUT}/x")))).unwrap();
+    let target = source.path().join("restored");
+    let restored = restore_store(&built, &target, dir).unwrap();
+    assert_eq!(restored.files_changed, 1);
+    assert_eq!(restored.macho_files_signed, 0);
+    assert_eq!(
+        fs::read(target.join("Out.class")).unwrap(),
+        class(&format!("{OUT}/x"))
+    );
+}
