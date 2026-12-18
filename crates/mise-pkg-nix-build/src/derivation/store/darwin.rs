@@ -204,15 +204,11 @@ impl StorePlan {
             let _ = finished.send(());
         });
         let status = child.wait().map_err(SandboxError::Launch)?;
-        // Stop what the builder left running in its process group. One that
-        // left the group may still run, and hold the log open: stop waiting
-        // for its output after a moment. The outputs move out of its reach.
+        // Stop what the builder left running in its process group, then
+        // move the outputs out of reach of anything that left the group
+        // before waiting for the rest of the log, which such a process may
+        // hold open: stop waiting for it after a moment.
         let _ = rustix::process::kill_process_group(Pid::from_child(&child), Signal::KILL);
-        let _ = logged.recv_timeout(Duration::from_secs(1));
-        if !status.success() {
-            return Err(BuildError::Failed(status));
-        }
-
         let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
         let done = physical.join(DONE);
         fs::DirBuilder::new().mode(0o700).create(&done)?;
@@ -222,6 +218,11 @@ impl StorePlan {
                 result => result?,
             }
         }
+        let _ = logged.recv_timeout(Duration::from_secs(1));
+        if !status.success() {
+            return Err(BuildError::Failed(status));
+        }
+
         // The sandbox lets the builder create only its outputs, but check
         // the directory as Linux does.
         for entry in fs::read_dir(physical)? {
