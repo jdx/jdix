@@ -177,14 +177,12 @@ impl Derivation<'_> {
         )
     }
 
-    fn encode(
+    fn encoder(
         &self,
-        fields: &str,
-        inputs: &str,
         paths: &BTreeMap<String, String>,
         method: &str,
         digest: &str,
-    ) -> String {
+    ) -> impl Fn(&str, &str) -> String + use<> {
         let mut env = self.env.clone();
         let outputs = list(self.outputs.iter().map(|id| {
             let path = paths.get(*id).map_or("", String::as_str);
@@ -195,7 +193,7 @@ impl Derivation<'_> {
             env.into_iter()
                 .map(|(k, v)| format!("({},{})", quote(k), quote(v))),
         );
-        format!("Derive({outputs},{inputs},{fields},{vars})")
+        move |fields, inputs| format!("Derive({outputs},{inputs},{fields},{vars})")
     }
 
     /// Serialize a single fixed `out`. Preserve the supplied environment
@@ -216,7 +214,8 @@ impl Derivation<'_> {
         let output = identity::FixedOutput::from_hash(self.name, hash)
             .map_err(|_| invalid("invalid fixed output path"))?;
         let paths = BTreeMap::from([("out".to_owned(), output.path.clone())]);
-        let aterm = self.encode(&self.fields(), &self.file_inputs(), &paths, method, &digest);
+        let encode = self.encoder(&paths, method, &digest);
+        let aterm = encode(&self.fields(), &self.file_inputs());
         Ok(ComputedFixed {
             drv_path: self.drv_path(&aterm)?,
             aterm,
@@ -245,18 +244,21 @@ impl Derivation<'_> {
         }
         let masked_inputs = list(hashes.iter().map(|(key, ids)| edge(key, ids)));
         let fields = self.fields();
-        let encode = |inputs: &str, paths: &BTreeMap<String, String>| {
-            self.encode(&fields, inputs, paths, "", "")
+        let masked_hash = {
+            let encode = self.encoder(&BTreeMap::new(), "", "");
+            Sha256::digest(encode(&fields, &masked_inputs)).into()
         };
-        let masked_hash = Sha256::digest(encode(&masked_inputs, &BTreeMap::new())).into();
         let mut outputs = BTreeMap::new();
         for &id in &self.outputs {
             let path = identity::output(self.name, id, masked_hash)
                 .map_err(|_| invalid("invalid derivation output path"))?;
             outputs.insert(id.to_owned(), path);
         }
-        let input_hash = Sha256::digest(encode(&masked_inputs, &outputs)).into();
-        let aterm = encode(&self.file_inputs(), &outputs);
+        // Only the inputs change between the dependency hash and the file.
+        // Quote the resolved outputs and environment once for both.
+        let encode = self.encoder(&outputs, "", "");
+        let input_hash = Sha256::digest(encode(&fields, &masked_inputs)).into();
+        let aterm = encode(&fields, &self.file_inputs());
         let drv_path = self.drv_path(&aterm)?;
         Ok(Computed {
             aterm,
