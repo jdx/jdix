@@ -205,3 +205,64 @@ fn reject_invalid_identities_references_and_ambiguous_cache_keys() {
         ));
     }
 }
+
+#[test]
+fn candidate_order_defers_cycles_and_their_dependencies() {
+    // Both 5 and 6 reference 1. Although 1 sorts first, it cannot leave
+    // until both are gone. The 3-4 cycle keeps 2, but does not block 6.
+    let objects = [
+        object(6, &[1, 3]),
+        object(5, &[1, 5]),
+        object(4, &[2, 3]),
+        object(3, &[4]),
+        object(2, &[]),
+        object(1, &[1]),
+    ];
+    let entries = objects.each_ref().map(|o| entry(o, None));
+    let snapshot = plan(&inventory(&entries, &[]), 10, 0).unwrap();
+    let order = snapshot.candidate_order();
+    assert_eq!(order.ordered, [&objects[1], &objects[0], &objects[5]]);
+    assert_eq!(order.deferred, [&objects[4], &objects[3], &objects[2]]);
+    assert_eq!(snapshot.candidate_nar_bytes, 21);
+}
+
+#[test]
+fn every_interrupted_prefix_leaves_a_complete_graph() {
+    // Exhaust all directed graphs on three objects, including self-edges.
+    for edges in 0u16..512 {
+        let objects = [1, 2, 3].map(|id| {
+            let references = (1..=3)
+                .filter(|target| edges & (1 << (3 * (id - 1) + target - 1)) != 0)
+                .collect::<Vec<_>>();
+            object(id, &references)
+        });
+        let pin = root(&objects[0], RootKind::Pin);
+        for roots in [&[][..], &[pin][..]] {
+            let original = objects.each_ref().map(|o| entry(o, None));
+            let order = plan(&inventory(&original, roots), 10, 0)
+                .unwrap()
+                .candidate_order();
+            let mut entries = original.to_vec();
+            for next in order.ordered {
+                entries.retain(|e| e.object.store_path != next.store_path);
+                plan(&inventory(&entries, roots), 10, 0).unwrap();
+            }
+            let rest = plan(&inventory(&entries, roots), 10, 0).unwrap();
+            let candidates = rest
+                .objects
+                .iter()
+                .filter(|d| d.is_candidate())
+                .map(|d| d.object)
+                .collect::<Vec<_>>();
+            assert_eq!(order.deferred, candidates);
+            for blocked in candidates {
+                assert!(
+                    entries
+                        .iter()
+                        .any(|e| e.object.store_path != blocked.store_path
+                            && e.object.references.contains(&blocked.store_path))
+                );
+            }
+        }
+    }
+}
