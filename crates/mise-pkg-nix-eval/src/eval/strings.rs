@@ -271,7 +271,7 @@ impl<'a> Eval<'a> {
                         .or_insert_with(|| Rc::clone(&literal));
                 }
                 output.text.push_str(&copied);
-                let deps = output.context.entry(copied.into()).or_default();
+                let deps = output.context.dependencies(copied.into());
                 deps.path = true;
                 if path.is_empty() {
                     deps.archive_copy = Some(super::context::ArchiveCopy::Root(tree));

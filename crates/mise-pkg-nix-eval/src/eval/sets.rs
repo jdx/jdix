@@ -23,14 +23,14 @@ impl<'a> Eval<'a> {
     pub(super) fn map_attrs(&mut self, function: Id, set: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(set, depth)?;
         self.charge(32 * fields.len())?;
-        let mut mapped = Fields::with_capacity(fields.len());
+        let mut mapped = Vec::with_capacity(fields.len());
         for (name, value) in fields.iter() {
             // mapAttrs defers even the callback type check until selection.
             self.charge(name.len())?;
             let result = self.mapped_field(function, name, *value)?;
             mapped.push((name.clone(), result));
         }
-        Ok(Head::Set(Rc::new(mapped)))
+        Ok(Head::Set(Rc::new(mapped.into())))
     }
 
     // Both mapAttrs and zipAttrsWith delay the two callback applications
@@ -64,14 +64,14 @@ impl<'a> Eval<'a> {
         if removed.is_empty() {
             return Ok(Head::Set(fields));
         }
-        let mut kept = Fields::new();
+        let mut kept = Vec::new();
         for (name, value) in fields.iter() {
             self.charge_insert(name, removed.len())?;
             if !removed.contains(name.as_ref()) {
                 kept.push((name.clone(), *value));
             }
         }
-        Ok(Head::Set(Rc::new(kept)))
+        Ok(Head::Set(Rc::new(kept.into())))
     }
 
     pub(super) fn intersect_attrs(
@@ -90,7 +90,7 @@ impl<'a> Eval<'a> {
         } else {
             (&right, &left)
         };
-        let mut result = Fields::new();
+        let mut result = Vec::new();
         for (name, id) in small.iter() {
             self.charge(32)?;
             if let Some(other) = self.lookup(large, name)? {
@@ -98,7 +98,7 @@ impl<'a> Eval<'a> {
                 result.push((name.clone(), if scan_left { other } else { *id }));
             }
         }
-        Ok(Head::Set(Rc::new(result)))
+        Ok(Head::Set(Rc::new(result.into())))
     }
 
     pub(super) fn attr_names(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
@@ -131,14 +131,14 @@ impl<'a> Eval<'a> {
         }
         // Nix demands all names before checking that each winning record
         // contains a value. A later duplicate need not even provide one.
-        let mut fields = Fields::new();
+        let mut fields = Vec::new();
         for (name, record) in result {
             let value = self
                 .lookup(&record, "value")?
                 .ok_or_else(|| Error::Missing("value".into()))?;
             fields.push((name, value));
         }
-        Ok(Head::Set(Rc::new(fields)))
+        Ok(Head::Set(Rc::new(fields.into())))
     }
 }
 

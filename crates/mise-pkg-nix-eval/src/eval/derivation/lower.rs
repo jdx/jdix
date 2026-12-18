@@ -11,7 +11,7 @@ use std::rc::Rc;
 // Cache only the identities needed by dependents, never the full ATerm.
 struct Computed {
     drv_path: String,
-    outputs: BTreeMap<String, String>,
+    outputs: Rc<BTreeMap<String, String>>,
     input_hash: [u8; 32],
 }
 
@@ -27,11 +27,26 @@ pub(in crate::eval) struct Identities {
     pub(in crate::eval) copied_subpaths: BTreeMap<String, Rc<crate::bundle::SourcePath>>,
 }
 
-/// Keep each input as its path and output array until closure traversal.
-/// A separate JSON object per edge would overlap the evaluator heap.
+impl Identities {
+    pub(in crate::eval) fn take_records(&mut self) -> BTreeMap<String, Recorded> {
+        // Transfer ownership of shared output paths to the reachable records.
+        self.recipes.clear();
+        self.hashes.clear();
+        self.records.take().unwrap_or_default()
+    }
+}
+
+/// Defer constructing JSON objects for the environment, outputs and input
+/// edges until closure traversal, after the evaluator heap has been released.
 pub(in crate::eval) struct Recorded {
-    json: serde_json::Value,
-    pub(in crate::eval) outputs: BTreeMap<String, String>,
+    name: String,
+    system: String,
+    builder: String,
+    args: Vec<serde_json::Value>,
+    env: Vec<(String, serde_json::Value)>,
+    structured: Option<serde_json::Map<String, serde_json::Value>>,
+    fixed: Option<FixedHash>,
+    pub(in crate::eval) outputs: Rc<BTreeMap<String, String>>,
     inputs: Vec<(String, Vec<serde_json::Value>)>,
     sources: Vec<String>,
 }
@@ -58,21 +73,45 @@ fn supports_metadata(key: &str, structured: bool) -> bool {
 
 impl Recorded {
     pub(in crate::eval) fn finish(
-        mut self,
+        self,
         pending: &mut Vec<String>,
         sources: &mut BTreeSet<String>,
     ) -> (BTreeMap<String, String>, serde_json::Value) {
-        use serde_json::{Value, json};
-        let mut drvs = serde_json::Map::new();
+        use serde_json::{Map, Value, json};
+        let mut drvs = Map::new();
         for (path, outputs) in self.inputs {
             let mut input = json!({ "dynamicOutputs": {} });
             input["outputs"] = Value::Array(outputs);
             drvs.insert(bare(&path).to_owned(), input);
             pending.push(path);
         }
+        let mut env: Map<String, Value> = self.env.into_iter().collect();
+        let mut paths = Map::new();
+        for (name, path) in self.outputs.iter() {
+            env.insert(name.clone(), path.as_str().into());
+            paths.insert(
+                name.clone(),
+                match self.fixed {
+                    Some(hash) => json!({ "hash": hash.sri(), "method": hash.method() }),
+                    None => json!({ "path": bare(path) }),
+                },
+            );
+        }
+        let srcs: Vec<&str> = self.sources.iter().map(|path| bare(path)).collect();
+        let mut json = json!({ "version": 4, "inputs": { "srcs": srcs } });
         sources.extend(self.sources);
-        self.json["inputs"]["drvs"] = Value::Object(drvs);
-        (self.outputs, self.json)
+        json["name"] = Value::String(self.name);
+        json["system"] = Value::String(self.system);
+        json["builder"] = Value::String(self.builder);
+        json["args"] = Value::Array(self.args);
+        json["inputs"]["drvs"] = Value::Object(drvs);
+        // Move the completed subtrees into place. json! would serialize them again.
+        json["env"] = Value::Object(env);
+        json["outputs"] = Value::Object(paths);
+        if let Some(attrs) = self.structured {
+            json["structuredAttrs"] = Value::Object(attrs);
+        }
+        (Rc::unwrap_or_clone(self.outputs), json)
     }
 
     // Version 4 names store objects by their base names. Structured
@@ -80,47 +119,27 @@ impl Recorded {
     fn new(
         recipe: &Derivation<'_>,
         structured: Option<serde_json::Map<String, serde_json::Value>>,
-        outputs: &BTreeMap<String, String>,
-        fixed: Option<&FixedHash>,
+        outputs: Rc<BTreeMap<String, String>>,
+        fixed: Option<FixedHash>,
     ) -> Self {
-        use serde_json::{Map, Value, json};
-        let mut env: Map<String, Value> = match structured {
-            Some(_) => Map::new(),
+        use serde_json::Value;
+        let env = match structured {
+            Some(_) => Vec::new(),
             None => recipe
                 .env
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), Value::from(*v)))
                 .collect(),
         };
-        let mut paths = Map::new();
-        for (name, path) in outputs {
-            env.insert(name.clone(), path.as_str().into());
-            paths.insert(
-                name.clone(),
-                match fixed {
-                    Some(hash) => json!({ "hash": hash.sri(), "method": hash.method() }),
-                    None => json!({ "path": bare(path) }),
-                },
-            );
-        }
-        let srcs: Vec<&str> = recipe.sources.iter().map(|path| bare(path)).collect();
-        let mut json = json!({
-            "version": 4,
-            "name": recipe.name,
-            "system": recipe.system,
-            "builder": recipe.builder,
-            "args": recipe.args,
-            "inputs": { "srcs": srcs },
-        });
-        // Move the completed subtrees into place. json! would serialize them again.
-        json["env"] = Value::Object(env);
-        json["outputs"] = Value::Object(paths);
-        if let Some(attrs) = structured {
-            json["structuredAttrs"] = Value::Object(attrs);
-        }
         Self {
-            json,
-            outputs: outputs.clone(),
+            name: recipe.name.to_owned(),
+            system: recipe.system.to_owned(),
+            builder: recipe.builder.to_owned(),
+            args: recipe.args.iter().map(|v| Value::from(*v)).collect(),
+            structured,
+            fixed,
+            env,
+            outputs,
             inputs: recipe
                 .inputs
                 .iter()
@@ -284,7 +303,7 @@ impl<'a> Eval<'a> {
         }
         let mut inputs = BTreeMap::new();
         let mut sources = BTreeSet::new();
-        for (path, deps) in &context {
+        for (path, deps) in context.iter() {
             if deps.all_outputs {
                 return Err(Error::Unsupported("deep derivation dependency"));
             }
@@ -356,7 +375,7 @@ impl<'a> Eval<'a> {
             let fixed = recipe
                 .compute_fixed(hash)
                 .map_err(|_| Error::Unsupported("invalid fixed derivation fields"))?;
-            let outputs = BTreeMap::from([("out".to_owned(), fixed.output.path)]);
+            let outputs = Rc::new(BTreeMap::from([("out".to_owned(), fixed.output.path)]));
             if let Some(records) = &mut self.identities.records {
                 self.budget = self
                     .budget
@@ -364,7 +383,7 @@ impl<'a> Eval<'a> {
                     .ok_or(Error::Limit)?;
                 records.insert(
                     fixed.drv_path.clone(),
-                    Recorded::new(&recipe, structured, &outputs, Some(&hash)),
+                    Recorded::new(&recipe, structured, outputs.clone(), Some(hash)),
                 );
             }
             Ok(Computed {
@@ -379,6 +398,7 @@ impl<'a> Eval<'a> {
             let ordinary = recipe
                 .compute()
                 .map_err(|_| Error::Unsupported("invalid derivation fields"))?;
+            let outputs = Rc::new(ordinary.outputs);
             if let Some(records) = &mut self.identities.records {
                 self.budget = self
                     .budget
@@ -386,12 +406,12 @@ impl<'a> Eval<'a> {
                     .ok_or(Error::Limit)?;
                 records.insert(
                     ordinary.drv_path.clone(),
-                    Recorded::new(&recipe, structured, &ordinary.outputs, None),
+                    Recorded::new(&recipe, structured, outputs.clone(), None),
                 );
             }
             Ok(Computed {
                 drv_path: ordinary.drv_path,
-                outputs: ordinary.outputs,
+                outputs,
                 input_hash: ordinary.input_hash,
             })
         }

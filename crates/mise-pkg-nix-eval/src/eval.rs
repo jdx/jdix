@@ -17,6 +17,7 @@ mod fetch_tree;
 #[cfg(feature = "verified-sources")]
 mod fetch_url;
 mod field_name;
+mod fields;
 mod flakes;
 mod imports;
 mod inspect;
@@ -41,6 +42,7 @@ use crate::{Error, Result, Value};
 use builtins::Primitive;
 use context::{Context, StringBuffer};
 use field_name::FieldName;
+use fields::Fields;
 pub(crate) use flakes::graph_package;
 use imports::Imports;
 use inspect::Kind;
@@ -54,8 +56,6 @@ type Id = usize;
 const MAX_DATA_DEPTH: usize = 64;
 pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
-// Sorted for metered binary search. Only computed names need owned storage.
-type Fields<'a> = Vec<(FieldName<'a>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;
 
 struct Scope<'a> {
@@ -166,7 +166,7 @@ struct Eval<'a> {
     names: field_name::Names<'a>,
     empty_list: Rc<[Id]>,
     heap: Vec<Thunk<'a>>,
-    positions: Vec<(Id, Option<&'a crate::parse::Position>)>,
+    positions: position::Positions<'a>,
     order: &'a IdentifierOrder,
     budget: usize,
     depth_limit: usize,
@@ -241,7 +241,9 @@ pub(crate) fn package<'a>(
     // The outputs function receives its own result lazily. Demanding self
     // while computing the outer set is a strict cycle.
     let this = eval.push(Thunk::Busy);
-    let args = eval.push(Thunk::Done(Head::Set(Rc::new(vec![("self".into(), this)]))));
+    let args = eval.push(Thunk::Done(Head::Set(Rc::new(
+        vec![("self".into(), this)].into(),
+    ))));
     let Head::Set(fields) = eval.apply(outputs, args, 0)? else {
         return Err(Error::Type("flake outputs attribute set"));
     };
@@ -252,7 +254,7 @@ pub(crate) fn package<'a>(
     // self.outputs.packages share the original thunks and cycle detection.
     // The root-only planner has checked both the declarations and lock
     // for external inputs. The self argument is not a declared input.
-    eval.heap[this] = Thunk::Done(eval.flake(fields, Rc::new(Fields::new()), None)?);
+    eval.heap[this] = Thunk::Done(eval.flake(fields, Rc::default(), None)?);
     let packages = eval.force(packages, 0)?;
     eval.recipe(packages, system, name)
 }
@@ -286,7 +288,7 @@ impl<'a> Eval<'a> {
             heap: Vec::new(),
             names: Default::default(),
             empty_list: Rc::default(),
-            positions: Vec::new(),
+            positions: position::Positions::default(),
             order,
             budget: WORK_BUDGET,
             depth_limit: 96,
@@ -519,8 +521,8 @@ impl<'a> Eval<'a> {
     // Remember where the innermost failing binding was defined. Only
     // bindings parsed from archive modules have recorded positions.
     fn locate(&mut self, id: Id) {
-        if let Ok(index) = self.positions.binary_search_by_key(&id, |(id, _)| *id) {
-            self.error_at = self.positions[index].1;
+        if let Some(pos) = self.positions.get(id) {
+            self.error_at = pos;
         }
     }
 

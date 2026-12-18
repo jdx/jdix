@@ -221,7 +221,7 @@ impl<'a> Eval<'a> {
                 overlay.into_iter().collect(),
             ))));
         }
-        let mut inputs = Fields::new();
+        let mut inputs = Vec::new();
         for (name, label) in node.inputs {
             self.charge(128 + name.len())?;
             let id = *ids
@@ -229,7 +229,7 @@ impl<'a> Eval<'a> {
                 .ok_or_else(|| Error::MissingSource(label.clone()))?;
             inputs.push((FieldName::from(name.clone()), id));
         }
-        let inputs = Rc::new(inputs);
+        let inputs = Rc::new(Fields::Flat(inputs));
         let kind = self.push(Thunk::Done(Head::String("flake".into())));
         let input_set = self.push(Thunk::Done(Head::Set(inputs.clone())));
         overlay.insert(FieldName::from("inputs"), input_set);
@@ -262,13 +262,13 @@ impl<'a> Eval<'a> {
         let entry = self.module(call.tree, &call.path)?;
         let module = self.force(entry, depth + 1)?;
         let outputs = self.select(module, "outputs", depth + 1)?;
-        let mut args = call.inputs.to_vec();
+        let mut args = call.inputs.iter().cloned().collect::<Vec<_>>();
         let at = args.partition_point(|(key, _)| key.as_ref() < "self");
         if args.get(at).is_some_and(|(key, _)| key == "self") {
             return Err(Error::Duplicate("self".into()));
         }
         args.insert(at, (FieldName::from("self"), this));
-        let arg = self.push(Thunk::Done(Head::Set(Rc::new(args))));
+        let arg = self.push(Thunk::Done(Head::Set(Rc::new(args.into()))));
         let Head::Set(fields) = self.apply(outputs, arg, depth + 1)? else {
             return Err(Error::Type("flake outputs attribute set"));
         };
@@ -292,7 +292,7 @@ impl<'a> Eval<'a> {
         // Selection has forced all required paths. Release the thunks before
         // expanding each reachable input edge into its version 4 JSON object.
         self.heap = Vec::new();
-        let mut records = self.identities.records.take().unwrap_or_default();
+        let mut records = self.identities.take_records();
         let mut derivations = BTreeMap::new();
         let mut sources = BTreeSet::new();
         let mut pending = vec![drv_path.clone()];
