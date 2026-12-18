@@ -398,7 +398,13 @@ fn copy_node(
         // Scanning and validating the embedded binary tables needs the whole
         // file. Avoid unbounded allocations for unexpectedly large artifacts.
         let mut data = read_file(input, INPUT_LIMIT)?;
-        let sign = if !executable && depth == 4 && crate::terminfo::candidate(input, &data) {
+        // Renaming the store directory keeps every length, so terminfo
+        // records need none of their prefix-mode checks.
+        let sign = if !paths.renames_store()
+            && !executable
+            && depth == 4
+            && crate::terminfo::candidate(input, &data)
+        {
             crate::terminfo::rewrite(input, &mut data, paths, source).map(|()| {
                 state.report.terminfo_files_changed += 1;
                 false
@@ -406,7 +412,7 @@ fn copy_node(
         } else {
             binary::rewrite(&mut data, paths, &mut state.report).and_then(|sign| {
                 if binary::checked_python_bytecode(&data)
-                    && let Some(py) = python_source(input, depth)?
+                    && let Some(py) = cache_source(input, depth, paths)?
                     && binary::python_source_hash(&mut data, &read_file(&py, INPUT_LIMIT)?, paths)?
                 {
                     state.report.python_source_hashes_changed += 1;
@@ -443,6 +449,18 @@ fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Re
         ));
     }
     Ok(())
+}
+
+// The source whose hash a checked cache records. Renaming the store
+// directory keeps every link valid, so a source this cannot follow inside the
+// object keeps its hash: CPython then compiles it in memory if it changed.
+fn cache_source(pyc: &Path, depth: usize, paths: &Paths) -> io::Result<Option<PathBuf>> {
+    match python_source(pyc, depth) {
+        Err(error) if paths.renames_store() && error.kind() == io::ErrorKind::Unsupported => {
+            Ok(None)
+        }
+        found => found,
+    }
 }
 
 // PEP 3147: `dir/__pycache__/stem.tag[.opt-N].pyc` caches `dir/stem.py`,

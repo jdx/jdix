@@ -612,3 +612,92 @@ fn store_renaming_streams_case_aliases_whole() {
     let longer = format!("{alias}-docs");
     stream(&longer, CHUNK - alias.len()).unwrap();
 }
+
+/// A CPython 3.12 module whose constants are `strings`, each followed by the
+/// marshal tag `N` (None), which is also a store name byte.
+fn pyc(flags: u32, strings: &[&str]) -> Vec<u8> {
+    let short = |text: &str| [&[b'z', text.len() as u8], text.as_bytes()].concat();
+    let mut data = 3531u16.to_le_bytes().to_vec();
+    data.extend_from_slice(b"\r\n");
+    data.extend(flags.to_le_bytes());
+    data.extend([7; 8]);
+    data.push(0xe3);
+    data.extend([0; 20]);
+    data.extend(b"s\0\0\0\0)");
+    data.push(2 * strings.len() as u8);
+    for string in strings {
+        data.extend(short(string));
+        data.push(b'N');
+    }
+    data.extend(b")\0)\0s\0\0\0\0");
+    for text in ["x.py", "<module>", "<module>"] {
+        data.extend(short(text));
+    }
+    data.extend([1, 0, 0, 0]);
+    data.extend(b"s\0\0\0\0s\0\0\0\0");
+    data
+}
+
+/// Marshal strings carry their lengths, so a tag right after one is not part
+/// of the name it ends with. Case aliases inside a string are still refused.
+#[test]
+fn store_renaming_reads_python_strings_whole() {
+    let caps = format!("{LIB}n");
+    let objects = [object(LIB), object(&caps)];
+    let dir = Path::new("/tmp/abcde");
+    let paths = crate::paths::Paths::store(dir, &objects).unwrap();
+    let mut report = crate::Report::default();
+    let mut data = pyc(1, &[LIB]);
+    assert!(!crate::binary::rewrite(&mut data, &paths, &mut report).unwrap());
+    assert_eq!(data, pyc(1, &[&LIB.replace("/nix/store", "/tmp/abcde")]));
+    assert_eq!(report.python_bytecode_changed, 1);
+
+    let mut data = pyc(1, &[LIB, &format!("{LIB}N")]);
+    let error = crate::binary::rewrite(&mut data, &paths, &mut report).unwrap_err();
+    assert!(error.to_string().contains("lib-1.0N"), "{error}");
+}
+
+/// A terminfo record may name another object's tabset files, which prefix
+/// relocation refuses. Renaming the store directory moves them in place.
+#[test]
+fn store_relocation_renames_terminfo_paths_of_other_objects() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let entries = trees[0].1.join("share/terminfo/x");
+    fs::create_dir_all(&entries).unwrap();
+    fs::write(entries.join("x"), super::terminfo::record(LIB, false)).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    relocate_store(&trees, dir).unwrap();
+    let local = LIB.replace("/nix/store", dir.to_str().unwrap());
+    let copy = dir
+        .join(&TOOL["/nix/store/".len()..])
+        .join("share/terminfo/x/x");
+    assert_eq!(
+        fs::read(copy).unwrap(),
+        super::terminfo::record(&local, false)
+    );
+}
+
+/// A checked cache whose source links to another object keeps its hash
+/// when renaming the store directory, which keeps the link valid.
+#[test]
+fn store_relocation_keeps_caches_of_linked_sources() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    fs::write(trees[0].1.join("x.py"), "X = 1\n").unwrap();
+    let py = trees[1].1.join("lib/py");
+    fs::create_dir_all(py.join("__pycache__")).unwrap();
+    symlink(format!("{TOOL}/x.py"), py.join("x.py")).unwrap();
+    let cache = pyc(3, &[TOOL]);
+    fs::write(py.join("__pycache__/x.cpython-312.pyc"), &cache).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 0);
+    let copy = dir
+        .join(&LIB["/nix/store/".len()..])
+        .join("lib/py/__pycache__/x.cpython-312.pyc");
+    let local = TOOL.replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(fs::read(copy).unwrap(), pyc(3, &[&local]));
+}
