@@ -301,8 +301,11 @@ let sources = FlakeSources::verify(lock, lock_sha256, &fetched.archives())?;
 | `gitlab` | `https://<host or gitlab.com>/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?sha=<rev>` |
 | `tarball` | The locked `url`, which must use HTTPS and contain no credentials |
 | `git` | Git smart HTTP (protocol version 2) at the locked `url`, which must use HTTPS and contain no credentials, query or fragment. Needs `FetchedSources::fetch_with` |
+| `path` | Cache only. A bare indirect `nixpkgs` input must lock the exact `/nix/store/<hash>-source` identity derived from its SHA-256 NAR hash. |
 
-Every other type, including `path`, `indirect` and `mercurial`, fails with `BuildError::Unsupported` before any request is made. So do fetcher attributes that could change the tree, such as `submodules`.
+Use `fetch_cached` or `fetch_with` for this path form. The evaluator never opens the path, contacts a registry or downloads a replacement. It checks the canonical store identity and re-verifies the entire cached NAR against the trusted lock. Missing or corrupt data fails before any download. Relative paths and other host paths remain unsupported.
+
+Every other type, including `indirect` and `mercurial`, fails with `BuildError::Unsupported` before any request is made. So do fetcher attributes that could change the tree, such as `submodules`.
 
 Each archive is decompressed (gzip, xz, plain tar or, on Linux and macOS, zstd) and unpacked in memory. Nothing is written to disk. As in current Nix, a lone top-level directory is stripped (otherwise the archive root is kept) and the tree is serialized as a NAR, with sorted entries, only the executable bit and symlinks kept as links. The NAR's SHA-256 must match the node's `narHash` before anything is returned. Absolute paths, `..`, device files, FIFOs and hard links to anything but an earlier regular file in the same archive are rejected. Xz dictionaries are limited to 96 MiB of decoder memory, zstd windows to 64 MiB and each GNU long-name or PAX record to 64 KiB. File contents, names and link targets are charged to the NAR budget as they are read.
 
@@ -310,7 +313,9 @@ Labels with identical pins share one download, and `archives()` still returns on
 
 For official nixexprs archives, `mise_pkg_nix_build::nixos_release_path(url)` returns the validated key relative to `https://releases.nixos.org/`. For example, a `nixos-25.05` channel declaration can lock a `nixos/25.05/nixos-25.05.BUILD.REVISION/nixexprs.tar.xz` archive. Only use the locked release URL and disable redirects. The recognizer checks the URL shape. The evaluator checks the channel, the archive name and the twelve-digit revision prefix against the authenticated lock.
 
-`FlakeSources::verify` currently accepts `github` and `gitlab` nodes on the default host, pinned official stable and unstable nixexprs release archives and pinned `git+https://github.com/OWNER/REPO[.git]` inputs. Git declarations can include a single matching `?shallow=1`, `?rev=FULL_REV` or simple `?ref=NAME`. The evaluator keeps Git trees distinct from forge archives and rejects Git subdirectory selectors. Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
+`FlakeSources::verify` currently accepts `github` and `gitlab` nodes on the default host, pinned official stable and unstable nixexprs release archives and pinned `git+https://github.com/OWNER/REPO[.git]` inputs. Git declarations can include a single matching `?shallow=1`, `?rev=FULL_REV` or simple `?ref=NAME`. The evaluator keeps Git trees distinct from forge archives and rejects Git subdirectory selectors. The cache-only path input described above and two additional tarball forms can be evaluated. A literal `https://github.com/OWNER/REPO/archive/FULL_REV.tar.gz` input must have the same URL in its original and locked fields. A bare indirect `nixpkgs` input can pin a `DeterminateSystems/nixpkgs-weekly` archive at `api.flakehub.com` whose version, revision and revision count agree with the lock. The caller still authenticates the lock and decides which hosts its transport permits.
+
+Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
 #### Git inputs
 

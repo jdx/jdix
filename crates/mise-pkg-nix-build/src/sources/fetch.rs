@@ -180,7 +180,9 @@ impl FetchedSources {
             _ => BuildError::Invalid(format!("flake lock: {err}")),
         })?;
         // Group labels by the exact download and expected hash.
-        let mut unique: BTreeMap<(String, &str), (&FetchPin, Vec<&str>)> = BTreeMap::new();
+        // Cache-only keys sort ahead of downloads. A miss or invalid
+        // cache entry must fail before any transport call can populate it.
+        let mut unique = BTreeMap::new();
         let mut infos = BTreeMap::new();
         for (label, pin) in &pins {
             if let Location::Git {
@@ -207,7 +209,7 @@ impl FetchedSources {
                 );
             }
             unique
-                .entry((url(label, pin)?, &pin.nar_hash))
+                .entry((download_key(label, pin)?, pin.nar_hash.as_str()))
                 .or_insert_with(|| (pin, Vec::new()))
                 .1
                 .push(label);
@@ -262,7 +264,15 @@ impl FetchedSources {
                         limits,
                         shared[0],
                     )?,
-                    _ => download(&mut send, &url, nar_hash, limits, shared[0])?,
+                    _ => {
+                        let url = url.ok_or_else(|| {
+                            BuildError::Unsupported(format!(
+                                "source node {:?}: verified source missing from cache",
+                                shared[0]
+                            ))
+                        })?;
+                        download(&mut send, &url, nar_hash, limits, shared[0])?
+                    }
                 };
                 cache.store(nar_hash, input.0.nar())?;
                 downloads += 1;
@@ -362,9 +372,10 @@ fn download<R: Read>(
     Ok((unpacked.archive, entries))
 }
 
-/// The archive URL Nix's fetchers use for a pin.
-fn url(label: &str, pin: &FetchPin) -> Result<String, BuildError> {
-    Ok(match &pin.location {
+/// The transport key for a pin. A cache-only input has no download URL.
+fn download_key(label: &str, pin: &FetchPin) -> Result<Option<String>, BuildError> {
+    let key = match &pin.location {
+        Location::CachedPath => return Ok(None),
         Location::Forge {
             forge: Forge::Github,
             host: None,
@@ -409,7 +420,8 @@ fn url(label: &str, pin: &FetchPin) -> Result<String, BuildError> {
                 "source node {label:?}: unsupported location"
             )));
         }
-    })
+    };
+    Ok(Some(key))
 }
 
 #[cfg(test)]

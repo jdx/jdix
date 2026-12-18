@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Location {
+    /// Never open a host path or try a download. Use an existing NAR by hash.
+    CachedPath,
     /// A full commit on a forge. `host` is `None` for github.com or gitlab.com.
     Forge {
         forge: Forge,
@@ -90,8 +92,10 @@ impl FetchPin {
 /// List the fetchable pin of every non-root node in a v7 lock, keyed by node
 /// label. Unlike [super::resolve], this accepts `github` and `gitlab` nodes on
 /// any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
-/// URL. Every other input type, such as `path`, `indirect` or `mercurial`,
-/// fails with [Error::UnsupportedType]. It does not resolve or check edges.
+/// URL. With `verified-sources`, an indirect nixpkgs lock pointing to the
+/// exact content-addressed store path can return [Location::CachedPath].
+/// This never grants filesystem access. Other input types
+/// fail with [Error::UnsupportedType]. It does not resolve or check edges.
 ///
 /// The same size and label limits apply as for [super::resolve]. Fetcher
 /// attributes that could change the unpacked tree are rejected. A `git` node
@@ -129,6 +133,13 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     let allowed: &[&str] = match kind {
         "github" | "gitlab" => &["host", "owner", "repo", "rev"],
         "tarball" => &["url", "rev"],
+        #[cfg(feature = "verified-sources")]
+        "path" if attrs.contains_key("path") => {
+            return super::cached_path::source(id, node).map(|source| FetchPin {
+                location: Location::CachedPath,
+                nar_hash: source.nar_hash,
+            });
+        }
         "git" => return parse_git(id, attrs),
         _ => return Err(at_node(id, Error::UnsupportedType(kind.into()))),
     };

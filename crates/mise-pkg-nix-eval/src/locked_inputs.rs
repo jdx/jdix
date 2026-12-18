@@ -10,6 +10,9 @@
 //! [fetch_pins] lists download locations without contacting them.
 //! With `verified-sources`, the `verified` module accepts full archive indexes.
 
+mod archives;
+#[cfg(feature = "verified-sources")]
+mod cached_path;
 mod declarations;
 mod fetch;
 mod git;
