@@ -1,6 +1,5 @@
 use super::{Entry, Indexed, LargeSource, VerifiedSource, io};
 use base64::prelude::*;
-use std::collections::BTreeMap;
 
 impl<'a> LargeSource<'a> {
     /// Re-root an interpolated directory copy at its own NAR boundary.
@@ -22,7 +21,9 @@ impl<'a> LargeSource<'a> {
             return Ok(None);
         }
         let (digest, nar_size) = self.node_digest(&resolved, &mut charge)?;
-        let mut entries = BTreeMap::new();
+        // The root sorts first and stripping a common prefix preserves
+        // the order of all remaining entries.
+        let mut entries = Vec::new();
         let mut insert = |suffix: &[u8], indexed: &Indexed<'a>| -> io::Result<()> {
             let link_bytes = match &indexed.entry {
                 Entry::Symlink { target } => target.len(),
@@ -46,19 +47,19 @@ impl<'a> LargeSource<'a> {
                     target: target.clone(),
                 },
             };
-            entries.insert(
+            entries.push((
                 Box::<[u8]>::from(suffix),
                 Indexed {
                     entry,
                     node: indexed.node,
                 },
-            );
+            ));
             Ok(())
         };
-        insert(b"", &self.0.entries[resolved.as_bytes()])?;
-        let prefix = format!("{resolved}/").into_bytes().into_boxed_slice();
-        for (key, indexed) in self.0.entries.range(prefix.clone()..) {
-            let Some(suffix) = key.strip_prefix(prefix.as_ref()) else {
+        insert(b"", self.indexed(&resolved)?)?;
+        let prefix = format!("{resolved}/").into_bytes();
+        for (key, indexed) in self.0.entries_from(&prefix) {
+            let Some(suffix) = key.strip_prefix(prefix.as_slice()) else {
                 break;
             };
             insert(suffix, indexed)?;
