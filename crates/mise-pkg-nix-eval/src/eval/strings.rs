@@ -289,10 +289,15 @@ impl<'a> Eval<'a> {
                         self.identities.persistent_copies.insert(copied.clone());
                     }
                     // A filtered view of a locked input is neither, but the
-                    // closure must still export its retained files.
+                    // closure must still export its retained files. So must
+                    // it any copy of a locked input, whole or in part: Nix
+                    // stores a copy of /nix/store/<hash>-source under the
+                    // name <hash>-source, which no cache has. A whole copy
+                    // of the root is planned from the snapshot itself.
                     let local =
                         bundle.is_local_root_tree(tree) || bundle.filtered_copy(tree).is_some();
-                    if imported || (!flake_root && local) {
+                    let input = bundle.is_locked_input_tree(tree);
+                    if imported || input || (!flake_root && local) {
                         self.identities
                             .copied_subpaths
                             .entry(copied.clone())

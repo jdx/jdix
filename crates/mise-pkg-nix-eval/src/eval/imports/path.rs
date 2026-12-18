@@ -219,10 +219,9 @@ impl<'a> Eval<'a> {
                         .or_insert((tree, resolved));
                 }
             } else if self.identities.records.is_some()
-                && self
-                    .imports
-                    .as_ref()
-                    .is_some_and(|i| i.bundle.is_import_tree(tree))
+                && self.imports.as_ref().is_some_and(|i| {
+                    i.bundle.is_import_tree(tree) || i.bundle.is_locked_input_tree(tree)
+                })
             {
                 // builtins.path copies the target of a final link. Retain
                 // that exact node until the reachable sources are known.

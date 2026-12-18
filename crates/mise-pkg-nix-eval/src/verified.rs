@@ -231,7 +231,8 @@ pub struct FlakeClosure {
     /// copied files, `builtins.toFile` text and whole flake inputs.
     pub sources: BTreeSet<String>,
     /// Canonical NARs from filtered sources, root flake subpaths and copies
-    /// of imported outputs, keyed by their referenced store paths. An imported
+    /// of locked inputs or imported outputs, keyed by their referenced store
+    /// paths. A copy of a whole input has the input's archive. An imported
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
