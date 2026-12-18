@@ -834,6 +834,9 @@ def main():
                         help="compare with the network, so both sides can fetch and cache "
                              "sources that evaluation locks itself")
     args = parser.parse_args()
+    # Every command's cleanup looks up its process group.
+    if not shutil.which("pgrep"):
+        sys.exit("pgrep is required to stop each command's process group")
     # A closed terminal or a plain kill stops the commands as Ctrl-C does.
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)
