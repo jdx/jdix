@@ -105,3 +105,54 @@ fn stops_before_requesting_a_ninth_output() {
     assert!(error.to_string().contains("limit exceeded"), "{error}");
     assert_eq!(calls, 8);
 }
+
+#[test]
+fn closure_profile_is_local_and_survives_generated_input_retries() {
+    use mise_pkg_nix_build::{ClosureProfile, EvaluationStep};
+
+    // Each pass must cross the default depth limit before seeing the import.
+    let deep = "let go = n: if n == 0 then true else go (n - 1); in assert go 560;";
+    let root = snapshot(&format!(r#"{deep} import (mk "first")"#));
+    let inputs = root.fetch(no_network).unwrap();
+    let select = Installable::Package("default");
+    let check_limit = |error: BuildError| {
+        assert!(error.to_string().contains("evaluator limits"), "{error}");
+    };
+    check_limit(
+        root.plan_evaluation(&inputs, SYSTEM, select, &[], &[])
+            .unwrap_err(),
+    );
+
+    let root = root.with_closure_profile(ClosureProfile::Nixpkgs);
+    let EvaluationStep::NeedsOutput { producer, .. } = root
+        .plan_evaluation(&inputs, SYSTEM, select, &[], &[])
+        .unwrap()
+    else {
+        panic!("expected an import");
+    };
+    let resolved = root
+        .resolve_with_imports_trusted(&inputs, SYSTEM, select, &[], |next| {
+            assert_eq!(next.drv_path, producer.drv_path);
+            Ok((next.outputs()["out"].clone(), generated("answer")))
+        })
+        .unwrap();
+    assert_eq!(
+        resolved.closure.drv_path,
+        root.closure(&inputs, SYSTEM, "expected").unwrap().drv_path
+    );
+    // The larger budget alone cannot read generated outputs.
+    assert!(root.resolve_installable(&inputs, SYSTEM, select).is_err());
+    let plain = snapshot(&format!(r#"{deep} "answer""#));
+    check_limit(plain.closure(&inputs, SYSTEM, "default").unwrap_err());
+    let plain = plain.with_closure_profile(ClosureProfile::Nixpkgs);
+    assert_eq!(
+        plain.closure(&inputs, SYSTEM, "default").unwrap().drv_path,
+        resolved.closure.drv_path
+    );
+    check_limit(
+        plain
+            .with_closure_profile(ClosureProfile::Standard)
+            .closure(&inputs, SYSTEM, "default")
+            .unwrap_err(),
+    );
+}

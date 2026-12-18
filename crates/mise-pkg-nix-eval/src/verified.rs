@@ -17,7 +17,8 @@ pub use fetch_tree::{FetchTree, SourceOptions};
 pub use import::{ImportRequest, ImportedOutput};
 pub use plan::{EvaluationStep, plan_installable_at};
 
-use crate::archive::{Limits, on_worker};
+pub use crate::archive::ClosureProfile;
+use crate::archive::on_worker;
 use crate::bundle::{Bundle, TreeId};
 use crate::eval::closure::{self, LockedNode, Meta};
 use crate::locked_inputs::{self, FlakeInput, Prepared};
@@ -362,6 +363,10 @@ pub fn resolve_installable_at_with_git(
 /// evaluator to read that output for an exact derivation reference.
 /// If the returned graph also needs an output read during evaluation,
 /// evaluation fails before a builder can select different bytes for it.
+///
+/// Set [SourceOptions::profile] to [ClosureProfile::Nixpkgs] only if the
+/// caller has budgeted for a larger evaluation. The evaluator never retries
+/// with higher limits or selects a profile based on flake contents.
 pub fn resolve_installable_at_with_sources(
     lock: &str,
     root: &LargeSource<'_>,
@@ -436,7 +441,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
         trees.insert(label.clone(), (TreeId::archive(sources.len()), path));
         sources.push(archive);
     }
-    let limits = Limits::verified_closure();
+    let limits = options.profile.limits();
     let (found, ignored_nix_config, imported_outputs) = on_worker(&limits, || {
         let (bundle, expr) = Bundle::from_archives_with_extras(
             "null",

@@ -6,7 +6,9 @@
 mod builtins;
 
 use mise_pkg_nix_eval::Error;
-use mise_pkg_nix_eval::verified::{FlakeClosure, Installable, flake_closure, installable_closure};
+use mise_pkg_nix_eval::verified::{
+    ClosureProfile, FlakeClosure, Installable, flake_closure, installable_closure,
+};
 use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -107,6 +109,113 @@ fn names(closure: &FlakeClosure) -> Vec<&str> {
         .collect();
     names.sort();
     names
+}
+
+fn profiled(data: &Archive, profile: ClosureProfile) -> Result<FlakeClosure, Error> {
+    use mise_pkg_nix_eval::verified::{SourceOptions, resolve_installable_at_with_sources};
+
+    let root = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    Ok(resolve_installable_at_with_sources(
+        &lock(json!({}), json!({})),
+        &root,
+        "",
+        &BTreeMap::new(),
+        SYSTEM,
+        Installable::Package("default"),
+        SourceOptions {
+            profile,
+            ..Default::default()
+        },
+    )?
+    .closure)
+}
+
+#[test]
+fn extra_file_slots_require_an_explicit_closure_profile_on_each_call() {
+    // The synthetic entry point and flake.nix also occupy file slots.
+    let modules: Vec<_> = (0..2047).map(|i| format!("m{i}.nix")).collect();
+    let reads = modules
+        .iter()
+        .map(|name| format!("(import ./{name}) "))
+        .collect::<String>();
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = "large";
+            system = "x86_64-linux";
+            builder = "/never";
+            result = builtins.concatStringsSep "" [ READS ];
+        };
+    }; }"#
+        .replace("READS", &reads);
+    let mut files = vec![("flake.nix", flake.as_str())];
+    files.extend(modules.iter().map(|m| (m.as_str(), r#""x""#)));
+    let data = archive(&files);
+    let standard = || profiled(&data, ClosureProfile::default()).unwrap_err();
+    assert_eq!(standard().root(), &Error::Limit);
+    let plan = profiled(&data, ClosureProfile::Nixpkgs).unwrap();
+    assert_eq!(
+        plan.derivations[&plan.drv_path].json["env"]["result"],
+        "x".repeat(modules.len())
+    );
+    assert_eq!(standard().root(), &Error::Limit);
+}
+
+#[test]
+fn large_recipe_arrays_are_bounded_and_require_the_nixpkgs_profile() {
+    let flake = r#"{ outputs = { self }: {
+        packages.x86_64-linux.default = derivation {
+            name = (builtins.head (builtins.fromJSON (builtins.readFile ./recipes.json))).name;
+            system = "x86_64-linux";
+            builder = "/never";
+        };
+    }; }"#;
+    let evaluate = |text: &str, profile| {
+        profiled(
+            &archive(&[("flake.nix", flake), ("recipes.json", text)]),
+            profile,
+        )
+    };
+    let mut recipes = String::from(r#"[{"name":"example"}]"#);
+    recipes.extend(std::iter::repeat_n(' ', (7 << 19) - recipes.len()));
+    assert_eq!(
+        evaluate(&recipes, ClosureProfile::Standard)
+            .unwrap_err()
+            .root(),
+        &Error::Limit
+    );
+    let plan = evaluate(&recipes, ClosureProfile::Nixpkgs).unwrap();
+    assert_eq!(names(&plan), ["example"]);
+    recipes.push(' ');
+    assert_eq!(
+        evaluate(&recipes, ClosureProfile::Nixpkgs)
+            .unwrap_err()
+            .root(),
+        &Error::Limit
+    );
+}
+
+#[test]
+fn deeper_closure_calls_still_have_a_hard_limit() {
+    let count = |n: usize, profile| {
+        let flake = r#"{ outputs = { self }: {
+            packages.x86_64-linux.default = derivation {
+                name = let go = n: if n == 0 then "ok" else go (n - 1); in go COUNT;
+                system = "x86_64-linux";
+                builder = "/never";
+            };
+        }; }"#
+            .replace("COUNT", &n.to_string());
+        profiled(&archive(&[("flake.nix", &flake)]), profile)
+    };
+    assert_eq!(
+        count(560, ClosureProfile::Standard).unwrap_err().root(),
+        &Error::Limit
+    );
+    count(560, ClosureProfile::Nixpkgs).unwrap();
+    assert_eq!(
+        count(660, ClosureProfile::Nixpkgs).unwrap_err().root(),
+        &Error::Limit
+    );
 }
 
 #[test]
