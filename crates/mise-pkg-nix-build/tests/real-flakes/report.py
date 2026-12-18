@@ -85,11 +85,11 @@ def table(rows, baseline):
 
 def realize_table(realized, rows):
     # The attribute is the compared row whose derivation was realized.
-    attributes = {
-        (row["id"], row["native"].get("drv_path")): selection(row)
-        for row in rows
-        if row.get("native", {}).get("drv_path")
-    }
+    # A package and a dev shell may share a derivation; name the package.
+    attributes = {}
+    for row in rows:
+        if row.get("native", {}).get("drv_path"):
+            attributes.setdefault((row["id"], row["native"]["drv_path"]), selection(row))
     out = [
         "| Project | Package | Planned (cached / fetch / build) | Prime | Cold offline | Warm offline | Smoke test | Error |",
         "|---|---|---|---|---|---|---|---|",
@@ -115,6 +115,12 @@ def realize_table(realized, rows):
         ) or offline.get("error") or next(
             (run["error"] for run in offline.get("runs", []) if run.get("error")), ""
         )
+        # Private work paths are machine-local: keep the store base name.
+        error = re.sub(r"/\S*?/[sb]/(?:[0-9a-f]{64}/)?(?=[0-9a-z]{32}-)", "<store>/", error)
+        # Nested I/O errors end with the cause: keep the outer and inner parts.
+        parts = error.split(": ")
+        if len(parts) > 2:
+            error = f"{parts[0]}: … {parts[-1]}"
         smoke = r.get("smoke", {})
         smoke_text = smoke.get("status", "–")
         if smoke.get("output"):
