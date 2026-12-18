@@ -172,37 +172,61 @@ def run_limited(cmd, limit, grace, **kwargs):
         proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
         RUNNING.add(proc)
     try:
-        try:
-            status = proc.wait(limit)
-        except subprocess.TimeoutExpired:
-            status = 124
+        exited = wait_unreaped(proc, limit)
+    finally:
         # Also after a normal exit: a program it forked may still run.
         stop_groups([proc], grace)
-        return status
-    finally:
+        # Reap the leader only now and under the lock: until then its pid,
+        # which names the group, cannot be reused by another process.
         with RUNNING_LOCK:
+            status = proc.wait()
             RUNNING.discard(proc)
+    return status if exited else 124
+
+
+def wait_unreaped(proc, limit):
+    """Whether `proc` exits within `limit` seconds. It is left unreaped."""
+    deadline = time.monotonic() + limit
+    delay = 0.005
+    while not leader_exited(proc):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(delay)
+        delay = min(delay * 2, 0.1)
+    return True
+
+
+def leader_exited(proc):
+    return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def group_running(proc):
+    """Whether any process of the group `proc` leads still runs. The leader
+    stays a zombie in its group until reaped, so count it only while it runs."""
+    if not leader_exited(proc):
+        return True
+    found = subprocess.run(["pgrep", "-g", str(proc.pid)], capture_output=True, text=True).stdout
+    return any(int(pid) != proc.pid for pid in found.split())
 
 
 def stop_groups(procs, grace):
-    """SIGTERM each process's group, then SIGKILL the groups still there once
-    `grace` seconds have passed. A leader may exit before the rest of its
-    group, so wait for the groups, not the leaders."""
+    """SIGTERM each process's group, then SIGKILL the groups still running
+    once `grace` seconds have passed. A leader may exit before the rest of
+    its group, so wait for the groups, not the leaders. The leaders must
+    not have been reaped, or their pids could name an unrelated group."""
     def signal_groups(procs, sig):
-        alive = []
         for proc in procs:
-            proc.poll()
             try:
                 os.killpg(proc.pid, sig)
-                alive.append(proc)
-            except ProcessLookupError:
+            # macOS refuses to signal a group holding only a zombie leader.
+            except (ProcessLookupError, PermissionError):
                 pass
-        return alive
     deadline = time.monotonic() + grace
-    procs = signal_groups(procs, signal.SIGTERM)
+    signal_groups(procs, signal.SIGTERM)
+    procs = [proc for proc in procs if group_running(proc)]
     while procs and time.monotonic() < deadline:
         time.sleep(0.1)
-        procs = signal_groups(procs, 0)
+        procs = [proc for proc in procs if group_running(proc)]
     signal_groups(procs, signal.SIGKILL)
 
 
@@ -218,9 +242,9 @@ def interruptible(jobs):
         except BaseException:
             STOPPING.set()
             pool.shutdown(wait=False, cancel_futures=True)
+            # Holding the lock keeps workers from reaping these leaders.
             with RUNNING_LOCK:
-                running = list(RUNNING)
-            stop_groups(running, 10)
+                stop_groups(list(RUNNING), 10)
             raise
 
 

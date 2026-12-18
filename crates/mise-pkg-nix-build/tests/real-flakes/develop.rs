@@ -58,6 +58,22 @@ pub fn develop(args: &[String]) -> Value {
         Ok(resolved) => resolved.closure,
         Err(err) => return super::error_json("eval", &err),
     };
+    // Staging supplies only the snapshot's and generated sources, so a
+    // fetched tree the shell uses would end as a cache miss. Name it.
+    match fetches.plan_sources(&closure) {
+        Ok(fetched) if fetched.is_empty() => {}
+        Ok(fetched) => {
+            let paths: Vec<_> = fetched.into_keys().collect();
+            let err = format!(
+                "dev-shell staging takes no sources fetched during evaluation: {}",
+                paths.join(", ")
+            );
+            let mut value = super::error_json("stage", &err);
+            value["drv_path"] = json!(closure.drv_path);
+            return value;
+        }
+        Err(err) => return super::error_json("stage", &err),
+    }
     let mut mirror = Mirror {
         dir: mirror.into(),
         online: mode == "online",
