@@ -292,6 +292,10 @@ impl DevShellPlan {
         )
     }
 
+    /// Maximum number of non-root files, directories and links combined
+    /// in a development snapshot. Hosts can check this before staging inputs.
+    pub const MAX_SNAPSHOT_ENTRIES: usize = 16_384;
+
     /// Run a command in a disposable writable copy of selected project files.
     /// Like [Self::status_trusted_in], this does not run the shell hook.
     ///
@@ -302,9 +306,16 @@ impl DevShellPlan {
     /// Writes disappear on exit. Use a relative directory in the snapshot as
     /// `cwd`, or `.` for its root. Links are not followed when choosing it.
     ///
-    /// Requires Bubblewrap --args and one available descriptor per regular
-    /// file. Limited to 512 entries and 1 MiB of launch metadata. Supply
-    /// external memory and runtime limits as for [Self::run_trusted].
+    /// Limited to [Self::MAX_SNAPSHOT_ENTRIES]. Up to 512 entries use
+    /// Bubblewrap --args, one descriptor per regular
+    /// file and at most 1 MiB of metadata. Larger snapshots require Linux
+    /// openat2, a private tmpfs mounted at `/run/user/<uid>` and Bubblewrap
+    /// --tmp-overlay. Links in large snapshots must resolve within the source.
+    /// Copies serialize under `.mise-pkg-snapshots`. Staging requires room
+    /// to leave half the mount’s blocks and inodes free. Commands run unlocked.
+    /// A killed supervisor can leave a private input copy there. Check
+    /// [BuildError::snapshot_cleanup] for a reported status on cleanup failure.
+    /// Supply external memory and runtime limits as for [Self::run_trusted].
     pub fn status_trusted_in_snapshot(
         &self,
         argv: &[impl AsRef<OsStr>],
@@ -336,7 +347,7 @@ impl DevShellPlan {
         )
     }
 
-    fn invoke<T>(
+    fn invoke<T: CommandOutcome>(
         &self,
         argv: &[impl AsRef<OsStr>],
         checkout: Option<Checkout<'_>>,
@@ -365,14 +376,47 @@ impl DevShellPlan {
             Some(checkout) => (Some(checkout.root), checkout.cwd),
             None => (None, PathBuf::from("/build")),
         };
-        let mut command = self.plan.dev_command(etc.path(), root, hook)?;
+        // Keep the private lower tree alive until the child has exited.
+        let (mut command, lower) = self.plan.dev_command(etc.path(), root, hook)?;
         // Only fixed script fragments belong in Bash source. Neither hook
         // text nor user arguments are interpolated into it.
         let extra = if hook.is_some() { HOOK } else { "" };
         command
             .arg(format!("{SETUP}{extra}{EXEC}"))
             .arg("mise-develop");
-        run(command.arg(cwd).args(argv)).map_err(|err| SandboxError::Launch(err).into())
+        let outcome = run(command.arg(cwd).args(argv));
+        drop(command);
+        if let Some(lower) = lower {
+            let path = lower.path().to_owned();
+            if let Err(source) = lower.close() {
+                return Err(crate::SnapshotCleanup {
+                    directory: path,
+                    outcome: outcome.map(CommandOutcome::status),
+                    source,
+                }
+                .into());
+            }
+        }
+        outcome.map_err(|err| SandboxError::Launch(err).into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+trait CommandOutcome {
+    fn status(self) -> ExitStatus;
+}
+
+#[cfg(target_os = "linux")]
+impl CommandOutcome for ExitStatus {
+    fn status(self) -> ExitStatus {
+        self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CommandOutcome for Output {
+    fn status(self) -> ExitStatus {
+        self.status
     }
 }
 
@@ -403,12 +447,12 @@ impl<'a> Checkout<'a> {
 
     fn snapshot(source: &'a LargeSource<'a>, cwd: &Path) -> Result<Self, BuildError> {
         let directory = Self::directory(cwd)?;
-        const MAX_ENTRIES: usize = 512;
+        const MAX_ENTRIES: usize = DevShellPlan::MAX_SNAPSHOT_ENTRIES;
         // The root itself is not copied. Check before allocating file descriptors.
         if source.entries().nth(MAX_ENTRIES + 1).is_some() {
-            return Err(Unsupported(
-                "development snapshot exceeds 512 entries".into(),
-            ));
+            return Err(Unsupported(format!(
+                "development snapshot exceeds {MAX_ENTRIES} entries"
+            )));
         }
         let relative = directory
             .strip_prefix("/workspace")
