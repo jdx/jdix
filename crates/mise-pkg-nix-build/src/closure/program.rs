@@ -119,6 +119,10 @@ impl CachedProgram {
     /// The trust, isolation and stream requirements of [Self::status_trusted]
     /// apply. Keep the store immutable and protected until you reap the child.
     ///
+    /// The thread calling this method must stay alive until the monitor is
+    /// reaped. Bubblewrap uses `--die-with-parent`, so exiting the launching
+    /// thread can kill the monitor even if another thread owns the child.
+    ///
     /// The returned child is the Bubblewrap monitor in its own process group.
     /// This keeps a terminal interrupt from killing the monitor before the
     /// caller can signal the program in its separate sandbox session.

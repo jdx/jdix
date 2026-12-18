@@ -449,7 +449,7 @@ if let Some((program, receipt)) = CachedProgram::stage_recorded(
 }
 ```
 
-Call `program.spawn_trusted(&["world"])` to supervise the Bubblewrap monitor in a separate process group. Reap the returned child and protect the store through its exit. The child handle identifies only the monitor. For graceful shutdown, supply your own way to detect when the program is ready and request shutdown in its separate session. For example, a cooperating app could accept a stop command on stdin. Sending an interrupt to the monitor can terminate the program before it handles the signal.
+Call `program.spawn_trusted(&["world"])` to supervise the Bubblewrap monitor in a separate process group. Keep the launching thread alive and the store protected until you reap the returned child. Passing the handle to another thread and exiting the launcher can kill the monitor because Bubblewrap uses `--die-with-parent`. The child handle identifies only the monitor. For graceful shutdown, supply your own way to detect when the program is ready and request shutdown in its separate session. For example, a cooperating app could accept a stop command on stdin. Sending an interrupt to the monitor can terminate the program before it handles the signal.
 
 For an evaluated flake app, pass `AppProgram::store_path()` and `AppProgram::relative_executable()`. An app can name the output file itself.
 
