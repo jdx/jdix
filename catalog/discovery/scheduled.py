@@ -63,8 +63,8 @@ def previous(run_id, run_number, *, recover=None, restart=False):
             run["workflow_id"] == current["workflow_id"] and run["path"] == WORKFLOW
             and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
             and run["head_branch"] == "main" and run["event"] in {"schedule", "workflow_dispatch"}
-            and run["run_number"] < run_number and run["run_attempt"] == 1,
-            "untrusted or newer discovery run",
+            and run["run_attempt"] == 1,
+            "untrusted discovery run",
         )
         items = api(f"runs/{run['id']}/artifacts")
         if run["event"] == "schedule" and items["total_count"] == 0 and not items["artifacts"]:
@@ -73,6 +73,7 @@ def previous(run_id, run_number, *, recover=None, restart=False):
                 job = jobs["jobs"][0]
                 if job["name"] == "scan" and job["conclusion"] == "skipped":
                     continue
+        require(run["run_number"] < run_number, "newer discovery checkpoint exists; dispatch a fresh run")
         break
     else:
         if restart:

@@ -221,7 +221,7 @@ Artifacts expire after three days. Use a **new dispatch** to retry. The
 workflow queues up to 100 waiting runs so another dispatch cannot replace
 a pending restart. The runner walks workflow history across pages, ignoring
 disabled schedule ticks with a confirmed skipped job. If a higher-numbered
-run has already succeeded, even a restart or manual recovery stops. Dispatch
+scan has already succeeded, even a restart or manual recovery stops. Dispatch
 a new run to apply that request after the newer checkpoint.
 
 Avoid GitHub's **Re-run all jobs**. Only the first attempt can upload a

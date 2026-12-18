@@ -45,9 +45,14 @@ class Checkpoints(unittest.TestCase):
         newer = dict(self.run, id=33, run_number=3)
         runs = dict(workflow_runs=[newer, self.run])
         for mode in ({}, dict(restart=True), dict(recover=11)):
-            with patch.object(scheduled, "api", side_effect=[self.current, runs]):
+            produced = dict(total_count=1, artifacts=[self.item])
+            with patch.object(scheduled, "api", side_effect=[self.current, runs, produced]):
                 with self.assertRaisesRegex(ValueError, "newer"):
                     scheduled.previous(22, 2, **mode)
+            skipped = dict(total_count=1, jobs=[dict(name="scan", conclusion="skipped")])
+            replies = [self.current, runs, dict(total_count=0, artifacts=[]), skipped, produced]
+            with patch.object(scheduled, "api", side_effect=replies):
+                self.assertEqual(scheduled.previous(22, 2, **mode), None if mode.get("restart") else self.item)
         newer["conclusion"] = None
         with patch.object(scheduled, "api", side_effect=[self.current, runs]):
             self.assertIsNone(scheduled.previous(22, 2, restart=True))
