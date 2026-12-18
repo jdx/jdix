@@ -175,22 +175,25 @@ impl<'a> Scanner<'a> {
             let start = offset + position;
             let tail = &data[start + STORE.len()..];
             let n = tail.iter().take_while(|&&b| name_byte(b)).count();
-            if n > MAX_DANGLING_NAME {
+            let shaped = n > 33 && tail[32] == b'-' && tail[..32].iter().copied().all(nix32_byte);
+            let open = n == tail.len() && !end;
+            // Ignore mentions of the store directory and scrubbed hashes,
+            // however long, once their shape shows they are not references.
+            // Resume at the final slash, which can begin the next reference,
+            // as in `/nix/store/nix/store/<hash>-x`.
+            if !shaped && !(open && n <= 33) {
+                offset = start + STORE.len() - 1;
+                continue;
+            }
+            if shaped && n > MAX_DANGLING_NAME {
                 self.foreign = Some(format!(
                     "/nix/store/{}... (store name longer than {MAX_DANGLING_NAME} bytes)",
                     String::from_utf8_lossy(&tail[..32])
                 ));
                 break;
             }
-            if n == tail.len() && !end {
+            if open {
                 return Some(start);
-            }
-            // Ignore mentions of the store directory and scrubbed hashes.
-            // Resume at the final slash, which can begin the next reference,
-            // as in `/nix/store/nix/store/<hash>-x`.
-            if n <= 33 || tail[32] != b'-' || !tail[..32].iter().copied().all(nix32_byte) {
-                offset = start + STORE.len() - 1;
-                continue;
             }
             let name = &tail[..n];
             let path = || format!("/nix/store/{}", String::from_utf8_lossy(name));
@@ -625,6 +628,19 @@ mod tests {
                 scanner.feed(chunk);
             }
             assert!(scanner.finish().is_err(), "{size}");
+        }
+        // Long text that is not a reference is inert, as for relocation.
+        for text in [
+            format!("/nix/store/{}\n", "e".repeat(5000)),
+            format!("/nix/store/{}{}\n", "b".repeat(32), "x".repeat(5000)),
+        ] {
+            for size in [1, 4096, text.len()] {
+                let mut scanner = Scanner::new(&candidates);
+                for chunk in text.as_bytes().chunks(size) {
+                    scanner.feed(chunk);
+                }
+                assert_eq!(scanner.finish(), Ok(Default::default()), "{size}");
+            }
         }
     }
 
