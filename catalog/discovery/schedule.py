@@ -46,9 +46,13 @@ def freeze(source, queue, preferred):
             if count < 15:
                 break
             used = 0
+            boundary = ordinary[start - 1][0]
         if before > start:
-            anchors[name] = ordinary[start - 1][0]
+            anchors[name] = boundary
             used += 1
+        elif before == start:
+            # Already at the insertion point. Later pairs follow it.
+            boundary = name
     encoded = dict(order=FORMAT, source=source, registry=registry_hints.REVISION, anchors=anchors)
     raw = json.dumps(encoded, sort_keys=True, separators=(",", ":")).encode()
     require(len(raw) <= LIMIT, "oversized discovery order")

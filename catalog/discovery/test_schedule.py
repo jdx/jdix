@@ -99,6 +99,19 @@ class Order(unittest.TestCase):
         self.assertEqual(names[:2], [head, head])
         self.assertEqual(names[18:20], [tail, tail])
 
+    def test_later_pairs_stay_behind_a_pair_at_the_insertion_point(self):
+        systems = ("aarch64-darwin", "x86_64-linux")
+        attrs = [attr for _, attr in sorted((schedule.bucket_for(f"tool{i}"), f"tool{i}") for i in range(22))]
+        queue = [(schedule.bucket_for(attr), attr, system) for attr in attrs for system in systems]
+        # Eight ordinary pairs, A, one ordinary pair, then B and C.
+        a, b, c = attrs[8], attrs[10], attrs[11]
+        raw = schedule.freeze({}, queue, {a, b, c})
+        anchors = schedule.restore(raw, digest(raw), {})
+        self.assertEqual(anchors, {b: a, c: a})
+        names = [attr for _, attr, _ in schedule.ordered(queue, anchors)]
+        self.assertEqual(names[16:18], [a, a])
+        self.assertEqual(set(names[18:22]), {b, c})
+
     def test_checkpoint_binding(self):
         source = {"evaluation": 88}
         raw = schedule.freeze(source, [], set())
