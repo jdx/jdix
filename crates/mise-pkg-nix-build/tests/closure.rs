@@ -467,8 +467,12 @@ fn a_signed_transitive_reference_cannot_replace_an_evaluated_import() {
         // the imported path. Neither reference is a derivation edge.
         cache.add(BUSYBOX, Node::File(b"shell".to_vec(), true), &[imported]);
         cache.add(imported, Node::File(b"different".to_vec(), false), &[]);
-        assert!(matches!(Dirs::new().plan_closure(&selected, &cache),
+        let dirs = Dirs::new();
+        assert!(matches!(dirs.plan_closure(&selected, &cache),
             Err(BuildError::Unsupported(reason)) if reason.contains(imported)));
+        for path in [root, BUSYBOX, imported] {
+            assert!(!dirs.store.join(base(path)).try_exists().unwrap(), "{path}");
+        }
     }
 }
 

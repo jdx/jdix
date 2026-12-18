@@ -895,8 +895,16 @@ fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {
     Ok(edges)
 }
 
-pub(crate) fn check_import(used: &BTreeSet<String>, path: &str) -> Result<(), BuildError> {
-    if used.contains(path) {
+pub(crate) fn check_imports(
+    used: &BTreeSet<String>,
+    selected: &[mise_pkg_store::CachedObject],
+) -> Result<(), BuildError> {
+    // Runtime references can include paths absent from the derivation graph.
+    if let Some(path) = selected
+        .iter()
+        .map(|entry| &entry.object.store_path)
+        .find(|path| used.contains(*path))
+    {
         return Err(Unsupported(format!(
             "signed closure also requires generated import {path}"
         )));
@@ -1030,13 +1038,13 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
     }
 
     fn install_many(&mut self, paths: &[&str]) -> Result<(), BuildError> {
-        let installed = self
-            .client
-            .install_verbatim_many(paths, self.store, |key| self.transport.get(key))?;
+        let installed = self.client.install_verbatim_many_checked(
+            paths,
+            self.store,
+            |key| self.transport.get(key),
+            |objects| check_imports(&self.imported_outputs, objects),
+        )?;
         for entry in installed {
-            // A signed substitute can bring in arbitrary runtime inputs,
-            // including paths absent from every derivation in the graph.
-            check_import(&self.imported_outputs, &entry.object.store_path)?;
             let object = LocalObject {
                 store_path: entry.object.store_path.clone(),
                 nar_hash: entry.object.nar_hash,

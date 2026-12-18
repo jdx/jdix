@@ -63,13 +63,13 @@ impl<'a> Eval<'a> {
             // Neither filtering API may use plain strings to walk a tree.
             Head::String(text) if !filtered && self.identities.records.is_some() => {
                 self.charge(128 + text.len())?;
-                let literal = if text.origin.is_some() {
-                    self.lexical_source_path(&text)?
-                } else {
-                    let (tree, path) = self
-                        .archive_tree_of(&text)
-                        .ok_or(Error::InvalidSourcePath)?;
+                // Public archive strings can extend a filename as well as a
+                // directory. Generated trees are hidden from archive_tree_of
+                // and still require the original evaluator-issued capability.
+                let literal = if let Some((tree, path)) = self.archive_tree_of(&text) {
                     Rc::new(SourcePath::archive_entry(tree, path)?)
+                } else {
+                    self.lexical_source_path(&text)?
                 };
                 let (tree, path) = literal.target();
                 let (source, _) = self.archive(tree)?;

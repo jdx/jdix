@@ -107,3 +107,18 @@ fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
         );
     }
 }
+
+#[test]
+fn a_string_can_extend_a_public_archive_filename() {
+    let with_path = |value: &str| {
+        let flake = FLAKE.replace(
+            "nested.lexical",
+            &format!("builtins.path {{ path = {value}; }}"),
+        );
+        plan(&flake, NESTED).unwrap()
+    };
+    let suffixed = with_path(r#""${toString ./name}.nix""#);
+    let direct = with_path("./name.nix");
+    assert_eq!(suffixed.drv_path, direct.drv_path);
+    assert_eq!(suffixed.sources, direct.sources);
+}

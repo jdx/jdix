@@ -97,12 +97,13 @@ impl ClosurePlan {
             }
         }
 
-        let Some(installed) = Client::install_verbatim_from_caches(&path, store, caches)? else {
+        let Some(installed) =
+            Client::install_verbatim_from_caches_checked(&path, store, caches, |objects| {
+                crate::closure::check_imports(&closure.imported_outputs, objects)
+            })?
+        else {
             return Ok(None);
         };
-        for entry in &installed {
-            crate::closure::check_import(&closure.imported_outputs, &entry.object.store_path)?;
-        }
         let objects = installed
             .into_iter()
             .map(|entry| StoreObject {
