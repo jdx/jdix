@@ -48,7 +48,9 @@ impl<'a> Eval<'a> {
                 // The same inert path as repeated dirOf above a verified input.
                 // It has no tree identity and cannot grant filesystem access.
                 #[cfg(feature = "verified-sources")]
-                Expr::FilesystemRoot if self.archive_mode() => Ok(Head::ArchiveAncestor("/", None)),
+                Expr::FilesystemRoot if self.archive_mode() => {
+                    Ok(Head::LexicalPath("/".into(), None))
+                }
                 Expr::FilesystemRoot
                 | Expr::BlockedPath
                 | Expr::InterpolatedPath(_)

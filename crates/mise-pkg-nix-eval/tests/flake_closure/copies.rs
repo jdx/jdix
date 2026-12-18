@@ -70,6 +70,42 @@ fn copies_cannot_open_parent_files_or_transfer_authority_to_forged_context() {
 }
 
 #[test]
+fn absolute_option_paths_are_lexical_and_cannot_open_files() {
+    let test = |expr: &str| {
+        let flake = FLAKE.replace("name = nested.name;", &format!("name = {expr};"));
+        plan(&flake, NESTED)
+    };
+    let result = test(
+        r#"let
+        p = /. + builtins.unsafeDiscardStringContext "/opt//app/../tool";
+        q = /. + toString ./dev/name.nix;
+      in if builtins.isPath p && toString p == "/opt/tool"
+          && baseNameOf p == "tool" && dirOf (dirOf p) == /.
+          && !(builtins.hasContext (toString p)) && q == ./dev/name.nix
+          then "lexical" else throw "incorrect path""#,
+    )
+    .unwrap();
+    assert!(result.drv_path.ends_with("-lexical.drv"));
+    for path in [
+        r#""/etc/hosts""#,
+        "toString ./dev/name.nix",
+        "builtins.unsafeDiscardStringContext copy",
+    ] {
+        for action in [
+            "import p",
+            "builtins.readFile p",
+            "builtins.readDir p",
+            "builtins.pathExists p",
+            "builtins.path {path = p;}",
+            r#""${p}""#,
+        ] {
+            let expr = format!(r#"let p = /. + ({path}); in builtins.seq ({action}) "bad""#);
+            assert!(test(&expr).is_err(), "{expr}");
+        }
+    }
+}
+
+#[test]
 fn fileset_can_reconstruct_its_own_archive_from_typed_ancestors() {
     // lib.path.splitRoot walks to /, then lib.path.append reconstructs
     // the common base before lib.fileset enumerates its files.

@@ -6,16 +6,15 @@ use crate::{Error, Result};
 #[cfg(feature = "verified-sources")]
 use std::rc::Rc;
 
-// Nix starts a floating sum with positive zero, even for two negative zeros.
 fn float_sum<'a>(x: f64, y: f64) -> Result<Head<'a>> {
-    let sum = 0.0 + x + y;
+    let sum = x + y;
     if !sum.is_finite() {
         return Err(Error::Unsupported("non-finite sum"));
     }
     Ok(Head::Float(sum))
 }
 
-fn numeric<'a>(left: Head<'a>, op: &Arithmetic, right: Head<'a>) -> Result<Head<'a>> {
+pub(super) fn numeric<'a>(left: Head<'a>, op: &Arithmetic, right: Head<'a>) -> Result<Head<'a>> {
     // Nix forces both operands, then checks the denominator before
     // converting the numerator. This also rejects negative floating zero.
     if matches!(op, Arithmetic::Divide) && matches!(right, Head::Int(0) | Head::Float(0.0)) {
@@ -34,9 +33,6 @@ fn numeric<'a>(left: Head<'a>, op: &Arithmetic, right: Head<'a>) -> Result<Head<
         (Head::Float(x), Head::Float(y)) => (x, y),
         (Head::Int(x), Head::Float(y)) => (x as f64, y),
         (Head::Float(x), Head::Int(y)) => (x, y as f64),
-        _ if matches!(op, Arithmetic::Add) => {
-            return Err(Error::Type("two numbers or two strings"));
-        }
         _ => return Err(Error::Type("two numbers")),
     };
     let value = match op {
@@ -60,6 +56,9 @@ impl<'a> Eval<'a> {
         _depth: usize,
     ) -> Result<Head<'a>> {
         Ok(match (op, left, right) {
+            // Infix addition starts with positive zero. The numeric
+            // builtin adds directly, preserving the sign of -0.0 + -0.0.
+            (Arithmetic::Add, Head::Float(x), Head::Float(y)) => return float_sum(0.0 + x, y),
             (
                 Arithmetic::Add,
                 x @ (Head::String(_) | Head::ContextString(..)),
@@ -99,8 +98,34 @@ impl<'a> Eval<'a> {
                 self.raw_path(tree, &suffix)?
             }
             #[cfg(feature = "verified-sources")]
-            (Arithmetic::Add, Head::ArchiveAncestor("/", origin), Head::String(suffix)) => {
+            (Arithmetic::Add, Head::LexicalPath(base, origin), Head::String(suffix))
+                if base.as_ref() == "/" =>
+            {
                 self.charge(128 + suffix.len())?;
+                // Module types inspect absolute option strings with
+                // /. + text. Keep only lexical components, without a
+                // source tree or the authority to read or copy files.
+                if origin.is_none()
+                    && self.identities.records.is_some()
+                    && suffix.starts_with('/')
+                    && !suffix.contains('\0')
+                    && suffix.len() <= crate::bundle::MAX_PATH
+                {
+                    let mut components = Vec::new();
+                    for part in suffix.split('/') {
+                        match part {
+                            "" | "." => (),
+                            ".." => {
+                                components.pop();
+                            }
+                            _ => components.push(part),
+                        }
+                    }
+                    return Ok(Head::LexicalPath(
+                        format!("/{}", components.join("/")).into(),
+                        None,
+                    ));
+                }
                 let name = suffix.strip_prefix("/.").unwrap_or(&suffix);
                 // lib.fileset ascends to / with dirOf, then reconstructs
                 // its common base. Recover only the original typed path.
@@ -118,7 +143,7 @@ impl<'a> Eval<'a> {
                 if root != name {
                     return Err(Error::InvalidSourcePath);
                 }
-                Head::ArchiveAncestor(root, None)
+                Head::LexicalPath(root.into(), None)
             }
             #[cfg(feature = "verified-sources")]
             (Arithmetic::Add, Head::Path(base), Head::String(suffix)) if self.archive_mode() => {
@@ -132,7 +157,14 @@ impl<'a> Eval<'a> {
             (Arithmetic::Add, Head::Path(_), _) | (Arithmetic::Add, _, Head::Path(_)) => {
                 return Err(Error::Unsupported("path addition"));
             }
-            (_, left, right) => return numeric(left, op, right),
+            (_, left, right) => {
+                return match numeric(left, op, right) {
+                    Err(Error::Type(_)) if matches!(op, Arithmetic::Add) => {
+                        Err(Error::Type("two numbers or two strings"))
+                    }
+                    result => result,
+                };
+            }
         })
     }
 }

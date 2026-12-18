@@ -145,13 +145,22 @@ impl<'a> Eval<'a> {
                 Err(Error::Unsupported("flake self comparison"))
             }
             #[cfg(feature = "verified-sources")]
-            (Head::ArchiveAncestor(a, _), Head::ArchiveAncestor(b, _)) => Ok(a == b),
+            (Head::LexicalPath(a, _), Head::LexicalPath(b, _)) => {
+                self.charge(a.len() + b.len())?;
+                Ok(a == b)
+            }
             #[cfg(feature = "verified-sources")]
-            (Head::ArchiveAncestor(name, _), Head::Path(path))
-            | (Head::Path(path), Head::ArchiveAncestor(name, _)) => {
+            (Head::LexicalPath(name, _), Head::Path(path))
+            | (Head::Path(path), Head::LexicalPath(name, _)) => {
                 self.charge(128 + path.target_len())?;
                 let (tree, relative) = path.target();
-                Ok(relative.is_empty() && name == self.archive(tree)?.1)
+                let root = self.archive(tree)?.1;
+                Ok(if relative.is_empty() {
+                    name.as_ref() == root
+                } else {
+                    name.strip_prefix(root).and_then(|s| s.strip_prefix('/'))
+                        == Some(relative.as_ref())
+                })
             }
             (Head::Path(a), Head::Path(b)) => {
                 self.charge(128 + a.target_len() + b.target_len())?;

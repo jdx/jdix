@@ -239,3 +239,42 @@ fn decimal_limits_apply_during_parsing_even_for_lazy_fields() {
         Err(Error::Unsupported("float in plain data"))
     );
 }
+
+#[test]
+fn numeric_builtins_are_curried_and_never_concatenate() {
+    for source in [
+        r#"builtins.foldl' builtins.add 0 [1 2 3] == 6"#,
+        r#"map (builtins.sub 10) [2 3] == [8 7]"#,
+        r#"builtins.mul (builtins.fromJSON "2.5") 2 == 5"#,
+        r#"__add 1 (__sub 5 (__mul 2 3)) == 0"#,
+        r#"builtins.isFunction (builtins.add (throw "unused"))"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+    assert!(matches!(
+        evaluate(r#"builtins.add "x" "y""#),
+        Err(Error::Type(_))
+    ));
+    assert_eq!(
+        evaluate(r#"builtins.add null (throw "right")"#),
+        Err(Error::Throw("right".into()))
+    );
+    for expr in [
+        "builtins.add 9223372036854775807 1",
+        "builtins.sub (-9223372036854775807 - 1) 1",
+        "builtins.mul 9223372036854775807 2",
+    ] {
+        assert_eq!(evaluate(expr), Err(Error::Overflow), "{expr}");
+    }
+}
+
+#[test]
+fn builtin_add_preserves_negative_zero_while_infix_add_starts_at_positive_zero() {
+    // A negative literal uses unary subtraction. JSON preserves the sign.
+    let source = r#"let z = builtins.fromJSON "-0.0"; in
+        builtins.toJSON (builtins.add z z) == "-0.0"
+        && builtins.toJSON (__add z z) == "-0.0"
+        && builtins.toJSON (builtins.add z 0) == "0.0"
+        && builtins.toJSON (z + z) == "0.0""#;
+    assert_eq!(evaluate(source), Ok(Value::Bool(true)));
+}

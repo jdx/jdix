@@ -12,8 +12,15 @@
 //!
 //! Arithmetic uses checked signed 64-bit integers. Multiplication and division
 //! bind more tightly than addition and subtraction. Integer division truncates
-//! toward zero. `builtins.div` is the curried form of `/`. Use spaces around
+//! toward zero. `builtins.add`, `builtins.sub`, `builtins.mul` and
+//! `builtins.div` are curried numeric operations. The `+` operator also
+//! joins strings. Use spaces around
 //! `/` to distinguish it from a path literal.
+//!
+//! When planning a verified flake closure, `/. + text` can construct a
+//! lexical path from a plain absolute string of up to 512 bytes. This
+//! supports option validation with `dirOf`, `baseNameOf`, `isPath` and
+//! `toString`. The path cannot authorize imports, copies or reads.
 //!
 //! Calling an ordinary set `f` with `f x` applies `f.__functor f x`.
 //! Callable sets retain their set type. `builtins.isFunction` returns false
@@ -53,20 +60,16 @@
 //!
 //! `builtins.match` and `__match` match a whole string using ASCII literal
 //! bytes, escaped metacharacters, single-byte dots, ASCII bracket sets
-//! (ranges, negation and POSIX named classes), greedy `*`, `+`, `?` and exact positive counts `{n}`
-//! on individual atoms. Optional leading `^` and trailing `$` anchors and
-//! captures containing nonempty alternatives of literals and single-byte dots such as
-//! `(tar|gz)` are supported. In an unquantified capture such as
-//! `($|/.*)`, a leading end-of-input branch returns an empty string
-//! at the end of the subject. Otherwise the remaining pattern must match.
-//! A capture without alternatives that requires at least one byte
-//! may repeat with `*` or `+`. It returns its last match or null for zero
-//! iterations. A capture followed by `?` returns null when skipped and the
-//! empty string when it participates without consuming a byte. Nested
-//! captures allow one inner level, without repeated groups at either level.
-//! The 1024-byte pattern limit also charges one byte for each additional
-//! copy of an atom in an exact count.
-//! The matching table and candidate comparisons share the work budget.
+//! (ranges, negation and POSIX named classes), greedy `*`, `+`, `?`, positive
+//! exact counts `{n}` and bounded counts `{min,max}` on single bytes, with a
+//! positive maximum. Nonempty alternatives use declaration order. Anchors
+//! `^` and `$` may appear at branch boundaries. Captures nest up to 16 levels
+//! and support `?`, `*` and `+`. A repeated body must consume at least one
+//! byte. Each capture returns its last participating match, including the
+//! empty string, or null when skipped throughout.
+//! The 1024-byte pattern limit counts each additional copy of an atom in
+//! a bounded repetition. Matching charges the shared work budget for the
+//! entire table before allocating it.
 //!
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.

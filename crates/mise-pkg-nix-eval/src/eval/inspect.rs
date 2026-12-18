@@ -142,7 +142,7 @@ impl<'a> Eval<'a> {
             Head::String(_) | Head::ContextString(..) | Head::RawPath(..) => Kind::String,
             Head::Path(_) => Kind::Path,
             #[cfg(feature = "verified-sources")]
-            Head::ArchiveAncestor(..) => Kind::Path,
+            Head::LexicalPath(..) => Kind::Path,
             Head::List(_) => Kind::List,
             Head::Closure(..) | Head::Primitive(_) => Kind::Lambda,
             Head::Set(_)
