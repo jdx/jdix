@@ -402,6 +402,81 @@ fn ordinary_grants_win_over_filtered_grants_for_one_store_path() {
     assert!(child("all").is_err());
 }
 
+// Interpolating the same store path's root through a filtered view and an
+// ordinary copy keeps the ordinary grant in either order.
+#[test]
+fn ordinary_root_grants_win_within_one_interpolation() {
+    let flake = r#"{
+      outputs = { self }: let
+        all = builtins.path { path = ./lib; name = "lib"; filter = p: t: true; };
+        ordinary = import "${./lib}";
+        filtered = import "${all}";
+        first = s: builtins.substring 0 (builtins.stringLength "${ordinary}") s;
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        values = VALUES;
+      }; };
+    }"#;
+    let evaluate = |values: &str| {
+        let flake = flake.replace("VALUES", values);
+        let root = archive(&[
+            ("flake.nix", &flake),
+            ("lib/default.nix", "./."),
+            ("lib/child/default.nix", "./."),
+        ]);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"]["values"].clone())
+    };
+    let child = |string: &str| evaluate(&format!(r#""${{import "${{{string}}}/child"}}""#));
+    let copied = child("ordinary").unwrap();
+    assert_eq!(child(r#"first "${ordinary}${filtered}""#).unwrap(), copied);
+    assert_eq!(child(r#"first "${filtered}${ordinary}""#).unwrap(), copied);
+    assert!(child("filtered").is_err());
+}
+
+// A module inside a filtered view of a locked input that interpolates a
+// retained file exports that file's archive, as builtins.path does.
+#[test]
+fn files_interpolated_in_filtered_views_of_inputs_are_exported() {
+    let data = archive(&[
+        ("src.nix", r#""${./keep}""#),
+        ("keep", "one"),
+        ("drop", "two"),
+    ]);
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    let lock = lock(json!({ "data": node }), json!({ "data": "data" }));
+    let flake = r#"{
+      inputs.data = { url = "github:example/data"; flake = false; };
+      outputs = { self, data }: let
+        view = builtins.path {
+          path = data.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p != "drop";
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = import "${view}/src.nix";
+      }; };
+    }"#;
+    let result = closure(flake, &lock, &[("data", &data)], "default").unwrap();
+    let (file, nar) = LargeSource::verify(&data.nar, &data.hash)
+        .unwrap()
+        .filtered_path("keep", "keep", |_, _, _| Ok(false))
+        .unwrap();
+    assert_eq!(
+        result.derivations[&result.drv_path].json["env"]["src"],
+        file
+    );
+    assert_eq!(result.generated_sources.get(&file), Some(&nar));
+}
+
 // A module inside a filtered copy that interpolates its own root makes a
 // renamed copy of the filtered archive, which the closure exports.
 #[test]

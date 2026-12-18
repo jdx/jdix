@@ -159,15 +159,16 @@ impl Eval<'_> {
     /// Whether a grant reaches only a filtered view, which cannot copy its
     /// subdirectories.
     #[cfg(feature = "verified-sources")]
-    fn restricted_grant(&self, copy: &Option<ArchiveCopy>) -> bool {
-        match copy {
-            Some(ArchiveCopy::Filtered(_)) => true,
-            Some(ArchiveCopy::Root(tree)) => self
-                .imports
-                .as_ref()
-                .is_some_and(|i| i.bundle.filtered_copy(*tree).is_some()),
-            _ => false,
-        }
+    pub(super) fn restricted_grant(&self, copy: &Option<ArchiveCopy>) -> bool {
+        let tree = match copy {
+            Some(ArchiveCopy::Filtered(_)) => return true,
+            Some(ArchiveCopy::Root(tree)) => *tree,
+            Some(ArchiveCopy::Subpath(path)) => path.target().0,
+            None => return false,
+        };
+        self.imports
+            .as_ref()
+            .is_some_and(|i| i.bundle.filtered_copy(tree).is_some())
     }
 
     pub(super) fn merge_context(&mut self, dest: &mut Context, source: &Context) -> Result<()> {
