@@ -26,7 +26,7 @@ const SHELL: &str = r#"{
 
 fn stage(setup: &str) -> (Fixture, LocalFlake) {
     let mut fixture = Fixture::new();
-    let root = fixture._tmp.path().canonicalize().unwrap();
+    let root = fixture.tmp.path().canonicalize().unwrap();
     let system = host_system();
     let flake = SHELL
         .replace("SYSTEM", &system)

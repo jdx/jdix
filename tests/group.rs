@@ -34,12 +34,30 @@ fn request(name: &str, version: &str) -> PackageRequest {
 }
 
 // Keep canonical roots short even on macOS, where /tmp is a symlink.
-fn private_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("g")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
-        .unwrap()
+/// Removed with [mise_pkg_relocate::remove_tree]: the store and the
+/// relocated prefixes inside are read-only.
+struct PrivateDir(tempfile::TempDir);
+
+impl PrivateDir {
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = mise_pkg_relocate::remove_tree(self.0.path());
+    }
+}
+
+fn private_dir() -> PrivateDir {
+    PrivateDir(
+        tempfile::Builder::new()
+            .prefix("g")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
+            .unwrap(),
+    )
 }
 
 fn fresh_root(parent: &Path, name: &str) -> PathBuf {

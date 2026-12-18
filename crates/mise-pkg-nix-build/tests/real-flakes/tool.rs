@@ -1,21 +1,24 @@
 //! Native side of the real-flake comparison. See README.md.
 //!
-//! `fetch` is the only subcommand that uses the network. It downloads and
-//! verifies every locked input into a NAR cache. `eval` reads only that
-//! cache and fails closed on a miss. `realize` plans and realizes one
-//! package through `ClosurePlan` against a local binary cache mirror, and
-//! `develop` stages a dev shell from that mirror and runs one command in it.
-//! Each takes the system to evaluate for, such as `aarch64-darwin`.
+//! `fetch` downloads and verifies every locked input into a NAR cache.
+//! `eval` reads only that cache and fails closed on a miss, unless
+//! `REAL_FLAKES_FETCH=1` lets it download the sources evaluation locks
+//! itself (`fetchTree`, `fetchTarball`) into the same cache. `realize`
+//! plans and realizes one package through `ClosurePlan` against a local
+//! binary cache mirror, and `develop` stages a dev shell from that mirror
+//! and runs one command in it. Each takes the system to evaluate for, such
+//! as `aarch64-darwin`.
 use mise_pkg_nix_build::{
-    BuildError, ClosureProfile, Installable, LocalFlake, Request, SourceCache,
+    BuildError, ClosureProfile, Installable, LocalFlake, LockedFetchPolicy, LockedFetches,
+    Request, SourceCache,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
 mod develop;
@@ -41,10 +44,63 @@ impl SourceCache for DirCache {
     }
 
     fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()> {
-        let path = self.path(nar_hash);
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, nar)?;
-        fs::rename(tmp, path)
+        write_atomic(&self.path(nar_hash), nar)
+    }
+
+    fn open_record(&self, key: &str) -> io::Result<Option<String>> {
+        match fs::read_to_string(self.record(key)) {
+            Ok(record) => Ok(Some(record)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn store_record(&self, key: &str, record: &str) -> io::Result<()> {
+        let path = self.record(key);
+        fs::create_dir_all(path.parent().expect("records directory"))?;
+        // The first record wins: link it into place without replacing one.
+        let tmp = write_temp(&path, record.as_bytes())?;
+        let linked = match fs::hard_link(&tmp, &path) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            linked => linked,
+        };
+        let _ = fs::remove_file(&tmp);
+        linked
+    }
+}
+
+// Parallel jobs share the cache from separate PID namespaces, so a process
+// ID alone can collide. Claim each temporary name exclusively.
+fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    for attempt in 0..64u32 {
+        let tmp = path.with_extension(format!("tmp{}-{nanos}-{attempt}", std::process::id()));
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        return written
+            .map(|()| tmp.clone())
+            .inspect_err(|_| drop(fs::remove_file(&tmp)));
+    }
+    Err(io::Error::other("no free temporary name in the cache"))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = write_temp(path, bytes)?;
+    fs::rename(&tmp, path).inspect_err(|_| drop(fs::remove_file(&tmp)))
+}
+
+impl DirCache {
+    fn record(&self, key: &str) -> PathBuf {
+        self.0
+            .join("records")
+            .join(format!("{}.json", hex(&Sha256::digest(key.as_bytes()))))
     }
 }
 
@@ -52,8 +108,42 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A transport response read from curl as it arrives, so the caller's
+/// byte limit stops the transfer instead of applying after it.
+pub(crate) type Response = Box<dyn Read + Send>;
+
+struct Curl {
+    child: Child,
+    stdout: ChildStdout,
+    url: String,
+}
+
+impl Read for Curl {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.stdout.read(buf)?;
+        if read == 0 && !buf.is_empty() {
+            let status = self.child.wait()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "curl {} failed: {status}",
+                    self.url
+                )));
+            }
+        }
+        Ok(read)
+    }
+}
+
+impl Drop for Curl {
+    // A reader that stops early abandons the rest of the transfer.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// HTTPS only, no credentials, redirects only to HTTPS.
-fn curl(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
+fn curl(request: &Request<'_>) -> io::Result<Response> {
     let mut cmd = Command::new("curl");
     cmd.args([
         // First, so no .curlrc is read.
@@ -69,6 +159,10 @@ fn curl(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
         "600",
         "--netrc-file",
         "/dev/null",
+        // One URL is one request: no `{a,b}` or `[1-9]` expansion.
+        "--globoff",
+        // Decode any Content-Encoding while streaming, as the contract asks.
+        "--compressed",
     ]);
     for (name, value) in request.headers {
         cmd.arg("-H").arg(format!("{name}: {value}"));
@@ -85,17 +179,15 @@ fn curl(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
         stdin.write_all(body)?;
     }
     drop(stdin);
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "curl {} failed: {}",
-            request.url, out.status
-        )));
-    }
-    Ok(Cursor::new(out.stdout))
+    let stdout = child.stdout.take().expect("piped");
+    Ok(Box::new(Curl {
+        child,
+        stdout,
+        url: request.url.to_owned(),
+    }))
 }
 
-pub(crate) fn offline(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
+pub(crate) fn offline(request: &Request<'_>) -> io::Result<Response> {
     Err(io::Error::other(format!(
         "offline: input missing from the cache: {}",
         request.url
@@ -179,9 +271,25 @@ fn eval(args: &[String]) -> Value {
     };
     let inputs_ms = start.elapsed().as_millis() - snapshot_ms;
     let eval_start = Instant::now();
-    let resolved = root.resolve_installable(&inputs, system, installable(kind, name));
+    let online = std::env::var("REAL_FLAKES_FETCH").as_deref() == Ok("1");
+    let transport = move |request: &Request<'_>| {
+        if online { curl(request) } else { offline(request) }
+    };
+    let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
+    let resolved = root.resolve_installable_with_fetches(
+        &inputs,
+        system,
+        installable(kind, name),
+        &fetches,
+    );
     let eval_ms = eval_start.elapsed().as_millis();
-    let timing = json!({"snapshot_ms": snapshot_ms, "inputs_ms": inputs_ms, "eval_ms": eval_ms});
+    let timing = json!({
+        "snapshot_ms": snapshot_ms,
+        "inputs_ms": inputs_ms,
+        "eval_ms": eval_ms,
+        "locked_fetches": fetches.fetched().count(),
+        "locked_downloads": fetches.downloads(),
+    });
     match resolved {
         Ok(resolved) => {
             let closure = &resolved.closure;

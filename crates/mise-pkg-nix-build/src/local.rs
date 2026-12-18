@@ -314,6 +314,29 @@ impl LocalFlake {
         )
     }
 
+    /// Like [Self::resolve_installable], fetching sources the evaluated code
+    /// locks itself through `fetcher`, such as [crate::LockedFetches].
+    /// Unlocked fetches fail as in Nix's pure evaluation mode.
+    pub fn resolve_installable_with_fetches(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        fetcher: &dyn crate::LockedFetcher,
+    ) -> Result<ResolvedInstallable, BuildError> {
+        let root = self.bound_source(inputs)?;
+        inputs.resolve_installable_at(
+            &root,
+            &self.flake_dir,
+            system,
+            installable,
+            SourceOptions {
+                fetcher: Some(fetcher),
+                ..self.source_options()
+            },
+        )
+    }
+
     fn bound_source(&self, inputs: &FetchedSources) -> Result<LargeSource<'_>, BuildError> {
         if self.lock != inputs.lock() {
             return Err(BuildError::Invalid(

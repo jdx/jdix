@@ -3,7 +3,9 @@
 //! private prefix. `online` fills the mirror; `offline` fails closed on any
 //! key the mirror lacks.
 use super::{DirCache, git_snapshot, hex, installable, offline};
-use mise_pkg_nix_build::{BuildCache, BuildError, ClosurePlan, LocalFlake};
+use mise_pkg_nix_build::{
+    BuildCache, BuildError, ClosurePlan, LocalFlake, LockedFetchPolicy, LockedFetches, Request,
+};
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -137,6 +139,7 @@ fn plan_json(plan: &ClosurePlan) -> Value {
 fn attempt(
     root: &LocalFlake,
     closure: &mise_pkg_nix_eval::verified::FlakeClosure,
+    fetches: &LockedFetches<'_, impl FnMut(&Request<'_>) -> io::Result<super::Response> + Send>,
     mirror: &mut Mirror,
     cache: &mut BuildCache,
     work: &Path,
@@ -150,7 +153,9 @@ fn attempt(
     let prefix = prefix.as_path();
     let start = Instant::now();
     let plan = root
-        .plan(closure, None, &client, &store, &builds, |key| mirror.cache(key))
+        .plan_with_fetches(closure, None, (&client, &store, &builds), fetches, |key| {
+            mirror.cache(key)
+        })
         .map_err(|e| (json!({"plan_seconds": start.elapsed().as_secs_f64()}), e))?;
     let plan_seconds = start.elapsed().as_secs_f64();
     let summary = plan_json(&plan);
@@ -197,8 +202,14 @@ pub fn realize(args: &[String]) -> Value {
         Ok(inputs) => inputs,
         Err(err) => return super::error_json("inputs", &err),
     };
-    let resolved = match root.resolve_installable(&inputs, system, installable(kind, name))
-    {
+    // Sources the evaluation locks itself come from the cache `eval` filled.
+    let fetches = LockedFetches::new(&nars, LockedFetchPolicy::default(), offline);
+    let resolved = match root.resolve_installable_with_fetches(
+        &inputs,
+        system,
+        installable(kind, name),
+        &fetches,
+    ) {
         Ok(resolved) => resolved,
         Err(err) => return super::error_json("eval", &err),
     };
@@ -220,6 +231,7 @@ pub fn realize(args: &[String]) -> Value {
         let result = attempt(
             &root,
             &closure,
+            &fetches,
             &mut mirror,
             &mut cache,
             work,

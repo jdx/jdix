@@ -80,6 +80,7 @@ tool=crates/mise-pkg-nix-build/tests/real-flakes
 export MISE_PKG_TEST_NIX_ARCHIVE=~/Downloads/nix-2.36.0-x86_64-linux.tar.xz
 bin=$(bash $tool/prepare.sh "$data")             # network: Git + locked inputs
 python3 -I $tool/run.py "$data" "$bin"           # compare, about 4 minutes
+python3 -I $tool/run.py "$data" "$bin" --fetch   # compare, fetching during evaluation
 python3 -I $tool/run.py "$data" "$bin" --realize # build and run packages
 python3 -I $tool/report.py "$data/results"       # Markdown tables
 ```
@@ -138,9 +139,23 @@ python3 -I $tool/report.py "$data/results-aarch64-darwin"
 fail` usually means the selection needs something neither side may do here:
 fetch a source outside the root lock during evaluation, import from a
 derivation, or read the working directory. The official side would fetch or
-build these with the network and its default settings. The native side
-offers explicit `FetchTree` grants, shallow Git demands and a trusted
-import-from-derivation callback for these cases. This harness does not
+build these with the network and its default settings.
+
+Some flakes fetch during evaluation sources that the root lock does not
+list: `fetchTree` of a GitHub commit or of a tarball with a `narHash`, or
+`fetchTarball` with a `sha256`. Pure Nix allows these. `--fetch` runs the
+comparison with the network shared into both sandboxes. The native side
+uses `LockedFetches`, which downloads each forced request over HTTPS and
+writes the verified NAR and a small record (its hash and `lastModified`)
+to `nars/` and `nars/records/`. Official Nix fills its own fetcher cache
+in `work/<id>/home`. Later runs without `--fetch` are offline again and
+reuse both caches, so a source missing from either fails as before.
+With `--fetch`, the evaluated flakes choose HTTPS URLs that both sides
+request from this machine's network, as `nix` itself would. A hash check
+rejects a wrong response only after the request. Use `--fetch` only on a
+network where that is acceptable, with no private HTTPS services
+reachable that a flake should not reach. The native side also offers explicit `FetchTree` grants, shallow Git demands
+and a trusted import-from-derivation callback. This harness does not
 enable them.
 
 The results from 2026-12-18 are in the pull request that added this harness.

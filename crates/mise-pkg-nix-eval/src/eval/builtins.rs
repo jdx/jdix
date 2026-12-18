@@ -144,10 +144,15 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
-            // Only the verified flake evaluator can supply trees. Never fetch here.
+            // Only the verified flake evaluator can supply trees, and only
+            // its caller's fetcher can download one.
             #[cfg(feature = "verified-sources")]
             Primitive::SourceFetcher("fetchTree") if self.identities.records.is_some() => {
                 self.fetch_tree(arg, depth)
+            }
+            #[cfg(feature = "verified-sources")]
+            Primitive::SourceFetcher("fetchTarball") if self.identities.records.is_some() => {
+                self.fetch_tarball(arg, depth)
             }
             Primitive::SourceFetcher(name) => Err(Error::UnsupportedBuiltin(name.into())),
             // The public result carries only the primary error. Nix uses the

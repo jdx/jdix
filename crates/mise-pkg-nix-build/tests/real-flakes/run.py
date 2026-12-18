@@ -154,12 +154,19 @@ def darwin_eval_profile(out):
     )
 
 
-class Nix:
-    """Official Nix in a network-less sandbox with a private chroot store."""
+# DNS and CA certificates for `--fetch`, which shares the host network.
+CERTS = "/etc/ssl/certs/ca-certificates.crt"
+ONLINE_MOUNTS = ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
+                 "--ro-bind", "/etc/ssl", "/etc/ssl"]
 
-    def __init__(self, data, system):
+
+class Nix:
+    """Official Nix in a network-less sandbox with a private chroot store.
+    With `online`, the sandbox shares the network so Nix can fill its own
+    fetcher cache for sources that evaluation fetches."""
+
+    def _unpack(self, data):
         self.data = data
-        self.system = system
         self.store = data / "nix" / "store"
         if not (self.store / NIX[len("/nix/store/"):]).exists():
             archive = data / "nix-2.36.0-x86_64-linux.tar.xz"
@@ -173,19 +180,35 @@ class Nix:
                 check=True,
             )
 
+    def __init__(self, data, system, online=False):
+        self.system = system
+        self.online = online
+        self._unpack(data)
+
     def command(self, work, project, args, extra_mounts=(), program=NIX):
         mounts = []
         for source, target in extra_mounts:
             mounts += ["--ro-bind", str(source), target]
+        options = NIX_OPTIONS + ["--option", SYSTEM_OPTION, self.system] if program == NIX else []
+        network = []
+        if self.online and program == NIX:
+            # Only to fill Nix's own fetcher cache in the work directory.
+            # Its shallow Git fetches run the host's `git`.
+            options = [o for o in options if o != "--offline"]
+            network = ONLINE_MOUNTS + [
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+                "--setenv", "PATH", "/usr/bin", "--setenv", "NIX_SSL_CERT_FILE", CERTS,
+            ]
         return [
-            "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+            "/usr/bin/bwrap", "--unshare-all", *(["--share-net"] if network else []),
+            "--die-with-parent", "--new-session",
             "--clearenv", "--ro-bind", str(self.store), "/nix/store",
-            "--ro-bind", str(project), "/project", *mounts,
+            "--ro-bind", str(project), "/project", *mounts, *network,
             "--bind", str(work), "/work", "--chdir", "/work", "--proc", "/proc",
             "--dev", "/dev", "--setenv", "HOME", "/work/home", "--setenv", "TMPDIR", "/work/tmp",
             "--setenv", "NIX_REMOTE", "/work/root", "--setenv", "NIX_CONFIG", "",
-        ], [program, *(NIX_OPTIONS + ["--option", SYSTEM_OPTION, self.system] if program == NIX else []),
-            *args]
+        ], [program, *options, *args]
 
     def run(self, work, project, args, out, err, extra_mounts=(), program=NIX, stdin=None):
         with open(out, "wb") as stdout, open(err, "wb") as stderr:
@@ -257,12 +280,17 @@ def nix_attribute(names, kind, system):
 
 
 def graph(document):
-    """Normalize a `nix derivation show --recursive` document and find its root."""
+    """Normalize a `nix derivation show --recursive` document and find its root.
+
+    A derivation that names another one only as a source, as
+    `unsafeDiscardOutputDependency` makes it, still references it."""
     derivations = document.get("derivations", document)
     referenced = set()
     for drv in derivations.values():
         inputs = drv.get("inputs", {}).get("drvs", drv.get("inputDrvs", {}))
         referenced.update(inputs)
+        sources = drv.get("inputs", {}).get("srcs", drv.get("inputSrcs", []))
+        referenced.update(strip(s) for s in sources if s.endswith(".drv"))
     roots = sorted(set(derivations) - referenced)
     return derivations, roots
 
@@ -290,7 +318,10 @@ def compare(native_doc, nix_doc, nix_root):
     }
 
 
-def native_command(data, binary, pid, kind, name, out, system):
+def native_command(data, binary, pid, kind, name, out, system, online=False):
+    """With `online`, the tool may download sources that evaluation locks
+    itself into the NAR cache. Otherwise it has no network and reads the
+    cache only."""
     project = data / "git" / pid
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
     if DARWIN:
@@ -298,12 +329,14 @@ def native_command(data, binary, pid, kind, name, out, system):
             str(binary), "eval", str(data / "nars"), system, kind, name, str(out),
             str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified,
         ]
+    network = ["--share-net", *ONLINE_MOUNTS, "--setenv", "REAL_FLAKES_FETCH", "1"] if online else []
     return [
-        "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+        "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", *network,
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64",
         "/lib64", "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev",
         "--tmpfs", "/tmp", "--ro-bind", str(binary), "/real-flakes",
-        "--ro-bind", str(project), "/project", "--ro-bind", str(data / "nars"), "/nars",
+        "--ro-bind", str(project), "/project",
+        "--bind" if online else "--ro-bind", str(data / "nars"), "/nars",
         "--ro-bind", str(data / "git" / f"{pid}.tracked"), "/tracked",
         "--bind", str(out.parent), "/out", "--setenv", "HOME", "/tmp",
     ], ["/real-flakes", "eval", "/nars", system, kind, name, f"/out/{out.name}",
@@ -311,10 +344,10 @@ def native_command(data, binary, pid, kind, name, out, system):
     ]
 
 
-def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash):
+def native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, online=False):
     """Evaluate natively, with the same selection rule as the CLI."""
     native_out = out / f"{kind}.native.json"
-    sandbox, inner = native_command(data, binary, pid, kind, name, native_out, system)
+    sandbox, inner = native_command(data, binary, pid, kind, name, native_out, system, online)
     with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
         if DARWIN:
             with tempfile.TemporaryDirectory() as report:
@@ -397,7 +430,7 @@ def run_project(data, results, binary, nix, pid, slug, kinds, system):
         attribute, name = nix_attribute(names, kind, system)
         row["nix_attribute"] = attribute
         row["name"] = name
-        row["native"] = native_eval(data, binary, pid, kind, name, out, system, nix_root_hash)
+        row["native"] = native_eval(data, binary, pid, kind, name, out, system, nix_root_hash, nix.online)
         # Official.
         nix_row = {}
         if attribute is None:
@@ -657,7 +690,12 @@ def main():
                         help="realize one matching package per project instead of comparing")
     parser.add_argument("--develop", action="store_true",
                         help="stage each matching dev shell from the cache and run a command in it")
+    parser.add_argument("--fetch", action="store_true",
+                        help="compare with the network, so both sides can fetch and cache "
+                             "sources that evaluation locks itself")
     args = parser.parse_args()
+    if DARWIN and args.fetch:
+        parser.error("--fetch compares with official Nix, which runs on Linux only")
     data = args.data.resolve()
     results = data / args.results
     binary = data / "bin" / "real-flakes"
@@ -704,7 +742,7 @@ def main():
             futures = [pool.submit(recorded_project, data, results, binary, rows, args.system)
                        for rows in by_project.values()]
         else:
-            nix = Nix(data, args.system)
+            nix = Nix(data, args.system, online=args.fetch)
             futures = [pool.submit(run_project, data, results, binary, nix, row[0], row[1], args.kinds,
                                    args.system) for row in cohort]
         for future in concurrent.futures.as_completed(futures):

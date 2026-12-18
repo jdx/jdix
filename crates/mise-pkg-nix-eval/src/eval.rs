@@ -191,6 +191,8 @@ struct Eval<'a> {
     #[cfg(feature = "verified-sources")]
     git_trees: Vec<fetch_tree::GitTree>,
     #[cfg(feature = "verified-sources")]
+    fetched: fetch_tree::Fetched<'a>,
+    #[cfg(feature = "verified-sources")]
     builtin_fields: Option<Rc<Fields<'a>>>,
     derivations: bool,
     target: Option<crate::CompatibilityTarget>,
@@ -314,6 +316,8 @@ impl<'a> Eval<'a> {
             github_trees: Vec::new(),
             #[cfg(feature = "verified-sources")]
             git_trees: Vec::new(),
+            #[cfg(feature = "verified-sources")]
+            fetched: Default::default(),
             #[cfg(feature = "verified-sources")]
             builtin_fields: None,
             derivations,
