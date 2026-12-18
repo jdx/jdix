@@ -857,3 +857,40 @@ fn verbatim_roots_share_the_path_limit_before_fetching() {
         });
     assert!(matches!(result, Err(Error::Limit)));
 }
+
+#[test]
+fn apple_permissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("staged");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("file");
+    let handle = File::create_new(&file).unwrap();
+    handle
+        .set_permissions(fs::Permissions::from_mode(0o444))
+        .unwrap();
+    eprintln!("time file {:?}", nar::normalize_mtime(&file));
+    eprintln!("fsync file {:?}", handle.sync_all());
+    let link = dir.join("link");
+    symlink("file", &link).unwrap();
+    eprintln!("time link {:?}", nar::normalize_mtime(&link));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    eprintln!("time dir {:?}", nar::normalize_mtime(&dir));
+    eprintln!("fsync dir {:?}", fsync(File::open(&dir).unwrap()));
+    let dest = tmp.path().join("final");
+    eprintln!(
+        "publish {:?}",
+        renameat_with(CWD, &dir, CWD, &dest, RenameFlags::NOREPLACE)
+    );
+    let store = tmp.path().canonicalize().unwrap().join("store");
+    let names = (0..1400).map(|i| format!("File{i:04}")).collect::<Vec<_>>();
+    let mut tokens = vec!["(", "type", "directory"];
+    for name in &names {
+        tokens.extend([
+            "entry", "(", "name", name, "node", "(", "type", "regular", "contents", "data", ")",
+            ")",
+        ]);
+    }
+    tokens.push(")");
+    let input = nar(&tokens);
+    Cache::new(&input, &input).install(&store).unwrap();
+}

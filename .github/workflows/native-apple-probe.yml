@@ -1,0 +1,33 @@
+name: Synthetic Apple store check
+on:
+  push:
+    branches: [codex/native-apple-permissions]
+concurrency:
+  group: apple-synthetic
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    if: github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/codex/native-apple-permissions'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build trusted synthetic store tests
+        run: |
+          set -o pipefail
+          cargo test -j2 -p mise-pkg-store --lib --locked --no-run --message-format=json |
+            jq -r 'select(.executable != null) | .executable' > "$RUNNER_TEMP/check"
+      - name: Check empty private store with synthetic trees offline
+        run: |
+          umask 077
+          checker=$(cat "$RUNNER_TEMP/check")
+          work=$(mktemp -d /private/tmp/v.XXXXXXXX)
+          cache=$(mktemp -d /private/tmp/cache.XXXXXXXX)
+          profile="$PWD/catalog/discovery/native.sb"
+          cd "$work"
+          env -i TMPDIR="$work" /usr/bin/sandbox-exec -f "$profile" -D CHECKER="$checker" -D CACHE="$cache" -D WORK="$work" \
+            "$checker" --test-threads=1 --nocapture source_mtimes_are_normalized apple_permissions
