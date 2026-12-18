@@ -18,6 +18,7 @@ import json
 import os
 import platform
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -197,7 +198,20 @@ def wait_unreaped(proc, limit):
 
 
 def leader_exited(proc):
-    return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    """Whether `proc` has exited, without reaping it."""
+    if hasattr(os, "waitid"):
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    # macOS before Python 3.13 has no waitid. A kqueue exit filter fires at
+    # once for an exited process or refuses one that is a zombie already.
+    kqueue = select.kqueue()
+    try:
+        event = select.kevent(proc.pid, filter=select.KQ_FILTER_PROC,
+                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
+        return bool(kqueue.control([event], 1, 0))
+    except ProcessLookupError:
+        return True
+    finally:
+        kqueue.close()
 
 
 def group_running(proc):
