@@ -881,6 +881,33 @@ fn apple_permissions() {
         "publish {:?}",
         renameat_with(CWD, &dir, CWD, &dest, RenameFlags::NOREPLACE)
     );
+    for mode in [0o555, 0o755] {
+        let root = File::open(tmp.path()).unwrap();
+        let parent = tmp.path().join("old");
+        for variant in ["fd", "standard", "exclusive"] {
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+            let to = format!("new{variant}{mode}");
+            let result = match variant {
+                "fd" => renameat_with(&root, "old", &root, to.as_str(), RenameFlags::NOREPLACE)
+                    .map_err(io::Error::from),
+                "standard" => fs::rename(&parent, tmp.path().join(to)),
+                _ => renameat_with(
+                    CWD,
+                    &parent,
+                    CWD,
+                    tmp.path().join(to),
+                    RenameFlags::NOREPLACE,
+                )
+                .map_err(io::Error::from),
+            };
+            eprintln!("publish {variant} {mode:o} {result:?}");
+            if result.is_err() {
+                fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::remove_dir(&parent).unwrap();
+            }
+        }
+    }
     let store = tmp.path().canonicalize().unwrap().join("store");
     let names = (0..1400).map(|i| format!("File{i:04}")).collect::<Vec<_>>();
     let mut tokens = vec!["(", "type", "directory"];
