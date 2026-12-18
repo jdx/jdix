@@ -42,6 +42,16 @@ impl Context {
             .chain(&self.rest)
     }
 
+    // A deep derivation reference becomes a reference to the recipe itself.
+    // Explicit output selections on that same recipe are independent.
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn discard_output_dependency(&mut self) {
+        let first = self.first.as_deref_mut().map(|(_, deps)| deps);
+        for deps in first.into_iter().chain(self.rest.values_mut()) {
+            deps.path |= std::mem::take(&mut deps.all_outputs);
+        }
+    }
+
     pub(super) fn dependencies(&mut self, path: Rc<str>) -> &mut Dependencies {
         use std::cmp::Ordering;
         let first = self
@@ -189,6 +199,11 @@ mod operations {
             let path: Rc<str> = mise_pkg_store::identity::text(&name, text.as_bytes(), &references)
                 .map_err(|_| Error::Type("text object name or reference"))?
                 .into();
+            if !references.is_empty() && self.identities.records.is_some() {
+                self.identities
+                    .text_references
+                    .insert(path.clone(), references.into_iter().map(Rc::from).collect());
+            }
             let mut context = Context::new();
             context.dependencies(path.clone()).path = true;
             Ok(contextual(path, context))

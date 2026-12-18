@@ -158,7 +158,7 @@ def download(item, root):
         unpack(archive, root)
 
 
-def collect_pages(workspace, report, cli, started):
+def collect_pages(workspace, report, cli, started, *, prioritize=False):
     # A final page can spend ten minutes collecting. Leave fifteen more
     # minutes of the 45-minute job for replay, checkpointing and upload.
     if started is None:
@@ -171,11 +171,19 @@ def collect_pages(workspace, report, cli, started):
         if page:
             shutil.rmtree(report)
         result = daily_scan.run("current", workspace, report, cli, shard=None, jobs=20, narinfos=128,
-                                checks=[], receipts={}, defer_new=True, follow_pin=True)
+                                checks=[], receipts={}, defer_new=True, follow_pin=True, prioritize=prioritize)
         signed.update(result.get("repaired", []))
         signed.update(job for job, outcome in result.get("attempted", {}).items() if outcome == "signed_closure")
         print(json.dumps(result, sort_keys=True), flush=True)
-        if result.get("prepared") or result["complete"] or result["retry_jobs"]:
+        if result.get("prepared") or result["complete"]:
+            break
+        # Only retry a completed failure on the next budgeted page. Any
+        # unfinished build, older ambiguous result or pending gap must wait.
+        retries = result["retry_jobs"]
+        if retries and (
+            retries != result["pending_jobs"]
+            or any(result["attempted"].get(job) != "finished_build_failure" for job in retries)
+        ):
             break
         if any(outcome.startswith(("transport_failure_", "http_")) and outcome != "http_404"
                for outcome in result["attempted"].values()):
@@ -221,7 +229,7 @@ def recover_offers(root, queue):
         daily_scan.document(queue, dict(source=result["source"], jobs=jobs))
 
 
-def scan(root, cli, *, started=None, native=False, recovering=False):
+def scan(root, cli, *, started=None, native=False, recovering=False, prioritize=False):
     workspace = root / "workspace"
     report = root / "report"
     queue = workspace / "native-queue.json"
@@ -231,7 +239,7 @@ def scan(root, cli, *, started=None, native=False, recovering=False):
     if draining:
         result, signed = replay_queue(workspace, report, cli, decode(read(queue, daily_scan.STATE_LIMIT)))
     else:
-        result, signed = collect_pages(workspace, report, cli, started)
+        result, signed = collect_pages(workspace, report, cli, started, prioritize=prioritize)
     deferred = set()
     if native and signed:
         plans = native_pages.eligible_pages(report / "candidates", result["candidate_manifest_sha256"], signed)
@@ -256,6 +264,7 @@ if __name__ == "__main__":
         restore(Path(sys.argv[2]))
     elif len(sys.argv) == 4 and sys.argv[1] == "scan":
         scan(Path(sys.argv[2]), Path(sys.argv[3]), started=float(os.environ.get("DISCOVERY_STARTED", time.time())),
+             prioritize=os.environ.get("NIX_REGISTRY_ORDER") == "true",
              native=os.environ.get("NIX_NATIVE_VERIFY_ENABLED") == "true",
              recovering=bool(os.environ.get("RECOVER_RUN", "").strip()))
     else:

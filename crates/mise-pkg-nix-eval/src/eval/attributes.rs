@@ -216,6 +216,14 @@ impl<'a> Eval<'a> {
                 #[cfg(feature = "verified-sources")]
                 "appendContext" if self.archive_mode() => Primitive::AppendContext(None),
                 #[cfg(feature = "verified-sources")]
+                "addDrvOutputDependencies" if self.archive_mode() => {
+                    Primitive::AddDrvOutputDependencies
+                }
+                #[cfg(feature = "verified-sources")]
+                "unsafeDiscardOutputDependency" if self.archive_mode() => {
+                    Primitive::DiscardOutputDependency
+                }
+                #[cfg(feature = "verified-sources")]
                 "unsafeDiscardStringContext" if self.archive_mode() => {
                     Primitive::DiscardStringContext
                 }

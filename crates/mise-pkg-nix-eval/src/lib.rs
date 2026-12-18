@@ -399,8 +399,9 @@ impl CompatibilityTarget {
     /// This includes named dependencies and structured attributes containing
     /// integers, strings, booleans, nulls, sets and lists. Structured metadata
     /// may include user keys starting with `__`. Builder restrictions still
-    /// apply separately when planning local builds. Deep derivation
-    /// dependencies are unsupported. Derivations and string
+    /// apply separately when planning local builds. Only flake closure
+    /// evaluation records the graph needed for deep dependencies such as
+    /// a raw `.drvPath` in another recipe. Derivations and string
     /// interpolation use a path's copied store identity. Explicit `toString`
     /// keeps the original source path. Neither operation accesses the host
     /// store or runs a builder.
@@ -410,8 +411,13 @@ impl CompatibilityTarget {
     /// `appendContext` accepts only the complete verified archive's logical
     /// store identity with a path flag. This grants no file or import access.
     /// Interpolation, addition and `toString` retain dependencies. Explicit
-    /// `unsafeDiscardStringContext` removes them. Public [Value] strings
-    /// contain only the rendered text. Unsupported consumers reject strings
+    /// `unsafeDiscardStringContext` removes them.
+    /// `unsafeDiscardOutputDependency` converts deep `.drvPath` references
+    /// into source dependencies on the recipes, retaining explicit output
+    /// selections. `addDrvOutputDependencies` restores a deep reference
+    /// for a single known recipe. Neither operation grants store access.
+    /// Public [Value] strings contain only the rendered text.
+    /// Unsupported consumers reject strings
     /// with dependencies instead of treating them as plain text.
     /// `builtins.toFile` calculates a logical path for text with plain source
     /// references. It never writes a file or authorizes reads from the store.
