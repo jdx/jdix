@@ -89,6 +89,7 @@ impl DevShellPlan {
             .prefix("d")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(scratch)?;
+        let temp = Scratch(Some(temp.keep()));
         let prefix = temp.path().join("s");
         let build = temp.path().join("b");
         let work = build.join("work");
@@ -139,8 +140,44 @@ impl DevShellPlan {
             .output();
         // Setup and the command can leave populated read-only directories.
         // Use the build cleaner even when collecting the output failed.
-        finish(temp.keep(), output)
+        temp.finish(output)
     }
+}
+
+/// A scratch directory that the build cleaner removes on every path.
+/// Relocation seals its trees read-only, which `TempDir` cannot remove.
+struct Scratch(Option<PathBuf>);
+
+impl Scratch {
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap()
+    }
+
+    fn finish(mut self, outcome: std::io::Result<Output>) -> Result<Output, BuildError> {
+        finish(self.0.take().unwrap(), outcome)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Some(directory) = self.0.take() {
+            let _ = remove_tree(&directory);
+        }
+    }
+}
+
+#[test]
+fn an_abandoned_scratch_removes_its_sealed_trees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("d");
+    let object = directory.join("s/object");
+    fs::create_dir_all(&object).unwrap();
+    fs::write(object.join("file"), b"sealed").unwrap();
+    for path in [object.join("file"), object.clone()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    drop(Scratch(Some(directory.clone())));
+    assert!(!directory.exists());
 }
 
 fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output, BuildError> {

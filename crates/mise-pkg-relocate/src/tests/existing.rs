@@ -148,8 +148,11 @@ fn rejects_additional_file_metadata() {
         assert!(verify_relocated(source.path(), prefix, &objects).is_err());
         return;
     }
-    // A read-only file accepts no user attributes, even from its owner.
-    assert!(setxattr(file, "user.test", b"extra", XattrFlags::CREATE).is_err());
+    // A read-only file accepts no user attributes from its owner. Root
+    // bypasses the mode, as in CI containers.
+    if !rustix::process::geteuid().is_root() {
+        assert!(setxattr(file, "user.test", b"extra", XattrFlags::CREATE).is_err());
+    }
     writable(file, 0o444);
     let set = setxattr(file, "user.test", b"extra", XattrFlags::CREATE);
     fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
