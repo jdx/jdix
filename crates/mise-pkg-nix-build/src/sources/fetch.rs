@@ -239,7 +239,7 @@ impl FetchedSources {
                 Location::Git { last_modified, rev_count, .. }
                     if last_modified.is_some() || rev_count.is_some()
             );
-            let absent = claims && cache.open(key.1)?.is_none();
+            let absent = claims && cache::open(cache, key.1, key.2)?.is_none();
             groups.push((key, pin, shared, absent));
         }
         for ((url, nar_hash, file), pin, shared, absent) in groups {
@@ -354,9 +354,10 @@ impl FetchedSources {
     }
 }
 
-// Read a just-stored download back from a reopenable cache so it need not
-// stay in memory. Keep the verified download if the entry cannot be read
-// back or does not verify.
+// Read a just-stored directory download back from a reopenable cache so it
+// need not stay in memory. Keep the verified download if the entry cannot
+// be reopened or does not verify.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reopen(
     cache: &dyn SourceCache,
     nar_hash: &str,
@@ -366,10 +367,17 @@ fn reopen(
     if file {
         return None;
     }
-    let cached = cache::open(cache, nar_hash, file).ok()??;
-    if !matches!(cached, cache::Cached::Reader(_)) {
-        return cache::verify(cached, nar_hash, limits, "", file).ok();
-    }
+    let entry = cache.open_file(nar_hash).ok()??;
+    cache::verify(cache::Cached::File(entry), nar_hash, limits, "", false).ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn reopen(
+    _: &dyn SourceCache,
+    _: &str,
+    _: TarballLimits,
+    _: bool,
+) -> Option<(PinnedArchive, usize)> {
     None
 }
 
