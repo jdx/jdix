@@ -70,8 +70,8 @@ fn invalid(reason: &'static str) -> Error {
     Error::new(ErrorKind::InvalidInput, reason)
 }
 
-fn quote(value: &str) -> String {
-    let mut s = String::with_capacity(value.len() + 2);
+fn quote(s: &mut String, value: &str) {
+    s.reserve(value.len() + 2);
     s.push('"');
     let mut start = 0;
     for (index, byte) in value.bytes().enumerate() {
@@ -90,11 +90,34 @@ fn quote(value: &str) -> String {
     }
     s.push_str(&value[start..]);
     s.push('"');
-    s
 }
 
-fn list(items: impl IntoIterator<Item = String>) -> String {
-    format!("[{}]", items.into_iter().collect::<Vec<_>>().join(","))
+// Encode into the enclosing buffer. Large closures have many small lists,
+// often with just one output name per input.
+fn list<T>(
+    s: &mut String,
+    items: impl IntoIterator<Item = T>,
+    mut write: impl FnMut(&mut String, T),
+) {
+    s.push('[');
+    for (i, item) in items.into_iter().enumerate() {
+        if i != 0 {
+            s.push(',');
+        }
+        write(s, item);
+    }
+    s.push(']');
+}
+
+fn tuple<const N: usize>(s: &mut String, values: [&str; N]) {
+    s.push('(');
+    for (i, value) in values.into_iter().enumerate() {
+        if i != 0 {
+            s.push(',');
+        }
+        quote(s, value);
+    }
+    s.push(')');
 }
 
 fn identifier(value: &str) -> bool {
@@ -105,12 +128,61 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
 }
 
-fn edge(key: &str, outputs: &BTreeSet<&str>) -> String {
-    format!(
-        "({},{})",
-        quote(key),
-        list(outputs.iter().map(|id| quote(id)))
-    )
+fn edge(s: &mut String, key: &str, outputs: &BTreeSet<&str>) {
+    s.push('(');
+    quote(s, key);
+    s.push(',');
+    list(s, outputs.iter().copied(), quote);
+    s.push(')');
+}
+
+// These pieces are invariant across the masked hash, dependency hash and
+// on-disk ATerm. The environment omits just the path values of output
+// variables. Each insertion offset follows the comma after a quoted key.
+struct Encoder<'a> {
+    fields: String,
+    env: String,
+    outputs: Vec<(&'a str, usize)>,
+}
+
+impl Encoder<'_> {
+    fn resolve(
+        &self,
+        paths: &BTreeMap<String, String>,
+        method: &str,
+        digest: &str,
+    ) -> impl Fn(&str) -> String + '_ {
+        let mut outputs = String::new();
+        let mut vars = String::with_capacity(
+            self.env.len()
+                + paths.values().map(String::len).sum::<usize>()
+                + 2 * self.outputs.len(),
+        );
+        let mut start = 0;
+        // The environment and output declarations use the same name order.
+        list(&mut outputs, &self.outputs, |s, &(name, offset)| {
+            let path = paths.get(name).map_or("", String::as_str);
+            tuple(s, [name, path, method, digest]);
+            vars.push_str(&self.env[start..offset]);
+            quote(&mut vars, path);
+            start = offset;
+        });
+        vars.push_str(&self.env[start..]);
+        move |inputs| {
+            [
+                "Derive(",
+                &outputs,
+                ",",
+                inputs,
+                ",",
+                &self.fields,
+                ",",
+                &vars,
+                ")",
+            ]
+            .concat()
+        }
+    }
 }
 
 impl Derivation<'_> {
@@ -167,40 +239,51 @@ impl Derivation<'_> {
     }
 
     fn file_inputs(&self) -> String {
-        list(
-            self.inputs
-                .iter()
-                .map(|(path, input)| edge(path, &input.outputs)),
-        )
+        let mut inputs = String::new();
+        list(&mut inputs, &self.inputs, |s, (path, input)| {
+            edge(s, path, &input.outputs)
+        });
+        inputs
     }
 
     fn fields(&self) -> String {
-        format!(
-            "{},\"{}\",{},{}",
-            list(self.sources.iter().map(|s| quote(s))),
-            self.system,
-            quote(self.builder),
-            list(self.args.iter().map(|s| quote(s)))
-        )
+        let mut fields = String::new();
+        list(&mut fields, self.sources.iter().copied(), quote);
+        fields.push_str(",\"");
+        fields.push_str(self.system);
+        fields.push_str("\",");
+        quote(&mut fields, self.builder);
+        fields.push(',');
+        list(&mut fields, self.args.iter().copied(), quote);
+        fields
     }
 
-    fn encoder(
-        &self,
-        paths: &BTreeMap<String, String>,
-        method: &str,
-        digest: &str,
-    ) -> impl Fn(&str, &str) -> String + use<> {
-        let mut env = self.env.clone();
-        let outputs = list(self.outputs.iter().map(|id| {
-            let path = paths.get(*id).map_or("", String::as_str);
-            env.insert(id, path);
-            format!("({},{},\"{method}\",\"{digest}\")", quote(id), quote(path))
-        }));
-        let vars = list(
-            env.into_iter()
-                .map(|(k, v)| format!("({},{})", quote(k), quote(v))),
-        );
-        move |fields, inputs| format!("Derive({outputs},{inputs},{fields},{vars})")
+    fn encoder(&self) -> Encoder<'_> {
+        let mut entries = self
+            .env
+            .iter()
+            .map(|(&key, &value)| (key, Some(value)))
+            .collect::<BTreeMap<_, _>>();
+        for id in &self.outputs {
+            entries.insert(id, None);
+        }
+        let mut env = String::new();
+        let mut outputs = Vec::with_capacity(self.outputs.len());
+        list(&mut env, entries, |s, (key, value)| {
+            s.push('(');
+            quote(s, key);
+            s.push(',');
+            match value {
+                Some(value) => quote(s, value),
+                None => outputs.push((key, s.len())),
+            }
+            s.push(')');
+        });
+        Encoder {
+            fields: self.fields(),
+            env,
+            outputs,
+        }
     }
 
     /// Serialize a single fixed `out`. Preserve the supplied environment
@@ -221,8 +304,9 @@ impl Derivation<'_> {
         let output = identity::FixedOutput::from_hash(self.name, hash)
             .map_err(|_| invalid("invalid fixed output path"))?;
         let paths = BTreeMap::from([("out".to_owned(), output.path.clone())]);
-        let encode = self.encoder(&paths, method, &digest);
-        let aterm = encode(&self.fields(), &self.file_inputs());
+        let encoder = self.encoder();
+        let encode = encoder.resolve(&paths, method, &digest);
+        let aterm = encode(&self.file_inputs());
         Ok(ComputedFixed {
             drv_path: self.drv_path(&aterm)?,
             aterm,
@@ -238,22 +322,22 @@ impl Derivation<'_> {
         // separately ordered and never silently drop a colliding selection.
         let mut hashes = BTreeMap::new();
         for input in self.inputs.values() {
-            let hash = format!(
-                "{:x}",
-                sha2::digest::Output::<Sha256>::from(input.input_hash)
-            );
+            // The lowercase hex encoding has the same order as the digest bytes.
             // Distinct .drv paths may resolve to the same input hash.
             // Keep the paths separate in the file, union selections for masking.
             hashes
-                .entry(hash)
+                .entry(input.input_hash)
                 .or_insert_with(BTreeSet::new)
                 .extend(input.outputs.iter().copied());
         }
-        let masked_inputs = list(hashes.iter().map(|(key, ids)| edge(key, ids)));
-        let fields = self.fields();
+        let mut masked_inputs = String::new();
+        list(&mut masked_inputs, &hashes, |s, (key, ids)| {
+            edge(s, &identity::hex(key), ids)
+        });
+        let encoder = self.encoder();
         let masked_hash = {
-            let encode = self.encoder(&BTreeMap::new(), "", "");
-            Sha256::digest(encode(&fields, &masked_inputs)).into()
+            let encode = encoder.resolve(&BTreeMap::new(), "", "");
+            Sha256::digest(encode(&masked_inputs)).into()
         };
         let mut outputs = BTreeMap::new();
         for &id in &self.outputs {
@@ -263,9 +347,9 @@ impl Derivation<'_> {
         }
         // Only the inputs change between the dependency hash and the file.
         // Quote the resolved outputs and environment once for both.
-        let encode = self.encoder(&outputs, "", "");
-        let input_hash = Sha256::digest(encode(&fields, &masked_inputs)).into();
-        let aterm = encode(&fields, &self.file_inputs());
+        let encode = encoder.resolve(&outputs, "", "");
+        let input_hash = Sha256::digest(encode(&masked_inputs)).into();
+        let aterm = encode(&self.file_inputs());
         let drv_path = self.drv_path(&aterm)?;
         Ok(Computed {
             aterm,
@@ -573,8 +657,31 @@ mod tests {
 
     #[test]
     fn quote_preserves_utf8_around_adjacent_escapes() {
-        assert_eq!(super::quote(""), "\"\"");
-        assert_eq!(super::quote("λ\n\r\t\"\\🦀"), r#""λ\n\r\t\"\\🦀""#);
+        let mut result = String::new();
+        quote(&mut result, "");
+        assert_eq!(result, "\"\"");
+        quote(&mut result, "λ\n\r\t\"\\🦀");
+        assert_eq!(result, r#""""λ\n\r\t\"\\🦀""#);
+    }
+
+    #[test]
+    fn output_slots_preserve_empty_and_escaped_environment_values() {
+        let mut drv = sample("demo");
+        drv.outputs.insert("dev");
+        drv.env = BTreeMap::from([("a", ""), ("middle", "λ\n\""), ("z", "🦀")]);
+        let encoder = drv.encoder();
+        let masked = encoder.resolve(&BTreeMap::new(), "", "")("[]");
+        assert!(
+            masked.ends_with(r#"[("a",""),("dev",""),("middle","λ\n\""),("out",""),("z","🦀")])"#)
+        );
+        let paths = BTreeMap::from([
+            ("out".to_owned(), "/output".to_owned()),
+            ("dev".to_owned(), "/headers".to_owned()),
+        ]);
+        let resolved = encoder.resolve(&paths, "", "")("[]");
+        assert!(resolved.ends_with(
+            r#"[("a",""),("dev","/headers"),("middle","λ\n\""),("out","/output"),("z","🦀")])"#
+        ));
     }
 
     #[test]

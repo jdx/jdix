@@ -280,7 +280,7 @@ impl<'a> Eval<'a> {
                             id
                         }
                     };
-                    bindings.push((self.names.parsed(name), id));
+                    bindings.push((name, id));
                 }
                 if !open && fields.len() != names.len() - defaults.len() {
                     for (name, _) in fields.iter() {
@@ -293,16 +293,15 @@ impl<'a> Eval<'a> {
                 // keyword and does not acquire any absent default fields.
                 if let Some(name) = alias {
                     self.charge_insert(name, bindings.len())?;
-                    let position =
-                        bindings.partition_point(|(key, _)| key.as_ref() < name.as_str());
-                    bindings.insert(position, (self.names.parsed(name), arg));
+                    let position = bindings.partition_point(|(key, _)| *key < name);
+                    bindings.insert(position, (name, arg));
                 }
                 bindings
             }
         };
         // Install all parameters before capturing the scope for defaults.
         // A missing field can refer to any sibling, including a later default.
-        let scope = env.extend(Frame::Shared(Rc::new(Fields::Flat(bindings))));
+        let scope = env.extend(Frame::Pattern(bindings.into_boxed_slice()));
         self.heap.extend(
             defaults
                 .into_iter()

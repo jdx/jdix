@@ -71,6 +71,10 @@ enum Frame<'a> {
     // A positional argument only belongs to this frame. Store its binding
     // here instead of allocating a shared vector for a single entry.
     Argument(&'a str, Id),
+    // A destructured argument lives only in this frame. The parser owns
+    // both the names and the alias for the whole evaluation. Borrow each
+    // String by a thin pointer to keep each entry to two words.
+    Pattern(Box<[(&'a String, Id)]>),
     With(Id),
 }
 
@@ -80,6 +84,7 @@ impl<'a> Scope<'a> {
             Frame::Shared(fields) => fields.get(index).map(|(_, id)| *id),
             Frame::Let(fields, base) if index < fields.named.len() => Some(base + index),
             Frame::Argument(_, id) if index == 0 => Some(*id),
+            Frame::Pattern(fields) => fields.get(index).map(|(_, id)| *id),
             _ => None,
         }
     }
@@ -511,6 +516,11 @@ impl<'a> Eval<'a> {
     }
 
     fn force(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
+        // An alias normally points at an evaluated target. Keep the fallback
+        // for a lazy internal field so errors keep the innermost location.
+        if let Thunk::Done(value) = &self.heap[self.identity(id)] {
+            return Ok(value.clone());
+        }
         let result = self.force_thunk(id, depth);
         if result.is_err() && self.error_at.is_none() {
             self.locate(id);
@@ -651,4 +661,21 @@ impl<'a> Eval<'a> {
         self.heap[id] = Thunk::Done(result.clone());
         Ok(result)
     }
+}
+
+#[test]
+fn forcing_an_alias_only_skips_evaluation_for_a_cached_target() {
+    let order = IdentifierOrder::default();
+    let (mut eval, env) = Eval::new(&Expr::Int(0), &order, false, None).unwrap();
+    let pending = eval.push(Thunk::Pending(&Expr::Int(42), env));
+    let alias = eval.push(Thunk::Alias(pending));
+    assert!(matches!(eval.force(alias, 0), Ok(Head::Int(42))));
+    eval.budget = 0;
+    assert!(matches!(
+        eval.force(alias, eval.depth_limit),
+        Ok(Head::Int(42))
+    ));
+    let busy = eval.push(Thunk::Busy);
+    let cycle = eval.push(Thunk::Alias(busy));
+    assert!(matches!(eval.force(cycle, 0), Err(Error::Recursion)));
 }
