@@ -163,9 +163,13 @@ fn replays_approved_go_module_from_authenticated_receipt_offline() {
     let proxy = PublicGoProxy::new([(MODULE, VERSION)]).unwrap();
     let directories = (&*dirs.store, &*dirs.builds);
     let plan = |policy| {
-        root.plan_recorded_with_public_go_proxy(&closure, &client, directories, policy, |key| {
-            cache.fetch(key)
-        })
+        root.plan_recorded_with_public_go_proxy(
+            (&closure, "out"),
+            &client,
+            directories,
+            policy,
+            |key| cache.fetch(key),
+        )
     };
     let denied = PublicGoProxy::default();
     let changed = PublicGoProxy::new([(MODULE, "v1.2.4")]).unwrap();
@@ -198,14 +202,14 @@ fn replays_approved_go_module_from_authenticated_receipt_offline() {
     fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(
         receipt.replay(
-            &root, &closure, &client, &dirs.store, &dirs.builds, (&prefix, &prefix)
+            &root, (&closure, "out"), &client, &dirs.store, &dirs.builds, (&prefix, &prefix)
         ),
         Err(BuildError::Unsupported(reason)) if reason.contains("requires host approval")
     ));
     let replay = |policy: &PublicGoProxy, destination: &Path| {
         receipt.replay_with_public_go_proxy(
             &root,
-            &closure,
+            (&closure, "out"),
             &client,
             directories,
             policy,
@@ -291,9 +295,13 @@ fn broader_approval_does_not_switch_shared_output_on_replay() {
     fs::write(dirs._tmp.path().join("flake.nix"), "{}").unwrap();
     let root = LocalFlake::snapshot(dirs._tmp.path(), |p| p == Path::new("flake.nix")).unwrap();
     let record = |policy| {
-        root.plan_recorded_with_public_go_proxy(&closure, &client, directories, policy, |key| {
-            cache.fetch(key)
-        })
+        root.plan_recorded_with_public_go_proxy(
+            (&closure, "out"),
+            &client,
+            directories,
+            policy,
+            |key| cache.fetch(key),
+        )
         .unwrap()
     };
     assert_eq!(record(&broader).plan().fetches(), [SRC_DRV, plain]);
@@ -318,7 +326,7 @@ fn broader_approval_does_not_switch_shared_output_on_replay() {
     let second = receipt
         .replay_with_public_go_proxy(
             &root,
-            &closure,
+            (&closure, "out"),
             &client,
             directories,
             &broader,
