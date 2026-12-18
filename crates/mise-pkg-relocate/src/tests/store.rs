@@ -515,7 +515,8 @@ fn store_relocation_renames_terminfo_paths_of_other_objects() {
     fs::write(entries.join("x"), super::terminfo::record(LIB, false)).unwrap();
     let store = store_dir();
     let dir = store.path();
-    relocate_store(&trees, dir).unwrap();
+    let report = relocate_store(&trees, dir).unwrap();
+    assert_eq!(report.terminfo_files_changed, 1);
     let local = LIB.replace("/nix/store", dir.to_str().unwrap());
     let copy = dir
         .join(&TOOL["/nix/store/".len()..])
