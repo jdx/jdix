@@ -424,3 +424,38 @@ fn store_relocation_renames_java_classes() {
         class(&format!("{OUT}/x"))
     );
 }
+
+/// macOS volumes usually ignore case, so a mention that differs from a
+/// closure object only in case would reach that object in the private
+/// store, unlike in Nix's. It stays unmapped; other names of the same hash
+/// part move with the directory.
+#[test]
+fn store_relocation_refuses_case_aliases_of_closure_objects() {
+    let alias = LIB.replace("lib-1.0", "LIB-1.0");
+    for link in [false, true] {
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        let tool = &trees[0].1;
+        if link {
+            symlink(format!("{alias}/lib"), tool.join("alias")).unwrap();
+        } else {
+            fs::write(tool.join("alias"), format!("{alias}/lib\n")).unwrap();
+        }
+        let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+        assert!(error.to_string().contains("LIB-1.0"), "{error}");
+    }
+
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    fs::write(trees[0].1.join("backup"), format!("{LIB}.orig\n")).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    relocate_store(&trees, dir).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join(&TOOL["/nix/store/".len()..]).join("backup")).unwrap(),
+        format!(
+            "{}.orig\n",
+            LIB.replace("/nix/store", dir.to_str().unwrap())
+        )
+    );
+}
