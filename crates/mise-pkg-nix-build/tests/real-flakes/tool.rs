@@ -3,7 +3,9 @@
 //! `fetch` is the only subcommand that uses the network. It downloads and
 //! verifies every locked input into a NAR cache. `eval` reads only that
 //! cache and fails closed on a miss. `realize` plans and realizes one
-//! package through `ClosurePlan` against a local binary cache mirror.
+//! package through `ClosurePlan` against a local binary cache mirror, and
+//! `develop` stages a dev shell from that mirror and runs one command in it.
+//! Each takes the system to evaluate for, such as `aarch64-darwin`.
 use mise_pkg_nix_build::{
     BuildError, ClosureProfile, Installable, LocalFlake, Request, SourceCache,
 };
@@ -16,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+mod develop;
 mod realize;
 
 /// Verified input NARs, keyed by the SHA-256 of the SRI string.
@@ -158,9 +161,9 @@ pub(crate) fn error_json(stage: &str, err: &dyn std::fmt::Display) -> Value {
 }
 
 fn eval(args: &[String]) -> Value {
-    let [cache, kind, name, out, git @ ..] = args else {
+    let [cache, system, kind, name, out, git @ ..] = args else {
         panic!(
-            "eval <cache> <package|app|shell> <name> <out.json> <project> <tracked> <rev> <lastModified>"
+            "eval <cache> <system> <package|app|shell> <name> <out.json> <project> <tracked> <rev> <lastModified>"
         )
     };
     let cache = DirCache(cache.into());
@@ -176,7 +179,7 @@ fn eval(args: &[String]) -> Value {
     };
     let inputs_ms = start.elapsed().as_millis() - snapshot_ms;
     let eval_start = Instant::now();
-    let resolved = root.resolve_installable(&inputs, "x86_64-linux", installable(kind, name));
+    let resolved = root.resolve_installable(&inputs, system, installable(kind, name));
     let eval_ms = eval_start.elapsed().as_millis();
     let timing = json!({"snapshot_ms": snapshot_ms, "inputs_ms": inputs_ms, "eval_ms": eval_ms});
     match resolved {
@@ -248,6 +251,7 @@ fn main() {
         "eval" => eval(rest),
         "root-nar" => root_nar(rest),
         "realize" => realize::realize(rest),
+        "develop" => develop::develop(rest),
         _ => panic!("unknown subcommand {command}"),
     };
     println!("{value}");
