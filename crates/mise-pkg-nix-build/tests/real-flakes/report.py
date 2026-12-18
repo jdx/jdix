@@ -17,6 +17,7 @@ VERDICT = {
     "both-error": "both fail",
     "both-absent": "absent",
     "native-only": "**native only selects**",
+    "setup-error": "**setup fails**",
 }
 
 
@@ -49,6 +50,8 @@ def result(side, absent="absent"):
         return f"ok ({side.get('derivations')} drv)"
     if status == "absent":
         return absent
+    if status == "skipped":
+        return "–"
     return "error"
 
 

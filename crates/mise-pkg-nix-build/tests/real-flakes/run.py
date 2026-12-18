@@ -69,6 +69,7 @@ let
 in
   builtins.filter (a: o ? ${{a}} && o.${{a}} ? "{SYSTEM}") [ "defaultPackage" "defaultApp" "devShell" ]
 """
+MAIN_PROGRAM = "p: p.meta.mainProgram or null"
 APP_PROGRAM = (
     "a: { program = builtins.unsafeDiscardStringContext a.program; "
     "drvs = builtins.attrNames (builtins.getContext a.program); }"
@@ -167,6 +168,11 @@ def seed(nix, data, pid, work):
         if not nar.exists():
             return f"input {sri} is not in the verified cache"
         dest = work / "tmp" / key
+        # An interrupted earlier restore can leave its destination behind.
+        if dest.exists() or dest.is_symlink():
+            subprocess.run(["chmod", "-R", "u+w", dest], check=False)
+            shutil.rmtree(dest, ignore_errors=True)
+            dest.unlink(missing_ok=True)
         rc, *_ = nix.run(work, project, ["--restore", f"/work/tmp/{key}"], log, work / "seed.err",
                          program=NIX.replace("/bin/nix", "/bin/nix-store"), stdin=nar)
         if rc:
@@ -258,7 +264,9 @@ def run_project(data, binary, nix, pid, slug, kinds):
     rows = []
     error = seed(nix, data, pid, work)
     if error:
-        return [{"project": slug, "id": pid, "kind": k, "error": f"setup: {error}"} for k in kinds]
+        return [{"project": slug, "id": pid, "kind": k, "name": "", "nix_attribute": None,
+                 "native": {"status": "error", "error": f"setup: {error}"}, "nix": {"status": "skipped"},
+                 "verdict": "setup-error"} for k in kinds]
     project = data / "git" / pid
     rc, *_ = nix.run(work, project, ["flake", "metadata", "--json", FLAKE], out / "metadata.json", out / "metadata.err")
     try:
@@ -303,14 +311,13 @@ def run_project(data, binary, nix, pid, slug, kinds):
                 f"{k}: {v[-600:]}" for k, v in enumerate_errors.items())}
         else:
             target = attribute
-            seconds = 0.0
-            peak = 0
+            # A timeout or a failed sandbox start can leave no time report.
+            timed, seconds, peak = True, 0.0, 0
             if attribute.startswith(("apps.", "defaultApp.")):
                 rc, secs, rss = nix.run(work, project, ["eval", "--json", f"{FLAKE}#{attribute}",
                                                         "--apply", APP_PROGRAM],
                                         out / f"{kind}.nix.app.json", out / f"{kind}.nix.err")
-                seconds += secs
-                peak = max(peak, rss)
+                timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
                 if rc:
                     nix_row = {"status": "error", "error": (out / f"{kind}.nix.err").read_text()[-3000:]}
                 else:
@@ -325,8 +332,7 @@ def run_project(data, binary, nix, pid, slug, kinds):
                 installable = target if target.startswith("/nix/store/") else f"{FLAKE}#{target}"
                 rc, secs, rss = nix.run(work, project, ["derivation", "show", "--recursive", installable],
                                         out / f"{kind}.nix.json", out / f"{kind}.nix.err")
-                seconds += secs
-                peak = max(peak, rss)
+                timed, seconds, peak = timed and secs is not None, seconds + (secs or 0), max(peak, rss or 0)
                 if rc:
                     nix_row.update(status="error", error=(out / f"{kind}.nix.err").read_text()[-3000:])
                 else:
@@ -338,7 +344,13 @@ def run_project(data, binary, nix, pid, slug, kinds):
                         nix_row["outputs"] = {
                             k: v.get("path") for k, v in derivations[roots[0]].get("outputs", {}).items()
                         }
-            nix_row.update(seconds=round(seconds, 3), rss_mib=peak)
+            nix_row.update(seconds=round(seconds, 3) if timed else None, rss_mib=peak if timed else None)
+            # The program `nix run` would choose; not part of the timing.
+            if kind == "package" and nix_row.get("status") == "ok":
+                rc, *_ = nix.run(work, project, ["eval", "--json", f"{FLAKE}#{attribute}", "--apply", MAIN_PROGRAM],
+                                 out / f"{kind}.nix.main.json", out / f"{kind}.nix.main.err")
+                if not rc:
+                    row["mainProgram"] = json.loads((out / f"{kind}.nix.main.json").read_text())
         row["nix"] = nix_row
         row["verdict"] = verdict(row, out, kind)
         rows.append(row)
@@ -422,7 +434,7 @@ def smoke(offline, row):
     prefix, no credentials, 30 seconds."""
     runs = offline.get("runs", [])
     package = Path(runs[-1]["package_path"]) if runs else None
-    program = offline.get("program") or row.get("program")
+    program = offline.get("program") or row["nix"].get("program")
     if program and package:
         # The logical program path lives in the relocated package output.
         store_path = runs[-1]["package_store_path"]
@@ -465,16 +477,15 @@ def main():
         cohort = [row for row in cohort if row[0] in args.only]
     if args.realize:
         compared = json.loads((data / "results" / "results.json").read_text())
+        # A matching package, else a matching app, realized as compared:
+        # an app keeps its own selection and program.
+        ids = {c[0] for c in cohort}
         chosen = {}
-        for row in compared:
-            if row["id"] in [c[0] for c in cohort] and row["verdict"] == "match" and row["id"] not in chosen:
-                if row["kind"] in ("package", "app"):
-                    chosen[row["id"]] = dict(row, kind="package") if row["kind"] == "app" else row
-                    if row["kind"] == "app":
-                        chosen[row["id"]]["program"] = row["nix"].get("program")
-        for row in compared:
-            if row["id"] in chosen and row["kind"] == "app" and row["verdict"] == "match":
-                chosen[row["id"]]["program"] = row["nix"].get("program")
+        for kind in ("package", "app"):
+            for row in compared:
+                if row["id"] in ids and row["id"] not in chosen and row["kind"] == kind \
+                        and row.get("verdict") == "match":
+                    chosen[row["id"]] = row
         realized_file = data / "results" / "realize.json"
         realized = json.loads(realized_file.read_text()) if realized_file.exists() else {}
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
@@ -499,7 +510,7 @@ def main():
             for row in future.result():
                 previous[(row["id"], row["kind"])] = row
                 n, x = row.get("native", {}), row.get("nix", {})
-                print(f"{row['id']} {row['project']:36} {row['kind']:7} {row.get('verdict', 'setup')}"
+                print(f"{row['id']} {row['project']:36} {row['kind']:7} {row['verdict']}"
                       f" native={n.get('seconds')}s/{n.get('rss_mib')}MiB nix={x.get('seconds')}s/{x.get('rss_mib')}MiB",
                       file=sys.stderr, flush=True)
     rows = sorted(previous.values(), key=lambda r: (r["id"], ["package", "app", "shell"].index(r["kind"])))
