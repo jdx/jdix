@@ -691,6 +691,103 @@ fn root_and_subdirectory_grants_for_one_store_path_resolve_in_either_order() {
     assert_eq!(child(r#"first "${root}${sub}""#).unwrap(), expected);
 }
 
+/// A directory archive with `keep`, a `link` to it and `src.nix`, which
+/// interpolates the link on its own.
+fn linked_source() -> Archive {
+    use nar::{file, link, tokens};
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "keep", b"one");
+    link(&mut nar, "link", b"keep");
+    file(&mut nar, "src.nix", br#""${./link}""#);
+    tokens(&mut nar, &[b")"]);
+    Archive {
+        hash: nar_hash(&nar),
+        nar,
+    }
+}
+
+const LINKED_VIEW: &str = r#"{
+  inputs.data = { url = "github:example/data"; flake = false; };
+  outputs = { self, data }: let
+    view = builtins.path { path = data.outPath; name = "view"; filter = p: t: true; };
+  in { packages.x86_64-linux.default = builtins.seq FORCE (derivation {
+    name = "fixture";
+    system = "x86_64-linux";
+    builder = "/ignore";
+    src = import "${view}/src.nix";
+  }); };
+}"#;
+
+fn linked_input_lock(data: &Archive) -> String {
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    lock(json!({ "data": node }), json!({ "data": "data" }))
+}
+
+/// The store path of the standalone link copy that `closure` names as `src`.
+fn linked_src(closure: &FlakeClosure) -> String {
+    let src = closure.derivations[&closure.drv_path].json["env"]["src"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(src.ends_with("-link"), "{src}");
+    src
+}
+
+// A retained link copied on its own from a filtered view of a locked input
+// has no archive to export. The closure still names it as a source, so a
+// cache can supply the outputs that need it and a local build that must
+// stage it fails when it is planned.
+#[test]
+fn links_interpolated_in_filtered_views_of_inputs_are_sources_without_archives() {
+    let data = linked_source();
+    let flake = LINKED_VIEW.replace("FORCE", "null");
+    let closure = closure(
+        &flake,
+        &linked_input_lock(&data),
+        &[("data", &data)],
+        "default",
+    )
+    .unwrap();
+    let src = linked_src(&closure);
+    assert!(closure.sources.contains(&src));
+    assert!(!closure.generated_sources.contains_key(&src));
+}
+
+// The same link copied from a filtered view of the project is the project's
+// own link, which a plain `"${./link}"` already returns.
+#[test]
+fn links_interpolated_in_filtered_views_of_the_project_match_plain_copies() {
+    use nar::{file, link, tokens};
+    let evaluate = |flake: &str| {
+        let mut nar = Vec::new();
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        file(&mut nar, "flake.nix", flake.as_bytes());
+        file(&mut nar, "keep", b"one");
+        link(&mut nar, "link", b"keep");
+        file(&mut nar, "src.nix", br#""${./link}""#);
+        tokens(&mut nar, &[b")"]);
+        let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &source, &BTreeMap::new(), SYSTEM, "default").unwrap()
+    };
+    let derivation = r#"{ outputs = { self }: let
+        view = builtins.path { path = self.outPath; name = "view"; filter = p: t: true; };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = SRC;
+      }; }; }"#;
+    let plain = evaluate(&derivation.replace("SRC", "import ./src.nix"));
+    let filtered = evaluate(&derivation.replace("SRC", r#"import "${view}/src.nix""#));
+    let src =
+        |closure: &FlakeClosure| closure.derivations[&closure.drv_path].json["env"]["src"].clone();
+    assert_eq!(src(&filtered), src(&plain));
+    assert_eq!(filtered.sources, plain.sources);
+}
+
 // A module inside a filtered copy that interpolates its own root makes a
 // renamed copy of the filtered archive, which the closure exports.
 #[test]
