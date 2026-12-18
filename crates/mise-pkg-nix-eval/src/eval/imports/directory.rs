@@ -122,7 +122,11 @@ impl<'a> Eval<'a> {
         // Strip only this leading component after authenticating the root.
         // archive_entry still rejects parent, empty and interior dot components.
         let rest = match deps.archive_copy {
-            Some(ArchiveCopy::Root(_)) => rest.strip_prefix("./").unwrap_or(rest),
+            // Keep a bare `./`, whose empty component stays invalid below.
+            Some(ArchiveCopy::Root(_)) => rest
+                .strip_prefix("./")
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(rest),
             _ => rest,
         };
         // Nix preserves the literal ../.. suffix of an in-snapshot
@@ -145,6 +149,23 @@ impl<'a> Eval<'a> {
         } else {
             rest
         };
+        // Nix's canonPath drops `.` components, as in naersk's
+        // `readDir "${root}/."`. `..` and empty components stay invalid,
+        // so `./` must not collapse to the root. The result is never
+        // longer than `rest`, whose size the archive check then bounds.
+        if rest.split('/').any(|component| component == ".") {
+            if rest.split('/').any(str::is_empty) {
+                return Ok(None);
+            }
+            let mut kept = String::with_capacity(rest.len());
+            for component in rest.split('/').filter(|c| *c != ".") {
+                if !kept.is_empty() {
+                    kept.push('/');
+                }
+                kept.push_str(component);
+            }
+            return Ok(SourcePath::archive_entry(tree, &kept).ok().map(Rc::new));
+        }
         Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
     }
 
