@@ -181,7 +181,9 @@ fn walk_store(
             (source, input)
         })
         .collect::<Vec<_>>();
-    copy_all(&sources, paths, output, existing)
+    let mut state = tree::CopyState::default();
+    state.existing = existing;
+    copy_all(&sources, paths, output, state)
 }
 
 /// Like [relocate], but read each object from its own unrelocated tree rather
@@ -194,6 +196,33 @@ pub fn relocate_trees(
     output: &Path,
     prefix: &Path,
 ) -> io::Result<Report> {
+    copy_trees(objects, output, prefix, tree::CopyState::default())
+}
+
+/// Relocate for one macOS command in a fresh, exclusively held private
+/// directory. The caller must authenticate the input trees as for
+/// [relocate_trees] and discard the destination after use or interruption.
+/// Never publish or reuse it. Files are synced to the OS without requesting
+/// a device cache flush per file. Recheck the final bytes against the
+/// in-memory report before returning the paths to the caller.
+#[cfg(target_os = "macos")]
+pub fn relocate_scratch(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+) -> io::Result<Vec<RelocatedObject>> {
+    let mut state = tree::CopyState::default();
+    state.scratch = true;
+    let report = copy_trees(objects, prefix, prefix, state)?;
+    report.verify_at(prefix)?;
+    Ok(report.objects)
+}
+
+fn copy_trees(
+    objects: &[(StoreObject, PathBuf)],
+    output: &Path,
+    prefix: &Path,
+    state: tree::CopyState,
+) -> io::Result<Report> {
     let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
     let paths = paths::Paths::new(prefix, &closure)?;
     check_targets(output, prefix)?;
@@ -203,7 +232,7 @@ pub fn relocate_trees(
         check_overlap(&tree, output, prefix)?;
         sources.push((source, tree));
     }
-    copy_all(&sources, &paths, output, None)
+    copy_all(&sources, &paths, output, state)
 }
 
 fn check_targets(output: &Path, prefix: &Path) -> io::Result<()> {
@@ -225,10 +254,8 @@ fn copy_all(
     sources: &[(&StoreObject, PathBuf)],
     paths: &paths::Paths,
     output: &Path,
-    existing: Option<tree::Existing>,
+    mut state: tree::CopyState,
 ) -> io::Result<Report> {
-    let mut state = tree::CopyState::default();
-    state.existing = existing;
     state.report.transform_version = TRANSFORM_VERSION;
     for (source, input) in sources {
         let path = &paths.by_source[&source.store_path];

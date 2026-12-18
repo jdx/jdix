@@ -990,8 +990,16 @@ pub(crate) fn relocate_objects(
     output: &Path,
     prefix: &Path,
 ) -> Result<mise_pkg_relocate::Report, BuildError> {
-    let objects: Vec<_> = objects
-        .iter()
+    let trees = relocation_trees(objects);
+    Ok(mise_pkg_relocate::relocate_trees(&trees, output, prefix)?)
+}
+
+#[cfg(unix)]
+pub(crate) fn relocation_trees<'a>(
+    objects: impl IntoIterator<Item = &'a LocalObject>,
+) -> Vec<(mise_pkg_relocate::StoreObject, PathBuf)> {
+    objects
+        .into_iter()
         .map(|object| {
             let source = mise_pkg_relocate::StoreObject {
                 store_path: object.store_path.clone(),
@@ -999,8 +1007,7 @@ pub(crate) fn relocate_objects(
             };
             (source, object.path.clone())
         })
-        .collect();
-    Ok(mise_pkg_relocate::relocate_trees(&objects, output, prefix)?)
+        .collect()
 }
 
 /// Remove a tree even if the builder left read-only directories in it.
