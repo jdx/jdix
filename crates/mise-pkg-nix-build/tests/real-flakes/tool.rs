@@ -1,11 +1,14 @@
 //! Native side of the real-flake comparison. See README.md.
 //!
-//! `fetch` is the only subcommand that uses the network. It downloads and
-//! verifies every locked input into a NAR cache. `eval` reads only that
-//! cache and fails closed on a miss. `realize` plans and realizes one
-//! package through `ClosurePlan` against a local binary cache mirror.
+//! `fetch` downloads and verifies every locked input into a NAR cache.
+//! `eval` reads only that cache and fails closed on a miss, unless
+//! `REAL_FLAKES_FETCH=1` lets it download the sources evaluation locks
+//! itself (`fetchTree`, `fetchTarball`) into the same cache. `realize`
+//! plans and realizes one package through `ClosurePlan` against a local
+//! binary cache mirror.
 use mise_pkg_nix_build::{
-    BuildError, ClosureProfile, Installable, LocalFlake, Request, SourceCache,
+    BuildError, ClosureProfile, Installable, LocalFlake, LockedFetchPolicy, LockedFetches,
+    Request, SourceCache,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,6 +45,30 @@ impl SourceCache for DirCache {
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         fs::write(&tmp, nar)?;
         fs::rename(tmp, path)
+    }
+
+    fn open_record(&self, key: &str) -> io::Result<Option<String>> {
+        match fs::read_to_string(self.record(key)) {
+            Ok(record) => Ok(Some(record)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn store_record(&self, key: &str, record: &str) -> io::Result<()> {
+        let path = self.record(key);
+        fs::create_dir_all(path.parent().expect("records directory"))?;
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, record)?;
+        fs::rename(tmp, path)
+    }
+}
+
+impl DirCache {
+    fn record(&self, key: &str) -> PathBuf {
+        self.0
+            .join("records")
+            .join(format!("{}.json", hex(&Sha256::digest(key.as_bytes()))))
     }
 }
 
@@ -176,9 +203,25 @@ fn eval(args: &[String]) -> Value {
     };
     let inputs_ms = start.elapsed().as_millis() - snapshot_ms;
     let eval_start = Instant::now();
-    let resolved = root.resolve_installable(&inputs, "x86_64-linux", installable(kind, name));
+    let online = std::env::var("REAL_FLAKES_FETCH").as_deref() == Ok("1");
+    let transport = move |request: &Request<'_>| {
+        if online { curl(request) } else { offline(request) }
+    };
+    let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
+    let resolved = root.resolve_installable_with_fetches(
+        &inputs,
+        "x86_64-linux",
+        installable(kind, name),
+        &fetches,
+    );
     let eval_ms = eval_start.elapsed().as_millis();
-    let timing = json!({"snapshot_ms": snapshot_ms, "inputs_ms": inputs_ms, "eval_ms": eval_ms});
+    let timing = json!({
+        "snapshot_ms": snapshot_ms,
+        "inputs_ms": inputs_ms,
+        "eval_ms": eval_ms,
+        "locked_fetches": fetches.fetched().count(),
+        "locked_downloads": fetches.downloads(),
+    });
     match resolved {
         Ok(resolved) => {
             let closure = &resolved.closure;

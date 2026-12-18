@@ -1057,3 +1057,51 @@ fn charges_hard_link_copies() {
         "{err}"
     );
 }
+
+#[test]
+fn last_modified_is_the_newest_entry_and_unpinned_archives_report_their_hash() {
+    let entry = |tar: &mut tar::Builder<Vec<u8>>, path: &str, kind, mtime: u64| {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(path).unwrap();
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(0);
+        header.set_mtime(mtime);
+        header.set_cksum();
+        tar.append(&header, &[][..]).unwrap();
+    };
+    let archive = gzip(|tar| {
+        // Like libarchive, ignore the global header's own time.
+        raw(
+            tar,
+            "pax_global_header",
+            EntryType::XGlobalHeader,
+            0o666,
+            b"",
+        );
+        entry(tar, "repo/", EntryType::Directory, 1_700_000_000);
+        entry(tar, "repo/a", EntryType::Regular, 1_600_000_000);
+        // A PAX mtime overrides the header and keeps whole seconds.
+        raw(
+            tar,
+            "PaxHeader",
+            EntryType::XHeader,
+            0o644,
+            b"29 mtime=1800000000.75000000\n",
+        );
+        entry(tar, "repo/b", EntryType::Regular, 1);
+    });
+    let (unpinned, hash) = nar_from_unpinned_tarball(&archive, TarballLimits::default()).unwrap();
+    assert_eq!(unpinned.last_modified, 1_800_000_000);
+    assert_eq!(hash, sri(unpinned.archive.nar()));
+    let pinned = nar_from_tarball(&archive, &hash, TarballLimits::default()).unwrap();
+    assert_eq!(pinned, unpinned);
+    let plain = gzip(|tar| entry(tar, "repo/a", EntryType::Regular, 5));
+    assert_eq!(
+        nar_from_unpinned_tarball(&plain, TarballLimits::default())
+            .unwrap()
+            .0
+            .last_modified,
+        5
+    );
+}
