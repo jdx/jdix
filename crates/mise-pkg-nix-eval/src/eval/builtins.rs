@@ -8,6 +8,7 @@ pub(super) enum Primitive {
     FunctionArgs,
     FromJson,
     ToJson,
+    ToXml,
     FromToml,
     GetEnv,
     ParseDrvName,
@@ -162,6 +163,7 @@ impl<'a> Eval<'a> {
             }
             Primitive::FromJson => self.decode_json(arg, depth),
             Primitive::ToJson => self.encode_json(arg, depth),
+            Primitive::ToXml => self.encode_xml(arg, depth),
             Primitive::GetEnv => {
                 // Pure Nix still forces and type-checks the name. Never
                 // consult the process environment, even for an empty name.

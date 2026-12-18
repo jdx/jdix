@@ -48,6 +48,13 @@
 //! magnitude 10^13, tenths below 10^14 or whole units below 10^15. Other
 //! spellings can change derivation identities and remain unsupported.
 //!
+//! `builtins.toXML` and `__toXML` encode data values, including nested lists
+//! and ordinary sets, in Nix XML format. Floats use six significant digits.
+//! Strings retain their dependency context. Verified paths display their
+//! lexical names without copying files. Functions and derivation sets are
+//! unsupported. Encoding observes the data depth and work limits and caps
+//! each document at 16 MiB.
+//!
 //! `builtins.fromTOML` parses a supplied manifest string. Tables, arrays,
 //! strings, booleans and signed 64-bit integers become plain values. Finite
 //! floats have the same restrictions as JSON numbers. Dates, times, embedded

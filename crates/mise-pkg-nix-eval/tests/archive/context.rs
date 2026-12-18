@@ -228,3 +228,21 @@ fn json_hooks_preserve_lexical_paths_but_keep_explicit_copy_contexts() {
         Ok(Value::Bool(true))
     );
 }
+
+#[test]
+fn xml_retains_nested_string_dependencies_and_displays_paths_without_copying() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = format!(
+        r#"{PRELUDE}
+        let xml = builtins.toXML {{ items = [ "plain" c c ]; }};
+            path = builtins.toXML ./missing;
+        in get xml == ctx && !has path
+           && path == "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <path value=\"" + p + "/missing\" />\n</expr>\n"
+    "#
+    );
+    assert_eq!(
+        Nix2_36.evaluate_archive(&expr, &source),
+        Ok(Value::Bool(true))
+    );
+}
