@@ -119,7 +119,7 @@ fn competing_reader_cannot_get_a_lease_on_a_reclaimed_tree() -> io::Result<()> {
     })?;
     assert!(!store.join(NAME).try_exists()?);
     assert!(!store.join(TRASH).try_exists()?);
-    assert!(!store.join(RECORD).try_exists()?);
+    assert!(!store.join(RECORD).parent().unwrap().try_exists()?);
     Ok(())
 }
 

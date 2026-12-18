@@ -41,21 +41,74 @@ fn interrupted(tmp: &Path, phase: &str) -> io::Result<PathBuf> {
 #[test]
 fn recover_each_commit_boundary_without_replaying_a_selection() -> io::Result<()> {
     let cache = package();
-    for phase in ["prepared", "renamed", "unlinked", "purged"] {
+    for phase in ["staged", "prepared", "renamed", "unlinked", "purged"] {
         let tmp = tempfile::tempdir()?;
         let store = interrupted(tmp.path(), phase)?;
         let registry = Registry::open(&store)?;
-        assert!(store.join(RECORD).try_exists()?);
-        assert_eq!(store.join(NAME).try_exists()?, phase == "prepared");
+        let directory = store.join(RECORD).parent().unwrap().to_owned();
+        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        assert_eq!(store.join(RECORD).try_exists()?, phase != "staged");
+        let live = matches!(phase, "staged" | "prepared");
+        assert_eq!(store.join(NAME).try_exists()?, live);
         let recovery = || registry.reclaim(&cache.client, 2, 0, 0, || Ok(vec![]));
         assert_eq!(recovery()?.objects, 0);
         assert_eq!(recovery()?.objects, 0);
-        assert_eq!(store.join(NAME).try_exists()?, phase == "prepared");
-        assert!(!store.join(RECORD).try_exists()?);
+        assert_eq!(store.join(NAME).try_exists()?, live);
+        assert!(!directory.try_exists()?);
         assert!(!store.join(TRASH).try_exists()?);
         install(&registry, &cache);
         assert_eq!(fs::read(store.join(NAME).join("link"))?, b"data");
     }
+    Ok(())
+}
+
+#[test]
+fn unsafe_staging_files_block_cleanup_without_unlinking() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = interrupted(tmp.path(), "staged")?;
+    let registry = Registry::open(&store)?;
+    let cache = package();
+    let directory = store.join(RECORD).parent().unwrap().to_owned();
+    let stage = fs::read_dir(&directory)?.next().unwrap()?.path();
+    let recover = || registry.reclaim(&cache.client, 2, 0, 0, || Ok(vec![]));
+    let other = tmp.path().join("other");
+    fs::hard_link(&stage, &other)?;
+    assert!(recover().is_err());
+    assert!(stage.try_exists()?);
+    fs::remove_file(&stage)?;
+    symlink(&other, &stage)?;
+    assert!(recover().is_err());
+    assert!(stage.is_symlink());
+    fs::remove_file(&stage)?;
+    fs::rename(&other, &stage)?;
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o644))?;
+    assert!(recover().is_err());
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o600))?;
+    fs::write(&stage, "partial")?;
+    assert_eq!(recover()?.objects, 0);
+    assert!(!directory.try_exists()?);
+    assert!(store.join(NAME).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn committed_cleanup_survives_an_incomplete_live_inventory() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = interrupted(tmp.path(), "renamed")?;
+    let registry = Registry::open(&store)?;
+    let cache = package();
+    let live = store.join(DEP.strip_prefix(PREFIX).unwrap());
+    fs::write(&live, "unrecorded")?;
+    fs::set_permissions(&live, fs::Permissions::from_mode(0o444))?;
+    // Observation still fails closed. Only the prior commit can complete.
+    assert!(
+        registry
+            .reclaim(&cache.client, 2, 0, 0, || Ok(vec![]))
+            .is_err()
+    );
+    assert!(!store.join(RECORD).parent().unwrap().try_exists()?);
+    assert!(!store.join(TRASH).try_exists()?);
+    assert_eq!(fs::read(live)?, b"unrecorded");
     Ok(())
 }
 

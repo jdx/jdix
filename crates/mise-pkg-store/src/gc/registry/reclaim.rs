@@ -46,6 +46,10 @@ impl Registry {
     /// prefix. Retry with fresh roots, even after a crash. An interrupted
     /// cleanup may block ordinary observations until recovered. Never remove
     /// journal files manually or authorize removal from a stale preview.
+    /// A retry finishes authenticated detached cleanup before verifying the
+    /// live inventory, so it may finish cleanup and still report an inventory
+    /// error. Before switching registry versions, quiesce all users and run
+    /// a zero-limit retry to completion to retire reclamation metadata.
     pub fn reclaim<'a>(
         &self,
         client: &Client,
@@ -54,7 +58,7 @@ impl Registry {
         limit: usize,
         external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
     ) -> io::Result<Reclaimed> {
-        let mut observation = self.observation()?;
+        let observation = self.observation()?;
         let roots = external_roots()?;
         let store = &observation.activity.0;
         let held = store.metadata()?;
@@ -65,13 +69,15 @@ impl Registry {
         let registry = self.store.join(super::DIRECTORY);
         let parent = store::open_private(&registry)?;
         let directory = registry.join(DIRECTORY);
-        let pending = Journal::open(&directory, &registry, client)?;
-        observation.recovering = pending.is_some();
+        // A committed detach is independent of the live inventory. Finish it
+        // even if another install has since left a missing proof. Only the
+        // fully verified live snapshot below can authorize a new detach.
+        Journal::recover_pending(store, &parent, &registry, client)?;
         observation.with_plan(client, now, grace, &roots, |mut plan| {
             let mut result = Reclaimed::default();
             let mut batch = plan.candidate_order().ordered;
             batch.truncate(limit);
-            if pending.is_none() && batch.is_empty() {
+            if batch.is_empty() {
                 return Ok(result);
             }
             // A prior publication or retirement might have stopped before
@@ -81,19 +87,9 @@ impl Registry {
             if let Some(archive) = super::owner::open_history(&registry)? {
                 sync_directory(&archive)?;
             }
-            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&directory)
-                && e.kind() != io::ErrorKind::AlreadyExists
-            {
-                return Err(e);
-            }
+            fs::DirBuilder::new().mode(0o700).create(&directory)?;
             let journal = store::open_private(&directory)?;
             sync_directory(&parent)?;
-            if let Some(interrupted) = pending {
-                interrupted.recover(store, &journal)?;
-            }
-            if batch.is_empty() {
-                return Ok(result);
-            }
 
             // Write the survivor checkpoint first. An interrupted batch can
             // restart grace for its uncommitted suffix and dependencies, but
@@ -116,6 +112,7 @@ impl Registry {
                 result.objects += 1;
                 result.nar_bytes += object.nar_size;
             }
+            Journal::close(&parent)?;
             Ok(result)
         })
     }

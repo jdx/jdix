@@ -146,7 +146,6 @@ pub struct Registry {
 // Only this guard can read the signed inventory or checkpoint a snapshot.
 // One acquisition must span both operations and the candidate inspection.
 struct Observation<'a> {
-    recovering: bool,
     registry: &'a Registry,
     activity: StoreLock,
 }
@@ -348,7 +347,6 @@ impl Registry {
     fn observation(&self) -> io::Result<Observation<'_>> {
         let activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
         Ok(Observation {
-            recovering: false,
             registry: self,
             activity,
         })
@@ -403,10 +401,6 @@ impl Registry {
 }
 
 impl Observation<'_> {
-    fn skip(&self, name: &std::ffi::OsStr) -> bool {
-        name == DIRECTORY || (self.recovering && name == reclaim::DETACHED)
-    }
-
     fn snapshot<'a>(
         &self,
         inventory: &Inventory<'a>,
@@ -421,7 +415,7 @@ impl Observation<'_> {
         let mut missing: BTreeSet<_> = graph.keys().copied().collect();
         for entry in fs::read_dir(&self.registry.store)? {
             let name = entry?.file_name();
-            if self.skip(&name) {
+            if name == DIRECTORY {
                 continue;
             }
             let name = name.to_str().ok_or_else(|| invalid(Error::Incomplete))?;

@@ -2,9 +2,9 @@ use super::super::{
     Client, Object, identity, invalid, inventory, is_pending, metadata, pending_record,
     read_private_record, store, sync_directory,
 };
-use super::{DETACHED, tree};
+use super::{DETACHED, DIRECTORY, tree};
 use base64::prelude::*;
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{AtFlags, CWD, RenameFlags, renameat_with, unlinkat};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -45,6 +45,8 @@ impl Journal {
             BASE64_STANDARD.encode(Sha256::digest(&body))
         )?;
         file.as_file().sync_all()?;
+        #[cfg(test)]
+        super::INTERRUPT.get()("staged")?;
         renameat_with(CWD, file.path(), journal, RECORD, RenameFlags::NOREPLACE)?;
         file.disable_cleanup(true);
         sync_directory(journal)?;
@@ -54,24 +56,52 @@ impl Journal {
         })
     }
 
-    pub(super) fn open(
-        directory: &Path,
+    // Only the exclusive collector creates files here. Validate the entire
+    // reserved namespace before removing even a partially written stage.
+    pub(super) fn recover_pending(
+        store: &File,
+        parent: &File,
         registry: &Path,
         client: &Client,
-    ) -> io::Result<Option<Self>> {
-        match store::open_private(directory) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+    ) -> io::Result<()> {
+        let directory = registry.join(DIRECTORY);
+        let journal = match store::open_private(&directory) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
-        }
-        for entry in fs::read_dir(directory)? {
+        };
+        let mut stages = Vec::new();
+        for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            if entry.file_name() != RECORD
-                && !(is_pending(&entry.file_name()) && entry.file_type()?.is_file())
-            {
+            let name = entry.file_name();
+            if name == RECORD {
+                continue;
+            }
+            if !is_pending(&name) || !entry.file_type()?.is_file() {
                 return Err(invalid("unknown reclamation entry"));
             }
+            read_private_record(&entry.path(), MAX_RECORD)?;
+            stages.push(name);
         }
+        if let Some(tx) = Self::open(&directory, registry, client)? {
+            tx.recover(store, &journal)?;
+        } else if tree::present(store, DETACHED)? {
+            return Err(invalid("missing reclamation journal"));
+        }
+        for name in stages {
+            unlinkat(&journal, name, AtFlags::empty())?;
+        }
+        sync_directory(&journal)?;
+        Self::close(parent)
+    }
+
+    // A completed batch leaves no new metadata for other registry versions.
+    pub(super) fn close(parent: &File) -> io::Result<()> {
+        unlinkat(parent, DIRECTORY, AtFlags::REMOVEDIR)?;
+        sync_directory(parent)
+    }
+
+    fn open(directory: &Path, registry: &Path, client: &Client) -> io::Result<Option<Self>> {
         let text = match read_private_record(&directory.join(RECORD), MAX_RECORD) {
             Ok((_, text)) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -134,7 +164,7 @@ impl Journal {
     }
 
     fn clear(journal: &File) -> io::Result<()> {
-        rustix::fs::unlinkat(journal, RECORD, rustix::fs::AtFlags::empty())?;
+        unlinkat(journal, RECORD, AtFlags::empty())?;
         sync_directory(journal)
     }
 }

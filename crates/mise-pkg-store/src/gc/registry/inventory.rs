@@ -128,7 +128,7 @@ impl Observation<'_> {
         for entry in fs::read_dir(&self.registry.store)? {
             let entry = entry?;
             let name = entry.file_name();
-            if self.skip(&name) {
+            if name == super::DIRECTORY {
                 continue;
             }
             let kind = entry.file_type()?;
