@@ -226,22 +226,56 @@ def inventory(discovery):
     return {package["attr"]: package for package in packages}, result["source"]
 
 
-def propose(evidence, discovery, approved_path, output, now, fetch_discovery=native_plan.fetch):
-    """Write the proposal. Fetches only the discovery checkpoints of added tools."""
+def fetch_checkpoint(origin, checkout):
+    """Fetch a discovery checkpoint, or return False if GitHub has expired it.
+
+    Receipts can outlive the checkpoint they were planned from. Only a
+    checkpoint the API lists as expired, or no longer lists, is skipped;
+    any other problem still fails the whole proposal.
+    """
+    items = scheduled.api(f"runs/{origin}/artifacts")["artifacts"]
+    if not any(item["name"] == f"discovery-{origin}" and item["expired"] is False for item in items):
+        return False
+    native_plan.fetch(origin, checkout)
+    return True
+
+
+def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fetch_checkpoint):
+    """Write the proposal. Fetches only the discovery checkpoints of added tools.
+
+    A tool whose discovery checkpoint has expired is skipped with that
+    reason; the other tools are still proposed.
+    """
     approved = json.loads(approved_path.read_bytes())
     found, origins = gather(evidence, now)
     added, skipped = select(found, approved)
     inventories = {}
 
-    def describe(jobs):
+    def origin_of(jobs):
         pin = jobs[0]["resolution"]
-        origin = origins[(pin["tool"], pin["system"])]
+        return origins[(pin["tool"], pin["system"])]
+
+    def load(origin):
         if origin not in inventories:
             checkout = discovery / str(origin)
-            if not checkout.exists():
-                fetch_discovery(origin, checkout)
+            if not checkout.exists() and fetch_discovery(origin, checkout) is False:
+                inventories[origin] = None
+                return None
             require(decode((checkout / "origin.json").read_bytes())["run"] == origin, "discovery run mismatch")
             inventories[origin] = inventory(checkout)
+        return inventories[origin]
+
+    kept = []
+    for jobs in added:
+        if load(origin_of(jobs)) is None:
+            skipped[jobs[0]["resolution"]["tool"]] = "discovery checkpoint expired"
+        else:
+            kept.append(jobs)
+    added = kept
+
+    def describe(jobs):
+        pin = jobs[0]["resolution"]
+        origin = origin_of(jobs)
         packages, source = inventories[origin]
         package = packages.get(pin["attr"], {})
         return dict(tool=pin["tool"], version=pin["version"], attr=pin["attr"], program=jobs[0]["program"],

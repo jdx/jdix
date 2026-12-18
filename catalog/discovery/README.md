@@ -404,7 +404,8 @@ receipt only when it passed, is unexpired and binds the job its own plan and
 policy describe. It adds a tool only when it is new and passed on
 `x86_64-linux` and `aarch64-darwin` with the same version, attribute and
 source. `report.json` lists what was added, and each tool with at least one
-current pass that was not added, with the reason. Tools that failed on every
+current pass that was not added, with the reason. A tool whose discovery
+checkpoint GitHub has already expired is skipped on its own with that reason. Tools that failed on every
 platform are not listed; read the worker summaries and diagnostics for those. `propose_new budget proposed.json` then runs the publisher's own
 metadata capture over the whole proposed catalog, so a batch that would push
 the feed past the publisher's object or metadata limit never reaches review. The workflow stages the rows like a release update and opens one

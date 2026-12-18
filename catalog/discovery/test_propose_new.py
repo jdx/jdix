@@ -152,6 +152,41 @@ class Propose(unittest.TestCase):
         self.assertEqual(fetched, [7])
         self.assertEqual([item["tool"] for item in report["added"]], ["new"])
 
+    def test_a_tool_whose_checkpoint_expired_is_skipped_alone(self):
+        self.verification(40, ("x86_64-linux", [("gone", "1.0", True)], 6), ("aarch64-darwin", [("gone", "1.0", True)], 6))
+        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7), ("aarch64-darwin", [("new", "1.0", True)], 7))
+        (self.root / "approved.json").write_text(json.dumps([]))
+
+        def fetch(origin, checkout):
+            if origin == 6:
+                return False
+            checkout.mkdir()
+            (checkout / "origin.json").write_text(json.dumps(dict(run=origin)))
+            return True
+
+        (self.root / "discovery").mkdir()
+        with patch.object(propose, "inventory", return_value=({}, {})):
+            report = propose.propose(self.root / "evidence", self.root / "discovery", self.root / "approved.json",
+                                     self.root / "out", NOW, fetch_discovery=fetch)
+        self.assertEqual([item["tool"] for item in report["added"]], ["new"])
+        self.assertEqual(report["skipped"], {"gone": "discovery checkpoint expired"})
+        proposed = json.loads((self.root / "out" / "proposed.json").read_text())
+        self.assertEqual({row["tool"] for row in proposed}, {"new"})
+
+    def test_only_an_expired_or_missing_checkpoint_is_skipped(self):
+        def listed(**item):
+            return dict(artifacts=[dict(name="discovery-6", expired=False) | item])
+
+        for artifacts in (listed(expired=True), listed(name="other"), dict(artifacts=[])):
+            with (patch.object(propose.scheduled, "api", return_value=artifacts),
+                  patch.object(propose.native_plan, "fetch") as fetch):
+                self.assertIs(propose.fetch_checkpoint(6, self.root / "6"), False)
+            fetch.assert_not_called()
+        with (patch.object(propose.scheduled, "api", return_value=listed()),
+              patch.object(propose.native_plan, "fetch", side_effect=ValueError("digest")) as fetch,
+              self.assertRaisesRegex(ValueError, "digest")):
+            propose.fetch_checkpoint(6, self.root / "6")
+
     def test_newer_runs_win_and_older_runs_still_contribute(self):
         # The older run verified a full page from checkpoint 7; a newer retry
         # from checkpoint 8 rechecked only one tool on Linux.
