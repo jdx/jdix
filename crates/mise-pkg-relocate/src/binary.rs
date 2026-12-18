@@ -123,7 +123,7 @@ pub(crate) fn count_renamed(head: &[u8], text: impl FnOnce() -> bool, report: &m
 // covers the marshalled bytes, and their strings carry their own lengths, so
 // an equal-width rewrite of complete strings keeps the file valid. nixpkgs
 // installs checked hash-based files.
-fn python_bytecode(bytes: &[u8]) -> bool {
+pub(crate) fn python_bytecode(bytes: &[u8]) -> bool {
     bytes.len() > 16
         && matches!(
             u16::from_le_bytes([bytes[0], bytes[1]]),

@@ -128,12 +128,20 @@ impl CopyState {
         executable: bool,
     ) -> io::Result<Copied> {
         let (mut reader, size) = open_file(input, u64::MAX)?;
-        // Enough to tell a universal file from a Java class.
-        let mut magic = [0; 8];
+        // Enough to tell a universal file from a Java class, and to find
+        // CPython bytecode, whose strings only the whole-file walk delimits.
+        let mut magic = [0; 17];
         std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), &mut magic, 0)?;
-        if binary::is_macho(&magic) {
+        let kind = if binary::is_macho(&magic) {
+            Some("Mach-O image")
+        } else if binary::python_bytecode(&magic) {
+            Some("CPython bytecode")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
             return Err(unsupported(format!(
-                "Mach-O image exceeds the {} MiB file limit",
+                "{kind} exceeds the {} MiB file limit",
                 INPUT_LIMIT >> 20
             )));
         }
@@ -456,9 +464,13 @@ fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Re
 // The source whose hash a checked cache records. Renaming the store
 // directory keeps every link valid, so a source this cannot follow inside the
 // object keeps its hash: CPython then compiles it in memory if it changed.
+// So does a source too large to read whole.
 fn cache_source(pyc: &Path, depth: usize, paths: &Paths) -> io::Result<Option<PathBuf>> {
     match python_source(pyc, depth) {
         Err(error) if paths.renames_store() && error.kind() == io::ErrorKind::Unsupported => {
+            Ok(None)
+        }
+        Ok(Some(source)) if paths.renames_store() && fs::metadata(&source)?.len() > INPUT_LIMIT => {
             Ok(None)
         }
         found => found,

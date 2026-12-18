@@ -514,6 +514,27 @@ fn store_relocation_streams_files_above_the_input_limit() {
         error.to_string().contains("libbig.a: Mach-O image exceeds"),
         "{error}"
     );
+
+    // Only a marshal walk delimits CPython strings, so large bytecode fails.
+    fs::remove_file(&archive).unwrap();
+    write(&archive, &pyc(1, &[])[..17]);
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("libbig.a: CPython bytecode exceeds"),
+        "{error}"
+    );
+
+    // A checked cache of a source too large to hash keeps its hash.
+    fs::remove_file(&archive).unwrap();
+    let py = trees[1].1.join("lib/py");
+    fs::create_dir_all(py.join("__pycache__")).unwrap();
+    write(&py.join("x.py"), b"X = 1\n");
+    fs::write(py.join("__pycache__/x.cpython-312.pyc"), pyc(3, &[])).unwrap();
+    let report = relocate_store(&trees, store_dir().path()).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 0);
 }
 
 /// A Java class starts with the magic number of a universal Mach-O file,
