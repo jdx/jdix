@@ -206,9 +206,17 @@ class Checkpoints(unittest.TestCase):
                                          (False, "signed_closure", scheduled.PAGES)]:
             root = self.root / str(calls) / outcome
             root.mkdir(parents=True)
-            with patch.object(scheduled.daily_scan, "run", side_effect=page) as scan:
+            job_summary = self.root / f"summary-{calls}-{outcome}.md"
+            with (
+                patch.object(scheduled.daily_scan, "run", side_effect=page) as scan,
+                patch.dict(scheduled.os.environ, GITHUB_STEP_SUMMARY=str(job_summary)),
+            ):
                 scheduled.scan(root, None)
                 self.assertEqual(scan.call_count, calls)
+                # The job page explains every page's outcomes, outside the checkpoint.
+                text = job_summary.read_text()
+                self.assertIn(f"| `{outcome.replace('_', chr(92) + '_')}` | {calls} |", text)
+                self.assertNotIn("summary", "".join(p.name for p in root.rglob("*")))
                 checkpoint = json.loads((root / "checkpoint.json").read_bytes())
                 expected = [f"job{i + 1}" for i in range(calls)] if outcome == "signed_closure" else []
                 self.assertEqual(checkpoint["signed_jobs"], sorted(expected + ["repaired"]))

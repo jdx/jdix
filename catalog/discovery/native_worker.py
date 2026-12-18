@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -23,8 +24,22 @@ PROFILE = Path(__file__).with_name("native.sb")
 FETCH_SECONDS = 6 * 60
 INSTALL_CUTOFF = 41 * 60
 TIMEOUT = 60
+# Installation time grows with the bytes each check extracts and verifies.
+# Hosted Apple Silicon runners checked about 3 MiB/s with two workers, so a
+# fixed minute timed out closures above roughly 180 MiB. Add a second per
+# MiB, up to five minutes.
+TIMEOUT_BYTES_PER_SECOND = 1 << 20
+MAX_TIMEOUT = 300
 WORKERS = 2
 MAX_RETRIES = 2
+# Each archive may retry once after a transient transport error: a stalled
+# transfer, a dropped connection, or HTTP 429 or 5xx. A 404, a wrong length
+# or a wrong digest never retries.
+MAX_FETCH_RETRIES = 8
+TRANSIENT_STATUS = re.compile(r": (?:429|5[0-9][0-9])$")
+TRANSIENT_ERRORS = ("OSError", "TimeoutError", "ConnectionError", "ConnectionResetError",
+                    "ConnectionRefusedError", "ConnectionAbortedError", "BrokenPipeError",
+                    "RemoteDisconnected", "IncompleteRead", "socket.timeout", "gaierror")
 
 
 def costs(records):
@@ -33,6 +48,18 @@ def costs(records):
                 archive_bytes=sum(obj["file_bytes"] for obj in objects.values()),
                 nar_bytes=sum(obj["nar_bytes"] for obj in objects.values()),
                 install_bytes=sum(obj["nar_bytes"] for r in records for obj in r["closure"].values()))
+
+
+def timeout_for(job):
+    return min(MAX_TIMEOUT, TIMEOUT + costs([job])["install_bytes"] // TIMEOUT_BYTES_PER_SECOND)
+
+
+class TransientFetchError(ValueError):
+    pass
+
+
+def transient(error):
+    return isinstance(error, (subprocess.TimeoutExpired, TransientFetchError))
 
 
 def within_budget(totals):
@@ -52,7 +79,11 @@ def fetch(key, size, timeout):
         capture_output=True, timeout=timeout,
     )
     if result.returncode:
-        raise ValueError(result.stderr[:384].decode(errors="replace"))
+        message = result.stderr[:384].decode(errors="replace").strip()
+        # native_fetch.py prints the exception type, then its message.
+        if message.startswith(TRANSIENT_ERRORS) or TRANSIENT_STATUS.search(message):
+            raise TransientFetchError(message)
+        raise ValueError(message)
     return result.stdout
 
 
@@ -86,10 +117,11 @@ def stage(work, cache, *, cutoff=float("inf")):
                 raise ValueError("conflicting store path hash")
             target.write_bytes(data)
     failures = {}
-    # Only wall-clock stalls may retry, once, after every other archive
-    # has had its first turn. Charge the full object against the same cap.
+    # Only transient transport errors may retry, once, after every other
+    # archive has had its first turn. Charge the full object against the
+    # same caps. A retried archive passes the same length and digest checks.
     retries = []
-    spare = min(MAX_RETRIES, BUDGET["objects"] - work["costs"]["objects"])
+    spare = min(MAX_FETCH_RETRIES, BUDGET["objects"] - work["costs"]["objects"])
     total = work["costs"]["archive_bytes"]
     for key in chain(archives, retries):
         size, checksum = archives[key]
@@ -101,7 +133,7 @@ def stage(work, cache, *, cutoff=float("inf")):
             data = fetch(key, size, min(30, remaining))
         except (subprocess.TimeoutExpired, OSError, ValueError) as error:
             failures[key] = f"{key}: {type(error).__name__}: {error}"[:512]
-            if (isinstance(error, subprocess.TimeoutExpired) and key not in retries
+            if (transient(error) and key not in retries
                     and len(retries) < spare and total + size <= BUDGET["archive_bytes"]):
                 retries.append(key)
                 total += size
@@ -112,6 +144,32 @@ def stage(work, cache, *, cutoff=float("inf")):
         (cache / key).write_bytes(data)
         failures.pop(key, None)
     return {path: failures[key] for path, key in keys.items() if key in failures}
+
+
+# Failure classes for the summary, in the order they are tried. The checker's
+# diagnostic is untrusted text: it only selects a label and never changes
+# whether a receipt passed.
+REASONS = (
+    ("found a script", "script_entry_point"),
+    ("expected relocated native executable", "executable_not_relocated"),
+    ("binary outside the installed output", "executable_outside_output"),
+    ("No such file or directory", "missing_executable"),
+    ("unsupported binary format", "unsupported_file_format"),
+    ("unsupported static archive", "unsupported_file_format"),
+    ("CPython bytecode", "unsupported_file_format"),
+    ("unmapped store reference", "reference_outside_closure"),
+    ("symlink may escape", "unsupported_symlink"),
+    ("unsupported dependency symlink", "unsupported_symlink"),
+    ("invalid installed Mach-O signature", "invalid_signature"),
+    ("expected the pinned output", "unexpected_output"),
+)
+
+
+def reason(result):
+    if isinstance(result["status"], str):
+        return result["status"]
+    diagnostic = result.get("diagnostic", "")
+    return next((label for text, label in REASONS if text in diagnostic), "other")
 
 
 def sandbox(system, checker, cache, work):
@@ -132,14 +190,14 @@ def sandbox(system, checker, cache, work):
     ]
 
 
-def check(system, checker, cache, rows):
+def check(system, checker, cache, rows, timeout=TIMEOUT):
     work = Path(mkdtemp(prefix="v.", dir=cache.parent)).resolve()
     try:
         command = sandbox(system, checker, cache, work)
         if not rows:
             command.append("--probe-store")
         return subprocess.run(command, cwd=work, env={"TMPDIR": str(work)},
-                              input=json.dumps(rows).encode(), capture_output=True, timeout=TIMEOUT)
+                              input=json.dumps(rows).encode(), capture_output=True, timeout=timeout)
     finally:
         # A failed checker may leave read-only store directories. Never follow
         # a package symlink when restoring directory permissions for removal.
@@ -154,7 +212,8 @@ def verify(work, checker, output, image, *, started):
     host = {"Linux": "x86_64-linux", "Darwin": "aarch64-darwin"}[platform.system()]
     if system != host or platform.machine() != {"x86_64-linux": "x86_64", "aarch64-darwin": "arm64"}[host]:
         raise ValueError("wrong native host")
-    policy = dict(system=system, image=image, kernel=platform.release(), timeout=TIMEOUT, workers=WORKERS,
+    timeout = dict(base=TIMEOUT, bytes_per_second=TIMEOUT_BYTES_PER_SECOND, max=MAX_TIMEOUT)
+    policy = dict(system=system, image=image, kernel=platform.release(), timeout=timeout, workers=WORKERS,
                   budget=BUDGET, fetcher=native.sha(FETCHER.read_bytes()), runner=native.sha(Path(__file__).read_bytes()),
                   sandbox=native.sha(PROFILE.read_bytes() if system == "aarch64-darwin"
                                      else Path("/usr/bin/bwrap").read_bytes()))
@@ -178,11 +237,12 @@ def verify(work, checker, output, image, *, started):
                     return dict(test_sha256=job["test_sha256"], passed=False, expires_at=int(time.time()) + 86400,
                                 seconds=0, status="archive_unavailable", diagnostic=failures[path])
             pin = job["resolution"]
+            limit = timeout_for(job)
             try:
-                result = check(system, checker, cache, [pin])
+                result = check(system, checker, cache, [pin], timeout=limit)
             except subprocess.TimeoutExpired:
                 return dict(test_sha256=job["test_sha256"], passed=False, expires_at=int(time.time()) + 86400,
-                            seconds=TIMEOUT, status="timeout")
+                            seconds=limit, status="timeout")
             prefix = f"Checking {system} {pin['tool']}@{pin['version']} ({pin['store_path']})\n".encode()
             passed = result.returncode == 0 and result.stdout.startswith(prefix) and b" verified objects," in result.stdout
             return dict(test_sha256=job["test_sha256"], passed=passed, expires_at=int(time.time()) + 86400,
@@ -197,7 +257,7 @@ def verify(work, checker, output, image, *, started):
         remaining = BUDGET["install_bytes"] - costs(jobs)["install_bytes"]
         retries = min(MAX_RETRIES, BUDGET["jobs"] - len(jobs))
         for i, (job, result) in enumerate(zip(jobs, results, strict=True)):
-            if retries <= 0 or time.monotonic() + TIMEOUT >= cutoff:
+            if retries <= 0 or time.monotonic() + timeout_for(job) >= cutoff:
                 break
             if result["status"] != "timeout":
                 continue
@@ -210,7 +270,15 @@ def verify(work, checker, output, image, *, started):
         raise ValueError("checker changed during verification")
     summary = {key: value for key, value in work.items() if key not in ("records", "metadata")}
     blocked = sum(r["status"] in {"archive_unavailable", "worker_deadline"} for r in results)
-    summary.update(native_passes=sum(r["passed"] for r in results), checked=len(results) - blocked, blocked=blocked)
+    for result in results:
+        if not result["passed"]:
+            result["reason"] = reason(result)
+    reasons = {}
+    for result in results:
+        if not result["passed"]:
+            reasons[result["reason"]] = reasons.get(result["reason"], 0) + 1
+    summary.update(native_passes=sum(r["passed"] for r in results), checked=len(results) - blocked, blocked=blocked,
+                   reasons=dict(sorted(reasons.items())))
     output.mkdir(mode=0o700)
     for name, value in (("summary", summary), ("plan", plan), ("policy", policy), ("receipts", results)):
         (output / f"{name}.json").write_text(json.dumps(value, sort_keys=True) + "\n")

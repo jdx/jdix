@@ -198,9 +198,12 @@ serving-cache evidence before exporting rows.
 On `main`, dispatch **Nix candidate discovery** with `restart` once. This
 saves the verified channel pin before the first collection request. Dispatch
 again without `restart` to advance it. Set the repository variable
-`NIX_DISCOVERY_ENABLED=true` to run every six hours. This workflow needs
-only read access to repository contents and Actions. It has no publishing,
-signing or native execution steps.
+`NIX_DISCOVERY_ENABLED=true` to run every two hours. GitHub drops or
+delays many scheduled ticks, so frequent ticks keep the gaps short. This
+workflow needs only read access to repository contents and Actions. It has
+no publishing, signing or native execution steps. Each run's job page
+summarizes the signed jobs it collected and every held or retried job with
+its outcome.
 
 Each run restores the latest successful main run of this workflow, checks
 the artifact digest and the inventory of workspace files, then advances up
@@ -352,16 +355,19 @@ cutoff get `worker_deadline` and remain blocked. One page permits up to
 60 jobs, 384 distinct objects, 768 MiB of compressed archives, 3 GiB of
 distinct NAR data and 8 GiB of NAR data counting repeated installations.
 
-After first attempts, each worker may retry up to two archive process
-timeouts and two checker timeouts once each. Retries consume the remaining
-time, object, job and byte budgets. An archive must pass the same length
-and digest checks. A checker retry runs alone in a fresh directory and
-records one final receipt with `retried_timeout` set. Other errors and
-exhausted budgets get no automatic retry.
+After first attempts, each worker may retry up to eight archives once each
+after a transient transport error: a stalled transfer, a dropped
+connection, or HTTP 429 or 5xx. A 404 and any length or digest mismatch
+never retry. It may also retry two checker timeouts once each. Retries
+consume the remaining time, object, job and byte budgets. An archive must
+pass the same length and digest checks. A checker retry runs alone in a
+fresh directory and records one final receipt with `retried_timeout` set.
+Other errors and exhausted budgets get no automatic retry.
 
 Workers share verified archive bytes only within a page. They fetch from
 `cache.nixos.org` with a clean environment, then run two offline installations
-at a time in fresh directories with a 60-second timeout each. Bubblewrap on
+at a time in fresh directories. Each check may take 60 seconds plus one
+second per MiB of NAR data it installs, up to five minutes. Bubblewrap on
 Linux and a sandbox profile on macOS restrict access. The checker verifies
 signatures, installs and relocates files, and inspects the expected executable.
 It never starts the candidate. macOS permits the system codesign tool.
@@ -375,7 +381,9 @@ closures on the same page still run. The summary counts `blocked` rows
 separately from `checked` installs.
 
 Each `native-<system>-<page>-<attempt>` artifact has a summary, plan, policy
-and receipts. Check `native_passes` and individual diagnostics even when
+and receipts. Each failed receipt has a `reason`, and the summary counts
+failures by reason. The worker's job page lists each failed row with its
+reason and diagnostic. Check `native_passes` and individual diagnostics even when
 the workflow succeeds. If every per-row check fails the evidence job can
 still succeed with zero passes. Each failed row remains ineligible for
 export. Receipts expire in 24 hours and bind the exact
