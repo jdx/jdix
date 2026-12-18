@@ -32,24 +32,29 @@ impl ShallowGitCache for Cache {
 
 // One self-contained synthetic Git commit. No git binary or remote.
 fn fixture() -> (FetchPin, Vec<u8>) {
+    pack_for(b"grammar")
+}
+
+fn pack_for(language: &[u8]) -> (FetchPin, Vec<u8>) {
     let mut pack = b"PACK\0\0\0\x02\0\0\0\x03".to_vec();
     let mut object = |kind: &str, tag: u8, data: &[u8]| {
-        let len = data.len();
-        assert!(len < 2048);
-        if len < 16 {
-            pack.push(tag | len as u8);
-        } else {
-            pack.extend([0x80 | tag | (len as u8 & 15), (len >> 4) as u8]);
+        let mut byte = tag | (data.len() as u8 & 15);
+        let mut remaining = data.len() >> 4;
+        while remaining != 0 {
+            pack.push(byte | 0x80);
+            byte = (remaining & 127) as u8;
+            remaining >>= 7;
         }
+        pack.push(byte);
         let mut z = ZlibEncoder::new(&mut pack, Compression::fast());
         z.write_all(data).unwrap();
         z.finish().unwrap();
         Sha1::new()
-            .chain_update(format!("{kind} {len}\0"))
+            .chain_update(format!("{kind} {}\0", data.len()))
             .chain_update(data)
             .finalize()
     };
-    let blob = object("blob", 0x30, b"grammar");
+    let blob = object("blob", 0x30, language);
     let tree = object(
         "tree",
         0x20,
@@ -63,6 +68,8 @@ fn fixture() -> (FetchPin, Vec<u8>) {
     let id = object("commit", 0x10, commit.as_bytes());
     pack.extend_from_slice(&Sha1::digest(&pack));
     let (mut pin, _) = grammar("grammar");
+    let nar = super::nar_from_files([("language", language, false)]).unwrap();
+    pin.nar_hash = super::nar_hash(&nar);
     let Location::Git { rev, .. } = &mut pin.location else {
         unreachable!()
     };
@@ -71,6 +78,10 @@ fn fixture() -> (FetchPin, Vec<u8>) {
 }
 
 fn root(pin: &FetchPin, name: &str) -> LocalFlake {
+    fixture_root(pin, name, "")
+}
+
+fn fixture_root(pin: &FetchPin, name: &str, attrs: &str) -> LocalFlake {
     let system = format!("{}-linux", std::env::consts::ARCH);
     let flake = r#"{
       outputs = { self }: let
@@ -85,7 +96,7 @@ fn root(pin: &FetchPin, name: &str) -> LocalFlake {
           rev = "REV"; ref = "HEAD"; shallow = true;
         };
         mk = name: derivation {
-          inherit name system stdenv src;
+          inherit name system stdenv src; ATTRS
           builder = shell;
           args = [ "-ec" ''read -r value < "$src/language" || test "$value" = grammar
                           printf '"%s"' "$value" > "$out"'' ];
@@ -95,7 +106,8 @@ fn root(pin: &FetchPin, name: &str) -> LocalFlake {
     }"#
     .replace("REV", pin.shallow_git_tree().unwrap().1)
     .replace("SYSTEM", &system)
-    .replace("NAME", name);
+    .replace("NAME", name)
+    .replace("ATTRS", attrs);
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("flake.nix"), flake).unwrap();
     LocalFlake::snapshot(dir.path(), |_| true).unwrap()
@@ -221,83 +233,8 @@ fn bind_exact_demand_before_any_cache_query() {
     assert!(resolve(&root1, pins, &cache, None).is_err());
 }
 
-#[test]
-fn signed_generated_output_needs_its_git_binding_again_offline() {
-    let (pin, pack) = fixture();
-    let plain = root(&pin, "import producer");
-    let cache = Cache::default();
-    let pins = std::slice::from_ref(&pin);
-    let dirs = Dirs::new();
-    let paths = (dirs.store.as_path(), dirs.builds.as_path());
-    let file = dirs.store.parent().unwrap().join("producer");
-    let mut digest = None;
-    let mut original = None;
-    let mut key = None;
-    for cold in [true, false] {
-        let answer = with_import(
-            &plain,
-            pins,
-            &cache,
-            cold.then_some(&pack),
-            |producer, trees| {
-                let output = &producer.outputs()["out"];
-                let mut signed = FakeCache::new();
-                let client = signed.client();
-                let captured = if cold {
-                    original = Some(producer.clone());
-                    key = Some(trees.selection_key()?);
-                    signed.add(output, Node::File(br#""grammar""#.to_vec(), false), &[]);
-                    let plan =
-                        trees.plan_source(&plain, producer, &client, paths, |k| signed.fetch(k))?;
-                    assert!(plan.plan().builds().is_empty() && plan.plan().fetches().is_empty());
-                    let (snapshot, receipt) = plan.execute_source_trusted()?;
-                    digest = Some(receipt.publish(&file)?);
-                    snapshot
-                } else {
-                    assert_eq!(key, Some(trees.selection_key()?));
-                    let receipt = LocalBuildReceipt::open(&file, digest.unwrap())?;
-                    assert!(
-                        receipt
-                            .replay_source(&plain, producer, &client, &dirs.store, &dirs.builds)
-                            .is_err()
-                    );
-                    trees.replay_source(&receipt, &plain, producer, &client, paths)?
-                };
-                Ok((output.clone(), captured))
-            },
-        )
-        .unwrap();
-        assert!(answer.resolved.closure.drv_path.ends_with("-grammar.drv"));
-    }
-    // Same snapshot bytes and same producer, even the same commit. A
-    // different exact URL selected via self.rev is a different read grant.
-    let other = root(&pin, "import producer")
-        .with_git_revision(&"a".repeat(40), 42, None)
-        .unwrap();
-    assert_eq!(other.nar_hash(), plain.nar_hash());
-    let mut alias = pin.clone();
-    let Location::Git { url, .. } = &mut alias.location else {
-        unreachable!()
-    };
-    *url = "https://gitlab.com/example/grammar".into();
-    let mut refused = false;
-    let result = with_import(&other, &[alias], &cache, None, |producer, trees| {
-        assert_eq!(Some(producer), original.as_ref());
-        assert_ne!(key, Some(trees.selection_key()?));
-        let receipt = LocalBuildReceipt::open(&file, digest.unwrap())?;
-        let result = trees.replay_source(
-            &receipt,
-            &other,
-            producer,
-            &FakeCache::new().client(),
-            paths,
-        );
-        refused = matches!(&result,Err(BuildError::Invalid(reason)) if reason.contains("selection mismatch"));
-        Ok((producer.outputs()["out"].clone(), result?))
-    });
-    assert!(result.is_err() && refused);
-    assert!(LocalBuildReceipt::open(&file, [0; 32]).is_err());
-}
+#[path = "producer.rs"]
+mod producer;
 
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]

@@ -432,7 +432,7 @@ Keep the receipt in a private directory outside the project, store and build tre
 
 Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, download, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success.
 
-Local build receipts use **version 7**. They distinguish package, generated source and Go vendor targets and include a `fetched` list, empty for builds without downloads. `LocalBuildReceipt::open` rejects other versions before decoding the target.
+Local build receipts use **version 8**. Git-backed receipts bind the exact approved trees. Only distinct paths staged by uncached builders count toward the Git copy budget. They distinguish package, generated source and Go vendor targets and include a `fetched` list, empty for builds without downloads. `LocalBuildReceipt::open` rejects other versions before decoding the target.
 
 ### Build with approved shallow Git inputs on Linux
 

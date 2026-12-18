@@ -106,18 +106,27 @@ impl<'a> ShallowGitSources<'a> {
         closure: &'s FlakeClosure,
     ) -> Result<BTreeMap<String, &'s [u8]>, BuildError> {
         let mut sources = root.plan_sources(closure)?;
+        self.add_copies(&mut sources, &closure.sources)?;
+        Ok(sources)
+    }
+
+    pub(crate) fn add_copies<'s>(
+        &'s self,
+        sources: &mut BTreeMap<String, &'s [u8]>,
+        paths: &BTreeSet<String>,
+    ) -> Result<(), BuildError> {
         if self.snapshots.is_empty() {
-            return Ok(sources);
+            return Ok(());
         }
         // A copy keeps the NAR digest, but its name changes the store
         // identity. Bound the cross product before computing any hashes.
         let limit = || BuildError::Invalid("shallow Git copies exceed planning limits".into());
-        if closure.sources.len() > MAX_IDENTITIES / self.snapshots.len() {
+        if paths.len() > MAX_IDENTITIES / self.snapshots.len() {
             return Err(limit());
         }
         let mut bytes = LargeSource::MAX_NAR;
         let mut entries = MAX_ENTRIES;
-        for path in &closure.sources {
+        for path in paths {
             // store_name validates the 32-byte hash and separating dash.
             let name = &store_name(path)?[33..];
             for snapshot in &self.snapshots {
@@ -137,7 +146,7 @@ impl<'a> ShallowGitSources<'a> {
                 break;
             }
         }
-        Ok(sources)
+        Ok(())
     }
 }
 

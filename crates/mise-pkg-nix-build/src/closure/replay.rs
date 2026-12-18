@@ -31,7 +31,6 @@ pub use go_vendor::GoVendorPackage;
 #[serde(deny_unknown_fields)]
 struct Inputs {
     snapshot: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     git: Option<[u8; 32]>,
     attribute: String,
     drv: String,
@@ -41,7 +40,7 @@ struct Inputs {
     narinfos: BTreeMap<String, Option<String>>,
 }
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,14 +201,17 @@ impl RecordedPlan {
                     closure,
                     matches!(target, Target::Source(_)),
                 )?);
-                let sources = trees.plan_sources(root, closure)?;
-                ClosurePlan::with_sources(
+                ClosurePlan::with_local_inputs(
                     closure,
                     Some(output),
                     client,
-                    directories.0,
-                    directories.1,
-                    &sources,
+                    directories,
+                    super::LocalInputs {
+                        sources: std::borrow::Cow::Owned(root.plan_sources(closure)?),
+                        git: Some(trees),
+                        fixed_nars: &super::FixedOutputNars::default(),
+                        public_go_proxy: None,
+                    },
                     fetch,
                 )?
             }
