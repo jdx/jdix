@@ -83,6 +83,26 @@ class NativeWorker(unittest.TestCase):
         self.assertEqual([r["status"] for r in receipts], ["worker_deadline"] * 2)
         self.assertFalse(native.passes(receipts, 0))
 
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_failed_page_provides_diagnostics_but_no_exportable_receipts(self, machine, system):
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        output = self.root / "out"
+        probe = subprocess.CompletedProcess([], 0, b"read-only store publication succeeded\n", b"")
+        failed = subprocess.CompletedProcess([], 1, b"", b"Permission denied")
+        with patch.object(worker, "fetch", return_value=b"data"), patch.object(
+            worker, "check", side_effect=[probe, failed, failed]
+        ):
+            worker.verify(self.work, checker, output, "fixture", started=time.time())
+        summary = json.loads((output / "summary.json").read_bytes())
+        self.assertEqual((summary["checked"], summary["blocked"], summary["native_passes"]), (2, 0, 0))
+        plan = json.loads((output / "plan.json").read_bytes())
+        receipts = json.loads((output / "receipts.json").read_bytes())
+        self.assertEqual([r["diagnostic"] for r in receipts], ["Permission denied"] * 2)
+        with self.assertRaisesRegex(ValueError, "missing current native pass"):
+            native.export_reviewed(self.work["records"], plan["policy_sha256"], plan["installer_sha256"], receipts, None)
+
     def test_reject_archive_substitution(self):
         with patch.object(worker, "fetch", return_value=b"evil"):
             self.assertIn("digest", worker.stage(self.work, self.root)[self.path])

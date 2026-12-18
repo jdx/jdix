@@ -264,7 +264,8 @@ Automatic verification requires the separate repository variable
 checks up to two pages per platform of newly collected jobs. A seed-only
 run or an empty selection starts no workers. For remaining pages or failed
 workers, dispatch again against the same retained checkpoint. Workers
-run two at a time on hosted x86-64 Linux and Apple Silicon. Each has 45
+run two at a time on hosted x86-64 Linux and Apple Silicon. The
+`xcode-27` runner provides macOS 27. Each has 45
 minutes including compilation and downloads. Staging allows six minutes
 total and 30 seconds per archive. No installation starts after minute 41,
 leaving time for cleanup and evidence upload. Rows that miss the install
@@ -278,14 +279,20 @@ at a time in fresh directories with a 60-second timeout each. Bubblewrap on
 Linux and a sandbox profile on macOS restrict access. The checker verifies
 signatures, installs and relocates files, and inspects the expected executable.
 It never starts the candidate. macOS permits the system codesign tool.
-A failed sandbox probe stops the worker. A missing or corrupt archive
+Before staging, the checker tries to publish an empty read-only directory
+in the sandbox using the same exclusive rename as the store. The macOS 15
+hosted image denied this operation. A failed probe stops the worker before
+any downloads, so an incompatible host cannot look like a page of broken
+packages. A missing or corrupt archive
 blocks every dependent row with `archive_unavailable`. Independent
 closures on the same page still run. The summary counts `blocked` rows
 separately from `checked` installs.
 
 Each `native-<system>-<page>-<attempt>` artifact has a summary, plan, policy
 and receipts. Check `native_passes` and individual diagnostics even when
-the workflow succeeds. Receipts expire in 24 hours and bind the exact
+the workflow succeeds. If every per-row check fails the evidence job can
+still succeed with zero passes. Each failed row remains ineligible for
+export. Receipts expire in 24 hours and bind the exact
 resolution, program, closure, installer and policy. These public observations
 are unauthenticated. They cannot substitute for trusted approval evidence.
 Never feed them directly to publishing or a reviewed export.

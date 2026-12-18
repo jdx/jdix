@@ -113,7 +113,7 @@ def prepare(root, output, page, *, all_rows=False, retry_job=""):
                             budget=BUDGET, records=jobs, metadata=metadata)
                 path = output / f"{system}-{index}.json"
                 scheduled.daily_scan.document(path, work)
-                matrix.append(dict(system=system, page=index, runner="ubuntu-latest" if system == "x86_64-linux" else "macos-15",
+                matrix.append(dict(system=system, page=index, runner="ubuntu-latest" if system == "x86_64-linux" else "xcode-27",
                                    digest=digest(path.read_bytes())))
     require(not retry_job or len(matrix) == 1, "retry job not found on this verification page")
     return matrix
