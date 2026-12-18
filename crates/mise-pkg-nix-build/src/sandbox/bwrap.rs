@@ -211,17 +211,37 @@ fn mount_verified_objects(
 }
 
 #[cfg(target_os = "linux")]
+fn vendor_tmpfs_size(limit: u64) -> Result<u64, BuildError> {
+    // Linux rounds size up to a page, and a zero size removes the limit.
+    let page = rustix::param::page_size() as u64;
+    if limit < page {
+        return Err(BuildError::Invalid(format!(
+            "Go vendor tmpfs requires at least one page ({page} bytes)"
+        )));
+    }
+    Ok(limit - limit % page)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn go_vendor_command(
     executable: &Path,
     objects: &[mise_pkg_store::Installed],
     inputs: (&Path, &Path),
-    output: &Path,
+    work: &Path,
     env: &crate::closure::GoVendorEnv<'_>,
     limits: crate::GoVendorLimits,
-) -> Result<Command, BuildError> {
+) -> Result<(Command, GoVendorMount), BuildError> {
+    use command_fds::{CommandFdExt, FdMapping};
+    use std::os::unix::process::CommandExt;
+
     let (source, proxy) = inputs;
+    let capacity = vendor_tmpfs_size(limits.work_bytes)?;
+    let status = tempfile::NamedTempFile::new_in(work)?;
+    let marker = Path::new("/output").join(status.path().file_name().unwrap());
+    let (reader, release) = io::pipe()?;
     let mut limited = Command::new("/usr/bin/prlimit");
     limited
+        .process_group(0)
         .arg(format!("--as={}", limits.address_space_bytes))
         .arg(format!("--cpu={}", limits.cpu_seconds))
         .arg(format!("--fsize={}", limits.file_bytes))
@@ -274,14 +294,89 @@ pub(crate) fn go_vendor_command(
         .arg("--ro-bind")
         .arg(proxy)
         .arg("/proxy")
-        .arg("--bind")
-        .arg(output)
-        .arg("/output")
+        .arg("--size")
+        .arg(capacity.to_string())
+        .args(["--tmpfs", "/output", "--dir"])
+        .arg(&marker)
+        .args(["--info-fd", "3", "--block-fd", "4"])
         .args(["--remount-ro", "/", "--chdir", "/project", "--"])
         .arg(executable)
         .args(["mod", "vendor", "-o", "/output/vendor"])
         .stdin(Stdio::null());
-    Ok(sandbox)
+    sandbox
+        .fd_mappings(vec![
+            FdMapping {
+                parent_fd: status.as_file().try_clone()?.into(),
+                child_fd: 3,
+            },
+            FdMapping {
+                parent_fd: reader.into(),
+                child_fd: 4,
+            },
+        ])
+        .map_err(io::Error::other)?;
+    Ok((
+        sandbox,
+        GoVendorMount {
+            status,
+            release,
+            limit: capacity,
+        },
+    ))
+}
+
+/// Pin the sandbox's output filesystem before letting Go run. A directory
+/// descriptor keeps it readable even after the mount namespace disappears.
+#[cfg(target_os = "linux")]
+pub(crate) struct GoVendorMount {
+    status: tempfile::NamedTempFile,
+    release: io::PipeWriter,
+    limit: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl GoVendorMount {
+    pub(crate) fn try_open(&self) -> Result<Option<fs::File>, BuildError> {
+        use std::os::unix::fs::FileExt;
+
+        #[derive(serde::Deserialize)]
+        struct Status {
+            #[serde(rename = "child-pid")]
+            pid: u32,
+        }
+        // Bubblewrap writes the PID before switching roots. Wait for the
+        // unique marker created on the new tmpfs, under the same deadline.
+        let mut buf = [0; 4096];
+        let n = self.status.as_file().read_at(&mut buf, 0)?;
+        let status: Status = match serde_json::from_slice(&buf[..n]) {
+            Ok(status) => status,
+            Err(e) if e.is_eof() && n < buf.len() => return Ok(None),
+            Err(_) => return Err(BuildError::Invalid("invalid Bubblewrap status".into())),
+        };
+        let path = Path::new(&format!("/proc/{}/root", status.pid)).join("output");
+        let marker = path.join(self.status.path().file_name().unwrap());
+        if !marker.try_exists()? {
+            return Ok(None);
+        }
+        let output = fs::File::open(path)?;
+        let volume = rustix::fs::fstatfs(&output).map_err(io::Error::from)?;
+        // Linux TMPFS_MAGIC. Zero blocks indicates an unlimited tmpfs.
+        if volume.f_type != 0x0102_1994
+            || volume.f_bsize <= 0
+            || volume.f_blocks == 0
+            || volume.f_blocks > self.limit / volume.f_bsize as u64
+        {
+            return Err(BuildError::Invalid(
+                "invalid Go vendor tmpfs capacity".into(),
+            ));
+        }
+        Ok(Some(output))
+    }
+
+    pub(crate) fn release(&mut self) -> io::Result<()> {
+        use std::io::Write;
+        self.release.write_all(&[1])
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -400,6 +495,15 @@ impl StorePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vendor_output_fits_the_requested_byte_limit() {
+        let page = rustix::param::page_size() as u64;
+        assert!(vendor_tmpfs_size(page - 1).is_err());
+        assert_eq!(vendor_tmpfs_size(page).unwrap(), page);
+        assert_eq!(vendor_tmpfs_size(2 * page - 1).unwrap(), page);
+    }
 
     #[test]
     fn environment_is_forwarded_only_to_the_inner_process() {
