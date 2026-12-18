@@ -42,9 +42,11 @@ pub fn plan_locked_package(
     system: &str,
     package: &str,
 ) -> Result<PackagePlan> {
-    check_lock(lock)?;
-    let (expr, order) = parse::parse(source)?;
-    plan(&expr, &order, None, system, package)
+    on_stack(|| {
+        check_lock(lock)?;
+        let (expr, order) = parse::parse(source)?;
+        plan(&expr, &order, None, system, package)
+    })
 }
 
 /// Plan a package from an in-memory bundle rooted at `flake.nix`.
@@ -79,15 +81,17 @@ pub fn plan_locked_package_bundle(
     system: &str,
     package: &str,
 ) -> Result<PackagePlan> {
-    check_lock(lock)?;
-    let bundle = Bundle::new(sources)?;
-    plan(
-        bundle.root()?,
-        bundle.order(),
-        Some(&bundle),
-        system,
-        package,
-    )
+    on_stack(|| {
+        check_lock(lock)?;
+        let bundle = Bundle::new(sources)?;
+        plan(
+            bundle.root()?,
+            bundle.order(),
+            Some(&bundle),
+            system,
+            package,
+        )
+    })
 }
 
 /// Plan a package from a caller-authenticated root and locked input graph.
@@ -119,8 +123,26 @@ pub fn plan_locked_package_graph(
     system: &str,
     package: &str,
 ) -> Result<PackagePlan> {
-    let sources = Prepared::new(root, lock, inputs).map_err(|e| Error::Inputs(Box::new(e)))?;
-    recipe(eval::graph_package(&sources, system, package)?, system)
+    on_stack(|| {
+        let sources = Prepared::new(root, lock, inputs).map_err(|e| Error::Inputs(Box::new(e)))?;
+        recipe(eval::graph_package(&sources, system, package)?, system)
+    })
+}
+
+// The planners' depth cap bounds recursion, not stack bytes, and
+// unoptimized frames are large. Run each plan on a scoped worker so the
+// cap is reached before the stack runs out on any caller's thread.
+const PLAN_STACK_BYTES: usize = 16 << 20;
+
+fn on_stack<T: Send>(run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(PLAN_STACK_BYTES)
+            .spawn_scoped(scope, run)
+            .map_err(|_| Error::Limit)?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 fn plan<'a>(

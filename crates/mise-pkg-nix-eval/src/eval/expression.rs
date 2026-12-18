@@ -12,6 +12,23 @@ impl<'a> Eval<'a> {
         Ok(value)
     }
 
+    // Like Nix's maybeThunk, reuse the thunk a lexically bound variable
+    // already names instead of allocating one that would only alias it.
+    // Forcing either yields the same value and identity, and the binding
+    // cannot change. A variable only `with` can supply stays lazy.
+    // A missed or failed lookup restores the budget and defers as before,
+    // so an operand that is never forced cannot fail or pay twice.
+    pub(super) fn defer(&mut self, expr: &'a Expr, env: &Env<'a>) -> super::Id {
+        if let Expr::Var(name, slot) = expr {
+            let budget = self.budget;
+            if let Ok(Some(id)) = self.variable(name, env, slot) {
+                return id;
+            }
+            self.budget = budget;
+        }
+        self.push(Thunk::Pending(expr, env.clone()))
+    }
+
     // Only syntactic tails reuse this frame. Calls, forced arguments,
     // conditions and non-tail operands still descend as usual. Preserve
     // the original logical nesting cap outside verified closure planning.
@@ -75,7 +92,7 @@ impl<'a> Eval<'a> {
                     None => self.resolve_with(name, env, depth),
                 },
                 Expr::With(source, body) => {
-                    let id = self.push(Thunk::Pending(source, env.clone()));
+                    let id = self.defer(source, env);
                     scope = Some(env.extend(Frame::With(id)));
                     expr = body;
                     continue;
@@ -126,17 +143,14 @@ impl<'a> Eval<'a> {
                 Expr::Call(func, args) => {
                     let mut head = self.evaluate(func, env, depth + 1)?;
                     for arg in args {
-                        let id = self.push(Thunk::Pending(arg, env.clone()));
+                        let id = self.defer(arg, env);
                         head = self.apply(head, id, depth)?;
                     }
                     Ok(head)
                 }
                 Expr::List(items) => {
                     self.charge(128 * items.len())?;
-                    let ids = items
-                        .iter()
-                        .map(|e| self.push(Thunk::Pending(e, env.clone())))
-                        .collect();
+                    let ids = items.iter().map(|e| self.defer(e, env)).collect();
                     Ok(self.list(ids))
                 }
                 Expr::Concat(terms) => self.concat(terms, env, depth),
@@ -256,5 +270,71 @@ fn shared_literals_still_pay_for_each_use() {
         }
         assert_eq!(eval.budget, charge - 1);
         assert!(matches!(eval.evaluate(&expr, &env, 0), Err(Error::Limit)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Eval, Head};
+
+    fn slots(source: &str) -> usize {
+        let (expr, order) = crate::parse::parse(source).unwrap();
+        let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+        let start = eval.heap.len();
+        let Head::List(items) = eval.evaluate(&expr, &env, 0).unwrap() else {
+            panic!("expected a list");
+        };
+        for id in items.iter() {
+            eval.force(*id, 0).unwrap();
+        }
+        eval.heap.len() - start
+    }
+
+    #[test]
+    fn lexical_variables_pass_their_own_thunks() {
+        // Two let bindings and the field a, then the call and the dynamic a.
+        // The argument, the second item and the with scope all reuse x.
+        let shared = slots("let x = { a = 1; }; f = y: y; in with x; [ (f x) x a ]");
+        let wrapped =
+            slots("let x = { a = 1; }; f = y: y; in with x // {}; [ (f (x // {})) (x // {}) a ]");
+        assert_eq!(shared, 5);
+        assert!(wrapped > shared);
+        // A name only `with` supplies is still looked up lazily.
+        assert_eq!(slots("with { a = 1; }; [ a ]"), 3);
+    }
+
+    #[test]
+    fn missed_lookups_do_not_spend_the_budget() {
+        // Building a list does not force its items, so a `with` name and a
+        // literal cost the same, and an exhausted budget only fails when
+        // an item is forced.
+        let spent = |source: &str| {
+            let (expr, order) = crate::parse::parse(source).unwrap();
+            let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+            let before = eval.budget;
+            let Head::List(_) = eval.evaluate(&expr, &env, 0).unwrap() else {
+                panic!("expected a list");
+            };
+            before - eval.budget
+        };
+        assert_eq!(
+            spent("with { a = 1; }; [ a a a ]"),
+            spent("with { a = 1; }; [ 1 1 1 ]")
+        );
+    }
+
+    #[test]
+    fn shared_arguments_keep_identity_and_laziness() {
+        let (expr, order) = crate::parse::parse(
+            "let f = x: x; g = y: [ y ]; t = throw \"lazy\"; in [ ([ f ] == [ f ]) (builtins.length (g t)) ]",
+        )
+        .unwrap();
+        let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+        let head = eval.evaluate(&expr, &env, 0).unwrap();
+        let value = eval.materialize(head, &mut Vec::new()).unwrap();
+        assert_eq!(
+            value,
+            crate::Value::List(vec![crate::Value::Bool(true), crate::Value::Int(1)])
+        );
     }
 }

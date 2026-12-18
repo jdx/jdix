@@ -22,14 +22,15 @@ pub(super) const SH_FILE: &str = ".attrs.sh";
 
 /// Attributes that change how Nix builds or checks an output. Building
 /// without their effect would produce something Nix would not, so they must
-/// be unset, `null`, `false` or empty.
-const UNSUPPORTED: [&str; 8] = [
+/// be unset, `null`, `false` or empty. `passAsFile` is not one of them: with
+/// structured attributes Nix 2.36 writes no `.attr-*` file and sets no
+/// `<name>Path`, and keeps it as an ordinary attribute in `.attrs.json`.
+const UNSUPPORTED: [&str; 7] = [
     "exportReferencesGraph",
     "impureEnvVars",
     "outputHash",
     "outputHashAlgo",
     "outputHashMode",
-    "passAsFile",
     "requiredSystemFeatures",
     "unsafeDiscardReferences",
 ];

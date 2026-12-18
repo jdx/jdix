@@ -127,7 +127,7 @@ fn failed_relocation_leaves_verified_input_for_atomic_retry()
 
     let original = store.join(PROBE.strip_prefix("/nix/store/").unwrap());
     assert_eq!(fs::read_to_string(&original)?, PROBE);
-    let prefix = parent.join("p");
+    let prefix = parent.join("東京");
     fs::DirBuilder::new().mode(0o700).create(&prefix)?;
     let before = prefix.metadata()?.ino();
     let report = install(&client, PROBE, &store, &prefix, |key| {

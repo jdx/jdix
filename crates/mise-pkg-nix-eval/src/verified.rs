@@ -206,8 +206,11 @@ pub struct ClosureDerivation {
 }
 
 /// A flake derivation and its complete build closure, as official Nix 2.36
-/// computes it. These are logical identities: nothing is realised, and
-/// nothing here authorizes running a builder.
+/// computes it. A deep `.drvPath` dependency includes the referenced
+/// recipes, all their outputs and their transitive sources. A reference
+/// converted by `unsafeDiscardOutputDependency` lists the recipe as a
+/// source without requesting its outputs. These logical identities do
+/// not supply recipe bytes, realise outputs or authorize a builder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlakeClosure {
     /// The selected attribute, such as `packages.x86_64-linux.default`,
