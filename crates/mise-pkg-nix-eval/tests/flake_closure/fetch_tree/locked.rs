@@ -401,7 +401,7 @@ fn tarball_names_follow_nix_store_path_rules() {
         # Nix ignores `unpack` given as a string, Boolean or integer.
         assert builtins.all (unpack: (builtins.fetchTree {{
             type = "tarball"; url = "{URL}"; narHash = "{HASH}"; inherit unpack; }}).outPath == "{SOURCE}")
-            [ "yes" 0 1 false ];
+            [ "yes" 0 1 false (builtins.fetchTree {{ {REQUEST} }}).outPath ];
         builtins.fetchTree {{ {REQUEST} }}"#,
         tarball("source"),
         tarball("foo"),

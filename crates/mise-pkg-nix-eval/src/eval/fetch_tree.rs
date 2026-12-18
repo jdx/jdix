@@ -246,7 +246,7 @@ impl<'a> Eval<'a> {
         // string, Boolean or non-negative integer input attribute.
         if let Some(id) = self.lookup(args, "unpack")?
             && !matches!(
-                self.force(id, depth)?,
+                self.force(id, depth)?.without_context(),
                 Head::Bool(_) | Head::Int(0..) | Head::String(_)
             )
         {
