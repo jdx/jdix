@@ -38,12 +38,16 @@ pub(super) fn verify(
     } else {
         limits.read_nar(reader, hash)
     }
-    .map_err(|err| match err {
+    .map_err(|err| source_error(label, err))?;
+    let count = archive.entries();
+    Ok((archive, count))
+}
+
+pub(super) fn source_error(label: &str, err: ReadNarError) -> BuildError {
+    match err {
         ReadNarError::Read(err) => BuildError::Io(err),
         ReadNarError::Invalid(err) => {
             BuildError::Invalid(format!("cached source node {label:?}: {err}"))
         }
-    })?;
-    let count = archive.entries();
-    Ok((archive, count))
+    }
 }

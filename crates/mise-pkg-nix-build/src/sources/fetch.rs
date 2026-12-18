@@ -11,6 +11,8 @@ const MAX_NAR_BYTES: usize = 1 << 30;
 const MAX_ENTRIES: usize = 400_000;
 
 mod cache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod declarations;
 mod eval;
 mod git;
 pub use cache::SourceCache;

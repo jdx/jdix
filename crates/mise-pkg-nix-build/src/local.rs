@@ -237,6 +237,29 @@ impl LocalFlake {
         FetchedSources::fetch_with(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
     }
 
+    /// Check this snapshot's input declarations against its lock using only
+    /// a caller-supplied offline cache. Authenticate the snapshot first.
+    ///
+    /// Verify every complete input under the [Self::fetch_with] archive limits,
+    /// charging each label. Only regular flake.nix files enter the parser, up
+    /// to 128 files and 1 MiB total, regardless of [Self::with_closure_profile].
+    /// Every input needs an independent pin. Linked input manifests, ancestor
+    /// aliases and declarations requesting Git submodules are unsupported.
+    /// A missing entry is an error. No downloads, writes or output evaluation.
+    /// This grants no permissions. Fetch and verify again before evaluation.
+    pub fn check_cached_declarations(
+        &self,
+        cache: &dyn crate::SourceCache,
+    ) -> Result<(), BuildError> {
+        let root = self.source()?;
+        let path = if self.flake_dir.is_empty() {
+            "flake.nix".into()
+        } else {
+            format!("{}/flake.nix", self.flake_dir)
+        };
+        FetchedSources::inspect_declarations(&self.lock, root.file(&path)?, cache)
+    }
+
     /// Evaluate one package from this snapshot and its verified inputs.
     /// Multiple packages can reuse the same downloads.
     pub fn closure(
