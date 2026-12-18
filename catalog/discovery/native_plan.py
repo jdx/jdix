@@ -1,0 +1,132 @@
+"""Verify a discovery checkpoint on Linux and select bounded offline install checks."""
+
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+from catalog import rows
+from catalog.discovery import candidates, scheduled
+from catalog.discovery.capture import decode, digest, read
+from catalog.discovery.discover import STORE, SYSTEMS, require
+from catalog.discovery.release import BASE, RELEASE
+from catalog.discovery.native_worker import BUDGET, costs, within_budget
+from catalog.r2 import review_digest
+from tools import native_batches
+
+
+def fetch(run_id, destination):
+    run = scheduled.api(f"runs/{run_id}")
+    require(
+        run["id"] == run_id and run["path"] == scheduled.WORKFLOW
+        and run["repository"]["full_name"] == run["head_repository"]["full_name"] == scheduled.REPO
+        and run["head_branch"] == "main" and run["event"] in {"schedule", "workflow_dispatch"}
+        and run["run_attempt"] == 1 and run["conclusion"] == "success",
+        "expected a successful first-attempt main discovery run",
+    )
+    item = scheduled.checkpoint(run, scheduled.api(f"runs/{run_id}/artifacts"))
+    destination.mkdir(mode=0o700)
+    scheduled.download(item, destination)
+    scheduled.daily_scan.document(destination / "origin.json", dict(
+        run=run_id, commit=run["head_sha"], artifact=item["id"], digest=item["digest"],
+    ))
+
+
+def select(records):
+    # Stable pages make deferred jobs addressable without a second cursor.
+    groups, group, held = [], [], []
+    for row in sorted(records, key=lambda r: r["resolution"]["attr"]):
+        if not within_budget(costs([row])):
+            held.append(row["resolution"]["attr"])
+            continue
+        if not within_budget(costs([*group, row])):
+            groups.append(group)
+            group = []
+        group.append(row)
+    if group:
+        groups.append(group)
+    return groups, dict(pages=len(groups), oversized=held)
+
+
+def prepare(root, output, page, *, all_rows=False, retry_job=""):
+    require(not retry_job or page is not None, "retry requires a manual page")
+    require(page is None or page >= 0, "expected a nonnegative verification page")
+    output.mkdir(mode=0o700)
+    checkpoint = decode((root / "checkpoint.json").read_bytes())
+    result = checkpoint["result"]
+    require(result["approved"] is False, "expected an unapproved discovery checkpoint")
+    if result.get("prepared"):
+        require(not retry_job, "no candidates on a seed run")
+        return []
+    require(all_rows or "signed_jobs" in checkpoint, "older checkpoint requires all_rows")
+    selected = None if all_rows else set(checkpoint["signed_jobs"])
+    if selected == set():
+        require(not retry_job, "no candidates selected for retry")
+        return []
+    approval = review_digest(rows.REVIEW)
+    require(result["approval_sha256"] == approval, "discovery approval baseline has changed")
+    workspace = root / "workspace"
+    release = result["source"]["release"].removeprefix(BASE)
+    require(RELEASE.fullmatch(release), "invalid discovery release")
+    capture = workspace / release / "capture"
+    manifest = result["candidate_manifest_sha256"]
+    origin = decode((root / "origin.json").read_bytes())
+    matrix = []
+    with TemporaryDirectory() as temp:
+        tree = Path(temp) / "candidates"
+        candidates.run(capture, tree, workspace / "baselines" / f"{approval}.json", approval)
+        raw = read(tree / "manifest.json", 16 << 20)
+        require(digest(raw) == manifest and decode(raw)["source"] == result["source"],
+                "independent discovery replay differs from checkpoint")
+        comparison = decode((tree / "comparison.json").read_bytes())
+        new = set(comparison.get("new_platform", []) + comparison.get("new_tool", []))
+        for system in sorted(SYSTEMS):
+            eligible = []
+            for row in native_batches.candidates(tree, manifest, system):
+                attr = row["resolution"]["attr"]
+                if f"rows/{attr}-{system}.json" in new and (selected is None or f"{attr}.{system}" in selected):
+                    eligible.append(row)
+            groups, limits = select(eligible)
+            pages = range(min(2, len(groups))) if page is None else [page]
+            print(system, len(eligible), "eligible", limits, "requested pages", list(pages))
+            for index in pages:
+                if index >= len(groups):
+                    continue
+                jobs = groups[index]
+                if retry_job:
+                    # Preserve original page boundaries, then stage only the
+                    # requested closure with its own full time budget.
+                    jobs = [j for j in jobs if f"{j['resolution']['attr']}.{system}" == retry_job]
+                    if not jobs:
+                        continue
+                metadata = {}
+                for job in jobs:
+                    for store, obj in job["closure"].items():
+                        if store not in metadata:
+                            key = STORE.fullmatch(store)[1] + ".narinfo"
+                            data = read(capture / "evidence" / "narinfo" / key, 65536)
+                            require(digest(data) == obj["sha256"], "cache metadata changed after replay")
+                            metadata[store] = data.decode("ascii")
+                work = dict(origin=origin, manifest=manifest, approved=False, system=system, page=index,
+                            all_rows=all_rows, retry_job=retry_job, eligible=len(eligible), limits=limits, costs=costs(jobs),
+                            budget=BUDGET, records=jobs, metadata=metadata)
+                path = output / f"{system}-{index}.json"
+                scheduled.daily_scan.document(path, work)
+                matrix.append(dict(system=system, page=index, runner="ubuntu-latest" if system == "x86_64-linux" else "macos-15",
+                                   digest=digest(path.read_bytes())))
+    require(not retry_job or len(matrix) == 1, "retry job not found on this verification page")
+    return matrix
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if sys.argv[1] == "fetch":
+        fetch(int(os.environ["DISCOVERY_RUN"]), Path(sys.argv[2]))
+    elif sys.argv[1] == "prepare":
+        jobs = prepare(Path(sys.argv[2]), Path(sys.argv[3]), None if os.environ["PAGE"] == "auto" else int(os.environ["PAGE"]),
+                       all_rows=os.environ["ALL_ROWS"] == "true", retry_job=os.environ.get("RETRY_JOB", ""))
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print("workers=" + json.dumps(jobs), file=output)
+    else:
+        sys.exit("expected fetch or prepare")

@@ -173,7 +173,8 @@ class Checkpoints(unittest.TestCase):
             (workspace / "progress").write_text("saved")
             report.mkdir()
             return dict(source=dict(release=scheduled.BASE + "nixpkgs-27.05pre1.0123456789ab"),
-                        complete=complete, attempted={"job": outcome}, retry_jobs=[])
+                        complete=complete, attempted={f"job{scan.call_count}": outcome},
+                        repaired=["repaired"] if scan.call_count == 1 else [], retry_jobs=[])
 
         for complete, outcome, calls in [(False, "http_429", 1), (True, "signed_closure", 1),
                                          (False, "signed_closure", scheduled.PAGES)]:
@@ -182,7 +183,9 @@ class Checkpoints(unittest.TestCase):
             with patch.object(scheduled.daily_scan, "run", side_effect=page) as scan:
                 scheduled.scan(root, None)
                 self.assertEqual(scan.call_count, calls)
-                self.assertTrue((root / "checkpoint.json").exists())
+                checkpoint = json.loads((root / "checkpoint.json").read_bytes())
+                expected = [f"job{i + 1}" for i in range(calls)] if outcome == "signed_closure" else []
+                self.assertEqual(checkpoint["signed_jobs"], expected + ["repaired"])
 
         root = self.root / "slow"
         root.mkdir()

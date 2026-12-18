@@ -1,0 +1,185 @@
+"""Synthetic native plans and offline checker responses."""
+
+import json
+from pathlib import Path
+import subprocess
+import time
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from catalog.discovery import native_plan, native_worker as worker
+from tools import native_batches as native
+
+
+class NativeWorker(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.path = "/nix/store/" + "1" * 32 + "-fixture"
+        self.url = "nar/" + "0" * 52 + ".nar.zst"
+        self.raw = (f"StorePath: {self.path}\nURL: {self.url}\nFileSize: 4\n"
+                    f"FileHash: {worker.nix_hash(b'data')}\n")
+        self.obj = dict(file_bytes=4, nar_bytes=8, sha256=native.sha(self.raw.encode()))
+        self.system = "aarch64-darwin"
+        records = [self.row("a"), self.row("b")]
+        self.work = dict(system=self.system, approved=False, records=records,
+                         metadata={self.path: self.raw}, costs=worker.costs(records))
+
+    def row(self, attr):
+        pin = dict(attr=attr, tool=attr, version="1", store_path=self.path)
+        return dict(resolution=pin, program=attr, closure={self.path: self.obj})
+
+    def test_shared_archive_and_per_install_cost(self):
+        self.assertEqual(self.work["costs"], dict(jobs=2, objects=1, archive_bytes=4, nar_bytes=8, install_bytes=16))
+        with patch.object(worker, "fetch", return_value=b"data") as fetch:
+            worker.stage(self.work, self.root)
+            fetch.assert_called_once_with(self.url, 4, 30)
+        self.assertEqual((self.root / self.url).read_bytes(), b"data")
+
+    def test_exhausted_staging_budget_stops_requests(self):
+        with patch.object(worker, "fetch") as fetch:
+            failures = worker.stage(self.work, self.root, cutoff=0)
+        fetch.assert_not_called()
+        self.assertIn("budget exhausted", failures[self.path])
+
+    def test_fetch_deadline_interrupts_a_stalled_transfer(self):
+        stalled = self.root / "stalled.py"
+        stalled.write_text("import time; time.sleep(2)")
+        with patch.object(worker, "FETCHER", stalled), self.assertRaises(subprocess.TimeoutExpired):
+            worker.fetch(self.url, 4, 0.05)
+        with self.assertRaisesRegex(ValueError, "unexpected cache path"):
+            worker.fetch("../outside", 4, 5)
+
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_install_cutoff_preserves_evidence_without_starting_jobs(self, machine, system):
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        output = self.root / "out"
+        probe = subprocess.CompletedProcess([], 1, b"", b"no approved outputs for")
+        with patch.object(worker, "check", return_value=probe) as check:
+            worker.verify(self.work, checker, output, "fixture", started=time.time() - worker.INSTALL_CUTOFF)
+        self.assertEqual(check.call_count, 1)
+        receipts = json.loads((output / "receipts.json").read_bytes())
+        self.assertEqual([r["status"] for r in receipts], ["worker_deadline"] * 2)
+        self.assertFalse(native.passes(receipts, 0))
+
+    def test_reject_archive_substitution(self):
+        with patch.object(worker, "fetch", return_value=b"evil"):
+            self.assertIn("digest", worker.stage(self.work, self.root)[self.path])
+        self.assertFalse((self.root / self.url).exists())
+
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_unavailable_shared_dependency_blocks_only_dependent_jobs(self, machine, system):
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        output = self.root / "out"
+        path = "/nix/store/" + "2" * 32 + "-other"
+        url = "nar/" + "1" * 52 + ".nar.zst"
+        raw = self.raw.replace(self.path, path).replace(self.url, url)
+        self.work["metadata"][path] = raw
+        row = self.row("c")
+        row["resolution"]["store_path"] = path
+        row["closure"] = {path: dict(self.obj, sha256=native.sha(raw.encode()))}
+        self.work["records"].append(row)
+        self.work["costs"] = worker.costs(self.work["records"])
+        probe = subprocess.CompletedProcess([], 1, b"", b"no approved outputs for")
+        message = f"Checking {self.system} c@1 ({path})\n1 verified objects,"
+        success = subprocess.CompletedProcess([], 0, message.encode(), b"")
+        with (
+            patch.object(worker, "fetch", side_effect=[TimeoutError(), b"data"]) as fetch,
+            patch.object(worker, "check", side_effect=[probe, success]) as check,
+        ):
+            worker.verify(self.work, checker, output, "fixture", started=time.time())
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(check.call_args.args[-1], [row["resolution"]])
+        receipts = json.loads((output / "receipts.json").read_bytes())
+        self.assertEqual([r["status"] for r in receipts], ["archive_unavailable", "archive_unavailable", 0])
+        self.assertEqual(native.passes(receipts, 0), {receipts[-1]["test_sha256"]})
+        summary = json.loads((output / "summary.json").read_bytes())
+        self.assertEqual((summary["checked"], summary["blocked"], summary["native_passes"]), (1, 2, 1))
+
+    def test_reject_paths_and_changed_metadata_before_download(self):
+        for i, key in enumerate(["https://example.org", "../outside", "nar/../../x", self.url]):
+            raw = self.raw.replace(self.url, key)
+            self.obj["sha256"] = native.sha(raw.encode()) if key != self.url else "0" * 64
+            self.work["metadata"][self.path] = raw
+            cache = self.root / str(i)
+            cache.mkdir()
+            with patch.object(worker, "fetch") as fetch, self.assertRaises(ValueError):
+                worker.stage(self.work, cache)
+            fetch.assert_not_called()
+
+    def test_stable_pages_hold_oversized_jobs(self):
+        huge = self.row("c")
+        huge["closure"] = {self.path: dict(self.obj, file_bytes=worker.BUDGET["archive_bytes"] + 1)}
+        a, b = self.work["records"]
+        with patch.dict(worker.BUDGET, install_bytes=8):
+            self.assertEqual(native_plan.select([b, huge, a]), ([[a], [b]], dict(pages=2, oversized=["c"])))
+            with self.assertRaisesRegex(ValueError, "budget"):
+                worker.stage(self.work, self.root)
+
+    def test_sandbox_uses_clean_environment_and_cleans_read_only_store(self):
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o700)
+        outside.chmod(0o500)
+
+        def timeout(command, **options):
+            self.assertEqual(command[0], "/usr/bin/sandbox-exec")
+            self.assertEqual(options["env"], {"TMPDIR": str(options["cwd"])})
+            self.assertEqual(options["input"], b"[]")
+            store = options["cwd"] / "store"
+            store.mkdir()
+            (store / "link").symlink_to(outside)
+            store.chmod(0o500)
+            raise subprocess.TimeoutExpired(command, 1)
+
+        with patch.object(worker.subprocess, "run", side_effect=timeout), self.assertRaises(subprocess.TimeoutExpired):
+            worker.check(self.system, self.root / "checker", self.root / "cache", [])
+        self.assertEqual(list(self.root.iterdir()), [outside])
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o500)
+        command = worker.sandbox("x86_64-linux", "checker", "cache", "work")
+        self.assertIn("--unshare-all", command)
+        self.assertIn("--clearenv", command)
+
+    @patch.object(worker.platform, "system", return_value="Darwin")
+    @patch.object(worker.platform, "machine", return_value="arm64")
+    def test_only_exact_success_gets_a_current_pass(self, machine, system):
+        checker = self.root / "checker"
+        checker.write_bytes(b"trusted")
+        output = self.root / "out"
+
+        def response(host, binary, cache, pins):
+            if not pins:
+                return subprocess.CompletedProcess([], 1, b"", b"no approved outputs for")
+            if pins[0]["tool"] == "c":
+                raise subprocess.TimeoutExpired([], 1)
+            message = f"Checking {host} a@1 ({self.path})\n1 verified objects,"
+            return subprocess.CompletedProcess([], 0, message.encode(), b"")
+
+        self.work["records"].append(self.row("c"))
+        with patch.object(worker, "stage", return_value={}), patch.object(worker, "check", side_effect=response):
+            worker.verify(self.work, checker, output, "fixture", started=time.time())
+        receipts = json.loads((output / "receipts.json").read_bytes())
+        policy = json.loads((output / "policy.json").read_bytes())
+        context = native.test_context(native.sha(json.dumps(policy, sort_keys=True).encode()), native.sha(b"trusted"))
+        self.assertEqual(native.passes(receipts, 0), {native.test_key(context, self.row("a"))})
+        self.assertFalse(native.passes(receipts, max(r["expires_at"] for r in receipts)))
+        self.assertEqual(receipts[-1]["status"], "timeout")
+        self.assertEqual(json.loads((output / "summary.json").read_bytes())["native_passes"], 1)
+
+    def test_reject_other_sources_before_artifact_lookup(self):
+        run = dict(id=42, path=native_plan.scheduled.WORKFLOW, head_branch="main", event="schedule",
+                   repository=dict(full_name="jdx/mise-pkg"), head_repository=dict(full_name="jdx/mise-pkg"),
+                   conclusion="success", run_attempt=1)
+        for change in [dict(head_branch="feature"), dict(run_attempt=2), dict(path="another.yml"),
+                       dict(head_repository=dict(full_name="fork/mise-pkg")), dict(event="pull_request"),
+                       dict(conclusion="failure"), dict(id=1)]:
+            with patch.object(native_plan.scheduled, "api", return_value={**run, **change}) as api:
+                with self.assertRaisesRegex(ValueError, "main discovery"):
+                    native_plan.fetch(42, self.root)
+                api.assert_called_once_with("runs/42")
