@@ -1,11 +1,13 @@
 //! Run a package at its original store paths inside a Linux sandbox.
 
-use super::{STORE, Transport};
-use crate::{BuildError, SandboxError, check_sandbox, derivation::store::store_name, sandbox};
+use super::{STORE, Transport, check_imports};
+use crate::{
+    AppProgram, BuildError, SandboxError, check_sandbox, derivation::store::store_name, sandbox,
+};
 use mise_pkg_store::{CacheSource, Client, Installed};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -41,6 +43,44 @@ struct Narinfo {
     text: String,
 }
 
+impl AppProgram<'_> {
+    /// Stage an evaluated app as in [CachedProgram::stage_recorded].
+    /// Reject a signed closure that would replace a generated import
+    /// before installing any objects.
+    pub fn stage_recorded<R: Read>(
+        &self,
+        store: &Path,
+        clients: &[&Client],
+        fetch: impl FnMut(usize, &str) -> io::Result<R>,
+    ) -> Result<Option<(CachedProgram, CachedProgramReceipt)>, BuildError> {
+        CachedProgram::stage_checked(
+            self.store_path(),
+            self.relative_executable(),
+            self.imported_outputs,
+            store,
+            clients,
+            fetch,
+        )
+    }
+
+    /// Reauthenticate a receipt against the current app selection and its
+    /// generated imports. Apply [CachedProgramReceipt::replay]'s requirements.
+    pub fn replay(
+        &self,
+        receipt: &CachedProgramReceipt,
+        store: &Path,
+        clients: &[&Client],
+    ) -> Result<CachedProgram, BuildError> {
+        receipt.replay_checked(
+            self.store_path(),
+            self.relative_executable(),
+            self.imported_outputs,
+            store,
+            clients,
+        )
+    }
+}
+
 impl CachedProgram {
     /// Authenticate and stage a complete runtime closure at its original
     /// store paths. `executable` is relative to the selected store object.
@@ -54,9 +94,21 @@ impl CachedProgram {
     /// Keep the objects immutable and alive until the program exits. The
     /// caller authenticates the selected root and executable. Staging runs
     /// no package code.
+    /// For evaluated flake apps use [AppProgram::stage_recorded] to preserve generated imports.
     pub fn stage_recorded<R: Read>(
         root: &str,
         executable: Option<&Path>,
+        store: &Path,
+        clients: &[&Client],
+        fetch: impl FnMut(usize, &str) -> io::Result<R>,
+    ) -> Result<Option<(Self, CachedProgramReceipt)>, BuildError> {
+        Self::stage_checked(root, executable, &BTreeSet::new(), store, clients, fetch)
+    }
+
+    pub(super) fn stage_checked<R: Read>(
+        root: &str,
+        executable: Option<&Path>,
+        imported_outputs: &BTreeSet<String>,
         store: &Path,
         clients: &[&Client],
         fetch: impl FnMut(usize, &str) -> io::Result<R>,
@@ -80,7 +132,11 @@ impl CachedProgram {
             .zip(&mut getters)
             .map(|(client, get)| CacheSource::new(client, get))
             .collect();
-        let Some(objects) = Client::install_verbatim_from_caches(root, store, &mut caches)? else {
+        let Some(objects) =
+            Client::install_verbatim_from_caches_checked(root, store, &mut caches, |objects| {
+                check_imports(imported_outputs, objects)
+            })?
+        else {
             return Ok(None);
         };
         let program = Self::verified(executable, objects)?;
@@ -162,10 +218,22 @@ impl CachedProgramReceipt {
     /// closure for offline execution. A missing or damaged object fails
     /// before execution. Use the private store required by
     /// [CachedProgram::stage_recorded].
+    /// For evaluated flake apps use [AppProgram::replay] to preserve generated imports.
     pub fn replay(
         &self,
         root: &str,
         executable: Option<&Path>,
+        store: &Path,
+        clients: &[&Client],
+    ) -> Result<CachedProgram, BuildError> {
+        self.replay_checked(root, executable, &BTreeSet::new(), store, clients)
+    }
+
+    fn replay_checked(
+        &self,
+        root: &str,
+        executable: Option<&Path>,
+        imported_outputs: &BTreeSet<String>,
         store: &Path,
         clients: &[&Client],
     ) -> Result<CachedProgram, BuildError> {
@@ -202,7 +270,10 @@ impl CachedProgramReceipt {
             .zip(&mut getters)
             .map(|(client, fetch)| CacheSource::new(client, fetch))
             .collect();
-        let objects = Client::install_verbatim_from_caches(root, store, &mut caches)?
+        let objects =
+            Client::install_verbatim_from_caches_checked(root, store, &mut caches, |objects| {
+                check_imports(imported_outputs, objects)
+            })?
             .ok_or_else(|| BuildError::Invalid("missing offline root".into()))?;
         CachedProgram::verified(executable, objects)
     }

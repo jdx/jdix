@@ -10,8 +10,12 @@
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
 mod fetch_tree;
+mod import;
+mod plan;
 pub(crate) use fetch_tree::TreePin;
-pub use fetch_tree::{FetchTree, GitHubTree, SourceOptions};
+pub use fetch_tree::{FetchTree, SourceOptions};
+pub use import::ImportedOutput;
+pub use plan::{EvaluationStep, plan_installable_at};
 
 use crate::archive::{Limits, on_worker};
 use crate::bundle::{Bundle, TreeId};
@@ -149,7 +153,8 @@ pub struct ClosureDerivation {
 /// nothing here authorizes running a builder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlakeClosure {
-    /// The attribute that was evaluated, such as `packages.x86_64-linux.default`.
+    /// The selected attribute, such as `packages.x86_64-linux.default`,
+    /// or `<drv-path>^<output>` for an intermediate import producer.
     pub attribute: String,
     /// The package's `.drv` store path.
     pub drv_path: String,
@@ -165,9 +170,16 @@ pub struct FlakeClosure {
     /// Every source store path an input derivation references, such as
     /// copied files, `builtins.toFile` text and whole flake inputs.
     pub sources: BTreeSet<String>,
-    /// Canonical NARs from filtered sources or typed copies of subpaths in the
-    /// root flake snapshot, keyed by their full referenced store paths.
+    /// Canonical NARs from filtered sources, root flake subpaths and copies
+    /// of imported outputs, keyed by their referenced store paths. An imported
+    /// symlink cannot be used as a standalone source. Use `builtins.path`
+    /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
+    /// Logical paths read during evaluation. They are disjoint from the
+    /// derivation graph. A planner must also exclude these paths from
+    /// transitive cache references before exposing any inputs to a build.
+    /// This is evaluation evidence, never part of a derivation hash.
+    pub imported_outputs: BTreeSet<String>,
 }
 
 impl FlakeClosure {
@@ -345,7 +357,11 @@ pub fn resolve_installable_at_with_git(
 /// An exact `fetchTree` request can read its entire archive, including from
 /// transitive code. Extra trees cannot replace lock inputs, overlap an
 /// existing pin for the same fetcher, or be selected by a plain store path. The root,
-/// locked nodes and additional trees together may number at most 512.
+/// locked nodes, additional trees and imported outputs together may number
+/// at most 512. Supplying an [ImportedOutput] explicitly authorizes the
+/// evaluator to read that output for an exact derivation reference.
+/// If the returned graph also needs an output read during evaluation,
+/// evaluation fails before a builder can select different bytes for it.
 pub fn resolve_installable_at_with_sources(
     lock: &str,
     root: &LargeSource<'_>,
@@ -355,6 +371,21 @@ pub fn resolve_installable_at_with_sources(
     installable: Installable<'_>,
     options: SourceOptions<'_>,
 ) -> Result<ResolvedInstallable> {
+    match evaluate_at::<false>(lock, root, root_dir, inputs, system, installable, options)? {
+        EvaluationStep::Resolved(found) => Ok(found),
+        EvaluationStep::NeedsOutput { reason, .. } => Err(reason),
+    }
+}
+
+fn evaluate_at<const PLAN_IMPORTS: bool>(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+    options: SourceOptions<'_>,
+) -> Result<EvaluationStep> {
     let (resolved, _) = root
         .resolve(root_dir)
         .map_err(|_| Error::InvalidSourcePath)?;
@@ -406,11 +437,12 @@ pub fn resolve_installable_at_with_sources(
         sources.push(archive);
     }
     let limits = Limits::verified_closure();
-    let (found, ignored_nix_config) = on_worker(&limits, || {
+    let (found, ignored_nix_config, imported_outputs) = on_worker(&limits, || {
         let (bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
             options.fetch_trees.iter().map(|tree| tree.archive),
+            options.imports,
             &limits,
         )?;
         let ignored = locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
@@ -450,26 +482,35 @@ pub fn resolve_installable_at_with_sources(
             system,
             installable,
             &limits,
+            PLAN_IMPORTS,
         )?;
-        Ok((result, ignored))
+        let graph = match &result {
+            closure::Selection::Ready(found) => found,
+            closure::Selection::NeedsOutput { producer, .. } => producer,
+        };
+        let imported_outputs = bundle.check_output_overlap(
+            graph.sources.iter().chain(
+                graph
+                    .derivations
+                    .values()
+                    .flat_map(|(outputs, _)| outputs.values()),
+            ),
+        )?;
+        if !imported_outputs.is_empty() {
+            // Also check filtered builtins.path copies. A link can be
+            // valid in the authenticated output but escape the new root.
+            for nar in graph.generated_sources.values() {
+                mise_pkg_store::source::check_local_links(nar)
+                    .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
+            }
+        }
+        Ok((result, ignored, imported_outputs))
     })?;
-    let closure = FlakeClosure {
-        attribute: found.attribute,
-        drv_path: found.drv_path,
-        output_name: found.output_name,
-        derivations: found
-            .derivations
-            .into_iter()
-            .map(|(path, (outputs, json))| (path, ClosureDerivation { outputs, json }))
-            .collect(),
-        sources: found.sources,
-        generated_sources: found.generated_sources,
-    };
-    Ok(ResolvedInstallable {
-        closure,
-        program: found.program,
+    Ok(EvaluationStep::from_selection(
+        found,
         ignored_nix_config,
-    })
+        imported_outputs,
+    ))
 }
 
 // Revision metadata for a locked input.

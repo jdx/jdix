@@ -57,6 +57,11 @@ pub(crate) struct Inputs<'s> {
     pub extras: &'s [crate::verified::FetchTree<'s>],
 }
 
+pub(crate) enum Selection {
+    Ready(Evaluated),
+    NeedsOutput { producer: Evaluated, reason: Error },
+}
+
 pub(crate) fn evaluate<'a>(
     bundle: &'a Bundle<'a>,
     expr: &crate::parse::Expr,
@@ -64,7 +69,8 @@ pub(crate) fn evaluate<'a>(
     system: &str,
     installable: Installable<'_>,
     limits: &crate::archive::Limits,
-) -> Result<Evaluated> {
+    plan_imports: bool,
+) -> Result<Selection> {
     let (mut eval, _) =
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
@@ -75,8 +81,25 @@ pub(crate) fn evaluate<'a>(
         eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
     match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
-        Ok(found) => Ok(found),
-        Err(error) => Err(eval.located(error)),
+        Ok(found) => Ok(Selection::Ready(found)),
+        Err(error) => {
+            let reason = eval.located(error);
+            let Error::UnrealizedOutput { drv_path, output } = reason.root() else {
+                return Err(reason);
+            };
+            if !plan_imports {
+                return Err(reason);
+            }
+            // Keep only the demanded producer and its reachable inputs. A
+            // dependency forced earlier need not belong to this closure.
+            let producer = eval.closure(
+                format!("{drv_path}^{output}"),
+                drv_path.clone(),
+                Some(output.clone()),
+                None,
+            )?;
+            Ok(Selection::NeedsOutput { producer, reason })
+        }
     }
 }
 
@@ -307,11 +330,10 @@ impl<'a> Eval<'a> {
         }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));
-        for (path, literal) in std::mem::take(&mut self.identities.copied_subpaths) {
+        for (path, (tree, relative)) in std::mem::take(&mut self.identities.copied_subpaths) {
             if !sources.contains(&path) || generated_sources.contains_key(&path) {
                 continue;
             }
-            let (tree, relative) = literal.target();
             let (archive, _) = self.archive(tree)?;
             let nar = archive
                 .copied_nar_metered(&relative, |bytes| {
@@ -324,6 +346,17 @@ impl<'a> Eval<'a> {
                 })?;
             if let Some(nar) = nar {
                 generated_sources.insert(path, nar);
+            } else if !self.identities.persistent_copies.contains(&path)
+                && self
+                    .imports
+                    .as_ref()
+                    .is_some_and(|i| i.bundle.is_import_tree(tree))
+            {
+                // A symlink at the root of a source NAR cannot be installed.
+                // Never return a graph whose private input vanished on return.
+                return Err(Error::Unsupported(
+                    "imported symlink as a standalone source",
+                ));
             }
         }
         Ok(Evaluated {

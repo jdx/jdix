@@ -1,4 +1,6 @@
-use crate::{CacheSource, Client, Compression, Error, Object, require_root, resolve_caches};
+use crate::{
+    CacheSource, CachedObject, Client, Compression, Error, Object, require_root, resolve_caches,
+};
 use crate::{derivation::FixedHash, metadata::PREFIX};
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256, Sha512};
@@ -181,6 +183,20 @@ impl Client {
         self.install_roots(roots, store, fetch, true, |_| Ok(()))
     }
 
+    /// Like [Self::install_verbatim_many], but check the entire authenticated
+    /// selection before fetching, publishing or reusing any archive.
+    pub fn install_verbatim_many_checked<R: Read, E: From<Error>>(
+        &self,
+        roots: &[&str],
+        store: &Path,
+        mut fetch: impl FnMut(&str) -> io::Result<R>,
+        validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
+    ) -> Result<Vec<Installed>, E> {
+        let mut caches = [CacheSource::new(self, &mut fetch)];
+        let result = Self::install_with(roots, store, &mut caches, true, validate, |_| Ok(()))?;
+        require_root(roots.first().copied().unwrap_or_default(), result).map_err(E::from)
+    }
+
     pub(crate) fn install_roots<R: Read>(
         &self,
         roots: &[&str],
@@ -192,7 +208,7 @@ impl Client {
         let mut caches = [CacheSource::new(self, &mut fetch)];
         require_root(
             roots.first().copied().unwrap_or_default(),
-            Self::install_with(roots, store, &mut caches, verbatim, check)?,
+            Self::install_with::<_, Error>(roots, store, &mut caches, verbatim, |_| Ok(()), check)?,
         )
     }
 
@@ -210,16 +226,28 @@ impl Client {
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
     ) -> Result<Option<Vec<Installed>>, Error> {
-        Self::install_with(&[root], store, caches, true, |_| Ok(()))
+        Self::install_verbatim_from_caches_checked(root, store, caches, |_| Ok(()))
     }
 
-    fn install_with<R: Read>(
+    /// Like [Self::install_verbatim_from_caches], with the pre-install
+    /// check of [Self::install_verbatim_many_checked]. A root miss skips it.
+    pub fn install_verbatim_from_caches_checked<R: Read, E: From<Error>>(
+        root: &str,
+        store: &Path,
+        caches: &mut [CacheSource<'_, R>],
+        validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
+    ) -> Result<Option<Vec<Installed>>, E> {
+        Self::install_with(&[root], store, caches, true, validate, |_| Ok(()))
+    }
+
+    fn install_with<R: Read, E: From<Error>>(
         roots: &[&str],
         store: &Path,
         caches: &mut [CacheSource<'_, R>],
         verbatim: bool,
+        validate: impl FnOnce(&[CachedObject]) -> Result<(), E>,
         mut check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
-    ) -> Result<Option<Vec<Installed>>, Error> {
+    ) -> Result<Option<Vec<Installed>>, E> {
         // Anchor before any callback can change the working directory. Trim
         // trailing slashes and /. without resolving the final symlink.
         let store =
@@ -230,6 +258,7 @@ impl Client {
         let Some(objects) = resolve_caches(roots, caches)? else {
             return Ok(None);
         };
+        validate(&objects)?;
         // Cover stage cleanup, publication and warm verification. Concurrent
         // installers share this lock. Only a GC snapshot needs exclusivity.
         let _activity = private_dir(&store).map_err(|source| Error::Store {

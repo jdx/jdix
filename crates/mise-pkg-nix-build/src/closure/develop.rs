@@ -61,6 +61,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
     }
 
     let mut cache = Cache {
+        imported_outputs: closure.imported_outputs.clone(),
         client,
         store,
         transport: Transport::new(fetch),

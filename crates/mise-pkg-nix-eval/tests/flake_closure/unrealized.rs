@@ -56,3 +56,441 @@ fn ignores_lazy_imports_and_does_not_infer_dependencies_from_text() {
         );
     }
 }
+
+use super::{LargeSource, SYSTEM, archive};
+use mise_pkg_nix_eval::verified::{
+    EvaluationStep, ImportedOutput, Installable, plan_installable_at,
+};
+use std::collections::BTreeMap;
+
+fn step(expression: &str) -> Result<EvaluationStep, Error> {
+    with_imports(expression, &[])
+}
+
+fn with_imports(expression: &str, imports: &[ImportedOutput<'_>]) -> Result<EvaluationStep, Error> {
+    let flake = r#"{
+      nixConfig.extra-substituters = [ "https://ignored.invalid" ];
+      outputs = { self }: let
+        mk = name: derivation {
+          inherit name;
+          system = "x86_64-linux";
+          builder = "/never-run";
+        };
+        generated = derivation {
+          name = "generated";
+          system = "x86_64-linux";
+          builder = mk "dependency";
+          src = ./input;
+          outputs = [ "out" "dev" ];
+        };
+      in {
+        packages.x86_64-linux.default = EXPR;
+      };
+    }"#
+    .replace("EXPR", expression);
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", &flake),
+        ("flake.lock", &lock),
+        ("input", "abc"),
+    ]);
+    let source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    plan_installable_at(
+        &lock,
+        &source,
+        "",
+        &BTreeMap::new(),
+        SYSTEM,
+        Installable::Package(""),
+        mise_pkg_nix_eval::verified::SourceOptions {
+            imports,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn plans_only_the_demanded_producer_and_its_inputs() {
+    let EvaluationStep::Resolved(direct) = step("generated.dev").unwrap() else {
+        panic!("a direct selection needs no intermediate build")
+    };
+    let EvaluationStep::NeedsOutput {
+        producer,
+        reason,
+        ignored_nix_config,
+    } = step(r#"builtins.seq (mk "unrelated").drvPath (import "${generated.dev}/default.nix")"#)
+        .unwrap()
+    else {
+        panic!("the intermediate output must not become the selected package")
+    };
+    assert_eq!(
+        reason.root(),
+        &Error::UnrealizedOutput {
+            drv_path: direct.closure.drv_path.clone(),
+            output: "dev".into(),
+        }
+    );
+    assert_eq!(ignored_nix_config, ["extra-substituters"]);
+    assert_eq!(
+        producer.attribute,
+        format!("{}^dev", direct.closure.drv_path)
+    );
+    assert_eq!(producer.output_name.as_deref(), Some("dev"));
+    assert_eq!(producer.derivations.len(), 2);
+    assert_eq!(producer.generated_sources.len(), 1);
+    assert_eq!(
+        producer,
+        FlakeClosure {
+            attribute: producer.attribute.clone(),
+            ..direct.closure
+        }
+    );
+}
+
+#[test]
+fn planning_respects_laziness_and_does_not_promote_unrelated_errors() {
+    assert!(matches!(
+        step("let unused = import generated; in mk \"ok\""),
+        Ok(EvaluationStep::Resolved(_))
+    ));
+    let err = step("import (builtins.unsafeDiscardStringContext generated.outPath)").unwrap_err();
+    assert!(matches!(err.root(), Error::Unsupported(_)), "{err}");
+}
+
+#[test]
+fn replays_a_directory_import_with_the_producer_output_as_its_logical_root() {
+    let expr = "mk (import generated.dev)";
+    let EvaluationStep::NeedsOutput { producer, .. } = step(expr).unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    let nar = archive(&[
+        ("default.nix", "if builtins.baseNameOf (toString ./.) == \"EXPECTED\" then import ./name.nix else abort \"bad origin\"".replace("EXPECTED",path.rsplit('/').next().unwrap()).as_str()),
+        ("name.nix", "\"generated-package\""),
+        ("data", "generated-package")
+    ]);
+    let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
+    let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+    let inputs = &[bound];
+    let mut expected = step(r#"mk "generated-package""#).unwrap();
+    let EvaluationStep::Resolved(selected) = &mut expected else {
+        panic!()
+    };
+    selected.closure.imported_outputs.insert(path.clone());
+    assert_eq!(with_imports(expr, inputs).unwrap(), expected);
+    assert_eq!(
+        with_imports(r#"mk (builtins.readFile "${generated.dev}/data")"#, inputs).unwrap(),
+        expected
+    );
+    assert_eq!(
+        with_imports(r#"mk (import "${generated.dev}/name.nix")"#, inputs).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn never_exposes_the_archive_to_plain_strings_or_another_output() {
+    let EvaluationStep::NeedsOutput { producer, .. } = step("import generated.dev").unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    let nar = archive(&[("default.nix", "abort \"do not read this\"")]);
+    let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
+    let bind = || ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+    assert!(
+        ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &source)
+            .is_err()
+    );
+    assert!(matches!(
+        with_imports("import generated.dev", &[bind(), bind()]),
+        Err(Error::InvalidPackage(_))
+    ));
+    for expr in ["import generated", "import (mk \"other\")"] {
+        assert!(matches!(
+            with_imports(expr, &[bind()]),
+            Ok(EvaluationStep::NeedsOutput { .. })
+        ));
+    }
+    for expr in [
+        format!("import \"{path}/default.nix\""),
+        format!(r#"builtins.path {{ path = "{path}/default.nix"; }}"#),
+        "import (builtins.unsafeDiscardStringContext generated.dev.outPath)".into(),
+        r#"import "${generated.dev}/../default.nix""#.into(),
+    ] {
+        let err = with_imports(&expr, &[bind()]).unwrap_err();
+        assert!(
+            matches!(err.root(), Error::Unsupported(_) | Error::InvalidSourcePath),
+            "{expr}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_second_demand_uses_a_distinct_graph_and_archive() {
+    let expr = r#"mk (import (mk (import generated.dev)))"#;
+    let EvaluationStep::NeedsOutput {
+        producer: first, ..
+    } = step(expr).unwrap()
+    else {
+        panic!()
+    };
+    let name = archive(&[("default.nix", "\"second\"")]);
+    let value = archive(&[("default.nix", "\"answer\"")]);
+    let source = LargeSource::verify(&name.nar, &name.hash).unwrap();
+    let answer = LargeSource::verify(&value.nar, &value.hash).unwrap();
+    let first_import =
+        ImportedOutput::from_trusted_output(&first, &first.outputs()["dev"], &source).unwrap();
+    let EvaluationStep::NeedsOutput {
+        producer: second, ..
+    } = with_imports(expr, std::slice::from_ref(&first_import)).unwrap()
+    else {
+        panic!()
+    };
+    assert_ne!(first.drv_path, second.drv_path);
+    assert_eq!(second.derivations.len(), 1);
+    let second_import =
+        ImportedOutput::from_trusted_output(&second, &second.outputs()["out"], &answer).unwrap();
+    let mut expected = step(r#"mk "answer""#).unwrap();
+    let EvaluationStep::Resolved(selected) = &mut expected else {
+        panic!()
+    };
+    assert_eq!(
+        second.imported_outputs,
+        [first.outputs()["dev"].clone()].into()
+    );
+    selected.closure.imported_outputs = [
+        first.outputs()["dev"].clone(),
+        second.outputs()["out"].clone(),
+    ]
+    .into();
+    assert_eq!(
+        with_imports(expr, &[second_import, first_import]).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn a_build_cannot_choose_another_realization_of_an_import() {
+    let EvaluationStep::NeedsOutput { producer, .. } = step("import generated.dev").unwrap() else {
+        panic!()
+    };
+    let nar = archive(&[("default.nix", "\"answer\"")]);
+    let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
+    let imports =
+        &[
+            ImportedOutput::from_trusted_output(&producer, &producer.outputs()["dev"], &source)
+                .unwrap(),
+        ];
+    // Even if the output is available, lazy branches never ask to read it.
+    assert_eq!(
+        with_imports("let unused = import generated.dev; in generated", imports).unwrap(),
+        step("generated").unwrap()
+    );
+    let consumer = r#"derivation {
+        name = import generated.dev;
+        src = generated.dev;
+        system = "x86_64-linux";
+        builder = "/never-run";
+    }"#;
+    for expr in [consumer.to_string(), format!("mk (import ({consumer}))")] {
+        let error = with_imports(&expr, imports).unwrap_err();
+        assert!(
+            matches!(
+                error.root(),
+                Error::Unsupported("a generated import is also required by the build graph")
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn copied_import_sources_survive_evaluation_without_granting_plain_text_access() {
+    let expr = r#"derivation {
+        name = "consumer";
+        system = "x86_64-linux";
+        builder = "/never-run";
+        src = import generated.dev;
+    }"#;
+    let EvaluationStep::NeedsOutput { producer, .. } = step(expr).unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    for (module, name) in [
+        ("./.", path.rsplit('/').next().unwrap()),
+        ("./data", "data"),
+        (
+            r#"builtins.path { name = "copied"; path = toString ./data; }"#,
+            "copied",
+        ),
+    ] {
+        let nar = archive(&[("default.nix", module), ("data", "contents")]);
+        let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
+        let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+        let EvaluationStep::Resolved(found) = with_imports(expr, &[bound]).unwrap() else {
+            panic!()
+        };
+        let subpath = if module == "./." { "" } else { "data" };
+        let copied = source
+            .named_path_metered(subpath, name, |_| Ok(()))
+            .unwrap();
+        assert!(found.closure.sources.contains(&copied), "{module}");
+        let expected = if subpath.is_empty() {
+            nar.nar
+        } else {
+            source
+                .copied_nar_metered(subpath, |_| Ok(()))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            found.closure.generated_sources.get(&copied),
+            Some(&expected),
+            "{module}"
+        );
+    }
+}
+
+#[test]
+fn a_named_copy_follows_a_long_import_link_but_a_standalone_link_fails_closed() {
+    use super::nar::{entry, file, link, tokens};
+    let expr = r#"derivation { name = "pkg"; system = "x86_64-linux";
+        builder = "/never"; src = import generated.dev; }"#;
+    let EvaluationStep::NeedsOutput { producer, .. } = step(expr).unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    let directory = "x".repeat(180);
+    let target = format!("{directory}/{directory}/{directory}/file");
+    let evaluate = |module: &str| {
+        let mut nar = vec![];
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        file(&mut nar, "default.nix", module.as_bytes());
+        link(&mut nar, "link", target.as_bytes());
+        for _ in 0..3 {
+            entry(&mut nar, &directory, b"directory");
+        }
+        file(&mut nar, "file", b"contents");
+        tokens(&mut nar, &[b")".as_slice(); 7]);
+        let source = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+        let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+        with_imports(expr, &[bound])
+    };
+    assert!(matches!(
+        evaluate("./link").unwrap_err().root(),
+        Error::Unsupported("imported symlink as a standalone source")
+    ));
+    let EvaluationStep::Resolved(found) = evaluate("builtins.path { path = ./link; }").unwrap()
+    else {
+        panic!()
+    };
+    let archive = archive(&[("link", "contents")]);
+    let source = LargeSource::verify(&archive.nar, &archive.hash).unwrap();
+    let copied = source.copied_path_metered("link", |_| Ok(())).unwrap();
+    let expected = source
+        .copied_nar_metered("link", |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.closure.generated_sources.get(&copied),
+        Some(&expected)
+    );
+}
+
+#[test]
+fn equivalent_project_link_is_available_in_either_evaluation_order() {
+    use super::nar::{file, link, tokens};
+    let linked = |name: &str, contents: &str, target: &str| {
+        let mut nar = vec![];
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        file(&mut nar, name, contents.as_bytes());
+        link(&mut nar, "link", target.as_bytes());
+        tokens(&mut nar, &[b")"]);
+        nar
+    };
+    let nar = linked("default.nix", "./link", "target");
+    let generated = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let evaluate = |first: &str, target: &str| {
+        let flake = r#"{
+          outputs = { self }: let
+            generated = derivation {
+              name = "make"; system = "x86_64-linux"; builder = "/never";
+            };
+            remote = import generated;
+            local = ./link;
+          in {
+            packages.x86_64-linux.default = builtins.seq "${FIRST}" (derivation {
+              name = "use"; system = "x86_64-linux"; builder = "/never";
+              inherit remote local;
+            });
+          };
+        }"#
+        .replace("FIRST", first);
+        let root = linked("flake.nix", &flake, target);
+        let source = LargeSource::verify(&root, &super::nar_hash(&root)).unwrap();
+        let resolve = |imports: &[ImportedOutput<'_>]| {
+            plan_installable_at(
+                &lock,
+                &source,
+                "",
+                &BTreeMap::new(),
+                SYSTEM,
+                Installable::Package(""),
+                mise_pkg_nix_eval::verified::SourceOptions {
+                    imports,
+                    ..Default::default()
+                },
+            )
+        };
+        let EvaluationStep::NeedsOutput { producer, .. } = resolve(&[]).unwrap() else {
+            panic!("expected a generator")
+        };
+        let imported =
+            ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &generated)
+                .unwrap();
+        resolve(&[imported])
+    };
+    let local = evaluate("local", "target").unwrap();
+    assert_eq!(evaluate("remote", "target").unwrap(), local);
+    assert!(matches!(
+        evaluate("remote", "different").unwrap_err().root(),
+        Error::Unsupported("imported symlink as a standalone source")
+    ));
+}
+
+#[test]
+fn unvisited_import_links_are_checked_relative_to_the_copied_root() {
+    use super::nar::{entry, file, link, tokens};
+    let expr = r#"derivation { name = "pkg"; system = "x86_64-linux";
+        builder = "/never"; src = import generated.dev; }"#;
+    let EvaluationStep::NeedsOutput { producer, .. } = step(expr).unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    let evaluate = |module: &str| {
+        let mut nar = vec![];
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        file(&mut nar, "default.nix", module.as_bytes());
+        entry(&mut nar, "sub", b"directory");
+        link(&mut nar, "unvisited", b"../default.nix");
+        tokens(&mut nar, &[b")", b")", b")"]);
+        let source = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+        let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+        with_imports(expr, &[bound])
+    };
+    assert!(matches!(evaluate("./."), Ok(EvaluationStep::Resolved(_))));
+    for module in [
+        "./sub",
+        "builtins.path { path = ./sub; filter = _: _: true; }",
+    ] {
+        let err = evaluate(module).unwrap_err();
+        assert!(
+            matches!(
+                err.root(),
+                Error::Unsupported("generated source with unconfined links")
+            ),
+            "{err}"
+        );
+    }
+}

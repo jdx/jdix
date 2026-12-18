@@ -247,3 +247,27 @@ printf 'example.org/module\n' > "$4/modules.txt"
     );
     assert_eq!(next.prefix.read_dir().unwrap().count(), 0);
 }
+
+#[test]
+fn vendor_toolchain_cannot_replace_an_import_before_fetching_modules() {
+    let (root, mut closure, go, _) = select("package", &approved_sum());
+    // This is only a runtime reference in the signed toolchain, so the
+    // derivation graph alone cannot rule out the overlap.
+    closure.imported_outputs.insert(BUSYBOX.into());
+    let policy = approved();
+    let request =
+        GoVendorPackage::new(&root, (&closure, "out"), vendor(&closure), &go, &policy).unwrap();
+    let dirs = Dirs::new();
+    let mut cache = FakeCache::new();
+    cache.add(BUSYBOX, Node::File(b"runtime".to_vec(), false), &[]);
+    cache.add(&go, Node::Dir(vec![]), &[BUSYBOX]);
+    let result = request.plan_trusted(
+        &cache.client(),
+        (&dirs.store, &dirs.builds),
+        Default::default(),
+        |key| cache.fetch(key),
+        |_| -> io::Result<io::Empty> { panic!("no module requests") },
+    );
+    assert!(matches!(result, Err(BuildError::Unsupported(msg)) if msg.contains(BUSYBOX)));
+    assert!(dirs.store.read_dir().unwrap().next().is_none());
+}

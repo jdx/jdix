@@ -66,7 +66,7 @@ pub enum Entry<'a> {
 
 struct Indexed<'a> {
     entry: Entry<'a>,
-    // For non-root nodes, all bytes needed after the standalone NAR header.
+    // All bytes needed after the standalone NAR header.
     node: &'a [u8],
 }
 
@@ -127,6 +127,10 @@ impl<'a> VerifiedSource<'a> {
         // Archive order is depth first. The sibling foo-x sorts between
         // foo and foo/file, for example. The decoder rejects duplicates.
         index.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        // Decoder child callbacks exclude the root. Its canonical node is
+        // the entire verified payload after the NAR header.
+        let header = 8 + nar::MAGIC.len() + nar::padding(nar::MAGIC.len() as u64).len();
+        index.entries[0].1.node = &nar[header..];
         Ok(Self {
             nar_hash: format!("sha256-{}", BASE64_STANDARD.encode(digest)),
             digest,
@@ -203,6 +207,33 @@ fn validate_path(path: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Check the confinement of every link in a standalone source NAR.
+/// A link that stays inside the original archive can escape a copied
+/// subtree. The caller still needs to authenticate the source identity.
+pub fn check_local_links(nar: &[u8]) -> io::Result<()> {
+    struct LocalLinks;
+
+    impl Sink<&[u8]> for LocalLinks {
+        fn directory(&mut self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn file(&mut self, _: &[u8], _: bool, input: &mut &[u8], len: u64) -> io::Result<()> {
+            let len = usize::try_from(len).map_err(|_| invalid("oversized source file"))?;
+            *input = input
+                .get(len..)
+                .ok_or_else(|| invalid("truncated source file"))?;
+            Ok(())
+        }
+
+        fn symlink(&mut self, _: &[u8], target: Vec<u8>, depth: usize) -> io::Result<()> {
+            nar::check_link(&target, depth)
+        }
+    }
+
+    nar::decode(nar, |_| Ok(LocalLinks)).map(drop)
 }
 
 // The same decoder and budgets validate both passes. When checking a

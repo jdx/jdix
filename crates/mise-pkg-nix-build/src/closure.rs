@@ -340,6 +340,7 @@ impl ClosurePlan {
             }
         }
         let mut cache = Cache {
+            imported_outputs: closure.imported_outputs.clone(),
             client,
             store,
             transport: Transport::new(fetch),
@@ -894,8 +895,26 @@ fn parse_edges(path: &str, json: &Value) -> Result<Edges, BuildError> {
     Ok(edges)
 }
 
+pub(crate) fn check_imports(
+    used: &BTreeSet<String>,
+    selected: &[mise_pkg_store::CachedObject],
+) -> Result<(), BuildError> {
+    // Runtime references can include paths absent from the derivation graph.
+    if let Some(path) = selected
+        .iter()
+        .map(|entry| &entry.object.store_path)
+        .find(|path| used.contains(*path))
+    {
+        return Err(Unsupported(format!(
+            "signed closure also requires generated import {path}"
+        )));
+    }
+    Ok(())
+}
+
 /// Installs objects through one transport, remembering every narinfo.
 struct Cache<'a, F> {
+    imported_outputs: BTreeSet<String>,
     client: &'a Client,
     store: &'a Path,
     transport: Transport<F>,
@@ -1010,9 +1029,12 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
     }
 
     fn install_many(&mut self, paths: &[&str]) -> Result<(), BuildError> {
-        let installed = self
-            .client
-            .install_verbatim_many(paths, self.store, |key| self.transport.get(key))?;
+        let installed = self.client.install_verbatim_many_checked(
+            paths,
+            self.store,
+            |key| self.transport.get(key),
+            |objects| check_imports(&self.imported_outputs, objects),
+        )?;
         for entry in installed {
             let object = LocalObject {
                 store_path: entry.object.store_path.clone(),

@@ -174,3 +174,39 @@ fn rejects_escape_and_reentry_even_when_the_final_target_is_in_the_closure() {
             .is_err()
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sandboxed_app_checks_generated_imports_before_staging_and_on_replay() {
+    let mut fixture = Fixture::new();
+    fixture.add_root(RUNTIME.as_bytes(), true);
+    fixture.add(RUNTIME, "", b"signed runtime", false);
+    let mut resolved = fixture.app();
+    resolved.closure.imported_outputs.insert(RUNTIME.to_owned());
+    let clients = [&fixture.client];
+    let stage = |app: &AppProgram<'_>| {
+        app.stage_recorded(&fixture.store, &clients, |_, key| {
+            assert!(
+                key.ends_with(".narinfo"),
+                "fetched archive before checking imports"
+            );
+            fixture.fetch(key)
+        })
+    };
+    let blocked = AppProgram::new(&resolved).unwrap();
+    assert!(matches!(stage(&blocked), Err(BuildError::Unsupported(msg)) if msg.contains(RUNTIME)));
+    assert!(fixture.store.read_dir().unwrap().next().is_none());
+
+    // A valid receipt for the same executable under a different evaluation
+    // must still satisfy the current app's exclusions.
+    let plain = fixture.app();
+    let allowed = AppProgram::new(&plain).unwrap();
+    let (_, receipt) = allowed
+        .stage_recorded(&fixture.store, &clients, |_, key| fixture.fetch(key))
+        .unwrap()
+        .unwrap();
+    allowed.replay(&receipt, &fixture.store, &clients).unwrap();
+    assert!(
+        matches!(blocked.replay(&receipt, &fixture.store, &clients), Err(BuildError::Unsupported(msg)) if msg.contains(RUNTIME))
+    );
+}

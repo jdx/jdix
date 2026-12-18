@@ -384,6 +384,7 @@ fn closure() -> FlakeClosure {
         derivations,
         sources: [BUILDER, BOOT].map(String::from).into(),
         generated_sources: BTreeMap::new(),
+        imported_outputs: BTreeSet::new(),
     }
 }
 
@@ -452,6 +453,27 @@ impl Drop for Dirs {
 
 fn store_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
     paths.into_iter().collect()
+}
+
+#[test]
+fn a_signed_transitive_reference_cannot_replace_an_evaluated_import() {
+    let mut selected = closure();
+    let imported = "/nix/store/12345678901234567890123456789012-generated";
+    selected.imported_outputs.insert(imported.into());
+    for root in [TOOL, OUT] {
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUILDER, BOOT, STDENV, src(), root]);
+        // Both cached paths refer to BUSYBOX, which in turn introduces
+        // the imported path. Neither reference is a derivation edge.
+        cache.add(BUSYBOX, Node::File(b"shell".to_vec(), true), &[imported]);
+        cache.add(imported, Node::File(b"different".to_vec(), false), &[]);
+        let dirs = Dirs::new();
+        assert!(matches!(dirs.plan_closure(&selected, &cache),
+            Err(BuildError::Unsupported(reason)) if reason.contains(imported)));
+        for path in [root, BUSYBOX, imported] {
+            assert!(!dirs.store.join(base(path)).try_exists().unwrap(), "{path}");
+        }
+    }
 }
 
 #[test]

@@ -64,6 +64,17 @@ impl<'a> Eval<'a> {
             return Ok(None);
         };
         if let Some(reference) = self.known_output(&text, &context)? {
+            let bundle = self
+                .imports
+                .as_ref()
+                .ok_or(Error::InvalidSourcePath)?
+                .bundle;
+            if let Some((tree, rest)) =
+                bundle.imported_output(reference.drv, reference.output, &text)?
+            {
+                self.charge(512 + rest.len())?;
+                return Ok(Some(Rc::new(SourcePath::archive_entry(tree, rest)?)));
+            }
             return Err(Error::UnrealizedOutput {
                 drv_path: reference.drv.into(),
                 output: reference.output.into(),

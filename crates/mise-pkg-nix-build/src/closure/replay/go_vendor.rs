@@ -113,9 +113,10 @@ impl<'a> GoVendorPackage<'a> {
             // Preserve ordinary signed-cache verification, including errors.
             Target::Package(self.name.to_owned())
         } else {
-            let (go, _) = CachedProgram::stage_recorded(
+            let (go, _) = CachedProgram::stage_checked(
                 self.toolchain,
                 Some(Path::new("bin/go")),
+                &self.closure.imported_outputs,
                 store,
                 &[client],
                 |_, key| cache.get(key),

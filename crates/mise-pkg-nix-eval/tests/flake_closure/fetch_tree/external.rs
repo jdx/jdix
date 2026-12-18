@@ -2,7 +2,7 @@ use super::super::{BTreeMap, LargeSource, SYSTEM};
 use super::{Error, FlakeClosure, HASH, REQUEST, REV, SOURCE, archive, grammar, json, lock, node};
 use mise_pkg_nix_eval::locked_inputs::{Forge, Source};
 use mise_pkg_nix_eval::verified::{
-    GitHubTree, Installable, SourceOptions, resolve_installable_at_with_sources,
+    FetchTree, Installable, SourceOptions, resolve_installable_at_with_sources,
 };
 
 fn pin() -> Source {
@@ -18,7 +18,7 @@ fn pin() -> Source {
     }
 }
 
-pub(super) fn evaluate(trees: &[GitHubTree<'_>], value: &str) -> Result<FlakeClosure, Error> {
+pub(super) fn evaluate(trees: &[FetchTree<'_>], value: &str) -> Result<FlakeClosure, Error> {
     let flake = r#"{
         outputs = {self}: {
             packages.x86_64-linux.default = assert self.inputs == {}; let
@@ -57,7 +57,7 @@ fn explicit_pin_matches_the_locked_fixture_without_adding_an_input() {
     let files = grammar();
     let verified = LargeSource::verify(&files.nar, HASH).unwrap();
     let pin = pin();
-    let tree = GitHubTree::from_trusted_pin(&pin, &verified).unwrap();
+    let tree = FetchTree::from_trusted_pin(&pin, &verified).unwrap();
     let request = format!("builtins.fetchTree {{ {REQUEST} }}");
     assert!(evaluate(&[], &request).is_err());
     let actual = evaluate(&[tree], &request).unwrap();
@@ -72,7 +72,7 @@ fn knowing_the_store_path_or_digest_never_selects_a_tree() {
     let files = grammar();
     let verified = LargeSource::verify(&files.nar, HASH).unwrap();
     let pin = pin();
-    let trees = [GitHubTree::from_trusted_pin(&pin, &verified).unwrap()];
+    let trees = [FetchTree::from_trusted_pin(&pin, &verified).unwrap()];
     // Force the attempted lookup, then use a valid request so accepting the
     // first operation would silently produce a successful closure.
     for attempt in [
@@ -144,7 +144,7 @@ fn only_complete_github_pins_can_be_bound_to_an_archive() {
         },
     ] {
         assert!(
-            GitHubTree::from_trusted_pin(&invalid, &verified).is_err(),
+            FetchTree::from_trusted_pin(&invalid, &verified).is_err(),
             "{invalid:?}"
         );
     }
@@ -155,7 +155,7 @@ fn extras_cannot_replace_or_shadow_a_lock_node_or_exceed_the_shared_limit() {
     let files = grammar();
     let archive_data = LargeSource::verify(&files.nar, HASH).unwrap();
     let pin = pin();
-    let extra = || GitHubTree::from_trusted_pin(&pin, &archive_data).unwrap();
+    let extra = || FetchTree::from_trusted_pin(&pin, &archive_data).unwrap();
     let lock = lock(json!({"tree":node(&files)}), json!({"data":"tree"}));
     let flake = r#"{
         inputs.data = { url = "github:example/grammars"; flake = false; };
@@ -165,7 +165,7 @@ fn extras_cannot_replace_or_shadow_a_lock_node_or_exceed_the_shared_limit() {
     }"#;
     let root = archive(&[("flake.nix", flake), ("flake.lock", &lock)]);
     let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
-    let resolve = |inputs: &BTreeMap<String, &LargeSource<'_>>, trees: &[GitHubTree<'_>]| {
+    let resolve = |inputs: &BTreeMap<String, &LargeSource<'_>>, trees: &[FetchTree<'_>]| {
         resolve_installable_at_with_sources(
             &lock,
             &verified,

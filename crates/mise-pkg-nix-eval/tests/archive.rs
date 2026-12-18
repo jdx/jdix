@@ -31,39 +31,9 @@ mod toml;
 // Independent SHA-256 SRI for the synthetic tree below.
 const PIN: &str = "sha256-XEk3l2ApwdtTQ5NVBUvnBTwOjgtKS5efhDm6SJ/JVRs=";
 
-fn tokens(nar: &mut Vec<u8>, parts: &[&[u8]]) {
-    for part in parts {
-        nar.extend((part.len() as u64).to_le_bytes());
-        nar.extend(*part);
-        nar.resize(nar.len().next_multiple_of(8), 0);
-    }
-}
-
-fn entry(nar: &mut Vec<u8>, name: &str, kind: &[u8]) {
-    tokens(
-        nar,
-        &[
-            b"entry",
-            b"(",
-            b"name",
-            name.as_bytes(),
-            b"node",
-            b"(",
-            b"type",
-            kind,
-        ],
-    );
-}
-
-fn file(nar: &mut Vec<u8>, name: &str, data: &[u8]) {
-    entry(nar, name, b"regular");
-    tokens(nar, &[b"contents", data, b")", b")"]);
-}
-
-fn link(nar: &mut Vec<u8>, name: &str, target: &[u8]) {
-    entry(nar, name, b"symlink");
-    tokens(nar, &[b"target", target, b")", b")"]);
-}
+#[path = "support/nar.rs"]
+mod nar;
+use nar::{entry, file, link, tokens};
 
 fn fixture() -> Vec<u8> {
     let mut nar = Vec::new();

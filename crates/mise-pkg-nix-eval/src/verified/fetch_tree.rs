@@ -14,9 +14,6 @@ pub struct FetchTree<'a> {
     pub(super) archive: &'a LargeSource<'a>,
 }
 
-/// Original name for [FetchTree].
-pub type GitHubTree<'a> = FetchTree<'a>;
-
 #[derive(Clone, Copy)]
 pub(crate) enum TreePin<'a> {
     GitHub(&'a Source),
@@ -107,14 +104,22 @@ pub struct SourceOptions<'a> {
     pub git: Option<&'a LocalGitRevision>,
     /// Extra non-flake archives for exact fetchTree requests only.
     pub fetch_trees: &'a [FetchTree<'a>],
+    /// Directory outputs that may be read through exact derivation references.
+    pub imports: &'a [super::ImportedOutput<'a>],
 }
 
 impl SourceOptions<'_> {
     pub(super) fn check(&self, graph: &Graph) -> Result<()> {
-        if self.fetch_trees.is_empty() {
+        if self.fetch_trees.is_empty() && self.imports.is_empty() {
             return Ok(());
         }
-        if self.fetch_trees.len().saturating_add(graph.nodes.len()) > MAX_NODES {
+        if self
+            .fetch_trees
+            .len()
+            .saturating_add(self.imports.len())
+            .saturating_add(graph.nodes.len())
+            > MAX_NODES
+        {
             return Err(Error::Limit);
         }
         let mut keys = BTreeSet::new();

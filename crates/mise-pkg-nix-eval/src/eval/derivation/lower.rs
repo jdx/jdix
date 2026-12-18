@@ -24,7 +24,9 @@ pub(in crate::eval) struct Identities {
     pub(in crate::eval) records: Option<BTreeMap<String, Recorded>>,
     pub(in crate::eval) generated_sources: BTreeMap<String, Vec<u8>>,
     #[cfg(feature = "verified-sources")]
-    pub(in crate::eval) copied_subpaths: BTreeMap<String, Rc<crate::bundle::SourcePath>>,
+    pub(in crate::eval) persistent_copies: BTreeSet<String>,
+    #[cfg(feature = "verified-sources")]
+    pub(in crate::eval) copied_subpaths: BTreeMap<String, (crate::bundle::TreeId, String)>,
 }
 
 impl Identities {

@@ -17,6 +17,8 @@ mod copies;
 mod fetch_tree;
 #[path = "flake_closure/metadata.rs"]
 mod metadata;
+#[path = "support/nar.rs"]
+mod nar;
 #[path = "flake_closure/tails.rs"]
 mod tails;
 #[path = "flake_closure/unrealized.rs"]
