@@ -417,7 +417,34 @@ Check `recorded.plan().fetches()` before execution. If a fixed output needs a na
 
 Keep the receipt in a private directory outside the project, store and build trees. Publication creates a new file atomically, refuses replacement and caps the complete receipt at 16 MiB. A local digest beside the receipt provides no independent authentication. Ignore unpinned files left by an interrupted publication. Hold the original store and build directories exclusively and keep the inputs and outputs immutable and protected from collection. Publication does not make these trees durable.
 
-Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, download, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success. All local build receipts use version 5 and include the output name and target kind and a `fetched` list, empty for builds without downloads. `open` rejects every other version.
+Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, download, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success.
+
+All local build receipts use **version 6** and include the output name, target kind and a `fetched` list, empty for builds without downloads. `LocalBuildReceipt::open` rejects every other version, including version 5. Regenerate version 5 development receipts and their independent pins while the original build inputs are still available. Before switching an offline consumer, verify that it can replay the new receipt. Keep the matching reader and receipt together if you need to roll back.
+
+### Record a package with a pinned Go vendor input on Linux
+
+For a direct `goModules` input from the same root-module snapshot, independently approve the exact vendor derivation, signed Go store path and every public module/version pair. The package and vendor recipes must use ordinary environment attributes. A project’s `go.sum` supplies checksums and cannot grant permission to share module names.
+
+```rust,ignore
+let policy = PublicGoProxy::new(approved_versions)?;
+let package = GoVendorPackage::new(
+    &root, (&closure, "out"), vendor_drv, go_store_path, &policy,
+)?;
+// Authorize offline Go execution before this step.
+let recorded = package.plan_trusted(
+    &client, (&store, &builds), Default::default(), cache_get, approved_module_get,
+)?;
+// Review all package builders and inputs before executing.
+let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
+let pin = receipt.publish(&receipt_path)?;
+// Persist the pin independently, bound to the selection and approvals.
+
+// In a fresh process reconstruct package with the current approvals first.
+let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
+let replayed = package.replay(&saved, &client, (&store, &builds), (&next_stage, &next_prefix))?;
+```
+
+Only definite package and vendor cache misses enable vendoring. Restrict the separate module transport to the approved HTTPS `.mod` and `.zip` URLs on `proxy.golang.org`, enforce byte and time limits, and refuse redirects. A refused request or invalid response aborts preparation. The signed Go program uses a verified file proxy inside Bubblewrap. Keep the verified vendor tree with the other private inputs. Offline replay rechecks its recursive pin without calling Go or a network transport.
 
 ### Replay a generated directory on Linux
 
