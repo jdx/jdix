@@ -66,6 +66,8 @@ pub use closure::SubstitutionReceipt;
 pub use closure::{LocalBuildReceipt, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use sources::ShallowGitSources;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{

@@ -18,6 +18,8 @@ mod multi;
 mod program;
 #[path = "closure/replay.rs"]
 mod replay;
+#[path = "closure/shallow.rs"]
+mod shallow;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};

@@ -2,6 +2,11 @@ mod fetch;
 mod inputs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod plan;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod shallow;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use shallow::ShallowGitSources;
 
 pub use fetch::{FetchedSources, GitSourceInfo, Request, SourceCache};
 
