@@ -96,7 +96,10 @@ impl<'a> LargeSource<'a> {
         // The root sorts first and stripping a common prefix preserves
         // the order of all remaining entries.
         let mut entries = Vec::new();
-        let mut insert = |suffix: &[u8], indexed: &Indexed<'a>| -> io::Result<()> {
+        let mut insert = |suffix: &[u8],
+                          indexed: &Indexed<'a>,
+                          charge: &mut dyn FnMut(usize) -> io::Result<()>|
+         -> io::Result<()> {
             let link_bytes = match &indexed.entry {
                 Entry::Symlink { target } => target.len(),
                 _ => 0,
@@ -128,7 +131,7 @@ impl<'a> LargeSource<'a> {
             ));
             Ok(())
         };
-        insert(b"", self.indexed(resolved)?)?;
+        insert(b"", self.indexed(resolved)?, &mut charge)?;
         let prefix = match resolved {
             "" => Vec::new(),
             dir => format!("{dir}/").into_bytes(),
@@ -138,8 +141,14 @@ impl<'a> LargeSource<'a> {
                 break;
             };
             // The archive root sorts first and was inserted above.
-            if !suffix.is_empty() && include(suffix) {
-                insert(suffix, indexed)?;
+            if suffix.is_empty() {
+                continue;
+            }
+            if include(suffix) {
+                insert(suffix, indexed, &mut charge)?;
+            } else {
+                // A filtered view still scans what the filter removed.
+                charge(32 + suffix.len())?;
             }
         }
         Ok(Self(VerifiedSource {

@@ -102,22 +102,22 @@ impl<'a> Eval<'a> {
             .bundle;
         let target = match &deps.archive_copy {
             None => return Ok(None),
-            Some(ArchiveCopy::Root(origin)) => bundle.copy_tree(*origin, root),
+            Some(ArchiveCopy::Root(origin)) => bundle.copy_tree(*origin, root, false),
             Some(ArchiveCopy::Subpath(path)) => {
                 self.charge(512 + path.target_len())?;
                 let (origin, relative) = path.target();
-                if let Some(tree) = bundle.copy_tree(origin, root) {
+                if let Some(tree) = bundle.copy_tree(origin, root, false) {
                     Some(tree)
                 } else {
                     bundle.register_directory_copy(origin, &relative, root, |bytes| {
                         self.charge(bytes + 32)
                             .map_err(|_| ErrorKind::QuotaExceeded.into())
                     })?;
-                    bundle.copy_tree(origin, root)
+                    bundle.copy_tree(origin, root, false)
                 }
             }
             Some(ArchiveCopy::Filtered(copy)) => {
-                if let Some(tree) = bundle.copy_tree(copy.tree, root) {
+                if let Some(tree) = bundle.copy_tree(copy.tree, root, true) {
                     Some(tree)
                 } else {
                     self.charge(512 + copy.path.len())?;
@@ -125,7 +125,7 @@ impl<'a> Eval<'a> {
                         self.charge(bytes + 32)
                             .map_err(|_| ErrorKind::QuotaExceeded.into())
                     })?;
-                    bundle.copy_tree(copy.tree, root)
+                    bundle.copy_tree(copy.tree, root, true)
                 }
             }
         };

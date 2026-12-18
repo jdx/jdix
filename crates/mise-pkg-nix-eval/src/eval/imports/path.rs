@@ -166,13 +166,13 @@ impl<'a> Eval<'a> {
             if directory {
                 // Reading the copy needs its identity, not its bytes.
                 self.charge(nar.len())?;
-                filtered = Some(FilteredCopy {
+                filtered = Some(Rc::new(FilteredCopy {
                     tree,
                     path: resolved,
                     digest: Sha256::digest(&nar).into(),
                     nar_size: nar.len(),
                     kept,
-                });
+                }));
             }
             if self.identities.records.is_some() {
                 self.identities
@@ -184,7 +184,43 @@ impl<'a> Eval<'a> {
             let copied = source
                 .named_path_metered(&path, name, charge)
                 .map_err(source_error)?;
-            if self.identities.records.is_some()
+            let view = self
+                .imports
+                .as_ref()
+                .and_then(|i| i.bundle.filtered_copy(tree));
+            if let Some(view) = view {
+                // A plain copy of a filtered copy has the same contents.
+                // Only its root and its regular files can be copied; its
+                // subdirectories keep no archive bytes.
+                let (resolved, _) = source
+                    .resolve_metered(&path, true, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })
+                    .map_err(source_error)?;
+                if resolved.is_empty() {
+                    // The view's root has no node bytes. Export the
+                    // filtered copy's archive under the new name too.
+                    if self.identities.records.is_some()
+                        && let Some(nar) = self.identities.generated_sources.get(root)
+                    {
+                        let nar = nar.clone();
+                        self.charge(nar.len())?;
+                        self.identities
+                            .generated_sources
+                            .entry(copied.clone())
+                            .or_insert(nar);
+                    }
+                    filtered = Some(view);
+                } else if self.identities.records.is_some() {
+                    // A regular file keeps its own node in the view.
+                    self.charge(128 + resolved.len())?;
+                    self.identities
+                        .copied_subpaths
+                        .entry(copied.clone())
+                        .or_insert((tree, resolved));
+                }
+            } else if self.identities.records.is_some()
                 && self
                     .imports
                     .as_ref()
@@ -209,7 +245,7 @@ impl<'a> Eval<'a> {
         let mut output = StringBuffer::default();
         let deps = output.context.dependencies(copied.as_str().into());
         deps.path = true;
-        deps.archive_copy = filtered.map(|copy| ArchiveCopy::Filtered(Rc::new(copy)));
+        deps.archive_copy = filtered.map(ArchiveCopy::Filtered);
         output.text = copied;
         Ok(output.finish())
     }
