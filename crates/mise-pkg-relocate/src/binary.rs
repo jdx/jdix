@@ -14,6 +14,9 @@ use std::path::Path;
 
 /// Returns true when the changed file must be signed before publication.
 pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
+    if paths.renames_store() {
+        return rename_store(bytes, paths, report);
+    }
     if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
         if archive::rewrite(bytes, paths)? {
             report.archives_changed += 1;
@@ -56,6 +59,27 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
         return Err(unsupported(
             "store reference in an unsupported binary format",
         ));
+    }
+    Ok(false)
+}
+
+/// A store directory as long as `/nix/store` changes only those bytes, so
+/// every offset, length and string width stays valid in any format, as
+/// with Nix's own hash rewriting. Only Mach-O signatures cover the bytes.
+fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
+    if !paths.rewrite(bytes)? {
+        return Ok(false);
+    }
+    if bytes.starts_with(b"\x7fELF") {
+        report.elf_files_changed += 1;
+    } else if matches!(
+        magic(bytes),
+        Some(macho::MH_CIGAM_64 | macho::FAT_MAGIC | macho::FAT_MAGIC_64)
+    ) {
+        check_macho(bytes)?;
+        return Ok(true);
+    } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+        report.text_files_changed += 1;
     }
     Ok(false)
 }

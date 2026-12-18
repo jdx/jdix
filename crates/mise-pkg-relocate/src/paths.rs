@@ -179,6 +179,12 @@ impl Paths {
         })
     }
 
+    /// Whether this only renames the store directory ([Self::store]), which
+    /// keeps every byte offset and length.
+    pub fn renames_store(&self) -> bool {
+        self.store.is_some()
+    }
+
     /// The local path of a complete, validated `/nix/store/<hash>-<name>`.
     fn target(&self, source: &str) -> Option<Cow<'_, Path>> {
         if let Some(path) = self.by_source.get(source) {

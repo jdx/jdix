@@ -317,3 +317,29 @@ fn store_relocation_moves_mentions_outside_the_closure() {
     let error = relocate_store(&trees, store.path()).unwrap_err();
     assert!(error.to_string().contains("not-an-object"), "{error}");
 }
+
+/// Renaming the store directory keeps every offset and length, so files
+/// that relocation into a prefix cannot rewrite, such as Python 2 bytecode
+/// or other binary data, move unchanged apart from those bytes.
+#[test]
+fn store_relocation_renames_references_in_any_format() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let tool = &trees[0].1;
+    // A Python 2.7 header, then marshalled data naming an input.
+    let mut pyc = b"\x03\xf3\r\n\0\0\0\0c\0\0\0\0s".to_vec();
+    pyc.extend_from_slice(format!("{LIB}/lib\0\0").as_bytes());
+    fs::write(tool.join("module.pyc"), &pyc).unwrap();
+    // Prefix relocation still refuses it.
+    let prefix = super::private_prefix(20);
+    let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+
+    let store = store_dir();
+    let dir = store.path();
+    relocate_store(&trees, dir).unwrap();
+    let relocated = fs::read(dir.join(&TOOL["/nix/store/".len()..]).join("module.pyc")).unwrap();
+    let expected = String::from_utf8_lossy(&pyc).replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(relocated.len(), pyc.len());
+    assert_eq!(String::from_utf8_lossy(&relocated), expected);
+}
