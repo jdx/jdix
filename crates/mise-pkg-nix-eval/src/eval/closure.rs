@@ -53,10 +53,11 @@ pub(crate) struct Evaluated {
     pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
-pub(crate) struct Inputs<'s> {
+pub(crate) struct Inputs<'s, 'a> {
     pub nodes: &'s BTreeMap<String, LockedNode<'s>>,
     pub root: &'s str,
     pub extras: &'s [crate::verified::FetchTree<'s>],
+    pub fetcher: Option<&'a dyn crate::verified::LockedFetcher>,
 }
 
 pub(crate) enum Selection {
@@ -67,7 +68,7 @@ pub(crate) enum Selection {
 pub(crate) fn evaluate<'a>(
     bundle: &'a Bundle<'a>,
     expr: &crate::parse::Expr,
-    inputs: Inputs<'_>,
+    inputs: Inputs<'_, 'a>,
     system: &str,
     installable: Installable<'_>,
     limits: &crate::archive::Limits,
@@ -76,6 +77,7 @@ pub(crate) fn evaluate<'a>(
     let (mut eval, _) =
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
+    eval.fetched = super::fetch_tree::Fetched::new(inputs.fetcher);
     // Extras follow the graph archives in the bundle. Register only their
     // sourceInfo, without adding names, inputs or callable flakes.
     for (offset, extra) in inputs.extras.iter().enumerate() {
@@ -173,7 +175,7 @@ impl<'a> Eval<'a> {
         }
     }
 
-    fn source_overlay(
+    pub(super) fn source_overlay(
         &mut self,
         tree: TreeId,
         dir: &str,

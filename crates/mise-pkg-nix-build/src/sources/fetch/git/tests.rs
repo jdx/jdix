@@ -885,3 +885,23 @@ fn opens_one_cache_reader_at_a_time() {
     assert_eq!(fetched.downloads(), 0);
     assert_eq!((cache.peak.get(), cache.open.get()), (1, 0));
 }
+
+#[test]
+fn snapshots_an_unpinned_commit_for_a_locked_fetch() {
+    let fixture = fixture();
+    let (rev, time) = (hex::encode(fixture.rev), fixture.time);
+    let server = Server::new(fixture.repo);
+    let mut send = |request: &Request<'_>| server.respond(request);
+    let limits = mise_pkg_store::source::TarballLimits::default();
+    let (archive, hash, modified) =
+        super::snapshot(&mut send, URL, &rev, None, limits, "fetchTree").unwrap();
+    assert_eq!(archive.nar(), expected_nar());
+    assert_eq!(hash, sri(&expected_nar()));
+    assert_eq!(modified, time);
+    let (pinned, same, _) =
+        super::snapshot(&mut send, URL, &rev, Some(&hash), limits, "fetchTree").unwrap();
+    assert_eq!((pinned, same), (archive, hash));
+    let wrong = sri(b"other");
+    assert!(super::snapshot(&mut send, URL, &rev, Some(&wrong), limits, "fetchTree").is_err());
+    assert!(super::snapshot(&mut send, URL, "abc", None, limits, "fetchTree").is_err());
+}

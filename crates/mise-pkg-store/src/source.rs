@@ -20,7 +20,9 @@ mod tarball;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::SourceSnapshot;
 pub use large::{LargeSource, PinnedArchive, ReadNarError, SourceIndex};
-pub use tarball::{TarballLimits, TarballNar, nar_from_files, nar_from_tarball};
+pub use tarball::{
+    TarballLimits, TarballNar, nar_from_files, nar_from_tarball, nar_from_unpinned_tarball,
+};
 
 use crate::nar::{self, Root, Sink, invalid};
 use base64::prelude::*;

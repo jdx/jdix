@@ -131,7 +131,7 @@ impl<'a> Bundle<'a> {
 }
 
 impl<'a> Archives<'a> {
-    fn mount(
+    pub(super) fn mount(
         &self,
         source: usize,
         storage: Storage<'a>,
