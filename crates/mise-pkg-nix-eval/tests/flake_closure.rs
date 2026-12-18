@@ -755,3 +755,65 @@ fn nested_parent_follows_is_lazy_as_in_nix_2_36() {
     let error = run(&parent.replace("\"via-parent\"", "child.result")).unwrap_err();
     assert_eq!(error.root(), &Error::Recursion);
 }
+
+#[test]
+fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
+    let root = r#"{
+      inputs.nixpkgs.url = "github:example/pkgs";
+      inputs.crane.url = "github:example/crane";
+      inputs.crane.inputs.nixpkgs.follows = "nixpkgs";
+      outputs = { self, nixpkgs, crane }: {
+        packages.x86_64-linux.default = derivation {
+          name = crane.label + nixpkgs.label;
+          builder = "/never";
+          system = "x86_64-linux";
+        };
+      };
+    }"#;
+    let child = r#"{ outputs = { self, ... }@inputs: {
+        label = if inputs ? nixpkgs then "injected-" else "plain-";
+    }; }"#;
+    let run = |source: &str, child: &str| {
+        let pkgs = archive(&[(
+            "flake.nix",
+            r#"{ outputs = { self }: { label = "pkgs"; }; }"#,
+        )]);
+        let crane = archive(&[("flake.nix", child)]);
+        let lock = lock(
+            json!({
+                "mid":github("pkgs",&pkgs.hash),
+                "child":github("crane",&crane.hash),
+            }),
+            json!({"nixpkgs":"mid","crane":"child"}),
+        );
+        closure(
+            source,
+            &lock,
+            &[("mid", &pkgs), ("child", &crane)],
+            "default",
+        )
+    };
+    let result = run(root, child).unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/kc033fzi8ycm36rx67rb05bmqhrwvh32-plain-pkgs.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/1shk7s64x1f8bn0hdihss3cmvj1i6j1l-plain-pkgs"
+    );
+
+    for bad in [
+        root.replace("nixpkgs.follows", "unknown.follows"),
+        root.replace("follows = \"nixpkgs\"", "follows = \"crane\""),
+        root.replace("follows = \"nixpkgs\"", "follows = throw \"ignored\""),
+        root.replace("nixpkgs.follows", "nixpkgs.url"),
+    ] {
+        assert!(run(&bad, child).is_err(), "{bad}");
+    }
+    let missing = child.replace(
+        "outputs =",
+        r#"inputs.nixpkgs.url = "github:example/pkgs"; outputs ="#,
+    );
+    assert!(run(root, &missing).is_err());
+}

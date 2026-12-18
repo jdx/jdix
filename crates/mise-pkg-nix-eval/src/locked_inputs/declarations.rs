@@ -39,6 +39,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// No branch or tag is resolved or checked for current membership.
 /// A direct flake may override an immediate dependency with
 /// `inputs.NAME.inputs.DEP.follows` matching the child's raw lock edge.
+/// If the child has no such lock edge, a literal `DEP.follows = "DEP"`
+/// naming another direct input of the parent is inert. It adds no child
+/// input. [super::reconcile_all] still checks every child declaration.
 /// [super::reconcile_all] also checks the replaced literal forge URL in the
 /// child, including an optional revision, supported GitHub ref or subdirectory.
 /// A checked parent override may supply a required child output parameter
@@ -136,15 +139,23 @@ pub(super) fn check_inputs(
                     if !flake || overrides.is_empty() {
                         return Err(mismatch());
                     }
+                    let mut replaced = BTreeSet::new();
                     for (dep, binding) in overrides {
-                        let Some(Input::Follows(path)) = raw.nodes[id].inputs.get(dep) else {
-                            return Err(mismatch());
-                        };
-                        if !follows(nested_fields(value(binding)?)?, prefix, path)? {
-                            return Err(mismatch());
+                        let fields = nested_fields(value(binding)?)?;
+                        match raw.nodes[id].inputs.get(dep) {
+                            Some(Input::Follows(path)) if follows(fields, prefix, path)? => {
+                                replaced.insert(dep.clone());
+                            }
+                            // Nix warns about stale overrides. Ignore only a
+                            // same-name sibling pin, never invent an edge or
+                            // grant an override when checking the child.
+                            None if dep != name
+                                && matches!(edges.get(dep), Some(Input::Direct(_)))
+                                && follows(fields, &[], std::slice::from_ref(dep))? => {}
+                            _ => return Err(mismatch()),
                         }
                     }
-                    children.insert(id.clone(), overrides.keys().cloned().collect());
+                    children.insert(id.clone(), replaced);
                 }
                 direct::direct_matches(declaration, &urls[id.as_str()], &raw.nodes[id])?
             }
