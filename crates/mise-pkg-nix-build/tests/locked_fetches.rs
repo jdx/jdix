@@ -278,6 +278,15 @@ fn wrong_content_policy_and_transport_failures_fail_closed() {
     let failing = LockedFetches::new(&empty, LockedFetchPolicy::default(), offline);
     let err = resolve(&root, &failing).unwrap_err();
     assert!(err.contains("offline"), "{err}");
+    // A failed attempt spends the allowance, so reuse cannot retry forever.
+    let once = LockedFetchPolicy {
+        fetches: 1,
+        ..LockedFetchPolicy::default()
+    };
+    let failing = LockedFetches::new(&empty, once, offline);
+    assert!(resolve(&root, &failing).unwrap_err().contains("offline"));
+    let err = resolve(&root, &failing).unwrap_err();
+    assert!(err.contains("too many locked fetches"), "{err}");
 }
 
 #[test]

@@ -25,7 +25,7 @@ pub struct LockedFetchPolicy {
     /// When false, such requests fail. A shallow Git commit needs no hash
     /// either way: its commit ID authenticates the tree.
     pub github_revisions: bool,
-    /// At most this many distinct fetches, up to 512.
+    /// At most this many fetch attempts, failed ones included, up to 512.
     pub fetches: usize,
     /// Uncompressed NAR bytes across all fetches. Each archive is further
     /// limited to 256 MiB and 100,000 entries.
@@ -66,7 +66,8 @@ struct Budget {
 /// [crate::LocalFlake::resolve_installable_with_fetches].
 ///
 /// Each request is fetched at most once and kept for later evaluations and
-/// for [Self::plan_sources]. A tarball must match the request's `narHash`
+/// for [Self::plan_sources]. A failed attempt is not kept but spends one of
+/// the policy's fetches. A tarball must match the request's `narHash`
 /// before it is cached or returned, and the evaluator checks it again. Any
 /// transport, unpacking, hash or cache error fails the evaluation.
 ///
@@ -189,6 +190,9 @@ where
         if budget.fetches == 0 || index >= self.slots.len() {
             return Err(BuildError::Unsupported("too many locked fetches".into()));
         }
+        // An attempt spends the allowance even if it fails, so a reused
+        // instance cannot retry a failing source without bound.
+        budget.fetches -= 1;
         let limits = TarballLimits {
             nar_bytes: budget.nar_bytes.min(LargeSource::MAX_NAR),
             entries: budget.entries,
@@ -220,7 +224,6 @@ where
             }
         };
         let exceeded = || BuildError::Unsupported("locked fetches exceed their budget".into());
-        budget.fetches -= 1;
         budget.nar_bytes = (budget.nar_bytes)
             .checked_sub(fetched.archive.nar().len())
             .ok_or_else(exceeded)?;
