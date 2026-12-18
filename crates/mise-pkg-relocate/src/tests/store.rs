@@ -804,6 +804,29 @@ fn prefixed_zip() -> Vec<u8> {
     zip
 }
 
+/// A ZIP64 behind a script stub: the ZIP64 end record and its locator sit
+/// between the central directory and the end record, whose sizes are all
+/// ones.
+fn prefixed_zip64() -> Vec<u8> {
+    let mut zip = b"#!/bin/sh\nexit 0\n".to_vec();
+    zip.extend(b"PK\x03\x04");
+    zip.extend([0; 26]);
+    zip.extend(b"PK\x01\x02");
+    zip.extend([0; 42]);
+    let record = zip.len();
+    zip.extend(b"PK\x06\x06");
+    zip.extend(44u64.to_le_bytes());
+    zip.extend([0; 44]);
+    zip.extend(b"PK\x06\x07");
+    zip.extend([0; 4]);
+    zip.extend((record as u64).to_le_bytes());
+    zip.extend(1u32.to_le_bytes());
+    zip.extend(b"PK\x05\x06");
+    zip.extend([0xff; 16]);
+    zip.extend([0; 2]);
+    zip
+}
+
 /// ZIP and tar archives check their bytes, which a rename would leave
 /// stale, so a store mention in one fails at the copy. Without one, they
 /// copy unchanged.
@@ -814,6 +837,7 @@ fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
     let archives = [
         ("ZIP", zip),
         ("ZIP", prefixed_zip()),
+        ("ZIP", prefixed_zip64()),
         ("tar", tar_header(true)),
         ("tar", tar_header(false)),
     ];
