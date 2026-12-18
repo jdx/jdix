@@ -103,17 +103,12 @@ impl LocalFlake {
     /// values fail. This reads only the captured NAR, never evaluates outputs
     /// and does not authorize a checkout, network request or build.
     pub fn requests_submodules(&self) -> Result<bool, BuildError> {
-        let path = if self.flake_dir.is_empty() {
-            "flake.nix".to_owned()
-        } else {
-            format!("{}/flake.nix", self.flake_dir)
-        };
-        let source = self.source()?;
-        let bytes = source.file(&path)?;
-        let manifest = std::str::from_utf8(bytes)
-            .map_err(|_| BuildError::Invalid("local flake.nix is not UTF-8".into()))?;
-        mise_pkg_nix_eval::locked_inputs::requests_submodules(manifest)
-            .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
+        mise_pkg_nix_eval::verified::requests_submodules(
+            &self.source()?,
+            &self.flake_dir,
+            self.profile,
+        )
+        .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
     }
 
     /// Choose resource limits for every evaluation of this snapshot, including

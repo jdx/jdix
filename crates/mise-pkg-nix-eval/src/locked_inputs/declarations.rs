@@ -108,13 +108,9 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     Ok(graph)
 }
 
-/// Read the literal `inputs.self.submodules` flag from a root manifest.
-/// Missing means false. This is a bounded syntax query only. It does not
-/// evaluate outputs, resolve the lock or authorize collecting any files.
-pub fn requests_submodules(source: &str) -> Result<bool, Error> {
-    let state = ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
-    let expr = parse::parse_file(source, Some(Origin::root()), &state).map_err(Error::Flake)?;
-    let Some(binding) = literal_fields(&expr)?.get("inputs") else {
+#[cfg(feature = "verified-sources")]
+pub(crate) fn requests_submodules(expr: &Expr) -> Result<bool, Error> {
+    let Some(binding) = literal_fields(expr)?.get("inputs") else {
         return Ok(false);
     };
     Ok(submodule_flag(nested_fields(value(binding)?)?)?.unwrap_or(false))

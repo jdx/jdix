@@ -113,6 +113,36 @@ impl LocalGitRevision {
     }
 }
 
+/// Inspect the literal `inputs.self.submodules` flag in a selected root
+/// manifest under the same parser limits as closure evaluation. Absence
+/// means false. This does not evaluate outputs, inspect the lock or grant
+/// permission to collect any files.
+pub fn requests_submodules(
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    profile: ClosureProfile,
+) -> Result<bool> {
+    let (resolved, entry) = root
+        .resolve(root_dir)
+        .map_err(|_| Error::InvalidSourcePath)?;
+    if resolved != root_dir || !matches!(entry, Entry::Directory) {
+        return Err(Error::InvalidSourcePath);
+    }
+    let path = if root_dir.is_empty() {
+        "flake.nix".to_owned()
+    } else {
+        format!("{root_dir}/flake.nix")
+    };
+    // Require the manifest itself, never a flake.nix/default.nix fallback.
+    root.file(&path).map_err(|_| Error::InvalidSourcePath)?;
+    let limits = profile.limits();
+    on_worker(&limits, || {
+        let (bundle, _) = Bundle::from_archives("null", &[root], &limits)?;
+        let (_, expr) = bundle.load(TreeId::archive(0), &path)?;
+        locked_inputs::requests_submodules(expr).map_err(|err| Error::Inputs(Box::new(err)))
+    })
+}
+
 /// Check all declarations and archive bindings without evaluating outputs.
 /// The caller must independently authenticate the exact lock text and root map.
 pub fn check_declarations(

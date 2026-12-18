@@ -283,3 +283,16 @@ fn ancestor_declarations_check_the_same_snapshot_mode() {
         .unwrap();
     assert!(selected(&expanded).is_ok());
 }
+
+#[test]
+fn submodule_query_uses_the_closure_manifest_limits() {
+    // More than 1 MiB and 131,072 tokens, both within the default
+    // verified module profile. The outputs body is never forced.
+    let mut flake = format!("#{}\n", "x".repeat(1 << 20));
+    flake.push_str("{ inputs.self.submodules = true; outputs = _: [ ");
+    flake.push_str(&"null ".repeat(131_073));
+    flake.push_str("]; }");
+    assert!(project(LOCK, &flake).requests_submodules().unwrap());
+    let oversized = format!("#{}\n{GIT}", "x".repeat(3 << 20));
+    assert!(project(LOCK, &oversized).requests_submodules().is_err());
+}
