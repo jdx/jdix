@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -226,13 +227,31 @@ def lock_nar_hashes(project):
     })
 
 
+IFD_CACHE_LOCK = threading.Lock()
+
+
+def publish(path, text):
+    """Write a file other projects' Nix may be reading, atomically."""
+    tmp = path.with_name(f".{path.name}.{threading.get_ident()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def ifd_cache(data):
     """A file:// binary cache of the signed cache.nixos.org objects in the
     mirror: every narinfo by its hash part, every NAR by its URL. Keys the
-    mirror lacks or recorded as 404 are absent here too."""
+    mirror lacks or recorded as 404 are absent here too. Workers refresh it
+    one at a time, and each file appears whole, after its NAR."""
+    with IFD_CACHE_LOCK:
+        refresh_ifd_cache(data)
+
+
+def refresh_ifd_cache(data):
     cache, mirror = data / "ifd-cache", data / "mirror" / "cache"
     (cache / "nar").mkdir(parents=True, exist_ok=True)
-    (cache / "nix-cache-info").write_text("StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 30\n")
+    info = cache / "nix-cache-info"
+    if not info.exists():
+        publish(info, "StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 30\n")
     if not mirror.is_dir():
         return
     for entry in mirror.iterdir():
@@ -251,10 +270,13 @@ def ifd_cache(data):
             continue
         target = cache / url
         if not target.exists():
-            os.link(nar, target)
+            try:
+                os.link(nar, target)
+            except FileExistsError:
+                pass
         info = cache / (fields["StorePath"][len("/nix/store/"):][:32] + ".narinfo")
         if not info.exists():
-            info.write_text(text)
+            publish(info, text)
 
 
 def seed(nix, data, pid, work, extra=()):
