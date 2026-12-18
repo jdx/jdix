@@ -211,6 +211,18 @@ fn mount_verified_objects(
 }
 
 #[cfg(target_os = "linux")]
+fn vendor_tmpfs_size(limit: u64) -> Result<u64, BuildError> {
+    // Linux rounds size up to a page, and a zero size removes the limit.
+    let page = rustix::param::page_size() as u64;
+    if limit < page {
+        return Err(BuildError::Invalid(format!(
+            "Go vendor tmpfs requires at least one page ({page} bytes)"
+        )));
+    }
+    Ok(limit - limit % page)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn go_vendor_command(
     executable: &Path,
     objects: &[mise_pkg_store::Installed],
@@ -222,6 +234,7 @@ pub(crate) fn go_vendor_command(
     use command_fds::{CommandFdExt, FdMapping};
 
     let (source, proxy) = inputs;
+    let capacity = vendor_tmpfs_size(limits.work_bytes)?;
     let status = tempfile::NamedTempFile::new_in(work)?;
     let marker = Path::new("/output").join(status.path().file_name().unwrap());
     let (reader, release) = io::pipe()?;
@@ -280,7 +293,7 @@ pub(crate) fn go_vendor_command(
         .arg(proxy)
         .arg("/proxy")
         .arg("--size")
-        .arg(limits.work_bytes.to_string())
+        .arg(capacity.to_string())
         .args(["--tmpfs", "/output", "--dir"])
         .arg(&marker)
         .args(["--info-fd", "3", "--block-fd", "4"])
@@ -305,7 +318,7 @@ pub(crate) fn go_vendor_command(
         GoVendorMount {
             status,
             release,
-            limit: limits.work_bytes,
+            limit: capacity,
         },
     ))
 }
@@ -477,6 +490,15 @@ impl StorePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vendor_output_fits_the_requested_byte_limit() {
+        let page = rustix::param::page_size() as u64;
+        assert!(vendor_tmpfs_size(page - 1).is_err());
+        assert_eq!(vendor_tmpfs_size(page).unwrap(), page);
+        assert_eq!(vendor_tmpfs_size(2 * page - 1).unwrap(), page);
+    }
 
     #[test]
     fn environment_is_forwarded_only_to_the_inner_process() {

@@ -171,7 +171,7 @@ printf 'example.org/module\n' > "$4/modules.txt"
     let proxy = proxy();
     let work = tempfile::tempdir().unwrap();
     let limits = GoVendorLimits {
-        work_bytes: 1 << 20,
+        work_bytes: (1 << 20) + 1,
         ..GoVendorLimits::default()
     };
     let rejected = root.vendor_go_modules_trusted(

@@ -26,7 +26,8 @@ pub struct GoVendorLimits {
     pub address_space_bytes: u64,
     /// Maximum size of one file written by the tool.
     pub file_bytes: u64,
-    /// Maximum total capacity of the dedicated work tmpfs.
+    /// Maximum total capacity of the dedicated output tmpfs, rounded down
+    /// to whole system pages. Must be at least one page.
     pub work_bytes: u64,
 }
 
