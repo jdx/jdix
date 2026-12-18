@@ -18,6 +18,8 @@ mod source;
 mod trees;
 mod wire;
 
+pub(crate) const MAX_NODES: usize = 512;
+
 use std::collections::BTreeMap;
 use std::fmt;
 
