@@ -70,9 +70,9 @@ BODY
 fi
 echo "$url"
 
-# Release updates and new tools run in separate workflows and can both pass
-# the check above. Whichever PR GitHub numbered first stays open; a later one
-# closes itself, so reviewers only ever see one proposal.
+# Both workflows open proposals inside the nix-catalog-proposal concurrency
+# group, so they never race. If one ever runs outside it, whichever PR GitHub
+# numbered first stays open and a later one closes itself.
 number=${url##*/}
 [[ $number =~ ^[0-9]+$ ]]
 first=$(proposals | sort -n | head -n 1)

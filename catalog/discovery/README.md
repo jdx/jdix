@@ -406,7 +406,9 @@ reason. `propose_new budget proposed.json` then runs the publisher's own
 metadata capture over the whole proposed catalog, so a batch that would push
 the feed past the publisher's object or metadata limit never reaches review. The workflow stages the rows like a release update and opens one
 unsigned `codex/nix-catalog-new-*` PR through `catalog/propose.sh`. It waits
-while any catalog proposal is open.
+while any catalog proposal is open. It shares the `nix-catalog-proposal`
+concurrency group with the `nix-index` discover job, so release updates and
+new tools never open proposals at the same time.
 
 Receipts only choose candidates here. The approval is the PR itself:
 Buildkite reinstalls every proposed row on both platforms, a reviewer checks

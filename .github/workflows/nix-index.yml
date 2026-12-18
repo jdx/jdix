@@ -23,6 +23,11 @@ jobs:
     if: github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Serializes proposal opening with nix-propose.yml. The publish job is
+    # not in this group, so a proposal never displaces a pending publish.
+    concurrency:
+      group: nix-catalog-proposal
+      cancel-in-progress: false
     environment: nix-index
     permissions:
       contents: read

@@ -14,10 +14,11 @@ on:
 
 permissions: {}
 
-# Its own group: a pending proposal must never displace a pending publish
-# in the nix-index group. Both kinds of proposal check for an open one first.
+# Shared only with the nix-index discover job, which opens release-update
+# proposals, so the two never open a proposal at the same time. Publishing
+# stays outside it: a pending proposal never displaces a pending publish.
 concurrency:
-  group: nix-propose
+  group: nix-catalog-proposal
   cancel-in-progress: false
 
 jobs:
