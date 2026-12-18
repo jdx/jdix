@@ -53,7 +53,27 @@ fn hook_writes_are_shared_with_one_command_only() {
 fn large_snapshot_shares_writes_only_with_one_command() {
     const CHILD: &str = "MISE_PKG_TEST_PRLIMIT_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        return exercise_snapshot(6600);
+        exercise_snapshot(6600);
+        // Cleanup must use fewer descriptors than the directory depth.
+        let temp = tempfile::tempdir().unwrap();
+        let (closure, objects) = fixture(temp.path());
+        stage_bash(&objects[1]);
+        fs::write(objects[0].path.join("setup"), "true\n").unwrap();
+        let plan = DevShellPlan::new(&closure, &objects).unwrap();
+        let deep = "d/".repeat(48);
+        let names: Vec<_> = (0..513).map(|i| format!("{deep}{i}")).collect();
+        let nar =
+            nar_from_files(names.iter().map(|s| (s.as_str(), b"x".as_slice(), false))).unwrap();
+        let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+        let result = plan
+            .status_trusted_in_snapshot(
+                &["/bin/sh", "-ec", "test -f 512 && exit 29"],
+                &source,
+                Path::new(&deep),
+            )
+            .unwrap();
+        assert_eq!(result.code(), Some(29));
+        return;
     }
     // Limit only the child, never the host test runner or Cargo.
     let status = Command::new("/usr/bin/prlimit")

@@ -239,7 +239,7 @@ impl StorePlan {
         etc: &Path,
         checkout: Option<Workspace<'_>>,
         hook: Option<&str>,
-    ) -> Result<(Command, Option<tempfile::TempDir>), BuildError> {
+    ) -> Result<(Command, Option<snapshot::Lower>), BuildError> {
         use command_fds::{CommandFdExt, FdMapping};
         let mut sandbox = sandbox_command();
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);

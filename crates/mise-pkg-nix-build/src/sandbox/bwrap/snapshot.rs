@@ -5,7 +5,7 @@ use command_fds::FdMapping;
 use mise_pkg_store::source::{Entry, LargeSource};
 
 mod overlay;
-pub(super) use overlay::overlay;
+pub(super) use overlay::{Lower, overlay};
 
 const MAX_ARGS: usize = 1 << 20;
 

@@ -122,6 +122,18 @@ impl std::fmt::Debug for DevShellCleanup {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
+    /// Inspect the reported command result before retrying. The private
+    /// input copy could not be fully removed after a Linux snapshot run.
+    #[cfg(target_os = "linux")]
+    #[error(
+        "development command outcome {outcome:?}, could not remove snapshot {directory}: {source}"
+    )]
+    SnapshotCleanup {
+        directory: PathBuf,
+        outcome: std::io::Result<ExitStatus>,
+        #[source]
+        source: std::io::Error,
+    },
     #[cfg(target_os = "macos")]
     #[error(transparent)]
     DevShellCleanup(Box<DevShellCleanup>),

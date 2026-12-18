@@ -309,9 +309,9 @@ impl DevShellPlan {
     /// Limited to [Self::MAX_SNAPSHOT_ENTRIES]. Up to 512 entries use
     /// Bubblewrap --args, one descriptor per regular
     /// file and at most 1 MiB of metadata. Larger snapshots require Linux
-    /// openat2, a private staging directory on /dev/shm and Bubblewrap
+    /// openat2, a private tmpfs mounted at `/run/user/<uid>` and Bubblewrap
     /// --tmp-overlay. Links in large snapshots must resolve within the source.
-    /// A killed supervisor can leave private input files on /dev/shm.
+    /// A killed supervisor can leave a private input copy there.
     /// Supply external memory and runtime limits as for [Self::run_trusted].
     pub fn status_trusted_in_snapshot(
         &self,
@@ -344,7 +344,7 @@ impl DevShellPlan {
         )
     }
 
-    fn invoke<T>(
+    fn invoke<T: CommandOutcome>(
         &self,
         argv: &[impl AsRef<OsStr>],
         checkout: Option<Checkout<'_>>,
@@ -385,14 +385,34 @@ impl DevShellPlan {
         drop(command);
         if let Some(lower) = lower {
             let path = lower.path().to_owned();
-            lower.close().map_err(|err| {
-                std::io::Error::other(format!(
-                    "development command may have run, could not remove snapshot {}: {err}",
-                    path.display()
-                ))
-            })?;
+            if let Err(source) = lower.close() {
+                return Err(BuildError::SnapshotCleanup {
+                    directory: path,
+                    outcome: outcome.map(CommandOutcome::status),
+                    source,
+                });
+            }
         }
         outcome.map_err(|err| SandboxError::Launch(err).into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+trait CommandOutcome {
+    fn status(self) -> ExitStatus;
+}
+
+#[cfg(target_os = "linux")]
+impl CommandOutcome for ExitStatus {
+    fn status(self) -> ExitStatus {
+        self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CommandOutcome for Output {
+    fn status(self) -> ExitStatus {
+        self.status
     }
 }
 
