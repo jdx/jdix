@@ -206,9 +206,6 @@ class Propose(unittest.TestCase):
         self.assertIn("page=3", api.call_args.args[0])
         since = time.gmtime(now - propose.RECEIPT_SECONDS - propose.RUN_LIFETIME_SECONDS)
         self.assertIn("created=%3E%3D" + time.strftime("%Y-%m-%dT%H:%M:%SZ", since), api.call_args.args[0])
-        with (patch.object(propose.scheduled, "api", return_value=listed(busy)),
-              self.assertRaisesRegex(ValueError, "too many verification runs")):
-            propose.recent_runs(now)
         # A run that finished mid-listing repeats one run on the next page and
         # pushes another past it: the duplicate is dropped and the listing,
         # short of the API's count, is read again.
@@ -220,6 +217,16 @@ class Propose(unittest.TestCase):
         with (patch.object(propose.scheduled, "api", return_value=listed([run(2)], total=5)),
               self.assertRaisesRegex(ValueError, "kept changing")):
             propose.recent_runs(now)
+        # A later page that comes back empty counting zero does not lower the
+        # count page 1 reported, and more than the cap fails at once.
+        emptied = [listed(busy, total=150), listed([], total=0)]
+        with (patch.object(propose.scheduled, "api", side_effect=emptied * 3),
+              self.assertRaisesRegex(ValueError, "kept changing")):
+            propose.recent_runs(now)
+        with (patch.object(propose.scheduled, "api", return_value=listed(busy, total=2500)) as api,
+              self.assertRaisesRegex(ValueError, "too many verification runs")):
+            propose.recent_runs(now)
+        self.assertEqual(api.call_count, 1)
         with patch.object(propose.scheduled, "api", return_value=runs[0]), self.assertRaises(ValueError):
             propose.verified_run(9)
 

@@ -17,6 +17,9 @@ permissions: {}
 concurrency:
   group: nix-index
   cancel-in-progress: false
+  # Keep every pending run. The discover job can wait on the shared
+  # proposal group, and a pending publish must never be replaced meanwhile.
+  queue: max
 
 jobs:
   discover:

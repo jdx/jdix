@@ -38,7 +38,8 @@ RECEIPT_SECONDS = 86400
 # GitHub ends every workflow run within 35 days, so a run created earlier
 # than this cannot have finished, or checked anything, inside the window.
 RUN_LIFETIME_SECONDS = 35 * 86400
-MAX_RUN_PAGES = 20
+# The API returns at most 1,000 results for one query, in pages of 100.
+MAX_RUN_PAGES = 10
 
 
 def usable(run):
@@ -69,15 +70,22 @@ def recent_runs(now):
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - RECEIPT_SECONDS - RUN_LIFETIME_SECONDS))
 
     def listing():
-        seen = {}
+        seen, total = {}, 0
         for page in range(1, MAX_RUN_PAGES + 1):
             runs = scheduled.api(f"workflows/nix-native.yml/runs?branch=main&status=success&created=%3E%3D{since}"
                                  f"&per_page=100&page={page}")
+            # Past the result cap the API answers an empty page with a zero
+            # count, so keep the largest count any page reported.
+            total = max(total, runs["total_count"])
+            if total > MAX_RUN_PAGES * 100:
+                break
             for run in runs["workflow_runs"]:
                 seen.setdefault(run["id"], run)
             if len(runs["workflow_runs"]) < 100:
-                return seen, runs["total_count"]
-        raise ValueError("too many verification runs to read; dispatch with a native_run ID")
+                break
+        if total > MAX_RUN_PAGES * 100:
+            raise ValueError("too many verification runs to read; dispatch with a native_run ID")
+        return seen, total
 
     # Offset pages can shift while they are read: a run that finishes moves
     # later ones down a page, and runs created in the same second may swap.
