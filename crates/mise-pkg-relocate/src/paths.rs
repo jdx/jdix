@@ -86,11 +86,7 @@ impl Paths {
                 "expected a private absolute prefix and nonempty closure",
             ));
         }
-        // Paths may occur in shebangs, shell fragments and colon-separated runpaths.
-        if !root
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(b))
-        {
+        if !crate::has_safe_prefix_chars(prefix) {
             return Err(unsupported("prefix contains unsafe characters"));
         }
         let mut sources = BTreeMap::new();
