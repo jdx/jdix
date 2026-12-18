@@ -19,6 +19,7 @@ pub struct LocalFlake {
     flake_dir: String,
     git: Option<LocalGitRevision>,
     profile: ClosureProfile,
+    omitted_gitlinks: bool,
 }
 
 impl LocalFlake {
@@ -92,8 +93,22 @@ impl LocalFlake {
             lock,
             flake_dir: flake_dir.to_owned(),
             git: None,
+            omitted_gitlinks: !gitlinks.is_empty(),
             profile: ClosureProfile::default(),
         })
+    }
+
+    /// Read the selected manifest's literal `inputs.self.submodules` flag.
+    /// Absent or false returns false. Unsupported self options and nonliteral
+    /// values fail. This reads only the captured NAR, never evaluates outputs
+    /// and does not authorize a checkout, network request or build.
+    pub fn requests_submodules(&self) -> Result<bool, BuildError> {
+        mise_pkg_nix_eval::verified::requests_submodules(
+            &self.source()?,
+            &self.flake_dir,
+            self.profile,
+        )
+        .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
     }
 
     /// Choose resource limits for every evaluation of this snapshot, including
@@ -129,6 +144,34 @@ impl LocalFlake {
         self.git = Some(
             LocalGitRevision::clean(revision, last_modified, rev_count)
                 .map_err(|err| BuildError::Invalid(err.to_string()))?,
+        );
+        Ok(self)
+    }
+
+    /// Bind a clean root snapshot containing verified tracked submodule files.
+    /// The caller must verify HEAD and each recursive gitlink commit and tree,
+    /// exclude Git metadata and untracked files, and independently authenticate
+    /// the expected SHA-256 SRI of the complete expanded NAR. The snapshot
+    /// must not have replaced any gitlinks with empty directories. No Git
+    /// operation or network access is performed here.
+    pub fn with_git_submodules(
+        mut self,
+        revision: &str,
+        last_modified: u64,
+        rev_count: Option<u64>,
+        expected_hash: &str,
+    ) -> Result<Self, BuildError> {
+        if self.omitted_gitlinks || expected_hash != self.nar_hash() {
+            return Err(BuildError::Invalid("expanded Git snapshot required".into()));
+        }
+        self.git = Some(
+            LocalGitRevision::clean_with_submodules(
+                revision,
+                last_modified,
+                rev_count,
+                expected_hash,
+            )
+            .map_err(|err| BuildError::Invalid(err.to_string()))?,
         );
         Ok(self)
     }

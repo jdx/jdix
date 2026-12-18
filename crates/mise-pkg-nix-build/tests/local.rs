@@ -402,3 +402,6 @@ fn generated_package_uses_only_the_explicit_directory_and_nested_snapshot() {
 
 #[path = "local/imports.rs"]
 mod imports;
+
+#[path = "local/snapshots.rs"]
+mod snapshots;

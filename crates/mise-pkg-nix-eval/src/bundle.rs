@@ -55,6 +55,8 @@ struct Tree<'a> {
 pub(crate) struct Bundle<'a> {
     #[cfg(feature = "verified-sources")]
     archive: Option<archive::Archives<'a>>,
+    #[cfg(feature = "verified-sources")]
+    pub(crate) ancestor_alias: Option<String>,
     trees: Vec<Tree<'a>>,
     remaining_files: usize,
     remaining_bytes: usize,
@@ -66,6 +68,8 @@ impl<'a> Bundle<'a> {
         let mut bundle = Self {
             #[cfg(feature = "verified-sources")]
             archive: None,
+            #[cfg(feature = "verified-sources")]
+            ancestor_alias: None,
             trees: Vec::new(),
             remaining_files: MAX_FILES,
             remaining_bytes: parse::MAX_SOURCE,

@@ -61,7 +61,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// the lock pins the root of GitHub's `numtide/flake-utils`,
 /// `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs` respectively, or the matching
 /// bare nixpkgs archive or cached path described above. No registry is consulted.
-/// Other implicit inputs are unsupported.
+/// Other implicit inputs are unsupported. The root and its shared ancestor may declare
+/// `inputs.self.submodules`, and it must be a literal boolean. This check
+/// never activates Git fetching. Evaluation requires a matching snapshot
+/// supplied by the caller. One direct ancestor input may declare an exact
+/// `path:../..`-style URL with a root-relative parent and no other options.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
@@ -96,7 +100,7 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         &expr,
         &raw,
         &urls,
-        &raw.nodes[&raw.root].inputs,
+        &raw.nodes[&raw.root],
         &[],
         &BTreeSet::new(),
         &mut BTreeSet::new(),
@@ -104,20 +108,56 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     Ok(graph)
 }
 
+#[cfg(feature = "verified-sources")]
+pub(crate) fn requests_submodules(expr: &Expr) -> Result<bool, Error> {
+    let Some(binding) = literal_fields(expr)?.get("inputs") else {
+        return Ok(false);
+    };
+    Ok(submodule_flag(nested_fields(value(binding)?)?)?.unwrap_or(false))
+}
+
+fn submodule_flag(inputs: &Fields) -> Result<Option<bool>, Error> {
+    let Some(binding) = inputs.get("self") else {
+        return Ok(None);
+    };
+    let fields = nested_fields(value(binding)?)?;
+    if fields.len() == 1
+        && let Some(option) = fields.get("submodules")
+        && let Expr::Var(flag, _) = value(option)?
+        && matches!(flag.as_str(), "true" | "false")
+    {
+        return Ok(Some(flag == "true"));
+    }
+    Err(unsupported("local flake self option"))
+}
+
+pub(super) struct CheckedInputs {
+    pub overrides: BTreeMap<String, BTreeSet<String>>,
+    pub submodules: Option<bool>,
+}
 pub(super) fn check_inputs(
     expr: &Expr,
     raw: &Lock,
     urls: &BTreeMap<&str, String>,
-    edges: &BTreeMap<String, Input>,
+    node: &wire::Node,
     prefix: &[&str],
     overridden: &BTreeSet<String>,
     ignored: &mut BTreeSet<&'static str>,
-) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
+) -> Result<CheckedInputs, Error> {
+    let edges = &node.inputs;
     let mut children = BTreeMap::new();
     let empty = BTreeMap::new();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
+    let submodules = if prefix.is_empty() || node.ancestor().is_some() {
+        submodule_flag(inputs)?
+    } else {
+        None
+    };
     for name in inputs.keys() {
+        if name == "self" && submodules.is_some() {
+            continue;
+        }
         if !edges.contains_key(name) {
             return Err(Error::DeclarationMismatch(name.clone()));
         }
@@ -180,7 +220,10 @@ pub(super) fn check_inputs(
             return Err(mismatch());
         }
     }
-    Ok(children)
+    Ok(CheckedInputs {
+        overrides: children,
+        submodules,
+    })
 }
 
 fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<bool, Error> {
@@ -388,6 +431,10 @@ pub(super) fn direct_urls<'a>(
             if let Input::Direct(id) = edge {
                 if urls.contains_key(id.as_str()) {
                     return Err(Error::SharedNode(id.clone()));
+                }
+                if let Some(path) = raw.nodes[id].ancestor() {
+                    urls.insert(id.as_str(), format!("path:{path}"));
+                    continue;
                 }
                 let source = graph.nodes[id].source.as_ref().ok_or(Error::InvalidLock)?;
                 urls.insert(id.as_str(), canonical_url(id, source, &raw.nodes[id])?);

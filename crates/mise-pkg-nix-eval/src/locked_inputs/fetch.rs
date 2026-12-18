@@ -91,8 +91,9 @@ impl FetchPin {
     }
 }
 
-/// List the fetchable pin of every non-root node in a v7 lock, keyed by node
-/// label. Unlike [super::resolve], this accepts `github` and `gitlab` nodes on
+/// List the independently pinned sources of a v7 lock, keyed by node
+/// label. In-snapshot ancestors share the caller-supplied root NAR
+/// and have no independent fetch pin. Unlike [super::resolve], this accepts `github` and `gitlab` nodes on
 /// any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
 /// URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
 /// With `verified-sources`, an indirect nixpkgs lock pointing to the
@@ -119,7 +120,7 @@ pub fn fetch_pins(lock: &str) -> Result<BTreeMap<String, FetchPin>, Error> {
     let raw = wire::parse(lock)?;
     raw.nodes
         .iter()
-        .filter(|(id, _)| **id != raw.root)
+        .filter(|(id, node)| **id != raw.root && node.ancestor().is_none())
         .map(|(id, node)| {
             let pin = parse(id, node)?;
             Ok((id.clone(), pin))

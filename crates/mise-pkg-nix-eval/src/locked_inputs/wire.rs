@@ -25,10 +25,10 @@ pub(super) struct Node {
     pub locked: Option<Attrs>,
     #[serde(default, deserialize_with = "attrs")]
     pub original: Option<Attrs>,
-    // A relative path node can be tied to a parent source instead of a
-    // standalone pin. Reject that model explicitly, even for an empty path.
+    // Missing and [] are distinct. An empty parent edge path names
+    // the root of the lock graph. Reject null and non-root parents.
     #[serde(default, deserialize_with = "parent")]
-    parent: bool,
+    parent: Option<Vec<String>>,
 }
 
 fn nodes<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Node>, D::Error> {
@@ -39,8 +39,25 @@ fn nodes<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Node>, D::E
         .collect())
 }
 
-fn parent<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    Vec::<String>::deserialize(d).map(|_| true)
+fn parent<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
+
+impl Node {
+    // Only a pure sequence of 1–64 parent components. The verified
+    // snapshot must prove the exact depth before loading the ancestor.
+    pub(super) fn ancestor(&self) -> Option<&str> {
+        if self.parent.as_ref()?.is_empty() && self.flake && self.original == self.locked {
+            let attrs = self.locked.as_ref()?;
+            if attrs.len() == 2 && attrs.get("type")?.as_str()? == "path" {
+                let path = attrs.get("path")?.as_str()?;
+                if path.len() <= 191 && path.split('/').all(|part| part == "..") {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn is_flake() -> bool {
@@ -128,10 +145,21 @@ pub(super) fn parse(text: &str) -> Result<Lock, Error> {
         return Err(Error::MissingNode(lock.root));
     }
     let mut remaining: usize = 4096;
+    let mut has_ancestor = false;
     for (id, node) in &lock.nodes {
         check_name(id)?;
-        if node.parent {
-            return Err(Error::UnsupportedSource(id.clone()));
+        if node.parent.is_some() {
+            if has_ancestor
+                || node.ancestor().is_none()
+                || id == &lock.root
+                || !lock.nodes[&lock.root]
+                    .inputs
+                    .values()
+                    .any(|edge| matches!(edge,Input::Direct(target) if target==id))
+            {
+                return Err(Error::UnsupportedSource(id.clone()));
+            }
+            has_ancestor = true;
         }
         remaining = remaining
             .checked_sub(node.inputs.len())
