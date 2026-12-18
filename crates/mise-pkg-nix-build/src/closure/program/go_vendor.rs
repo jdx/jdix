@@ -9,8 +9,9 @@ use mise_pkg_store::{identity, install_fixed_nar, install_source};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Child, ExitStatus};
+use std::process::Child;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,10 +71,10 @@ impl LocalFlake {
     /// closure immutable throughout the call. The isolated command uses a
     /// local file proxy and runs under Linux Bubblewrap and `prlimit`.
     ///
-    /// Pass (store, work) as directories. Provide a dedicated size-limited
-    /// Linux tmpfs for work (512 MiB by default, e.g. a private Bubblewrap
-    /// `--size 536870912 --tmpfs /work` mount). Its filesystem capacity
-    /// bounds all output files together before the NAR is checked.
+    /// Pass (store, work) as private directories. Only the launcher writes
+    /// its status file under work. Bubblewrap creates a dedicated tmpfs
+    /// inside the sandbox for all output files together (512 MiB by default).
+    /// Linux must allow opening the child's output through /proc/PID/root.
     ///
     /// The successful NAR matches the derivation's exact output digest and
     /// store path. It can be passed to [Self::plan_with_fixed_nars].
@@ -195,21 +196,17 @@ impl LocalFlake {
             ));
         }
 
-        check_work_volume(work, limits.work_bytes)?;
         check_sandbox()?;
         let source = install_source(store, source, source_nar)?;
         let proxy_path =
             identity::nar("offline-go-proxy", Sha256::digest(proxy.nar()).into(), &[])?;
         let proxy = install_source(store, &proxy_path, proxy.nar())?;
-        let output_dir = tempfile::Builder::new()
-            .prefix("go-vendor-")
-            .tempdir_in(work)?;
         let environment = GoVendorEnv { root, arch, cgo };
-        let mut command = sandbox::go_vendor_command(
+        let (mut command, mount) = sandbox::go_vendor_command(
             &toolchain.executable,
             &toolchain.objects,
             (&source.path, &proxy.path),
-            output_dir.path(),
+            work,
             &environment,
             limits,
         )?;
@@ -217,11 +214,9 @@ impl LocalFlake {
             .checked_add(limits.wall_time)
             .ok_or_else(|| BuildError::Invalid("invalid Go vendor wall time".into()))?;
         let child = command.spawn().map_err(SandboxError::Launch)?;
-        let status = wait(child, deadline)?;
-        if !status.success() {
-            return Err(BuildError::Failed(status));
-        }
-        let vendor = output_dir.path().join("vendor");
+        drop(command);
+        let volume = wait(child, mount, deadline)?;
+        let vendor = Path::new(&format!("/proc/self/fd/{}", volume.as_raw_fd())).join("vendor");
         if !fs::symlink_metadata(&vendor)?.is_dir() {
             return Err(BuildError::Output(vendor));
         }
@@ -234,44 +229,37 @@ impl LocalFlake {
     }
 }
 
-fn check_work_volume(work: &Path, limit: u64) -> Result<(), BuildError> {
-    // Linux TMPFS_MAGIC (linux/magic.h). Check the capacity, not free
-    // space, which could increase while Go is running. An unlimited tmpfs
-    // reports zero blocks.
-    let volume = rustix::fs::statfs(work).map_err(io::Error::from)?;
-    if volume.f_type != 0x0102_1994
-        || volume.f_bsize <= 0
-        || volume.f_blocks == 0
-        || volume.f_blocks > limit / volume.f_bsize as u64
-    {
-        return Err(BuildError::Invalid(format!(
-            "Go vendor work requires a dedicated tmpfs limited to {limit} bytes or less"
-        )));
-    }
-    Ok(())
-}
-
 fn unsupported() -> BuildError {
     BuildError::Unsupported(
         "expected a root-module Go vendor derivation with a verified source".into(),
     )
 }
 
-fn wait(mut child: Child, deadline: Instant) -> io::Result<ExitStatus> {
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break io::Error::new(io::ErrorKind::TimedOut, "Go vendoring timed out");
-                }
-                thread::sleep(remaining.min(Duration::from_millis(20)));
+fn wait(
+    mut child: Child,
+    mut mount: sandbox::GoVendorMount,
+    deadline: Instant,
+) -> Result<fs::File, BuildError> {
+    let mut output = None;
+    let result = (|| loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(BuildError::Failed(status));
             }
-            Err(error) => break error,
+            return output.ok_or_else(|| BuildError::Invalid("missing vendor output mount".into()));
         }
-    };
-    let _ = child.kill();
-    child.wait()?;
-    Err(result)
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Go vendoring timed out").into());
+        }
+        if output.is_none() {
+            output = mount.try_open()?;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        child.wait()?;
+    }
+    result
 }

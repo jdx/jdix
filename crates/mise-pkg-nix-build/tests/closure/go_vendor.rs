@@ -112,7 +112,7 @@ fn rejects_a_toolchain_outside_the_declared_vendor_inputs() {
 }
 
 #[test]
-#[ignore = "requires Linux Bubblewrap, /dev/shm tmpfs and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
 fn runs_the_vetted_vendor_command_and_checks_the_fixed_output() {
     const CHILD: &str = "MISE_PKG_TEST_GO_VENDOR_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -153,6 +153,12 @@ test ! -e /usr/bin
 test ! -e /etc/shadow
 test -f /project/flake.nix
 test ! -e /proc/self/fd/117
+test ! -e /proc/self/fd/3
+test ! -e /proc/self/fd/4
+# Each file fits individually. Together they exceed the 1 MiB output mount.
+printf '%786432s' x >/output/a
+if (printf '%786432s' x >/output/b) 2>/dev/null; then exit 35; fi
+: >/output/a
 test "$(ulimit -t)" -eq 45
 test "$(ulimit -c)" -eq 0
 if ( : > /project/flake.nix ) 2>/dev/null; then exit 33; fi
@@ -163,12 +169,9 @@ printf 'example.org/module\n' > "$4/modules.txt"
     );
     let tool = tool(&dirs, &go, script.as_bytes(), Some(&shell));
     let proxy = proxy();
-    // Use the existing tmpfs for this tiny synthetic fixture and test the
-    // capacity boundary without trying to fill it.
-    let work = tempfile::tempdir_in("/dev/shm").unwrap();
-    let volume = rustix::fs::statfs(work.path()).unwrap();
+    let work = tempfile::tempdir().unwrap();
     let limits = GoVendorLimits {
-        work_bytes: volume.f_blocks * volume.f_bsize as u64,
+        work_bytes: 1 << 20,
         ..GoVendorLimits::default()
     };
     let rejected = root.vendor_go_modules_trusted(
@@ -178,11 +181,13 @@ printf 'example.org/module\n' > "$4/modules.txt"
         &proxy,
         (&dirs.store, work.path()),
         GoVendorLimits {
-            work_bytes: limits.work_bytes - 1,
+            work_bytes: 1,
             ..limits
         },
     );
     assert!(matches!(rejected, Err(BuildError::Invalid(message)) if message.contains("tmpfs")));
+    assert!(!dirs.store.join(base(&output)).exists());
+    assert_eq!(work.path().read_dir().unwrap().count(), 0);
     let result = root
         .vendor_go_modules_trusted(
             &closure,
@@ -195,6 +200,7 @@ printf 'example.org/module\n' > "$4/modules.txt"
         .unwrap();
     assert_eq!(result.store_path, output);
     assert_eq!(result.nar, expected);
+    assert_eq!(work.path().read_dir().unwrap().count(), 0);
 
     let wrong = script.replace("example.org/module", "example.org/changed");
     let slow = format!("#!{BUSYBOX}/bin/sh\nwhile :; do :; done\n");

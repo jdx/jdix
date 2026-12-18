@@ -215,11 +215,16 @@ pub(crate) fn go_vendor_command(
     executable: &Path,
     objects: &[mise_pkg_store::Installed],
     inputs: (&Path, &Path),
-    output: &Path,
+    work: &Path,
     env: &crate::closure::GoVendorEnv<'_>,
     limits: crate::GoVendorLimits,
-) -> Result<Command, BuildError> {
+) -> Result<(Command, GoVendorMount), BuildError> {
+    use command_fds::{CommandFdExt, FdMapping};
+
     let (source, proxy) = inputs;
+    let status = tempfile::NamedTempFile::new_in(work)?;
+    let marker = Path::new("/output").join(status.path().file_name().unwrap());
+    let (reader, release) = io::pipe()?;
     let mut limited = Command::new("/usr/bin/prlimit");
     limited
         .arg(format!("--as={}", limits.address_space_bytes))
@@ -274,14 +279,86 @@ pub(crate) fn go_vendor_command(
         .arg("--ro-bind")
         .arg(proxy)
         .arg("/proxy")
-        .arg("--bind")
-        .arg(output)
-        .arg("/output")
+        .arg("--size")
+        .arg(limits.work_bytes.to_string())
+        .args(["--tmpfs", "/output", "--dir"])
+        .arg(&marker)
+        .args(["--info-fd", "3", "--block-fd", "4"])
         .args(["--remount-ro", "/", "--chdir", "/project", "--"])
         .arg(executable)
         .args(["mod", "vendor", "-o", "/output/vendor"])
         .stdin(Stdio::null());
-    Ok(sandbox)
+    sandbox
+        .fd_mappings(vec![
+            FdMapping {
+                parent_fd: status.as_file().try_clone()?.into(),
+                child_fd: 3,
+            },
+            FdMapping {
+                parent_fd: reader.into(),
+                child_fd: 4,
+            },
+        ])
+        .map_err(io::Error::other)?;
+    Ok((
+        sandbox,
+        GoVendorMount {
+            status,
+            release,
+            limit: limits.work_bytes,
+        },
+    ))
+}
+
+/// Pin the sandbox's output filesystem before letting Go run. A directory
+/// descriptor keeps it readable even after the mount namespace disappears.
+#[cfg(target_os = "linux")]
+pub(crate) struct GoVendorMount {
+    status: tempfile::NamedTempFile,
+    release: io::PipeWriter,
+    limit: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl GoVendorMount {
+    pub(crate) fn try_open(&mut self) -> Result<Option<fs::File>, BuildError> {
+        use std::io::Write;
+        use std::os::unix::fs::FileExt;
+
+        #[derive(serde::Deserialize)]
+        struct Status {
+            #[serde(rename = "child-pid")]
+            pid: u32,
+        }
+        // Bubblewrap writes the PID before switching roots. Wait for the
+        // unique marker created on the new tmpfs, under the same deadline.
+        let mut buf = [0; 4096];
+        let n = self.status.as_file().read_at(&mut buf, 0)?;
+        let status: Status = match serde_json::from_slice(&buf[..n]) {
+            Ok(status) => status,
+            Err(e) if e.is_eof() && n < buf.len() => return Ok(None),
+            Err(_) => return Err(BuildError::Invalid("invalid Bubblewrap status".into())),
+        };
+        let path = Path::new(&format!("/proc/{}/root", status.pid)).join("output");
+        let marker = path.join(self.status.path().file_name().unwrap());
+        if !marker.try_exists()? {
+            return Ok(None);
+        }
+        let output = fs::File::open(path)?;
+        let volume = rustix::fs::fstatfs(&output).map_err(io::Error::from)?;
+        // Linux TMPFS_MAGIC. Zero blocks indicates an unlimited tmpfs.
+        if volume.f_type != 0x0102_1994
+            || volume.f_bsize <= 0
+            || volume.f_blocks == 0
+            || volume.f_blocks > self.limit / volume.f_bsize as u64
+        {
+            return Err(BuildError::Invalid(
+                "invalid Go vendor tmpfs capacity".into(),
+            ));
+        }
+        self.release.write_all(&[1])?;
+        Ok(Some(output))
+    }
 }
 
 #[cfg(target_os = "linux")]
