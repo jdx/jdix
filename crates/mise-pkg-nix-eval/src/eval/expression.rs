@@ -16,15 +16,14 @@ impl<'a> Eval<'a> {
     // already names instead of allocating one that would only alias it.
     // Forcing either yields the same value and identity, and the binding
     // cannot change. A variable only `with` can supply stays lazy.
-    // A missed or failed lookup restores the budget and defers as before,
-    // so an operand that is never forced cannot fail or pay twice.
+    // The lookup is charged like any other, hit or miss. If the budget
+    // runs out the operand is deferred as before, so it fails only if it
+    // is forced. Nothing is refunded, so repeated attempts stay bounded.
     pub(super) fn defer(&mut self, expr: &'a Expr, env: &Env<'a>) -> super::Id {
-        if let Expr::Var(name, slot) = expr {
-            let budget = self.budget;
-            if let Ok(Some(id)) = self.variable(name, env, slot) {
-                return id;
-            }
-            self.budget = budget;
+        if let Expr::Var(name, slot) = expr
+            && let Ok(Some(id)) = self.variable(name, env, slot)
+        {
+            return id;
         }
         self.push(Thunk::Pending(expr, env.clone()))
     }
@@ -276,6 +275,7 @@ fn shared_literals_still_pay_for_each_use() {
 #[cfg(test)]
 mod tests {
     use super::super::{Eval, Head};
+    use crate::Error;
 
     fn slots(source: &str) -> usize {
         let (expr, order) = crate::parse::parse(source).unwrap();
@@ -304,23 +304,24 @@ mod tests {
     }
 
     #[test]
-    fn missed_lookups_do_not_spend_the_budget() {
-        // Building a list does not force its items, so a `with` name and a
-        // literal cost the same, and an exhausted budget only fails when
-        // an item is forced.
-        let spent = |source: &str| {
-            let (expr, order) = crate::parse::parse(source).unwrap();
+    fn an_exhausted_lookup_defers_its_operand() {
+        // Building a list does not force its items. If the budget runs out
+        // during the item's lookup, the list is still built, and the item
+        // fails only when it is forced.
+        let source = "let x = 1; in with { a = 1; }; [ a ]";
+        let (expr, order) = crate::parse::parse(source).unwrap();
+        let spent = {
             let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
             let before = eval.budget;
-            let Head::List(_) = eval.evaluate(&expr, &env, 0).unwrap() else {
-                panic!("expected a list");
-            };
+            eval.evaluate(&expr, &env, 0).unwrap();
             before - eval.budget
         };
-        assert_eq!(
-            spent("with { a = 1; }; [ a a a ]"),
-            spent("with { a = 1; }; [ 1 1 1 ]")
-        );
+        let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+        eval.budget = spent - 1;
+        let Head::List(items) = eval.evaluate(&expr, &env, 0).unwrap() else {
+            panic!("expected a list");
+        };
+        assert!(matches!(eval.force(items[0], 0), Err(Error::Limit)));
     }
 
     #[test]
