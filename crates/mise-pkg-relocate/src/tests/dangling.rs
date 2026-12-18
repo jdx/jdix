@@ -104,9 +104,14 @@ fn only_references_to_no_object_of_the_closure_dangle() {
     let long = format!("{}-{}", &HELLO[..43], "a".repeat(4096));
     let error = paths.rewrite(&mut long.into_bytes()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
-    // A store directory keeps every name, so nothing can dangle there.
+    // A store directory keeps every name, so a path outside the closure
+    // moves with the directory, where it is just as absent, and records
+    // nothing as dangling.
     let store = Paths::store(Path::new("/tmp/abcde"), &objects).unwrap();
-    assert!(store.rewrite(&mut HELLO.as_bytes().to_vec()).is_err());
+    let mut text = HELLO.as_bytes().to_vec();
+    assert!(store.rewrite(&mut text).unwrap());
+    assert_eq!(text, HELLO.replace("/nix/store", "/tmp/abcde").as_bytes());
+    assert!(store.dangling().is_empty());
 }
 
 #[test]

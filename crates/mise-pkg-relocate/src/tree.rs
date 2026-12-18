@@ -349,7 +349,15 @@ fn copy_node(
         // Scanning and validating the embedded binary tables needs the whole
         // file. Avoid unbounded allocations for unexpectedly large artifacts.
         let mut data = read_file(input, INPUT_LIMIT)?;
-        let sign = if !executable && depth == 4 && crate::terminfo::candidate(input, &data) {
+        let terminfo = !executable && depth == 4 && crate::terminfo::candidate(input, &data);
+        let sign = if terminfo && paths.renames_store() {
+            // Renaming the store directory keeps every length, so terminfo
+            // records need none of their prefix-mode checks.
+            paths.rewrite(&mut data).map(|changed| {
+                state.report.terminfo_files_changed += usize::from(changed);
+                false
+            })
+        } else if terminfo {
             crate::terminfo::rewrite(input, &mut data, paths, source).map(|()| {
                 state.report.terminfo_files_changed += 1;
                 false
@@ -357,7 +365,7 @@ fn copy_node(
         } else {
             binary::rewrite(&mut data, paths, &mut state.report).and_then(|sign| {
                 if binary::checked_python_bytecode(&data)
-                    && let Some(py) = python_source(input, depth)?
+                    && let Some(py) = cache_source(input, depth, paths)?
                     && binary::python_source_hash(&mut data, &read_file(&py, INPUT_LIMIT)?, paths)?
                 {
                     state.report.python_source_hashes_changed += 1;
@@ -376,8 +384,13 @@ fn copy_node(
 // `__pycache__` directory, but the linked files are relocated under their
 // own names and keep their recorded hashes, and copied sources get new
 // mtimes. Refuse a linked `__pycache__`, and a link at the name of a cache
-// whose source relocation changes.
+// whose source relocation changes. Renaming the store directory keeps every
+// name, and a cache it changes records its source's new hash, so a link
+// there reaches a consistent cache.
 fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Result<()> {
+    if paths.renames_store() {
+        return Ok(());
+    }
     if depth >= 1 && link.file_name() == Some("__pycache__".as_ref()) {
         return Err(unsupported("linked __pycache__ directory"));
     }
@@ -389,6 +402,18 @@ fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Re
         ));
     }
     Ok(())
+}
+
+// The source whose hash a checked cache records. Renaming the store
+// directory keeps every link valid, so a source this cannot follow inside the
+// object keeps its hash: CPython then compiles it in memory if it changed.
+fn cache_source(pyc: &Path, depth: usize, paths: &Paths) -> io::Result<Option<PathBuf>> {
+    match python_source(pyc, depth) {
+        Err(error) if paths.renames_store() && error.kind() == io::ErrorKind::Unsupported => {
+            Ok(None)
+        }
+        found => found,
+    }
 }
 
 // PEP 3147: `dir/__pycache__/stem.tag[.opt-N].pyc` caches `dir/stem.py`,

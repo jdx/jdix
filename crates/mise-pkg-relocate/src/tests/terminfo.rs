@@ -10,7 +10,7 @@ fn object() -> StoreObject {
 }
 
 // One boolean and a number, then an ordinary capability and two tabset paths.
-fn record(root: &str, extension: bool) -> Vec<u8> {
+pub(super) fn record(root: &str, extension: bool) -> Vec<u8> {
     let init = format!("{root}/share/tabset/std\0");
     let reset = format!("{root}/share/tabset/vt100\0");
     let table = format!("abc\0{init}{reset}");

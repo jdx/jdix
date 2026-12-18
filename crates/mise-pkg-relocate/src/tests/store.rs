@@ -259,3 +259,473 @@ fn restore_takes_the_owner_execute_bit() {
     };
     assert_eq!((mode("group"), mode("owner")), (0o644, 0o755));
 }
+
+/// Inputs can mention store paths outside their references: nixpkgs'
+/// sources name bootstrap tools, and setup files name `.drv` paths. Nix
+/// leaves them dangling in its sandbox. The store directory moves them too,
+/// so they stay dangling, and restoring an output maps them back.
+#[test]
+fn store_relocation_moves_mentions_outside_the_closure() {
+    const BOOTSTRAP: &str = "/nix/store/6jysbyhc43sjvfiyh1bpvi1n3zbz212r-bootstrap-tools";
+    const DRV: &str = "/nix/store/0000000000000000000000000000000d-bash-4.4-p23.drv";
+    let source = tempfile::tempdir().unwrap();
+    let mut trees = sources(source.path());
+    let tool = &trees[0].1;
+    fs::write(
+        tool.join("notes"),
+        format!("{BOOTSTRAP}/bin/cctools {DRV}\n{LIB}/lib\n"),
+    )
+    .unwrap();
+    symlink(format!("{BOOTSTRAP}/bin"), tool.join("bootstrap")).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+    relocate_store(&trees, dir).unwrap();
+    let relocated = dir.join(&TOOL["/nix/store/".len()..]);
+    assert_eq!(
+        fs::read_to_string(relocated.join("notes")).unwrap(),
+        format!(
+            "{}/bin/cctools {}\n{}/lib\n",
+            local(BOOTSTRAP),
+            local(DRV),
+            local(LIB)
+        )
+    );
+    assert_eq!(
+        fs::read_link(relocated.join("bootstrap")).unwrap(),
+        Path::new(&format!("{}/bin", local(BOOTSTRAP)))
+    );
+    // Nothing outside the closure is created.
+    assert!(!dir.join(&BOOTSTRAP["/nix/store/".len()..]).exists());
+
+    // An output that keeps the mention restores to the original path.
+    let built = dir.join(&OUT["/nix/store/".len()..]);
+    fs::create_dir_all(&built).unwrap();
+    fs::write(built.join("log"), format!("{}/bin/sh\n", local(BOOTSTRAP))).unwrap();
+    let target = source.path().join("restored");
+    restore_store(&built, &target, dir).unwrap();
+    assert_eq!(
+        fs::read_to_string(target.join("log")).unwrap(),
+        format!("{BOOTSTRAP}/bin/sh\n")
+    );
+
+    // A link to something that is not a store object still fails.
+    let store = store_dir();
+    trees.truncate(1);
+    fs::remove_file(trees[0].1.join("bootstrap")).unwrap();
+    symlink("/nix/store/not-an-object", trees[0].1.join("bootstrap")).unwrap();
+    let error = relocate_store(&trees, store.path()).unwrap_err();
+    assert!(error.to_string().contains("not-an-object"), "{error}");
+}
+
+/// Renaming the store directory keeps every offset and length, so files
+/// that relocation into a prefix cannot rewrite, such as Python 2 bytecode
+/// or other binary data, move unchanged apart from those bytes.
+#[test]
+fn store_relocation_renames_references_in_any_format() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let tool = &trees[0].1;
+    // A Python 2.7 header, then marshalled data naming an input.
+    let mut pyc = b"\x03\xf3\r\n\0\0\0\0c\0\0\0\0s".to_vec();
+    pyc.extend_from_slice(format!("{LIB}/lib\0\0").as_bytes());
+    fs::write(tool.join("module.pyc"), &pyc).unwrap();
+    // A CPython 3.12 hash-based file is still counted as bytecode.
+    let mut pyc3 = b"\xcb\x0d\r\n\x01\0\0\0\0\0\0\0\0\0\0\0\xe3".to_vec();
+    pyc3.extend_from_slice(format!("{LIB}/lib\0").as_bytes());
+    fs::write(tool.join("module3.pyc"), &pyc3).unwrap();
+    // Prefix relocation still refuses it.
+    let prefix = super::private_prefix(20);
+    let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    // Counted with the files that changed, though no format check ran.
+    assert_eq!(report.text_files_changed, 1);
+    assert_eq!(report.elf_files_changed, 1);
+    assert_eq!(report.python_bytecode_changed, 1);
+    let relocated = fs::read(dir.join(&TOOL["/nix/store/".len()..]).join("module.pyc")).unwrap();
+    let expected = String::from_utf8_lossy(&pyc).replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(relocated.len(), pyc.len());
+    assert_eq!(String::from_utf8_lossy(&relocated), expected);
+}
+
+/// Python environments (`buildEnv`) link `__pycache__` directories and
+/// cache files of other objects. Prefix relocation refuses these, because
+/// aliases change names. Renaming the store directory keeps every name.
+#[test]
+fn store_relocation_keeps_linked_python_caches() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let lib = &trees[1].1;
+    fs::create_dir_all(lib.join("lib/py/__pycache__")).unwrap();
+    fs::write(lib.join("lib/py/x.py"), format!("PATH = '{LIB}'\n")).unwrap();
+    let tool = &trees[0].1;
+    fs::create_dir_all(tool.join("env")).unwrap();
+    symlink(
+        format!("{LIB}/lib/py/__pycache__"),
+        tool.join("env/__pycache__"),
+    )
+    .unwrap();
+    symlink(format!("{LIB}/lib/py/x.py"), tool.join("env/x.py")).unwrap();
+    let prefix = super::private_prefix(20);
+    let error = crate::relocate_trees(&trees, prefix.path(), prefix.path()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("linked __pycache__"), "{error}");
+
+    let store = store_dir();
+    let dir = store.path();
+    relocate_store(&trees, dir).unwrap();
+    let env = dir.join(&TOOL["/nix/store/".len()..]).join("env");
+    let local = LIB.replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(
+        fs::read_link(env.join("__pycache__")).unwrap(),
+        Path::new(&format!("{local}/lib/py/__pycache__"))
+    );
+}
+
+/// A Java class starts with the magic number of a universal Mach-O file,
+/// then its version where a universal file has its slice count. Renaming
+/// the store directory moves its constant strings like any other bytes, and
+/// restoring an output maps them back, with no Mach-O checks or signing.
+#[test]
+fn store_relocation_renames_java_classes() {
+    // A Java 17 class whose constant pool names an input.
+    let class = |path: &str| {
+        let mut bytes = b"\xca\xfe\xba\xbe\0\0\0\x3d\0\x02\x01".to_vec();
+        bytes.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(path.as_bytes());
+        bytes
+    };
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    fs::write(trees[0].1.join("Main.class"), class(&format!("{LIB}/lib"))).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    relocate_store(&trees, dir).unwrap();
+    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+    let copy = dir.join(&TOOL["/nix/store/".len()..]).join("Main.class");
+    assert_eq!(
+        fs::read(copy).unwrap(),
+        class(&local(&format!("{LIB}/lib")))
+    );
+
+    let built = dir.join(&OUT["/nix/store/".len()..]);
+    fs::create_dir(&built).unwrap();
+    fs::write(built.join("Out.class"), class(&local(&format!("{OUT}/x")))).unwrap();
+    let target = source.path().join("restored");
+    let restored = restore_store(&built, &target, dir).unwrap();
+    assert_eq!(restored.files_changed, 1);
+    assert_eq!(restored.macho_files_signed, 0);
+    assert_eq!(
+        fs::read(target.join("Out.class")).unwrap(),
+        class(&format!("{OUT}/x"))
+    );
+}
+
+/// macOS volumes usually ignore case, so a mention that differs from a
+/// closure object only in case would reach that object in the private
+/// store, unlike in Nix's. It stays unmapped; other names of the same hash
+/// part move with the directory.
+#[test]
+fn store_relocation_refuses_case_aliases_of_closure_objects() {
+    let alias = LIB.replace("lib-1.0", "LIB-1.0");
+    // A name byte after the alias, such as a CPython 2.7 marshal tag, makes
+    // the scanned name longer than the closure object's.
+    for (link, after) in [(false, "/lib\n"), (true, "/lib"), (false, "N")] {
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        let tool = &trees[0].1;
+        if link {
+            symlink(format!("{alias}{after}"), tool.join("alias")).unwrap();
+        } else {
+            fs::write(tool.join("alias"), format!("{alias}{after}")).unwrap();
+        }
+        let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+        assert!(error.to_string().contains("LIB-1.0"), "{error}");
+    }
+
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    fs::write(trees[0].1.join("backup"), format!("{LIB}.orig\n")).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    relocate_store(&trees, dir).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join(&TOOL["/nix/store/".len()..]).join("backup")).unwrap(),
+        format!(
+            "{}.orig\n",
+            LIB.replace("/nix/store", dir.to_str().unwrap())
+        )
+    );
+}
+
+/// A CPython 3.12 module whose constants are `strings`, each followed by the
+/// marshal tag `N` (None), which is also a store name byte.
+fn pyc(flags: u32, strings: &[&str]) -> Vec<u8> {
+    let short = |text: &str| [&[b'z', text.len() as u8], text.as_bytes()].concat();
+    let mut data = 3531u16.to_le_bytes().to_vec();
+    data.extend_from_slice(b"\r\n");
+    data.extend(flags.to_le_bytes());
+    data.extend([7; 8]);
+    data.push(0xe3);
+    data.extend([0; 20]);
+    data.extend(b"s\0\0\0\0)");
+    data.push(2 * strings.len() as u8);
+    for string in strings {
+        data.extend(short(string));
+        data.push(b'N');
+    }
+    data.extend(b")\0)\0s\0\0\0\0");
+    for text in ["x.py", "<module>", "<module>"] {
+        data.extend(short(text));
+    }
+    data.extend([1, 0, 0, 0]);
+    data.extend(b"s\0\0\0\0s\0\0\0\0");
+    data
+}
+
+/// Marshal strings carry their lengths, so a tag right after one is not part
+/// of the name it ends with. Case aliases inside a string are still refused.
+#[test]
+fn store_renaming_reads_python_strings_whole() {
+    let caps = format!("{LIB}n");
+    let objects = [object(LIB), object(&caps)];
+    let dir = Path::new("/tmp/abcde");
+    let paths = crate::paths::Paths::store(dir, &objects).unwrap();
+    let mut report = crate::Report::default();
+    let mut data = pyc(1, &[LIB]);
+    assert!(!crate::binary::rewrite(&mut data, &paths, &mut report).unwrap());
+    assert_eq!(data, pyc(1, &[&LIB.replace("/nix/store", "/tmp/abcde")]));
+    assert_eq!(report.python_bytecode_changed, 1);
+
+    let mut data = pyc(1, &[LIB, &format!("{LIB}N")]);
+    let error = crate::binary::rewrite(&mut data, &paths, &mut report).unwrap_err();
+    assert!(error.to_string().contains("lib-1.0N"), "{error}");
+}
+
+/// A terminfo record may name another object's tabset files, which prefix
+/// relocation refuses. Renaming the store directory moves them in place.
+#[test]
+fn store_relocation_renames_terminfo_paths_of_other_objects() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let entries = trees[0].1.join("share/terminfo/x");
+    fs::create_dir_all(&entries).unwrap();
+    fs::write(entries.join("x"), super::terminfo::record(LIB, false)).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    assert_eq!(report.terminfo_files_changed, 1);
+    let local = LIB.replace("/nix/store", dir.to_str().unwrap());
+    let copy = dir
+        .join(&TOOL["/nix/store/".len()..])
+        .join("share/terminfo/x/x");
+    assert_eq!(
+        fs::read(copy).unwrap(),
+        super::terminfo::record(&local, false)
+    );
+}
+
+/// A checked cache whose source links to another object keeps its hash
+/// when renaming the store directory, which keeps the link valid.
+#[test]
+fn store_relocation_keeps_caches_of_linked_sources() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    fs::write(trees[0].1.join("x.py"), "X = 1\n").unwrap();
+    let py = trees[1].1.join("lib/py");
+    fs::create_dir_all(py.join("__pycache__")).unwrap();
+    symlink(format!("{TOOL}/x.py"), py.join("x.py")).unwrap();
+    let cache = pyc(3, &[TOOL]);
+    fs::write(py.join("__pycache__/x.cpython-312.pyc"), &cache).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 0);
+    let copy = dir
+        .join(&LIB["/nix/store/".len()..])
+        .join("lib/py/__pycache__/x.cpython-312.pyc");
+    let local = TOOL.replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(fs::read(copy).unwrap(), pyc(3, &[&local]));
+}
+
+/// nixpkgs patches some sources after compiling them, such as their
+/// shebangs, so cached objects hold stale caches. CPython ignores them, and
+/// a renamed store keeps them stale rather than refusing them.
+#[test]
+fn store_relocation_keeps_stale_caches_stale() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let py = trees[1].1.join("lib/py");
+    fs::create_dir_all(py.join("__pycache__")).unwrap();
+    fs::write(py.join("x.py"), format!("#!{TOOL}/bin/python3\nX = 1\n")).unwrap();
+    // The helper records a hash no source has.
+    fs::write(py.join("__pycache__/x.cpython-312.pyc"), pyc(3, &[TOOL])).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 0);
+    let copy = dir
+        .join(&LIB["/nix/store/".len()..])
+        .join("lib/py/__pycache__/x.cpython-312.pyc");
+    let local = TOOL.replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(fs::read(copy).unwrap(), pyc(3, &[&local]));
+}
+
+/// The directory must be spelled plainly, or the joined replacement would
+/// not be as long as the reference it replaces.
+#[test]
+fn store_relocation_requires_a_plain_directory() {
+    for dir in ["/tmp/abcd/", "/tmp/./abc", "/tmp//abcd", "tmp/abcdef"] {
+        assert_eq!(dir.len(), "/nix/store".len());
+        let error = crate::paths::Paths::store(Path::new(dir), &[object(LIB)])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("plain"), "{dir}: {error}");
+    }
+}
+
+/// A tar header with a valid checksum, with or without `ustar` magic.
+fn tar_header(ustar: bool) -> Vec<u8> {
+    let mut header = vec![0; 512];
+    header[..4].copy_from_slice(b"file");
+    if ustar {
+        header[257..263].copy_from_slice(b"ustar\0");
+    }
+    header[148..156].fill(b' ');
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    header
+}
+
+/// A ZIP behind a script stub, as self-extracting archives are: an entry,
+/// its central directory record, and the end record pointing at it.
+///
+/// A digital signature record, if given, follows the central directory
+/// without being counted in its size, or with it.
+fn prefixed_zip(signature: Option<bool>) -> Vec<u8> {
+    let mut zip = b"#!/bin/sh\nexit 0\n".to_vec();
+    zip.extend(b"PK\x03\x04");
+    zip.extend([0; 26]);
+    let central = zip.len();
+    zip.extend(b"PK\x01\x02");
+    zip.extend([0; 42]);
+    let mut size = (zip.len() - central) as u32;
+    if let Some(counted) = signature {
+        zip.extend(b"PK\x05\x05\x03\x00sig");
+        if counted {
+            size += 9;
+        }
+    }
+    zip.extend(b"PK\x05\x06");
+    zip.extend([0; 8]);
+    zip.extend(size.to_le_bytes());
+    zip.extend((central as u32).to_le_bytes());
+    zip.extend([0; 2]);
+    zip
+}
+
+/// A ZIP64 behind a script stub: the ZIP64 end record and its locator sit
+/// between the central directory and the end record, whose sizes are all
+/// ones.
+fn prefixed_zip64() -> Vec<u8> {
+    let mut zip = b"#!/bin/sh\nexit 0\n".to_vec();
+    zip.extend(b"PK\x03\x04");
+    zip.extend([0; 26]);
+    zip.extend(b"PK\x01\x02");
+    zip.extend([0; 42]);
+    let record = zip.len();
+    zip.extend(b"PK\x06\x06");
+    zip.extend(44u64.to_le_bytes());
+    zip.extend([0; 44]);
+    zip.extend(b"PK\x06\x07");
+    zip.extend([0; 4]);
+    zip.extend((record as u64).to_le_bytes());
+    zip.extend(1u32.to_le_bytes());
+    zip.extend(b"PK\x05\x06");
+    zip.extend([0xff; 16]);
+    zip.extend([0; 2]);
+    zip
+}
+
+/// ZIP and tar archives check their bytes, which a rename would leave
+/// stale, so a store mention in one fails at the copy. Without one, they
+/// copy unchanged.
+#[test]
+fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
+    let mut zip = b"PK\x03\x04".to_vec();
+    zip.extend([0; 26]);
+    let archives = [
+        ("ZIP", zip),
+        ("ZIP", prefixed_zip(None)),
+        ("ZIP", prefixed_zip(Some(false))),
+        ("ZIP", prefixed_zip(Some(true))),
+        ("ZIP", prefixed_zip64()),
+        ("tar", tar_header(true)),
+        ("tar", tar_header(false)),
+    ];
+    for (kind, header) in archives {
+        let mut mentioning = header.clone();
+        mentioning.extend(format!("{TOOL}/bin/sh\n").as_bytes());
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        fs::write(trees[1].1.join("archive"), &mentioning).unwrap();
+        let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+        assert!(error.to_string().contains(kind), "{kind}: {error}");
+
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        fs::write(trees[1].1.join("archive"), &header).unwrap();
+        let store = store_dir();
+        relocate_store(&trees, store.path()).unwrap();
+        let copy = store
+            .path()
+            .join(&LIB["/nix/store/".len()..])
+            .join("archive");
+        assert_eq!(fs::read(copy).unwrap(), header);
+    }
+}
+
+/// The archive check reads the original bytes. A store directory can write
+/// `ustar` where a tar header has its magic, or a damaged header's bytes,
+/// and neither makes another file an archive.
+#[test]
+fn store_renaming_finds_archives_in_the_original_bytes() {
+    let paths = crate::paths::Paths::store(Path::new("/tmp/ustar"), &[object(LIB)]).unwrap();
+    let mut report = crate::Report::default();
+    let mut data = format!("{}{LIB}/lib\n", " ".repeat(252)).into_bytes();
+    data.resize(600, b' ');
+    crate::binary::rewrite(&mut data, &paths, &mut report).unwrap();
+    assert_eq!(&data[257..262], b"ustar");
+    assert_eq!(report.text_files_changed, 1);
+}
+
+/// Only an ASCII directory keeps ASCII-only strings, such as CPython's short
+/// ASCII constants, valid.
+#[test]
+fn store_relocation_requires_an_ascii_directory() {
+    let dir = Path::new("/tmp/abc\u{e9}");
+    assert_eq!(dir.as_os_str().len(), "/nix/store".len());
+    let error = crate::paths::Paths::store(dir, &[object(LIB)])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("ASCII"), "{error}");
+}
+
+/// Bytecode whose strings were renamed before its stream failed to parse
+/// is renamed and counted like any other.
+#[test]
+fn store_renaming_counts_bytecode_renamed_before_a_parse_failure() {
+    let paths = crate::paths::Paths::store(Path::new("/tmp/abcde"), &[object(LIB)]).unwrap();
+    let mut report = crate::Report::default();
+    let mut data = pyc(1, &[LIB]);
+    data.push(b'?');
+    assert!(!crate::binary::rewrite(&mut data, &paths, &mut report).unwrap());
+    let mut expected = pyc(1, &[&LIB.replace("/nix/store", "/tmp/abcde")]);
+    expected.push(b'?');
+    assert_eq!(data, expected);
+    assert_eq!(report.python_bytecode_changed, 1);
+}
