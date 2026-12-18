@@ -44,7 +44,10 @@ impl From<TempDir> for Temp {
 impl Drop for Temp {
     fn drop(&mut self) {
         if let Some(dir) = &self.0 {
-            crate::remove_tree(dir.path()).unwrap();
+            let removed = crate::remove_tree(dir.path());
+            if !std::thread::panicking() {
+                removed.unwrap();
+            }
         }
     }
 }

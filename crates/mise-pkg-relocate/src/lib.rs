@@ -186,9 +186,12 @@ pub fn relocate(
 }
 
 /// Remove a relocated tree, a prefix or partial output, including read-only
-/// directories. Never follows links, including a final link, and restores
-/// owner access only to `path` and the directories below it. A missing path
-/// is not an error. The caller holds exclusive access, as for relocation.
+/// directories. Never follows links inside the tree, and a final link in
+/// `path` is removed itself. Restores owner access only to `path` and the
+/// directories below it. A missing path is not an error. The ancestors of
+/// `path` are resolved as usual, so pass a canonical path when one of them
+/// could be a link someone else controls. The caller holds exclusive
+/// access, as for relocation.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     tree::remove(path)
 }

@@ -122,6 +122,10 @@ fn removal_never_follows_links_or_opens_other_directories() {
     // An interrupted mkdir can leave an empty directory without access.
     fs::create_dir(tree.join("masked")).unwrap();
     fs::set_permissions(tree.join("masked"), fs::Permissions::from_mode(0o000)).unwrap();
+    // Or a populated one, after an interrupted chmod.
+    fs::create_dir_all(tree.join("closed/inner")).unwrap();
+    fs::write(tree.join("closed/inner/file"), b"x").unwrap();
+    fs::set_permissions(tree.join("closed"), fs::Permissions::from_mode(0o000)).unwrap();
     for path in [tree.join("nested"), tree.clone()] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
     }

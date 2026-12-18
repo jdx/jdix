@@ -223,7 +223,7 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
 
 fn remove_at<Fd: std::os::fd::AsFd>(parent: Fd, name: &OsStr) -> io::Result<()> {
     use rustix::fs::{
-        AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, openat, statat, unlinkat,
+        AtFlags, Dir, FileType, Mode, OFlags, chmodat, fchmod, fstat, openat, statat, unlinkat,
     };
     use rustix::io::Errno;
 
@@ -237,7 +237,25 @@ fn remove_at<Fd: std::os::fd::AsFd>(parent: Fd, name: &OsStr) -> io::Result<()> 
         result => return Ok(result?),
     }
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = openat(&parent, name, flags, Mode::empty())?;
+    let fd = match openat(&parent, name, flags, Mode::empty()) {
+        // A populated directory without owner read access, as an interrupted
+        // copy can leave. Restore access by name, then reopen and check that
+        // it is still the directory that was examined. macOS can refuse to
+        // follow a link here. Linux cannot, so a link swapped in by another
+        // writer, which exclusive access rules out, would gain owner access
+        // before the check below fails.
+        Err(Errno::ACCESS) => {
+            let nofollow = if cfg!(target_os = "macos") {
+                AtFlags::SYMLINK_NOFOLLOW
+            } else {
+                AtFlags::empty()
+            };
+            let mode = Mode::from_raw_mode(stat.st_mode) | Mode::RWXU;
+            chmodat(&parent, name, mode, nofollow)?;
+            openat(&parent, name, flags, Mode::empty())?
+        }
+        result => result?,
+    };
     let opened = fstat(&fd)?;
     if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
         return Err(invalid("directory replaced during removal"));
