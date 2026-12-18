@@ -1,6 +1,8 @@
-use super::{Error, Graph, Inventory, Object, Plan, Root, RootKind, decide, validate};
+use super::{
+    CandidateOrder, Entry, Error, Graph, Inventory, Object, Plan, Root, RootKind, decide, validate,
+};
 use crate::{
-    metadata,
+    Client, metadata,
     store::{self, StoreLock},
 };
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, fsync, open, renameat_with};
@@ -135,6 +137,13 @@ pub(crate) fn lock_publication(store: &Path, name: &str) -> io::Result<Option<St
 /// through relocation and the handoff to a receipt or another live root.
 pub struct Registry {
     store: PathBuf,
+}
+
+// Only this guard can read the signed inventory or checkpoint a snapshot.
+// One acquisition must span both operations and the candidate inspection.
+struct Observation<'a> {
+    registry: &'a Registry,
+    _activity: StoreLock,
 }
 
 /// Keep this guard alive from before using an object through publication of
@@ -324,6 +333,56 @@ impl Registry {
         Ok(guard)
     }
 
+    fn observation(&self) -> io::Result<Observation<'_>> {
+        let activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
+        Ok(Observation {
+            registry: self,
+            _activity: activity,
+        })
+    }
+
+    /// Inspect a fresh, dependency-ordered dry run for a regular signed store.
+    /// Holds one exclusive store lock from before reading any proof through
+    /// the return of `inspect`. Returns WouldBlock during publication. Existing
+    /// leases, including applications, still protect their whole closures.
+    ///
+    /// `external_roots` must account for every additional owner, returning an
+    /// error on uncertainty. Return an empty vector only if all use goes
+    /// through this registry. Acquire any necessary host locks before calling
+    /// this method and keep those roots stable until it returns.
+    /// Follow [Self::observe]'s clock and writer requirements. The observation
+    /// checkpoints grace before inspection, even if `inspect` then fails.
+    ///
+    /// Both callbacks run under the lock. Keep them brief, never modify the
+    /// store or reenter it, and do not wait for a writer. As soon as this
+    /// returns another lease can start. No result authorizes deletion.
+    pub fn with_candidates<'a, T>(
+        &self,
+        client: &Client,
+        now: u64,
+        grace: u64,
+        external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
+        inspect: impl FnOnce(&Plan<'_>, CandidateOrder<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let observation = self.observation()?;
+        let roots = external_roots()?;
+        let objects = observation.objects(client)?;
+        let entries: Vec<_> = objects
+            .iter()
+            .map(|object| Entry {
+                object,
+                unreferenced_since: None,
+            })
+            .collect();
+        let inventory = Inventory {
+            complete: true,
+            entries: &entries,
+            roots: &roots,
+        };
+        let plan = observation.observe(&inventory, now, grace)?;
+        inspect(&plan, plan.candidate_order())
+    }
+
     /// Dry run against caller-authenticated entries and all external roots.
     /// The caller must still attest completeness and discard uncertain grace
     /// history, including when a lease could have come and gone between scans.
@@ -336,11 +395,13 @@ impl Registry {
         now: u64,
         grace: u64,
     ) -> io::Result<Plan<'a>> {
-        let _activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
-        let (graph, roots) = self.snapshot(inventory, now)?;
+        let observation = self.observation()?;
+        let (graph, roots) = observation.snapshot(inventory, now)?;
         decide(graph, &roots, now, grace).map_err(invalid)
     }
+}
 
+impl Observation<'_> {
     fn snapshot<'a>(
         &self,
         inventory: &Inventory<'a>,
@@ -353,7 +414,7 @@ impl Registry {
         // only over-retain objects until the next snapshot.
         let graph = validate(inventory.entries, now).map_err(invalid)?;
         let mut missing: BTreeSet<_> = graph.keys().copied().collect();
-        for entry in fs::read_dir(&self.store)? {
+        for entry in fs::read_dir(&self.registry.store)? {
             let name = entry?.file_name();
             if name == DIRECTORY {
                 continue;
@@ -367,7 +428,7 @@ impl Registry {
             return Err(invalid(Error::Incomplete));
         }
         let mut roots = inventory.roots.to_vec();
-        self.check_roots(|path, kind| {
+        self.registry.check_roots(|path, kind| {
             let object = graph
                 .get(path)
                 .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
@@ -379,14 +440,16 @@ impl Registry {
             });
             Ok(Some(object))
         })?;
-        let registry = self.store.join(DIRECTORY);
+        let registry = self.registry.store.join(DIRECTORY);
         for entry in inventory.entries {
             inventory::check_identity(&registry, entry.object)?;
-            store::verify_inventory_object(&self.store, entry.object)?;
+            store::verify_inventory_object(&self.registry.store, entry.object)?;
         }
         Ok((graph, roots))
     }
+}
 
+impl Registry {
     // Hold either the exclusive store lock (complete scan) or the exclusive
     // registry lock (recording one closure). Only a partial scan may skip
     // unrelated roots. Both must account for live, non-durable leases.
