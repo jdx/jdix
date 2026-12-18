@@ -36,8 +36,8 @@ pub(super) struct GitTree {
 #[derive(Default)]
 pub(super) struct Fetched<'a> {
     pub(super) fetcher: Option<&'a dyn LockedFetcher>,
-    // Each request's verified NAR, its hash and time, fetched once.
-    archives: Vec<(LockedFetch, &'a [u8], String, u64)>,
+    // Each request's tree, fetched and verified once, and its time.
+    archives: Vec<(LockedFetch, Rc<LargeSource<'a>>, u64)>,
     // A tree per archive and store name.
     trees: Vec<(usize, String, TreeId)>,
 }
@@ -242,9 +242,13 @@ impl<'a> Eval<'a> {
         let given = self.int_field(args, "lastModified", depth)?;
         let rev = self.text_field(args, "rev", depth, REQUEST)?;
         let rev_count = self.int_field(args, "revCount", depth)?;
-        // Nix accepts and ignores `unpack` for both types.
+        // Nix accepts and ignores `unpack` for both types, as it does any
+        // string, Boolean or integer input attribute.
         if let Some(id) = self.lookup(args, "unpack")?
-            && !matches!(self.force(id, depth)?, Head::Bool(_))
+            && !matches!(
+                self.force(id, depth)?,
+                Head::Bool(_) | Head::Int(_) | Head::String(_)
+            )
         {
             return Err(REQUEST);
         }
@@ -450,7 +454,7 @@ impl<'a> Eval<'a> {
                 .iter()
                 .find(|(i, n, _)| *i == index && n == name)
         {
-            return Ok((*tree, self.fetched.archives[index].3));
+            return Ok((*tree, self.fetched.archives[index].2));
         }
         if self.fetched.trees.len() >= MAX_FETCHED {
             return Err(Error::Limit);
@@ -475,22 +479,24 @@ impl<'a> Eval<'a> {
                         fetched.nar_hash
                     )));
                 }
+                // Verify and index once. Every name mounts this index.
+                let source = match request {
+                    LockedFetch::File { .. } => {
+                        LargeSource::verify_file(fetched.nar, fetched.nar_hash)
+                    }
+                    _ => LargeSource::verify(fetched.nar, fetched.nar_hash),
+                }
+                .map_err(|err| fail(format!("verifying the unpacked tree: {err}")))?;
                 self.fetched.archives.push((
                     request.clone(),
-                    fetched.nar,
-                    fetched.nar_hash.to_owned(),
+                    Rc::new(source),
                     fetched.last_modified,
                 ));
                 self.fetched.archives.len() - 1
             }
         };
-        let (_, nar, nar_hash, modified) = &self.fetched.archives[index];
-        let (nar, modified) = (*nar, *modified);
-        let source = match request {
-            LockedFetch::File { .. } => LargeSource::verify_file(nar, nar_hash),
-            _ => LargeSource::verify(nar, nar_hash),
-        }
-        .map_err(|err| fail(format!("verifying the unpacked tree: {err}")))?;
+        let (_, source, modified) = &self.fetched.archives[index];
+        let (source, modified) = (Rc::clone(source), *modified);
         let bundle = self
             .imports
             .as_ref()

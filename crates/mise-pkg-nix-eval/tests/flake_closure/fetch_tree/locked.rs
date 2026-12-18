@@ -398,6 +398,10 @@ fn tarball_names_follow_nix_store_path_rules() {
         assert {} == "/nix/store/yxhi5h10bzzrvbi40h5ix4yncmb3ypik-foo";
         assert {} == "/nix/store/fwnb7xm0m0s3nxxw98mlhnwklnsldbip-grammars.tar.gz";
         assert {} == "/nix/store/37snwgvc8sw89gn4gdyjx3l5lk3apac0-..x";
+        # Nix ignores `unpack` given as a string, Boolean or integer.
+        assert builtins.all (unpack: (builtins.fetchTree {{
+            type = "tarball"; url = "{URL}"; narHash = "{HASH}"; inherit unpack; }}).outPath == "{SOURCE}")
+            [ "yes" 1 false ];
         builtins.fetchTree {{ {REQUEST} }}"#,
         tarball("source"),
         tarball("foo"),
@@ -526,6 +530,9 @@ fn fetches_are_lazy_and_need_a_fetcher_and_an_https_url() {
         ),
         format!(
             r#"builtins.fetchTree {{ type = "gitlab"; owner = "a"; repo = "b"; rev = "{REV}"; }}"#
+        ),
+        format!(
+            r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{HASH}"; unpack = null; }}"#
         ),
         format!(r#"builtins.fetchTree {{ {REQUEST} ref = "main"; }}"#),
         format!(
