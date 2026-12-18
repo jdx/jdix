@@ -292,7 +292,7 @@ fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
     );
     // Supply a matching test pin to reach the checks past authentication.
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["version"], 3);
+    assert_eq!(json["version"], 4);
     let mut downgraded = json.clone();
     downgraded["version"] = 2.into();
     let bytes = serde_json::to_vec(&downgraded).unwrap();
@@ -380,4 +380,38 @@ fn mixed_downloads_replay() {
     assert_eq!(report.built, again.built);
     assert_eq!(report.fetched, again.fetched);
     assert_eq!(report.cached, again.cached);
+
+    // The same graph can produce an import. Its download must survive replay
+    // and the embedded path must keep its logical store spelling.
+    let raw = Dirs::new();
+    let plan = mise_pkg_nix_build::RecordedPlan::for_directory(
+        &root,
+        &closure,
+        &client,
+        &raw.store,
+        &raw.builds,
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    let upstream = super::Upstream::new(SRC_URL, SRC_TEXT);
+    let (snapshot, receipt) = plan
+        .execute_directory_trusted_with_downloads(|url| upstream.get(url))
+        .unwrap();
+    assert_eq!(upstream.requested(), [SRC_URL]);
+    let replay = || receipt.replay_directory(&root, &closure, &client, &raw.store, &raw.builds);
+    let restored = replay().unwrap();
+    assert_eq!(restored.nar(), snapshot.nar());
+    assert_eq!(
+        restored.index().unwrap().file("share/src-path").unwrap(),
+        format!("{}\n", src()).as_bytes()
+    );
+    let download = raw
+        .builds
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(base(src())))
+        .find(|path| path.is_file())
+        .unwrap();
+    fs::rename(download, raw.builds.join("removed")).unwrap();
+    assert!(replay().is_err());
 }
