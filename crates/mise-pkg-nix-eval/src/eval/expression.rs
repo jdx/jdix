@@ -68,7 +68,7 @@ impl<'a> Eval<'a> {
                 Expr::Float(n) => Ok(Head::Float(*n)),
                 Expr::String(s) => {
                     self.charge(s.len())?;
-                    Ok(Head::String(s.as_str().into()))
+                    Ok(Head::String(s.clone().into()))
                 }
                 Expr::Var(name, slot) => match self.variable(name, env, slot)? {
                     Some(id) => self.force(id, depth),
@@ -231,4 +231,30 @@ fn tails_consume_work_even_when_the_last_available_frame_is_reused() {
     eval.budget = 256;
     assert!(matches!(eval.evaluate(&expr, &env, last), Ok(Head::Int(1))));
     assert_eq!(eval.budget, 0);
+}
+
+#[test]
+fn shared_literals_still_pay_for_each_use() {
+    for (source, expected) in [
+        (r#""λ""#, "λ"),
+        ("\"one\r\ntwo\\n\"", "one\ntwo\n"),
+        ("''indented''", "indented"),
+    ] {
+        let (expr, order) = crate::parse::parse(source).unwrap();
+        let Expr::String(text) = &expr else {
+            panic!("expected a string literal");
+        };
+        let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+        let charge = 128 + expected.len();
+        eval.budget = charge * 3 - 1;
+        for _ in 0..2 {
+            let Head::String(value) = eval.evaluate(&expr, &env, 0).unwrap() else {
+                panic!("expected a plain string");
+            };
+            assert_eq!(&*value, expected);
+            assert!(std::rc::Rc::ptr_eq(&value.text, text));
+        }
+        assert_eq!(eval.budget, charge - 1);
+        assert!(matches!(eval.evaluate(&expr, &env, 0), Err(Error::Limit)));
+    }
 }

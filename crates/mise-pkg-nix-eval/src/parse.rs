@@ -94,7 +94,9 @@ pub(crate) enum Expr {
     CurrentPosition(Option<Position>),
     Int(i64),
     Float(f64),
-    String(String),
+    // A lambda can return the same literal on every call. Share its immutable
+    // text with the values it produces, keeping context on the values alone.
+    String(Rc<str>),
     Interpolate(Vec<Expr>),
     List(Vec<Expr>),
     Concat(Vec<Expr>),
@@ -148,9 +150,11 @@ impl IdentifierOrder {
         let mut order = self.0.borrow_mut();
         let initial = order.len();
         for token in tokens {
-            if identifier(token.text) {
+            // Most occurrences refer to an earlier symbol. Borrow the token
+            // for the common hit and allocate only on first use.
+            if identifier(token.text) && !order.contains_key(token.text) {
                 let next = order.len();
-                order.entry(token.text.to_owned()).or_insert(next);
+                order.insert(token.text.to_owned(), next);
                 if order.len() - initial > max_new {
                     return Err(Error::Limit);
                 }
@@ -696,7 +700,7 @@ impl<'a> Parser<'a> {
             return Err(self.syntax("attribute name"));
         };
         Ok(match expr {
-            Expr::String(text) => Name::Static(text),
+            Expr::String(text) => Name::Static(text.to_string()),
             other => Name::Dynamic(other),
         })
     }
@@ -790,4 +794,17 @@ impl Bindings {
         }
         Ok(())
     }
+}
+
+#[test]
+fn identifier_ranks_and_limits_only_count_new_names_across_files() {
+    let state = ParseState::new();
+    let order = &state.order;
+    let record = |source: &str, limit| order.record(&tokenize(source, false, &state)?, limit);
+    record("z a z a", 2).unwrap();
+    record("a z a", 0).unwrap();
+    record("b z c a c", 2).unwrap();
+    assert_eq!(["z", "a", "b", "c"].map(|s| order.rank(s)), [0, 1, 2, 3]);
+    assert_eq!(order.rank("other"), usize::MAX);
+    assert_eq!(record("a other", 0), Err(Error::Limit));
 }

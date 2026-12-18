@@ -62,7 +62,7 @@ fn forge_fields_match(declaration: &Fields, original: &wire::Attrs) -> Result<bo
         let Expr::String(text) = value(binding)? else {
             return Err(unsupported("non-literal forge input field"));
         };
-        if original.get(key).and_then(|v| v.as_str()) != Some(text.as_str()) {
+        if original.get(key).and_then(|v| v.as_str()) != Some(text.as_ref()) {
             return Ok(false);
         }
     }
