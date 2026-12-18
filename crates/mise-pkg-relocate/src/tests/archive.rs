@@ -1,12 +1,12 @@
 use super::{Paths, Report, StoreObject, binary, fs, private, relocate_trees};
 use std::io::ErrorKind;
 
-const ROOT: &str = "/nix/store/00000000000000000000000000000000-test-lib";
+pub(super) const ROOT: &str = "/nix/store/00000000000000000000000000000000-test-lib";
 const SECTION: usize = 32 + 72;
 const SYMTAB: usize = SECTION + 80;
 const STRINGS: usize = SYMTAB + 24;
 
-fn source() -> StoreObject {
+pub(super) fn source() -> StoreObject {
     StoreObject {
         store_path: ROOT.into(),
         nar_hash: format!("sha256:{}", "0".repeat(52)),
@@ -18,7 +18,7 @@ fn put(data: &mut [u8], at: usize, n: u32) {
 }
 
 // An arm64 MH_OBJECT with one literal section followed by a string table.
-fn object(path: &str) -> Vec<u8> {
+pub(super) fn object(path: &str) -> Vec<u8> {
     let literals = format!("before\0{path}/lib\0{path}\0");
     let size = literals.len() as u32;
     let mut data = vec![0; STRINGS];
@@ -62,7 +62,7 @@ fn member(bytes: &mut Vec<u8>, name: &[u8], payload: &[u8]) {
     bytes.resize(bytes.len().next_multiple_of(8), b'\n');
 }
 
-fn archive(path: &str) -> Vec<u8> {
+pub(super) fn archive(path: &str) -> Vec<u8> {
     let mut bytes = b"!<arch>\n".to_vec();
     member(&mut bytes, b"__.SYMDEF", &[0; 8]);
     member(&mut bytes, b"first.o", &object(path));
@@ -85,7 +85,7 @@ fn macho_archive_only_changes_literal_references() {
     report.verify_at(output.path()).unwrap();
 }
 
-fn rejected(mut bytes: Vec<u8>) {
+pub(super) fn rejected(mut bytes: Vec<u8>) {
     let original = bytes.clone();
     let prefix = private();
     let paths = Paths::new(prefix.path(), &[source()]).unwrap();
@@ -220,5 +220,29 @@ fn macho_archive_separates_zero_fill_from_file_ranges() {
         let mut data = with_bss(ROOT);
         put(&mut data, SECTION + offset, value);
         rejected(wrap(&data));
+    }
+}
+
+#[test]
+fn macho_archive_symbols_name_member_headers() {
+    let with_symbol = |offset: u32| {
+        let mut index = 8_u32.to_le_bytes().to_vec();
+        index.extend_from_slice(&0_u32.to_le_bytes());
+        index.extend_from_slice(&offset.to_le_bytes());
+        index.extend_from_slice(&8_u32.to_le_bytes());
+        index.extend_from_slice(b"_symbol\0");
+        let mut bytes = b"!<arch>\n".to_vec();
+        member(&mut bytes, b"__.SYMDEF SORTED", &index);
+        let first = bytes.len() as u32;
+        member(&mut bytes, b"first.o", &object(ROOT));
+        (bytes, first)
+    };
+    let (_, first) = with_symbol(0);
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let (mut bytes, _) = with_symbol(first);
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
+    for offset in [first - 8, first + 8, 8] {
+        rejected(with_symbol(offset).0);
     }
 }

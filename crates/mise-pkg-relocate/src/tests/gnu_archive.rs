@@ -1,0 +1,339 @@
+//! GNU static archives of ELF relocatable objects, as in libpython3.x.a.
+use super::archive::{ROOT, archive, object, source};
+use super::{Paths, Report, binary, fs, private, relocate_trees};
+use std::io::ErrorKind;
+
+#[track_caller]
+fn refused(case: impl std::fmt::Debug, mut bytes: Vec<u8>) {
+    let original = bytes.clone();
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let result = binary::rewrite(&mut bytes, &paths, &mut Report::default());
+    let kind = result.as_ref().map_err(|e| e.kind());
+    assert_eq!(kind, Err(ErrorKind::Unsupported), "{case:?}");
+    assert!(bytes == original, "{case:?} changed the input");
+}
+
+const SHSTRTAB: &[u8] = b"\0.text\0.rodata.str1.1\0.shstrtab\0";
+const TEXT: usize = 1;
+const STRINGS: usize = 2;
+// Section header fields.
+const TYPE: usize = 4;
+const FLAGS: usize = 8;
+const OFFSET: usize = 24;
+const SIZE: usize = 32;
+const ENTSIZE: usize = 56;
+
+fn put(data: &mut [u8], at: usize, value: u64, width: usize) {
+    data[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+}
+
+/// Offset of a field in a section header of an object from [elf].
+fn sh(data: &[u8], index: usize, field: usize) -> usize {
+    let table = u64::from_le_bytes(data[40..48].try_into().unwrap()) as usize;
+    table + 64 * index + field
+}
+
+// An x86-64 ET_REL with code, one merged string section and the section names.
+fn elf(path: &str, text: &[u8]) -> Vec<u8> {
+    let literals = format!("before\0{path}/lib\0{path}\0");
+    let strings = 64 + text.len();
+    let names = strings + literals.len();
+    let table = (names + SHSTRTAB.len()).next_multiple_of(8);
+    let mut data = vec![0; table + 4 * 64];
+    data[..8].copy_from_slice(b"\x7fELF\x02\x01\x01\0");
+    put(&mut data, 16, 1, 2); // ET_REL
+    put(&mut data, 18, 62, 2); // EM_X86_64
+    put(&mut data, 20, 1, 4);
+    put(&mut data, 40, table as u64, 8);
+    put(&mut data, 52, 64, 2);
+    put(&mut data, 58, 64, 2);
+    put(&mut data, 60, 4, 2);
+    put(&mut data, 62, 3, 2);
+    data[64..strings].copy_from_slice(text);
+    data[strings..names].copy_from_slice(literals.as_bytes());
+    data[names..names + SHSTRTAB.len()].copy_from_slice(SHSTRTAB);
+    for (index, name, kind, flags, offset, size, entsize) in [
+        (1, 1, 1, 0x6, 64, text.len(), 0), // .text: SHF_ALLOC | SHF_EXECINSTR
+        (2, 7, 1, 0x32, strings, literals.len(), 1), // SHF_ALLOC | SHF_MERGE | SHF_STRINGS
+        (3, 22, 3, 0, names, SHSTRTAB.len(), 0), // SHT_STRTAB
+    ] {
+        let at = table + 64 * index;
+        put(&mut data, at, name, 4);
+        put(&mut data, at + TYPE, kind, 4);
+        put(&mut data, at + FLAGS, flags, 8);
+        put(&mut data, at + OFFSET, offset as u64, 8);
+        put(&mut data, at + SIZE, size as u64, 8);
+        put(&mut data, at + ENTSIZE, entsize, 8);
+    }
+    data
+}
+
+fn header(bytes: &mut Vec<u8>, name: &str, size: usize) {
+    let fields = if name == "//" {
+        format!("{name:<48}{size:<10}`\n")
+    } else {
+        format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 644)
+    };
+    bytes.extend_from_slice(fields.as_bytes());
+}
+
+fn padded(bytes: &mut Vec<u8>, data: &[u8]) {
+    bytes.extend_from_slice(data);
+    if !bytes.len().is_multiple_of(2) {
+        bytes.push(b'\n');
+    }
+}
+
+// The layout GNU ar writes: a symbol table naming one symbol per object,
+// long names in the `//` member, then the objects.
+fn gnu(objects: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let symbols: Vec<_> = (0..objects.len()).map(|i| format!("symbol{i}")).collect();
+    gnu_with(objects, &symbols)
+}
+
+fn gnu_with(objects: &[(&str, Vec<u8>)], symbols: &[String]) -> Vec<u8> {
+    let mut names = Vec::new();
+    let mut fields = Vec::new();
+    for (name, _) in objects {
+        if name.len() < 16 {
+            fields.push(format!("{name}/"));
+        } else {
+            fields.push(format!("/{}", names.len()));
+            names.extend_from_slice(name.as_bytes());
+            names.extend_from_slice(b"/\n");
+        }
+    }
+    let symbols: Vec<u8> = symbols
+        .iter()
+        .flat_map(|name| format!("{name}\0").into_bytes())
+        .collect();
+    let table = 4 + 4 * objects.len() + symbols.len();
+    let mut at = 8 + 60 + table.next_multiple_of(2);
+    if !names.is_empty() {
+        at += 60 + names.len().next_multiple_of(2);
+    }
+    let mut index = (objects.len() as u32).to_be_bytes().to_vec();
+    for (_, data) in objects {
+        index.extend_from_slice(&(at as u32).to_be_bytes());
+        at += 60 + data.len().next_multiple_of(2);
+    }
+    index.extend_from_slice(&symbols);
+    let mut bytes = b"!<arch>\n".to_vec();
+    header(&mut bytes, "/", index.len());
+    padded(&mut bytes, &index);
+    if !names.is_empty() {
+        header(&mut bytes, "//", names.len());
+        padded(&mut bytes, &names);
+    }
+    for (field, (_, data)) in fields.iter().zip(objects) {
+        header(&mut bytes, field, data.len());
+        padded(&mut bytes, data);
+    }
+    bytes
+}
+
+fn library(path: &str) -> Vec<u8> {
+    let mut odd = elf(path, &[0x90; 8]);
+    odd.push(0);
+    gnu(&[
+        ("getpath.o", elf(path, &[0x90; 8])),
+        ("a-rather-long-object-name.o", odd),
+        ("token.o", elf("no references", &[0xc3; 8])),
+    ])
+}
+
+#[test]
+fn gnu_archive_only_changes_string_literals() {
+    let input = private();
+    let file = input.path().join("libpython3.14.a");
+    fs::write(&file, library(ROOT)).unwrap();
+    let output = private();
+    let report = relocate_trees(&[(source(), file.clone())], output.path(), output.path()).unwrap();
+    let path = &report.objects[0].path;
+    assert_eq!(fs::read(path).unwrap(), library(path.to_str().unwrap()));
+    assert_eq!(fs::read(file).unwrap(), library(ROOT));
+    assert_eq!(report.archives_changed, 1);
+    report.verify_at(output.path()).unwrap();
+}
+
+#[test]
+fn gnu_archive_accepts_aarch64_and_sym64_and_ignores_unreferenced_archives() {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let relocated = paths.by_source[ROOT].to_str().unwrap();
+
+    let arm = |path| {
+        let mut data = elf(path, &[0; 8]);
+        put(&mut data, 18, 183, 2); // EM_AARCH64
+        gnu(&[("arm.o", data)])
+    };
+    let mut bytes = arm(ROOT);
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
+    assert_eq!(bytes, arm(relocated));
+
+    // The same archive with a 64-bit symbol table.
+    let sym64 = |path| {
+        let data = elf(path, &[0; 8]);
+        let index = [&1_u64.to_be_bytes()[..], &0_u64.to_be_bytes(), b"symbol\0"].concat();
+        let mut bytes = b"!<arch>\n".to_vec();
+        header(&mut bytes, "/SYM64/", index.len());
+        padded(&mut bytes, &index);
+        let at = bytes.len() as u64;
+        bytes[68 + 8..68 + 16].copy_from_slice(&at.to_be_bytes());
+        header(&mut bytes, "sym.o/", data.len());
+        padded(&mut bytes, &data);
+        bytes
+    };
+    let mut bytes = sym64(ROOT);
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap());
+    assert_eq!(bytes, sym64(relocated));
+
+    let original = gnu(&[("other.o", elf("no references", &[0; 8]))]);
+    let mut bytes = original.clone();
+    let mut report = Report::default();
+    assert!(!binary::rewrite(&mut bytes, &paths, &mut report).unwrap());
+    assert_eq!((bytes, report.archives_changed), (original, 0));
+}
+
+/// Replace the first occurrence of `from` with `to`, which has the same length.
+fn patched(mut bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let at = memchr::memmem::find(&bytes, from).unwrap();
+    bytes[at..at + to.len()].copy_from_slice(to);
+    bytes
+}
+
+#[test]
+fn gnu_archive_rejects_bad_framing_tables_and_names() {
+    let bytes = library(ROOT);
+    for (from, to) in [
+        (&b"!<arch>"[..], &b"!<thin>"[..]),
+        (b"getpath.o/", b"getpath.c/"),       // not an object
+        (b"getpath.o/", b"get/ath.o/"),       // a path, not a name
+        (b"token.o/ ", b"token.o  "),         // unterminated name
+        (b"/0  ", b"/99 "),                   // outside the name table
+        (b"/0  ", b"/1  "),                   // inside a name
+        (b"0           0", b"x           0"), // mtime
+        (b"644     ", b"648     "),           // mode
+        (b"`\n", b"`x"),
+        (b"-name.o/\n", b"-name.o/x"),
+        (b"symbol0\0", b"symbolsx"), // too few symbol names
+    ] {
+        refused(
+            String::from_utf8_lossy(to),
+            patched(bytes.clone(), from, to),
+        );
+    }
+    // Every symbol must name an object member's header.
+    let symbol = 8 + 60 + 4;
+    for delta in [-1_i64, 1, 60] {
+        let mut bytes = bytes.clone();
+        let at = u32::from_be_bytes(bytes[symbol..symbol + 4].try_into().unwrap());
+        let moved = (i64::from(at) + delta) as u32;
+        bytes[symbol..symbol + 4].copy_from_slice(&moved.to_be_bytes());
+        refused(delta, bytes);
+    }
+    let mut count = bytes.clone();
+    count[8 + 60..8 + 64].copy_from_slice(&u32::MAX.to_be_bytes());
+    refused("count", count);
+    let mut truncated = bytes.clone();
+    truncated.pop();
+    refused("truncated", truncated);
+
+    // Tables after an object, and BSD and GNU members in one archive.
+    let short = gnu(&[("a.o", elf(ROOT, &[0; 8]))]);
+    let index = 8 + 60 + 4 + 4 + "symbol0\0".len();
+    for (field, data) in [("/", &short[68..index]), ("//", b"b.o/\n")] {
+        let mut late = short.clone();
+        header(&mut late, field, data.len());
+        padded(&mut late, data);
+        refused(field, late);
+    }
+    let mut mixed = archive(ROOT);
+    header(&mut mixed, "gnu.o/", object(ROOT).len());
+    padded(&mut mixed, &object(ROOT));
+    refused("mixed", mixed);
+
+    // A reference in either table, while no object has one.
+    let quiet = || elf("no references", &[0; 8]);
+    refused("symbols", gnu_with(&[("a.o", quiet())], &[ROOT.into()]));
+    let mut names = b"!<arch>\n".to_vec();
+    let table = format!("a-rather-long-object-name.o/\n{ROOT}/\n");
+    header(&mut names, "//", table.len());
+    padded(&mut names, table.as_bytes());
+    header(&mut names, "/0", quiet().len());
+    padded(&mut names, &quiet());
+    refused("names", names);
+}
+
+#[test]
+fn gnu_archive_rejects_unsafe_objects_and_sections() {
+    let one = |data: Vec<u8>| gnu(&[("bad.o", data)]);
+    let code = format!("{ROOT}\0");
+    refused("code", one(elf(ROOT, code.as_bytes())));
+
+    let mut cases: Vec<Vec<u8>> = Vec::new();
+    for (at, value, width) in [
+        (5, 2, 1),        // big-endian
+        (4, 1, 1),        // 32-bit
+        (16, 2, 2),       // ET_EXEC
+        (18, 3, 2),       // EM_386
+        (56, 1, 2),       // program headers
+        (40, 1 << 40, 8), // section table outside the object
+    ] {
+        let mut data = elf(ROOT, &[0; 8]);
+        put(&mut data, at, value, width);
+        cases.push(data);
+    }
+    for (field, value) in [
+        (FLAGS, 0x33),  // SHF_WRITE
+        (FLAGS, 0x36),  // SHF_EXECINSTR
+        (FLAGS, 0x832), // SHF_COMPRESSED
+        (FLAGS, 0x12),  // not strings
+        (FLAGS, 0x22),  // not mergeable
+        (TYPE, 7),      // SHT_NOTE
+        (ENTSIZE, 2),
+    ] {
+        let mut data = elf(ROOT, &[0; 8]);
+        let at = sh(&data, STRINGS, field);
+        put(&mut data, at, value, 8);
+        cases.push(data);
+    }
+    // Shrink the strings so the last literal is unterminated.
+    let mut data = elf(ROOT, &[0; 8]);
+    let at = sh(&data, STRINGS, SIZE);
+    let size = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    put(&mut data, at, size - 1, 8);
+    cases.push(data);
+    // Code shares the strings' bytes.
+    let mut data = elf(ROOT, &[0; 8]);
+    let strings = sh(&data, STRINGS, OFFSET);
+    let text = sh(&data, TEXT, OFFSET);
+    data.copy_within(strings..strings + 8, text);
+    cases.push(data);
+    // The strings begin inside the ELF header.
+    let mut data = elf(ROOT, &[]);
+    for (field, delta) in [(OFFSET, -4_i64), (SIZE, 4)] {
+        let at = sh(&data, STRINGS, field);
+        let value = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        put(&mut data, at, value.checked_add_signed(delta).unwrap(), 8);
+    }
+    cases.push(data);
+    // The section table overlaps the strings.
+    let mut data = elf(ROOT, &[0; 8]);
+    let at = sh(&data, STRINGS, OFFSET);
+    let strings = data[at..at + 8].to_vec();
+    data[40..48].copy_from_slice(&strings);
+    cases.push(data);
+    for (i, data) in cases.into_iter().enumerate() {
+        refused(i, one(data));
+    }
+    // Unsupported members fail even without references of their own.
+    for other in [b"BC\xc0\xde".to_vec(), b"plain text\n".to_vec()] {
+        refused(
+            &other,
+            gnu(&[("good.o", elf(ROOT, &[0; 8])), ("other.o", other.clone())]),
+        );
+    }
+}
