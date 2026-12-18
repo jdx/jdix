@@ -98,13 +98,24 @@ pub struct Report {
 impl Report {
     /// Check a completed relocation at its final private prefix against
     /// this trusted report. Recompute aliases and hash every reported tree
-    /// without following symlinks. Hold exclusive access throughout.
-    /// The caller authenticates the report and the original selection.
+    /// without following symlinks, and check that nothing exists in the
+    /// reserved namespace, where dangling references point. Hold exclusive
+    /// access throughout. The caller authenticates the report and the
+    /// original selection.
     pub fn verify_at(&self, prefix: &Path) -> io::Result<()> {
         if self.transform_version != TRANSFORM_VERSION {
             return Err(invalid("unexpected relocation version"));
         }
         tree::check_prefix(prefix)?;
+        for entry in std::fs::read_dir(prefix)? {
+            let name = entry?.file_name();
+            if paths::is_reserved(name.as_encoded_bytes()) {
+                return Err(invalid(format!(
+                    "reserved name {} in relocation prefix",
+                    name.display()
+                )));
+            }
+        }
         let sources = self
             .objects
             .iter()

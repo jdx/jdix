@@ -236,8 +236,10 @@ pub(super) fn references(mut value: &str) -> Result<Vec<(usize, &str)>, BuildErr
 /// only the inputs available, and a path without string context is not one.
 /// Such a path is never mounted, and the sandbox's private `/nix/store`
 /// hides the host's, so it names nothing inside the build. Whatever the
-/// builder creates there besides its outputs fails the build. Relocated
-/// builds still refuse these paths, as they cannot rewrite them.
+/// builder creates there besides its outputs fails the build. Linux dev
+/// shells run in the same sandbox and accept them too. Relocated builds,
+/// macOS store builds and macOS dev shells still refuse them, as they
+/// cannot rewrite them.
 pub(super) fn check_references(
     drv: &Derivation,
     allowed: impl Fn(&str) -> bool,

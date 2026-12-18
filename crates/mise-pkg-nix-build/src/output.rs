@@ -102,6 +102,9 @@ const MAX_NAME: usize = 244;
 const KEEP: usize = STORE.len() + MAX_NAME;
 /// Distinct dangling references one output may contain, as for relocation.
 const MAX_DANGLING: usize = 4096;
+/// Longest base name of a dangling reference, as for relocation. A longer
+/// name fails the audit rather than being kept across reads without bound.
+const MAX_DANGLING_NAME: usize = 4096;
 
 fn nix32_byte(b: u8) -> bool {
     NIX32.contains(&b)
@@ -150,18 +153,20 @@ impl<'a> Scanner<'a> {
             }
             i += 1;
         }
-        self.check_paths(false);
-        let keep = self.window.len().min(KEEP);
-        self.window.drain(..self.window.len() - keep);
+        let unfinished = self.check_paths(false);
+        let len = self.window.len();
+        let keep_from = unfinished.unwrap_or(len).min(len - len.min(KEEP));
+        self.window.drain(..keep_from);
     }
 
     /// Check complete `/nix/store/<hash>-<name>` references against the
     /// exact candidate paths, as relocation will. A name that may continue
-    /// in the next read is checked then. A path whose hash part names no
+    /// in the next read is checked then: its start is returned, so the
+    /// window keeps it whole. A path whose hash part names no
     /// candidate is text to Nix. Record it as dangling, never as a reference.
     /// A different name with a candidate's hash part is a reference to Nix
     /// that relocation cannot map.
-    fn check_paths(&mut self, end: bool) {
+    fn check_paths(&mut self, end: bool) -> Option<usize> {
         let data = &self.window;
         let mut offset = 0;
         while self.foreign.is_none()
@@ -170,8 +175,15 @@ impl<'a> Scanner<'a> {
             let start = offset + position;
             let tail = &data[start + STORE.len()..];
             let n = tail.iter().take_while(|&&b| name_byte(b)).count();
-            if n == tail.len() && !end && n <= MAX_NAME {
-                return;
+            if n > MAX_DANGLING_NAME {
+                self.foreign = Some(format!(
+                    "/nix/store/{}... (store name longer than {MAX_DANGLING_NAME} bytes)",
+                    String::from_utf8_lossy(&tail[..32])
+                ));
+                break;
+            }
+            if n == tail.len() && !end {
+                return Some(start);
             }
             // Ignore mentions of the store directory and scrubbed hashes.
             // Resume at the final slash, which can begin the next reference,
@@ -198,6 +210,7 @@ impl<'a> Scanner<'a> {
             }
             offset = start + STORE.len() + n;
         }
+        None
     }
 
     /// The references found by hash, and the dangling store paths.
@@ -587,6 +600,31 @@ mod tests {
             let (found, dangling) = scanner.finish().unwrap();
             assert_eq!(found, BTreeSet::from([A.into(), SELF.into()]), "{split}");
             assert!(dangling.is_empty());
+        }
+    }
+
+    #[test]
+    fn long_dangling_names_are_kept_whole_across_reads() {
+        let candidates = candidates();
+        let name = format!("{}-{}", "b".repeat(32), "e".repeat(213));
+        let text = format!("{}/nix/store/{name}\n", "x".repeat(65280));
+        let mut scanner = Scanner::new(&candidates);
+        for chunk in text.as_bytes().chunks(65536) {
+            scanner.feed(chunk);
+        }
+        let path = format!("/nix/store/{name}");
+        assert_eq!(
+            scanner.finish(),
+            Ok((BTreeSet::new(), BTreeSet::from([path])))
+        );
+        // Names longer than relocation accepts fail, whole or split.
+        let long = format!("/nix/store/{}-{}\n", "b".repeat(32), "e".repeat(4064));
+        for size in [1, 4096, long.len()] {
+            let mut scanner = Scanner::new(&candidates);
+            for chunk in long.as_bytes().chunks(size) {
+                scanner.feed(chunk);
+            }
+            assert!(scanner.finish().is_err(), "{size}");
         }
     }
 

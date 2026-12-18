@@ -38,6 +38,7 @@ fn dangling_references_point_at_paths_that_never_exist() {
         assert_eq!(bytes.len(), text.len());
         let text = String::from_utf8(bytes).unwrap();
         let root = format!("{}/_", prefix.path().display());
+        let mut targets = Vec::new();
         for (start, _) in text.match_indices(&root) {
             let alias = text[start + root.len()..]
                 .bytes()
@@ -50,6 +51,7 @@ fn dangling_references_point_at_paths_that_never_exist() {
                 "{}",
                 dangling.display()
             );
+            targets.push(dangling.to_owned());
         }
         assert_eq!(text.matches(&root).count(), 3);
         assert!(!text.contains("/nix/store/"));
@@ -63,6 +65,14 @@ fn dangling_references_point_at_paths_that_never_exist() {
             crate::verify_relocated(source.path(), prefix.path(), &objects).unwrap(),
             report
         );
+        // A trusted report also proves nothing exists at a rewritten path.
+        report.verify_at(prefix.path()).unwrap();
+        fs::write(&targets[0], "planted").unwrap();
+        assert_eq!(
+            report.verify_at(prefix.path()).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        fs::remove_file(&targets[0]).unwrap();
         relocated.push(text.replace(&prefix.path().display().to_string(), "PREFIX"));
     }
     // The alias depends only on the reference and the prefix length.
@@ -90,6 +100,10 @@ fn only_references_to_no_object_of_the_closure_dangle() {
     let error = short.rewrite(&mut SOURCE.as_bytes().to_vec()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     assert!(error.to_string().contains("maximum 48 bytes"), "{error}");
+    // Names longer than the output audit accepts are refused too.
+    let long = format!("{}-{}", &HELLO[..43], "a".repeat(4096));
+    let error = paths.rewrite(&mut long.into_bytes()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
     // A store directory keeps every name, so nothing can dangle there.
     let store = Paths::store(Path::new("/tmp/abcde"), &objects).unwrap();
     assert!(store.rewrite(&mut HELLO.as_bytes().to_vec()).is_err());

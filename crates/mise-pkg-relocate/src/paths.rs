@@ -20,6 +20,9 @@ const MIN_HASH_LEN: usize = 26;
 const RESERVED: u8 = b'_';
 /// Distinct dangling references one relocation may rewrite.
 pub(crate) const MAX_DANGLING: usize = 4096;
+/// Longest base name of a dangling reference. The output audit refuses
+/// longer ones too, so both list the same paths.
+const MAX_DANGLING_NAME: usize = 4096;
 
 /// Whether a name under the prefix belongs to the dangling namespace, which
 /// relocation never creates.
@@ -218,6 +221,12 @@ impl Paths {
         let hash = &key.as_bytes()[STORE.len()..STORE.len() + 32];
         if dangling.hashes.contains(hash) {
             return Err(unmapped());
+        }
+        if key.len() - STORE.len() > MAX_DANGLING_NAME {
+            return Err(unsupported(format!(
+                "dangling store reference {}... has a name longer than {MAX_DANGLING_NAME} bytes",
+                &key[..STORE.len() + 32]
+            )));
         }
         // Without room for an alias, no path of the same length is sure
         // not to resolve: dropping the slash makes it relative, and a
