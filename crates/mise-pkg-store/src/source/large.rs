@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::Write;
 
-const MAX_LINK_BYTES: usize = 8 << 20;
+pub(super) const MAX_LINK_BYTES: usize = 8 << 20;
 
 /// Opt-in reader for large pinned source trees such as nixpkgs. The whole NAR
 /// is verified and indexed up front. File bodies stay in the caller's buffer.

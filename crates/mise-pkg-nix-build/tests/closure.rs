@@ -4,6 +4,8 @@
 
 #[path = "closure/develop.rs"]
 mod develop;
+#[path = "closure/directory.rs"]
+mod directory;
 #[path = "closure/fixed_nars.rs"]
 mod fixed_nars;
 #[path = "closure/go_proxy.rs"]
