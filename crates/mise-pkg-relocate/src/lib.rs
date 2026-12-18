@@ -60,6 +60,7 @@ pub struct Report {
     pub text_files_changed: usize,
     pub elf_files_changed: usize,
     pub terminfo_files_changed: usize,
+    pub python_bytecode_changed: usize,
     pub macho_files_signed: usize,
     pub archives_changed: usize,
     pub links_changed: usize,
@@ -113,8 +114,8 @@ impl Report {
 /// names can change with closure membership. Use the full source identities
 /// in the report for comparisons.
 ///
-/// This version handles UTF-8 text, classic terminfo tabset paths,
-/// little-endian ELF64 and little-endian
+/// This version handles UTF-8 text, classic terminfo tabset paths, CPython 3
+/// bytecode, little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.

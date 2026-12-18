@@ -256,6 +256,45 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
 }
 
 #[test]
+fn cpython_bytecode_keeps_its_width_and_header() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    let path = &objects[0].store_path;
+    // Magic, flags, the source hash, then a code object holding a short
+    // ASCII string: type, length and the path, as `marshal` writes them.
+    let pyc = |magic: u16, flags: u32, code: u8| {
+        let mut data = magic.to_le_bytes().to_vec();
+        data.extend_from_slice(b"\r\n");
+        data.extend(flags.to_le_bytes());
+        data.extend([7; 8]);
+        data.extend([code, 0, 0, 0, b'z', path.len() as u8]);
+        data.extend(format!("{path}/lib").bytes());
+        data
+    };
+    // 3.12, 3.14 and 3.15, unchecked hash-based and timestamp-based.
+    for (magic, flags, code) in [(3531, 3, 0xe3), (3627, 3, 0xe3), (3666, 0, b'c')] {
+        let original = pyc(magic, flags, code);
+        let mut data = original.clone();
+        let mut report = Report::default();
+        assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
+        assert_eq!(report.python_bytecode_changed, 1);
+        assert_eq!(data.len(), original.len());
+        assert_eq!(data[..23], original[..23]);
+        assert_ne!(data, original);
+    }
+    // Python 2, unknown flags or something other than a code object.
+    for (magic, flags, code) in [(62211, 0, 0xe3), (3627, 4, 0xe3), (3627, 3, b's')] {
+        let mut data = pyc(magic, flags, code);
+        assert_eq!(
+            binary::rewrite(&mut data, &paths, &mut Report::default())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+    }
+}
+
+#[test]
 fn preserve_store_mentions_and_directory_required_link_suffixes() {
     let objects = jq();
     let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
