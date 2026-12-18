@@ -144,3 +144,37 @@ fn lexical_imports_confine_default_modules_and_relative_imports() {
         assert!(evaluate(&flake).is_err(), "{path}");
     }
 }
+
+// Nix 2.36 canonicalizes a store path string before reading it, so `.`
+// components inside an issued copy are harmless. naersk reads its Cargo
+// manifests with `readDir "${root}/."` and `"${root}/./${name}"`.
+#[test]
+fn copied_paths_ignore_dot_components() {
+    let values = r#"value = builtins.toJSON [
+          (builtins.readFile "${./sub}/./n")
+          (builtins.readFile "${./.}/./sub/./n")
+          (builtins.attrNames (builtins.readDir "${./sub}/."))
+          (builtins.readFileType "${./.}/sub/.")
+          (builtins.pathExists "${./sub}/./missing")
+          (import "${./ok}/.")
+        ];"#;
+    let flake = FLAKE.replace(
+        &FLAKE[FLAKE.find("value =").unwrap()..FLAKE.find("};\n    };").unwrap()],
+        &format!("{values}\n      "),
+    );
+    let result = evaluate(&flake).unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(
+        env["value"],
+        r#"["proof\n","proof\n",["n"],"directory",false,42]"#
+    );
+    for path in [
+        r#""${./sub}/./../plain.nix""#,
+        r#""${./sub}/.//n""#,
+        r#""${./sub}/./""#,
+        r#"builtins.unsafeDiscardStringContext "${./sub}/./n""#,
+    ] {
+        let flake = flake.replace(r#""${./sub}/./n""#, path);
+        assert!(evaluate(&flake).is_err(), "{path}");
+    }
+}

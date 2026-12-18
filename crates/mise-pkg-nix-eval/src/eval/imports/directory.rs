@@ -145,6 +145,14 @@ impl<'a> Eval<'a> {
         } else {
             rest
         };
+        // Nix's canonPath drops `.` components, as in naersk's
+        // `readDir "${root}/."`. `..` and empty components stay invalid.
+        if rest.split('/').any(|component| component == ".") {
+            let rest: Vec<_> = rest.split('/').filter(|c| *c != ".").collect();
+            return Ok(SourcePath::archive_entry(tree, &rest.join("/"))
+                .ok()
+                .map(Rc::new));
+        }
         Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
     }
 
