@@ -154,7 +154,7 @@ impl<'de, 'a> Visitor<'de> for Node<'_, 'a> {
         while let Some(value) = items.next_element_seed(self.child())? {
             ids.push(self.eval.push(Thunk::Done(value)));
         }
-        Ok(Head::List(Rc::new(ids)))
+        Ok(self.eval.list(ids))
     }
 
     fn visit_map<M: MapAccess<'de>>(

@@ -108,7 +108,7 @@ impl<'a> Eval<'a> {
             self.charge(128 + name.len())?;
             names.push(self.push(Thunk::Done(Head::String(name.as_ref().into()))));
         }
-        Ok(Head::List(Rc::new(names)))
+        Ok(self.list(names))
     }
 
     pub(super) fn list_to_attrs(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {

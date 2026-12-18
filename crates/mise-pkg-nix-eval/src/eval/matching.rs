@@ -2,7 +2,6 @@ use super::class::Class;
 use super::{Eval, Head, Id, Thunk};
 use crate::{Error, Result};
 use std::ops::Range;
-use std::rc::Rc;
 
 enum Atom {
     // Separate a quantified capture's start offset from the preceding
@@ -355,6 +354,6 @@ impl<'a> Eval<'a> {
             self.charge(128 + capture.len())?;
             ids.push(self.push(Thunk::Done(Head::String(capture.into()))));
         }
-        Ok(Head::List(Rc::new(ids)))
+        Ok(self.list(ids))
     }
 }

@@ -150,7 +150,7 @@ enum Head<'a> {
     #[cfg(feature = "verified-sources")]
     ArchiveAncestor(&'a str, Option<Rc<SourcePath>>),
     Set(Rc<Fields<'a>>),
-    List(Rc<Vec<Id>>),
+    List(Rc<[Id]>),
     Builtins,
     // Source-only inputs and their opaque outPath never become plain strings.
     Raw(TreeId, Option<Id>),
@@ -164,6 +164,7 @@ enum Head<'a> {
 
 struct Eval<'a> {
     names: field_name::Names<'a>,
+    empty_list: Rc<[Id]>,
     heap: Vec<Thunk<'a>>,
     positions: Vec<(Id, Option<&'a crate::parse::Position>)>,
     order: &'a IdentifierOrder,
@@ -284,6 +285,7 @@ impl<'a> Eval<'a> {
         let mut eval = Self {
             heap: Vec::new(),
             names: Default::default(),
+            empty_list: Rc::default(),
             positions: Vec::new(),
             order,
             budget: WORK_BUDGET,

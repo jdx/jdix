@@ -48,7 +48,7 @@ impl<'a> Eval<'a> {
                     let head = self.input(item, depth + 1)?;
                     ids.push(self.push(Thunk::Done(head)));
                 }
-                Head::List(Rc::new(ids))
+                self.list(ids)
             }
         })
     }
