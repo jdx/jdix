@@ -18,6 +18,9 @@ pub(super) struct Archives<'a> {
     // Plain path lookup must never reveal extra fetchTree inputs or their copies.
     visible_sources: usize,
     first_import: usize,
+    // Trees fetched during evaluation take source IDs from here on.
+    first_fetched: usize,
+    next_fetched: Cell<usize>,
     imports: BTreeMap<(&'a str, &'a str), TreeId>,
     read_outputs: RefCell<BTreeSet<String>>,
     copy_index: Cell<usize>,
@@ -95,7 +98,9 @@ impl<'a> Bundle<'a> {
                 .trees
                 .get(tree.0)
                 .and_then(OnceCell::get)
-                .is_some_and(|archive| archive.source >= archives.first_import)
+                .is_some_and(|archive| {
+                    (archives.first_import..archives.first_fetched).contains(&archive.source)
+                })
         })
     }
 
@@ -195,7 +200,7 @@ impl<'a> Bundle<'a> {
         sources: &[&'a LargeSource<'a>],
         limits: &crate::archive::Limits,
     ) -> Result<(Self, parse::Expr)> {
-        Self::from_archives_with_extras(expression, sources, std::iter::empty(), &[], limits)
+        Self::from_archives_with_extras(expression, sources, std::iter::empty(), &[], limits, false)
     }
 
     pub(crate) fn from_archives_with_extras(
@@ -204,6 +209,7 @@ impl<'a> Bundle<'a> {
         extras: impl Iterator<Item = &'a LargeSource<'a>>,
         outputs: &[crate::verified::ImportedOutput<'a>],
         limits: &crate::archive::Limits,
+        fetches: bool,
     ) -> Result<(Self, parse::Expr)> {
         let bytes = limits
             .bytes
@@ -248,8 +254,15 @@ impl<'a> Bundle<'a> {
         // shares its source bytes and spends the same import budgets.
         // Additional file slots do not increase the number of copied
         // roots or distinct lookups that an evaluation can request.
+        let first_fetched = trees.len();
         let roots = limits.files.min(1024);
-        trees.resize_with(trees.len() + roots, OnceCell::new);
+        // Each fetched tree needs a mount, and usually a root copy.
+        let fetched = if fetches {
+            2 * crate::locked_inputs::MAX_NODES
+        } else {
+            0
+        };
+        trees.resize_with(trees.len() + roots + fetched, OnceCell::new);
         Ok((
             Self {
                 trees: Vec::new(),
@@ -264,6 +277,8 @@ impl<'a> Bundle<'a> {
                     trees,
                     visible_sources: sources.len(),
                     first_import,
+                    first_fetched,
+                    next_fetched: Cell::new(first_fetched),
                     imports,
                     read_outputs: RefCell::default(),
                     canonical: RefCell::default(),
@@ -280,6 +295,20 @@ impl<'a> Bundle<'a> {
             },
             expr,
         ))
+    }
+}
+
+impl<'a> Bundle<'a> {
+    /// Mount a tree fetched during evaluation under its `source` store
+    /// path. Like an extra fetchTree input, only its context can reach it.
+    pub(crate) fn mount_fetched(&self, source: LargeSource<'a>) -> Result<TreeId> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let root = source.source_path().map_err(|_| Error::InvalidSourcePath)?;
+        let id = archives.next_fetched.get();
+        let index = archives.trees.partition_point(|slot| slot.get().is_some());
+        archives.mount(id, Storage::Directory(Rc::new(source)), &root, None)?;
+        archives.next_fetched.set(id + 1);
+        Ok(TreeId::archive(index))
     }
 }
 
@@ -490,7 +519,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
         (ClosureProfile::Standard.limits(), 2048, 48, 3072),
-        (ClosureProfile::Nixpkgs.limits(), 4096, 96, 4608),
+        (ClosureProfile::Nixpkgs.limits(), 4096, 160, 4608),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.

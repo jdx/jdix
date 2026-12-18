@@ -5,7 +5,7 @@ use std::os::unix::fs::symlink;
 
 impl Fixture {
     fn app(&self) -> ResolvedInstallable {
-        let root = self._tmp.path().canonicalize().unwrap();
+        let root = self.tmp.path().canonicalize().unwrap();
         let local = LocalFlake::snapshot(&root, |p| p == Path::new("flake.nix")).unwrap();
         let inputs = local
             .fetch::<io::Empty>(|_| panic!("no flake inputs"))
@@ -60,6 +60,11 @@ fn signed_app_selects_bin_and_keeps_the_program_alias() {
     let runtime = report.objects.pop().unwrap();
     assert!(app.path(&report, &fixture.prefix).is_err());
     report.objects.push(runtime);
+    // Relocation published the file read-only. Root ignores modes.
+    if !rustix::process::geteuid().is_root() {
+        assert!(fs::write(&path, b"changed bytes").is_err());
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(&path, b"changed bytes").unwrap();
     assert!(verify().is_err());
     assert_eq!(fs::read(&path).unwrap(), b"changed bytes");
@@ -155,8 +160,10 @@ fn rejects_escape_and_reentry_even_when_the_final_target_is_in_the_closure() {
         .collect::<Vec<_>>();
     let path = report.objects[0].path.join("file");
     assert_eq!(crate::paths::resolve(&path, &roots).unwrap(), path);
+    let root = &report.objects[0].path;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
     fs::remove_file(&path).unwrap();
-    let outside = fixture._tmp.path().join("outside");
+    let outside = fixture.tmp.path().join("outside");
     symlink(report.objects[1].path.join("file"), &outside).unwrap();
     symlink(outside, &path).unwrap();
     assert_eq!(

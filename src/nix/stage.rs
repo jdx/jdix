@@ -174,30 +174,13 @@ fn discard(marker: &Path, tree: &Path, lock: &File) -> io::Result<()> {
     fs::remove_dir(parked)
 }
 
+// Relocation leaves object trees read-only. Removal restores the owner's
+// access to a populated directory first. A stop between mkdir and chmod can
+// leave an empty directory with no owner permissions at any depth, which is
+// removed without changing its mode.
 fn clear_stage(tree: &Path) -> io::Result<()> {
     for entry in tree.read_dir()? {
-        let entry = entry?;
-        let path = entry.path();
-        if !entry.file_type()?.is_dir() {
-            fs::remove_file(path)?;
-            continue;
-        }
-        // A stop between mkdir and chmod can leave an empty directory
-        // with no owner permissions at any depth. rmdir needs no read
-        // access to the child. Only descend into populated directories.
-        match fs::remove_dir(&path) {
-            Ok(()) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
-                ) =>
-            {
-                clear_stage(&path)?;
-                fs::remove_dir(path)?;
-            }
-            Err(e) => return Err(e),
-        }
+        mise_pkg_relocate::remove_tree(&entry?.path())?;
     }
     Ok(())
 }

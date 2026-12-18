@@ -220,3 +220,50 @@ fn retry_refuses_replaced_staging_directories_and_store_aliases() -> io::Result<
     assert_eq!(fs::read_link(stale)?, prefix);
     Ok(())
 }
+
+// Relocation publishes read-only object trees. A failure after relocation
+// and an interrupted install must both still remove the stage.
+#[test]
+fn cleanup_and_recovery_remove_read_only_trees() -> io::Result<()> {
+    let parent = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let prefix = parent.path().canonicalize()?.join("p");
+    let store = prefix.with_file_name("store");
+    private_dir(&prefix)?;
+    let outside = parent.path().join("outside");
+    fs::create_dir(&outside)?;
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o555))?;
+    let sealed = |tree: &Path| -> io::Result<()> {
+        let object = tree.join("object");
+        fs::create_dir_all(object.join("lib/python3/__pycache__"))?;
+        fs::write(object.join("lib/file"), b"data")?;
+        symlink(&outside, object.join("lib/link"))?;
+        for path in [
+            object.join("lib/file"),
+            object.join("lib/python3/__pycache__"),
+            object.join("lib/python3"),
+            object.join("lib"),
+            object.clone(),
+        ] {
+            let mode = if path.is_dir() { 0o555 } else { 0o444 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    };
+    let marker = recover_stage(&File::open(&prefix)?, &prefix, &store)?;
+    let stage = Stage::create(&prefix, marker.clone())?;
+    let tree = stage.tree.clone();
+    sealed(&tree)?;
+    drop(stage);
+    assert!(!tree.exists() && !marker.exists());
+
+    let stage = Stage::create(&prefix, marker.clone())?;
+    sealed(&stage.tree)?;
+    let tree = interrupt(stage);
+    recover_stage(&File::open(&prefix)?, &prefix, &store)?;
+    assert!(!tree.exists() && !marker.exists());
+    assert_eq!(outside.metadata()?.permissions().mode() & 0o777, 0o555);
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}

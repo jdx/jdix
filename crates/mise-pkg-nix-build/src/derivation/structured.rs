@@ -481,25 +481,28 @@ impl OutputChecks {
                 .collect()
         };
         let disallowed_references = paths("disallowedReferences")?;
-        let mut disallowed_requisites = paths("disallowedRequisites")?;
+        let disallowed_requisites = paths("disallowedRequisites")?;
         if disallowed_references.is_empty() && disallowed_requisites.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let Some(out) = outputs.get("out").filter(|_| outputs.len() == 1) else {
-            return Err(Unsupported(
-                "legacy output denylists require one output named out".into(),
-            ));
-        };
-        // Nix excludes the output itself from legacy recursive checks.
-        disallowed_requisites.remove(&format!("{STORE}{out}"));
-        Ok(BTreeMap::from([(
-            "out".into(),
-            Self {
-                disallowed_references,
-                disallowed_requisites,
-                ..Self::default()
-            },
-        )]))
+        // Like Nix, apply the same lists to every output. Its legacy checks
+        // ignore self references, so each output's recursive check excludes
+        // that output itself, but not its siblings.
+        Ok(outputs
+            .iter()
+            .map(|(name, path)| {
+                let mut disallowed_requisites = disallowed_requisites.clone();
+                disallowed_requisites.remove(&format!("{STORE}{path}"));
+                (
+                    (*name).to_owned(),
+                    Self {
+                        disallowed_references: disallowed_references.clone(),
+                        disallowed_requisites,
+                        ..Self::default()
+                    },
+                )
+            })
+            .collect())
     }
 
     /// Check a built output: its NAR size, its references and its runtime

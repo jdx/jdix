@@ -52,7 +52,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 8;
+pub const TRANSFORM_VERSION: u32 = 10;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -126,6 +126,12 @@ impl Report {
 /// For staged installs, publish the whole output at the reserved prefix only
 /// on success. Discard the output on any error, as it may be partially written.
 ///
+/// On success every object tree is read-only: directories are 0555 and files
+/// 0444, or 0555 if executable. `output` itself stays 0700, so it can still be
+/// renamed into place. Programs therefore cannot write caches back into a
+/// verified tree. Remove trees and partial output with [remove_tree], which
+/// restores the owner's access to each directory on the way down.
+///
 /// Both directories must already exist, be empty, private (0700), user-owned
 /// and exclusively held by the caller. Use a short, stable absolute prefix
 /// such as `$HOME/.p`. No fallback to shared locations is attempted.
@@ -159,9 +165,13 @@ impl Report {
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
-/// In BSD static archives only fixed-width references in the C string
-/// section of unsigned arm64 Mach-O object members can change. These
-/// members are linker inputs and are never individually signed.
+/// In static archives only references in object string literals can change:
+/// in GNU archives, uncompressed read-only merged string sections of x86-64
+/// and arm64 ELF relocatable objects; in BSD archives, the C string section
+/// of unsigned arm64 Mach-O objects. These members are linker inputs and are
+/// never individually signed. Compressed sections, including GCC's LTO
+/// bytecode in fat objects, keep the original paths: a link that uses that
+/// bytecode compiles them in.
 /// Inputs are limited to 256 MiB per file. Signed Mach-O images may grow
 /// to 272 MiB. Verification streams the final bytes with the same upper bound.
 /// Unrecognized binaries without store references are copied unchanged.
@@ -177,6 +187,17 @@ pub fn relocate(
     let paths = paths::Paths::new(prefix, closure)?;
     check_targets(output, prefix)?;
     walk_store(extracted, output, prefix, &paths, closure, None)
+}
+
+/// Remove a relocated tree, a prefix or partial output, including read-only
+/// directories. Never follows links inside the tree, and a final link in
+/// `path` is removed itself. Restores owner access only to `path` and the
+/// directories below it. A missing path is not an error. The ancestors of
+/// `path` are resolved as usual, so pass a canonical path when one of them
+/// could be a link someone else controls. The caller holds exclusive
+/// access, as for relocation.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    tree::remove(path)
 }
 
 /// On Linux, verify an existing private prefix against an independently verified,
@@ -361,6 +382,7 @@ fn copy_all(
     mut state: tree::CopyState,
 ) -> io::Result<Report> {
     state.report.transform_version = TRANSFORM_VERSION;
+    let sealing = state.existing.is_none();
     for (source, input) in sources {
         let path = &paths.by_source[&source.store_path];
         let target = output.join(path.file_name().unwrap());
@@ -372,7 +394,13 @@ fn copy_all(
             tree_sha256,
         });
     }
-    state.finish()
+    let report = state.finish()?;
+    if sealing {
+        for object in &report.objects {
+            tree::seal(&output.join(object.path.file_name().unwrap()))?;
+        }
+    }
+    Ok(report)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
