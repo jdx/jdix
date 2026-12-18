@@ -255,6 +255,12 @@ class Replay(unittest.TestCase):
             scan("wrong")
         self.assertFalse(list(workspace.glob("current-*.json")))
         revision.return_value = self.revision
+        prepared = daily_scan.run("current", workspace, self.root / "prepared", None,
+                                  shard=plan_jobs.bucket_for("new"), jobs=2, narinfos=0, checks=[],
+                                  receipts={}, defer_new=True)
+        self.assertTrue(prepared["prepared"])
+        self.assertFalse((self.root / "prepared").exists())
+        self.assertEqual(len(list(workspace.glob("current-*.json"))), 1)
         with patch.object(daily_scan, "collect", side_effect=OSError("interrupted")):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 scan("first")

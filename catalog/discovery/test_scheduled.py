@@ -1,0 +1,93 @@
+import hashlib
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from catalog.discovery import scheduled
+
+
+class Checkpoints(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name) / "snapshot"
+        self.current = dict(path=scheduled.WORKFLOW, workflow_id=7, run_number=2)
+        repo = dict(full_name=scheduled.REPO)
+        self.run = dict(self.current, id=11, repository=repo, head_repository=repo, head_branch="main",
+                        event="schedule", run_number=1, run_attempt=1, conclusion="success", head_sha="abc")
+        self.item = dict(id=4, name="discovery-11", expired=False, size_in_bytes=1, workflow_run=self.run)
+
+    def responses(self):
+        return [self.current, dict(workflow_runs=[self.run]), dict(total_count=1, artifacts=[self.item])]
+
+    def test_identity(self):
+        with patch.object(scheduled, "api", side_effect=self.responses()):
+            self.assertEqual(scheduled.previous(22, 2), self.item)
+        for target, field, value in [
+            (self.run, "head_repository", dict(full_name="fork/mise-pkg")),
+            (self.run, "head_branch", "other"), (self.run, "event", "pull_request"),
+            (self.run, "workflow_id", 8), (self.run, "run_number", 3), (self.run, "run_attempt", 2),
+            (self.item, "expired", True), (self.item, "workflow_run", dict(id=12)),
+        ]:
+            with self.subTest(field=field), patch.dict(target, {field: value}):
+                with patch.object(scheduled, "api", side_effect=self.responses()), self.assertRaises(ValueError):
+                    scheduled.previous(22, 2)
+        with patch.object(scheduled, "api", side_effect=[self.current, dict(workflow_runs=[])]):
+            with self.assertRaisesRegex(ValueError, "restart"):
+                scheduled.previous(22, 2)
+
+    def archive(self, path, *, data=b"seed"):
+        buf = BytesIO()
+        with ZipFile(buf, "w") as bundle:
+            bundle.writestr("checkpoint.json", json.dumps({"files": {path: hashlib.sha256(b"seed").hexdigest()}}))
+            bundle.writestr(path, data)
+            bundle.writestr("report/result.json", b"obsolete")
+        return buf.getvalue()
+
+    @patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="22", GITHUB_RUN_NUMBER="2", RESTART="false")
+    def test_restore(self):
+        data = self.archive("workspace/capture/.generation")
+        self.item.update(size_in_bytes=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+
+        def download(command, *, stdout, check):
+            self.assertEqual(command[-1], "repos/jdx/mise-pkg/actions/artifacts/4/zip")
+            stdout.write(data)
+
+        with patch.object(scheduled, "api", side_effect=self.responses() * 2):
+            with patch.object(scheduled.subprocess, "run", side_effect=download):
+                with patch.dict(self.item, digest="sha256:" + "0" * 64), self.assertRaisesRegex(ValueError, "digest"):
+                    scheduled.restore(self.root.parent / "bad")
+                scheduled.restore(self.root)
+        marker = self.root / "workspace/capture/.generation"
+        self.assertEqual(marker.read_bytes(), b"seed")
+        self.assertEqual(marker.parent.stat().st_mode & 0o077, 0)
+        self.assertFalse((self.root / "report").exists())
+
+    def test_reject_incomplete_or_escaping_entries(self):
+        for index, path in enumerate(("workspace/../../outside", "/outside", "workspace/missing")):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                scheduled.unpack(BytesIO(self.archive(path, data=b"changed")), self.root / str(index))
+        self.assertFalse((self.root.parent / "outside").exists())
+
+    def test_stop_at_throttle_completion_or_page_limit(self):
+        def page(release, workspace, report, cli, **options):
+            self.assertTrue(options["defer_new"])
+            workspace.mkdir(exist_ok=True)
+            (workspace / "progress").write_text("saved")
+            report.mkdir()
+            return dict(source=dict(release=scheduled.BASE + "nixpkgs-27.05pre1.0123456789ab"),
+                        complete=complete, attempted={"job": outcome}, retry_jobs=[])
+
+        for complete, outcome, calls in [(False, "http_429", 1), (True, "signed_closure", 1),
+                                         (False, "signed_closure", scheduled.PAGES)]:
+            root = self.root / str(calls) / outcome
+            root.mkdir(parents=True)
+            with patch.object(scheduled.daily_scan, "run", side_effect=page) as scan:
+                scheduled.scan(root, None)
+                self.assertEqual(scan.call_count, calls)
+                self.assertTrue((root / "checkpoint.json").exists())

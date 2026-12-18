@@ -1,0 +1,133 @@
+"""Carry one unapproved discovery sweep across trusted main workflow runs."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryFile
+from zipfile import ZipFile
+
+from catalog.discovery import daily_scan
+from catalog.discovery.capture import decode
+from catalog.discovery.discover import require
+from catalog.discovery.release import BASE, RELEASE
+
+REPO = "jdx/mise-pkg"
+WORKFLOW = ".github/workflows/nix-discovery.yml"
+MAX_ARCHIVE = 2 << 30
+MAX_STATE = 1 << 30
+PAGES = 6
+
+
+def api(path):
+    return decode(subprocess.check_output(["gh", "api", f"repos/{REPO}/actions/{path}"]))
+
+
+def previous(run_id, run_number):
+    current = api(f"runs/{run_id}")
+    require(current["path"] == WORKFLOW and current["run_number"] == run_number, "wrong discovery workflow")
+    runs = api(f"workflows/{current['workflow_id']}/runs?branch=main&status=success&per_page=1")
+    require(runs["workflow_runs"], "no successful checkpoint; dispatch with restart to initialize")
+    run = runs["workflow_runs"][0]
+    require(
+        run["workflow_id"] == current["workflow_id"] and run["path"] == WORKFLOW
+        and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
+        and run["head_branch"] == "main" and run["event"] in {"schedule", "workflow_dispatch"}
+        and run["run_number"] < run_number and run["run_attempt"] == 1 and run["conclusion"] == "success",
+        "untrusted or newer discovery run",
+    )
+    items = api(f"runs/{run['id']}/artifacts")
+    require(items["total_count"] == len(items["artifacts"]) == 1, "expected one checkpoint artifact")
+    item = items["artifacts"][0]
+    require(
+        item["name"] == f"discovery-{run['id']}" and item["expired"] is False
+        and item["workflow_run"]["id"] == run["id"]
+        and item["workflow_run"]["head_sha"] == run["head_sha"]
+        and 0 < item["size_in_bytes"] <= MAX_ARCHIVE,
+        "expired or invalid discovery checkpoint",
+    )
+    return item
+
+
+def inventory(root):
+    return {str(path.relative_to(root)): daily_scan.file_checksum(path)
+            for path in (root / "workspace").rglob("*") if not path.is_dir()}
+
+
+def unpack(archive, root):
+    with ZipFile(archive) as bundle:
+        require(sum(entry.file_size for entry in bundle.infolist()) <= MAX_STATE, "oversized discovery snapshot")
+        for entry in bundle.infolist():
+            path = Path(entry.filename)
+            if path.parts[:1] == ("report",) and ".." not in path.parts:
+                continue  # Always rebuild reports from the capture.
+            require(
+                not path.is_absolute() and ".." not in path.parts
+                and (path.parts[:1] == ("workspace",) or path == Path("checkpoint.json")),
+                "unexpected discovery archive path",
+            )
+            if not entry.is_dir():
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with bundle.open(entry) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+    expected = decode((root / "checkpoint.json").read_bytes())["files"]
+    require(expected and inventory(root) == expected, "incomplete discovery checkpoint")
+
+
+def restore(root):
+    require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "dispatch a new run instead of rerunning an old checkpoint")
+    root.mkdir(mode=0o700)
+    if os.environ["RESTART"] == "true":
+        require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "restart requires manual dispatch")
+        return
+    item = previous(int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_NUMBER"]))
+    with TemporaryFile() as archive:
+        subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{item['id']}/zip"], stdout=archive, check=True)
+        require(archive.tell() == item["size_in_bytes"], "wrong checkpoint length")
+        archive.seek(0)
+        checksum = hashlib.sha256()
+        for block in iter(lambda: archive.read(1 << 20), b""):
+            checksum.update(block)
+        require("sha256:" + checksum.hexdigest() == item["digest"], "wrong checkpoint digest")
+        unpack(archive, root)
+
+
+def scan(root, cli):
+    workspace = root / "workspace"
+    report = root / "report"
+    for page in range(PAGES):
+        if page:
+            shutil.rmtree(report)
+        result = daily_scan.run("current", workspace, report, cli, shard=None, jobs=20, narinfos=128,
+                                checks=[], receipts={}, defer_new=True)
+        print(json.dumps(result, sort_keys=True), flush=True)
+        if result.get("prepared") or result["complete"] or result["retry_jobs"]:
+            break
+        if any(outcome.startswith(("transport_failure_", "http_")) and outcome != "http_404"
+               for outcome in result["attempted"].values()):
+            break
+    active = result["source"]["release"].removeprefix(BASE)
+    require(RELEASE.fullmatch(active), "unexpected scheduled release")
+    # Only carry the active release. Prior successful artifacts retain the older reports.
+    for path in workspace.iterdir():
+        if RELEASE.fullmatch(path.name) and path.name != active:
+            shutil.rmtree(path)
+        elif path.name.startswith("current-") and path.name != f"current-{result['approval_sha256']}-all.json":
+            path.unlink()
+    daily_scan.document(root / "checkpoint.json", dict(result=result, files=inventory(root)))
+    require(sum(path.stat().st_size for path in root.rglob("*") if path.is_file()) <= MAX_STATE,
+            "discovery checkpoint exceeds the upload budget")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if len(sys.argv) == 3 and sys.argv[1] == "restore":
+        restore(Path(sys.argv[2]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "scan":
+        scan(Path(sys.argv[2]), Path(sys.argv[3]))
+    else:
+        sys.exit("usage: scheduled restore ROOT | scheduled scan ROOT CLI")

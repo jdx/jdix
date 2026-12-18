@@ -193,6 +193,33 @@ object count and byte totals, and the number of remaining jobs.
 Use the independent approval path to review project identity and verify
 serving-cache evidence before exporting rows.
 
+## Schedule discovery on GitHub Actions
+
+On `main`, dispatch **Nix candidate discovery** with `restart` once. This
+saves the verified channel pin before the first collection request. Dispatch
+again without `restart` to advance it. Set the repository variable
+`NIX_DISCOVERY_ENABLED=true` to run every six hours. This workflow needs
+only read access to repository contents and Actions. It has no publishing,
+signing or native execution steps.
+
+Each run restores the latest successful main run of this workflow, checks
+the artifact digest and the inventory of workspace files, then advances up
+to six pages of 20 jobs and 128 cache requests each. Throttling and pending
+retries stop the run early. The runner carries only the active release into
+the next artifact. A new approval digest starts a new sweep. A completed
+sweep allows a fresh channel lookup on the next run.
+
+Download `discovery-<run id>` from the successful run. Its `checkpoint.json`
+describes the last page and the files used for resumption. Collection runs
+also include `report/result.json` and `report/candidates/` for independent
+review. All evidence comes from public sources. Treat artifacts as public,
+unapproved data. Never add secrets or private receipts to this workspace.
+
+Artifacts expire after three days. Use a new dispatch to retry a failed
+run. If the last successful artifact has expired or is missing, recovery
+stops. Dispatch with `restart` only to abandon that progress and begin
+again. The workflow limits the uncompressed upload to 1 GiB.
+
 ## Compare pinned releases for updates
 
 To locate archived releases for reviewed nixpkgs revisions, pass their full
