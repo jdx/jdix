@@ -231,7 +231,7 @@ impl<'a> Eval<'a> {
                 if name != path {
                     return Err(Error::InvalidSourcePath);
                 }
-                return Ok(Head::String(entry_kind(entry).into()));
+                return Ok(Head::String(entry_kind(&entry).into()));
             }
             Ok((name, Entry::Directory)) => name,
             Ok(_) => return Err(Error::Type("directory for readDir")),
@@ -257,7 +257,7 @@ impl<'a> Eval<'a> {
             self.charge(192 + dir.len() + 2 * name.len())?;
             let key = std::str::from_utf8(name)
                 .map_err(|_| Error::Unsupported("non-UTF-8 directory entry"))?;
-            let kind = entry_kind(child);
+            let kind = entry_kind(&child);
             // The store supplies unique names in byte order.
             let id = self.push(Thunk::Done(Head::String(kind.into())));
             fields.push((key.into(), id));

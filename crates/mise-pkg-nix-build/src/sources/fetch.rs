@@ -2,6 +2,7 @@ use crate::BuildError;
 use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use mise_pkg_store::source::{LargeSource, PinnedArchive, TarballLimits, nar_from_tarball};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
@@ -9,6 +10,19 @@ use std::io::{self, Read};
 // further limited by LargeSource: 256 MiB and 100,000 entries.
 const MAX_NAR_BYTES: usize = 1 << 30;
 const MAX_ENTRIES: usize = 400_000;
+// Cache files kept open for on-demand reads. Further inputs are read into
+// memory, so a large lock cannot exhaust the process's descriptors.
+const MAX_FILES: usize = 64;
+
+// At most a quarter of the soft descriptor limit, so later cache opens,
+// evaluation and builds keep room even under a low limit.
+fn max_files() -> usize {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(soft) = rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
+        return MAX_FILES.min(usize::try_from(soft / 4).unwrap_or(MAX_FILES));
+    }
+    MAX_FILES
+}
 
 mod cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -118,9 +132,14 @@ impl FetchedSources {
         cache: &dyn SourceCache,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        Self::fetch_inner(lock, lock_sha256, cache, false, |request: &Request<'_>| {
-            fetch(request.url)
-        })
+        Self::fetch_inner(
+            lock,
+            lock_sha256,
+            cache,
+            false,
+            max_files(),
+            |request: &Request<'_>| fetch(request.url),
+        )
     }
 
     /// Like [Self::fetch_cached] with a transport that can also send the
@@ -150,7 +169,7 @@ impl FetchedSources {
         cache: &dyn SourceCache,
         send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        Self::fetch_inner(lock, lock_sha256, cache, true, send)
+        Self::fetch_inner(lock, lock_sha256, cache, true, max_files(), send)
     }
 
     /// The `sourceInfo` metadata of a fetched `git` node, or `None` for
@@ -164,6 +183,7 @@ impl FetchedSources {
         lock_sha256: [u8; 32],
         cache: &dyn SourceCache,
         git: bool,
+        mut files: usize,
         mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
         if lock.len() > 256 * 1024 {
@@ -240,7 +260,7 @@ impl FetchedSources {
                 Location::Git { last_modified, rev_count, .. }
                     if last_modified.is_some() || rev_count.is_some()
             );
-            let absent = claims && cache.open(key.1)?.is_none();
+            let absent = claims && cache::open(cache, key.1, key.2, false)?.is_none();
             groups.push((key, pin, shared, absent));
         }
         for ((url, nar_hash, file), pin, shared, absent) in groups {
@@ -250,9 +270,15 @@ impl FetchedSources {
                 entries: entries / copies,
             };
             // A group present at the start that has since gone is downloaded.
-            let cached = if absent { None } else { cache.open(nar_hash)? };
-            let (archive, count) = if let Some(reader) = cached {
-                cache::verify(reader, nar_hash, limits, shared[0], file)?
+            let cached = if absent {
+                None
+            } else {
+                with_room(&mut nars, &mut files, |files| {
+                    cache::open(cache, nar_hash, file, files > 0)
+                })?
+            };
+            let (archive, count) = if let Some(cached) = cached {
+                cache::verify(cached, nar_hash, limits, shared[0], file)?
             } else {
                 let input = match &pin.location {
                     Location::Git {
@@ -283,11 +309,20 @@ impl FetchedSources {
                         download(&mut send, &url, nar_hash, limits, shared[0], file)?
                     }
                 };
-                cache.store(nar_hash, input.0.nar())?;
+                let nar = input.0.nar()?;
+                with_room(&mut nars, &mut files, |_| cache.store(nar_hash, &nar))?;
+                drop(nar);
                 downloads += 1;
-                input
+                if files > 0 {
+                    reopen(cache, nar_hash, limits, file).unwrap_or(input)
+                } else {
+                    input
+                }
             };
-            nar_bytes -= archive.nar().len() * copies;
+            if !archive.is_resident() {
+                files -= 1;
+            }
+            nar_bytes -= archive.nar_size() * copies;
             entries -= count * copies;
             for label in shared {
                 labels.insert(label.to_owned(), nars.len());
@@ -308,13 +343,19 @@ impl FetchedSources {
         &self.lock
     }
 
-    /// One borrowed NAR per non-root node label, as expected by
-    /// [super::FlakeSources::verify]. Shared pins borrow the same bytes.
-    pub fn archives(&self) -> BTreeMap<String, &[u8]> {
+    /// One NAR per non-root node label, as expected by
+    /// [super::FlakeSources::verify]. Shared pins share resident bytes. An
+    /// input read from [SourceCache::open_file] is read and checked again.
+    pub fn archives(&self) -> Result<BTreeMap<String, Cow<'_, [u8]>>, BuildError> {
         self.labels
             .iter()
-            .map(|(label, index)| (label.clone(), self.nars[*index].nar()))
+            .map(|(label, index)| Ok((label.clone(), self.nars[*index].nar()?)))
             .collect()
+    }
+
+    /// Every non-root node label with a fetched archive, in order.
+    pub fn labels(&self) -> impl Iterator<Item = &str> {
+        self.labels.keys().map(String::as_str)
     }
 
     /// Index a complete, verified input archive for direct evaluation
@@ -331,15 +372,72 @@ impl FetchedSources {
             .map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))
     }
 
-    /// The verified NAR of one node label.
-    pub fn nar(&self, label: &str) -> Option<&[u8]> {
-        self.labels.get(label).map(|index| self.nars[*index].nar())
+    /// The verified NAR of one node label. See [Self::archives].
+    pub fn nar(&self, label: &str) -> Result<Option<Cow<'_, [u8]>>, BuildError> {
+        self.labels
+            .get(label)
+            .map(|index| self.nars[*index].nar().map_err(BuildError::Io))
+            .transpose()
     }
 
     /// Number of distinct downloads, excluding cache hits.
     pub fn downloads(&self) -> usize {
         self.downloads
     }
+}
+
+// Run a cache operation. While it fails for lack of descriptors, read a
+// retained archive into memory, close its file and stop retaining more.
+fn with_room<T>(
+    nars: &mut [PinnedArchive],
+    files: &mut usize,
+    mut op: impl FnMut(usize) -> io::Result<T>,
+) -> Result<T, BuildError> {
+    loop {
+        match op(*files) {
+            Err(err) if cache::exhausted(&err) => {
+                *files = 0;
+                let Some(archive) = nars.iter_mut().rev().find(|nar| !nar.is_resident()) else {
+                    return Err(err.into());
+                };
+                // The same verified bytes, checked again against the pin.
+                let limits = TarballLimits {
+                    nar_bytes: archive.nar_size(),
+                    entries: archive.entries(),
+                };
+                let nar = archive.nar()?.into_owned();
+                *archive = limits.verify_nar(nar, &archive.nar_hash())?;
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
+// Read a just-stored directory download back from a reopenable cache so it
+// need not stay in memory. Keep the verified download if the entry cannot
+// be reopened or does not verify.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reopen(
+    cache: &dyn SourceCache,
+    nar_hash: &str,
+    limits: TarballLimits,
+    file: bool,
+) -> Option<(PinnedArchive, usize)> {
+    if file {
+        return None;
+    }
+    let entry = cache.open_file(nar_hash).ok()??;
+    cache::verify(cache::Cached::File(entry), nar_hash, limits, "", false).ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn reopen(
+    _: &dyn SourceCache,
+    _: &str,
+    _: TarballLimits,
+    _: bool,
+) -> Option<(PinnedArchive, usize)> {
+    None
 }
 
 fn download<R: Read>(

@@ -1,7 +1,7 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_name};
-use crate::derivation::{Download, fetch_input, supplied_nar_hash};
+use crate::derivation::{Download, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash};
 use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -494,26 +494,46 @@ impl ClosurePlan {
                         continue;
                     }
                 };
+                // A list among the local sources is read from its NAR here
+                // and installed with them, after its store identity is checked.
                 let list = match download.mirrors() {
                     None => None,
                     Some(src) => {
                         let path = format!("{STORE}{src}");
-                        if !cache.probe(&path)? {
+                        let text = if let Some(nar) = sources.get(&path) {
+                            // Bound it as a cached list's read is, before copying.
+                            match local_file(nar) {
+                                Some(text) if text.len() as u64 <= MAX_MIRRORS => text.to_vec(),
+                                _ => {
+                                    reason.get_or_insert_with(|| {
+                                        format!("{drv}: unsupported mirrors list {path}")
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else if cache.probe(&path)? {
+                            cache.install(&path)?;
+                            match read_list(&cache.objects[&path].path) {
+                                Ok(text) => text,
+                                Err(_) => {
+                                    reason.get_or_insert_with(|| {
+                                        format!("{drv}: unsupported mirrors list {path}")
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else {
                             reason.get_or_insert_with(|| {
                                 format!("mirrors list {path} of {drv} is not in the binary cache")
                             });
                             continue;
-                        }
-                        cache.install(&path)?;
-                        Some((src, path))
+                        };
+                        Some((src, path, text))
                     }
                 };
-                let file = list
-                    .as_ref()
-                    .map(|(_, path)| cache.objects[path].path.as_path());
                 // An unusable mirrors list leaves the choice to a sibling, as
                 // the download is hash-checked whichever one is used.
-                match download.has_url(file) {
+                match download.has_url(list.as_ref().map(|(_, _, text)| text.as_slice())) {
                     Ok(true) => {}
                     Ok(false) => {
                         reason.get_or_insert_with(|| {
@@ -527,7 +547,10 @@ impl ClosurePlan {
                     }
                     Err(e) => return Err(e),
                 }
-                if let Some((src, path)) = list {
+                if let Some((src, path, _)) = list {
+                    if sources.contains_key(&path) {
+                        required_sources.insert(path.clone());
+                    }
                     bindings.insert(Input::Source(src.to_owned()), path);
                 }
                 preferred.insert(base(drv).to_owned());
@@ -728,6 +751,35 @@ impl ClosurePlan {
         }
         Ok(closure)
     }
+}
+
+/// The contents of a canonical NAR holding one regular file, executable or
+/// not, as a local mirrors list. Anything else is `None`. Installing the list
+/// checks its store identity afterwards.
+fn local_file(mut nar: &[u8]) -> Option<&[u8]> {
+    fn token<'n>(nar: &mut &'n [u8]) -> Option<&'n [u8]> {
+        let (len, rest) = nar.split_first_chunk::<8>()?;
+        let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+        let padded = len.checked_next_multiple_of(8)?;
+        let (bytes, rest) = rest.split_at_checked(padded)?;
+        let (value, padding) = bytes.split_at(len);
+        if padding.iter().any(|&b| b != 0) {
+            return None;
+        }
+        *nar = rest;
+        Some(value)
+    }
+    for expected in [b"nix-archive-1".as_slice(), b"(", b"type", b"regular"] {
+        (token(&mut nar)? == expected).then_some(())?;
+    }
+    let mut key = token(&mut nar)?;
+    if key == b"executable" {
+        token(&mut nar)?.is_empty().then_some(())?;
+        key = token(&mut nar)?;
+    }
+    (key == b"contents").then_some(())?;
+    let contents = token(&mut nar)?;
+    (token(&mut nar)? == b")" && nar.is_empty()).then_some(contents)
 }
 
 fn base(path: &str) -> &str {

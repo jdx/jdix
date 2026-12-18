@@ -249,7 +249,7 @@ pub(super) fn snapshot<R: Read>(
     let (archive, _, time) = verify_tree(&objects, rev, None, nar_hash, limits, label)?;
     let hash = match nar_hash {
         Some(hash) => hash.to_owned(),
-        None => mise_pkg_store::source::nar_hash(archive.nar()),
+        None => mise_pkg_store::source::nar_hash(&archive.nar()?),
     };
     Ok((archive, hash, time))
 }

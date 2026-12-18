@@ -1,0 +1,139 @@
+use super::{input, jq, private};
+use crate::paths::{MAX_DANGLING, Paths};
+use crate::relocate;
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+const HELLO: &str = "/nix/store/zhl06xkpkjr8mwnzkgh5xlz0hjxcrwg6-hello-2.12.1";
+const SOURCE: &str = "/nix/store/l5m6qlvfs9sdw14ja3qbzpglcjlb6j1x-source";
+
+#[test]
+fn dangling_references_point_at_paths_that_never_exist() {
+    let objects = jq();
+    let source = private();
+    for object in &objects {
+        fs::create_dir(input(source.path(), object)).unwrap();
+    }
+    let jq = &objects[5];
+    let text = format!("see {HELLO}/bin/hello and {SOURCE}, again {HELLO}\n");
+    fs::write(input(source.path(), jq).join("README"), &text).unwrap();
+    let mut relocated = Vec::new();
+    for _ in 0..2 {
+        let prefix = private();
+        let report = relocate(source.path(), prefix.path(), prefix.path(), &objects).unwrap();
+        assert_eq!(
+            report.dangling,
+            BTreeSet::from([HELLO.to_owned(), SOURCE.to_owned()])
+        );
+        let jq = &report
+            .objects
+            .iter()
+            .find(|o| o.source == *jq)
+            .unwrap()
+            .path;
+        let bytes = fs::read(jq.join("README")).unwrap();
+        assert_eq!(bytes.len(), text.len());
+        let text = String::from_utf8(bytes).unwrap();
+        let root = format!("{}/_", prefix.path().display());
+        let mut targets = Vec::new();
+        for (start, _) in text.match_indices(&root) {
+            let alias = text[start + root.len()..]
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(b))
+                .count();
+            // Nothing exists at a rewritten path, not even a link.
+            let dangling = Path::new(&text[start..start + root.len() + alias]);
+            assert!(
+                dangling.symlink_metadata().is_err(),
+                "{}",
+                dangling.display()
+            );
+            targets.push(dangling.to_owned());
+        }
+        assert_eq!(text.matches(&root).count(), 3);
+        assert!(!text.contains("/nix/store/"));
+        // Relocation created only object aliases in the prefix.
+        for entry in fs::read_dir(prefix.path()).unwrap() {
+            assert_ne!(entry.unwrap().file_name().as_bytes()[0], b'_');
+        }
+        // Checking the installed prefix rewrites the same aliases.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::verify_relocated(source.path(), prefix.path(), &objects).unwrap(),
+            report
+        );
+        // A trusted report also proves nothing exists at a rewritten path.
+        report.verify_at(prefix.path()).unwrap();
+        fs::write(&targets[0], "planted").unwrap();
+        assert_eq!(
+            report.verify_at(prefix.path()).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        fs::remove_file(&targets[0]).unwrap();
+        relocated.push(text.replace(&prefix.path().display().to_string(), "PREFIX"));
+    }
+    // The alias depends only on the reference and the prefix length.
+    assert_eq!(relocated[0], relocated[1]);
+}
+
+#[test]
+fn only_references_to_no_object_of_the_closure_dangle() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    let mut text = HELLO.as_bytes().to_vec();
+    assert!(paths.rewrite(&mut text).unwrap());
+    assert!(text.starts_with(b"/home/user/.p/_"));
+    assert_eq!(paths.dangling(), BTreeSet::from([HELLO.to_owned()]));
+    // A path that shares an object's hash names that object to Nix.
+    let mut renamed = format!("{}-extra", objects[0].store_path).into_bytes();
+    assert_eq!(
+        paths.rewrite(&mut renamed).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    // A dangling path needs room for an alias like any object. Without it,
+    // relocation fails instead of writing a path that could resolve.
+    let long = format!("/{}", "x".repeat(SOURCE.len() - 2));
+    let short = Paths::new(Path::new(&long), &objects).unwrap();
+    let error = short.rewrite(&mut SOURCE.as_bytes().to_vec()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("maximum 48 bytes"), "{error}");
+    // Names longer than the output audit accepts are refused too.
+    let long = format!("{}-{}", &HELLO[..43], "a".repeat(4096));
+    let error = paths.rewrite(&mut long.into_bytes()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    // A store directory keeps every name, so a path outside the closure
+    // moves with the directory, where it is just as absent, and records
+    // nothing as dangling.
+    let store = Paths::store(Path::new("/tmp/abcde"), &objects).unwrap();
+    let mut text = HELLO.as_bytes().to_vec();
+    assert!(store.rewrite(&mut text).unwrap());
+    assert_eq!(text, HELLO.replace("/nix/store", "/tmp/abcde").as_bytes());
+    assert!(store.dangling().is_empty());
+}
+
+#[test]
+fn dangling_references_are_bounded() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    const DIGITS: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+    let mut text = Vec::new();
+    for i in 0..=MAX_DANGLING {
+        let mut hash = vec![b'0'; 32];
+        let (mut n, mut at) = (i, 31);
+        while n > 0 {
+            hash[at] = DIGITS[n % 32];
+            n /= 32;
+            at -= 1;
+        }
+        text.extend_from_slice(b"/nix/store/");
+        text.extend_from_slice(&hash);
+        text.extend_from_slice(b"-x\n");
+    }
+    assert_eq!(
+        paths.rewrite(&mut text).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+}

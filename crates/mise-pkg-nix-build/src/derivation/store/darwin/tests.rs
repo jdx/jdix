@@ -273,6 +273,35 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
     assert!(attrs.references.contains(OUT));
 }
 
+/// Planning binds a reference by its longest prefix that names an input, as
+/// Nix scans references, so text made of name bytes can follow an input's
+/// path. The builder sees it after the private store directory, like the
+/// input itself.
+#[test]
+fn references_continued_by_name_bytes_bind_to_their_input() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let mut doc = document(&format!("{TOOL}.d"));
+    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+    // An output naming `{TOOL}.d` would fail the reference audit.
+    doc["derivations"][MULTI]["args"][2] = json!(MULTI_SCRIPT.replace(
+        "\"$EXTRA\"",
+        "\"$(test \"$EXTRA\" = \"$tool.d\" && echo bound)\""
+    ));
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+    let nodes = graph
+        .execute_each_trusted(&mut BuildCache::default(), None)
+        .unwrap();
+    let [(_, multi, _)] = &nodes[..] else {
+        panic!("expected one node")
+    };
+    let text = fs::read_to_string(&multi["out"].object.path).unwrap();
+    assert_eq!(text.lines().nth(3), Some("bound"));
+}
+
 #[test]
 fn outputs_naming_the_canonical_store_directory_fail() {
     let _serial = serial();

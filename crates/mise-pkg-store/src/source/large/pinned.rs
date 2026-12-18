@@ -1,19 +1,48 @@
 use super::{LargeSource, MAX_LINK_BYTES, VerifiedSource};
 use crate::nar;
-use crate::source::{RootPolicy, Scan, TarballLimits};
+use crate::source::{Backing, Node, RootPolicy, Scan, TarballLimits};
+use std::borrow::Cow;
 use std::io;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod file;
 mod reader;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use file::{Ahead, FileNar};
 pub use reader::ReadNarError;
 
 /// Immutable bytes verified against a caller-supplied pin. No digest or
 /// index from a cache is trusted. Every load must authenticate its own bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The archive and its index are kept together. An archive read with
+/// `TarballLimits::read_nar_file` keeps only the index, its link targets and
+/// a digest of each 16 KiB block. It reads file bodies and copied subtrees
+/// from the file on demand and checks every block against its digest.
 pub struct PinnedArchive {
-    nar: Vec<u8>,
+    data: Data,
+    // Sorted by raw path, the root first.
+    index: Vec<Node>,
     digest: [u8; 32],
-    entries: usize,
-    policy: RootPolicy,
+    nar_size: usize,
+    // Total link target bytes, checked against the evaluation limit on use.
+    link_bytes: usize,
+}
+
+enum Data {
+    Memory(Vec<u8>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    File(FileNar),
+}
+
+impl std::fmt::Debug for PinnedArchive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedArchive")
+            .field("nar_hash", &self.nar_hash())
+            .field("nar_size", &self.nar_size)
+            .field("entries", &self.index.len())
+            .field("resident", &matches!(self.data, Data::Memory(_)))
+            .finish()
+    }
 }
 
 impl TarballLimits {
@@ -48,39 +77,107 @@ impl TarballLimits {
         self.checked_archive(out, digest, RootPolicy::File)
     }
 
+    // The caller has checked the size against LargeSource::MAX_NAR.
     fn checked_archive(
         self,
         nar: Vec<u8>,
         digest: [u8; 32],
         policy: RootPolicy,
     ) -> io::Result<PinnedArchive> {
-        let entries = Scan::<false>::decode(&nar, nar.len(), policy)?.count;
-        if entries > self.entries.min(nar::MAX_NODES) {
+        let scan = Scan::decode(
+            &mut io::Cursor::new(nar.as_slice()),
+            nar.len(),
+            policy,
+            false,
+        )?;
+        let nar_size = nar.len();
+        self.pinned(Data::Memory(nar), scan, nar_size, digest)
+    }
+
+    fn pinned(
+        self,
+        data: Data,
+        scan: Scan,
+        nar_size: usize,
+        digest: [u8; 32],
+    ) -> io::Result<PinnedArchive> {
+        if scan.entries.len() > self.entries.min(nar::MAX_NODES) {
             return Err(nar::invalid("source archive exceeds entry limit"));
         }
         Ok(PinnedArchive {
-            nar,
+            data,
+            index: scan.entries,
             digest,
-            entries,
-            policy,
+            nar_size,
+            link_bytes: scan.link_bytes_used,
         })
     }
 }
 
 impl PinnedArchive {
     /// Exact canonical bytes, for publication or sharing across labels.
-    pub fn nar(&self) -> &[u8] {
-        &self.nar
+    /// An archive read from a file is read again and checked block by block.
+    pub fn nar(&self) -> io::Result<Cow<'_, [u8]>> {
+        match &self.data {
+            Data::Memory(nar) => Ok(Cow::Borrowed(nar)),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Data::File(file) => {
+                let mut nar = Vec::with_capacity(self.nar_size);
+                file.each(0, file.size(), |bytes| {
+                    nar.extend_from_slice(bytes);
+                    Ok(())
+                })?;
+                Ok(Cow::Owned(nar))
+            }
+        }
+    }
+
+    /// Whether the whole archive is held in memory.
+    pub fn is_resident(&self) -> bool {
+        matches!(self.data, Data::Memory(_))
+    }
+
+    /// The exact bytes of an archive held in memory, without copying.
+    pub fn resident_nar(&self) -> Option<&[u8]> {
+        match &self.data {
+            Data::Memory(nar) => Some(nar),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Data::File(_) => None,
+        }
+    }
+
+    /// Uncompressed bytes charged to a caller's aggregate archive budget.
+    pub fn nar_size(&self) -> usize {
+        self.nar_size
+    }
+
+    /// SHA-256 SRI of the complete uncompressed NAR, as matched against the pin.
+    pub fn nar_hash(&self) -> String {
+        crate::source::sri(&self.digest)
     }
 
     /// Number of nodes, including the root, to charge an aggregate input budget.
     pub fn entries(&self) -> usize {
-        self.entries
+        self.index.len()
     }
 
     /// Index for evaluation with the stricter aggregate link target limit.
+    /// The index is built once, when the archive is verified.
     pub fn index(&self) -> io::Result<LargeSource<'_>> {
-        VerifiedSource::index(&self.nar, self.digest, MAX_LINK_BYTES, self.policy).map(LargeSource)
+        if self.link_bytes > MAX_LINK_BYTES {
+            return Err(nar::invalid("source NAR link targets exceed limit"));
+        }
+        let backing = match &self.data {
+            Data::Memory(nar) => Backing::Slice(nar),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Data::File(file) => Backing::File(file),
+        };
+        Ok(LargeSource(VerifiedSource::from_parts(
+            self.digest,
+            self.nar_size,
+            Cow::Borrowed(&self.index),
+            backing,
+        )))
     }
 }
 
@@ -96,12 +193,12 @@ mod file_tests {
         let archive = limits.pin_file(data, hash).unwrap();
         assert_eq!(archive.entries(), 1);
         assert_eq!(archive.index().unwrap().file("").unwrap(), data);
-        assert!(limits.read_nar(archive.nar(), hash).is_err());
-        assert!(VerifiedSource::verify(archive.nar(), hash).is_err());
-        for (nar_bytes, entries) in [(archive.nar().len() - 1, 1), (archive.nar().len(), 0)] {
+        assert!(limits.read_nar(&*archive.nar().unwrap(), hash).is_err());
+        assert!(VerifiedSource::verify(&archive.nar().unwrap(), hash).is_err());
+        for (nar_bytes, entries) in [(archive.nar_size() - 1, 1), (archive.nar_size(), 0)] {
             let small = TarballLimits { nar_bytes, entries };
             assert!(small.pin_file(data, hash).is_err());
-            assert!(small.read_file_nar(archive.nar(), hash).is_err());
+            assert!(small.read_file_nar(&*archive.nar().unwrap(), hash).is_err());
         }
         let mut executable = Vec::new();
         for part in [
@@ -118,7 +215,7 @@ mod file_tests {
             nar::write_string(&mut executable, part).unwrap();
         }
         let dir = nar_from_files([("file", data.as_slice(), false)]).unwrap();
-        let mut trailing = archive.nar().to_vec();
+        let mut trailing = archive.nar().unwrap().to_vec();
         trailing.push(0);
         for nar in [dir, executable, trailing] {
             let hash = nar_hash(&nar);

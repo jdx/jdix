@@ -42,7 +42,7 @@ fn snapshot_retains_empty_dirs_and_links_as_data() {
         .unwrap()
         .find(|(name, _)| *name == b"link")
         .unwrap();
-    assert!(matches!(link, Entry::Symlink {target} if target.as_ref()==b"../outside"));
+    assert!(matches!(link, Entry::Symlink {target} if target==b"../outside"));
 }
 
 #[test]
