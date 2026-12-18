@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 /// Accept Unicode letters and numbers plus common decomposed accents, but
 /// keep punctuation restricted and never normalize the original bytes.
 /// Callers must still check location, byte budget and filesystem safety.
+/// A non-ASCII prefix can break ASCII-only literals in text; see [relocate].
 pub fn has_safe_prefix_chars(path: &Path) -> bool {
     path.to_str().is_some_and(|text| {
         text.chars().all(|c| {
@@ -122,6 +123,13 @@ impl Report {
 /// Both directories must already exist, be empty, private (0700), user-owned
 /// and exclusively held by the caller. Use a short, stable absolute prefix
 /// such as `$HOME/.p`. No fallback to shared locations is attempted.
+///
+/// The prefix may contain the Unicode characters [has_safe_prefix_chars]
+/// accepts. Its bytes replace store references verbatim, including in text
+/// whose syntax allows only ASCII at that point, such as Python bytes
+/// literals. Relocation cannot tell source languages apart and still
+/// succeeds, but such a file no longer parses. Use an ASCII prefix for
+/// closures that may contain one.
 ///
 /// Reserve a separate prefix for each complete closure. Every store path must
 /// leave room for a slash and at least one alias byte after the prefix. When
