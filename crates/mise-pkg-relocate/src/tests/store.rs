@@ -731,6 +731,29 @@ fn store_relocation_keeps_caches_of_linked_sources() {
     assert_eq!(fs::read(copy).unwrap(), pyc(3, &[&local]));
 }
 
+/// nixpkgs patches some sources after compiling them, such as their
+/// shebangs, so cached objects hold stale caches. CPython ignores them, and
+/// a renamed store keeps them stale rather than refusing them.
+#[test]
+fn store_relocation_keeps_stale_caches_stale() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let py = trees[1].1.join("lib/py");
+    fs::create_dir_all(py.join("__pycache__")).unwrap();
+    fs::write(py.join("x.py"), format!("#!{TOOL}/bin/python3\nX = 1\n")).unwrap();
+    // The helper records a hash no source has.
+    fs::write(py.join("__pycache__/x.cpython-312.pyc"), pyc(3, &[TOOL])).unwrap();
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 0);
+    let copy = dir
+        .join(&LIB["/nix/store/".len()..])
+        .join("lib/py/__pycache__/x.cpython-312.pyc");
+    let local = TOOL.replace("/nix/store", dir.to_str().unwrap());
+    assert_eq!(fs::read(copy).unwrap(), pyc(3, &[&local]));
+}
+
 /// Only an ASCII directory keeps ASCII-only strings, such as CPython's short
 /// ASCII constants, valid.
 #[test]
