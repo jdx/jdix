@@ -181,3 +181,384 @@ fn handoff_protects_the_dependency_closure_until_the_next_owner_exits() {
     drop(next);
     assert!(snapshot().objects.iter().all(|d| d.is_candidate()));
 }
+
+#[test]
+fn offline_objects_survive_last_owner_and_exclude_concurrent_installs() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let client = &root.client;
+    assert!(registry.objects(client).unwrap().is_empty());
+    let guard = registry
+        .install(client, ROOT, |key| {
+            assert_eq!(
+                registry.objects(client).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+        .unwrap();
+    let objects = registry.objects(client).unwrap();
+    assert_eq!(objects.len(), 2);
+    assert_eq!(objects[0], *guard.root());
+    assert_eq!(objects[1], guard.objects()[1].object);
+    let id = registry.record_installation(guard.root()).unwrap();
+    drop(guard);
+    let entries = objects
+        .iter()
+        .map(|object| Entry {
+            object,
+            unreferenced_since: None,
+        })
+        .collect::<Vec<_>>();
+    let scan = |now| registry.observe(&inventory(&entries), now, 10).unwrap();
+    assert!(
+        scan(10)
+            .objects
+            .iter()
+            .all(|d| d.unreferenced_since.is_none())
+    );
+    registry.retire_installation(&objects[0], &id).unwrap();
+    assert_eq!(
+        Registry::open(&store).unwrap().objects(client).unwrap(),
+        objects
+    );
+    assert!(scan(20).objects.iter().all(|d| !d.is_candidate()));
+    assert!(scan(30).objects.iter().all(|d| d.is_candidate()));
+}
+
+#[test]
+fn interrupted_evidence_requires_authenticated_warm_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    let expected = cache.install(&store).unwrap().remove(0).object;
+    let client = &cache.client;
+    assert!(registry.objects(client).is_err());
+    let warm = || {
+        registry.install(client, ROOT, |key| {
+            assert!(key.ends_with(".narinfo"));
+            Ok(cache.fetch(key))
+        })
+    };
+    drop(warm().unwrap());
+    assert_eq!(registry.objects(client).unwrap(), vec![expected]);
+    assert!(registry.objects(&Client::default()).is_err());
+    let proof =
+        store.join(".mise-pkg-roots-v1/narinfo-v1/00000000000000000000000000000000.narinfo");
+    let original = fs::read_to_string(&proof).unwrap();
+    fs::write(&proof, original.replace("Sig: test:", "Sig: bad:")).unwrap();
+    assert!(registry.objects(client).is_err());
+    assert!(warm().is_err());
+    fs::write(&proof, "x".repeat(66 * 1024)).unwrap();
+    assert!(registry.objects(client).is_err());
+    let outside = temp.path().join("private");
+    fs::rename(&proof, &outside).unwrap();
+    fs::write(&outside, &original).unwrap();
+    symlink(&outside, &proof).unwrap();
+    assert!(registry.objects(client).is_err());
+    assert!(warm().is_err());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), original);
+}
+
+#[test]
+fn signed_inventory_and_durable_owners_reject_conflicting_edges_in_both_orders() {
+    for pin_first in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let registry = Registry::initialize(&store).unwrap();
+        let cache = fixture();
+        let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+        let changed = Cache::signed(ROOT, ROOT, &bytes, &bytes);
+        let other = identity(&changed);
+        let install = || registry.install(&cache.client, ROOT, |key| Ok(cache.fetch(key)));
+        if pin_first {
+            cache.install(&store).unwrap();
+            registry.pin(&other).unwrap();
+            assert!(install().is_err());
+            drop(
+                registry
+                    .install(&changed.client, ROOT, |key| Ok(changed.fetch(key)))
+                    .unwrap(),
+            );
+        } else {
+            drop(install().unwrap());
+            assert!(registry.lease(&other).is_err());
+            let conflicting = [Entry {
+                object: &other,
+                unreferenced_since: None,
+            }];
+            assert!(registry.plan(&inventory(&conflicting), 1, 0).is_err());
+            assert!(registry.observe(&inventory(&conflicting), 1, 0).is_err());
+            assert!(registry.pin(&other).is_err());
+            assert!(registry.record_installation(&other).is_err());
+            assert!(
+                registry
+                    .install(&changed.client, ROOT, |key| Ok(changed.fetch(key)))
+                    .is_err()
+            );
+        }
+        let objects = registry.objects(&cache.client).unwrap();
+        let entries = [Entry {
+            object: &objects[0],
+            unreferenced_since: None,
+        }];
+        assert_eq!(
+            registry.plan(&inventory(&entries), 1, 0).unwrap().objects[0].is_candidate(),
+            !pin_first
+        );
+    }
+}
+
+#[test]
+fn partial_archive_failure_keeps_evidence_only_for_verified_dependencies() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let mut archives = 0;
+    let install = registry.install(&root.client, ROOT, |key| {
+        if key.starts_with("nar/") {
+            archives += 1;
+            if archives == 2 {
+                return Err(io::Error::other("interrupted"));
+            }
+        }
+        Ok(if key.starts_with('1') {
+            dep.fetch(key)
+        } else {
+            root.fetch(key)
+        })
+    });
+    assert!(install.is_err());
+    assert!(store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
+    assert_eq!(
+        registry
+            .objects(&root.client)
+            .unwrap()
+            .iter()
+            .map(|o| o.store_path.as_str())
+            .collect::<Vec<_>>(),
+        [DEP]
+    );
+    assert!(registry.observe(&inventory(&[]), 1, 0).is_err());
+    let mut downloads = 0;
+    drop(
+        registry
+            .install(&root.client, ROOT, |key| {
+                downloads += usize::from(key.starts_with("nar/"));
+                Ok(if key.starts_with('1') {
+                    dep.fetch(key)
+                } else {
+                    root.fetch(key)
+                })
+            })
+            .unwrap(),
+    );
+    assert_eq!(downloads, 1);
+    assert_eq!(registry.objects(&root.client).unwrap().len(), 2);
+}
+
+#[test]
+fn conflicting_inventory_cannot_block_an_existing_lease_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let first = fixture();
+    let object = first.install(&store).unwrap().remove(0).object;
+    let lease = registry.lease(&object).unwrap();
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let attempt = || {
+        registry.install(&root.client, ROOT, |key| {
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+    };
+    let directory = store.join(".mise-pkg-roots-v1/narinfo-v1");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let broken = directory.join("11111111111111111111111111111111.narinfo");
+    fs::write(&broken, b"broken").unwrap();
+    assert!(attempt().is_err());
+    fs::rename(&broken, temp.path().join("outside")).unwrap();
+    // Even without a later failure the current lease has priority.
+    assert!(attempt().is_err());
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    lease.record_receipt().unwrap();
+    drop(lease);
+    assert!(attempt().is_err());
+    drop(
+        registry
+            .install(&first.client, ROOT, |key| Ok(first.fetch(key)))
+            .unwrap(),
+    );
+    drop(
+        registry
+            .install(&dep.client, DEP, |key| Ok(dep.fetch(key)))
+            .unwrap(),
+    );
+    assert_eq!(registry.objects(&first.client).unwrap()[0], object);
+}
+
+#[test]
+fn known_conflict_never_publishes_an_unrecorded_dependency() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let original = fixture();
+    drop(
+        registry
+            .install(&original.client, ROOT, |key| Ok(original.fetch(key)))
+            .unwrap(),
+    );
+    let before = registry.objects(&original.client).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let changed = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let result = registry.install(&changed.client, ROOT, |key| {
+        assert!(key.ends_with(".narinfo"), "unexpected archive fetch");
+        Ok(if key.starts_with('1') {
+            dep.fetch(key)
+        } else {
+            changed.fetch(key)
+        })
+    });
+    assert!(result.is_err());
+    assert!(!store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
+    assert_eq!(registry.objects(&original.client).unwrap(), before);
+}
+
+#[test]
+fn concurrent_conflict_preserves_the_winner_and_the_losers_verified_dependency() {
+    for (same_bytes, pin) in [(true, false), (true, true), (false, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let registry = Registry::initialize(&store).unwrap();
+        let original = fixture();
+        let bytes = nar(&[
+            "(",
+            "type",
+            "regular",
+            "contents",
+            if same_bytes { "data" } else { "other" },
+            ")",
+        ]);
+        let changed = Cache::signed(ROOT, DEP, &bytes, &bytes);
+        let dep = Cache::signed(DEP, "", &bytes, &bytes);
+        let mut admitted = false;
+        let result = registry.install(&changed.client, ROOT, |key| {
+            if key.starts_with("nar/") {
+                // Deterministically finish another install after admission
+                // but before the losing writer publishes its dependency.
+                assert!(!admitted);
+                admitted = true;
+                let winner = registry
+                    .install(&original.client, ROOT, |key| Ok(original.fetch(key)))
+                    .unwrap();
+                if pin {
+                    registry.pin(winner.root()).unwrap();
+                }
+            }
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                changed.fetch(key)
+            })
+        });
+        assert!(admitted && result.is_err());
+        let objects = registry.objects(&original.client).unwrap();
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[0], identity(&original));
+        assert_eq!(objects[1].store_path, DEP);
+        let entries = objects
+            .iter()
+            .map(|object| Entry {
+                object,
+                unreferenced_since: None,
+            })
+            .collect::<Vec<_>>();
+        let plan = registry.observe(&inventory(&entries), 1, 0).unwrap();
+        assert_eq!(plan.objects[0].is_candidate(), !pin);
+        assert!(plan.objects[1].is_candidate());
+    }
+}
+
+#[test]
+fn conflicting_lease_during_fetch_prevents_publication_without_proof() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let cache = fixture();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let other = identity(&Cache::signed(ROOT, ROOT, &bytes, &bytes));
+    let mut lease = None;
+    let result = registry.install(&cache.client, ROOT, |key| {
+        if key.starts_with("nar/") {
+            lease = Some(registry.lease(&other).unwrap());
+        }
+        Ok(cache.fetch(key))
+    });
+    assert!(lease.is_some() && result.is_err());
+    assert!(!store.join(ROOT.strip_prefix(PREFIX).unwrap()).exists());
+    assert!(registry.objects(&cache.client).unwrap().is_empty());
+    drop(lease);
+    drop(
+        registry
+            .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+            .unwrap(),
+    );
+    assert_eq!(registry.objects(&cache.client).unwrap(), [identity(&cache)]);
+}
+
+#[test]
+fn dependency_has_its_proof_before_the_next_transport_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let registry = Registry::initialize(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    let alternate = Cache::signed(DEP, DEP, &bytes, &bytes);
+    let other = alternate
+        .client
+        .resolve(DEP, |key| Ok(alternate.fetch(key)))
+        .unwrap()
+        .remove(0);
+    let mut archives = 0;
+    let install = registry
+        .install(&root.client, ROOT, |key| {
+            if key.starts_with("nar/") {
+                archives += 1;
+                if archives == 2 {
+                    assert!(registry.pin(&other).is_err());
+                    assert!(registry.lease(&other).is_err());
+                }
+            }
+            Ok(if key.starts_with('1') {
+                dep.fetch(key)
+            } else {
+                root.fetch(key)
+            })
+        })
+        .unwrap();
+    assert_eq!(archives, 2);
+    drop(install);
+    assert_eq!(registry.objects(&root.client).unwrap().len(), 2);
+}

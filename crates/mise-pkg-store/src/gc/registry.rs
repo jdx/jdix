@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 mod history;
 mod install;
+mod inventory;
 pub use install::LeasedInstall;
 
 const DIRECTORY: &str = ".mise-pkg-roots-v1";
@@ -225,7 +226,8 @@ impl Registry {
     }
 
     /// Lease a verified identity before installation or use. A live lease
-    /// for a still-missing object prevents a complete plan.
+    /// for a still-missing object prevents a complete plan. If inventory
+    /// evidence exists, the lease must match its signed identity.
     pub fn lease<'a>(&'a self, object: &'a Object) -> io::Result<Lease<'a>> {
         Ok(Lease {
             registry: self,
@@ -273,6 +275,11 @@ impl Registry {
             }
         }
         owner::check_claims(&directory, object)?;
+        if let Some(proofs) = inventory::check_identity(&directory, object)? {
+            // A writer can fail after the proof rename but before syncing
+            // it. A durable root must not outlive that identity commitment.
+            sync_directory(&proofs)?;
+        }
         Ok(guard)
     }
 
@@ -283,7 +290,11 @@ impl Registry {
         let (name, record) = encode(kind, object)?;
         let path = directory.join(name);
         let dir = if kind == RootKind::Lease {
-            StoreLock::shared(dir)?
+            let guard = StoreLock::shared(dir)?;
+            // A concurrent inventory writer checks live leases under the
+            // exclusive side of this lock. Check the reverse order here.
+            inventory::check_identity(&directory, object)?;
+            guard
         } else {
             self.prepare_durable(object, &activity, dir)?
         };
@@ -356,20 +367,39 @@ impl Registry {
             return Err(invalid(Error::Incomplete));
         }
         let mut roots = inventory.roots.to_vec();
-        self.read_roots(&graph, &mut roots)?;
+        self.check_roots(|path, kind| {
+            let object = graph
+                .get(path)
+                .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
+                .object;
+            roots.push(Root {
+                kind,
+                store_path: &object.store_path,
+                nar_hash: &object.nar_hash,
+            });
+            Ok(Some(object))
+        })?;
+        let registry = self.store.join(DIRECTORY);
         for entry in inventory.entries {
+            inventory::check_identity(&registry, entry.object)?;
             store::verify_inventory_object(&self.store, entry.object)?;
         }
         Ok((graph, roots))
     }
 
-    fn read_roots<'a>(&self, graph: &Graph<'a>, roots: &mut Vec<Root<'a>>) -> io::Result<()> {
+    // Hold either the exclusive store lock (complete scan) or the exclusive
+    // registry lock (recording one closure). Only a partial scan may skip
+    // unrelated roots. Both must account for live, non-durable leases.
+    fn check_roots<'a>(
+        &self,
+        mut lookup: impl FnMut(&str, RootKind) -> io::Result<Option<&'a Object>>,
+    ) -> io::Result<()> {
         let directory = self.store.join(DIRECTORY);
         store::open_private(&directory)?;
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name == history::DIRECTORY {
+            if name == history::DIRECTORY || name == inventory::DIRECTORY {
                 store::open_private(&entry.path())?;
                 continue;
             }
@@ -411,19 +441,13 @@ impl Registry {
                     Err(e) => return Err(e),
                 }
             }
-            let object = graph
-                .get(path)
-                .ok_or_else(|| invalid(Error::Missing(path.to_owned())))?
-                .object;
+            let Some(object) = lookup(path, kind)? else {
+                continue;
+            };
             let (expected_name, expected) = encode(kind, object)?;
             if (!owned && name != expected_name.as_str()) || record != expected {
                 return Err(invalid("registered root disagrees with signed metadata"));
             }
-            roots.push(Root {
-                kind,
-                store_path: &object.store_path,
-                nar_hash: &object.nar_hash,
-            });
         }
         Ok(())
     }
@@ -482,11 +506,21 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
     Ok((name, record))
 }
 
+// Bind local records to all signed fields, including references, not just NAR bytes.
+fn identity(object: &Object) -> io::Result<[u8; 32]> {
+    let (_, record) = encode(RootKind::Lease, object)?;
+    Ok(Sha256::digest(record).into())
+}
+
 fn lease_name(record: &str) -> String {
     format!("lease-{:x}", Sha256::digest(record.as_bytes()))
 }
 
 fn read_record(path: &Path) -> io::Result<(File, String)> {
+    read_private_record(path, MAX_RECORD)
+}
+
+fn read_private_record(path: &Path, limit: u64) -> io::Result<(File, String)> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let file = File::from(open(path, flags, Mode::empty())?);
     let meta = file.metadata()?;
@@ -494,11 +528,14 @@ fn read_record(path: &Path) -> io::Result<(File, String)> {
         || meta.uid() != rustix::process::geteuid().as_raw()
         || meta.nlink() != 1
         || meta.mode() & 0o077 != 0
-        || meta.len() > MAX_RECORD
+        || meta.len() > limit
     {
         return Err(invalid("unsafe root record"));
     }
     let mut text = String::new();
-    (&file).take(MAX_RECORD + 1).read_to_string(&mut text)?;
+    (&file).take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(invalid("oversized registry record"));
+    }
     Ok((file, text))
 }
