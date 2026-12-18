@@ -265,16 +265,16 @@ impl<'a> Eval<'a> {
                 if flake_root {
                     bundle.register_root_copy(tree, &copied)?;
                 }
-                // The root of a filtered view keeps no archive bytes. Export
+                // The root of a filtered view keeps no archive bytes. Rebuild
                 // the filtered copy's archive under the new name instead.
-                let filtered_root = flake_root && bundle.filtered_copy(tree).is_some();
-                if filtered_root && let Some(nar) = self.identities.generated_sources.get(root) {
-                    let nar = nar.clone();
-                    self.charge(nar.len())?;
+                let view = bundle.filtered_copy(tree).filter(|_| flake_root);
+                let filtered_root = view.is_some();
+                if let Some(view) = view {
+                    let name = root.rsplit('/').next().unwrap();
                     self.identities
-                        .generated_sources
+                        .filtered_copies
                         .entry(copied.clone())
-                        .or_insert(nar);
+                        .or_insert_with(|| (view, name.to_owned()));
                 }
                 if self.identities.records.is_some() && !filtered_root {
                     let imported = bundle.is_import_tree(tree);
