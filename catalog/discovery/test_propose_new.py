@@ -178,6 +178,9 @@ class Propose(unittest.TestCase):
     def test_only_recent_trusted_first_attempts_on_main_are_used(self):
         now = 1_800_000_000
 
+        def listed(runs, total=None):
+            return dict(workflow_runs=runs, total_count=len(runs) if total is None else total)
+
         def run(number, age=3600, **changes):
             created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
             value = dict(id=number, path=propose.WORKFLOW, head_branch="main", event="workflow_run",
@@ -189,7 +192,7 @@ class Propose(unittest.TestCase):
         runs = [run(9, run_attempt=2), run(8, head_branch="feature"), run(7, event="pull_request"),
                 run(6, head_repository=dict(full_name="fork/mise-pkg")), run(5), run(4, event="workflow_dispatch"),
                 run(3, age=propose.RECEIPT_SECONDS + 1)]
-        with patch.object(propose.scheduled, "api", return_value=dict(workflow_runs=runs)):
+        with patch.object(propose.scheduled, "api", return_value=listed(runs)):
             self.assertEqual(propose.recent_runs(now), [5, 4])
         # Full pages of runs without current passes, even ones created long
         # ago, lead to the next page: a run created before the window may
@@ -197,14 +200,25 @@ class Propose(unittest.TestCase):
         busy = [run(1000 + i, run_attempt=2) for i in range(100)]
         stale = [run(2000 + i, age=propose.RECEIPT_SECONDS + 60) for i in range(100)]
         delayed = [run(2)]
-        with patch.object(propose.scheduled, "api", side_effect=[dict(workflow_runs=busy), dict(workflow_runs=stale),
-                                                                 dict(workflow_runs=delayed)]) as api:
+        with patch.object(propose.scheduled, "api", side_effect=[listed(busy, 201), listed(stale, 201),
+                                                                 listed(delayed, 201)]) as api:
             self.assertEqual(propose.recent_runs(now), [2])
         self.assertIn("page=3", api.call_args.args[0])
         since = time.gmtime(now - propose.RECEIPT_SECONDS - propose.RUN_LIFETIME_SECONDS)
         self.assertIn("created=%3E%3D" + time.strftime("%Y-%m-%dT%H:%M:%SZ", since), api.call_args.args[0])
-        with (patch.object(propose.scheduled, "api", return_value=dict(workflow_runs=busy)),
+        with (patch.object(propose.scheduled, "api", return_value=listed(busy)),
               self.assertRaisesRegex(ValueError, "too many verification runs")):
+            propose.recent_runs(now)
+        # A run that finished mid-listing repeats one run on the next page and
+        # pushes another past it: the duplicate is dropped and the listing,
+        # short of the API's count, is read again.
+        shifted = [listed(busy, total=101), listed([busy[-1]], total=101),
+                   listed(busy, total=101), listed([run(2)], total=101)]
+        with patch.object(propose.scheduled, "api", side_effect=shifted) as api:
+            self.assertEqual(propose.recent_runs(now), [2])
+        self.assertEqual(api.call_count, 4)
+        with (patch.object(propose.scheduled, "api", return_value=listed([run(2)], total=5)),
+              self.assertRaisesRegex(ValueError, "kept changing")):
             propose.recent_runs(now)
         with patch.object(propose.scheduled, "api", return_value=runs[0]), self.assertRaises(ValueError):
             propose.verified_run(9)

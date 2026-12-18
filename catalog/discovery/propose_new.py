@@ -67,15 +67,28 @@ def recent_runs(now):
         return datetime.fromisoformat(run[field].replace("Z", "+00:00")).timestamp()
 
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - RECEIPT_SECONDS - RUN_LIFETIME_SECONDS))
-    found = []
-    for page in range(1, MAX_RUN_PAGES + 1):
-        runs = scheduled.api(f"workflows/nix-native.yml/runs?branch=main&status=success&created=%3E%3D{since}"
-                             f"&per_page=100&page={page}")
-        found += [run["id"] for run in runs["workflow_runs"]
-                  if usable(run) and at(run, "updated_at") > now - RECEIPT_SECONDS]
-        if len(runs["workflow_runs"]) < 100:
-            return found
-    raise ValueError("too many verification runs to read; dispatch with a native_run ID")
+
+    def listing():
+        seen = {}
+        for page in range(1, MAX_RUN_PAGES + 1):
+            runs = scheduled.api(f"workflows/nix-native.yml/runs?branch=main&status=success&created=%3E%3D{since}"
+                                 f"&per_page=100&page={page}")
+            for run in runs["workflow_runs"]:
+                seen.setdefault(run["id"], run)
+            if len(runs["workflow_runs"]) < 100:
+                return seen, runs["total_count"]
+        raise ValueError("too many verification runs to read; dispatch with a native_run ID")
+
+    # Offset pages can shift while they are read: a run that finishes moves
+    # later ones down a page, and runs created in the same second may swap.
+    # Duplicates are dropped; a listing that saw fewer runs than the API
+    # counts is read again rather than trusted.
+    for _ in range(3):
+        seen, total = listing()
+        if len(seen) >= total:
+            return [run["id"] for run in seen.values()
+                    if usable(run) and at(run, "updated_at") > now - RECEIPT_SECONDS]
+    raise ValueError("the verification run listing kept changing while it was read")
 
 
 def fetch(run_id, destination, *, required=True):
