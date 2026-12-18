@@ -16,7 +16,9 @@ pub use fetch::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use shallow::ShallowGitSources;
 
-pub use fetch::{FetchedSources, GitSourceInfo, Request, SourceCache};
+pub use fetch::{
+    FetchedSources, GitSourceInfo, LockedFetchPolicy, LockedFetches, Request, SourceCache,
+};
 
 use crate::BuildError;
 use mise_pkg_nix_eval::locked_inputs::{self, Graph, Source};

@@ -12,6 +12,21 @@ pub trait SourceCache {
 
     /// Publish a verified input atomically, tolerating concurrent writers.
     fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()>;
+
+    /// The small JSON record [super::LockedFetches] stored under `key`: the
+    /// NAR hash and time of a fetched tree. Hash the key before using it as
+    /// a file name. Without records, every such fetch downloads again.
+    fn open_record(&self, _key: &str) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Publish a record atomically, keeping any record already under `key`:
+    /// the first one published wins, and concurrent fetches adopt it. A
+    /// record maps a GitHub commit to a NAR hash, so the cache must be as
+    /// trusted as the store.
+    fn store_record(&self, _key: &str, _record: &str) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(super) struct Disabled;

@@ -21,7 +21,7 @@ fn literal_split_interleaves_fields_and_capture_lists() {
 #[test]
 fn split_checks_pattern_before_text_and_charges_per_match() {
     for re in [
-        "", ".*", "(a|ab)", "^xy", "xy$", "[a-z]", "()", "(x)(y)", "a{1,2}", r"\\-", r"\\d",
+        "", ".*", "(a|ab)", "^xy", "xy$", "[^a-z]", "()", "(x)(y)", "a{1,2}", r"\\-", r"\\d",
     ] {
         assert!(
             matches!(
@@ -44,6 +44,32 @@ fn split_checks_pattern_before_text_and_charges_per_match() {
         )),
         Err(Error::Limit)
     );
+}
+
+#[test]
+fn single_ascii_classes_split_one_byte_at_a_time() {
+    // Verified against Nix 2.36. nixvim converts camelCase option names
+    // to snake_case with the first pattern.
+    for source in [
+        r#"builtins.split "([A-Z])" "fooBarBAZ" == ["foo" ["B"] "ar" ["B"] "" ["A"] "" ["Z"] ""]"#,
+        r#"builtins.split "([A-Z])" "" == [""]"#,
+        r#"builtins.split "([A-Z])" "nocaps" == ["nocaps"]"#,
+        r#"builtins.split "[A-Z]" "λAβ" == ["λ" [] "β"]"#,
+        r#"builtins.split "([[:upper:]])" "camelCaseX" == ["camel" ["C"] "ase" ["X"] ""]"#,
+        r#"builtins.split "[.]" "a.b" == ["a" [] "b"]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+    // Nix splits multibyte characters with a negated class.
+    for pattern in ["[^a-z]", "([^A-Z])", "[[:upper:]]?"] {
+        assert!(
+            matches!(
+                evaluate(&format!(r#"builtins.split "{pattern}" "aλ""#)),
+                Err(Error::Unsupported(_))
+            ),
+            "{pattern}"
+        );
+    }
 }
 
 #[test]

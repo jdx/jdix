@@ -3,7 +3,6 @@ use crate::{Restored, StoreObject, relocate_store, restore_store};
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use tempfile::TempDir;
 
 const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
 const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
@@ -17,13 +16,14 @@ fn object(store_path: &str) -> StoreObject {
 }
 
 /// A fresh directory exactly as long as `/nix/store`, like the builder uses.
-fn store_dir() -> TempDir {
+fn store_dir() -> super::Temp {
     tempfile::Builder::new()
         .prefix("")
         .rand_bytes(5)
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap()
+        .into()
 }
 
 fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {

@@ -233,7 +233,7 @@ pub enum Value {
 }
 
 /// An untrusted shallow Git request. Match against independent grants
-/// before any I/O. An expression can never authorize a download.
+/// before any I/O. An expression can never authorize a Git download.
 #[cfg(feature = "verified-sources")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShallowGitRequest {
@@ -274,6 +274,11 @@ pub enum Error {
     Overflow,
     DivisionByZero,
     Throw(String),
+    /// Nix refuses this in pure evaluation mode, for example an unlocked
+    /// fetch. The message is Nix's own.
+    PureEval(String),
+    /// A locked fetch during evaluation failed or did not match its hash.
+    Fetch(String),
     /// A lookup path such as `<nixpkgs>` with no search path configured.
     /// Pure evaluation has none, and `NIX_PATH` is never consulted.
     LookupPath(String),
@@ -328,6 +333,8 @@ impl fmt::Display for Error {
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::Overflow => f.write_str("integer overflow"),
             Self::Throw(message) => f.write_str(message),
+            Self::PureEval(message) => f.write_str(message),
+            Self::Fetch(message) => write!(f, "fetching {message}"),
             Self::LookupPath(name) => {
                 write!(
                     f,

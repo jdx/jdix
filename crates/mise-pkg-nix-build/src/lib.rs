@@ -100,11 +100,14 @@ pub use mise_pkg_nix_eval::locked_inputs::{
     FetchPin, Location as FetchLocation, nixos_release_path,
 };
 pub use mise_pkg_nix_eval::verified::{
-    ClosureProfile, EvaluationStep, FetchTree, FlakeClosure, ImportedOutput, Installable,
-    ResolvedInstallable,
+    ClosureProfile, EvaluationStep, FetchTree, FetchedArchive, FlakeClosure, ImportedOutput,
+    Installable, LockedFetch, LockedFetcher, ResolvedInstallable,
 };
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
-pub use sources::{BoundSource, FetchedSources, FlakeSources, GitSourceInfo, Request, SourceCache};
+pub use sources::{
+    BoundSource, FetchedSources, FlakeSources, GitSourceInfo, LockedFetchPolicy, LockedFetches,
+    Request, SourceCache,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 
