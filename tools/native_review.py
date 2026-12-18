@@ -78,7 +78,9 @@ class Evidence:
         if not target.exists() and self.budget:
             self.budget -= 1
             try:
-                doc = discover.fetch(discover.GITHUB, "/repos/" + path, limit)
+                # Recipe authors control repository names. Never use a
+                # maintainer's access to read or cache private metadata.
+                doc = discover.fetch(discover.GITHUB, "/repos/" + path, limit, anonymous=True)
             except (ValueError, OSError, http.client.HTTPException) as error:
                 if not str(error).endswith("HTTP 404"):
                     self.budget = 0
@@ -155,6 +157,8 @@ def source(text, attr, version):
 
 def corroborate(api, repo, tag, links):
     project = api.get(repo)
+    require(project.get("private") is False and project.get("visibility") == "public",
+            "expected a public repository")
     require(project["full_name"] == repo and project["archived"] is project["disabled"] is project["fork"] is False,
             "archived, renamed or forked repository")
     github = {"/".join(link.split("/")[3:5]) for link in links if link.startswith("https://github.com/")}

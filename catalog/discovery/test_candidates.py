@@ -500,6 +500,12 @@ class Replay(unittest.TestCase):
         collect_page.return_value = {"demo.aarch64-darwin": "http_404"}
         last = scan("eeeee")
         self.assertTrue(last["complete"])
+        self.assertTrue(last["start_after"])
+        saved, = release.glob(f"scan-{last['approval_sha256']}-all-*/state.json")
+        cursor = json.loads(saved.read_bytes())
+        self.assertFalse(cursor["complete"])
+        self.assertIsNone(cursor["after"])
+        self.assertNotIn("start_after", cursor)
         self.assertEqual(last["retry_jobs"], [])
         self.assertEqual([call.args[1] for call in collect_page.call_args_list],
                          [[darwin], [linux], [linux], ["demo.aarch64-darwin"]])

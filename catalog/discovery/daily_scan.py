@@ -223,10 +223,6 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
     elif journal.exists():
         state = decode(read(journal, STATE_LIMIT))
         require(all(state[key] == value for key, value in identity.items()), "discovery checkpoint binding changed")
-        # A suffix ends this channel pass. If the channel hasn't moved, give
-        # newly eligible jobs before the boundary their turn on the next pass.
-        if state["complete"] and state.get("start_after"):
-            state = dict(identity, after=None, pending=None, held={}, complete=False)
     else:
         state = dict(identity, after=None, pending=None, held={}, complete=False)
 
@@ -313,6 +309,11 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
         document(output / "result.json", summary)
         return summary
     write_report(output, progress, files, summary)
+    # A suffix completes the scheduled pass, not the entire release.
+    # Persist a fresh cursor now so every reader starts at the beginning
+    # if the same release and approval are selected again.
+    if state["complete"] and state.get("start_after"):
+        state = dict(identity, after=None, pending=None, held={}, complete=False)
     document(journal, state)
     return summary
 

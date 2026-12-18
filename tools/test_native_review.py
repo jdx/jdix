@@ -1,6 +1,7 @@
 import base64
 import http.client
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -67,7 +68,7 @@ buildGoModule (finalAttrs: {
         url = "https://github.com/one/two"
         base = "https://api.github.com/repos/one/two/git/"
         commit = "c" * 40
-        responses = [dict(full_name="one/two", archived=False, disabled=False, fork=False),
+        responses = [dict(full_name="one/two", private=False, visibility="public", archived=False, disabled=False, fork=False),
                      dict(ref="refs/tags/v1.2", url=base + "refs/tags/v1.2", object=dict(type="tag", sha="a" * 40)),
                      dict(tag="v1.2", sha="a" * 40, object=dict(type="commit", sha=commit, url=base + "commits/" + commit)),
                      dict(id=1, tag_name="v1.2", html_url=url + "/releases/tag/v1.2", draft=False,
@@ -75,7 +76,8 @@ buildGoModule (finalAttrs: {
         api = Mock()
         api.get.side_effect = responses
         self.assertEqual(review.corroborate(api, "one/two", "v1.2", [url])["commit"], commit)
-        for index, delta in [(0, dict(archived=True)), (0, dict(fork=True)), (1, dict(ref="refs/tags/v1")),
+        for index, delta in [(0, dict(private=True)), (0, dict(visibility="internal")),
+                             (0, dict(archived=True)), (0, dict(fork=True)), (1, dict(ref="refs/tags/v1")),
                              (2, dict(sha="b" * 40)), (3, dict(prerelease=True)), (3, dict(html_url=url))]:
             altered = responses.copy()
             altered[index] = dict(altered[index], **delta)
@@ -93,6 +95,23 @@ buildGoModule (finalAttrs: {
                 api.get("two/three")
             fetch.assert_called_once()
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    @patch.dict(os.environ, {"GH_TOKEN": "test-token"})
+    @patch.object(http.client, "HTTPSConnection")
+    def test_recipe_requests_are_always_anonymous(self, connection):
+        conn = connection.return_value
+        response = conn.getresponse.return_value
+        response.status, response.length = 404, 0
+        with TemporaryDirectory() as directory:
+            api = review.Evidence(Path(directory), 2)
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                api.get("one/two")
+            self.assertNotIn("Authorization", conn.request.call_args.kwargs["headers"])
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            # The separate fixed-source discovery path retains its token.
+            with self.assertRaisesRegex(ValueError, "HTTP 404"):
+                review.discover.fetch(review.discover.GITHUB, "/repos/NixOS/nixpkgs")
+            self.assertIn("Authorization", conn.request.call_args.kwargs["headers"])
 
     @patch.object(review.discover, "fetch", return_value={"a": 1})
     def test_request_budget_and_replay(self, fetch):

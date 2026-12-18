@@ -27,8 +27,8 @@ python3 -B -m tools.native_review "$tree" "$manifest_sha256" "$private/evidence"
 The default is offline. To populate a fresh evidence directory, add
 `--requests 180` to the command. Only public GitHub API metadata for
 recipe trees, recipe blobs, repositories, tags and releases is requested.
-The existing discovery client sends GH_TOKEN to api.github.com if set.
-Run without credentials for unauthenticated requests. A low rate limit
+Review requests are anonymous even if GH_TOKEN is set. Repository
+observations must confirm public visibility. A low rate limit
 can leave missing observations. The budget is capped at 256 requests.
 Run again with the same directory to fill gaps. Retry online failures
 before relying on the offline report. Use a new directory for fresh tag

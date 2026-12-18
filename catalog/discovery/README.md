@@ -251,8 +251,9 @@ If no checkpoint remains, use `restart` to begin again. The two inputs
 are mutually exclusive. The upload limit is 1 GiB uncompressed.
 
 If rolling back to a workflow without `start_after`, dispatch it with
-`restart` before resuming scheduled discovery. Older readers can mistake
-a completed suffix for a full pass and skip earlier jobs.
+`restart` before resuming scheduled discovery. This discards any in-progress
+suffix an older reader cannot interpret. A finished suffix already
+leaves a fresh cursor for the next pass.
 
 ## Verify new native candidates
 
