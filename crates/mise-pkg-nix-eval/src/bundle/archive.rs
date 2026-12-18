@@ -16,6 +16,7 @@ pub(super) struct Archives<'a> {
     trees: Vec<OnceCell<Archive<'a>>>,
     // Plain path lookup must never reveal extra fetchTree inputs or their copies.
     visible_sources: usize,
+    first_import: usize,
     imports: BTreeMap<(&'a str, &'a str), TreeId>,
     read_outputs: RefCell<BTreeSet<String>>,
     copy_index: Cell<usize>,
@@ -76,6 +77,18 @@ impl<'a> Bundle<'a> {
             .as_ref()
             .and_then(|archives| archives.trees.get(tree.0)?.get())
             .is_some_and(|archive| archive.source == super::ROOT_TREE.0)
+    }
+
+    // A generated output is available only during evaluation. Its copies
+    // must travel with the returned graph, including copies of its root.
+    pub(crate) fn is_import_tree(&self, tree: TreeId) -> bool {
+        self.archive.as_ref().is_some_and(|archives| {
+            archives
+                .trees
+                .get(tree.0)
+                .and_then(OnceCell::get)
+                .is_some_and(|archive| archive.source >= archives.first_import)
+        })
     }
 
     /// The verified source and logical store path of an archive tree.
@@ -199,6 +212,7 @@ impl<'a> Bundle<'a> {
                 paths: RefCell::default(),
             }));
         }
+        let first_import = trees.len();
         let mut imports = BTreeMap::new();
         for output in outputs {
             let index = trees.len();
@@ -236,6 +250,7 @@ impl<'a> Bundle<'a> {
                     copy_index: Cell::new(16 << 20),
                     trees,
                     visible_sources: sources.len(),
+                    first_import,
                     imports,
                     read_outputs: RefCell::default(),
                     canonical: RefCell::default(),

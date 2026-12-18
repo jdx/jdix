@@ -66,7 +66,7 @@ pub enum Entry<'a> {
 
 struct Indexed<'a> {
     entry: Entry<'a>,
-    // For non-root nodes, all bytes needed after the standalone NAR header.
+    // All bytes needed after the standalone NAR header.
     node: &'a [u8],
 }
 
@@ -127,6 +127,10 @@ impl<'a> VerifiedSource<'a> {
         // Archive order is depth first. The sibling foo-x sorts between
         // foo and foo/file, for example. The decoder rejects duplicates.
         index.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        // Decoder child callbacks exclude the root. Its canonical node is
+        // the entire verified payload after the NAR header.
+        let header = 8 + nar::MAGIC.len() + nar::padding(nar::MAGIC.len() as u64).len();
+        index.entries[0].1.node = &nar[header..];
         Ok(Self {
             nar_hash: format!("sha256-{}", BASE64_STANDARD.encode(digest)),
             digest,

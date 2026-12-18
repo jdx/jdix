@@ -264,7 +264,11 @@ impl<'a> Eval<'a> {
                     .bundle;
                 if flake_root {
                     bundle.register_root_copy(tree, &copied)?;
-                } else if self.identities.records.is_some() && bundle.is_local_root_tree(tree) {
+                }
+                if self.identities.records.is_some()
+                    && (bundle.is_import_tree(tree)
+                        || (!flake_root && bundle.is_local_root_tree(tree)))
+                {
                     self.identities
                         .copied_subpaths
                         .entry(copied.clone())

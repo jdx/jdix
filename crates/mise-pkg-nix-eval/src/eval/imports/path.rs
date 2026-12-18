@@ -63,13 +63,18 @@ impl<'a> Eval<'a> {
             // Neither filtering API may use plain strings to walk a tree.
             Head::String(text) if !filtered && self.identities.records.is_some() => {
                 self.charge(128 + text.len())?;
-                let (tree, path) = self
-                    .archive_tree_of(&text)
-                    .ok_or(Error::InvalidSourcePath)?;
-                let literal = SourcePath::archive_entry(tree, path)?;
+                let literal = if text.origin.is_some() {
+                    self.lexical_source_path(&text)?
+                } else {
+                    let (tree, path) = self
+                        .archive_tree_of(&text)
+                        .ok_or(Error::InvalidSourcePath)?;
+                    Rc::new(SourcePath::archive_entry(tree, path)?)
+                };
+                let (tree, path) = literal.target();
                 let (source, _) = self.archive(tree)?;
                 let (resolved, entry) = source
-                    .resolve_metered(path, false, |bytes| {
+                    .resolve_metered(&path, false, |bytes| {
                         self.charge(bytes + 32)
                             .map_err(|_| ErrorKind::QuotaExceeded.into())
                     })
@@ -80,7 +85,7 @@ impl<'a> Eval<'a> {
                 if resolved != path || !matches!(entry, Entry::Regular { .. }) {
                     return Err(Error::InvalidSourcePath);
                 }
-                Ok(literal.into())
+                Ok(literal)
             }
             value => self
                 .archive_string_path(value, depth)?
@@ -152,9 +157,31 @@ impl<'a> Eval<'a> {
             }
             copied
         } else {
-            source
+            let copied = source
                 .named_path_metered(&path, name, charge)
-                .map_err(source_error)?
+                .map_err(source_error)?;
+            if self.identities.records.is_some()
+                && self
+                    .imports
+                    .as_ref()
+                    .is_some_and(|i| i.bundle.is_import_tree(tree))
+            {
+                // builtins.path copies the target of a final link. Retain
+                // that exact node until the reachable sources are known.
+                let (resolved, _) = source
+                    .resolve_metered(&path, true, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })
+                    .map_err(source_error)?;
+                self.charge(128 + resolved.len())?;
+                let source_path = SourcePath::archive_entry(tree, &resolved)?;
+                self.identities
+                    .copied_subpaths
+                    .entry(copied.clone())
+                    .or_insert_with(|| Rc::new(source_path));
+            }
+            copied
         };
         let mut output = StringBuffer::default();
         output

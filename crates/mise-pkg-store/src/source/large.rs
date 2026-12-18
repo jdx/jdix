@@ -70,18 +70,17 @@ impl<'a> LargeSource<'a> {
         self.copy_node(path, name, false, charge)
     }
 
-    /// Serialize a regular file or directory copied from a non-root path.
+    /// Serialize a copied regular file or directory, including a whole root.
     /// Resolve parent links exactly as [Self::copied_path_metered] does and
-    /// charge for the standalone NAR before allocating it. Whole archives
-    /// already have a NAR, and final symlinks cannot root an installed
-    /// source, so neither produces a new archive here.
+    /// charge for the standalone NAR before allocating it. A final symlink
+    /// cannot root an installed source, so it produces no archive here.
     pub fn copied_nar_metered(
         &self,
         path: &str,
         mut charge: impl FnMut(usize) -> io::Result<()>,
     ) -> io::Result<Option<Vec<u8>>> {
         let (resolved, entry) = self.resolve_metered(path, false, &mut charge)?;
-        if resolved.is_empty() || matches!(entry, Entry::Symlink { .. }) {
+        if matches!(entry, Entry::Symlink { .. }) {
             return Ok(None);
         }
         let node = self.indexed(&resolved)?.node;
@@ -185,8 +184,8 @@ impl<'a> LargeSource<'a> {
         resolved: &str,
         mut charge: impl FnMut(usize) -> io::Result<()>,
     ) -> io::Result<([u8; 32], usize)> {
-        // A confined symlink can also resolve to the root. Its index
-        // entry has no node bytes, so reuse the verified archive digest.
+        // Reuse the verified digest for the root, even when a confined
+        // symlink resolved to it.
         if resolved.is_empty() {
             return Ok((self.0.digest, self.0.nar_size));
         }

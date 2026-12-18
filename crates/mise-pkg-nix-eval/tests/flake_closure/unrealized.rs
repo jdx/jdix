@@ -209,6 +209,7 @@ fn never_exposes_the_archive_to_plain_strings_or_another_output() {
     }
     for expr in [
         format!("import \"{path}/default.nix\""),
+        format!(r#"builtins.path {{ path = "{path}/default.nix"; }}"#),
         "import (builtins.unsafeDiscardStringContext generated.dev.outPath)".into(),
         r#"import "${generated.dev}/../default.nix""#.into(),
     ] {
@@ -282,6 +283,53 @@ fn a_build_cannot_choose_another_realization_of_an_import() {
                 Error::Unsupported("a generated import is also required by the build graph")
             ),
             "{error}"
+        );
+    }
+}
+
+#[test]
+fn copied_import_sources_survive_evaluation_without_granting_plain_text_access() {
+    let expr = r#"derivation {
+        name = "consumer";
+        system = "x86_64-linux";
+        builder = "/never-run";
+        src = import generated.dev;
+    }"#;
+    let EvaluationStep::NeedsOutput { producer, .. } = step(expr).unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    for (module, name) in [
+        ("./.", path.rsplit('/').next().unwrap()),
+        ("./data", "data"),
+        (
+            r#"builtins.path { name = "copied"; path = toString ./data; }"#,
+            "copied",
+        ),
+    ] {
+        let nar = archive(&[("default.nix", module), ("data", "contents")]);
+        let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
+        let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+        let EvaluationStep::Resolved(found) = with_imports(expr, &[bound]).unwrap() else {
+            panic!()
+        };
+        let subpath = if module == "./." { "" } else { "data" };
+        let copied = source
+            .named_path_metered(subpath, name, |_| Ok(()))
+            .unwrap();
+        assert!(found.closure.sources.contains(&copied), "{module}");
+        let expected = if subpath.is_empty() {
+            nar.nar
+        } else {
+            source
+                .copied_nar_metered(subpath, |_| Ok(()))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            found.closure.generated_sources.get(&copied),
+            Some(&expected),
+            "{module}"
         );
     }
 }
