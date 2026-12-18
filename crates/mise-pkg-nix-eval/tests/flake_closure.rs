@@ -571,6 +571,40 @@ fn files_interpolated_in_filtered_views_of_inputs_are_exported() {
     assert_eq!(result.generated_sources.get(&file), Some(&nar));
 }
 
+// Every reachable name of one filtered copy exports the same archive, which
+// the closure rebuilds once.
+#[test]
+fn names_of_one_filtered_copy_share_its_archive() {
+    let flake = r#"{
+      outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p == "keep";
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ view (builtins.path { path = view; name = "a"; }) (builtins.path { path = view; name = "b"; }) ];
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[("flake.nix", flake), ("keep", "one"), ("drop", "two")]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let kept = archive(&[("keep", "one")]);
+    let kept = LargeSource::verify(&kept.nar, &kept.hash).unwrap();
+    let expected: BTreeMap<_, _> = ["view", "a", "b"]
+        .into_iter()
+        .map(|name| {
+            let (path, nar) = kept.filtered_path("", name, |_, _, _| Ok(true)).unwrap();
+            (path, nar)
+        })
+        .collect();
+    assert_eq!(result.generated_sources, expected);
+}
+
 // A module inside a filtered copy that interpolates its own root makes a
 // renamed copy of the filtered archive, which the closure exports.
 #[test]
