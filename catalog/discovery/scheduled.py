@@ -84,6 +84,10 @@ def previous(run_id, run_number, *, recover=None, restart=False):
         if restart:
             return None
         raise ValueError("no successful checkpoint; dispatch with recover_run or restart to initialize")
+    return checkpoint(run, items)
+
+
+def checkpoint(run, items):
     recovery = f"checkpoint for run {run['id']} is unavailable; dispatch with an older retained recover_run or restart"
     require(items["total_count"] == len(items["artifacts"]) == 1, recovery)
     item = items["artifacts"][0]
@@ -137,6 +141,10 @@ def restore(root):
                     recover=int(recover) if recover else None, restart=restart)
     if restart:
         return
+    download(item, root)
+
+
+def download(item, root):
     with TemporaryFile() as archive:
         subprocess.run(["gh", "api", f"repos/{REPO}/actions/artifacts/{item['id']}/zip"], stdout=archive, check=True)
         require(archive.tell() == item["size_in_bytes"], "wrong checkpoint length")
@@ -155,6 +163,7 @@ def scan(root, cli, *, started=None):
     # minutes of the 45-minute job for replay, checkpointing and upload.
     if started is None:
         started = time.time()
+    signed = set()
     for page in range(PAGES):
         if time.time() >= started + 20 * 60:
             require(page > 0, "insufficient time to start a discovery page")
@@ -163,6 +172,7 @@ def scan(root, cli, *, started=None):
             shutil.rmtree(report)
         result = daily_scan.run("current", workspace, report, cli, shard=None, jobs=20, narinfos=128,
                                 checks=[], receipts={}, defer_new=True)
+        signed.update(job for job, outcome in result.get("attempted", {}).items() if outcome == "signed_closure")
         print(json.dumps(result, sort_keys=True), flush=True)
         if result.get("prepared") or result["complete"] or result["retry_jobs"]:
             break
@@ -177,7 +187,7 @@ def scan(root, cli, *, started=None):
             shutil.rmtree(path)
         elif path.name.startswith("current-") and path.name != f"current-{result['approval_sha256']}-all.json":
             path.unlink()
-    daily_scan.document(root / "checkpoint.json", dict(result=result, files=inventory(root)))
+    daily_scan.document(root / "checkpoint.json", dict(result=result, files=inventory(root), signed_jobs=sorted(signed)))
     require(sum(path.stat().st_size for path in root.rglob("*") if path.is_file()) <= MAX_STATE,
             "discovery checkpoint exceeds the upload budget")
 

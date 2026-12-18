@@ -212,7 +212,8 @@ the next artifact. A new approval digest starts a new sweep. A completed
 sweep allows a fresh channel lookup on the next run.
 
 Download `discovery-<run id>` from the successful run. Its `checkpoint.json`
-describes the last page and the files used for resumption. Collection runs
+describes the last page, the files used for resumption and the union of
+`signed_jobs` collected across all pages in this run. Collection runs
 also include `report/result.json` and `report/candidates/` for independent
 review. All evidence comes from public sources. Treat artifacts as public,
 unapproved data. Never add secrets or private receipts to this workspace.
@@ -233,6 +234,47 @@ on a new dispatch. This discards progress after that checkpoint and
 applies the same identity and digest checks as an automatic resume.
 If no checkpoint remains, use `restart` to begin again. The two inputs
 are mutually exclusive. The upload limit is 1 GiB uncompressed.
+
+## Verify new native candidates
+
+Discovery checks signed metadata only. Its `native_passes` stays zero.
+**Nix candidate verification** independently replays a successful first-attempt
+main discovery run against the current approval digest. It selects new tools
+and platforms whose program matches the trusted installation checker. It
+stores evidence in separate three-day Actions artifacts. It never updates
+the checkpoint, approvals or published catalog.
+
+Dispatch on main with `discovery_run` set to the numeric discovery run ID.
+The default selects newly collected jobs and checks zero-based `page` 0
+on each platform. Use `all_rows` to include older candidates in the same
+snapshot or to inspect checkpoints created before `signed_jobs`. Check the
+planner log for page counts and oversized holds before requesting another
+page. Plans use deterministic attribute order within each platform.
+
+Automatic verification requires the separate repository variable
+`NIX_NATIVE_VERIFY_ENABLED=true`. After each successful discovery it
+checks up to two pages per platform of newly collected jobs. A seed-only
+run or an empty selection starts no workers. For remaining pages or failed
+workers, dispatch again against the same retained checkpoint. Workers
+run two at a time on hosted x86-64 Linux and Apple Silicon. Each has 45
+minutes including compilation and downloads. One page permits up to
+60 jobs, 384 distinct objects, 768 MiB of compressed archives, 3 GiB of
+distinct NAR data and 8 GiB of NAR data counting repeated installations.
+
+Workers share verified archive bytes only within a page. They fetch from
+`cache.nixos.org` with a clean environment, then run two offline installations
+at a time in fresh directories with a 60-second timeout each. Bubblewrap on
+Linux and a sandbox profile on macOS restrict access. The checker verifies
+signatures, installs and relocates files, and inspects the expected executable.
+It never starts the candidate. macOS permits the system codesign tool.
+A sandbox probe failure or corrupt archive stops the worker.
+
+Each `native-<system>-<page>-<attempt>` artifact has a summary, plan, policy
+and receipts. Check `native_passes` and individual diagnostics even when
+the workflow succeeds. Receipts expire in 24 hours and bind the exact
+resolution, program, closure, installer and policy. These public observations
+are unauthenticated. They cannot substitute for trusted approval evidence.
+Never feed them directly to publishing or a reviewed export.
 
 ## Compare pinned releases for updates
 

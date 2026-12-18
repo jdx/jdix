@@ -1,0 +1,113 @@
+name: Nix candidate verification
+on:
+  workflow_run:
+    workflows: ["Nix candidate discovery"]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      discovery_run:
+        type: string
+        required: true
+        description: Successful main discovery run ID
+      all_rows:
+        type: boolean
+        default: false
+        description: Include the entire unapproved snapshot instead of newly collected jobs
+      page:
+        type: number
+        default: 0
+        description: Zero-based verification page
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: nix-native
+  queue: max
+
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.NIX_NATIVE_VERIFY_ENABLED == 'true' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main' &&
+        (github.event.workflow_run.event == 'workflow_dispatch' || vars.NIX_DISCOVERY_ENABLED == 'true')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      workers: ${{ steps.prepare.outputs.workers }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
+      - name: Fetch verified main discovery checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCOVERY_RUN: ${{ inputs.discovery_run || github.event.workflow_run.id }}
+        run: /usr/bin/python3 -B -m catalog.discovery.native_plan fetch "$RUNNER_TEMP/source"
+      - name: Replay signed metadata and budget both platforms
+        id: prepare
+        env:
+          ALL_ROWS: ${{ inputs.all_rows || false }}
+          PAGE: ${{ github.event_name == 'workflow_run' && 'auto' || inputs.page || 0 }}
+        run: |
+          /usr/bin/python3 -B -m unittest discover -s catalog/discovery
+          mkdir "$RUNNER_TEMP/replay-home"
+          env -i HOME="$RUNNER_TEMP/replay-home" PATH="$PATH" ALL_ROWS="$ALL_ROWS" PAGE="$PAGE" GITHUB_OUTPUT="$GITHUB_OUTPUT" \
+            /usr/bin/python3 -B -m catalog.discovery.native_plan prepare "$RUNNER_TEMP/source" "$RUNNER_TEMP/plans"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.prepare.outputs.workers != '[]'
+        id: upload
+        with:
+          name: native-inputs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plans
+          if-no-files-found: error
+          retention-days: 3
+
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.workers != '[]'
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.workers) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: command -v bwrap || sudo apt-get install -y bubblewrap
+      - name: Build the trusted installation checker
+        run: cargo build --locked --target-dir "$RUNNER_TEMP/target" -p mise-pkg --example check_platform
+      - name: Fetch this run's plans
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.prepare.outputs.artifact }}
+        run: gh api "repos/jdx/mise-pkg/actions/artifacts/$ARTIFACT/zip" > "$RUNNER_TEMP/plans.zip"
+      - name: Stage pinned cache objects and verify offline without executing packages
+        env:
+          SYSTEM: ${{ matrix.system }}
+          PAGE: ${{ matrix.page }}
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/native-home"
+          env -i HOME="$RUNNER_TEMP/native-home" PATH=/usr/bin:/bin \
+            "$(command -v python3)" -B -m catalog.discovery.native_worker \
+            "$RUNNER_TEMP/plans.zip" "$SYSTEM" "$PAGE" "$DIGEST" "$RUNNER_TEMP/target/debug/examples/check_platform" \
+            "$RUNNER_TEMP/evidence" "$ImageOS-$ImageVersion"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.system }}-${{ matrix.page }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 3

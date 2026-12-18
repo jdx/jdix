@@ -1,0 +1,27 @@
+(version 1)
+(deny default)
+(allow process-fork)
+(allow process-exec
+    (literal (param "CHECKER"))
+    (literal "/usr/bin/codesign"))
+(allow file-map-executable
+    (literal (param "CHECKER"))
+    (literal "/usr/bin/codesign")
+    (subpath "/System")
+    (subpath "/usr/lib"))
+(allow file-read-metadata)
+(allow file-read*
+    (literal "/")
+    (literal (param "CHECKER"))
+    (subpath (param "WORK"))
+    (subpath (param "CACHE"))
+    (subpath "/System")
+    (subpath "/usr/lib")
+    (literal "/usr/bin/codesign")
+    (literal "/dev/null")
+    (literal "/dev/random")
+    (literal "/dev/urandom"))
+(allow file-write*
+    (subpath (param "WORK"))
+    (literal "/dev/null"))
+(allow sysctl-read)

@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, plan_jobs
+from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_plan, plan_jobs
 from catalog.discovery.capture import digest
 from tools import native_batches
 
@@ -134,6 +134,38 @@ class Replay(unittest.TestCase):
         dest = self.root / name
         candidates.run(self.capture, dest, self.approved, self.approved_hash)
         return dest
+
+    def test_native_plan_replays_against_current_review_and_selects_new_pins(self):
+        self.narinfo(self.new, [])
+        manifest = (self.run_tree() / "manifest.json").read_bytes()
+        workspace = self.root / "workspace"
+        shutil.copytree(self.capture, workspace / self.release / "capture")
+        (workspace / "baselines").mkdir()
+        shutil.copy(self.approved, workspace / "baselines" / f"{self.approved_hash}.json")
+        (self.root / "origin.json").write_bytes(encode({"run": 123}))
+        result = dict(source=json.loads(manifest)["source"], approved=False,
+                      candidate_manifest_sha256=digest(manifest), approval_sha256=self.approved_hash)
+        checkpoint = self.root / "checkpoint.json"
+        checkpoint.write_bytes(encode(dict(result=result)))
+        with patch.object(native_plan, "review_digest", return_value=self.approved_hash):
+            with self.assertRaisesRegex(ValueError, "all_rows"):
+                native_plan.prepare(self.root, self.root / "legacy", None)
+            checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["demo." + self.system])))
+            self.assertEqual(native_plan.prepare(self.root, self.root / "existing", None), [])
+            checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["new." + self.system])))
+            output = self.root / "plans"
+            matrix = native_plan.prepare(self.root, output, None)
+            raw = (output / f"{self.system}-0.json").read_bytes()
+            self.assertEqual(matrix, [dict(system=self.system, runner="ubuntu-latest", page=0, digest=digest(raw))])
+            self.assertEqual(list(json.loads(raw)["metadata"]), [self.new])
+            self.assertEqual(native_plan.prepare(self.root, self.root / "past", 1, all_rows=True), [])
+            result["candidate_manifest_sha256"] = "0" * 64
+            checkpoint.write_bytes(encode(dict(result=result)))
+            with self.assertRaisesRegex(ValueError, "independent discovery replay"):
+                native_plan.prepare(self.root, self.root / "stale", 0, all_rows=True)
+        with patch.object(native_plan, "review_digest", return_value="0" * 64):
+            with self.assertRaisesRegex(ValueError, "baseline"):
+                native_plan.prepare(self.root, self.root / "changed", 0, all_rows=True)
 
     def test_release_package_decoder_prunes_unused_metadata_without_skipping_validation(self):
         data = encode({"version": "2", "packages": {"example": {"outputName": "out", "meta": {
