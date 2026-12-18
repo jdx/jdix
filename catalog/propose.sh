@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
-# Open one review at a time from an immutable proposal branch.
+# Open one review at a time from an immutable proposal branch. Release
+# updates and new tools both change catalog/review.json, so neither opens
+# while a proposal of either kind is open. PROPOSAL_PREFIX, PROPOSAL_TITLE
+# and PROPOSAL_BODY (a Markdown file) select a new-tool proposal.
+# With --open it only prints the number of an open proposal, if any.
 set -euo pipefail
+repository=jdx/mise-pkg
+repo="repos/$repository"
+open=$(gh api --method GET "$repo/pulls" --paginate -f state=open -f base=main -f per_page=100 \
+  --jq ".[] | select(.head.repo.full_name == \"$repository\" and (.head.ref | test(\"^codex/nix-(index-rows|catalog-new)-[0-9a-f]{40}-[0-9a-f]{40}$\"))) | .number")
+if [[ ${1-} == --open ]]; then
+  echo "$open"
+  exit 0
+fi
 file=catalog/review.json
 candidate="$RUNNER_TEMP/candidate/review.json"
 test -s "$candidate"
@@ -10,14 +22,14 @@ if cmp -s "$file" "$candidate"; then
 fi
 before=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$file")
 after=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$candidate")
-repository=jdx/mise-pkg
-repo="repos/$repository"
-prefix=codex/nix-index-rows
-title="chore: refresh Nix catalog candidates"
-open=$(gh api --method GET "$repo/pulls" --paginate -f state=open -f base=main -f per_page=100 \
-  --jq ".[] | select(.head.repo.full_name == \"$repository\" and (.head.ref | test(\"^$prefix-[0-9a-f]{40}-[0-9a-f]{40}$\"))) | .number")
+prefix=${PROPOSAL_PREFIX:-codex/nix-index-rows}
+title=${PROPOSAL_TITLE:-"chore: refresh Nix catalog candidates"}
+case $prefix in
+codex/nix-index-rows | codex/nix-catalog-new) ;;
+*) echo "unexpected proposal prefix" >&2; exit 1 ;;
+esac
 if [[ -n "$open" ]]; then
-  echo "An index refresh is already open."
+  echo "A catalog proposal is already open: #$open"
   exit 0
 fi
 
@@ -43,6 +55,10 @@ elif [[ $(gh api "$repo/git/commits/$head" --jq '[.tree.sha, .parents[].sha] | @
   exit 1
 fi
 
+if [[ -n ${PROPOSAL_BODY:-} ]]; then
+  gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file "$PROPOSAL_BODY"
+  exit 0
+fi
 gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file - <<BODY
 Review the [current rows](https://nix.jdx.dev/rows/$before.json) and [proposed rows](https://nix.jdx.dev/rows/$after.json) in the [discovery diff](https://github.com/$repository/actions/runs/$GITHUB_RUN_ID). Both native Buildkite jobs must verify and install the proposed outputs before approval. The daily publisher uses only the reviewed digest on main.
 
