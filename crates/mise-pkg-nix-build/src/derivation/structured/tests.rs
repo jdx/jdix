@@ -307,6 +307,7 @@ fn legacy_requisite_checks_exclude_the_output_itself() {
     let output = StoreOutput {
         object: root.clone(),
         recipe_id: String::new(),
+        dangling: Default::default(),
         runtime_closure: vec![root, object(DEP, &[])],
     };
     let check = |attr: &str, value: &str| {
@@ -353,6 +354,7 @@ fn legacy_denylists_apply_to_every_output() {
         let output = StoreOutput {
             object: root.clone(),
             recipe_id: String::new(),
+            dangling: Default::default(),
             runtime_closure: vec![root],
         };
         let result = check.check(&output, 0);
@@ -369,6 +371,7 @@ fn legacy_denylists_apply_to_every_output() {
         let output = StoreOutput {
             object: root.clone(),
             recipe_id: String::new(),
+            dangling: Default::default(),
             runtime_closure: vec![root, object(sibling, &[])],
         };
         assert!(matches!(
@@ -396,6 +399,7 @@ fn output_checks_match_nix() {
         StoreOutput {
             object: closure[0].clone(),
             recipe_id: String::new(),
+            dangling: Default::default(),
             runtime_closure: closure,
         }
     };

@@ -190,7 +190,7 @@ fn strips_top_level_and_keeps_modes_and_links() {
     let expected = expected_nar();
     let result =
         nar_from_tarball(&github_style(), &sri(&expected), TarballLimits::default()).unwrap();
-    assert_eq!(result.archive.nar(), expected);
+    assert_eq!(result.archive.nar().unwrap(), expected);
     // root, README, bin, bin/run, copy, empty, link
     assert_eq!(result.archive.entries(), 7);
     assert_eq!(result.top_level, 1);
@@ -201,14 +201,14 @@ fn strips_top_level_and_keeps_modes_and_links() {
     let entries: BTreeMap<_, _> = source.entries().collect();
     assert_eq!(
         entries[b"bin/run".as_slice()],
-        &super::super::Entry::Regular {
-            contents: b"#!/bin/sh\n",
+        super::super::Entry::Regular {
+            contents: b"#!/bin/sh\n".as_slice().into(),
             executable: true
         }
     );
     assert!(matches!(
         entries[b"link".as_slice()],
-        super::super::Entry::Symlink { target } if &**target == b"README"
+        super::super::Entry::Symlink { target } if target == b"README"
     ));
 }
 
@@ -242,7 +242,7 @@ fn uncompressed_and_implicit_roots_match() {
     let gz = gzip(|t| raw(t, "top/a", EntryType::Regular, 0o644, b"x"));
     for archive in [tar, gz] {
         let result = nar_from_tarball(&archive, &hash, TarballLimits::default()).unwrap();
-        assert_eq!(result.archive.nar(), expected);
+        assert_eq!(result.archive.nar().unwrap(), expected);
         assert_eq!(result.archive.entries(), 2);
     }
 }
@@ -269,7 +269,7 @@ fn zstd_skips_metadata_frames_before_the_tar() {
         assert!(nar_from_tarball(&frames, &hash, TarballLimits::default()).is_err());
         frames.extend_from_slice(&compressed);
         let result = nar_from_tarball(&frames, &hash, TarballLimits::default()).unwrap();
-        assert_eq!(result.archive.nar(), expected);
+        assert_eq!(result.archive.nar().unwrap(), expected);
     }
 }
 
@@ -287,7 +287,7 @@ fn zstd_limits_the_window_before_decoding_entries() {
     let mut zst = encoder.finish().unwrap();
     let limits = TarballLimits::default();
     let result = nar_from_tarball(&zst, &hash, limits).unwrap();
-    assert_eq!(result.archive.nar(), expected);
+    assert_eq!(result.archive.nar().unwrap(), expected);
     assert!(nar_from_tarball(&zst, ANY_HASH, limits).is_err());
     assert!(
         nar_from_tarball(
@@ -494,7 +494,7 @@ fn keeps_the_root_without_a_single_top_level_directory() {
         raw(t, "a", EntryType::Regular, 0o644, b"x");
     });
     let result = nar_from_tarball(&archive, &sri(&two), TarballLimits::default()).unwrap();
-    assert_eq!(result.archive.nar(), two);
+    assert_eq!(result.archive.nar().unwrap(), two);
     assert_eq!(result.top_level, 2);
     assert_eq!(result.archive.entries(), 3);
     // The extra root node counts against the entry limit.
@@ -526,7 +526,7 @@ fn keeps_the_root_without_a_single_top_level_directory() {
     ]);
     let archive = gzip(|t| raw(t, "file", EntryType::Regular, 0o644, b"x"));
     let result = nar_from_tarball(&archive, &sri(&lone_file), TarballLimits::default());
-    assert_eq!(result.unwrap().archive.nar(), lone_file);
+    assert_eq!(result.unwrap().archive.nar().unwrap(), lone_file);
 
     let empty = nar(&[b"nix-archive-1", b"(", b"type", b"directory", b")"]);
     let result = nar_from_tarball(&gzip(|_| {}), &sri(&empty), TarballLimits::default());
@@ -595,7 +595,7 @@ fn xz_archives_match_and_bound_the_dictionary() {
     };
     let mut archive = xz(build);
     let result = nar_from_tarball(&archive, &sri(&expected), TarballLimits::default());
-    assert_eq!(result.unwrap().archive.nar(), expected);
+    assert_eq!(result.unwrap().archive.nar().unwrap(), expected);
 
     // Claim a 4 GiB LZMA2 dictionary in the first block header (the filter
     // ID 0x21 with one property byte) and fix the header's CRC32.
@@ -758,7 +758,7 @@ fn reads_gnu_and_pax_long_names() {
         b")",
     ]);
     let result = nar_from_tarball(&archive, &sri(&expected), TarballLimits::default());
-    assert_eq!(result.unwrap().archive.nar(), expected);
+    assert_eq!(result.unwrap().archive.nar().unwrap(), expected);
 }
 
 #[test]
@@ -856,7 +856,7 @@ fn charges_link_targets_and_names() {
 fn accepts_plain_v7_and_empty_tar() {
     let empty = nar(&[b"nix-archive-1", b"(", b"type", b"directory", b")"]);
     let result = nar_from_tarball(&[0; 1024], &sri(&empty), TarballLimits::default());
-    assert_eq!(result.unwrap().archive.nar(), empty);
+    assert_eq!(result.unwrap().archive.nar().unwrap(), empty);
 
     let mut tar = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_old();
@@ -888,7 +888,7 @@ fn accepts_plain_v7_and_empty_tar() {
         b")",
     ]);
     let result = nar_from_tarball(&v7, &sri(&expected), TarballLimits::default());
-    assert_eq!(result.unwrap().archive.nar(), expected);
+    assert_eq!(result.unwrap().archive.nar().unwrap(), expected);
 
     // A corrupt checksum is not recognized as tar.
     let mut corrupt = v7.clone();
@@ -917,7 +917,7 @@ fn charges_top_level_names_only_when_kept() {
         entries: 1,
     };
     let result = nar_from_tarball(&archive, &sri(&empty), limits).unwrap();
-    assert_eq!(result.archive.nar(), empty);
+    assert_eq!(result.archive.nar().unwrap(), empty);
 
     // Once a second top-level entry keeps the root, both names count.
     let two = gzip(|t| {
@@ -969,7 +969,7 @@ fn parses_pax_records_by_length() {
         b")",
     ]);
     let result = nar_from_tarball(&archive, &sri(&expected), TarballLimits::default());
-    assert_eq!(result.unwrap().archive.nar(), expected);
+    assert_eq!(result.unwrap().archive.nar().unwrap(), expected);
 
     for record in [
         b"99 path=top/a\n".as_slice(),
@@ -1032,7 +1032,7 @@ fn reads_legacy_v7_directories() {
         b")",
     ]);
     let result = nar_from_tarball(&v7, &sri(&expected), TarballLimits::default());
-    assert_eq!(result.unwrap().archive.nar(), expected);
+    assert_eq!(result.unwrap().archive.nar().unwrap(), expected);
 
     rejects(
         |t| raw(t, "top/d/", EntryType::Regular, 0o644, b"x"),
@@ -1093,9 +1093,16 @@ fn last_modified_is_the_newest_entry_and_unpinned_archives_report_their_hash() {
     });
     let (unpinned, hash) = nar_from_unpinned_tarball(&archive, TarballLimits::default()).unwrap();
     assert_eq!(unpinned.last_modified, 1_800_000_000);
-    assert_eq!(hash, sri(unpinned.archive.nar()));
+    assert_eq!(hash, sri(&unpinned.archive.nar().unwrap()));
     let pinned = nar_from_tarball(&archive, &hash, TarballLimits::default()).unwrap();
-    assert_eq!(pinned, unpinned);
+    assert_eq!(
+        pinned.archive.nar().unwrap(),
+        unpinned.archive.nar().unwrap()
+    );
+    assert_eq!(
+        (pinned.top_level, pinned.last_modified),
+        (unpinned.top_level, unpinned.last_modified)
+    );
     let plain = gzip(|tar| entry(tar, "repo/a", EntryType::Regular, 5));
     assert_eq!(
         nar_from_unpinned_tarball(&plain, TarballLimits::default())

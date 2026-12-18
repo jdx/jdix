@@ -3,7 +3,7 @@ mod copies;
 use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::archive::MAX_MANIFEST;
 use crate::{Error, Result, parse};
-use mise_pkg_store::source::{Entry, LargeSource};
+use mise_pkg_store::source::{Contents, Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::io::ErrorKind;
@@ -448,7 +448,7 @@ impl<'a> Archives<'a> {
         &self,
         tree: TreeId,
         name: String,
-        contents: &'a [u8],
+        contents: Contents<'a>,
         import: bool,
         index_catalog: impl FnOnce(&'a str) -> bool,
     ) -> Result<usize> {
@@ -481,6 +481,10 @@ impl<'a> Archives<'a> {
         if debit > self.bytes.get() && !candidate {
             return Err(Error::Limit);
         }
+        // Read a body only once its length has passed every limit.
+        let contents = contents
+            .bytes()
+            .map_err(|err| Error::SourceRead(err.to_string()))?;
         // A catalog still spends a path and a file slot. If the data
         // doesn't qualify, readFile retains its ordinary byte limit.
         if !candidate || !std::str::from_utf8(contents).is_ok_and(index_catalog) {
@@ -552,17 +556,27 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         assert_eq!(slots.trees.len(), files.min(1024));
         for i in 1..files {
             slots
-                .admit(TreeId(i % 2), i.to_string(), b"1", true, |_| false)
+                .admit(
+                    TreeId(i % 2),
+                    i.to_string(),
+                    b"1".as_slice().into(),
+                    true,
+                    |_| false,
+                )
                 .unwrap();
         }
         // A canonical hit remains valid when the last slot is full.
         // The same path in another tree needs a fresh slot.
         assert_eq!(
-            slots.admit(TreeId(1), "1".into(), b"1", true, |_| false),
+            slots.admit(TreeId(1), "1".into(), b"1".as_slice().into(), true, |_| {
+                false
+            }),
             Ok(0)
         );
         assert_eq!(
-            slots.admit(TreeId(0), "1".into(), b"1", true, |_| false),
+            slots.admit(TreeId(0), "1".into(), b"1".as_slice().into(), true, |_| {
+                false
+            }),
             Err(Error::Limit)
         );
 
@@ -572,14 +586,20 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
                 .admit(
                     TreeId(i % 2),
                     i.to_string(),
-                    &chunk[usize::from(i == 0)..],
+                    chunk[usize::from(i == 0)..].into(),
                     true,
                     |_| false,
                 )
                 .unwrap();
         }
         assert_eq!(
-            bytes.admit(TreeId(0), "extra".into(), b"1", true, |_| false),
+            bytes.admit(
+                TreeId(0),
+                "extra".into(),
+                b"1".as_slice().into(),
+                true,
+                |_| false
+            ),
             Err(Error::Limit)
         );
     }

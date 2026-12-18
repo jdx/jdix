@@ -44,6 +44,15 @@ impl SourceCache for DirCache {
         write_atomic(&self.path(nar_hash), nar)
     }
 
+    // Entries are replaced only by rename, never written in place.
+    fn open_file(&self, nar_hash: &str) -> io::Result<Option<fs::File>> {
+        match fs::File::open(self.path(nar_hash)) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn open_record(&self, key: &str) -> io::Result<Option<String>> {
         match fs::read_to_string(self.record(key)) {
             Ok(record) => Ok(Some(record)),
@@ -327,7 +336,7 @@ fn fetch(args: &[String]) -> Value {
             "status": "ok",
             "root_nar_hash": root.nar_hash(),
             "downloads": inputs.downloads(),
-            "inputs": inputs.archives().keys().collect::<Vec<_>>(),
+            "inputs": inputs.labels().collect::<Vec<_>>(),
         }),
         Err(err) => error_json("fetch", &err),
     }

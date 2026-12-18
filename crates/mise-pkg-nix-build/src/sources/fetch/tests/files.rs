@@ -34,7 +34,8 @@ fn reads_a_pinned_file_without_turning_it_into_a_directory() {
         Ok(DATA)
     })
     .unwrap();
-    let bound = FlakeSources::verify(&lock, digest(&lock), &inputs.archives()).unwrap();
+    let archives = inputs.archives().unwrap();
+    let bound = FlakeSources::verify(&lock, digest(&lock), &super::borrowed(&archives)).unwrap();
     assert_eq!(bound.source("child").unwrap().file("").unwrap(), DATA);
     let hit =
         FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |_| -> io::Result<io::Empty> {

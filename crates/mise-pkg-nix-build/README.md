@@ -306,9 +306,14 @@ Each full archive must match its node's `narHash`, including files outside the s
 
 ```rust
 use mise_pkg_nix_build::{FetchedSources, FlakeSources};
+use std::collections::BTreeMap;
 
 let fetched = FetchedSources::fetch(lock, lock_sha256, |url| http_get(url))?;
-let sources = FlakeSources::verify(lock, lock_sha256, &fetched.archives())?;
+// Reading an archive from a reopenable cache can fail, so export them
+// first and keep the map alive while the sources borrow from it.
+let archives = fetched.archives()?;
+let borrowed: BTreeMap<_, _> = archives.iter().map(|(label, nar)| (label.clone(), &nar[..])).collect();
+let sources = FlakeSources::verify(lock, lock_sha256, &borrowed)?;
 ```
 
 | Locked `type` | Download |
@@ -329,6 +334,8 @@ Every other type, including `indirect` and `mercurial`, fails with `BuildError::
 Each archive is decompressed (gzip, xz, plain tar or, on Linux and macOS, zstd) and unpacked in memory. Nothing is written to disk. As in current Nix, a lone top-level directory is stripped (otherwise the archive root is kept) and the tree is serialized as a NAR, with sorted entries, only the executable bit and symlinks kept as links. The NAR's SHA-256 must match the node's `narHash` before anything is returned. Absolute paths, `..`, device files, FIFOs and hard links to anything but an earlier regular file in the same archive are rejected. Xz dictionaries are limited to 96 MiB of decoder memory, zstd windows to 64 MiB and each GNU long-name or PAX record to 64 KiB. File contents, names and link targets are charged to the NAR budget as they are read.
 
 Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Each archive may hold 256 MiB of NAR bytes and 100,000 entries, which fits nixpkgs. Across all downloads the limits are 1 GiB and 400,000 entries. Each transfer is bounded by its NAR limit plus a quarter and 1 MiB for archive overhead. `FlakeSources::verify` still accepts only 64 MiB in total, so pass nixpkgs-sized inputs to `FetchedSources::closure` instead. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
+
+On Linux and macOS a `SourceCache` may implement `open_file` to return an entry as a file. A directory input is then read once to check its `narHash`, index it and take a SHA-256 digest of every 16 KiB block. The index, link targets and block digests stay in memory, and so does each file body once evaluation has read it. Bodies are read on demand and each block is checked against its digest, so a body first read after its entry changed fails instead of returning other bytes. A body already read keeps serving the bytes it was checked against and is not read again. Keep entries unchanged until the `FetchedSources` is dropped. At most 64 files stay open, and no more than a quarter of the soft `RLIMIT_NOFILE`: further inputs are read into memory and their files closed. A failing `open_file` falls back to `open`. If a cache open or store still runs out of descriptors, a retained input is read into memory, checked again and its file closed, and the operation is retried. An entry streamed this way is read from its start, whatever the file's cursor. Without `open_file`, every input is read into memory.
 
 For official nixexprs archives, `mise_pkg_nix_build::nixos_release_path(url)` returns the validated key relative to `https://releases.nixos.org/`. For example, a `nixos-25.05` channel declaration can lock a `nixos/25.05/nixos-25.05.BUILD.REVISION/nixexprs.tar.xz` archive. Only use the locked release URL and disable redirects. The recognizer checks the URL shape. The evaluator checks the channel, the archive name and the twelve-digit revision prefix against the authenticated lock.
 
