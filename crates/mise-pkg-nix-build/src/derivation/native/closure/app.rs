@@ -14,6 +14,8 @@ pub struct AppProgram<'a> {
     output: &'a str,
     store_path: &'a str,
     relative: Option<&'a str>,
+    #[cfg(target_os = "linux")]
+    pub(crate) imported_outputs: &'a std::collections::BTreeSet<String>,
 }
 
 impl<'a> AppProgram<'a> {
@@ -63,6 +65,8 @@ impl<'a> AppProgram<'a> {
             output: name,
             store_path,
             relative,
+            #[cfg(target_os = "linux")]
+            imported_outputs: &closure.imported_outputs,
         })
     }
 

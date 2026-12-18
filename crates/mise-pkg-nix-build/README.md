@@ -472,7 +472,12 @@ if let Some((program, receipt)) = CachedProgram::stage_recorded(
 
 Call `program.spawn_trusted(&["world"])` to supervise the Bubblewrap monitor in a separate process group. Keep the launching thread alive and the store protected until you reap the returned child. Passing the handle to another thread and exiting the launcher can kill the monitor because Bubblewrap uses `--die-with-parent`. The child handle identifies only the monitor. For graceful shutdown, supply your own way to detect when the program is ready and request shutdown in its separate session. For example, a cooperating app could accept a stop command on stdin. Sending an interrupt to the monitor can terminate the program before it handles the signal.
 
-For an evaluated flake app, pass `AppProgram::store_path()` and `AppProgram::relative_executable()`. An app can name the output file itself.
+For an evaluated flake app, use `let app = AppProgram::new(&resolved)?` and
+`app.stage_recorded(store, clients, fetch)?`. For offline use, call
+`app.replay(&receipt, store, clients)?` with the current selection. Both
+paths reject signed runtime references that overlap generated imports
+used during evaluation. Passing just the store path and executable to
+the standalone API loses that information. An app can name the output file itself.
 
 The program gets inherited standard streams, a fresh 64 MiB scratch directory, and only its signed runtime objects mounted read-only. Bubblewrap clears the environment and isolates networking. Package and development commands close inherited descriptors above standard streams at launch. This requires Linux 5.11 or later with `close_range` permitted by the host or container policy. Keep the private verbatim store immutable through execution. Pass only trusted programs and safe streams, and impose execution limits in the caller. The receipt uses the same ordered signing clients for offline replay. Keep it private and bound its serialized size as for `SubstitutionReceipt`.
 
