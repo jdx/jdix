@@ -120,20 +120,37 @@ impl std::fmt::Debug for DevShellCleanup {
     }
 }
 
+/// Failure to remove the private input copy after attempting a Linux
+/// snapshot command. Check `outcome` before retrying a command.
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+#[error("development command outcome {outcome:?}, could not remove snapshot {directory}: {source}")]
+pub struct SnapshotCleanup {
+    pub directory: PathBuf,
+    pub outcome: std::io::Result<ExitStatus>,
+    #[source]
+    pub source: std::io::Error,
+}
+
+#[cfg(target_os = "linux")]
+impl From<SnapshotCleanup> for BuildError {
+    fn from(error: SnapshotCleanup) -> Self {
+        Self::Io(std::io::Error::new(error.source.kind(), error))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl BuildError {
+    /// Inspect the command result when snapshot cleanup failed. This is
+    /// carried by [BuildError::Io] so existing exhaustive matches still work.
+    pub fn snapshot_cleanup(&self) -> Option<&SnapshotCleanup> {
+        let Self::Io(error) = self else { return None };
+        error.get_ref()?.downcast_ref()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    /// Inspect the reported command result before retrying. The private
-    /// input copy could not be fully removed after a Linux snapshot run.
-    #[cfg(target_os = "linux")]
-    #[error(
-        "development command outcome {outcome:?}, could not remove snapshot {directory}: {source}"
-    )]
-    SnapshotCleanup {
-        directory: PathBuf,
-        outcome: std::io::Result<ExitStatus>,
-        #[source]
-        source: std::io::Error,
-    },
     #[cfg(target_os = "macos")]
     #[error(transparent)]
     DevShellCleanup(Box<DevShellCleanup>),

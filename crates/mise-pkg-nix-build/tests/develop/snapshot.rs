@@ -174,3 +174,22 @@ fn oversized_snapshot_fails_before_launch() {
         Err(BuildError::Unsupported(message)) if message.contains("16384 entries")
     ));
 }
+
+#[test]
+fn cleanup_io_failure_preserves_a_completed_command_status() {
+    use std::io;
+    use std::os::unix::process::ExitStatusExt;
+    let error = BuildError::from(mise_pkg_nix_build::SnapshotCleanup {
+        directory: "/private/snapshot".into(),
+        outcome: Ok(std::process::ExitStatus::from_raw(37 << 8)),
+        source: io::ErrorKind::PermissionDenied.into(),
+    });
+    assert!(matches!(&error, BuildError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    let cleanup = error.snapshot_cleanup().unwrap();
+    assert_eq!(cleanup.outcome.as_ref().unwrap().code(), Some(37));
+    assert!(
+        BuildError::Io(io::Error::other("unrelated"))
+            .snapshot_cleanup()
+            .is_none()
+    );
+}

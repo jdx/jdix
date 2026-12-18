@@ -313,7 +313,8 @@ impl DevShellPlan {
     /// --tmp-overlay. Links in large snapshots must resolve within the source.
     /// Copies serialize under `.mise-pkg-snapshots`. Staging requires room
     /// to leave half the mount’s blocks and inodes free. Commands run unlocked.
-    /// A killed supervisor can leave a private input copy there.
+    /// A killed supervisor can leave a private input copy there. Check
+    /// [BuildError::snapshot_cleanup] for a reported status on cleanup failure.
     /// Supply external memory and runtime limits as for [Self::run_trusted].
     pub fn status_trusted_in_snapshot(
         &self,
@@ -388,11 +389,12 @@ impl DevShellPlan {
         if let Some(lower) = lower {
             let path = lower.path().to_owned();
             if let Err(source) = lower.close() {
-                return Err(BuildError::SnapshotCleanup {
+                return Err(crate::SnapshotCleanup {
                     directory: path,
                     outcome: outcome.map(CommandOutcome::status),
                     source,
-                });
+                }
+                .into());
             }
         }
         outcome.map_err(|err| SandboxError::Launch(err).into())
