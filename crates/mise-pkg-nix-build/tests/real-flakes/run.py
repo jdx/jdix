@@ -608,9 +608,14 @@ def smoke(offline, row):
         with tempfile.TemporaryDirectory(dir="/tmp") as home:
             home = Path(home).resolve()
             profile = darwin_smoke_profile(prefix.resolve(), home, program)
-            cmd = ["timeout", "-k", "5", "30", "sandbox-exec", "-p", profile, "--", program, "--version"]
-            proc = subprocess.run(cmd, capture_output=True, cwd=home, stdin=subprocess.DEVNULL,
-                                  env={"HOME": str(home), "PATH": str(package / "bin"), "TMPDIR": str(home)})
+            # Absolute launchers: the environment's PATH is the package's.
+            cmd = ["/usr/bin/timeout", "-k", "5", "30", "/usr/bin/sandbox-exec", "-p", profile, "--",
+                   program, "--version"]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, cwd=home, stdin=subprocess.DEVNULL,
+                                      env={"HOME": str(home), "PATH": str(package / "bin"), "TMPDIR": str(home)})
+            except OSError as error:
+                return {"status": "error", "program": program, "output": f"launch: {error}"}
     else:
         cmd = ["timeout", "-k", "5", "30", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent",
                "--new-session", "--clearenv", "--ro-bind", str(prefix), str(prefix), "--proc", "/proc",
