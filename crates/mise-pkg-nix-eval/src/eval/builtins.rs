@@ -20,6 +20,7 @@ pub(super) enum Primitive {
         start: Id,
         length: Id,
     },
+    HashString(Option<Id>),
     CompareVersions(Option<Id>),
     LessThan(Option<Id>),
     AddErrorContext,
@@ -167,6 +168,8 @@ impl<'a> Eval<'a> {
                 Ok(Head::String("".into()))
             }
             Primitive::FromToml => self.decode_toml(arg, depth),
+            Primitive::HashString(None) => Ok(Head::Primitive(Primitive::HashString(Some(arg)))),
+            Primitive::HashString(Some(algo)) => self.hash_string(algo, arg, depth),
             Primitive::ParseDrvName => self.parse_drv_name(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
             Primitive::Numeric(op, None) => Ok(Head::Primitive(Primitive::Numeric(op, Some(arg)))),

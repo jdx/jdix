@@ -44,6 +44,10 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         "git+https://github.com/sample/original?ref=main",
         "git+https://github.com/sample/original?rev=0123456789abcdef0123456789abcdef01234567",
         "github:sample/original/release-26.05?dir=flakes/library",
+        "github:sample/original/pull/41/merge?dir=flakes/library",
+        "github:sample/original?ref=pull/41/head",
+        "github:sample/original/0123456789abcdef",
+        "github:sample/original?ref=0123456789abcdef",
         "github:sample/original?dir=flakes/library",
         "gitlab:sample/original/0123456789abcdef0123456789abcdef01234567?dir=flakes/library",
     ] {
@@ -103,6 +107,26 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
             "github:sample/original?dir=lib&host=other",
         ),
         consumer.replace("github:sample/original", "github:sample/original/abcdef"),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original/pull/0/head",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original/pull/1/merge?dir=..",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original?ref=pull/1/head&dir=sub",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "github:sample/original/branch?ref=pull/1/head",
+        ),
+        consumer.replace(
+            "github:sample/original",
+            "gitlab:sample/original/pull/1/head",
+        ),
         consumer.replace("github:sample/original", "github:sample/original/ref/extra"),
         consumer.replace(
             "github:sample/original",

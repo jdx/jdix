@@ -681,3 +681,79 @@ fn git_evaluation_rejects_unsupported_hosts_paths_and_pin_changes() {
         assert!(reconcile(&root, &graph.to_string()).is_err(), "{key}");
     }
 }
+
+#[test]
+fn github_archive_refs_require_the_exact_declaration_and_a_full_lock_pin() {
+    for name in ["pull/41/head", "pull/41/merge", &REV[..12], &REV[..39]] {
+        let mut graph = lock();
+        graph["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        let source = ROOT.replace("helpers", &format!("helpers/{name}"));
+        let text = graph.to_string();
+        assert_eq!(reconcile(&source, &text).unwrap(), resolve(&text).unwrap());
+        let query = ROOT.replace("helpers", &format!("helpers?ref={name}"));
+        assert_eq!(reconcile(&query, &text).unwrap(), resolve(&text).unwrap());
+        for suffix in ["&dir=sub", "&ref=main", "?ref=main", "/extra"] {
+            let wrong = ROOT.replace("helpers", &format!("helpers?ref={name}{suffix}"));
+            assert!(reconcile(&wrong, &text).is_err(), "{wrong}");
+        }
+        assert!(reconcile(ROOT, &text).is_err());
+        assert!(reconcile(&ROOT.replace("helpers", "helpers/pull/42/merge"), &text).is_err());
+        for rev in [name, &"0".repeat(40)] {
+            graph["nodes"]["helpers_2"]["locked"]["rev"] = json!(rev);
+            assert!(reconcile(&source, &graph.to_string()).is_err());
+        }
+    }
+    for name in [
+        "pull/0/merge",
+        "pull/01/head",
+        "pull/+1/head",
+        "pull//merge",
+        "pull/1/..",
+        "pull/2/head/",
+        "pull/42/merge?dir=x",
+        "pull/2/junk",
+        "pull/1/%2f",
+        "pull/18446744073709551616/head",
+        &REV[..11],
+        "abcdef012345",
+    ] {
+        let mut graph = lock();
+        graph["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        let source = ROOT.replace("helpers", &format!("helpers/{name}"));
+        assert!(reconcile(&source, &graph.to_string()).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn systems_indirect_accepts_only_the_pinned_default_repository() {
+    let mut graph = lock();
+    graph["nodes"]["app"]["inputs"] = json!({"systems":"helpers_2"});
+    let node = &mut graph["nodes"]["helpers_2"];
+    node["original"] = json!({"type":"indirect","id":"systems"});
+    node["locked"]["owner"] = json!("nix-systems");
+    node["locked"]["repo"] = json!("default");
+    for source in [
+        r#"{ inputs.systems.url = "systems"; outputs = args: {}; }"#,
+        "{ outputs = { self, systems }: {}; }",
+    ] {
+        assert_eq!(
+            reconcile(source, &graph.to_string()).unwrap(),
+            resolve(&graph.to_string()).unwrap()
+        );
+        for (part, key, value) in [
+            ("original", "id", "other"),
+            ("original", "ref", "main"),
+            ("locked", "type", "gitlab"),
+            ("locked", "owner", "demo"),
+            ("locked", "repo", "systems"),
+            ("locked", "dir", "sub"),
+        ] {
+            let mut other = graph.clone();
+            other["nodes"]["helpers_2"][part][key] = json!(value);
+            assert!(
+                reconcile(source, &other.to_string()).is_err(),
+                "{part}.{key}"
+            );
+        }
+    }
+}

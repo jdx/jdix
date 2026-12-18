@@ -179,6 +179,7 @@ impl<'a> Eval<'a> {
                 "mul" => Primitive::Numeric(crate::parse::Arithmetic::Multiply, None),
                 "div" => Primitive::Numeric(crate::parse::Arithmetic::Divide, None),
                 "lessThan" => Primitive::LessThan(None),
+                "hashString" => Primitive::HashString(None),
                 "compareVersions" => Primitive::CompareVersions(None),
                 "floor" => Primitive::Floor,
                 "ceil" => Primitive::Ceil,

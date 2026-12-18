@@ -506,3 +506,27 @@ fn unpadded_sri_matches_nix_2_36_derivation_identities() {
         }
     }
 }
+
+#[test]
+fn hash_string_drops_input_context_and_rejects_context_on_the_algorithm() {
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    assert_eq!(
+        Nix2_36.evaluate_archive(
+            r#"
+        let path = "${./lib}"; hash = builtins.hashString "sha256";
+        in !(builtins.hasContext (hash path))
+            && hash path == hash (builtins.unsafeDiscardStringContext path)
+    "#,
+            &source
+        ),
+        Ok(Value::Bool(true))
+    );
+    assert!(matches!(
+        Nix2_36.evaluate_archive(
+            r#"builtins.hashString (builtins.substring 0 6 "sha256${./lib}") "x""#,
+            &source
+        ),
+        Err(Error::Type(_))
+    ));
+}
