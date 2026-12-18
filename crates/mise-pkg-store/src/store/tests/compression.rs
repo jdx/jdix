@@ -51,23 +51,18 @@ fn truncated_xz_is_rejected_even_when_transfer_fields_match() {
 }
 
 #[test]
-fn xz_checks_transfer_size_and_signed_nar_size() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = tmp.path().join("store");
+fn xz_checks_the_signed_nar_size_not_the_transfer_size() {
     let nar = tree("bin", "bin");
     let mut cache = xz_cache(&nar, xz(&nar));
     cache.info = cache.info.replace(
         &format!("FileSize: {}\n", cache.file.len()),
         &format!("FileSize: {}\n", cache.file.len() + 1),
     );
-    assert!(
-        cache
-            .install(&store)
-            .unwrap_err()
-            .to_string()
-            .contains("size mismatch")
-    );
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = cache.install(&tmp.path().join("stale")).unwrap();
+    assert_eq!(fs::read(installed[0].path.join("bin")).unwrap(), b"data");
 
+    let store = tmp.path().join("store");
     let mut expanded = nar.clone();
     expanded.push(0);
     let cache = xz_cache(&nar, xz(&expanded));

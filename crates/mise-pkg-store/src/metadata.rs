@@ -48,8 +48,10 @@ fn transfer_hash(value: &str) -> Result<String, &'static str> {
 
 // Transfers and decoded NARs are hashed into separate temporary files.
 // The larger bound applies only to the signed, uncompressed size.
-const MAX_FILE_SIZE: u64 = 1 << 30;
+pub(crate) const MAX_FILE_SIZE: u64 = 1 << 30;
 pub(crate) const MAX_NAR_SIZE: u64 = 4 << 30;
+/// The per-closure limit on transferred bytes and on signed NAR sizes.
+pub(crate) const MAX_CLOSURE_SIZE: u64 = 16 << 30;
 
 impl Client {
     /// Use a trusted key in `name:base64` form, supplied independently of the cache.

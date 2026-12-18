@@ -65,6 +65,8 @@ pub enum Error {
 
 /// Upstream identity and transfer information. Only the path, NAR hash, NAR
 /// size and references are signed. Hashes use Nix base32 with a sha256: prefix.
+/// Installation authenticates the decoded NAR and, as Nix does, accepts a
+/// transfer that no longer matches the unsigned file hash and size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object {
     pub store_path: String,
@@ -121,10 +123,13 @@ impl Default for Client {
 impl Client {
     /// Verify every reachable narinfo once, returning the root first in breadth-first
     /// order. The graph may contain cycles. Limits are 4096 paths, 64 KiB per
-    /// narinfo and 16 MiB of metadata. Each object may transfer up to 1 GiB
-    /// and decode to a signed NAR of up to 4 GiB. Each total is limited
-    /// to 16 GiB per closure. Installation streams to temporary files in
-    /// the store. Allow space for both the NAR and its extracted tree.
+    /// narinfo and 16 MiB of metadata. A compressed transfer may be up to
+    /// 1 GiB and decode to a signed NAR of up to 4 GiB; an uncompressed NAR
+    /// may be up to 1 GiB. Signed NAR sizes are limited to 16 GiB per
+    /// closure. The unsigned FileSize total is only an estimate checked
+    /// against the same 16 GiB here: installation counts the bytes actually
+    /// transferred. Installation streams to temporary files in the store.
+    /// Allow space for both the NAR and its extracted tree.
     pub fn resolve<R: Read>(
         &self,
         root: &str,
@@ -212,7 +217,8 @@ fn resolve_caches<R: Read>(
             .map_err(|reason| Error::Metadata { path, reason })?;
         file_size += object.file_size;
         nar_size += object.nar_size;
-        if file_size > 16_u64 << 30 || nar_size > 16_u64 << 30 {
+        let limit = metadata::MAX_CLOSURE_SIZE;
+        if file_size > limit || nar_size > limit {
             return Err(Error::Limit);
         }
         for reference in &object.references {
