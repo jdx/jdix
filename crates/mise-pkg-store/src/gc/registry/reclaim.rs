@@ -4,9 +4,10 @@ use super::{Client, Registry, Root, history, invalid, inventory, metadata, store
 use journal::Journal;
 use rustix::fs::{RenameFlags, renameat_with};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::Path;
 
 mod journal;
 mod tree;
@@ -24,6 +25,15 @@ thread_local! {
 pub struct Reclaimed {
     pub objects: usize,
     pub nar_bytes: u64,
+}
+
+fn check_directory(directory: &File, path: &Path) -> io::Result<()> {
+    let held = directory.metadata()?;
+    let current = store::open_private(path)?.metadata()?;
+    if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+        return Err(invalid("store replaced during reclamation"));
+    }
+    Ok(())
 }
 
 impl Registry {
@@ -46,9 +56,10 @@ impl Registry {
     /// prefix. Retry with fresh roots, even after a crash. An interrupted
     /// cleanup may block ordinary observations until recovered. Never remove
     /// journal files manually or authorize removal from a stale preview.
-    /// A retry finishes authenticated detached cleanup before verifying the
-    /// live inventory, so it may finish cleanup and still report an inventory
-    /// error. Before switching registry versions, quiesce all users and run
+    /// A retry finishes authenticated detached cleanup before requesting
+    /// external roots or verifying the live inventory. Either can still fail,
+    /// preventing new removals without stranding the committed cleanup.
+    /// Before switching registry versions, quiesce all users and run
     /// a zero-limit retry to completion to retire reclamation metadata.
     pub fn reclaim<'a>(
         &self,
@@ -59,13 +70,8 @@ impl Registry {
         external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
     ) -> io::Result<Reclaimed> {
         let observation = self.observation()?;
-        let roots = external_roots()?;
         let store = &observation.activity.0;
-        let held = store.metadata()?;
-        let current = store::open_private(&self.store)?.metadata()?;
-        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
-            return Err(invalid("store replaced during reclamation"));
-        }
+        check_directory(store, &self.store)?;
         let registry = self.store.join(super::DIRECTORY);
         let parent = store::open_private(&registry)?;
         let directory = registry.join(DIRECTORY);
@@ -73,6 +79,12 @@ impl Registry {
         // even if another install has since left a missing proof. Only the
         // fully verified live snapshot below can authorize a new detach.
         Journal::recover_pending(store, &parent, &registry, client)?;
+
+        let roots = external_roots()?;
+        // The callback runs host code. Never plan against different paths
+        // from the ones covered by our lock and recovery.
+        check_directory(store, &self.store)?;
+        check_directory(&parent, &registry)?;
         observation.with_plan(client, now, grace, &roots, |mut plan| {
             let mut result = Reclaimed::default();
             let mut batch = plan.candidate_order().ordered;

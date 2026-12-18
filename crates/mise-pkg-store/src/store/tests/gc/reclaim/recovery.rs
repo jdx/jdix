@@ -113,6 +113,61 @@ fn committed_cleanup_survives_an_incomplete_live_inventory() -> io::Result<()> {
 }
 
 #[test]
+fn unavailable_owners_block_new_removals_but_not_committed_cleanup() -> io::Result<()> {
+    let cache = package();
+    for limit in [0, 1] {
+        let tmp = tempfile::tempdir()?;
+        let store = interrupted(tmp.path(), "renamed")?;
+        let registry = Registry::open(&store)?;
+        let new = install(&registry, &cache);
+        let error = registry
+            .reclaim(&cache.client, 2, 0, limit, || {
+                assert!(!store.join(TRASH).try_exists()?);
+                assert!(!store.join(RECORD).try_exists()?);
+                Err(io::Error::other("unknown owners"))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unknown owners");
+        assert_eq!(registry.objects(&cache.client)?, [new]);
+        assert_eq!(fs::read(store.join(NAME).join("bin"))?, b"data");
+    }
+    Ok(())
+}
+
+#[test]
+fn owner_callback_cannot_switch_the_locked_store_or_registry() -> io::Result<()> {
+    let cache = package();
+    for replace_registry in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let replacement = tmp.path().join("replacement");
+        let registry = Registry::initialize(&store)?;
+        install(&registry, &cache);
+        install(&Registry::initialize(&replacement)?, &cache);
+        let moved = tmp.path().join("moved");
+        let error = registry
+            .reclaim(&cache.client, 1, 0, 1, || {
+                let target = |path: &Path| {
+                    if replace_registry {
+                        path.join(".mise-pkg-roots-v1")
+                    } else {
+                        path.to_owned()
+                    }
+                };
+                fs::rename(target(&store), &moved)?;
+                fs::rename(target(&replacement), target(&store))?;
+                Ok(vec![])
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "store replaced during reclamation");
+        assert_eq!(fs::read(store.join(NAME).join("bin"))?, b"data");
+        let other = if replace_registry { replacement } else { moved };
+        assert_eq!(fs::read(other.join(NAME).join("bin"))?, b"data");
+    }
+    Ok(())
+}
+
+#[test]
 fn new_generation_is_independent_of_interrupted_cleanup() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = interrupted(tmp.path(), "renamed")?;
@@ -148,13 +203,6 @@ fn damaged_detached_tree_or_proof_cannot_authorize_cleanup() -> io::Result<()> {
     assert!(
         registry
             .reclaim(&Client::default(), 2, 0, 0, || Ok(vec![]))
-            .is_err()
-    );
-    assert!(
-        registry
-            .reclaim(&cache.client, 2, 0, 0, || Err(io::Error::other(
-                "unknown owners"
-            )))
             .is_err()
     );
     let file = pending.join("bin");
