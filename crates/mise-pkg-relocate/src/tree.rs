@@ -1,10 +1,11 @@
 use crate::{Report, binary, invalid, paths::Paths, unsupported};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 mod existing;
 pub(crate) use existing::Existing;
@@ -239,6 +240,8 @@ fn copy_node(
         })
         .map(Copied::Ready)
     } else if meta.is_symlink() {
+        check_linked_python_cache(input, depth, paths)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let old = fs::read_link(input)?;
         let target = paths.link(&old, depth)?;
         if let Some(existing) = state.existing {
@@ -259,13 +262,126 @@ fn copy_node(
                 false
             })
         } else {
-            binary::rewrite(&mut data, paths, &mut state.report)
+            binary::rewrite(&mut data, paths, &mut state.report).and_then(|sign| {
+                if binary::checked_python_bytecode(&data)
+                    && let Some(py) = python_source(input, depth)?
+                    && binary::python_source_hash(&mut data, &read_file(&py, INPUT_LIMIT)?, paths)?
+                {
+                    state.report.python_source_hashes_changed += 1;
+                }
+                Ok(sign)
+            })
         }
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.finish_file(input, output, data, executable, sign)
     } else {
         Err(invalid("unexpected special file in extracted tree"))
     }
+}
+
+// CPython reaches a cache through a link at its name or a linked
+// `__pycache__` directory, but the linked files are relocated under their
+// own names and keep their recorded hashes, and copied sources get new
+// mtimes. Refuse a linked `__pycache__`, and a link at the name of a cache
+// whose source relocation changes.
+fn check_linked_python_cache(link: &Path, depth: usize, paths: &Paths) -> io::Result<()> {
+    if depth >= 1 && link.file_name() == Some("__pycache__".as_ref()) {
+        return Err(unsupported("linked __pycache__ directory"));
+    }
+    if let Some(source) = python_source(link, depth)?
+        && paths.rewrite(&mut read_file(&source, INPUT_LIMIT)?)?
+    {
+        return Err(unsupported(
+            "linked CPython cache whose source is relocated",
+        ));
+    }
+    Ok(())
+}
+
+// PEP 3147: `dir/__pycache__/stem.tag[.opt-N].pyc` caches `dir/stem.py`,
+// where the stem may contain dots and any other bytes, and the tag does not.
+fn python_source(pyc: &Path, depth: usize) -> io::Result<Option<PathBuf>> {
+    let cache = pyc.parent().unwrap();
+    let name = pyc.file_name().unwrap().as_bytes();
+    let Some(name) = name
+        .strip_suffix(b".pyc")
+        .filter(|_| depth >= 2 && cache.file_name() == Some("__pycache__".as_ref()))
+    else {
+        return Ok(None);
+    };
+    let name = match split_last_dot(name) {
+        Some((name, opt)) if opt.starts_with(b"opt-") => name,
+        _ => name,
+    };
+    let Some((stem, _)) = split_last_dot(name).filter(|(stem, _)| !stem.is_empty()) else {
+        return Ok(None);
+    };
+    let root = pyc.ancestors().nth(depth).unwrap();
+    let dir = cache.parent().unwrap().strip_prefix(root).unwrap();
+    let source = OsStr::from_bytes(&[stem, b".py"].concat()).to_owned();
+    python_file(root, &dir.join(source))
+}
+
+fn split_last_dot(name: &[u8]) -> Option<(&[u8], &[u8])> {
+    let at = name.iter().rposition(|&byte| byte == b'.')?;
+    Some((&name[..at], &name[at + 1..]))
+}
+
+// Find the source at `path` in the object at `root`. CPython reads a linked
+// source through its links, which the relocated tree must keep inside the
+// object. Only the shape CPython's own `_sysconfigdata` modules use is
+// followed: the source itself is one relative link to a regular file of the
+// object, reached without further links. Any other link fails closed. A
+// missing source is None, since CPython then ignores the cache.
+fn python_file(root: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    let linked = || unsupported("a CPython source reached through an unsupported symlink");
+    let Some(meta) = unlinked_metadata(root, path)? else {
+        return Ok(None);
+    };
+    if !meta.is_symlink() {
+        return Ok(meta.is_file().then(|| root.join(path)));
+    }
+    let mut target = path.parent().unwrap().to_owned();
+    for part in fs::read_link(root.join(path))?.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if target.pop() => {}
+            Component::Normal(name) => target.push(name),
+            _ => return Err(linked()),
+        }
+    }
+    match unlinked_metadata(root, &target)? {
+        Some(meta) if meta.is_file() => Ok(Some(root.join(target))),
+        _ => Err(linked()),
+    }
+}
+
+// The metadata of `path` in the object at `root`, refusing a link before
+// its last component. A missing path is None.
+fn unlinked_metadata(root: &Path, path: &Path) -> io::Result<Option<fs::Metadata>> {
+    let mut at = root.to_owned();
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(unsupported("a CPython source path leaves its store object"));
+        };
+        at.push(name);
+        let meta = match at.symlink_metadata() {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            meta => meta?,
+        };
+        if parts.peek().is_none() {
+            return Ok(Some(meta));
+        }
+        if meta.is_symlink() {
+            return Err(unsupported(
+                "a CPython source reached through a linked directory",
+            ));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) const INPUT_LIMIT: u64 = 256 << 20;

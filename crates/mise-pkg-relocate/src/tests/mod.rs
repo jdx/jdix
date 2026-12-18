@@ -11,8 +11,10 @@ mod universal;
 use crate::{
     Report, StoreObject, TRANSFORM_VERSION, binary, paths::Paths, relocate, relocate_trees,
 };
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use tempfile::{Builder, TempDir};
@@ -253,6 +255,345 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
             .kind(),
         ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    let path = &objects[0].store_path;
+    let local = paths.by_source[path].display().to_string();
+    // Short ASCII strings, as CPython writes most text.
+    let short = |text: &str| [&[b'z', text.len() as u8], text.as_bytes()].concat();
+    // Magic, flags, the source hash, then a 3.11+ code object as `marshal`
+    // writes it: five ints, then code, consts, names, localsplusnames,
+    // localspluskinds, filename, name and qualname, firstlineno, linetable
+    // and exceptiontable. Two constants end at the store root right before
+    // the name-byte tags `N` and `r`, and a dict holds another. From 3.14 the
+    // `N` is in a slice, and from 3.15 the dict is a frozendict.
+    let build = |magic: u16,
+                 flags: u32,
+                 code: u8,
+                 string: &dyn Fn(&str) -> Vec<u8>,
+                 slice: bool,
+                 dict: u8| {
+        let mut data = magic.to_le_bytes().to_vec();
+        data.extend_from_slice(b"\r\n");
+        data.extend(flags.to_le_bytes());
+        data.extend([7; 8]);
+        data.push(code);
+        data.extend([0; 20]);
+        data.extend(b"s\0\0\0\0)\x05");
+        data.extend(string(path));
+        data.extend(if slice { b":N".as_slice() } else { b"" });
+        data.push(b'N');
+        data.extend(if slice { b"N".as_slice() } else { b"" });
+        data.extend(string(path));
+        data.extend(b"r\0\0\0\0");
+        data.push(dict);
+        data.extend(string(path));
+        data.extend(string("v"));
+        data.extend(b"0)\0)\0s\0\0\0\0");
+        data.extend(string(&format!("{path}/lib/python3.12/x.py")));
+        data.extend(string("<module>"));
+        data.extend(string("<module>"));
+        data.extend([1, 0, 0, 0]);
+        data.extend(b"s\0\0\0\0s\0\0\0\0");
+        data
+    };
+    let tags = |magic: u16| (magic >= 3608, if magic >= 3650 { b'}' } else { b'{' });
+    let pyc = |magic: u16, flags: u32, code: u8| {
+        let (slice, dict) = tags(magic);
+        build(magic, flags, code, &short, slice, dict)
+    };
+    // 3.12, 3.14 and 3.15 with each kind of header, whose flags stay.
+    for (magic, flags, code) in [(3531, 3, 0xe3), (3627, 1, 0xe3), (3666, 1, b'c')] {
+        let original = pyc(magic, flags, code);
+        let mut data = original.clone();
+        let mut report = Report::default();
+        assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
+        assert_eq!(report.python_bytecode_changed, 1);
+        assert_eq!(data.len(), original.len());
+        assert_eq!(data[..16], original[..16]);
+        let restored = String::from_utf8_lossy(&data[16..]).replace(&*local, path);
+        assert_eq!(restored, String::from_utf8_lossy(&original[16..]));
+        let text = String::from_utf8_lossy(&data);
+        assert_eq!(text.matches(&*local).count(), 4);
+        assert!(!text.contains(path.as_str()));
+    }
+    // Python 3.10 or 3.16, Python 2, unknown flags, something other than a code
+    // object, a truncated stream, a trailing byte, and a slice or frozendict
+    // before the version that added it.
+    let mut truncated = pyc(3531, 3, 0xe3);
+    truncated.pop();
+    let mut trailing = pyc(3531, 3, 0xe3);
+    trailing.push(b'N');
+    for mut data in [
+        pyc(3439, 3, 0xe3),
+        pyc(3530, 3, 0xe3),
+        pyc(3532, 3, 0xe3),
+        pyc(3700, 3, 0xe3),
+        pyc(62211, 0, 0xe3),
+        pyc(3627, 4, 0xe3),
+        pyc(3627, 0, 0xe3),
+        pyc(3627, 2, 0xe3),
+        pyc(3627, 3, b's'),
+        truncated,
+        trailing,
+        build(3531, 3, 0xe3, &short, true, b'{'),
+        build(3627, 3, 0xe3, &short, true, b'}'),
+    ] {
+        assert!(binary::rewrite(&mut data, &paths, &mut Report::default()).is_err());
+    }
+    // CPython reads the ASCII string types one byte per character, so a
+    // non-ASCII prefix is refused there and kept in UTF-8 strings. An ASCII
+    // prefix relocates in every string type.
+    let unicode = Paths::new(Path::new("/home/é/.p"), &objects).unwrap();
+    for (tag, ascii) in [
+        (b'a', true),
+        (b'A', true),
+        (b'z', true),
+        (b'Z', true),
+        (b'u', false),
+        (b't', false),
+    ] {
+        let string = |text: &str| {
+            let len = text.len();
+            let len = if matches!(tag, b'z' | b'Z') {
+                vec![u8::try_from(len).unwrap()]
+            } else {
+                u32::try_from(len).unwrap().to_le_bytes().to_vec()
+            };
+            [&[tag][..], &len, text.as_bytes()].concat()
+        };
+        let original = build(3531, 3, 0xe3, &string, false, b'{');
+        let mut data = original.clone();
+        binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&data).matches(&*local).count(), 4);
+        let mut data = original;
+        let result = binary::rewrite(&mut data, &unicode, &mut Report::default());
+        if ascii {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Unsupported);
+        } else {
+            result.unwrap();
+            let local = unicode.by_source[path].display().to_string();
+            assert_eq!(String::from_utf8_lossy(&data).matches(&*local).count(), 4);
+        }
+    }
+    // CPython's limit of 2000 levels: the dict's entries sit in the code
+    // object, the consts tuple and the dict, so 1996 more tuples reach it
+    // exactly. The walk keeps its own stack, so they relocate on a 64 KiB
+    // thread, and one more tuple is refused.
+    let nested = |depth: usize| {
+        let mut data = pyc(3531, 3, 0xe3);
+        // After the header, the code tag, five ints and the empty code.
+        data.splice(42..42, b")\x01".repeat(depth));
+        data
+    };
+    let mut data = nested(1996);
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn_scoped(scope, || {
+                binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+    let mut data = nested(1997);
+    let error = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    // CPython reads a dict's NULL key as one more object, so an empty dict
+    // fits at depth 1999 but not 2000, while an empty tuple fits at 2000.
+    // A sixth constant sits in the consts tuple at depth 3 and below.
+    let deep = |tuples: usize, object: &[u8]| {
+        let mut data = pyc(3531, 3, 0xe3);
+        data[43] = 6;
+        data.splice(44..44, [b")\x01".repeat(tuples), object.to_vec()].concat());
+        binary::rewrite(&mut data, &paths, &mut Report::default())
+    };
+    deep(1996, b"{0").unwrap();
+    assert_eq!(
+        deep(1997, b"{0").unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    deep(1997, b")\0").unwrap();
+}
+
+#[test]
+fn checked_cpython_bytecode_records_the_relocated_source_hash() {
+    let objects = jq();
+    let jq = &objects[5];
+    let libjq = &objects[0];
+    // A minimal 3.12 checked hash-based file with no store references.
+    let pyc = |source: &[u8]| -> Vec<u8> {
+        let magic = 3531 | 0x0a0d << 16;
+        let mut data = u32::to_le_bytes(magic).to_vec();
+        data.extend([3, 0, 0, 0]);
+        data.extend(binary::python::source_hash(magic, source));
+        data.extend(b"\xe3");
+        data.extend([0; 20]);
+        data.extend(b"s\0\0\0\0)\0)\0)\0s\0\0\0\0z\x04x.pyz\x01xz\x01x");
+        data.extend([1, 0, 0, 0]);
+        data.extend(b"s\0\0\0\0s\0\0\0\0");
+        data
+    };
+    let text = format!("PATH = \"{}/lib\"\n", libjq.store_path);
+    // APFS refuses names that are not UTF-8.
+    let bytes = cfg!(target_os = "linux");
+    // Paths under `lib`.
+    let names = || {
+        let mut names = vec![
+            OsStr::new("__pycache__/x.cpython-312.pyc"),
+            OsStr::new("__pycache__/a.b.cpython-312.pyc"),
+            OsStr::new("__pycache__/y.cpython-312.opt-1.pyc"),
+            OsStr::new("dyn/__pycache__/s.cpython-312.opt-2.pyc"),
+        ];
+        if bytes {
+            names.push(OsStr::from_bytes(b"__pycache__/\xff.cpython-312.pyc"));
+        }
+        names
+    };
+    let tree = |cache: &[u8]| {
+        let source = private();
+        for object in &objects {
+            fs::create_dir(input(source.path(), object)).unwrap();
+        }
+        let lib = input(source.path(), jq).join("lib");
+        fs::create_dir_all(lib.join("__pycache__")).unwrap();
+        fs::create_dir_all(lib.join("dyn/__pycache__")).unwrap();
+        fs::write(lib.join("x.py"), &text).unwrap();
+        fs::write(lib.join("a.b.py"), &text).unwrap();
+        if bytes {
+            fs::write(lib.join(OsStr::from_bytes(b"\xff.py")), &text).unwrap();
+        }
+        // As CPython links its `_sysconfigdata` module into `lib-dynload`.
+        symlink("x.py", lib.join("y.py")).unwrap();
+        symlink("../x.py", lib.join("dyn/s.py")).unwrap();
+        for name in names() {
+            fs::write(lib.join(name), pyc(cache)).unwrap();
+        }
+        // A link at the name of a cache whose source keeps its bytes.
+        fs::write(lib.join("n.py"), "N = 1\n").unwrap();
+        fs::write(lib.join("__pycache__/t.pyc"), pyc(b"N = 1\n")).unwrap();
+        symlink("t.pyc", lib.join("__pycache__/n.cpython-312.pyc")).unwrap();
+        (source, lib)
+    };
+    // A direct source, one whose stem has a dot or a non-UTF-8 byte, and one
+    // that is a relative link to a file of its object: each cache records the
+    // relocated hash, so CPython neither recompiles nor writes into the tree.
+    let (source, _) = tree(text.as_bytes());
+    let output = private();
+    let report = relocate(source.path(), output.path(), private().path(), &objects).unwrap();
+    assert_eq!(report.python_source_hashes_changed, names().len());
+    assert_eq!(report.python_bytecode_changed, 0);
+    let alias = report.objects[5].path.file_name().unwrap();
+    let lib = output.path().join(alias).join("lib");
+    let relocated = fs::read(lib.join("x.py")).unwrap();
+    assert_ne!(relocated, text.as_bytes());
+    for name in names() {
+        assert_eq!(fs::read(lib.join(name)).unwrap(), pyc(&relocated));
+    }
+    // Every other shape fails closed: a stale cache, a source linked by its
+    // store path, through the store directory, into another object, through
+    // another link or a linked directory, to a missing file or through a
+    // file, a linked cache whose source relocates, and a linked
+    // `__pycache__`.
+    let own = jq.store_path.strip_prefix("/nix/store/").unwrap();
+    let relink = |lib: &Path, target: &str| {
+        fs::remove_file(lib.join("y.py")).unwrap();
+        symlink(target, lib.join("y.py")).unwrap();
+    };
+    for shape in [
+        "stale",
+        "absolute",
+        "store-relative",
+        "other object",
+        "chain",
+        "linked directory",
+        "missing",
+        "through a file",
+        "linked cache",
+        "linked __pycache__",
+    ] {
+        let (source, lib) = tree(if shape == "stale" {
+            b"PATH = None\n"
+        } else {
+            text.as_bytes()
+        });
+        match shape {
+            "absolute" => relink(&lib, &format!("{}/lib/x.py", jq.store_path)),
+            "store-relative" => relink(&lib, &format!("../../{own}/lib/x.py")),
+            "other object" => relink(&lib, &format!("{}/lib/x.py", libjq.store_path)),
+            "chain" => {
+                relink(&lib, "z.py");
+                symlink("x.py", lib.join("z.py")).unwrap();
+            }
+            "linked directory" => {
+                relink(&lib, "d/x.py");
+                symlink(".", lib.join("d")).unwrap();
+            }
+            "missing" => relink(&lib, "missing.py"),
+            "through a file" => relink(&lib, "x.py/y.py"),
+            "linked cache" => {
+                let cache = lib.join("__pycache__");
+                symlink("x.cpython-312.pyc", cache.join("x.cpython-312.opt-2.pyc")).unwrap();
+            }
+            "linked __pycache__" => {
+                fs::create_dir(lib.join("sub")).unwrap();
+                symlink("../__pycache__", lib.join("sub/__pycache__")).unwrap();
+            }
+            _ => {}
+        }
+        let error =
+            relocate(source.path(), private().path(), private().path(), &objects).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{shape}: {error}");
+    }
+}
+
+// Only verbatim references are relocated. CPython folds an indexed path
+// literal into a constant without the path, so the cache keeps `'n'` while
+// recording the relocated source's hash, as for any compiled artifact.
+#[test]
+fn checked_cpython_bytecode_keeps_constants_folded_from_a_path() {
+    let objects = jq();
+    let jq = &objects[5];
+    let text = format!("CHAR = \"{}\"[1]\n", objects[0].store_path);
+    let pyc = |source: &[u8]| {
+        let magic = 3531 | 0x0a0d << 16;
+        let mut data = u32::to_le_bytes(magic).to_vec();
+        data.extend([3, 0, 0, 0]);
+        data.extend(binary::python::source_hash(magic, source));
+        data.extend(b"\xe3");
+        data.extend([0; 20]);
+        data.extend(b"s\0\0\0\0)\x01z\x01n)\0)\0s\0\0\0\0z\x04x.pyz\x01xz\x01x");
+        data.extend([1, 0, 0, 0]);
+        data.extend(b"s\0\0\0\0s\0\0\0\0");
+        data
+    };
+    let source = private();
+    for object in &objects {
+        fs::create_dir(input(source.path(), object)).unwrap();
+    }
+    let lib = input(source.path(), jq).join("lib");
+    fs::create_dir_all(lib.join("__pycache__")).unwrap();
+    fs::write(lib.join("x.py"), &text).unwrap();
+    fs::write(
+        lib.join("__pycache__/x.cpython-312.pyc"),
+        pyc(text.as_bytes()),
+    )
+    .unwrap();
+    let output = private();
+    let report = relocate(source.path(), output.path(), private().path(), &objects).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 1);
+    let alias = report.objects[5].path.file_name().unwrap();
+    let lib = output.path().join(alias).join("lib");
+    let relocated = fs::read(lib.join("x.py")).unwrap();
+    assert_ne!(relocated, text.as_bytes());
+    let cache = fs::read(lib.join("__pycache__/x.cpython-312.pyc")).unwrap();
+    assert_eq!(cache, pyc(&relocated));
+    assert_eq!(cache[16..], pyc(text.as_bytes())[16..]);
 }
 
 #[test]
@@ -588,9 +929,6 @@ fn unicode_prefix_preserves_loader_wrapper_and_link_bytes() {
 
 #[test]
 fn unicode_does_not_allow_unsafe_prefixes() {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
     let objects = jq();
     for bad in [
         "/nix/東京",

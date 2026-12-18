@@ -49,7 +49,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 7;
+pub const TRANSFORM_VERSION: u32 = 8;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,6 +78,9 @@ pub struct Report {
     pub text_files_changed: usize,
     pub elf_files_changed: usize,
     pub terminfo_files_changed: usize,
+    pub python_bytecode_changed: usize,
+    /// Checked CPython bytecode whose source's hash changed with the source.
+    pub python_source_hashes_changed: usize,
     pub macho_files_signed: usize,
     pub archives_changed: usize,
     pub links_changed: usize,
@@ -131,6 +134,11 @@ impl Report {
 /// succeeds, but such a file no longer parses. Use an ASCII prefix for
 /// closures that may contain one.
 ///
+/// Only verbatim references are rewritten. A value a compiler derived from a
+/// path keeps its original form, such as a C character or a CPython constant
+/// folded from indexing a path literal. A checked CPython cache then records
+/// the relocated source's hash although recompiling would fold differently.
+///
 /// Reserve a separate prefix for each complete closure. Every store path must
 /// leave room for a slash and at least one alias byte after the prefix. When
 /// fewer than 26 bytes remain for the alias, paths of that width are numbered
@@ -138,7 +146,12 @@ impl Report {
 /// names can change with closure membership. Use the full source identities
 /// in the report for comparisons.
 ///
-/// This version handles UTF-8 text, classic terminfo tabset paths,
+/// This version handles UTF-8 text, classic terminfo tabset paths, strings in
+/// hash-based CPython 3.11 to 3.15 bytecode (checked files record the
+/// relocated source's hash and must match the original source; a source
+/// that relocates may be reached through one relative link to a file of its
+/// object, but not through other links, a linked cache or a linked
+/// `__pycache__`),
 /// little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
