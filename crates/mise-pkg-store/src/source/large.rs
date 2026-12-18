@@ -1,4 +1,6 @@
 mod directory;
+mod inspection;
+pub use inspection::SourceIndex;
 
 use super::{Entry, Indexed, Limited, MAX_PATH, VerifiedSource, invalid, io, validate_path};
 use crate::nar;
@@ -231,68 +233,15 @@ impl<'a> LargeSource<'a> {
         &self,
         path: &str,
         follow_final: bool,
-        mut charge: impl FnMut(usize) -> io::Result<()>,
+        charge: impl FnMut(usize) -> io::Result<()>,
     ) -> io::Result<(String, &Entry<'a>)> {
-        charge(path.len())?;
-        let mut pending = VecDeque::new();
-        if !path.is_empty() {
-            validate_path(path)?;
-            pending.extend(path.split('/'));
-        }
-        let mut current = String::new();
-        let mut links = 0;
-        while let Some(part) = pending.pop_front() {
-            match part {
-                "." => continue,
-                ".." => {
-                    if current.is_empty() {
-                        return Err(invalid("source link escapes archive"));
-                    }
-                    current.truncate(current.rfind('/').unwrap_or(0));
-                    continue;
-                }
-                _ => {}
-            }
-            let parent = current.len();
-            if parent != 0 {
-                current.push('/');
-            }
-            current.push_str(part);
-            charge(current.len())?;
-            match self.lookup(&current)? {
-                Entry::Directory => {}
-                Entry::Regular { .. } if pending.is_empty() => {}
-                Entry::Regular { .. } => return Err(io::ErrorKind::NotADirectory.into()),
-                Entry::Symlink { .. } if !follow_final && pending.is_empty() => {}
-                Entry::Symlink { target } => {
-                    links += 1;
-                    if links > 40 {
-                        return Err(invalid("too many source links"));
-                    }
-                    if target.len() > MAX_PATH {
-                        return Err(invalid("invalid source link"));
-                    }
-                    charge(target.len() + pending.len())?;
-                    let target =
-                        std::str::from_utf8(target).map_err(|_| invalid("invalid source link"))?;
-                    current.truncate(parent);
-                    let expanded = parent
-                        + usize::from(parent != 0)
-                        + target.len()
-                        + pending.iter().map(|s| s.len() + 1).sum::<usize>();
-                    if expanded > MAX_PATH || target.contains(['\\', ':']) {
-                        return Err(invalid("invalid source link"));
-                    }
-                    for component in target.rsplit('/') {
-                        if component.is_empty() || component.len() > 255 {
-                            return Err(invalid("invalid source link component"));
-                        }
-                        pending.push_front(component);
-                    }
-                }
-            }
-        }
-        charge(current.len())?;
+        let current = resolve_path(path, follow_final, charge, |name| {
+            Ok(match self.lookup(name)? {
+                Entry::Directory => Kind::Directory,
+                Entry::Regular { .. } => Kind::File,
+                Entry::Symlink { target } => Kind::Link(target),
+            })
+        })?;
         let entry = self.lookup(&current)?;
         Ok((current, entry))
     }
@@ -353,4 +302,80 @@ impl<'a> LargeSource<'a> {
             }
         })
     }
+}
+
+enum Kind<'a> {
+    Directory,
+    File,
+    Link(&'a [u8]),
+}
+
+// Both indexes use exactly the same path validation, link expansion and metering.
+fn resolve_path<'a>(
+    path: &str,
+    follow_final: bool,
+    mut charge: impl FnMut(usize) -> io::Result<()>,
+    lookup: impl Fn(&str) -> io::Result<Kind<'a>>,
+) -> io::Result<String> {
+    charge(path.len())?;
+    let mut pending = VecDeque::new();
+    if !path.is_empty() {
+        validate_path(path)?;
+        pending.extend(path.split('/'));
+    }
+    let mut current = String::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop_front() {
+        match part {
+            "." => continue,
+            ".." => {
+                if current.is_empty() {
+                    return Err(invalid("source link escapes archive"));
+                }
+                current.truncate(current.rfind('/').unwrap_or(0));
+                continue;
+            }
+            _ => {}
+        }
+        let parent = current.len();
+        if parent != 0 {
+            current.push('/');
+        }
+        current.push_str(part);
+        charge(current.len())?;
+        match lookup(&current)? {
+            Kind::Directory => {}
+            Kind::File if pending.is_empty() => {}
+            Kind::File => return Err(io::ErrorKind::NotADirectory.into()),
+            Kind::Link(_) if !follow_final && pending.is_empty() => {}
+            Kind::Link(target) => {
+                links += 1;
+                if links > 40 {
+                    return Err(invalid("too many source links"));
+                }
+                if target.len() > MAX_PATH {
+                    return Err(invalid("invalid source link"));
+                }
+                charge(target.len() + pending.len())?;
+                let target =
+                    std::str::from_utf8(target).map_err(|_| invalid("invalid source link"))?;
+                current.truncate(parent);
+                let expanded = parent
+                    + usize::from(parent != 0)
+                    + target.len()
+                    + pending.iter().map(|s| s.len() + 1).sum::<usize>();
+                if expanded > MAX_PATH || target.contains(['\\', ':']) {
+                    return Err(invalid("invalid source link"));
+                }
+                for component in target.rsplit('/') {
+                    if component.is_empty() || component.len() > 255 {
+                        return Err(invalid("invalid source link component"));
+                    }
+                    pending.push_front(component);
+                }
+            }
+        }
+    }
+    charge(current.len())?;
+    Ok(current)
 }

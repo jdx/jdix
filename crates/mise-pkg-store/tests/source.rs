@@ -1,5 +1,7 @@
 #[path = "source/copied_directory.rs"]
 mod copied_directory;
+#[path = "source/inspection.rs"]
+mod inspection;
 
 use base64::prelude::*;
 use mise_pkg_store::source::{Entry, LargeSource, TarballLimits, VerifiedSource};

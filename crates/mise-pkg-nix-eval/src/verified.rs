@@ -95,10 +95,16 @@ impl LocalGitRevision {
         Ok(git)
     }
 
+    /// Whether this metadata requires a separately authenticated, expanded
+    /// Git snapshot. Check the snapshot binding before using its files.
+    pub fn has_submodules(&self) -> bool {
+        self.expanded_hash.is_some()
+    }
+
     fn source_fields(&self) -> Vec<(&'static str, Meta)> {
         let short = &self.revision[..7];
         let mut info = Vec::from(modified_fields(self.last_modified));
-        info.push(("submodules", Meta::Bool(self.expanded_hash.is_some())));
+        info.push(("submodules", Meta::Bool(self.has_submodules())));
         if self.dirty {
             info.push(("dirtyRev", Meta::Text(format!("{}-dirty", self.revision))));
             info.push(("dirtyShortRev", Meta::Text(format!("{short}-dirty"))));
