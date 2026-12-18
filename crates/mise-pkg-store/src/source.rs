@@ -265,6 +265,8 @@ impl<'a> Backing<'a> {
 // copy. A file backing reads ahead, but never past `limit`.
 struct Window<'a> {
     backing: Backing<'a>,
+    // Only a cache file reads ahead.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     limit: u32,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ahead: large::Ahead,

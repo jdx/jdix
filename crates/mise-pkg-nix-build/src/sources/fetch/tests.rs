@@ -716,10 +716,8 @@ impl FileCache {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl super::SourceCache for FileCache {
-    // Consulted only after open_file misses.
     fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
-        assert!(!self.path(hash).exists(), "unexpected in-memory read");
-        Ok(None)
+        Ok(self.open_file(hash)?.map(|file| Box::new(file) as _))
     }
 
     fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
@@ -794,6 +792,19 @@ fn reopenable_caches_keep_a_bounded_number_of_files_open() {
         "other": github(&sri(&nars[1]), json!({})),
     }})
     .to_string();
+    // Without descriptors for open_file, a stream that needs none serves
+    // the hit.
+    let fetched = FetchedSources::fetch_inner::<&[u8]>(
+        &lock,
+        digest(&lock),
+        &Exhausted(&cache),
+        false,
+        2,
+        |_| panic!("unexpected network"),
+    )
+    .unwrap();
+    assert!(fetched.nars.iter().all(PinnedArchive::is_resident));
+    assert_eq!(fetched.nar("other").unwrap().unwrap(), nars[1]);
     // A file handed over with its cursor at the end reads the same.
     let at_end = AtEnd(&cache);
     for cache in [&cache as &dyn super::SourceCache, &at_end] {
@@ -812,6 +823,27 @@ fn reopenable_caches_keep_a_bounded_number_of_files_open() {
             assert_eq!(fetched.nar("lib").unwrap().unwrap(), nars[0]);
             assert_eq!(fetched.nar("other").unwrap().unwrap(), nars[1]);
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Exhausted<'a>(&'a FileCache);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl super::SourceCache for Exhausted<'_> {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        let nar = std::fs::read(self.0.path(hash))?;
+        Ok(Some(Box::new(io::Cursor::new(nar))))
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.0.store(hash, nar)
+    }
+
+    fn open_file(&self, _: &str) -> io::Result<Option<std::fs::File>> {
+        Err(io::Error::from_raw_os_error(
+            rustix::io::Errno::MFILE.raw_os_error(),
+        ))
     }
 }
 
@@ -884,11 +916,8 @@ fn a_low_descriptor_limit_degrades_to_resident_inputs() {
     let maximum = getrlimit(Resource::Nofile).maximum;
     let current = Some(open + 4);
     setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
-    assert_eq!(
-        super::max_files() as u64,
-        (open + 4) / 4,
-        "a quarter of the soft limit"
-    );
+    let quarter = usize::try_from((open + 4) / 4).unwrap();
+    assert_eq!(super::max_files(), quarter, "a quarter of the soft limit");
     let fetched =
         FetchedSources::fetch_inner::<&[u8]>(&lock, digest(&lock), &cache, false, 64, |_| {
             panic!("unexpected network")

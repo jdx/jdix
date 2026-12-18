@@ -66,8 +66,8 @@ pub(super) enum Cached<'a> {
 /// A regular-file input is small and always read into memory, as is a
 /// directory input once no more files may stay open: its file is then read
 /// like a stream and closed. A failed [SourceCache::open_file] falls back
-/// to [SourceCache::open], which is verified the same way, unless the
-/// process is out of descriptors: the caller can free some and retry.
+/// to [SourceCache::open], which is verified the same way. If that fails
+/// for lack of descriptors too, the caller can free some and retry.
 pub(super) fn open<'a>(
     cache: &'a dyn SourceCache,
     hash: &str,
@@ -75,11 +75,7 @@ pub(super) fn open<'a>(
     keep: bool,
 ) -> io::Result<Option<Cached<'a>>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if !file
-        && let Some(mut entry) = cache
-            .open_file(hash)
-            .or_else(|err| if exhausted(&err) { Err(err) } else { Ok(None) })?
-    {
+    if !file && let Ok(Some(mut entry)) = cache.open_file(hash) {
         if keep {
             return Ok(Some(Cached::File(entry)));
         }
