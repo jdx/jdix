@@ -1,4 +1,7 @@
+mod history;
+
 use super::{Checkpoint, Error, Result, bounded};
+use history::History;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -43,76 +46,106 @@ impl Cache {
             .into());
         }
         fs::create_dir(&self.0)?;
-        File::create_new(self.0.join("lock"))?;
-        self.save(minimum)?;
-        self.sync()
+        let lock = File::create_new(self.0.join("lock"))?;
+        lock.lock()?;
+        self.save(&History::new(minimum.clone()))
     }
 
-    pub(super) fn checkpoint(&self) -> Result<Checkpoint> {
+    fn lock(&self) -> Result<File> {
         if !self.0.is_absolute() || !self.0.symlink_metadata()?.is_dir() {
             return Err(
                 io::Error::new(io::ErrorKind::InvalidData, "invalid feed directory").into(),
             );
         }
-        let path = self.0.join("checkpoint");
+        let path = self.0.join("lock");
         regular(&path)?;
-        let bytes = bounded(File::open(path)?, 96)?;
-        Ok(std::str::from_utf8(&bytes)
-            .map_err(|_| Error::Checkpoint)?
-            .parse()?)
+        let lock = File::options().read(true).write(true).open(path)?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    pub(super) fn checkpoint(&self) -> Result<Checkpoint> {
+        let _lock = self.lock()?;
+        Ok(self.history()?.floor)
+    }
+
+    pub(super) fn confirm_unfetched(&self, target: &Checkpoint, hash: &[u8; 32]) -> Result<()> {
+        let _lock = self.lock()?;
+        let saved = self.history()?;
+        if target != &saved.floor {
+            return Err(Error::Rollback.into());
+        }
+        if saved.contains(hash) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "accepted feed shard is missing",
+            )
+            .into());
+        }
+        // The second clock callback could have yielded to another fill at
+        // this same checkpoint. Reject new files and dangling links alike.
+        let path = self.0.join(format!("shards-{}", hex::encode(hash)));
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "feed shard changed during lookup",
+            )
+            .into()),
+        }
     }
 
     pub(super) fn object<R: Read>(
         &self,
         relative: &str,
         limit: usize,
-        fetch: impl FnOnce() -> io::Result<R>,
-    ) -> Result<Object> {
+        fetch: impl FnOnce() -> io::Result<Option<R>>,
+    ) -> Result<Option<Object>> {
         // Only fixed protocol names and authenticated or validated hex IDs.
         // Flatten the path to avoid following any intermediate directory links.
         let path = self.0.join(relative.replace('/', "-"));
         match regular(&path) {
-            Ok(()) => Ok(Object {
+            Ok(()) => Ok(Some(Object {
                 bytes: bounded(File::open(path)?, limit)?,
                 pending: None,
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Object {
-                bytes: bounded(fetch()?, limit)?,
-                pending: Some(path),
-            }),
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(reader) = fetch()? else {
+                    return Ok(None);
+                };
+                Ok(Some(Object {
+                    bytes: bounded(reader, limit)?,
+                    pending: Some(path),
+                }))
+            }
             Err(e) => Err(e.into()),
         }
     }
 
-    pub(super) fn commit(&self, target: &Checkpoint, objects: [Object; 5]) -> Result<()> {
-        let path = self.0.join("lock");
-        regular(&path)?;
-        let lock = File::options().read(true).write(true).open(path)?;
-        lock.lock()?;
-        // A concurrent refresh may have advanced while we fetched these bytes.
-        let saved = self.checkpoint()?;
-        target.check_floor(&saved)?;
-        for object in objects {
+    pub(super) fn commit(
+        &self,
+        target: &Checkpoint,
+        proof: [Object; 4],
+        shard: Option<([u8; 32], Object)>,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        // Merge concurrent fills even when the snapshot itself didn't change.
+        let mut history = self.history()?;
+        target.check_floor(&history.floor)?;
+        let added = shard
+            .as_ref()
+            .is_some_and(|(hash, _)| history.record(*hash));
+        for object in proof.into_iter().chain(shard.map(|(_, data)| data)) {
             if let Some(path) = object.pending {
                 self.replace(&path, &object.bytes)?;
             }
         }
-        if target != &saved {
-            // A crash must never persist a new checkpoint ahead of the
-            // objects we just verified, even if the final sync fails.
-            self.sync()?;
-            self.save(target)?;
+        if added || target != &history.floor {
+            history.floor = target.clone();
+            return self.save(&history);
         }
-        // Also cover object-only fills and retries after a rename succeeded
-        // but a previous directory sync failed. Visibility alone is insufficient.
         self.sync()
-    }
-
-    fn save(&self, checkpoint: &Checkpoint) -> io::Result<()> {
-        self.replace(
-            &self.0.join("checkpoint"),
-            checkpoint.to_string().as_bytes(),
-        )
     }
 
     pub(super) fn sync(&self) -> Result<()> {

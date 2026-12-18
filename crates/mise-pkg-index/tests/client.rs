@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "client/misses.rs"]
+mod misses;
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder},
