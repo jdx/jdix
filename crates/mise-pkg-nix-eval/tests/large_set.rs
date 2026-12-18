@@ -259,3 +259,93 @@ fn compact_fields_preserve_the_identity_of_forwarded_functions() {
         );
     }
 }
+
+#[test]
+fn a_wrapped_set_keeps_the_callers_scope_and_module_positions() {
+    let module = r#"{ prefix, suffix ? "!" }:
+      let
+        scope = f: let self = f self; in self;
+        label = name: prefix + name + suffix;
+      in scope (self: {
+        item = { name = "entry"; };
+        result = label "${self.item.name}:${{ key = "ok"; }.key}";
+        sibling = builtins.readFile ./${self.item.name};
+        unused = throw "unused";
+      })"#;
+    let select = r#"let f = import ./generated.nix;
+                        a = f {prefix="a";};
+                        b = f {prefix="b"; suffix="?";};
+                    in a.result + b.result + a.sibling"#;
+    for source in [module.to_string(), padded(module)] {
+        let files = [("generated.nix", source.as_bytes()), ("entry", b"data")];
+        assert_eq!(plan(select, &files), Ok("aentry:ok!bentry:ok?data".into()));
+        let err = plan(r#"(import ./generated.nix { prefix=""; }).unused"#, &files).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::At {
+                    line: 9,
+                    column: 9,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn wrapped_fields_are_checked_eagerly_but_forced_on_demand() {
+    let select = "(import ./large.nix).result";
+    let fields = (0..2500)
+        .map(|i| format!("entry{i} = throw \"lazy\";"))
+        .collect::<String>();
+    let module = |extra: &str| {
+        format!(
+            "let apply = arg: f: f arg; in apply \"done\" (value: {{ {fields} result = value; {extra} }})"
+        )
+    };
+    assert_eq!(run(&module(""), select), Ok("done".into()));
+    assert_eq!(
+        run(&module("unused = missing;"), select)
+            .unwrap_err()
+            .root(),
+        &Error::Undefined("missing".into())
+    );
+    assert_eq!(
+        run(&module("entry1 = 1;"), select).unwrap_err().root(),
+        &Error::Duplicate("entry1".into())
+    );
+    assert!(matches!(
+        run(&module("broken = ;"), select).unwrap_err().root(),
+        Error::Syntax { .. }
+    ));
+}
+
+#[test]
+fn wrapped_set_budgets_the_whole_wrapper_and_each_field() {
+    let select = "(import ./large.nix).result";
+    let module = |count| {
+        format!(
+            r#"let pad = [ {} ]; in ({{ result = "ok"; }})"#,
+            "0 ".repeat(count)
+        )
+    };
+    assert_eq!(run(&module(8192 - 10), select), Ok("ok".into()));
+    assert_eq!(
+        run(&module(8192 - 9), select).unwrap_err().root(),
+        &Error::Limit
+    );
+    let field = format!(
+        "(x: x) ({{ result = 1; unused = [ {} ]; }})",
+        "0 ".repeat(8192)
+    );
+    assert_eq!(run(&field, select).unwrap_err().root(), &Error::Limit);
+    for bad in [
+        "(x: x) ({ result = 1; }",
+        "(x: x) ({ result = 1; }))",
+        "let x = ; in { result = 1; }",
+    ] {
+        assert!(run(bad, select).is_err());
+    }
+}
