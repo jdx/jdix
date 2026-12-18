@@ -14,6 +14,23 @@ mod tree;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+/// Check only the character set of a prospective relocation prefix.
+/// Paths are embedded verbatim in shebangs, shell fragments and runpaths.
+/// Accept Unicode letters and numbers plus common decomposed accents, but
+/// keep punctuation restricted and never normalize the original bytes.
+/// Callers must still check location, byte budget and filesystem safety.
+pub fn has_safe_prefix_chars(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        text.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '/' | '.' | '_' | '-' | '+' | '\u{0300}'..='\u{036f}' | '\u{3099}' | '\u{309a}'
+                )
+        })
+    })
+}
+
 /// Internal entry points for the cargo-fuzz targets in fuzz/. Not a stable API.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

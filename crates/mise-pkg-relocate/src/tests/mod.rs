@@ -575,3 +575,43 @@ fn scratch_signing_matches_individual_images_at_the_same_paths() {
     // An individual signature must still verify on a partial final batch.
     binary::verify(&[root.join("bin/34")]).unwrap();
 }
+
+#[test]
+fn unicode_prefix_preserves_loader_wrapper_and_link_bytes() {
+    let prefix = Builder::new()
+        .prefix("Jose\u{301}-東京-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
+        .unwrap();
+    check_jq_relocation(prefix);
+}
+
+#[test]
+fn unicode_does_not_allow_unsafe_prefixes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let objects = jq();
+    for bad in [
+        "/nix/東京",
+        "/é:lib",
+        "/é$HOME",
+        "/é\n",
+        "/é\u{a0}",
+        "/é\u{202e}",
+        "/é\u{2028}",
+        "/é`cmd`",
+        "/é'",
+        "/é\"",
+        "/é;",
+        "/é\\",
+        "/é*",
+        "/é ",
+    ] {
+        assert!(Paths::new(Path::new(bad), &objects).is_err(), "{bad:?}");
+    }
+    let invalid = Path::new(OsStr::from_bytes(b"/bad\xff"));
+    assert!(Paths::new(invalid, &objects).is_err());
+    let long = Path::new("/").join("東".repeat(17));
+    assert!(Paths::new(&long, &objects).is_err());
+}
