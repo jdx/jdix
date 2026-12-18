@@ -1,8 +1,8 @@
-//! Realize a plan once, then either relocate or capture the original directory.
+//! Realize a plan once, then either relocate or capture a generated source.
 use super::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, STORE};
 use crate::derivation::{FixedSource, store::nix32};
 use crate::{BuildCache, BuildError, Fetcher, LocalObject};
-use mise_pkg_store::source::DirectorySnapshot;
+use mise_pkg_store::source::SourceSnapshot;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -43,14 +43,14 @@ impl ClosurePlan {
         )
     }
 
-    /// Realize a trusted directory output for evaluation, with the same
+    /// Realize a trusted file or directory output for evaluation, with the same
     /// trust and network requirements as [Self::execute_trusted]. Any
     /// planned local builders run here. Review [Self::builds] and
     /// [Self::fetches] before calling. For a cache-only request require
     /// both to be empty.
     ///
     /// Returns an immutable snapshot checked against the original NAR
-    /// hash of [Self::store_path]. The directory may contain live logical
+    /// hash of [Self::store_path]. The output may contain live logical
     /// store references. No relocation, hook activation or import occurs.
     ///
     /// This is for generated sources. Even a valid store output can exceed
@@ -58,33 +58,32 @@ impl ClosurePlan {
     /// separate 8 MiB budgets for paths and link targets). Use
     /// [Self::execute_trusted] for installing packages without these bounds.
     /// Keep the private store and build roots stable throughout capture.
-    pub fn execute_directory_trusted<R: Read>(
+    pub fn execute_source_trusted<R: Read>(
         &self,
         cache: &mut BuildCache,
         upstream: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<DirectorySnapshot, BuildError> {
+    ) -> Result<SourceSnapshot, BuildError> {
         let result = self.realize(cache, upstream)?;
-        self.capture_directory(&result.closure)
+        self.capture_source(&result.closure)
     }
 
-    pub(super) fn capture_directory(
+    pub(super) fn capture_source(
         &self,
         closure: &[LocalObject],
-    ) -> Result<DirectorySnapshot, BuildError> {
+    ) -> Result<SourceSnapshot, BuildError> {
         let root = closure
             .iter()
             .find(|object| object.store_path == self.store_path)
-            .ok_or_else(|| BuildError::Invalid("missing directory output".into()))?;
-        let snapshot = DirectorySnapshot::capture(&root.path, |_| true, &Default::default())
-            .map_err(|error| {
-                BuildError::Invalid(format!(
-                    "cannot capture {} as an evaluation source: {error}",
-                    self.store_path
-                ))
-            })?;
+            .ok_or_else(|| BuildError::Invalid("missing source output".into()))?;
+        let snapshot = SourceSnapshot::capture_output(&root.path).map_err(|error| {
+            BuildError::Invalid(format!(
+                "cannot capture {} as an evaluation source: {error}",
+                self.store_path
+            ))
+        })?;
         if nix32(snapshot.nar_digest()) != root.nar_hash {
             return Err(BuildError::Invalid(format!(
-                "directory output hash mismatch for {}",
+                "source output hash mismatch for {}",
                 self.store_path
             )));
         }

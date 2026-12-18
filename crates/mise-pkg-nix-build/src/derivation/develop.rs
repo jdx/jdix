@@ -299,7 +299,7 @@ impl DevShellPlan {
     /// Like [Self::status_trusted_in], this does not run the shell hook.
     ///
     /// Pass a [LargeSource] such as [crate::LocalFlake::source] or a selected
-    /// [mise_pkg_store::source::DirectorySnapshot::index] safe to share with
+    /// [mise_pkg_store::source::SourceSnapshot::index] safe to share with
     /// setup and the command. No live checkout is mounted. Each invocation
     /// creates a fresh /workspace in tmpfs, including any selected Git metadata.
     /// Writes disappear on exit. Use a relative directory in the snapshot as

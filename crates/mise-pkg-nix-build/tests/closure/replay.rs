@@ -408,7 +408,7 @@ fn mixed_downloads_replay() {
     // The same graph can produce an import. Its download must survive replay
     // and the embedded path must keep its logical store spelling.
     let raw = Dirs::new();
-    let plan = mise_pkg_nix_build::RecordedPlan::for_directory(
+    let plan = mise_pkg_nix_build::RecordedPlan::for_source(
         &root,
         &closure,
         &client,
@@ -419,10 +419,10 @@ fn mixed_downloads_replay() {
     .unwrap();
     let upstream = super::Upstream::new(SRC_URL, SRC_TEXT);
     let (snapshot, receipt) = plan
-        .execute_directory_trusted_with_downloads(|url| upstream.get(url))
+        .execute_source_trusted_with_downloads(|url| upstream.get(url))
         .unwrap();
     assert_eq!(upstream.requested(), [SRC_URL]);
-    let replay = || receipt.replay_directory(&root, &closure, &client, &raw.store, &raw.builds);
+    let replay = || receipt.replay_source(&root, &closure, &client, &raw.store, &raw.builds);
     let restored = replay().unwrap();
     assert_eq!(restored.nar(), snapshot.nar());
     assert_eq!(

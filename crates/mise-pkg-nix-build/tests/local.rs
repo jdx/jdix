@@ -57,6 +57,11 @@ fn local_lock_binds_the_fetched_graph_even_after_edits() {
     let other = format!("{lock} ");
     let wrong = FetchedSources::fetch(&other, Sha256::digest(&other).into(), no_network).unwrap();
     assert!(snapshot.closure(&wrong, "x86_64-linux", "default").is_err());
+    assert!(
+        snapshot
+            .plan_evaluation(&wrong, "x86_64-linux", Installable::Package(""), &[], &[])
+            .is_err()
+    );
 }
 
 #[test]
@@ -347,3 +352,53 @@ fn gitlinks_obey_root_relative_selection_for_nested_flakes() {
         )
         .unwrap();
 }
+
+#[test]
+fn generated_package_uses_only_the_explicit_directory_and_nested_snapshot() {
+    use mise_pkg_nix_build::{EvaluationStep, ImportedOutput};
+
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("sub");
+    fs::create_dir(&nested).unwrap();
+    fs::write(dir.path().join("flake.nix"), "abort \"wrong root\"").unwrap();
+    fs::write(nested.join("flake.nix"), r#"{
+        outputs = {self}: let
+            mk = name: derivation { inherit name; system = "x86_64-linux"; builder = "/never-run"; };
+        in {
+            packages.x86_64-linux.default = mk (import (mk "generator") + self.shortRev);
+        };
+    }"#).unwrap();
+    let snapshot = LocalFlake::snapshot_at(dir.path(), "sub", |_| true)
+        .unwrap()
+        .with_git_revision("0123456789abcdef0123456789abcdef01234567", 1, None)
+        .unwrap();
+    dir.close().unwrap();
+    let inputs = snapshot.fetch(no_network).unwrap();
+    let request = Installable::Package("");
+    let plan = |imports: &[ImportedOutput<'_>]| {
+        snapshot
+            .plan_evaluation(&inputs, "x86_64-linux", request, &[], imports)
+            .unwrap()
+    };
+    let EvaluationStep::NeedsOutput { producer, .. } = plan(&[]) else {
+        panic!()
+    };
+    assert!(producer.drv_path.ends_with("-generator.drv"));
+    let nar = nar_from_files([("default.nix", b"\"answer-\"".as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let output =
+        ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &source)
+            .unwrap();
+    let EvaluationStep::Resolved(result) = plan(&[output]) else {
+        panic!()
+    };
+    assert!(result.closure.drv_path.ends_with("-answer-0123456.drv"));
+    assert!(
+        snapshot
+            .resolve_installable(&inputs, "x86_64-linux", request)
+            .is_err()
+    );
+}
+
+#[path = "local/imports.rs"]
+mod imports;

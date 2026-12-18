@@ -1,19 +1,18 @@
 //! Offline reuse of an explicitly authorized local build.
-use super::{Body, Transport, execute::Realization, private_dir};
+use super::{Body, Transport, execute::Realization};
 use crate::{
     BuildCache, BuildError, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, LocalFlake,
     PublicGoProxy,
 };
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
-use mise_pkg_store::{Client, source::DirectorySnapshot};
-use rustix::fs::{Mode, OFlags, open};
+use mise_pkg_store::{Client, source::SourceSnapshot};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
+
+mod persistence;
 
 // Bound the complete wire format, including JSON escaping and local records.
 const LIMIT: usize = 16 * 1024 * 1024;
@@ -35,12 +34,6 @@ struct Inputs {
 
 const VERSION: u32 = 6;
 
-/// Only the version, read before the rest of a receipt.
-#[derive(Deserialize)]
-struct Version {
-    version: u32,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -54,13 +47,13 @@ struct Record {
 
 /// A plan with the cache responses needed to verify its inputs again.
 /// Review [Self::plan] before authorizing [Self::execute_trusted] for a package
-/// or [Self::execute_directory_trusted] for [Self::for_directory].
+/// or [Self::execute_source_trusted] for [Self::for_source].
 pub struct RecordedPlan {
     plan: ClosurePlan,
     inputs: Inputs,
 }
 
-/// A recorded package or directory, just authorized or independently authenticated.
+/// A recorded package or evaluation source, just authorized or independently authenticated.
 /// Keep this private. It contains cache metadata, including unsigned transport
 /// fields. It holds no lease on the original objects and grants no execution rights.
 pub struct LocalBuildReceipt(Record);
@@ -73,24 +66,24 @@ enum Target {
         toolchain: String,
     },
     Package(String),
-    Directory(String),
+    Source(String),
 }
 
 impl Target {
-    fn directory(producer: &FlakeClosure) -> Result<Self, BuildError> {
+    fn source(producer: &FlakeClosure) -> Result<Self, BuildError> {
         producer
             .output_name
             .as_ref()
             .filter(|name| !name.is_empty())
             .cloned()
-            .map(Self::Directory)
+            .map(Self::Source)
             .ok_or_else(|| Invalid("missing producer output name".into()))
     }
 
     fn output(&self) -> &str {
         match self {
             Self::GoVendor { package, .. } => package,
-            Self::Package(name) | Self::Directory(name) => name,
+            Self::Package(name) | Self::Source(name) => name,
         }
     }
 }
@@ -148,8 +141,8 @@ impl RecordedPlan {
     /// Record the exact named output requested by a generated import.
     /// Authenticate the snapshot and producer as for [LocalFlake::plan].
     /// Planning installs signed cache hits but never starts a builder.
-    /// A fully cached directory can also be recorded without relocation.
-    pub fn for_directory<R: Read>(
+    /// A fully cached source can also be recorded without relocation.
+    pub fn for_source<R: Read>(
         root: &LocalFlake,
         producer: &FlakeClosure,
         client: &Client,
@@ -160,7 +153,7 @@ impl RecordedPlan {
         Self::prepare(
             root,
             producer,
-            Target::directory(producer)?,
+            Target::source(producer)?,
             client,
             (store, builds),
             None,
@@ -334,28 +327,26 @@ impl RecordedPlan {
         Ok((report, receipt))
     }
 
-    /// Capture a trusted producer's original directory as in
-    /// [ClosurePlan::execute_directory_trusted]. Authorize all builders in
+    /// Capture a trusted producer's original file or directory as in
+    /// [ClosurePlan::execute_source_trusted]. Authorize all builders in
     /// [Self::plan] first. Refuses downloads before any builder starts.
-    pub fn execute_directory_trusted(
-        self,
-    ) -> Result<(DirectorySnapshot, LocalBuildReceipt), BuildError> {
+    pub fn execute_source_trusted(self) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
         self.require_no_downloads()?;
-        self.execute_directory_trusted_with_downloads(no_upstream)
+        self.execute_source_trusted_with_downloads(no_upstream)
     }
 
     /// Also authorize the native downloads in [Self::plan]. Apply the
     /// transport policy of [Self::execute_trusted_with_downloads].
-    pub fn execute_directory_trusted_with_downloads<R: Read>(
+    pub fn execute_source_trusted_with_downloads<R: Read>(
         self,
         upstream: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<(DirectorySnapshot, LocalBuildReceipt), BuildError> {
-        if !matches!(self.inputs.target, Target::Directory(_)) {
-            return Err(Invalid("expected a directory plan".into()));
+    ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
+        if !matches!(self.inputs.target, Target::Source(_)) {
+            return Err(Invalid("expected an evaluation source plan".into()));
         }
         let mut cache = BuildCache::recording();
         let result = self.plan.realize(&mut cache, upstream)?;
-        let snapshot = self.plan.capture_directory(&result.closure)?;
+        let snapshot = self.plan.capture_source(&result.closure)?;
         Ok((snapshot, self.receipt(cache, result.fetched)))
     }
 
@@ -377,46 +368,6 @@ impl LocalBuildReceipt {
     /// Original, logical store path of the exact selected output.
     pub fn store_path(&self) -> &str {
         &self.0.inputs.store_path
-    }
-
-    /// Atomically publish a new, private receipt of at most 16 MiB without
-    /// replacing any existing file. Supply a canonical, caller-controlled
-    /// parent outside the project, build directories and store. Persist the
-    /// returned SHA-256 separately in trusted host state. A crash can leave
-    /// an unpinned file, which is never evidence of a successful build.
-    pub fn publish(&self, path: &Path) -> Result<[u8; 32], BuildError> {
-        let parent = directory(path)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        let pin = self.0.write_to(io::BufWriter::new(file.as_file_mut()))?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(path).map_err(|e| e.error)?;
-        File::open(parent)?.sync_all()?;
-        Ok(pin)
-    }
-
-    /// Authenticate the bounded file before decoding. The expected SHA-256
-    /// must come from [Self::publish] via independent trusted storage. Never
-    /// derive it from the receipt, its directory or project-controlled data.
-    pub fn open(path: &Path, pin: [u8; 32]) -> Result<Self, BuildError> {
-        directory(path)?;
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        let file = File::from(open(path, flags, Mode::empty()).map_err(io::Error::from)?);
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() > LIMIT as u64 {
-            return Err(Invalid("expected a bounded local build receipt".into()));
-        }
-        let mut bytes = Vec::new();
-        file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > LIMIT || Sha256::digest(&bytes)[..] != pin {
-            return Err(Invalid("local build receipt digest mismatch".into()));
-        }
-        let Version { version } = serde_json::from_slice(&bytes)?;
-        if version != VERSION {
-            return Err(Unsupported(format!(
-                "unknown local build receipt version {version}"
-            )));
-        }
-        Ok(Self(serde_json::from_slice(&bytes)?))
     }
 
     /// Re-plan offline with the independently authenticated snapshot,
@@ -494,23 +445,23 @@ impl LocalBuildReceipt {
     /// Recheck the exact producer output against the independently trusted
     /// snapshot, graph and cache keys. As in [Self::replay], retain the raw
     /// private trees exclusively. No builder, download or relocation runs.
-    pub fn replay_directory(
+    pub fn replay_source(
         &self,
         root: &LocalFlake,
         producer: &FlakeClosure,
         client: &Client,
         store: &Path,
         builds: &Path,
-    ) -> Result<DirectorySnapshot, BuildError> {
+    ) -> Result<SourceSnapshot, BuildError> {
         let (plan, result) = self.restore(
             root,
             producer,
-            Target::directory(producer)?,
+            Target::source(producer)?,
             client,
             (store, builds),
             None,
         )?;
-        plan.capture_directory(&result.closure)
+        plan.capture_source(&result.closure)
     }
 
     fn restore(
@@ -556,9 +507,7 @@ impl LocalBuildReceipt {
             (root.runtime_closure, built)
         } else {
             if !self.0.built.is_empty() || !self.0.fetched.is_empty() {
-                return Err(Invalid(
-                    "unexpected local outputs for cached directory".into(),
-                ));
+                return Err(Invalid("unexpected local outputs for cached source".into()));
             }
             (plan.runtime_closure()?, Vec::new())
         };
@@ -569,157 +518,5 @@ impl LocalBuildReceipt {
             built,
         };
         Ok((plan, result))
-    }
-}
-
-fn directory(path: &Path) -> Result<&Path, BuildError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| Invalid("missing receipt directory".into()))?;
-    private_dir(parent)?;
-    Ok(parent)
-}
-
-impl Record {
-    fn write_to(&self, file: impl Write) -> Result<[u8; 32], BuildError> {
-        let mut writer = Writer {
-            file,
-            remaining: LIMIT,
-            hash: Sha256::new(),
-        };
-        if let Err(e) = serde_json::to_writer(&mut writer, self) {
-            if e.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
-                return Err(Invalid("local receipt too large".into()));
-            }
-            return Err(e.into());
-        }
-        writer.flush()?;
-        Ok(writer.hash.finalize().into())
-    }
-}
-
-struct Writer<W> {
-    file: W,
-    remaining: usize,
-    hash: Sha256,
-}
-
-impl<W: Write> Write for Writer<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes.len())
-            .ok_or(io::ErrorKind::FileTooLarge)?;
-        self.file.write_all(bytes)?;
-        self.hash.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::sync::Barrier;
-
-    fn receipt(snapshot: String) -> LocalBuildReceipt {
-        LocalBuildReceipt(Record {
-            version: VERSION,
-            inputs: Inputs {
-                snapshot,
-                attribute: String::new(),
-                drv: String::new(),
-                target: Target::Package("out".into()),
-                store_path: String::new(),
-                narinfos: BTreeMap::new(),
-            },
-            built: Vec::new(),
-            fetched: Vec::new(),
-        })
-    }
-
-    #[test]
-    fn concurrent_publication_has_one_complete_winner() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap().join("receipt");
-        let barrier = Barrier::new(4);
-        let winners = std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..4)
-                .map(|i| {
-                    let (path, start) = (&path, &barrier);
-                    scope.spawn(move || {
-                        let receipt = receipt(i.to_string());
-                        start.wait();
-                        receipt.publish(path).ok().map(|pin| (i, pin))
-                    })
-                })
-                .collect();
-            threads
-                .into_iter()
-                .filter_map(|t| t.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(winners.len(), 1);
-        let (winner, pin) = winners[0];
-        let loaded = LocalBuildReceipt::open(&path, pin).unwrap();
-        assert_eq!(loaded.0.inputs.snapshot, winner.to_string());
-        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(json["version"], VERSION);
-        assert_eq!(json["fetched"], serde_json::json!([]));
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
-        assert!(LocalBuildReceipt::open(&path, [0; 32]).is_err());
-        let link = path.with_extension("link");
-        symlink(&path, &link).unwrap();
-        assert!(LocalBuildReceipt::open(&link, pin).is_err());
-        assert!(loaded.publish(&link).is_err());
-        fs::write(&path, b"{").unwrap();
-        assert!(LocalBuildReceipt::open(&path, pin).is_err());
-        assert!(loaded.publish(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"{");
-        // A receipt of another version is unknown, not malformed, even
-        // though its records lack fields this version requires.
-        let old = br#"{"version":1,"inputs":{},"built":[{"drv":"x"}]}"#;
-        fs::write(&path, old).unwrap();
-        let pin = Sha256::digest(old).into();
-        assert!(matches!(
-            LocalBuildReceipt::open(&path, pin),
-            Err(BuildError::Unsupported(m)) if m.contains("version 1")
-        ));
-    }
-
-    #[test]
-    fn missing_download_list_is_invalid_even_without_downloads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap().join("receipt");
-        let mut json = serde_json::to_value(receipt(String::new()).0).unwrap();
-        json.as_object_mut().unwrap().remove("fetched");
-        let bytes = serde_json::to_vec(&json).unwrap();
-        fs::write(&path, &bytes).unwrap();
-        let pin = Sha256::digest(&bytes).into();
-        assert!(matches!(
-            LocalBuildReceipt::open(&path, pin),
-            Err(BuildError::Json(_))
-        ));
-    }
-
-    #[test]
-    fn oversized_publication_stops_before_commit_and_reads_are_bounded() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap().join("receipt");
-        // Overflow during serialization, after the temporary file has been written.
-        let oversized = receipt("x".repeat(LIMIT - 1));
-        assert!(oversized.publish(&path).is_err());
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-        File::create(&path)
-            .unwrap()
-            .set_len(LIMIT as u64 + 1)
-            .unwrap();
-        assert!(matches!(LocalBuildReceipt::open(&path, [0;32]),
-            Err(Invalid(reason)) if reason.contains("bounded")));
     }
 }

@@ -84,7 +84,7 @@ fn charge(budget: &mut usize, amount: usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mise_pkg_store::source::DirectorySnapshot;
+    use mise_pkg_store::source::SourceSnapshot;
     #[cfg(target_os = "linux")]
     use std::ffi::OsStr;
     use std::fs;
@@ -93,7 +93,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn check_tree(path: &std::path::Path) -> io::Result<()> {
-        let captured = DirectorySnapshot::capture(path, |_| true, &Default::default())?;
+        let captured = SourceSnapshot::capture(path, |_| true, &Default::default())?;
         check(&captured.index()?)
     }
 

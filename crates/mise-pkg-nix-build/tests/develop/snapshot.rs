@@ -1,9 +1,9 @@
 use super::*;
-use mise_pkg_store::source::DirectorySnapshot;
+use mise_pkg_store::source::SourceSnapshot;
 use std::os::unix::fs::symlink;
 
-fn capture(root: &Path) -> DirectorySnapshot {
-    DirectorySnapshot::capture(
+fn capture(root: &Path) -> SourceSnapshot {
+    SourceSnapshot::capture(
         root,
         |path| path != Path::new("hidden"),
         &Default::default(),

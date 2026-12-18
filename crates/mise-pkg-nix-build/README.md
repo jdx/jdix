@@ -459,24 +459,24 @@ let replayed = package.replay(&saved, &client, (&store, &builds), (&next_stage, 
 
 Only definite package and vendor cache misses enable vendoring. Restrict the separate module transport to the approved HTTPS `.mod` and `.zip` URLs on `proxy.golang.org`, enforce byte and time limits, and refuse redirects. A refused request or invalid response aborts preparation. The signed Go program uses a verified file proxy inside Bubblewrap. Keep the verified vendor tree with the other private inputs. Offline replay rechecks its recursive pin without calling Go or a network transport.
 
-### Replay a generated directory on Linux
+### Replay a generated file or directory on Linux
 
 For an import such as a generated `doc` output containing `default.nix`, retain the producer's exact output name. The same trust and retention rules apply to these receipts. A producer served entirely by the signed cache can also use this path.
 
 ```rust,ignore
-let recorded = RecordedPlan::for_directory(&root, &producer, &client, &store, &builds, cache_get)?;
+let recorded = RecordedPlan::for_source(&root, &producer, &client, &store, &builds, cache_get)?;
 // Review the selected path, recipes, builds and downloads before authorizing execution.
-let (snapshot, receipt) = recorded.execute_directory_trusted()?;
+let (snapshot, receipt) = recorded.execute_source_trusted()?;
 let pin = receipt.publish(&receipt_path)?;
 // Store the pin independently under the authenticated selection.
 
 // In a fresh offline process, authenticate the root and producer again.
 let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
-let original = saved.replay_directory(&root, &producer, &client, &store, &builds)?;
+let original = saved.replay_source(&root, &producer, &client, &store, &builds)?;
 let source = original.index()?;
 ```
 
-Use `execute_directory_trusted_with_downloads(upstream)` for explicitly approved native downloads. The snapshot contains the unrelocated bytes of `receipt.store_path()` under the evaluator's source limits. Regular file outputs fail capture. Replay checks the selection and original trees without executing a builder, fetching missing content or creating an installation prefix.
+Use `execute_source_trusted_with_downloads(upstream)` for explicitly approved native downloads. The snapshot contains the unrelocated bytes of `receipt.store_path()` under the evaluator's source limits. Only regular files and directories can be captured. A root symlink is rejected. Replay checks the selection and original trees without executing a builder, fetching missing content or creating an installation prefix.
 
 ### Replay a development shell on Linux or macOS
 

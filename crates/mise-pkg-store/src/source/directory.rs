@@ -46,19 +46,47 @@ fn capture(
     link_bytes: usize,
 ) -> io::Result<Vec<u8>> {
     let dir = File::from(open(root, READ | OFlags::DIRECTORY, Mode::empty())?);
-    let mut snapshot = Snapshot {
-        empty_dirs,
-        out: Limited {
-            bytes: Vec::new(),
-            max: LargeSource::MAX_NAR,
-        },
-        entries: MAX_NODES - 1,
-        paths: MAX_PATH_BYTES,
-        link_bytes,
-    };
-    write_string(&mut snapshot.out, MAGIC)?;
+    let mut snapshot = Snapshot::new(empty_dirs, link_bytes)?;
     snapshot.directory(&dir, Path::new(""), 0, &mut include)?;
     Ok(snapshot.out.bytes)
+}
+
+/// A derivation may write a single file directly to $out. Never resolve
+/// the output through a symlink or wait for a writer on a pipe.
+pub(super) fn output_nar(root: &Path) -> io::Result<Vec<u8>> {
+    let kind = root.symlink_metadata()?.file_type();
+    if kind.is_dir() {
+        return nar_from_directory(root, |_| true);
+    }
+    if !kind.is_file() {
+        return Err(invalid("expected a directory or regular output file"));
+    }
+    let file = File::from(open(
+        root,
+        READ | OFlags::NONBLOCK | OFlags::NOCTTY,
+        Mode::empty(),
+    )?);
+    let empty = BTreeSet::new();
+    let mut snapshot = Snapshot::new(&empty, 0)?;
+    snapshot.regular(file)?;
+    Ok(snapshot.out.bytes)
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(empty_dirs: &'a BTreeSet<PathBuf>, link_bytes: usize) -> io::Result<Self> {
+        let mut snapshot = Self {
+            empty_dirs,
+            out: Limited {
+                bytes: Vec::new(),
+                max: LargeSource::MAX_NAR,
+            },
+            entries: MAX_NODES - 1,
+            paths: MAX_PATH_BYTES,
+            link_bytes,
+        };
+        write_string(&mut snapshot.out, MAGIC)?;
+        Ok(snapshot)
+    }
 }
 
 struct Snapshot<'a> {

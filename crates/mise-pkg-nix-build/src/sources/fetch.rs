@@ -1,6 +1,5 @@
-use crate::{BuildError, Installable, ResolvedInstallable};
+use crate::BuildError;
 use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
-use mise_pkg_nix_eval::verified::{self, FlakeClosure, LocalGitRevision};
 use mise_pkg_store::source::{LargeSource, PinnedArchive, TarballLimits, nar_from_tarball};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -12,8 +11,11 @@ const MAX_NAR_BYTES: usize = 1 << 30;
 const MAX_ENTRIES: usize = 400_000;
 
 mod cache;
+mod eval;
 mod git;
 pub use cache::SourceCache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use git::demand::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 
@@ -285,116 +287,6 @@ impl FetchedSources {
     /// The lock these sources were fetched for, as authenticated by [Self::fetch].
     pub fn lock(&self) -> &str {
         &self.lock
-    }
-
-    /// Evaluate `packages.<system>.<package>` of the root flake, or
-    /// `legacyPackages.<system>.<package>` as `nix build` falls back to,
-    /// and return every derivation needed to build it with its `.drv`
-    /// path, output paths and version 4 JSON, plus every source path.
-    /// [FlakeClosure::to_json] uses the format [crate::BuildGraph::from_json]
-    /// reads, but the whole closure is not a valid build graph: that graph
-    /// holds only derivations to realize locally, with every other output
-    /// bound as an external input. It builds structured-attribute derivations
-    /// at their store paths, which pre-relocated builds do not support, and
-    /// [crate::BuildGraph::execute_trusted_with_fetcher] realizes fixed-output
-    /// derivations of the supported fetchers. Bind any other fixed output from
-    /// a binary cache, as [crate::ClosurePlan] does.
-    ///
-    /// `root_nar` is the root flake directory as an uncompressed NAR, and
-    /// `root_nar_hash` an independently trusted SHA-256 SRI of it. The
-    /// root's `flake.lock` must equal the fetched lock; only a lock without
-    /// inputs may be absent. `dir` only selects an entrypoint, as in Nix:
-    /// evaluated code can read any file of each verified archive. Each fetched
-    /// archive is indexed here as a [mise_pkg_store::source::LargeSource],
-    /// whose limits can reject an archive that [Self::fetch] accepted: in
-    /// particular, symlink targets across the whole archive may total at
-    /// most 8 MiB, even outside the selected `dir`. Evaluation supports GitHub and GitLab
-    /// inputs on their default hosts and pinned official stable and unstable
-    /// nixexprs archives. A supported pin still needs a verified NAR or a
-    /// supported archive decoder. See [verified::flake_closure] for
-    /// the evaluation, its limits and errors. The closure is an untrusted
-    /// description: it grants no permission to run its builders.
-    pub fn closure(
-        &self,
-        root_nar: &[u8],
-        root_nar_hash: &str,
-        system: &str,
-        package: &str,
-    ) -> Result<FlakeClosure, BuildError> {
-        self.installable_closure(
-            root_nar,
-            root_nar_hash,
-            system,
-            Installable::Package(package),
-        )
-    }
-
-    /// Evaluate a package, development shell or app offline. Supply the same
-    /// independently verified root hash as for [Self::closure]. See
-    /// [verified::installable_closure] for selection and verification.
-    /// This never runs builders or shell hooks.
-    pub fn installable_closure(
-        &self,
-        root_nar: &[u8],
-        root_nar_hash: &str,
-        system: &str,
-        installable: Installable<'_>,
-    ) -> Result<FlakeClosure, BuildError> {
-        Ok(self
-            .resolve_installable(root_nar, root_nar_hash, system, installable)?
-            .closure)
-    }
-
-    /// As [Self::installable_closure], also return the untrusted logical
-    /// program path for [Installable::App]. This never executes a program.
-    pub fn resolve_installable(
-        &self,
-        root_nar: &[u8],
-        root_nar_hash: &str,
-        system: &str,
-        installable: Installable<'_>,
-    ) -> Result<ResolvedInstallable, BuildError> {
-        let root = LargeSource::verify(root_nar, root_nar_hash)
-            .map_err(|err| BuildError::Invalid(format!("root source: {err}")))?;
-        self.resolve_installable_at(&root, "", system, installable, None)
-    }
-
-    pub(crate) fn resolve_installable_at(
-        &self,
-        root: &LargeSource<'_>,
-        root_dir: &str,
-        system: &str,
-        installable: Installable<'_>,
-        git: Option<&LocalGitRevision>,
-    ) -> Result<ResolvedInstallable, BuildError> {
-        let mut sources = BTreeMap::new();
-        let mut verified = Vec::with_capacity(self.nars.len());
-        for archive in &self.nars {
-            verified.push(
-                archive
-                    .index()
-                    .map_err(|err| BuildError::Invalid(format!("source: {err}")))?,
-            );
-        }
-        for (label, &index) in &self.labels {
-            sources.insert(label.clone(), &verified[index]);
-        }
-        let kind = match installable {
-            Installable::Package(_) => "package",
-            Installable::DevShell(_) => "dev shell",
-            Installable::App(_) => "app",
-            _ => "installable",
-        };
-        verified::resolve_installable_at_with_git(
-            &self.lock,
-            root,
-            root_dir,
-            &sources,
-            system,
-            installable,
-            git,
-        )
-        .map_err(|err| BuildError::Invalid(format!("flake {kind}: {err}")))
     }
 
     /// One borrowed NAR per non-root node label, as expected by

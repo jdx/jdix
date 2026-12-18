@@ -18,7 +18,7 @@ pub use directory::{nar_from_directory, nar_from_directory_with_empty_dirs};
 mod large;
 mod tarball;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use large::DirectorySnapshot;
+pub use large::SourceSnapshot;
 pub use large::{LargeSource, PinnedArchive};
 pub use tarball::{TarballLimits, TarballNar, nar_from_files, nar_from_tarball};
 
@@ -103,7 +103,7 @@ impl<'a> VerifiedSource<'a> {
         link_bytes: usize,
     ) -> io::Result<Self> {
         let digest = Self::check_digest(nar, nar_hash, max_nar)?;
-        Self::index(nar, digest, link_bytes)
+        Self::index(nar, digest, link_bytes, RootPolicy::Directory)
     }
 
     fn check_digest(nar: &[u8], nar_hash: &str, max_nar: usize) -> io::Result<[u8; 32]> {
@@ -122,8 +122,13 @@ impl<'a> VerifiedSource<'a> {
     }
 
     // Only after checking the size and computing the digest over these exact bytes.
-    fn index(nar: &'a [u8], digest: [u8; 32], link_bytes: usize) -> io::Result<Self> {
-        let mut index = Scan::<true>::decode(nar, link_bytes)?;
+    fn index(
+        nar: &'a [u8],
+        digest: [u8; 32],
+        link_bytes: usize,
+        policy: RootPolicy,
+    ) -> io::Result<Self> {
+        let mut index = Scan::<true>::decode(nar, link_bytes, policy)?;
         // Archive order is depth first. The sibling foo-x sorts between
         // foo and foo/file, for example. The decoder rejects duplicates.
         index.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -248,17 +253,25 @@ struct Scan<'a, const INDEX: bool> {
     link_bytes: usize,
 }
 
+enum RootPolicy {
+    Directory,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Output,
+}
+
 impl<'a, const INDEX: bool> Scan<'a, INDEX> {
-    fn decode(nar: &'a [u8], link_bytes: usize) -> io::Result<Self> {
+    fn decode(nar: &'a [u8], link_bytes: usize, policy: RootPolicy) -> io::Result<Self> {
         nar::decode(nar, |root| match root {
-            Root::Directory => Ok(Self {
+            Root::File if matches!(policy, RootPolicy::Directory) => {
+                Err(invalid("expected a source directory"))
+            }
+            Root::Directory | Root::File => Ok(Self {
                 count: 0,
                 entries: Vec::new(),
                 remaining: MAX_PATH_BYTES,
                 starts: Vec::new(),
                 link_bytes,
             }),
-            Root::File => Err(invalid("expected a source directory")),
         })
     }
 

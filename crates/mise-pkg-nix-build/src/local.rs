@@ -1,18 +1,20 @@
 //! Bind the local root and its lock to one immutable, in-memory snapshot.
 use crate::{BuildError, FetchedSources, Installable, ResolvedInstallable};
 use mise_pkg_nix_eval::verified::{FlakeClosure, LocalGitRevision};
-use mise_pkg_store::source::{DirectorySnapshot, LargeSource};
+use mise_pkg_store::source::{LargeSource, SourceSnapshot};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+mod imports;
 
 const EMPTY_LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#;
 
 /// A local path flake. The snapshot owns the contents of selected files,
 /// including the lock. It does not grant network or build permissions.
 pub struct LocalFlake {
-    snapshot: DirectorySnapshot,
+    snapshot: SourceSnapshot,
     lock: String,
     flake_dir: String,
     git: Option<LocalGitRevision>,
@@ -52,7 +54,7 @@ impl LocalFlake {
         include: impl FnMut(&Path) -> bool,
         gitlinks: &BTreeSet<PathBuf>,
     ) -> Result<Self, BuildError> {
-        let snapshot = DirectorySnapshot::capture(root, include, gitlinks)?;
+        let snapshot = SourceSnapshot::capture(root, include, gitlinks)?;
         let source = snapshot.index()?;
         let (resolved, _) = source.resolve(flake_dir)?;
         if resolved != flake_dir {
@@ -201,17 +203,22 @@ impl LocalFlake {
         system: &str,
         installable: Installable<'_>,
     ) -> Result<ResolvedInstallable, BuildError> {
-        if self.lock != inputs.lock() {
-            return Err(BuildError::Invalid(
-                "local flake lock does not match fetched inputs".into(),
-            ));
-        }
+        let root = self.bound_source(inputs)?;
         inputs.resolve_installable_at(
-            &self.source()?,
+            &root,
             &self.flake_dir,
             system,
             installable,
             self.git.as_ref(),
         )
+    }
+
+    fn bound_source(&self, inputs: &FetchedSources) -> Result<LargeSource<'_>, BuildError> {
+        if self.lock != inputs.lock() {
+            return Err(BuildError::Invalid(
+                "local flake lock does not match fetched inputs".into(),
+            ));
+        }
+        Ok(self.source()?)
     }
 }
