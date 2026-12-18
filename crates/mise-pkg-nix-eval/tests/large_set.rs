@@ -7,7 +7,7 @@ use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use std::collections::BTreeMap;
 
 const LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{}}}"#;
-const MODULE: usize = 2 << 20;
+const MODULE: usize = 3 << 20;
 
 fn padded(source: &str) -> String {
     format!("{source}{}", " ".repeat(MODULE))
@@ -131,6 +131,36 @@ fn large_import_is_scoped_to_one_verified_closure_module() {
     assert_eq!(
         run("1", "import ./large.nix").unwrap_err().root(),
         &Error::Limit
+    );
+}
+
+#[test]
+fn ordinary_modules_with_dotted_bindings_can_coexist_with_a_compact_set() {
+    let mut ordinary = br#"{ item.name = "a"; item.value = "b"; }"#.to_vec();
+    ordinary.resize(MODULE, b' ');
+    let large = padded(r#"x: { result = x + "c"; }"#);
+    let files = [
+        ("ordinary", ordinary.as_slice()),
+        ("large", large.as_bytes()),
+    ];
+    // The compact set supports only flat static keys. Both orders must
+    // leave its single slot available to the larger module.
+    let item = "(import ./ordinary).item.name";
+    let result = r#"(import ./large "b").result"#;
+    for (left, right, expected) in [(item, result, "abc"), (result, item, "bca")] {
+        assert_eq!(
+            plan(&format!("{left} + {right}"), &files),
+            Ok(expected.into())
+        );
+    }
+
+    // Keep the standalone Nixpkgs profile's two MiB ceiling.
+    ordinary.truncate((2 << 20) + 1);
+    let nar = nar_from_files([("ordinary", ordinary.as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    assert_eq!(
+        Nix2_36.evaluate_archive_with_profile(item, &source, ArchiveProfile::Nixpkgs),
+        Err(Error::Limit)
     );
 }
 
