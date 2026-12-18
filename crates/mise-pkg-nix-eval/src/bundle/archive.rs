@@ -483,7 +483,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
         (ClosureProfile::Standard.limits(), 2048, 48, 3072),
-        (ClosureProfile::Nixpkgs.limits(), 4096, 96, 4096),
+        (ClosureProfile::Nixpkgs.limits(), 4096, 96, 4608),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.
@@ -534,15 +534,25 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
 
 #[test]
 fn file_capacity_does_not_allow_unbounded_directory_lookups() {
-    use crate::archive::Limits;
+    use crate::archive::ClosureProfile;
+
+    check_path_capacity(ClosureProfile::Standard, 2047, 3072);
+    check_path_capacity(ClosureProfile::Nixpkgs, 4095, 4608);
+}
+
+#[cfg(test)]
+fn check_path_capacity(
+    profile: crate::archive::ClosureProfile,
+    file_count: usize,
+    path_count: usize,
+) {
     use mise_pkg_store::source::{nar_from_files, nar_hash};
 
     // A directory import costs two lookup keys but only one file. Force
     // every slot with near-identical names, then try a new spelling of
     // an already admitted file. Its bytes do not grant a new lookup.
-    const FILES: usize = 2047;
-    const DIRS: usize = 3072 - FILES;
-    let names = (0..FILES)
+    let dirs = path_count - file_count;
+    let names = (0..file_count)
         .map(|i| format!("modules/module-{i:04}/default.nix"))
         .collect::<Vec<_>>();
     let nar = nar_from_files(
@@ -552,19 +562,21 @@ fn file_capacity_does_not_allow_unbounded_directory_lookups() {
     )
     .unwrap();
     let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
-    let (bundle, _) = Bundle::from_archives("1", &[&source], &Limits::verified_closure()).unwrap();
+    let (bundle, _) = Bundle::from_archives("1", &[&source], &profile.limits()).unwrap();
     let files = bundle.archive.unwrap();
     for (i, name) in names.iter().enumerate() {
-        let path = if i < DIRS {
+        let path = if i < dirs {
             name.strip_suffix("/default.nix").unwrap()
         } else {
             name
         };
         assert_eq!(files.get(TreeId(0), path, true).unwrap().0, name);
     }
+    assert_eq!(files.cached.get(), path_count);
+    assert!(files.get(TreeId(0), "modules/module-0000", true).is_ok());
     assert!(matches!(
-        files.get(TreeId(0), &format!("modules/module-{DIRS:04}"), true),
+        files.get(TreeId(0), &format!("modules/module-{dirs:04}"), true),
         Err(Error::Limit)
     ));
-    assert!(files.get(TreeId(0), &names[DIRS], true).is_ok());
+    assert!(files.get(TreeId(0), &names[dirs], true).is_ok());
 }
