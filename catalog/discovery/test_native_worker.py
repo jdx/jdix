@@ -35,7 +35,7 @@ class NativeWorker(unittest.TestCase):
         self.assertEqual(self.work["costs"], dict(jobs=2, objects=1, archive_bytes=4, nar_bytes=8, install_bytes=16))
         with patch.object(worker, "fetch", return_value=b"data") as fetch:
             worker.stage(self.work, self.root)
-            fetch.assert_called_once_with(self.url, 4)
+            fetch.assert_called_once_with(self.url, 4, 30)
         self.assertEqual((self.root / self.url).read_bytes(), b"data")
 
     def test_exhausted_staging_budget_stops_requests(self):
@@ -45,9 +45,12 @@ class NativeWorker(unittest.TestCase):
         self.assertIn("budget exhausted", failures[self.path])
 
     def test_fetch_deadline_interrupts_a_stalled_transfer(self):
-        with patch.object(worker, "fetch", side_effect=lambda *_: time.sleep(2)):
-            with self.assertRaisesRegex(worker.FetchDeadline, "transfer deadline"):
-                worker.timed_fetch(self.url, 4, 0.05)
+        stalled = self.root / "stalled.py"
+        stalled.write_text("import time; time.sleep(2)")
+        with patch.object(worker, "FETCHER", stalled), self.assertRaises(subprocess.TimeoutExpired):
+            worker.fetch(self.url, 4, 0.05)
+        with self.assertRaisesRegex(ValueError, "unexpected cache path"):
+            worker.fetch("../outside", 4, 5)
 
     @patch.object(worker.platform, "system", return_value="Darwin")
     @patch.object(worker.platform, "machine", return_value="arm64")
@@ -56,7 +59,7 @@ class NativeWorker(unittest.TestCase):
         checker.write_bytes(b"trusted")
         output = self.root / "out"
         probe = subprocess.CompletedProcess([], 1, b"", b"no approved outputs for")
-        with patch.object(worker, "stage", return_value={}), patch.object(worker, "check", return_value=probe) as check:
+        with patch.object(worker, "check", return_value=probe) as check:
             worker.verify(self.work, checker, output, "fixture", started=time.time() - worker.INSTALL_CUTOFF)
         self.assertEqual(check.call_count, 1)
         receipts = json.loads((output / "receipts.json").read_bytes())

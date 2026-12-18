@@ -1,26 +1,23 @@
 """Stage pinned cache bytes and run only the trusted offline installation checker."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
-import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, mkdtemp
 import time
 from zipfile import ZipFile
 
+from catalog.discovery.native_fetch import ALPHABET, ARCHIVE
 from tools import native_batches as native
 
 BUDGET = dict(jobs=60, objects=384, archive_bytes=768 << 20, nar_bytes=3 << 30, install_bytes=8 << 30)
-ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz"
+FETCHER = Path(__file__).with_name("native_fetch.py").resolve()
 PROFILE = Path(__file__).with_name("native.sb")
 FETCH_SECONDS = 6 * 60
 INSTALL_CUTOFF = 41 * 60
@@ -45,32 +42,16 @@ def nix_hash(raw):
     return "sha256:" + "".join(ALPHABET[(n >> bit) & 31] for bit in range(255, -1, -5))
 
 
-def fetch(key, size):
-    with closing(http.client.HTTPSConnection("cache.nixos.org", timeout=30)) as conn:
-        conn.request("GET", "/" + key, headers={"User-Agent": "mise-pkg-native-verification"})
-        with conn.getresponse() as response:
-            if response.status != 200 or response.length not in (None, size):
-                raise ValueError(f"unexpected cache response for {key}: {response.status}")
-            return response.read(size + 1)
-
-
-class FetchDeadline(Exception):
-    """Bypass socket.create_connection's OSError retries across addresses."""
-
-
-def timed_fetch(key, size, remaining):
-    # Socket timeouts alone reset with every read. Staging runs on the main
-    # thread before the worker pool starts on both supported Unix hosts.
-    def expired(signum, frame):
-        raise FetchDeadline("archive transfer deadline reached")
-
-    previous = signal.signal(signal.SIGALRM, expired)
-    try:
-        signal.setitimer(signal.ITIMER_REAL, min(30, remaining))
-        return fetch(key, size)
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+def fetch(key, size, timeout):
+    # A socket timeout resets on each read. Give the complete request its
+    # own wall-clock limit, including connection retries and trickling data.
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", FETCHER, key, str(size)], env={}, stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=timeout,
+    )
+    if result.returncode:
+        raise ValueError(result.stderr[:384].decode(errors="replace"))
+    return result.stdout
 
 
 def stage(work, cache, *, cutoff=float("inf")):
@@ -92,7 +73,7 @@ def stage(work, cache, *, cutoff=float("inf")):
             key = info["URL"]
             size = obj["file_bytes"]
             if (info["StorePath"] != path or str(size) != info["FileSize"]
-                    or not re.fullmatch(rf"nar/[01][{ALPHABET}]{{51}}\.nar(?:\.zst)?", key)):
+                    or not ARCHIVE.fullmatch(key)):
                 raise ValueError("unexpected cache path or size")
             keys[path] = key
             spec = size, info["FileHash"]
@@ -109,8 +90,8 @@ def stage(work, cache, *, cutoff=float("inf")):
             failures[key] = f"{key}: staging budget exhausted"
             continue
         try:
-            data = timed_fetch(key, size, remaining)
-        except (FetchDeadline, OSError, http.client.HTTPException, ValueError) as error:
+            data = fetch(key, size, min(30, remaining))
+        except (subprocess.TimeoutExpired, OSError, ValueError) as error:
             failures[key] = f"{key}: {type(error).__name__}: {error}"[:512]
             continue
         if len(data) != size or nix_hash(data) != checksum:
@@ -158,7 +139,7 @@ def verify(work, checker, output, image, *, started):
     if system != host or platform.machine() != {"x86_64-linux": "x86_64", "aarch64-darwin": "arm64"}[host]:
         raise ValueError("wrong native host")
     policy = dict(system=system, image=image, kernel=platform.release(), timeout=TIMEOUT, workers=WORKERS,
-                  budget=BUDGET, runner=native.sha(Path(__file__).read_bytes()),
+                  budget=BUDGET, fetcher=native.sha(FETCHER.read_bytes()), runner=native.sha(Path(__file__).read_bytes()),
                   sandbox=native.sha(PROFILE.read_bytes() if system == "aarch64-darwin"
                                      else Path("/usr/bin/bwrap").read_bytes()))
     policy_digest = native.sha(json.dumps(policy, sort_keys=True).encode())
@@ -171,14 +152,14 @@ def verify(work, checker, output, image, *, started):
         failures = stage(work, cache, cutoff=cutoff)
 
         def install(job):
-            for path in job["closure"]:
-                if path in failures:
-                    return dict(test_sha256=job["test_sha256"], passed=False, expires_at=int(time.time()) + 86400,
-                                seconds=0, status="archive_unavailable", diagnostic=failures[path])
             start = time.monotonic()
             if start >= cutoff:
                 return dict(test_sha256=job["test_sha256"], passed=False, expires_at=int(time.time()) + 86400,
                             seconds=0, status="worker_deadline")
+            for path in job["closure"]:
+                if path in failures:
+                    return dict(test_sha256=job["test_sha256"], passed=False, expires_at=int(time.time()) + 86400,
+                                seconds=0, status="archive_unavailable", diagnostic=failures[path])
             pin = job["resolution"]
             try:
                 result = check(system, checker, cache, [pin])
