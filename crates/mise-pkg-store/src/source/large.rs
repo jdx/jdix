@@ -239,15 +239,10 @@ impl<'a> LargeSource<'a> {
         }
         let node = self.node(resolved)?;
         let size = HEADER as usize + node.len as usize;
+        // Charge even when the digest is already known.
         charge(size)?;
-        let mut hash = Digesting {
-            hash: Sha256::new(),
-            len: 0,
-            max: size,
-        };
-        nar::write_string(&mut hash, nar::MAGIC)?;
-        self.write_node(&node, &mut hash)?;
-        Ok((hash.hash.finalize().into(), size))
+        let digest = self.0.backing.node_digest(node.start, node.len)?;
+        Ok((digest, size))
     }
 
     // Copy the verified bytes of a node, which must have some.

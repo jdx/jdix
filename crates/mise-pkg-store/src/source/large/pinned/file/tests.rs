@@ -100,6 +100,7 @@ fn a_changed_or_truncated_file_fails_closed_after_verification() {
     let archive = limits().read_nar_file(write(&dir, &nar), &pin).unwrap();
     let source = archive.index().unwrap();
     let loaded = source.file("flake.nix").unwrap();
+    let deep = source.copied_path("lib/deep").unwrap();
     // Flip one byte inside the large file, in its last block.
     let big = source.resolve("lib/big").unwrap().1;
     let Entry::Regular { contents, .. } = big else {
@@ -125,8 +126,9 @@ fn a_changed_or_truncated_file_fails_closed_after_verification() {
     assert!(source.filtered_path("", "source", all).is_err());
     assert!(source.filtered_digest("lib", "lib", all).is_err());
     assert!(archive.nar().is_err());
-    // Bodies loaded before the change stay as verified.
+    // Bodies and digests computed before the change stay as verified.
     assert_eq!(source.file("flake.nix").unwrap(), loaded);
+    assert_eq!(source.copied_path("lib/deep").unwrap(), deep);
     // Untouched blocks still read.
     assert_eq!(source.file("run").unwrap(), b"#!/bin/sh\n");
     file.set_len(at as u64 / 2).unwrap();

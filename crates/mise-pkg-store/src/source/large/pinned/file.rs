@@ -6,12 +6,13 @@ use super::{Data, PinnedArchive, ReadNarError};
 use crate::nar::invalid;
 use crate::source::{LargeSource, Positioned, RootPolicy, Scan, TarballLimits, VerifiedSource};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, Scope, ScopedJoinHandle};
 
 // Small blocks keep the bytes read and hashed for one source file low.
@@ -28,6 +29,9 @@ pub(crate) struct FileNar {
     blocks: Box<[[u8; 32]]>,
     bodies: Box<[OnceLock<Box<[u8]>>]>,
     links: Box<[u8]>,
+    // Standalone NAR digests of copied nodes, by node offset. Evaluation
+    // copies the same small files, such as setup hooks, many times.
+    digests: Mutex<HashMap<u32, [u8; 32]>>,
 }
 
 impl FileNar {
@@ -52,6 +56,22 @@ impl FileNar {
         // Another thread may have loaded the same verified bytes first.
         let _ = cell.set(body.into_boxed_slice());
         Ok(cell.get().expect("body set above"))
+    }
+
+    // The SHA-256 of a node as its own NAR, after the header `prefix`.
+    pub(crate) fn node_digest(&self, prefix: &[u8], start: u32, len: u32) -> io::Result<[u8; 32]> {
+        let digests = || self.digests.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(digest) = digests().get(&start) {
+            return Ok(*digest);
+        }
+        let mut hash = Sha256::new_with_prefix(prefix);
+        self.each(start, len, |bytes| {
+            hash.update(bytes);
+            Ok(())
+        })?;
+        let digest = hash.finalize().into();
+        digests().insert(start, digest);
+        Ok(digest)
     }
 
     // Read only the blocks a range covers.
@@ -181,6 +201,7 @@ impl TarballLimits {
             blocks: blocks.into(),
             bodies: (0..scan.files).map(|_| OnceLock::new()).collect(),
             links: scan.links.take().unwrap_or_default().into(),
+            digests: Mutex::default(),
         };
         self.pinned(Data::File(nar), scan, size as usize, digest)
             .map_err(ReadNarError::Invalid)

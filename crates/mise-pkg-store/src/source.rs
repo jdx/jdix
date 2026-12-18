@@ -211,6 +211,23 @@ impl<'a> Backing<'a> {
         }
     }
 
+    // The SHA-256 of a node as a standalone NAR.
+    fn node_digest(self, start: u32, len: u32) -> io::Result<[u8; 32]> {
+        let mut prefix = Vec::with_capacity(HEADER as usize);
+        nar::write_string(&mut prefix, nar::MAGIC)?;
+        match self {
+            Self::Slice(nar) => {
+                let node = &nar[start as usize..start as usize + len as usize];
+                Ok(Sha256::new_with_prefix(&prefix)
+                    .chain_update(node)
+                    .finalize()
+                    .into())
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::File(file) => file.node_digest(&prefix, start, len),
+        }
+    }
+
     // Pass the verified bytes of a range to `f` in order, in one or more pieces.
     fn each(
         self,
