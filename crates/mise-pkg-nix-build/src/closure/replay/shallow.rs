@@ -1,5 +1,5 @@
 //! Recorded builds with demand-verified shallow Git trees.
-use super::{Extra, LocalBuildReceipt, RecordedPlan, Target};
+use super::{Extra, LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
 use crate::{BuildError, ClosureReport, FlakeClosure, LocalFlake, ShallowGitSources};
 use mise_pkg_store::{Client, source::SourceSnapshot};
 use std::io::{self, Read};
@@ -42,13 +42,25 @@ impl ShallowGitSources<'_> {
         directories: (&Path, &Path),
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
-        receipt.replay_with_policy(
+        self.restore_package(receipt, root, package, client, directories)?
+            .relocate(destination.0, destination.1)
+    }
+
+    /// As [Self::replay], retaining the verified package for a sandboxed app.
+    pub fn restore_package(
+        &self,
+        receipt: &LocalBuildReceipt,
+        root: &LocalFlake,
+        package: (&FlakeClosure, &str),
+        client: &Client,
+        directories: (&Path, &Path),
+    ) -> Result<LocalPackage, BuildError> {
+        receipt.restore_package_with_policy(
             root,
             package,
             client,
             directories,
             Some(Extra::Git(self)),
-            destination,
         )
     }
 

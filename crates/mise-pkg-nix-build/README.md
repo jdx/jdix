@@ -441,6 +441,26 @@ Replay verifies the receipt against the independent SHA-256 before parsing. It c
 
 Local build receipts use **version 8**. Git-backed receipts bind the exact approved trees. Only distinct paths staged by uncached builders count toward the Git copy budget. They distinguish package, generated source and Go vendor targets and include a `fetched` list, empty for builds without downloads. `LocalBuildReceipt::open` rejects other versions before decoding the target.
 
+### Run a locally built app in Bubblewrap on Linux
+
+Resolve and independently authorize the current app and its arguments. Use the output selected by `AppProgram::new`, which might be a sibling such as `bin`. Only a definite signed-cache miss and explicit approval of every builder and download can authorize local execution. Keep original objects immutable and protected from collection until the sandbox exits.
+
+```rust,ignore
+let app = AppProgram::new(&resolved)?;
+let selected = (&resolved.closure, app.output());
+let recorded = root.plan_recorded(selected, &client, &store, &builds, cache_get)?;
+// Inspect recorded.plan() and authorize its builders before execution.
+let (package, receipt) = recorded.realize_trusted()?;
+let program = package.sandboxed_app(&resolved)?;
+let pin = receipt.publish(&receipt_path)?;
+// Bind pin independently to this project, selection and approvals.
+let status = program.status_trusted(&args)?;
+```
+
+For offline reuse, open the receipt with the trusted pin and call `receipt.restore_package(&root, selected, &client, (&store, &builds))?` before `sandboxed_app`. Reapply any required Go or shallow Git approvals through the matching restoration method. An invalid receipt, missing runtime object or sandbox failure must stop the run. Never retry on the host.
+
+The runtime mounts only the verified reference closure read-only at its original logical paths, including any required interpreter, shared libraries and sibling outputs. No relocation occurs. A supervisor can use `spawn_trusted` for both local programs and signed programs converted with `CachedProgram::into_program`. Keep the launching thread alive until the Bubblewrap monitor is reaped. Retain collection blockers if shutdown cannot be confirmed.
+
 ### Build with approved shallow Git inputs on Linux
 
 When a flake needs Git trees, retain the result of `resolve_with_sources_trusted` through planning. A package build requires exactly the pins demanded by the selected expression. A Git pin grants read access to that tree. Review the builders and inputs separately before allowing execution.

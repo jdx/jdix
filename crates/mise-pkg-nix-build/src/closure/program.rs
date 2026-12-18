@@ -2,7 +2,8 @@
 
 use super::{STORE, Transport, check_imports};
 use crate::{
-    AppProgram, BuildError, SandboxError, check_sandbox, derivation::store::store_name, sandbox,
+    AppProgram, BuildError, LocalObject, SandboxError, check_sandbox,
+    derivation::store::store_name, sandbox,
 };
 use mise_pkg_store::{CacheSource, Client, Installed};
 use serde::{Deserialize, Serialize};
@@ -22,9 +23,14 @@ pub(crate) use go_vendor::GoVendorEnv;
 pub use go_vendor::{GoVendorLimits, GoVendorOutput};
 
 /// A selected executable and its authenticated, verbatim runtime closure.
-pub struct CachedProgram {
+pub struct CachedProgram(SandboxedProgram);
+
+/// An authenticated executable at its original logical store path. Only
+/// its verified runtime closure is mounted. A locally built program cannot
+/// serve as the signed toolchain required by Go vendoring.
+pub struct SandboxedProgram {
     executable: PathBuf,
-    objects: Vec<Installed>,
+    objects: Vec<LocalObject>,
 }
 
 /// Original narinfos for an offline [CachedProgram] replay. Keep private and
@@ -158,8 +164,52 @@ impl CachedProgram {
         Ok(Some((program, receipt)))
     }
 
+    fn verified(executable: PathBuf, objects: Vec<Installed>) -> Result<Self, BuildError> {
+        SandboxedProgram::verified(
+            executable,
+            objects.into_iter().map(super::local_object).collect(),
+        )
+        .map(Self)
+    }
+
+    /// Use this signed program with the same supervisor as local apps.
+    pub fn into_program(self) -> SandboxedProgram {
+        self.0
+    }
+
+    /// Execute with the isolation and trust requirements of [SandboxedProgram::status_trusted].
+    pub fn status_trusted(&self, args: &[impl AsRef<OsStr>]) -> Result<ExitStatus, BuildError> {
+        self.0.status_trusted(args)
+    }
+
+    /// Spawn with the lifetime and supervision requirements of [SandboxedProgram::spawn_trusted].
+    pub fn spawn_trusted(&self, args: &[impl AsRef<OsStr>]) -> Result<Child, BuildError> {
+        self.0.spawn_trusted(args)
+    }
+}
+
+impl SandboxedProgram {
+    pub(super) fn local(
+        app: &AppProgram<'_>,
+        objects: Vec<LocalObject>,
+    ) -> Result<Self, BuildError> {
+        let executable = executable_path(app.store_path(), app.relative_executable())?;
+        if objects
+            .first()
+            .is_none_or(|root| root.store_path != app.store_path())
+            || objects
+                .iter()
+                .any(|object| app.imported_outputs.contains(&object.store_path))
+        {
+            return Err(BuildError::Invalid(
+                "unexpected local app runtime closure".into(),
+            ));
+        }
+        Self::verified(executable, objects)
+    }
+
     /// Directly execute the selected program with inherited stdin, stdout
-    /// and stderr in a fresh sandbox. The signed closure is read-only, the
+    /// and stderr in a fresh sandbox. The verified closure is read-only, the
     /// working directory is private, and network and host environment
     /// access are disabled. Arguments exclude the executable.
     ///
@@ -204,7 +254,7 @@ impl CachedProgram {
         Ok(command)
     }
 
-    fn verified(executable: PathBuf, objects: Vec<Installed>) -> Result<Self, BuildError> {
+    fn verified(executable: PathBuf, objects: Vec<LocalObject>) -> Result<Self, BuildError> {
         check_executable(&executable, &objects)?;
         Ok(Self {
             executable,
@@ -307,7 +357,7 @@ fn ends_with_directory_component(path: &Path) -> bool {
 
 // Follow each symlink as it would resolve in the sandbox. A host
 // canonicalize would let absolute links reach the ambient filesystem.
-fn check_executable(path: &Path, objects: &[Installed]) -> Result<(), BuildError> {
+fn check_executable(path: &Path, objects: &[LocalObject]) -> Result<(), BuildError> {
     let store = Path::new(STORE);
     let outside = || BuildError::Invalid("executable leaves the verified store objects".into());
     let mut candidate = path.to_owned();
@@ -332,7 +382,7 @@ fn check_executable(path: &Path, objects: &[Installed]) -> Result<(), BuildError
                 .iter()
                 .find_map(|entry| {
                     current
-                        .strip_prefix(&entry.object.store_path)
+                        .strip_prefix(&entry.store_path)
                         .ok()
                         .map(|suffix| (entry, suffix))
                 })

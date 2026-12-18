@@ -63,7 +63,7 @@ mod sources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::SubstitutionReceipt;
 #[cfg(target_os = "linux")]
-pub use closure::{GoVendorPackage, LocalBuildReceipt, RecordedPlan};
+pub use closure::{GoVendorPackage, LocalBuildReceipt, LocalPackage, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -74,7 +74,9 @@ pub use closure::{
     CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, FixedOutputNars, LocalBuild, Origin,
 };
 #[cfg(target_os = "linux")]
-pub use closure::{CachedProgram, CachedProgramReceipt, GoVendorLimits, GoVendorOutput};
+pub use closure::{
+    CachedProgram, CachedProgramReceipt, GoVendorLimits, GoVendorOutput, SandboxedProgram,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{DevShellReceipt, dev_shell_inputs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

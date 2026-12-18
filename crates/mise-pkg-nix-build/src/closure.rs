@@ -24,11 +24,22 @@ pub use develop::dev_shell_inputs;
 #[cfg(target_os = "linux")]
 pub(crate) use program::GoVendorEnv;
 #[cfg(target_os = "linux")]
-pub use program::{CachedProgram, CachedProgramReceipt, GoVendorLimits, GoVendorOutput};
+pub use program::{
+    CachedProgram, CachedProgramReceipt, GoVendorLimits, GoVendorOutput, SandboxedProgram,
+};
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
 #[cfg(target_os = "linux")]
-pub use replay::{GoVendorPackage, LocalBuildReceipt, RecordedPlan};
+pub use replay::{GoVendorPackage, LocalBuildReceipt, LocalPackage, RecordedPlan};
+
+fn local_object(entry: mise_pkg_store::Installed) -> LocalObject {
+    LocalObject {
+        store_path: entry.object.store_path,
+        nar_hash: entry.object.nar_hash,
+        path: entry.path,
+        references: entry.object.references.into_iter().collect(),
+    }
+}
 
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.
@@ -1054,13 +1065,8 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
             |objects| check_imports(&self.imported_outputs, objects),
         )?;
         for entry in installed {
-            let object = LocalObject {
-                store_path: entry.object.store_path.clone(),
-                nar_hash: entry.object.nar_hash,
-                path: entry.path,
-                references: entry.object.references.into_iter().collect(),
-            };
-            self.objects.insert(entry.object.store_path, object);
+            let object = local_object(entry);
+            self.objects.insert(object.store_path.clone(), object);
         }
         Ok(())
     }

@@ -245,6 +245,60 @@ fn fresh_process() {
 }
 
 #[test]
+fn a_fixed_file_receipt_does_not_authorize_an_app() {
+    use super::{SRC_DRV, SRC_TEXT, src};
+    let (root, _) = package("root\n");
+    let mut closure = super::closure();
+    closure.drv_path = SRC_DRV.into();
+    let cache = FakeCache::new();
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let plan = root
+        .plan_recorded((&closure, "out"), &client, &dirs.store, &dirs.builds, |k| {
+            cache.fetch(k)
+        })
+        .unwrap();
+    let (package, saved) = plan
+        .realize_trusted_with_downloads(|_| Ok(SRC_TEXT))
+        .unwrap();
+    let app = mise_pkg_nix_build::ResolvedInstallable {
+        closure: closure.clone(),
+        program: Some(src().into()),
+        ignored_nix_config: Vec::new(),
+    };
+    assert!(package.sandboxed_app(&app).is_err());
+    let restore = || {
+        saved
+            .restore_package(
+                &root,
+                (&closure, "out"),
+                &client,
+                (&dirs.store, &dirs.builds),
+            )
+            .unwrap()
+    };
+    assert!(
+        matches!(restore().sandboxed_app(&app), Err(BuildError::Invalid(reason)) if reason.contains("executable store file"))
+    );
+    let mut changed = app.clone();
+    changed.closure.attribute.push_str(".other");
+    assert!(
+        matches!(restore().sandboxed_app(&changed), Err(BuildError::Invalid(reason)) if reason.contains("does not match"))
+    );
+    let mut ambiguous = app;
+    ambiguous
+        .closure
+        .derivations
+        .get_mut(SRC_DRV)
+        .unwrap()
+        .outputs
+        .insert("other".into(), src().into());
+    assert!(
+        matches!(restore().sandboxed_app(&ambiguous), Err(BuildError::Invalid(reason)) if reason.contains("one named app output"))
+    );
+}
+
+#[test]
 fn fixed_root_requires_explicit_download_then_rechecks_both_hashes() {
     use super::{SRC_DRV, SRC_TEXT, SRC_URL, src};
     use sha2::{Digest, Sha256};
@@ -443,3 +497,7 @@ fn mixed_downloads_replay() {
     fs::rename(download, raw.builds.join("removed")).unwrap();
     assert!(replay().is_err());
 }
+
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+#[path = "replay/app.rs"]
+mod app;

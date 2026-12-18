@@ -88,6 +88,7 @@ impl LocalFlake {
         directories: (&Path, &Path),
         limits: GoVendorLimits,
     ) -> Result<GoVendorOutput, BuildError> {
+        let toolchain = &toolchain.0;
         let max_scalar = i64::MAX as u64;
         if limits.wall_time.is_zero()
             || [

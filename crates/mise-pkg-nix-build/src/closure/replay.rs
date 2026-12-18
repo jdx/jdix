@@ -1,8 +1,8 @@
 //! Offline reuse of an explicitly authorized local build.
 use super::{Body, Transport, execute::Realization};
 use crate::{
-    BuildCache, BuildError, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, LocalFlake,
-    PublicGoProxy,
+    AppProgram, BuildCache, BuildError, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild,
+    LocalFlake, PublicGoProxy, ResolvedInstallable, SandboxedProgram,
 };
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -59,6 +59,59 @@ struct Record {
 pub struct RecordedPlan {
     plan: ClosurePlan,
     inputs: Inputs,
+}
+
+/// A package just realized or reverified at its original store paths.
+/// Keep the private store and build directories protected and immutable
+/// through relocation or until the last sandbox exits. This owns no lease.
+pub struct LocalPackage {
+    plan: ClosurePlan,
+    result: Realization,
+    attribute: String,
+    drv: String,
+}
+
+impl LocalPackage {
+    fn new(plan: ClosurePlan, result: Realization, inputs: &Inputs) -> Self {
+        Self {
+            plan,
+            result,
+            attribute: inputs.attribute.clone(),
+            drv: inputs.drv.clone(),
+        }
+    }
+
+    /// Relocate the package as in [ClosurePlan::execute_trusted].
+    pub fn relocate(self, output: &Path, prefix: &Path) -> Result<ClosureReport, BuildError> {
+        let result = self.result;
+        self.plan.relocate(
+            &result.closure,
+            result.cached,
+            result.fetched,
+            result.built,
+            output,
+            prefix,
+        )
+    }
+
+    /// Select a program without relocation or execution. Supply the same
+    /// independently authenticated app resolution used for planning or
+    /// replay. The receipt authenticates the output, never the command.
+    /// The caller must authorize the current program and its arguments.
+    pub fn sandboxed_app(
+        self,
+        resolved: &ResolvedInstallable,
+    ) -> Result<SandboxedProgram, BuildError> {
+        let app = AppProgram::new(resolved)?;
+        if resolved.closure.attribute != self.attribute
+            || resolved.closure.drv_path != self.drv
+            || app.output() != self.plan.output
+            || app.store_path() != self.plan.store_path
+        {
+            return Err(Invalid("local package does not match selected app".into()));
+        }
+        SandboxedProgram::local(&app, self.result.closure)
+    }
 }
 
 /// A recorded package or evaluation source, just authorized or independently authenticated.
@@ -321,8 +374,8 @@ impl RecordedPlan {
         output: &Path,
         prefix: &Path,
     ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
-        self.require_no_downloads()?;
-        self.execute_trusted_with_downloads(no_upstream, output, prefix)
+        let (package, receipt) = self.realize_trusted()?;
+        Ok((package.relocate(output, prefix)?, receipt))
     }
 
     fn require_no_downloads(&self) -> Result<(), BuildError> {
@@ -343,6 +396,24 @@ impl RecordedPlan {
         output: &Path,
         prefix: &Path,
     ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
+        let (package, receipt) = self.realize_trusted_with_downloads(upstream)?;
+        Ok((package.relocate(output, prefix)?, receipt))
+    }
+
+    /// Build as in [Self::execute_trusted] but keep the original runtime
+    /// closure for [LocalPackage::sandboxed_app]. Review all builders first.
+    /// No downloads are authorized. Publish only after successful selection.
+    pub fn realize_trusted(self) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
+        self.require_no_downloads()?;
+        self.realize_trusted_with_downloads(no_upstream)
+    }
+
+    /// Like [Self::realize_trusted], also authorizing the planned fixed
+    /// downloads under [Self::execute_trusted_with_downloads]'s policy.
+    pub fn realize_trusted_with_downloads<R: Read>(
+        self,
+        upstream: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
         if !matches!(
             self.inputs.target,
             Target::Package(_) | Target::GoVendor { .. }
@@ -350,11 +421,10 @@ impl RecordedPlan {
             return Err(Invalid("expected a package plan".into()));
         }
         let mut cache = BuildCache::recording();
-        let report = self
-            .plan
-            .execute_trusted(&mut cache, upstream, output, prefix)?;
-        let receipt = self.receipt(cache, report.fetched.clone());
-        Ok((report, receipt))
+        let result = self.plan.realize(&mut cache, upstream)?;
+        let package = LocalPackage::new(self.plan, result, &self.inputs);
+        let receipt = Self::receipt(self.inputs, cache, package.result.fetched.clone());
+        Ok((package, receipt))
     }
 
     /// Capture a trusted producer's original file or directory as in
@@ -377,13 +447,17 @@ impl RecordedPlan {
         let mut cache = BuildCache::recording();
         let result = self.plan.realize(&mut cache, upstream)?;
         let snapshot = self.plan.capture_source(&result.closure)?;
-        Ok((snapshot, self.receipt(cache, result.fetched)))
+        Ok((snapshot, Self::receipt(self.inputs, cache, result.fetched)))
     }
 
-    fn receipt(self, cache: BuildCache, fetched: Vec<FetchedOutput>) -> LocalBuildReceipt {
+    fn receipt(
+        inputs: Inputs,
+        cache: BuildCache,
+        fetched: Vec<FetchedOutput>,
+    ) -> LocalBuildReceipt {
         LocalBuildReceipt(Record {
             version: VERSION,
-            inputs: self.inputs,
+            inputs,
             built: cache.recording.expect("recorded execution"),
             fetched,
         })
@@ -415,7 +489,20 @@ impl LocalBuildReceipt {
         builds: &Path,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
-        self.replay_with_policy(root, package, client, (store, builds), None, destination)
+        self.restore_package(root, package, client, (store, builds))?
+            .relocate(destination.0, destination.1)
+    }
+
+    /// Reverify the original package for a sandboxed app under [Self::replay]'s
+    /// trust and lifetime requirements. No builder, download or relocation runs.
+    pub fn restore_package(
+        &self,
+        root: &LocalFlake,
+        package: (&FlakeClosure, &str),
+        client: &Client,
+        directories: (&Path, &Path),
+    ) -> Result<LocalPackage, BuildError> {
+        self.restore_package_with_policy(root, package, client, directories, None)
     }
 
     /// Like [Self::replay], with current host approvals for the Go recipes
@@ -431,29 +518,41 @@ impl LocalBuildReceipt {
         proxy: &PublicGoProxy,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
+        self.restore_package_with_public_go_proxy(root, package, client, directories, proxy)?
+            .relocate(destination.0, destination.1)
+    }
+
+    /// Like [Self::restore_package], rechecking the current public module
+    /// approvals as in [Self::replay_with_public_go_proxy].
+    pub fn restore_package_with_public_go_proxy(
+        &self,
+        root: &LocalFlake,
+        package: (&FlakeClosure, &str),
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: &PublicGoProxy,
+    ) -> Result<LocalPackage, BuildError> {
         // A newly approved sibling may sort before the recorded fetcher for
         // the same fixed output. Only narrow the current policy here. The
         // planner still checks the entire recipe and the graph checks its drv.
         let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
-        self.replay_with_policy(
+        self.restore_package_with_policy(
             root,
             package,
             client,
             directories,
             Some(Extra::Go(&selected)),
-            destination,
         )
     }
 
-    fn replay_with_policy(
+    fn restore_package_with_policy(
         &self,
         root: &LocalFlake,
         package: (&FlakeClosure, &str),
         client: &Client,
         directories: (&Path, &Path),
         extra: Option<Extra<'_>>,
-        destination: (&Path, &Path),
-    ) -> Result<ClosureReport, BuildError> {
+    ) -> Result<LocalPackage, BuildError> {
         let (plan, result) = self.restore(
             root,
             package.0,
@@ -462,14 +561,7 @@ impl LocalBuildReceipt {
             directories,
             extra,
         )?;
-        plan.relocate(
-            &result.closure,
-            result.cached,
-            result.fetched,
-            result.built,
-            destination.0,
-            destination.1,
-        )
+        Ok(LocalPackage::new(plan, result, &self.0.inputs))
     }
 
     /// Recheck the exact producer output against the independently trusted
