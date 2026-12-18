@@ -45,6 +45,33 @@ fn snapshot_cwd_must_be_a_real_directory_in_the_selected_tree() {
 #[test]
 #[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn hook_writes_are_shared_with_one_command_only() {
+    exercise_snapshot(0);
+}
+
+#[test]
+#[ignore = "requires prlimit, Bubblewrap --tmp-overlay, glibc Bash and trusted MISE_PKG_TEST_STATIC_SH"]
+fn large_snapshot_shares_writes_only_with_one_command() {
+    const CHILD: &str = "MISE_PKG_TEST_PRLIMIT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return exercise_snapshot(6600);
+    }
+    // Limit only the child, never the host test runner or Cargo.
+    let status = Command::new("/usr/bin/prlimit")
+        .arg("--nofile=32:32")
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            std::thread::current().name().unwrap(),
+        ])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
+fn exercise_snapshot(extra: usize) {
     let temp = tempfile::tempdir().unwrap();
     let (mut closure, objects) = fixture(temp.path());
     stage_bash(&objects[1]);
@@ -76,11 +103,15 @@ printf 'changed' > link || exit 84
     fs::write(sub.join("script"), "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(sub.join("script"), fs::Permissions::from_mode(0o755)).unwrap();
     symlink("file", sub.join("link")).unwrap();
+    for i in 0..extra {
+        fs::write(sub.join(i.to_string()), i.to_string()).unwrap();
+    }
     let captured = capture(&root);
     let snapshot = captured.index().unwrap();
     fs::write(sub.join("file"), "host").unwrap();
     let cwd = Path::new("sub dir");
     let check = r#"
+[[ ! -e 0 || ( $(<0) == 0 && $(<6599) == 6599 ) ]]
 [[ $(<../.git/hooks/check) == installed && $(<file) == changed && $1 == '$(exit 88)' ]]
 exit 37
 "#;
@@ -98,8 +129,9 @@ exit 37
 [[ ! -v shellHook && ! -e .git/hooks/check && $(<"sub dir/file") == original ]]
 : > new
 "#;
+    let plain = format!("{plain}\ncd 'sub dir'\nset -- *\n[[ $# == {} ]]", extra + 3);
     let status = plan
-        .status_trusted_in_snapshot(&["/bin/sh", "-ec", plain], &snapshot, Path::new("."))
+        .status_trusted_in_snapshot(&["/bin/sh", "-ec", &plain], &snapshot, Path::new("."))
         .unwrap();
     assert!(status.success(), "{status}");
     assert_eq!(fs::read(sub.join("file")).unwrap(), b"host");
@@ -112,11 +144,13 @@ fn oversized_snapshot_fails_before_launch() {
     let temp = tempfile::tempdir().unwrap();
     let (closure, objects) = fixture(temp.path());
     let plan = DevShellPlan::new(&closure, &objects).unwrap();
-    let names: Vec<_> = (0..513).map(|i| i.to_string()).collect();
+    let names: Vec<_> = (0..=DevShellPlan::MAX_SNAPSHOT_ENTRIES)
+        .map(|i| i.to_string())
+        .collect();
     let nar = nar_from_files(names.iter().map(|s| (s.as_str(), b"".as_slice(), false))).unwrap();
     let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
     assert!(matches!(
         plan.status_trusted_in_snapshot_with_hook(&["/bin/sh"], &source, Path::new(".")),
-        Err(BuildError::Unsupported(message)) if message.contains("512 entries")
+        Err(BuildError::Unsupported(message)) if message.contains("16384 entries")
     ));
 }

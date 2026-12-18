@@ -4,6 +4,9 @@ use super::{BuildError, Command, dev_file};
 use command_fds::FdMapping;
 use mise_pkg_store::source::{Entry, LargeSource};
 
+mod overlay;
+pub(super) use overlay::overlay;
+
 const MAX_ARGS: usize = 1 << 20;
 
 pub(super) fn mount(

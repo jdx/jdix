@@ -239,7 +239,7 @@ impl StorePlan {
         etc: &Path,
         checkout: Option<Workspace<'_>>,
         hook: Option<&str>,
-    ) -> Result<Command, BuildError> {
+    ) -> Result<(Command, Option<tempfile::TempDir>), BuildError> {
         use command_fds::{CommandFdExt, FdMapping};
         let mut sandbox = sandbox_command();
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
@@ -258,6 +258,7 @@ impl StorePlan {
             mappings.push(dev_file(fd, text.as_bytes(), false)?);
             sandbox.args(["--file", &fd.to_string(), &format!("/build/{name}")]);
         }
+        let mut lower = None;
         match checkout {
             Some(Workspace::ReadOnly(root)) => {
                 mappings.push(FdMapping {
@@ -265,6 +266,11 @@ impl StorePlan {
                     child_fd: 3,
                 });
                 sandbox.args(["--ro-bind-fd", "3", "/workspace"]);
+            }
+            // Skip the root. Keep the descriptor path for small snapshots
+            // even on systems without unprivileged OverlayFS.
+            Some(Workspace::Snapshot(source)) if source.entries().nth(512 + 1).is_some() => {
+                lower = Some(snapshot::overlay(source, &mut sandbox)?);
             }
             Some(Workspace::Snapshot(source)) => {
                 snapshot::mount(source, self.build_files.len(), &mut sandbox, &mut mappings)?;
@@ -274,7 +280,7 @@ impl StorePlan {
         if !mappings.is_empty() {
             sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
         }
-        Ok(self.command(sandbox, etc))
+        Ok((self.command(sandbox, etc), lower))
     }
 
     fn mount_inputs(&self, sandbox: &mut Command) {
@@ -389,7 +395,7 @@ mod tests {
     fn only_explicit_hook_calls_mount_code_and_keep_it_off_argv() {
         let plan = store_plan("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool");
         for hook in [None, Some("echo private-hook-marker")] {
-            let command = plan.dev_command(Path::new("/etc"), None, hook).unwrap();
+            let (command, _lower) = plan.dev_command(Path::new("/etc"), None, hook).unwrap();
             assert_eq!(command.get_envs().count(), 0);
             assert!(
                 !command
