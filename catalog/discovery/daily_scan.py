@@ -268,7 +268,7 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
     return summary
 
 
-def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, receipts):
+def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, receipts, defer_new=False):
     require(release == "current" or RELEASE.fullmatch(release), "expected current or an immutable nixpkgs release name")
     require(shard is None or plan_jobs.BUCKET.fullmatch(shard), "expected a two-digit hexadecimal shard")
     require(0 < jobs <= MAX_JOBS and 0 <= narinfos <= MAX_NARINFO, "discovery budgets are outside limits")
@@ -309,6 +309,10 @@ def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, recei
                     if saved is None:
                         # A sweep begins here. Earlier capture failures can retry channel resolution.
                         document(pin, selection)
+                        # Ephemeral runners must persist a new pin before starting collection.
+                        if defer_new:
+                            return dict(source=source, approval_sha256=approval_sha256, complete=False,
+                                        approved=False, prepared=True)
                     else:
                         require(saved == selection, "pinned sweep identity changed")
                 progress = release_root / f"scan-{approval_sha256}-{shard or 'all'}-{generation}"

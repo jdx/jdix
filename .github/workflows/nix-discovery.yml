@@ -1,0 +1,54 @@
+name: Nix candidate discovery
+on:
+  schedule:
+    - cron: "47 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      restart:
+        type: boolean
+        description: Start a fresh sweep instead of restoring the last successful checkpoint
+        default: false
+      recover_run:
+        type: string
+        description: Resume a specific retained main run ID and discard any later progress
+        default: ""
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: nix-discovery
+  queue: max
+
+jobs:
+  scan:
+    if: >-
+      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.NIX_DISCOVERY_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - run: echo "DISCOVERY_STARTED=$(date +%s)" >>"$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
+      - name: Restore the last successful main sweep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECOVER_RUN: ${{ inputs.recover_run }}
+          RESTART: ${{ inputs.restart || false }}
+        run: /usr/bin/python3 -B -m catalog.discovery.scheduled restore "$RUNNER_TEMP/discovery"
+      - name: Verify the baseline and collect public metadata
+        run: |
+          /usr/bin/python3 -B -m unittest discover -s catalog/discovery
+          cli=$(python3 -B -m catalog.build)
+          /usr/bin/python3 -B -m catalog.discovery.scheduled scan "$RUNNER_TEMP/discovery" "$cli"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: discovery-${{ github.run_id }}
+          path: ${{ runner.temp }}/discovery
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
