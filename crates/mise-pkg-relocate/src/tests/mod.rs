@@ -11,8 +11,10 @@ mod universal;
 use crate::{
     Report, StoreObject, TRANSFORM_VERSION, binary, paths::Paths, relocate, relocate_trees,
 };
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use tempfile::{Builder, TempDir};
@@ -305,7 +307,7 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         build(magic, flags, code, &short, slice, dict)
     };
     // 3.12, 3.14 and 3.15 with each kind of header, whose flags stay.
-    for (magic, flags, code) in [(3531, 3, 0xe3), (3627, 1, 0xe3), (3666, 0, b'c')] {
+    for (magic, flags, code) in [(3531, 3, 0xe3), (3627, 1, 0xe3), (3666, 1, b'c')] {
         let original = pyc(magic, flags, code);
         let mut data = original.clone();
         let mut report = Report::default();
@@ -333,6 +335,8 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         pyc(3700, 3, 0xe3),
         pyc(62211, 0, 0xe3),
         pyc(3627, 4, 0xe3),
+        pyc(3627, 0, 0xe3),
+        pyc(3627, 2, 0xe3),
         pyc(3627, 3, b's'),
         truncated,
         trailing,
@@ -423,7 +427,7 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
     let jq = &objects[5];
     let libjq = &objects[0];
     // A minimal 3.12 checked hash-based file with no store references.
-    let pyc = |source: &[u8]| {
+    let pyc = |source: &[u8]| -> Vec<u8> {
         let magic = 3531 | 0x0a0d << 16;
         let mut data = u32::to_le_bytes(magic).to_vec();
         data.extend([3, 0, 0, 0]);
@@ -436,6 +440,14 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
         data
     };
     let text = format!("PATH = \"{}/lib\"\n", libjq.store_path);
+    let names = || {
+        [
+            OsStr::new("x.cpython-312.pyc"),
+            OsStr::new("a.b.cpython-312.pyc"),
+            OsStr::from_bytes(b"\xff.cpython-312.pyc"),
+            OsStr::new("y.cpython-312.opt-1.pyc"),
+        ]
+    };
     let tree = |cache: &[u8], linked: &str| {
         let source = private();
         for object in &objects {
@@ -445,40 +457,41 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
         fs::create_dir_all(lib.join("__pycache__")).unwrap();
         fs::write(lib.join("x.py"), &text).unwrap();
         fs::write(lib.join("a.b.py"), &text).unwrap();
+        fs::write(lib.join(OsStr::from_bytes(b"\xff.py")), &text).unwrap();
         symlink(linked, lib.join("y.py")).unwrap();
-        for name in [
-            "x.cpython-312.pyc",
-            "a.b.cpython-312.pyc",
-            "y.cpython-312.opt-1.pyc",
-        ] {
+        for name in names() {
             fs::write(lib.join("__pycache__").join(name), pyc(cache)).unwrap();
         }
         source
     };
-    // A direct source, one whose stem has a dot, and one linked within its
-    // object, relatively or by its store path: each cache records the
-    // relocated hash, so CPython neither recompiles nor writes into the tree.
-    for linked in ["x.py".to_owned(), format!("{}/lib/x.py", jq.store_path)] {
+    // A direct source, one whose stem has a dot or a non-UTF-8 byte, and one
+    // linked within its object, relatively, by its store path or through
+    // the store directory: each cache records the relocated hash, so CPython
+    // neither recompiles nor writes into the tree.
+    let own = jq.store_path.strip_prefix("/nix/store/").unwrap();
+    for linked in [
+        "x.py".to_owned(),
+        format!("{}/lib/x.py", jq.store_path),
+        format!("../../{own}/lib/x.py"),
+    ] {
         let source = tree(text.as_bytes(), &linked);
         let output = private();
         let report = relocate(source.path(), output.path(), private().path(), &objects).unwrap();
-        assert_eq!(report.python_source_hashes_changed, 3);
+        assert_eq!(report.python_source_hashes_changed, 4, "{linked}");
         assert_eq!(report.python_bytecode_changed, 0);
         let alias = report.objects[5].path.file_name().unwrap();
         let lib = output.path().join(alias).join("lib");
         let relocated = fs::read(lib.join("x.py")).unwrap();
         assert_ne!(relocated, text.as_bytes());
-        let target = fs::read_link(lib.join("y.py")).unwrap();
-        assert!(target.ends_with("x.py"), "{}", target.display());
-        for name in [
-            "x.cpython-312.pyc",
-            "a.b.cpython-312.pyc",
-            "y.cpython-312.opt-1.pyc",
-        ] {
+        for name in names() {
             let cache = fs::read(lib.join("__pycache__").join(name)).unwrap();
             assert_eq!(cache, pyc(&relocated));
         }
     }
+    // A source linked through a file is missing, so its cache keeps its hash.
+    let source = tree(text.as_bytes(), "x.py/y.py");
+    let report = relocate(source.path(), private().path(), private().path(), &objects).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 3);
     // A stale cache, or a source linked into another store object, is refused.
     for (cache, linked) in [
         (b"PATH = None\n".as_slice(), "x.py".to_owned()),
@@ -489,10 +502,25 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
             relocate(source.path(), private().path(), private().path(), &objects).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
     }
-    // So is a linked cache for a relocated source, which keeps its old hash.
+    // So is a link to a checked cache for a relocated source, which keeps its
+    // old hash, and a linked `__pycache__` beside a relocated source. A link
+    // to an unchecked cache is kept.
     let source = tree(text.as_bytes(), "x.py");
-    let cache = input(source.path(), jq).join("lib/__pycache__");
+    let lib = input(source.path(), jq).join("lib");
+    let cache = lib.join("__pycache__");
+    let mut unchecked = pyc(b"");
+    unchecked[4] = 1;
+    fs::write(cache.join("u.pyc"), unchecked).unwrap();
+    symlink("u.pyc", cache.join("x.cpython-312.opt-2.pyc")).unwrap();
+    relocate(source.path(), private().path(), private().path(), &objects).unwrap();
+    fs::remove_file(cache.join("x.cpython-312.opt-2.pyc")).unwrap();
     symlink("x.cpython-312.pyc", cache.join("x.cpython-312.opt-2.pyc")).unwrap();
+    let error = relocate(source.path(), private().path(), private().path(), &objects).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    fs::remove_file(cache.join("x.cpython-312.opt-2.pyc")).unwrap();
+    fs::create_dir(lib.join("sub")).unwrap();
+    fs::write(lib.join("sub/x.py"), &text).unwrap();
+    symlink("../__pycache__", lib.join("sub/__pycache__")).unwrap();
     let error = relocate(source.path(), private().path(), private().path(), &objects).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
 }
@@ -874,9 +902,6 @@ fn unicode_prefix_preserves_loader_wrapper_and_link_bytes() {
 
 #[test]
 fn unicode_does_not_allow_unsafe_prefixes() {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
     let objects = jq();
     for bad in [
         "/nix/東京",

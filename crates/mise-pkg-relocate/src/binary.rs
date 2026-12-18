@@ -27,7 +27,14 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
             return Ok(false);
         }
         // The header keeps its flags. The tree records a relocated source's
-        // hash in checked files.
+        // hash in checked files. A timestamp-based file would compare its
+        // source's original mtime with the copy's, and CPython would rewrite
+        // it, so only hash-based files are relocated.
+        if word(bytes, 4) & 1 == 0 {
+            return Err(unsupported(
+                "timestamp-based CPython bytecode with store references",
+            ));
+        }
         report.python_bytecode_changed += 1;
         return Ok(false);
     }
