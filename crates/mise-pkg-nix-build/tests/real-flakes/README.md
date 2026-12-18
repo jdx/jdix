@@ -63,8 +63,9 @@ and a 30-second limit.
 
 ## Run it
 
-Use Linux x86-64 with working Bubblewrap user namespaces, Git, curl,
-Python 3, GNU time and `prlimit`. Get the official
+Use Linux x86-64 with working Bubblewrap user namespaces, Rust and Cargo,
+Git, curl, Python 3, GNU time and `prlimit`. The tool builds offline, so
+run `cargo fetch --locked` in the repository first. Get the official
 `nix-2.36.0-x86_64-linux.tar.xz`. Its digest is checked before anything runs.
 
 ```sh

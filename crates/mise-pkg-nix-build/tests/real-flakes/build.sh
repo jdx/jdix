@@ -2,6 +2,11 @@
 # Build the local real-flake tool outside the published crates and workspace
 # graph, as the parity probe does. Prints the binary path.
 set -euo pipefail
+# Resolve an override against the caller's directory before moving.
+if [[ -n ${REAL_FLAKES_TARGET:-} ]]; then
+    mkdir -p -- "$REAL_FLAKES_TARGET"
+    REAL_FLAKES_TARGET=$(cd -- "$REAL_FLAKES_TARGET" && pwd)
+fi
 cd "$(dirname "$0")/../../../.."
 tool=crates/mise-pkg-nix-build/tests/real-flakes
 probe=$(mktemp -d "$tool/.probe.XXXXXXXX")

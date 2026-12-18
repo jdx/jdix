@@ -9,6 +9,7 @@ a project is built or run here.
 
 import argparse
 import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
@@ -395,6 +396,20 @@ def realize_project(data, binary, row):
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
     out = data / "results" / pid
     result = {"id": pid, "project": row["project"], "kind": row["kind"], "name": row["name"]}
+    # The build library needs exclusive use of its directories, which
+    # another invocation for the same project would remove.
+    SHORT_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(SHORT_ROOT, 0o700)
+    with open(SHORT_ROOT / f"{pid}.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return dict(result, online={"status": "error", "error": "another invocation is realizing it"})
+        return realize_locked(data, binary, row, project, rev, last_modified, out, result)
+
+
+def realize_locked(data, binary, row, project, rev, last_modified, out, result):
+    pid = row["id"]
     for mode in ("online", "offline"):
         # Relocation needs a private prefix shorter than every store path
         # in the closure, so realize under a short root.
@@ -402,8 +417,6 @@ def realize_project(data, binary, row):
         if work.exists():
             subprocess.run(["chmod", "-R", "u+w", work], check=False)
             shutil.rmtree(work)
-        SHORT_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(SHORT_ROOT, 0o700)
         work.mkdir(mode=0o700)
         cmd = [str(binary), "realize", str(data / "nars"), str(data / "mirror"), mode, str(work),
                row["kind"], row["name"], str(project), str(data / "git" / f"{pid}.tracked"), rev,
@@ -420,6 +433,10 @@ def realize_project(data, binary, row):
         except (IndexError, ValueError):
             value = {"status": "error", "error": f"exit {rc}: {(out / f'realize.{mode}.err').read_text()[-1500:]}"}
         value["wall_seconds"] = round(time.monotonic() - start, 2)
+        # Build only what the comparison qualified.
+        matched = row["native"].get("drv_path")
+        if value.get("status") == "ok" and value.get("drv_path") != matched:
+            value.update(status="error", error=f"realized {value.get('drv_path')}, but {matched} matched")
         result[mode] = value
         if value.get("status") != "ok":
             break

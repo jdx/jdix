@@ -53,6 +53,8 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 fn curl(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
     let mut cmd = Command::new("curl");
     cmd.args([
+        // First, so no .curlrc is read.
+        "--disable",
         "-fsSL",
         "--proto",
         "=https",

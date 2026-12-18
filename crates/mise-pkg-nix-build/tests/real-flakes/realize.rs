@@ -52,6 +52,8 @@ impl Mirror {
             tries += 1;
             let status = Command::new("curl")
                 .args([
+                    // First, so no .curlrc is read.
+                    "--disable",
                     "-sSL",
                     "--proto",
                     "=https",

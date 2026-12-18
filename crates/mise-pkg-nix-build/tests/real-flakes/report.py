@@ -100,7 +100,7 @@ def realize_table(realized, rows):
     for pid in sorted(realized):
         r = realized[pid]
         online, offline = r.get("online", {}), r.get("offline", {})
-        attribute = attributes.get((pid, online.get("drv_path")), r["kind"])
+        attribute = attributes.get((pid, online.get("drv_path")), f"{r['kind']} (unmatched)")
         runs = {run.get("run"): run for run in offline.get("runs", [])}
         plan = next((run.get("plan") for run in online.get("runs", []) if run.get("plan")), None)
         planned = f"{plan['cached']} / {plan['fetches']} / {plan['builds']}" if plan else "–"

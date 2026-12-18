@@ -18,8 +18,13 @@ fi
 echo "c4d1aed088f62aa729823cffa3269e880de6ce6102fecb8909f2821eedb2f2eb  $archive" | sha256sum -c - >&2
 binary=$(bash "$here/build.sh")
 mkdir -p "$data/git" "$data/nars" "$data/fetch"
-git=(git -c core.hooksPath=/dev/null -c protocol.version=2 -c advice.detachedHead=false
-     -c credential.helper= -c init.defaultBranch=main)
+# Git runs without the operator's environment, global or system config,
+# so no credential helper, configured header or prompt can apply.
+home=$(mktemp -d)
+trap 'rm -rf -- "$home"' EXIT
+git=(env -i "PATH=$PATH" "HOME=$home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+     GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c protocol.version=2
+     -c advice.detachedHead=false -c credential.helper= -c init.defaultBranch=main)
 while IFS=$'\t' read -r id slug commit; do
     if (($#)) && [[ " $* " != *" $id "* ]]; then
         continue
@@ -29,11 +34,18 @@ while IFS=$'\t' read -r id slug commit; do
         rm -rf -- "$dir"
         "${git[@]}" init -q "$dir"
         # The recorded commit only. Never refresh HEAD.
-        GIT_TERMINAL_PROMPT=0 "${git[@]}" -C "$dir" fetch -q --depth=1 "https://github.com/$slug" "$commit"
+        "${git[@]}" -C "$dir" fetch -q --depth=1 "https://github.com/$slug" "$commit"
         "${git[@]}" -C "$dir" checkout -q FETCH_HEAD
         test "$("${git[@]}" -C "$dir" rev-parse HEAD)" = "$commit"
         "${git[@]}" -C "$dir" ls-files -s -z > "$dir.tracked"
         echo "$commit $("${git[@]}" -C "$dir" log -1 --format=%ct)" > "$dir.meta"
+    elif [[ $(cut -d' ' -f1 "$dir.meta") != "$commit" ]] ||
+        [[ $("${git[@]}" -C "$dir" rev-parse HEAD) != "$commit" ]] ||
+        ! "${git[@]}" -C "$dir" diff --quiet HEAD -- ||
+        ! cmp -s <("${git[@]}" -C "$dir" ls-files -s -z) "$dir.tracked"; then
+        # Never refresh HEAD: a stale or edited checkout needs a fresh fetch.
+        echo "$id: $dir is not the unchanged commit $commit; remove $dir.meta to fetch it again" >&2
+        exit 1
     fi
     read -r rev modified < "$dir.meta"
     "$binary" fetch "$data/nars" "$dir" "$dir.tracked" "$rev" "$modified" > "$data/fetch/$id.json"
