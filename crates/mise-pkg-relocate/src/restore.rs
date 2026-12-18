@@ -1,0 +1,264 @@
+//! Return a build output from a private store directory to `/nix/store`.
+
+use crate::{binary, invalid, unsupported};
+use memchr::memmem;
+use object::macho;
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::Path;
+
+const STORE_DIR: &[u8] = b"/nix/store";
+const CHUNK: usize = 1 << 20;
+
+/// What [restore_store] changed.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Restored {
+    pub files_changed: usize,
+    pub links_changed: usize,
+    /// Changed Mach-O images, signed again ad hoc on macOS.
+    pub macho_files_signed: usize,
+}
+
+/// Copy `source`, a file or directory a builder created inside `store`
+/// (see [crate::relocate_store]), to `target`, replacing every occurrence of
+/// `store` in file contents and symlink targets with `/nix/store`. Both have
+/// the same length, so offsets in binaries stay valid, as in Nix's own
+/// rewriting of hash parts. Changed Mach-O images are signed again ad hoc on
+/// macOS, preserving entitlements, and checked strictly. They fail elsewhere.
+///
+/// The result is what a builder that saw `/nix/store` would have written,
+/// unless it computed something from the path that the bytes no longer
+/// show, such as a checksum or compressed text. The canonical spelling of
+/// `store`, when it differs (macOS `/private/tmp/...`), cannot be restored
+/// without changing lengths and fails with [io::ErrorKind::InvalidData].
+/// `target` must not exist. Its parent must. Symlinks are never followed.
+pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<Restored> {
+    let from = store.as_os_str().as_bytes();
+    if from.len() != STORE_DIR.len() || !store.is_absolute() {
+        return Err(invalid("expected a store directory as long as /nix/store"));
+    }
+    let physical = store.canonicalize()?;
+    let forbidden = (physical != store).then(|| physical.into_os_string().into_vec());
+    let rewriter = Rewriter {
+        from,
+        forbidden: forbidden.as_deref(),
+    };
+    let mut state = State::default();
+    restore_node(source, target, &rewriter, &mut state, 0)?;
+    #[cfg(target_os = "macos")]
+    for batch in state.signed.chunks(32) {
+        binary::verify(batch)?;
+    }
+    Ok(state.restored)
+}
+
+#[derive(Default)]
+struct State {
+    restored: Restored,
+    #[cfg(target_os = "macos")]
+    signed: Vec<std::path::PathBuf>,
+}
+
+fn restore_node(
+    input: &Path,
+    output: &Path,
+    rewriter: &Rewriter<'_>,
+    state: &mut State,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > 256 {
+        return Err(unsupported("tree is too deep"));
+    }
+    let meta = input.symlink_metadata()?;
+    let context = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", input.display()));
+    if meta.is_dir() {
+        fs::create_dir(output)?;
+        fs::set_permissions(output, Permissions::from_mode(0o755))?;
+        let mut names = input
+            .read_dir()?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        for name in names {
+            restore_node(
+                &input.join(&name),
+                &output.join(&name),
+                rewriter,
+                state,
+                depth + 1,
+            )?;
+        }
+        Ok(())
+    } else if meta.is_symlink() {
+        let mut target = fs::read_link(input)?.into_os_string().into_vec();
+        let changed = rewriter.rewrite(&mut target).map_err(context)?;
+        symlink(Path::new(std::ffi::OsStr::from_bytes(&target)), output)?;
+        state.restored.links_changed += usize::from(changed);
+        Ok(())
+    } else if meta.is_file() {
+        let executable = meta.mode() & 0o111 != 0;
+        let (changed, image) = {
+            let mut reader = File::open(input)?;
+            let mut writer = File::create_new(output)?;
+            let result = rewriter.stream(&mut reader, &mut writer).map_err(context)?;
+            writer.set_permissions(Permissions::from_mode(if executable {
+                0o755
+            } else {
+                0o644
+            }))?;
+            writer.sync_all()?;
+            result
+        };
+        if changed {
+            state.restored.files_changed += 1;
+            if image {
+                binary::sign(input, output).map_err(context)?;
+                state.restored.macho_files_signed += 1;
+                #[cfg(target_os = "macos")]
+                state.signed.push(output.to_owned());
+            }
+        }
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "unexpected special file in build output: {}",
+            input.display()
+        )))
+    }
+}
+
+struct Rewriter<'a> {
+    from: &'a [u8],
+    forbidden: Option<&'a [u8]>,
+}
+
+impl Rewriter<'_> {
+    fn rewrite(&self, bytes: &mut [u8]) -> io::Result<bool> {
+        // Look for the longer canonical spelling before rewriting the
+        // logical path it contains.
+        if let Some(forbidden) = self.forbidden
+            && memmem::find(bytes, forbidden).is_some()
+        {
+            return Err(invalid(format!(
+                "build output refers to the private store as {}",
+                String::from_utf8_lossy(forbidden)
+            )));
+        }
+        let mut changed = false;
+        let mut offset = 0;
+        while let Some(found) = memmem::find(&bytes[offset..], self.from) {
+            let start = offset + found;
+            bytes[start..start + STORE_DIR.len()].copy_from_slice(STORE_DIR);
+            offset = start + STORE_DIR.len();
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Rewrite a whole file in bounded memory. Returns whether anything
+    /// changed and whether it starts like a Mach-O image.
+    fn stream(&self, reader: &mut impl Read, writer: &mut impl Write) -> io::Result<(bool, bool)> {
+        // Keep enough of each chunk to see a match across the boundary.
+        let keep = self
+            .forbidden
+            .unwrap_or(self.from)
+            .len()
+            .max(self.from.len())
+            - 1;
+        let mut buffer = Vec::with_capacity(CHUNK + keep);
+        let mut changed = false;
+        let mut image = None;
+        loop {
+            let start = buffer.len();
+            buffer.resize(start + CHUNK, 0);
+            let read = loop {
+                match reader.read(&mut buffer[start..]) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    result => break result?,
+                }
+            };
+            buffer.truncate(start + read);
+            if image.is_none() && (buffer.len() >= 4 || read == 0) {
+                image = Some(is_macho(&buffer));
+            }
+            changed |= self.rewrite(&mut buffer)?;
+            let emit = if read == 0 {
+                buffer.len()
+            } else {
+                buffer.len().saturating_sub(keep)
+            };
+            writer.write_all(&buffer[..emit])?;
+            buffer.drain(..emit);
+            if read == 0 {
+                return Ok((changed, image.unwrap_or(false)));
+            }
+        }
+    }
+}
+
+/// The magic numbers the relocator treats as Mach-O, so the same files that
+/// it signs after relocation are signed here.
+fn is_macho(bytes: &[u8]) -> bool {
+    bytes.first_chunk().is_some_and(|magic| {
+        matches!(
+            u32::from_be_bytes(*magic),
+            macho::MH_CIGAM_64 | macho::FAT_MAGIC | macho::FAT_MAGIC_64
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rewriter<'a>(from: &'a [u8], forbidden: Option<&'a [u8]>) -> Rewriter<'a> {
+        Rewriter { from, forbidden }
+    }
+
+    #[test]
+    fn rewrites_across_chunk_boundaries() {
+        let store = b"/tmp/abcde";
+        for offset in [0, CHUNK - 12, CHUNK - 5, CHUNK - 1, CHUNK, 2 * CHUNK - 3] {
+            let mut data = vec![b'x'; 2 * CHUNK + 20];
+            data[offset..offset + store.len()].copy_from_slice(store);
+            let mut out = Vec::new();
+            let (changed, image) = rewriter(store, None)
+                .stream(&mut data.as_slice(), &mut out)
+                .unwrap();
+            assert!(changed && !image, "{offset}");
+            let mut expected = data.clone();
+            expected[offset..offset + store.len()].copy_from_slice(STORE_DIR);
+            assert!(out == expected, "{offset}");
+        }
+    }
+
+    #[test]
+    fn rejects_the_canonical_spelling_across_chunk_boundaries() {
+        let store = b"/tmp/abcde";
+        let physical = b"/private/tmp/abcde";
+        for offset in [0, CHUNK - 17, CHUNK - 9, CHUNK - 1, CHUNK + 4] {
+            let mut data = vec![b'x'; 2 * CHUNK];
+            data[offset..offset + physical.len()].copy_from_slice(physical);
+            let error = rewriter(store, Some(physical))
+                .stream(&mut data.as_slice(), &mut Vec::new())
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{offset}");
+        }
+        let mut out = Vec::new();
+        let (changed, _) = rewriter(store, Some(physical))
+            .stream(&mut &b"/tmp/abcde/x private/tmp"[..], &mut out)
+            .unwrap();
+        assert!(changed);
+        assert_eq!(out, b"/nix/store/x private/tmp");
+    }
+
+    #[test]
+    fn detects_images_only_by_magic() {
+        assert!(is_macho(&[0xcf, 0xfa, 0xed, 0xfe, 0]));
+        assert!(is_macho(&[0xca, 0xfe, 0xba, 0xbe]));
+        assert!(!is_macho(b"#!/bin/sh"));
+        assert!(!is_macho(&[0xcf, 0xfa]));
+    }
+}

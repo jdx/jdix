@@ -182,25 +182,10 @@ impl BuildPlan {
     }
 }
 
-/// Seatbelt cannot mount objects at their original store paths.
-#[cfg(target_os = "macos")]
-impl crate::StorePlan {
-    pub(crate) fn isolate(
-        &self,
-        _store: &std::path::Path,
-        _build: &std::path::Path,
-        _etc: &std::path::Path,
-    ) -> Result<Command, BuildError> {
-        Err(BuildError::Unsupported(
-            "store-path builds require Linux Bubblewrap; use RelocatedBuildGraph on macOS".into(),
-        ))
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) use seatbelt::isolate_command;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use seatbelt::tests::{shell as test_shell, signed_copy};
+#[cfg(target_os = "macos")]
+pub(crate) use seatbelt::{isolate_command, isolate_store_command};
 
 #[cfg(test)]
 mod tests {

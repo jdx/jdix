@@ -8,7 +8,7 @@
 //! environment variable. The exact rendering below was matched against the
 //! official 2.36 binary with probe derivations.
 
-use super::{STORE, check_name};
+use super::{STORE, check_name, darwin_host_dep};
 use crate::BuildError;
 use crate::derivation::store::StoreOutput;
 use BuildError::{Invalid, Unsupported};
@@ -90,6 +90,21 @@ pub(super) fn validate(
             "outputChecks" => {
                 OutputChecks::parse(attrs, outputs)?;
             }
+            // Darwin stdenv lists an empty profile, which adds no rules.
+            "__sandboxProfile" | "__propagatedSandboxProfile"
+                if value
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().all(|p| p.as_str() == Some(""))) => {}
+            // As in the environment of an ordinary derivation.
+            "__impureHostDeps"
+                if fields
+                    .iter()
+                    .any(|(k, v)| *k == "system" && v.ends_with("-darwin"))
+                    && value.as_array().is_some_and(|paths| {
+                        paths
+                            .iter()
+                            .all(|p| p.as_str().is_some_and(darwin_host_dep))
+                    }) => {}
             key if (UNSUPPORTED.contains(&key) || key.starts_with("__")) && !empty(value) => {
                 return Err(Unsupported(key.to_owned()));
             }

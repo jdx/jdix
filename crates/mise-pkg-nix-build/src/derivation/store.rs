@@ -2,7 +2,7 @@
 
 use super::structured::{self, OutputChecks};
 use super::{Derivation, Document, STORE, check_name, name_byte};
-use crate::{BuildError, Input, check_sandbox, output};
+use crate::{BuildError, Input, check_sandbox};
 use BuildError::{Invalid, Unsupported};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -12,13 +12,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 mod audit;
+#[cfg(target_os = "macos")]
+mod darwin;
 mod mounts;
 
 pub(crate) use mounts::check_sandbox_paths;
 
 // v2: placeholders resolve to the output path, and structured attributes
 // reach the builder through files. v3: every output of a derivation.
+#[cfg(not(target_os = "macos"))]
 const POLICY: &str = "mise-pkg-nix-build-store-v3";
+// macOS builds in a relocated copy of the closure and restores the outputs.
+#[cfg(target_os = "macos")]
+const POLICY: &str = "mise-pkg-nix-build-store-darwin-v1";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// A verified, unrelocated Nix store object in a private directory, such as an
@@ -58,10 +64,10 @@ pub struct StoreInputs {
     pub sandbox_paths: BTreeMap<String, String>,
 }
 
-/// One isolated Linux build with its inputs at their original store paths.
+/// One isolated build that sees its inputs at their original store paths:
+/// mounted there under Linux Bubblewrap, or relocated on macOS to a private
+/// store directory exactly as long as `/nix/store` under Seatbelt.
 #[derive(Debug)]
-// Only the Bubblewrap launcher reads the build command and mounts.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub struct StorePlan {
     pub(crate) id: String,
     pub(crate) directory: PathBuf,
@@ -72,6 +78,10 @@ pub struct StorePlan {
     pub(crate) env: BTreeMap<String, String>,
     /// Structured attributes or ordinary `passAsFile` values, relative to /build.
     pub(crate) build_files: Vec<(String, String)>,
+    /// Variables whose value is `/build` or a path below it. macOS moves
+    /// the build directory and rewrites only these.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) build_paths: BTreeSet<String>,
     /// `outputChecks` of structured attributes, by output name.
     pub(crate) checks: BTreeMap<String, OutputChecks>,
     /// Mounted objects by base name, closed under references.
@@ -323,7 +333,7 @@ pub(crate) struct Context<'a> {
 }
 
 impl StorePlan {
-    /// Plan an isolated Linux build from a trusted official runtime evaluation.
+    /// Plan an isolated build from a trusted official runtime evaluation.
     /// Bind every direct edge in `inputs` and supply the verified objects of
     /// their closures. The builder sees each object read-only at its original
     /// store path, and creates each output at its original path. The
@@ -334,9 +344,9 @@ impl StorePlan {
         builds: &Path,
         inputs: &StoreInputs,
     ) -> Result<Self, BuildError> {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(
-                "isolated builds require Linux Bubblewrap".into(),
+                "isolated builds require Linux Bubblewrap or macOS Seatbelt".into(),
             ));
         }
         let json = crate::runtime::document(plan)?;
@@ -458,6 +468,7 @@ impl StorePlan {
             .collect();
         // Structured attributes reach the builder only through the two files.
         let mut build_files = Vec::new();
+        let mut build_paths = BTreeSet::new();
         let checks = drv.output_checks(&outputs)?;
         match &drv.structured_attrs {
             Some(attrs) => {
@@ -469,6 +480,7 @@ impl StorePlan {
                     ("NIX_ATTRS_SH_FILE", structured::SH_FILE, sh),
                 ] {
                     env.insert(name.into(), format!("/build/{file}"));
+                    build_paths.insert(name.to_owned());
                     build_files.push((file.into(), resolve(&text)));
                 }
             }
@@ -487,8 +499,12 @@ impl StorePlan {
                         let hash = nix32(&Sha256::digest(key.as_bytes()).into());
                         let file = format!(".attr-{}", &hash["sha256:".len()..]);
                         env.insert(format!("{key}Path"), format!("/build/{file}"));
+                        build_paths.insert(format!("{key}Path"));
                         build_files.push((file, resolve(value)));
                     } else {
+                        // A later variable with the same name as a generated
+                        // path replaces it.
+                        build_paths.remove(key);
                         env.insert(key.clone(), resolve(value));
                     }
                 }
@@ -496,6 +512,7 @@ impl StorePlan {
         }
         for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] {
             env.insert(name.into(), "/build".into());
+            build_paths.insert(name.into());
         }
         env.insert("NIX_LOG_FD".into(), "2".into());
         env.insert("TERM".into(), "xterm-256color".into());
@@ -508,6 +525,7 @@ impl StorePlan {
             args: drv.args.iter().map(|a| resolve(a)).collect(),
             env,
             build_files,
+            build_paths,
             checks,
             closure,
             sandbox_paths,
@@ -574,10 +592,21 @@ impl StorePlan {
             .collect()
     }
 
-    /// Run synchronously under Bubblewrap. Both builder output streams go to
-    /// the caller's stderr so stdout stays available for the result path.
-    /// The caller must trust the plan, keep the mounted objects immutable and hold
-    /// the build directory exclusively. Builders must wait for their children.
+    /// Run synchronously under Bubblewrap on Linux or Seatbelt on macOS. Both
+    /// builder output streams go to the caller's stderr so stdout stays
+    /// available for the result path. The caller must trust the plan, keep
+    /// the mounted objects immutable and hold the build directory exclusively.
+    /// Builders must wait for their children.
+    ///
+    /// macOS has no `/nix/store` without root. There the build sees a fresh
+    /// copy of its closure in a private store directory exactly as long as
+    /// `/nix/store`, such as `/tmp/AbC12`, with every object's hash and name
+    /// unchanged and no network. Each output is then copied to its original
+    /// path with that directory replaced by `/nix/store` in its bytes and
+    /// links, and changed Mach-O images signed again ad hoc. An output that
+    /// names the directory by its canonical path (`/private/tmp/...`) fails.
+    /// The only sandbox path supported there is `/bin/sh`, which is the
+    /// host's, as in Nix's Darwin sandbox.
     ///
     /// An existing build directory is never reused or deleted. After the build,
     /// every output must be a regular file or directory. Each one's NAR is
@@ -606,6 +635,7 @@ impl StorePlan {
         result
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn write_etc(etc: &Path) -> io::Result<()> {
         fs::write(
             etc.join("passwd"),
@@ -620,6 +650,7 @@ impl StorePlan {
         fs::write(etc.join("hosts"), "127.0.0.1 localhost\n::1 localhost\n")
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn run(&self) -> Result<Built, BuildError> {
         let store = self.directory.join("store");
         let build = self.directory.join("build");
@@ -673,7 +704,7 @@ impl StorePlan {
         for output in &outputs {
             let path = self.directory.join(output);
             fs::rename(store.join(output), &path).map_err(|_| BuildError::Output(path.clone()))?;
-            output::canonicalize(&path, 0)?;
+            crate::output::canonicalize(&path, 0)?;
         }
         fs::remove_dir(&store)?;
         self.audit()

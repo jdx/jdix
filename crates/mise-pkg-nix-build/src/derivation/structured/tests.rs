@@ -207,6 +207,29 @@ fn validation_rejects_attributes_with_unsupported_effects() {
     assert!(validate(&Map::new(), &BTreeMap::new(), FIELDS, &outs()).is_err());
 }
 
+#[test]
+fn darwin_derivations_may_declare_stdenv_host_files() {
+    let mut fields = FIELDS;
+    fields[2] = ("system", "aarch64-darwin");
+    let check = |attrs: Value| validate(&map(attrs), &env(), fields, &outs());
+    let paths = ["/bin/sh", "/usr/lib/libSystem.B.dylib", "/dev/urandom"];
+    check(json!({"__impureHostDeps": paths})).unwrap();
+    check(json!({"__propagatedSandboxProfile": [""], "__sandboxProfile": []})).unwrap();
+    for attrs in [
+        json!({"__impureHostDeps": ["/bin/sh", "/usr/bin/xcrun"]}),
+        json!({"__impureHostDeps": "/bin/sh"}),
+        json!({"__impureHostDeps": [1]}),
+        json!({"__propagatedImpureHostDeps": ["/bin/sh"]}),
+        json!({"__propagatedSandboxProfile": ["", "(allow default)"]}),
+        json!({"__sandboxProfile": [null]}),
+    ] {
+        assert!(
+            matches!(check(attrs.clone()), Err(Unsupported(_))),
+            "{attrs}"
+        );
+    }
+}
+
 const DEV: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-out-dev";
 
 #[test]

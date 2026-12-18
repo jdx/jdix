@@ -203,17 +203,7 @@ impl Derivation {
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
                     if self.system.ends_with("-darwin")
-                        && value.split_whitespace().all(|p| {
-                            matches!(
-                                p,
-                                "/bin/sh"
-                                    | "/usr/lib/libSystem.B.dylib"
-                                    | "/usr/lib/system/libunc.dylib"
-                                    | "/dev/zero"
-                                    | "/dev/random"
-                                    | "/dev/urandom"
-                            )
-                        }) => {}
+                        && value.split_whitespace().all(darwin_host_dep) => {}
                 "requiredSystemFeatures"
                 | "exportReferencesGraph"
                 | "allowedReferences"
@@ -581,4 +571,18 @@ impl BuildPlan {
             inputs,
         })
     }
+}
+
+/// A system file that ordinary Darwin stdenv declares in `__impureHostDeps`
+/// even for a pure build.
+fn darwin_host_dep(path: &str) -> bool {
+    matches!(
+        path,
+        "/bin/sh"
+            | "/usr/lib/libSystem.B.dylib"
+            | "/usr/lib/system/libunc.dylib"
+            | "/dev/zero"
+            | "/dev/random"
+            | "/dev/urandom"
+    )
 }

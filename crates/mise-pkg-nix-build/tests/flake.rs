@@ -1,9 +1,21 @@
 //! Opt-in tests: build the parity fixture's packages from its `flake.nix`
 //! with dependencies from a local mirror of cache.nixos.org, and once more
 //! with the `default` package's source tarball fetched from the GNU mirrors.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+//! On Apple Silicon, `flake/darwin.rs` builds packages of its own flake.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+// The Linux fixture's paths are unused on macOS.
+#![cfg_attr(target_os = "macos", allow(dead_code))]
 
-use mise_pkg_nix_build::{BuildCache, ClosurePlan, ClosureReport, FetchedSources, Origin};
+#[cfg(target_os = "macos")]
+#[path = "flake/darwin.rs"]
+mod darwin;
+
+use mise_pkg_nix_build::{
+    BuildCache, ClosurePlan, ClosureReport, FetchedSources, FlakeClosure, Origin,
+};
 use mise_pkg_store::Client;
 use mise_pkg_store::source::{nar_from_files, nar_hash};
 use sha2::{Digest, Sha256};
@@ -17,6 +29,10 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../mise-pkg-nix-runtime/tests/differential/parity/fixture"
 );
+#[cfg(target_os = "linux")]
+const SYSTEM: &str = "x86_64-linux";
+#[cfg(target_os = "macos")]
+const SYSTEM: &str = "aarch64-darwin";
 const NIXPKGS: &str =
     "https://github.com/NixOS/nixpkgs/archive/dd3cfcafd3168dacca0c76edcb40f60247041ade.tar.gz";
 /// The stdenv package's source is in the cache, so nothing is downloaded.
@@ -124,19 +140,43 @@ fn plan(
     fetch_source: bool,
 ) -> (Scratch, PathBuf, ClosurePlan) {
     let flake = fs::read(Path::new(FIXTURE).join("flake.nix")).unwrap();
-    plan_flake(&flake, package, drv, out, None, fetch_source)
+    let hidden = fetch_source.then_some(SOURCE);
+    plan_flake(&flake, package, drv, out, None, hidden)
 }
 
 /// Like [plan], for a flake with the fixture's lock, and relocating
-/// `output` instead of the package's default.
+/// `output` instead of the package's default. The mirror hides the narinfo
+/// of `hidden`, a source to fetch instead.
 fn plan_flake(
     flake: &[u8],
     package: &str,
     drv: &str,
     out: &str,
     output: Option<&str>,
-    fetch_source: bool,
+    hidden: Option<&str>,
 ) -> (Scratch, PathBuf, ClosurePlan) {
+    let closure = evaluate(flake, package, drv, out);
+    let scratch = Scratch(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
+    let dir = scratch.0.path().canonicalize().unwrap();
+    for name in ["store", "builds", "p"] {
+        private(&dir.join(name));
+    }
+    let plan = plan_in(&closure, &dir, "builds", output, hidden);
+    (scratch, dir, plan)
+}
+
+fn private(path: &Path) {
+    fs::create_dir(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Evaluate a package of a flake with the fixture's lock and check its paths.
+fn evaluate(flake: &[u8], package: &str, drv: &str, out: &str) -> FlakeClosure {
     let fixture = Path::new(FIXTURE);
     let lock = fs::read_to_string(fixture.join("flake.lock")).unwrap();
     let tarball = setting("MISE_PKG_TEST_NIXPKGS_TARBALL");
@@ -151,40 +191,38 @@ fn plan_flake(
     ])
     .unwrap();
     let closure = sources
-        .closure(&root, &nar_hash(&root), "x86_64-linux", package)
+        .closure(&root, &nar_hash(&root), SYSTEM, package)
         .unwrap();
     assert_eq!(closure.drv_path, drv);
     assert_eq!(closure.outputs()["out"], out);
+    closure
+}
 
-    let scratch = Scratch(
-        tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap(),
-    );
-    let dir = scratch.0.path().canonicalize().unwrap();
-    for name in ["store", "builds", "p"] {
-        let path = dir.join(name);
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+/// Plan with the store in `<dir>/store` and the builds in `<dir>/<builds>`.
+fn plan_in(
+    closure: &FlakeClosure,
+    dir: &Path,
+    builds: &str,
+    output: Option<&str>,
+    hidden: Option<&str>,
+) -> ClosurePlan {
     let cache = setting("MISE_PKG_TEST_CACHE");
-    let hidden = format!("{}.narinfo", &SOURCE["/nix/store/".len()..][..32]);
+    let hidden = hidden.map(|path| format!("{}.narinfo", &path["/nix/store/".len()..][..32]));
     let plan = ClosurePlan::new(
-        &closure,
+        closure,
         output,
         &Client::default(),
         &dir.join("store"),
-        &dir.join("builds"),
-        |key| match fetch_source && key == hidden {
+        &dir.join(builds),
+        |key| match hidden.as_deref() == Some(key) {
             true => Err(io::ErrorKind::NotFound.into()),
             false => mirror(&cache, key),
         },
     )
     .unwrap();
     // Decided before anything runs: only the package is built locally.
-    assert_eq!(plan.builds(), [drv]);
-    (scratch, dir, plan)
+    assert_eq!(plan.builds(), [closure.drv_path.as_str()]);
+    plan
 }
 
 /// Build the planned package alone, downloading any planned fetches into
@@ -237,6 +275,7 @@ fn build(dir: &Path, plan: &ClosurePlan, drv: &str, out: &str) -> (ClosureReport
     (report, downloads)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Bubblewrap, the pinned nixpkgs tarball and a cache.nixos.org mirror (see README)"]
 fn builds_the_parity_package_with_cached_dependencies() {
@@ -272,6 +311,7 @@ fn check_parity_share(report: &ClosureReport) {
     assert!(readme.contains("GNU Hello"), "{readme}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Bubblewrap, the pinned nixpkgs tarball, a cache.nixos.org mirror and hello's source (see README)"]
 fn builds_the_parity_package_with_a_fetched_source() {
@@ -302,6 +342,7 @@ fn builds_the_parity_package_with_a_fetched_source() {
 
 /// `writeShellScriptBin` uses structured attributes, so its builder reads
 /// `.attrs.sh` through stdenv's setup.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Bubblewrap, the pinned nixpkgs tarball and a cache.nixos.org mirror (see README)"]
 fn builds_and_runs_the_parity_script() {
@@ -350,6 +391,7 @@ const MULTI_DRV: &str = "/nix/store/f1w5xb414z363739ak92w7qssywvzq2c-multi-parit
 const MULTI_OUT: &str = "/nix/store/67c8ypy9mh9qhhp4bkq7b4n770h5q6j6-multi-parity-1";
 const MULTI_DEV: &str = "/nix/store/s5vjmwx7akfa9mvgbxiplb5jm6mjr67q-multi-parity-1-dev";
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Bubblewrap, the pinned nixpkgs tarball and a cache.nixos.org mirror (see README)"]
 fn builds_and_relocates_both_outputs_of_a_stdenv_package() {
@@ -359,7 +401,7 @@ fn builds_and_relocates_both_outputs_of_a_stdenv_package() {
         MULTI_DRV,
         MULTI_OUT,
         None,
-        false,
+        None,
     );
     assert_eq!(plan.output(), "out");
     let prefix = dir.join("p");
@@ -393,7 +435,7 @@ fn builds_and_relocates_both_outputs_of_a_stdenv_package() {
     // Relocate `dev` from a separate plan into its own prefix.
     let flake = MULTI_FLAKE.as_bytes();
     let (_scratch, dir, plan) =
-        plan_flake(flake, "default", MULTI_DRV, MULTI_OUT, Some("dev"), false);
+        plan_flake(flake, "default", MULTI_DRV, MULTI_OUT, Some("dev"), None);
     let prefix = dir.join("p");
     let report = plan
         .execute_trusted(&mut BuildCache::default(), no_downloads, &prefix, &prefix)

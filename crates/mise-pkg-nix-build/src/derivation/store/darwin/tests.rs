@@ -1,0 +1,340 @@
+//! Real Seatbelt builds of synthetic derivations. The tool is a signed copy
+//! of the host's `dash`, and the probe a small C program built by the host
+//! compiler that prints a path inside the tool.
+
+use crate::derivation::host_system;
+use crate::derivation::store::nix32;
+use crate::{BuildCache, BuildError, BuildGraph, Input, LocalObject, StoreInputs};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+
+const TOOL: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+const TOOL_DRV: &str = "ffffffffffffffffffffffffffffffff-tool.drv";
+const PROBE: &str = "/nix/store/cccccccccccccccccccccccccccccccc-probe";
+const PROBE_DRV: &str = "dddddddddddddddddddddddddddddddd-probe.drv";
+const MULTI: &str = "11111111111111111111111111111111-multi.drv";
+const OUT: &str = "/nix/store/77777777777777777777777777777777-multi";
+const DEV: &str = "/nix/store/88888888888888888888888888888888-multi-dev";
+const ATTRS: &str = "22222222222222222222222222222222-attrs.drv";
+const ATTRS_OUT: &str = "/nix/store/99999999999999999999999999999999-attrs";
+
+/// `/tmp/88888`, the private store directory of [MULTI], named after its
+/// first output, `dev`.
+const MULTI_STORE: &str = "/tmp/88888";
+
+/// Builds of one derivation wait for each other, but a test that places
+/// its own directory there must not race the others.
+fn serial() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn object(store_path: &str, path: PathBuf, references: &[&str]) -> LocalObject {
+    LocalObject {
+        store_path: store_path.into(),
+        nar_hash: nix32(&Sha256::digest(store_path).into()),
+        path,
+        references: references.iter().map(|r| (*r).to_owned()).collect(),
+    }
+}
+
+/// The tool and the probe as verified objects, and an empty build directory.
+/// With two arguments, the probe copies a file, which `dash` cannot.
+fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
+    let tool = dir.join("objects/tool");
+    fs::create_dir_all(tool.join("bin")).unwrap();
+    fs::write(tool.join("bin/sh"), crate::sandbox::test_shell()).unwrap();
+    fs::set_permissions(tool.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(tool.join("data"), "tool\n").unwrap();
+
+    let probe = dir.join("objects/probe");
+    fs::create_dir_all(probe.join("bin")).unwrap();
+    let source = dir.join("probe.c");
+    fs::write(
+        &source,
+        format!(
+            "#include <stdio.h>\n\
+             #include <sys/stat.h>\n\
+             int main(int argc, char **argv) {{\n\
+               struct stat out, err;\n\
+               if (argc == 2)\n\
+                 return fstat(1, &out) || fstat(2, &err) || !S_ISFIFO(out.st_mode) || !S_ISFIFO(err.st_mode);\n\
+               if (argc == 3) {{\n\
+                 FILE *in = fopen(argv[1], \"rb\"), *out = fopen(argv[2], \"wb\");\n\
+                 int c;\n\
+                 if (!in || !out) return 2;\n\
+                 while ((c = getc(in)) != EOF) putc(c, out);\n\
+                 return fclose(out) ? 3 : 0;\n\
+               }}\n\
+               puts(\"{TOOL}/data\");\n\
+               return 0;\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    let compiled = Command::new("/usr/bin/cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(probe.join("bin/probe"))
+        .status()
+        .unwrap();
+    assert!(compiled.success());
+
+    let builds = dir.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let edge = |drv: &str| Input::Output {
+        drv: drv.into(),
+        output: "out".into(),
+    };
+    let inputs = StoreInputs {
+        objects: vec![object(TOOL, tool, &[]), object(PROBE, probe, &[TOOL])],
+        bindings: BTreeMap::from([
+            (edge(TOOL_DRV), TOOL.into()),
+            (edge(PROBE_DRV), PROBE.into()),
+        ]),
+        sandbox_paths: BTreeMap::from([("/bin/sh".into(), format!("{TOOL}/bin/sh"))]),
+    };
+    (builds, inputs)
+}
+
+/// `multi` writes a text `out` and copies the probe image to `dev`.
+/// `attrs` uses structured attributes and both of its outputs.
+const MULTI_SCRIPT: &str = r#"
+test "${#NIX_STORE}" = 10
+test "$NIX_BUILD_TOP" = "$NIX_STORE/.build"
+test "$TMPDIR" = "$NIX_BUILD_TOP" && test "$PWD" = "$NIX_BUILD_TOP"
+test "$HOME" = /homeless-shelter
+test "$out" = "$NIX_STORE/77777777777777777777777777777777-multi"
+test "$tool" = "$NIX_STORE/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool"
+read -r line < "$tool/data"
+test "$line" = tool
+read -r line < "$NIX_BUILD_TOP/.attr-$ATTR"
+test "$line" = "$out"
+! (printf x > "$tool/data") 2>/dev/null
+! (printf x > "$tool/new") 2>/dev/null
+! (printf x > "$NIX_STORE/escape") 2>/dev/null
+! (read -r line < /etc/hosts) 2>/dev/null
+/bin/sh -c 'exit 0'
+printf scratch > scratch
+test "$("$probe/bin/probe")" = "$tool/data"
+# The builder writes its output to a pipe.
+"$probe/bin/probe" pipes
+"$probe/bin/probe" "$probe/bin/probe" "$dev"
+printf '%s\n' "$dev" "$tool/data" "$NIX_BUILD_TOP/x" "$EXTRA" "${NIX_STORE#/tmp/}" > "$out"
+"#;
+
+const ATTRS_SCRIPT: &str = r#"
+test -z "${out+x}"
+# The file ends without a newline.
+read -r json < "$NIX_ATTRS_JSON_FILE" || test -n "$json"
+case "$json" in
+  *"\"multi\":\"$NIX_STORE/77777777777777777777777777777777-multi\""*) ;;
+  *) exit 3 ;;
+esac
+printf '%s\n' "$json" > "$NIX_STORE/99999999999999999999999999999999-attrs"
+"#;
+
+fn document(extra: &str) -> Value {
+    let system = host_system();
+    let sh = format!("{TOOL}/bin/sh");
+    let dep = |outputs: &[&str]| json!({ "outputs": outputs, "dynamicOutputs": {} });
+    // `passAsFile` exercises a generated path below the build directory.
+    let attr = nix32(&Sha256::digest(b"selfPath").into());
+    json!({
+        "version": 4,
+        "derivations": {
+            MULTI: {
+                "version": 4,
+                "name": "multi",
+                "system": system,
+                "builder": sh,
+                "args": ["-eu", "-c", MULTI_SCRIPT],
+                "env": {
+                    "builder": sh,
+                    "name": "multi",
+                    "system": system,
+                    "outputs": "out dev",
+                    "out": OUT,
+                    "dev": DEV,
+                    "tool": TOOL,
+                    "probe": PROBE,
+                    "EXTRA": extra,
+                    "passAsFile": "selfPath",
+                    "selfPath": format!("{OUT}\n"),
+                    "ATTR": &attr["sha256:".len()..],
+                },
+                "inputs": {
+                    "srcs": [],
+                    "drvs": { TOOL_DRV: dep(&["out"]), PROBE_DRV: dep(&["out"]) },
+                },
+                "outputs": {
+                    "out": { "path": &OUT[11..] },
+                    "dev": { "path": &DEV[11..] },
+                },
+            },
+            ATTRS: {
+                "version": 4,
+                "name": "attrs",
+                "system": system,
+                "builder": sh,
+                "args": ["-eu", "-c", ATTRS_SCRIPT],
+                "env": { "out": ATTRS_OUT },
+                "structuredAttrs": {
+                    "builder": sh,
+                    "name": "attrs",
+                    "system": system,
+                    "outputs": ["out"],
+                    "multi": OUT,
+                },
+                "inputs": {
+                    "srcs": [],
+                    "drvs": { TOOL_DRV: dep(&["out"]), MULTI: dep(&["out", "dev"]) },
+                },
+                "outputs": { "out": { "path": &ATTRS_OUT[11..] } },
+            },
+        },
+    })
+}
+
+fn signed(path: &Path) -> bool {
+    Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn builds_in_a_relocated_store_and_restores_original_paths() {
+    let _serial = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let json = serde_json::to_vec(&document("plain")).unwrap();
+    let graph = BuildGraph::from_json(&json, ATTRS, &builds, &inputs).unwrap();
+    let nodes = graph
+        .execute_each_trusted(&mut BuildCache::default(), None)
+        .unwrap();
+    let [(_, multi, _), (_, attrs, _)] = &nodes[..] else {
+        panic!("expected two nodes")
+    };
+
+    let out = &multi["out"].object;
+    assert_eq!(out.store_path, OUT);
+    assert_eq!(out.references, [DEV, TOOL].map(String::from).into());
+    let text = fs::read_to_string(&out.path).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(
+        lines[..4],
+        [DEV, &format!("{TOOL}/data"), "/nix/store/.build/x", "plain"]
+    );
+    // The private store directory is gone.
+    assert_eq!(format!("/tmp/{}", lines[4]), MULTI_STORE);
+    assert!(!Path::new(MULTI_STORE).exists());
+
+    // The probe image now embeds the original path and is signed again.
+    // codesign names the image after its file, so it refers to itself.
+    let dev = &multi["dev"].object;
+    assert_eq!(dev.references, [DEV, TOOL].map(String::from).into());
+    let image = fs::read(&dev.path).unwrap();
+    assert!(memchr::memmem::find(&image, format!("{TOOL}/data").as_bytes()).is_some());
+    assert!(signed(&dev.path));
+    let runnable = tmp.path().join("probe");
+    fs::write(&runnable, &image).unwrap();
+    fs::set_permissions(&runnable, fs::Permissions::from_mode(0o755)).unwrap();
+    let printed = Command::new(&runnable).output().unwrap();
+    assert_eq!(printed.stdout, format!("{TOOL}/data\n").into_bytes());
+
+    let attrs = &attrs["out"].object;
+    let text = fs::read_to_string(&attrs.path).unwrap();
+    assert!(text.contains(&format!("\"multi\":\"{OUT}\"")), "{text}");
+    assert!(attrs.references.contains(OUT));
+}
+
+#[test]
+fn outputs_naming_the_canonical_store_directory_fail() {
+    let _serial = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    // The builder can spell the private directory through /private.
+    let mut doc = document("");
+    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+    doc["derivations"][MULTI]["args"][2] =
+        json!(MULTI_SCRIPT.replace("\"$EXTRA\"", "\"/private$NIX_STORE\""));
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+    let error = graph
+        .execute_trusted(&mut BuildCache::default())
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Invalid(message) if message.contains("/private/tmp/")),
+        "{error}"
+    );
+    // Nothing is left of the failed build.
+    assert_eq!(builds.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn failed_builders_report_their_status() {
+    let _serial = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let mut doc = document("");
+    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+    doc["derivations"][MULTI]["args"][2] = json!("exit 7");
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+    assert!(matches!(
+        graph.execute_trusted(&mut BuildCache::default()),
+        Err(BuildError::Failed(status)) if status.code() == Some(7)
+    ));
+
+    // Seatbelt cannot serve other sandbox paths.
+    inputs
+        .sandbox_paths
+        .insert("/usr/bin/tool".into(), format!("{TOOL}/bin/sh"));
+    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+    assert!(matches!(
+        graph.execute_trusted(&mut BuildCache::default()),
+        Err(BuildError::Unsupported(message)) if message.contains("/usr/bin/tool")
+    ));
+}
+
+#[test]
+fn stale_store_directories_are_emptied_and_foreign_ones_rejected() {
+    let _serial = serial();
+    let mut doc = document("");
+    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+    let json = serde_json::to_vec(&doc).unwrap();
+    let store = Path::new(MULTI_STORE);
+
+    // A stopped build left a read-only directory behind.
+    fs::DirBuilder::new().mode(0o700).create(store).unwrap();
+    fs::create_dir(store.join("left")).unwrap();
+    fs::write(store.join("left/file"), "x").unwrap();
+    fs::set_permissions(store.join("left"), fs::Permissions::from_mode(0o500)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+    graph.execute_trusted(&mut BuildCache::default()).unwrap();
+    assert!(!store.exists());
+
+    // Others could enter this one.
+    fs::DirBuilder::new().mode(0o700).create(store).unwrap();
+    fs::set_permissions(store, fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+    let result = graph.execute_trusted(&mut BuildCache::default());
+    fs::remove_dir(store).unwrap();
+    assert!(
+        matches!(&result, Err(BuildError::Invalid(message)) if message.contains(MULTI_STORE)),
+        "{result:?}"
+    );
+}

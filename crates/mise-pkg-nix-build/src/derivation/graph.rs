@@ -64,7 +64,8 @@ impl Recipe {
     }
 }
 
-/// A dependency-ordered Linux build. Only the selected root's uncached
+/// A dependency-ordered build on Linux or macOS, each node run as a
+/// [StorePlan]. Only the selected root's uncached
 /// derivations belong in the document. Every node sees the closures of the
 /// input outputs it uses read-only at their original store paths, as in
 /// Nix's sandbox: a node that uses only `dev` of another one mounts that
@@ -129,10 +130,9 @@ impl BuildGraph {
         inputs: &StoreInputs,
         preferred: &BTreeSet<String>,
     ) -> Result<Self, BuildError> {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(
-                "store-path graph builds require Linux Bubblewrap; use RelocatedBuildGraph on macOS"
-                    .into(),
+                "store-path graph builds require Linux Bubblewrap or macOS Seatbelt".into(),
             ));
         }
         let doc: Document = serde_json::from_slice(json)?;
@@ -476,7 +476,8 @@ impl BuildGraph {
         self.nodes.iter().map(|node| node.name.as_str())
     }
 
-    /// Run trusted builders sequentially under Bubblewrap. Keep the build
+    /// Run trusted builders sequentially, as [StorePlan::execute_trusted]
+    /// does. Keep the build
     /// directory and all input objects immutable and exclusively held
     /// throughout. Revalidate cached outputs before any consumer sees them. A
     /// failed node stops execution and successful dependencies remain available
