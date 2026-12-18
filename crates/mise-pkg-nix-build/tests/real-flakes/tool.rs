@@ -156,6 +156,10 @@ fn curl(request: &Request<'_>) -> io::Result<Response> {
         "600",
         "--netrc-file",
         "/dev/null",
+        // One URL is one request: no `{a,b}` or `[1-9]` expansion.
+        "--globoff",
+        // Decode any Content-Encoding while streaming, as the contract asks.
+        "--compressed",
     ]);
     for (name, value) in request.headers {
         cmd.arg("-H").arg(format!("{name}: {value}"));

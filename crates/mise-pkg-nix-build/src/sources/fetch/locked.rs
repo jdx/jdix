@@ -40,7 +40,7 @@ impl Default for LockedFetchPolicy {
         Self {
             github_revisions: true,
             fetches: MAX_FETCHES,
-            nar_bytes: 4 << 30,
+            nar_bytes: usize::try_from(4u64 << 30).unwrap_or(usize::MAX),
             entries: 2_000_000,
         }
     }
