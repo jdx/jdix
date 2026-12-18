@@ -261,12 +261,8 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
     let path = &objects[0].store_path;
     let local = paths.by_source[path].display().to_string();
-    // Short ASCII strings, as CPython writes ASCII text, and UTF-8 strings.
+    // Short ASCII strings, as CPython writes most text.
     let short = |text: &str| [&[b'z', text.len() as u8], text.as_bytes()].concat();
-    let utf8 = |text: &str| {
-        let len = u32::try_from(text.len()).unwrap().to_le_bytes();
-        [b"u".as_slice(), &len, text.as_bytes()].concat()
-    };
     // Magic, flags, the source hash, then a 3.11+ code object as `marshal`
     // writes it: five ints, then code, consts, names, localsplusnames,
     // localspluskinds, filename, name and qualname, firstlineno, linetable
@@ -342,18 +338,41 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     ] {
         assert!(binary::rewrite(&mut data, &paths, &mut Report::default()).is_err());
     }
-    // CPython reads ASCII strings one byte per character, so a non-ASCII
-    // prefix is refused there and kept in UTF-8 strings.
+    // CPython reads the ASCII string types one byte per character, so a
+    // non-ASCII prefix is refused there and kept in UTF-8 strings. An ASCII
+    // prefix relocates in every string type.
     let unicode = Paths::new(Path::new("/home/é/.p"), &objects).unwrap();
-    let mut data = pyc(3531, 3, 0xe3);
-    let error = binary::rewrite(&mut data, &unicode, &mut Report::default()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
-    let mut data = build(3531, 3, 0xe3, &utf8, false, b'{');
-    let mut report = Report::default();
-    binary::rewrite(&mut data, &unicode, &mut report).unwrap();
-    assert_eq!(report.python_bytecode_changed, 1);
-    let local = unicode.by_source[path].display().to_string();
-    assert_eq!(String::from_utf8_lossy(&data).matches(&*local).count(), 4);
+    for (tag, ascii) in [
+        (b'a', true),
+        (b'A', true),
+        (b'z', true),
+        (b'Z', true),
+        (b'u', false),
+        (b't', false),
+    ] {
+        let string = |text: &str| {
+            let len = text.len();
+            let len = if matches!(tag, b'z' | b'Z') {
+                vec![u8::try_from(len).unwrap()]
+            } else {
+                u32::try_from(len).unwrap().to_le_bytes().to_vec()
+            };
+            [&[tag][..], &len, text.as_bytes()].concat()
+        };
+        let original = build(3531, 3, 0xe3, &string, false, b'{');
+        let mut data = original.clone();
+        binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&data).matches(&*local).count(), 4);
+        let mut data = original;
+        let result = binary::rewrite(&mut data, &unicode, &mut Report::default());
+        if ascii {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Unsupported);
+        } else {
+            result.unwrap();
+            let local = unicode.by_source[path].display().to_string();
+            assert_eq!(String::from_utf8_lossy(&data).matches(&*local).count(), 4);
+        }
+    }
     // CPython's limit of 2000 levels: the dict's entries sit in the code
     // object, the consts tuple and the dict, so 1996 more tuples reach it
     // exactly. The walk keeps its own stack, so they relocate on a 64 KiB
