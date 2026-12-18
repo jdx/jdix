@@ -262,6 +262,14 @@ fn broader_approval_does_not_switch_shared_output_on_replay() {
     let mut sibling = with_second_source();
     let mut package = sibling.derivations.remove(ROOT_DRV).unwrap();
     package.json["env"]["src"] = json!(format!("{path}/go.mod"));
+    // An unrelated structured fetchurl can carry fields that look like
+    // the first sibling. Its metadata must not influence Go eligibility.
+    let plain = "/nix/store/gggggggggggggggggggggggggggggggg-src.txt.drv";
+    let mut non_go = sibling.derivations.remove(SRC_DRV).unwrap();
+    non_go.json["env"]["goPackagePath"] = json!(other);
+    non_go.json["env"]["version"] = json!(VERSION);
+    closure.derivations.insert(plain.into(), non_go);
+    package.json["inputs"]["drvs"][base(plain)] = json!({"outputs":["out"], "dynamicOutputs":{}});
     closure.derivations.insert(ROOT_DRV.into(), package);
     let mut first = closure.derivations.remove(SRC_DRV).unwrap();
     closure.derivations.insert(
@@ -288,12 +296,23 @@ fn broader_approval_does_not_switch_shared_output_on_replay() {
         })
         .unwrap()
     };
-    assert_eq!(record(&broader).plan().fetches(), [SRC_DRV]);
+    assert_eq!(record(&broader).plan().fetches(), [SRC_DRV, plain]);
     let recorded = record(&original);
-    assert_eq!(recorded.plan().fetches(), [SRC2_DRV]);
+    assert_eq!(recorded.plan().fetches(), [SRC2_DRV, plain]);
     let upstream = Upstream::new(URL, &archive("go.mod", SRC_TEXT));
+    let text = Upstream::new(SRC_URL, SRC_TEXT);
     let (first, receipt) = recorded
-        .execute_trusted_with_downloads(|url| upstream.get(url), &dirs.prefix, &dirs.prefix)
+        .execute_trusted_with_downloads(
+            |url| {
+                if url == SRC_URL {
+                    text.get(url)
+                } else {
+                    upstream.get(url)
+                }
+            },
+            &dirs.prefix,
+            &dirs.prefix,
+        )
         .unwrap();
     let next = Dirs::new();
     let second = receipt

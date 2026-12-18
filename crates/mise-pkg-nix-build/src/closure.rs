@@ -410,7 +410,8 @@ impl ClosurePlan {
                 // BuildGraph parses every fixed derivation, so one it cannot
                 // parse fails now. Only an unsupported fetcher can be left to
                 // a sibling with the same output path.
-                let mirrors = fetch_input(base(drv), &json, declared, public_go_proxy)
+                let proxy = public_go_proxy.filter(|policy| policy.permits_derivation(drv));
+                let mirrors = fetch_input(base(drv), &json, declared, proxy)
                     .map_err(|e| match e {
                         Unsupported(reason) => {
                             Unsupported(format!("{drv} is not in the binary cache: {reason}"))

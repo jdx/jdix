@@ -319,13 +319,7 @@ impl LocalBuildReceipt {
         // A newly approved sibling may sort before the recorded fetcher for
         // the same fixed output. Only narrow the current policy here. The
         // planner still checks the entire recipe and the graph checks its drv.
-        let selected = proxy.restricted_to(self.0.fetched.iter().filter_map(|output| {
-            let env = closure.derivations.get(&output.drv)?.json.get("env")?;
-            Some((
-                env.get("goPackagePath")?.as_str()?,
-                env.get("version")?.as_str()?,
-            ))
-        }));
+        let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
         self.replay_with_policy(
             root,
             closure,
