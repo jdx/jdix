@@ -106,10 +106,9 @@ def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.D
     """Run inner inside sandbox and return (exit code, wall seconds, peak RSS in MiB).
     `sandbox` is a Bubblewrap command line ending before `--`."""
     with tempfile.TemporaryDirectory() as report:
-        cmd = ["timeout", "-k", "5", str(timeout), *prlimit(), *sandbox, *mounts,
-               "--bind", report, "/report", "--",
+        cmd = [*prlimit(), *sandbox, *mounts, "--bind", report, "/report", "--",
                "/usr/bin/time", "-f", "%e %M", "-o", "/report/time", *inner]
-        rc = subprocess.run(cmd, stdout=stdout, stderr=stderr, stdin=stdin).returncode
+        rc = run_limited(cmd, timeout, 5, stdout=stdout, stderr=stderr, stdin=stdin)
         try:
             fields = Path(report, "time").read_text().split()
             return rc, float(fields[-2]), round(int(fields[-1]) / 1024)
@@ -162,10 +161,11 @@ STOPPING = threading.Event()
 
 def run_limited(cmd, limit, grace, **kwargs):
     """Run `cmd` in a new process group and return its exit status, or 124 as
-    timeout(1) does after `limit` seconds. Then the whole group gets SIGTERM,
-    and SIGKILL once it has had `grace` seconds to exit, so the programs it
-    started stop too. A descendant that leaves the group gets neither; pass
-    files, not pipes, for output, which such a process could hold open."""
+    timeout(1) does after `limit` seconds. When it exits or times out, the
+    rest of its group gets SIGTERM, and SIGKILL once it has had `grace`
+    seconds to exit, so the programs it started stop too. A descendant that
+    leaves the group gets neither; pass files, not pipes, for output, which
+    such a process could hold open."""
     with RUNNING_LOCK:
         if STOPPING.is_set():
             raise KeyboardInterrupt
@@ -173,11 +173,12 @@ def run_limited(cmd, limit, grace, **kwargs):
         RUNNING.add(proc)
     try:
         try:
-            return proc.wait(limit)
+            status = proc.wait(limit)
         except subprocess.TimeoutExpired:
-            pass
+            status = 124
+        # Also after a normal exit: a program it forked may still run.
         stop_groups([proc], grace)
-        return 124
+        return status
     finally:
         with RUNNING_LOCK:
             RUNNING.discard(proc)
@@ -618,6 +619,9 @@ def realize_project(data, results, binary, row, system, develop=False):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return dict(result, busy=True, online={"status": "error", "error": "another invocation is realizing it"})
+        # Publication happens after the lock is released, so a later owner
+        # may publish first. Its newer result must win.
+        result["started"] = time.time()
         return realize_locked(data, binary, row, project, rev, last_modified, out, result, system, develop)
 
 
@@ -734,15 +738,14 @@ def smoke(offline, row):
             output.seek(0)
             text = output.read().decode(errors="replace").strip()
         return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[:300]}
-    else:
-        cmd = ["timeout", "-k", "5", "30", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent",
-               "--new-session", "--clearenv", "--ro-bind", str(prefix), str(prefix), "--proc", "/proc",
-               "--dev", "/dev", "--tmpfs", "/tmp", "--setenv", "HOME", "/tmp", "--setenv", "PATH",
-               str(package / "bin"), "--", program, "--version"]
-        proc = subprocess.run(cmd, capture_output=True)
-    text = (proc.stdout + proc.stderr).decode(errors="replace").strip()
-    return {"status": "ok" if proc.returncode == 0 else "error", "exit": proc.returncode,
-            "program": program, "output": text[:300]}
+    cmd = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+           "--ro-bind", str(prefix), str(prefix), "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+           "--setenv", "HOME", "/tmp", "--setenv", "PATH", str(package / "bin"), "--", program, "--version"]
+    with tempfile.TemporaryFile() as output:
+        rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, stdin=subprocess.DEVNULL)
+        output.seek(0)
+        text = output.read().decode(errors="replace").strip()
+    return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[:300]}
 
 
 def publish(path, result):
@@ -751,6 +754,10 @@ def publish(path, result):
     with open(path.with_name(path.name + ".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         published = json.loads(path.read_text()) if path.exists() else {}
+        # A later invocation that owned the project after this one has
+        # already published its newer result.
+        if published.get(result["id"], {}).get("started", 0) > result.get("started", 0):
+            return
         published[result["id"]] = result
         staged = path.with_name(f".{path.name}.{os.getpid()}")
         staged.write_text(json.dumps(published, indent=1))

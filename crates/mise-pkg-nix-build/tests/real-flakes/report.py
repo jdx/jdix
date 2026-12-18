@@ -35,16 +35,17 @@ def short(error, limit=110):
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-SYSTEM = re.compile(r"\.(x86_64|aarch64)-(linux|darwin)")
+# The system right after the category: packages.<system>.<name>.
+SYSTEM = re.compile(r"^([^.]+)\.(?:x86_64|aarch64)-(?:linux|darwin)(?=\.|$)")
 
 
 def selection(row):
     attribute = row.get("nix_attribute")
     if attribute and attribute != "unknown":
-        return SYSTEM.sub("", attribute)
+        return SYSTEM.sub(r"\1", attribute)
     native = row["native"].get("attribute")
     if native:
-        return SYSTEM.sub("", native)
+        return SYSTEM.sub(r"\1", native)
     return {"package": "packages.default", "app": "apps.default", "shell": "devShells.default"}[row["kind"]]
 
 

@@ -4,7 +4,7 @@
 //! not in the cache are not built: staging fails instead.
 use super::realize::{Mirror, private_dir};
 use super::{git_snapshot, installable, offline, DirCache};
-use mise_pkg_nix_build::{BuildError, DevShellPlan};
+use mise_pkg_nix_build::{BuildError, DevShellPlan, LockedFetchPolicy, LockedFetches};
 use mise_pkg_store::Client;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -46,7 +46,15 @@ pub fn develop(args: &[String]) -> Value {
         Ok(inputs) => inputs,
         Err(err) => return super::error_json("inputs", &err),
     };
-    let closure = match root.resolve_installable(&inputs, system, installable("shell", name)) {
+    // Sources the evaluation locks itself come from the cache `eval` filled,
+    // as for realization.
+    let fetches = LockedFetches::new(&nars, LockedFetchPolicy::default(), offline);
+    let closure = match root.resolve_installable_with_fetches(
+        &inputs,
+        system,
+        installable("shell", name),
+        &fetches,
+    ) {
         Ok(resolved) => resolved.closure,
         Err(err) => return super::error_json("eval", &err),
     };
