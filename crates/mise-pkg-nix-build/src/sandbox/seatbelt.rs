@@ -6,8 +6,10 @@
 //! (read and execute), the private build directory (read, write and execute)
 //! and a few virtual devices. Unlike Linux, macOS has no supported static
 //! executables, so dyld and its shared cache stay readable. Nothing else
-//! from the host is, including `/bin/sh` and the libraries that Darwin
-//! derivations list in `__impureHostDeps`.
+//! from the host is, including the libraries that Darwin derivations list
+//! in `__impureHostDeps`. The one exception is the host `/bin/sh` (and the
+//! Bash or Dash it starts), which store-path builds allow only when the
+//! derivation maps `/bin/sh` among its sandbox paths, as Darwin stdenv does.
 
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan};
