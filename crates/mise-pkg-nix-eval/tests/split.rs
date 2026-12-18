@@ -236,3 +236,31 @@ fn anchored_split_rejects_unsupported_forms_and_limits_alternatives() {
     let expr = format!(r#"builtins.length (builtins.split "(a|b)" "{input}")"#);
     assert_eq!(evaluate(&expr), Err(Error::Limit));
 }
+
+#[test]
+fn greedy_capture_sequences_split_at_the_last_possible_boundary() {
+    for expr in [
+        r#"builtins.split "(.*)(T.*)" "2026T01T02" == ["" ["2026T01" "T02"] ""]"#,
+        r#"builtins.split "(.*)(T.*)" "no delimiter" == ["no delimiter"]"#,
+        r#"builtins.split "(.*)(T.*)" "" == [""]"#,
+        r#"builtins.split "(.*)(T.*)" "T" == ["" ["" "T"] ""]"#,
+        r#"builtins.split "(.*)([.]+)(.*)" "λ.ζ.tar" == ["" ["λ.ζ" "." "tar"] ""]"#,
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    for pattern in [
+        "(.*)(.*)",
+        "(.*)(T?.*)",
+        "(.*)(T|a.*)",
+        "(.*)(T(.*))",
+        "(.*)(a)(.*)*",
+    ] {
+        let expr = format!(r#"builtins.split "{pattern}" (throw "unused")"#);
+        assert!(
+            matches!(evaluate(&expr), Err(Error::Unsupported(_))),
+            "{pattern}"
+        );
+    }
+    let expr = format!(r#"builtins.split "(.*)(T.*)" "{}""#, "T".repeat(110_000));
+    assert_eq!(evaluate(&expr), Err(Error::Limit));
+}

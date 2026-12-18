@@ -1378,10 +1378,14 @@ dependencies = [
 name = "mise-pkg-nix-eval"
 version = "0.0.2"
 dependencies = [
+ "hex",
+ "md-5",
  "mise-pkg-store",
  "proptest",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2 0.10.9",
  "toml",
  "toml_parser",
 ]

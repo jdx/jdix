@@ -297,4 +297,29 @@ impl<'a> Eval<'a> {
         }
         Ok(())
     }
+
+    pub(super) fn hash_string(
+        &mut self,
+        algorithm: Id,
+        value: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        use md5::Digest as _;
+        use sha2::Digest as _;
+        let Head::String(algorithm) = self.force(algorithm, depth)? else {
+            return Err(Error::Type("context-free algorithm for hashString"));
+        };
+        let digest: fn(&[u8]) -> String = match algorithm.as_ref() {
+            "sha256" => |bytes| hex::encode(sha2::Sha256::digest(bytes)),
+            "sha512" => |bytes| hex::encode(sha2::Sha512::digest(bytes)),
+            "sha1" => |bytes| hex::encode(sha1::Sha1::digest(bytes)),
+            "md5" => |bytes| hex::encode(md5::Md5::digest(bytes)),
+            _ => return Err(Error::Unsupported("hashString algorithm")),
+        };
+        let Head::String(text) = self.force(value, depth)?.without_context() else {
+            return Err(Error::Type("string argument to hashString"));
+        };
+        self.charge(128 + text.len())?;
+        Ok(Head::String(digest(text.as_bytes()).into()))
+    }
 }

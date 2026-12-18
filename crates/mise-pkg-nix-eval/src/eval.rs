@@ -323,6 +323,10 @@ impl<'a> Eval<'a> {
         let numeric = |op| Thunk::Done(Head::Primitive(Primitive::Numeric(op, None)));
         let mut globals = BTreeMap::from([
             (
+                "__hashString",
+                Thunk::Done(Head::Primitive(Primitive::HashString(None))),
+            ),
+            (
                 "__elem",
                 Thunk::Done(Head::Primitive(Primitive::Elem(None))),
             ),

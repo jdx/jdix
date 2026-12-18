@@ -25,6 +25,40 @@ enum Term {
     End,
 }
 
+impl Expression {
+    // With greedy wildcards at both ends, a leftmost longest split
+    // consumes the whole string whenever it matches. A mandatory atom
+    // prevents a second, empty match at the end.
+    fn spanning_split(&self) -> bool {
+        let [terms] = self.0.as_slice() else {
+            return false;
+        };
+        let mut required = false;
+        for (i, term) in terms.iter().enumerate() {
+            let Term::Capture(_, inner, None) = term else {
+                return false;
+            };
+            let [atoms] = inner.0.as_slice() else {
+                return false;
+            };
+            let wildcard =
+                |atom: Option<&Term>| matches!(atom, Some(Term::Byte(Class::ANY, Some(b'*'))));
+            if (i == 0 && !wildcard(atoms.first()))
+                || (i + 1 == terms.len() && !wildcard(atoms.last()))
+            {
+                return false;
+            }
+            for atom in atoms {
+                let Term::Byte(_, repeat) = atom else {
+                    return false;
+                };
+                required |= matches!(repeat, None | Some(b'+'));
+            }
+        }
+        required
+    }
+}
+
 impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
     fn count(&mut self) -> Result<usize> {
         let mut n = 0;
@@ -131,7 +165,7 @@ struct Pattern {
 }
 
 impl Pattern {
-    fn parse(pattern: &str, charge: impl FnMut(usize) -> Result<()>) -> Result<Self> {
+    fn parse(pattern: &str, split: bool, charge: impl FnMut(usize) -> Result<()>) -> Result<Self> {
         if !pattern.is_ascii() || pattern.contains('\0') {
             return Err(INVALID);
         }
@@ -142,7 +176,7 @@ impl Pattern {
             charge,
         };
         let mut expr = parser.expression(0)?;
-        if parser.bytes.next().is_some() {
+        if parser.bytes.next().is_some() || (split && !expr.spanning_split()) {
             return Err(INVALID);
         }
         // A capture enclosing the entire expression always participates
@@ -324,14 +358,32 @@ impl<'a> Eval<'a> {
         let Head::String(pattern) = self.force(pattern, depth)? else {
             return Err(Error::Type("string pattern for match"));
         };
+        self.match_fields(&pattern, arg, depth, false)
+    }
+
+    pub(super) fn match_fields(
+        &mut self,
+        pattern: &str,
+        arg: Id,
+        depth: usize,
+        split: bool,
+    ) -> Result<Head<'a>> {
         if pattern.len() > MAX_PATTERN {
             return Err(Error::Limit);
         }
         self.charge(64 * pattern.len())?;
-        let pattern = Pattern::parse(&pattern, |amount| self.charge(amount))?;
+        let pattern =
+            Pattern::parse(pattern, split, |amount| self.charge(amount)).map_err(|e| match e {
+                Error::Unsupported(_) if split => Error::Unsupported("split regular expression"),
+                other => other,
+            })?;
         // Nix allows context on the subject only. Captures are plain strings.
         let Head::String(text) = self.force(arg, depth)?.without_context() else {
-            return Err(Error::Type("string argument to match"));
+            return Err(Error::Type(if split {
+                "string argument to split"
+            } else {
+                "string argument to match"
+            }));
         };
         let width = text.len() + 1;
         let cells = width.checked_mul(pattern.steps.len()).ok_or(Error::Limit)?;

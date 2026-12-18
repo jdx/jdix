@@ -71,6 +71,9 @@
 //! a bounded repetition. Matching charges the shared work budget for the
 //! entire table before allocating it.
 //!
+//! `builtins.hashString` and `__hashString` accept context-free algorithm
+//! names `md5`, `sha1`, `sha256` and `sha512` and a string. They return
+//! lowercase hexadecimal without retaining the input string context.
 //! `builtins.substring` and `__substring` use byte offsets. Negative lengths
 //! take the remaining bytes. Slices that break UTF-8 are unsupported.
 //! `builtins.split` accepts nonempty literal delimiters with escaped ERE
@@ -80,6 +83,11 @@
 //! Either delimiter can be enclosed in a capture. For two distinct ASCII
 //! literals `A` and `B`, `A+(BA+)*` captures the final repeated group or
 //! null. This includes the path delimiter `/+(\./+)*`.
+//!
+//! Splits such as `(.*)(T.*)` match the entire subject or leave it intact.
+//! These require consecutive unquantified captures of ASCII atoms with
+//! a leading and trailing `.*` and at least one mandatory byte. Nesting,
+//! anchors and alternatives are unsupported in this form.
 //!
 //! `builtins.parseDrvName` splits a context-free string into `name` and `version`
 //! at the first hyphen followed by a byte other than an ASCII letter.

@@ -261,7 +261,22 @@ impl<'a> Eval<'a> {
             return Err(Error::Type("string pattern for split"));
         };
         self.charge(pattern.len())?;
-        let (delimiter, capture) = delimiter(&pattern)?;
+        let (delimiter, capture) = match delimiter(&pattern) {
+            Err(Error::Unsupported(_))
+                if pattern.starts_with("(.*") && pattern.ends_with(".*)") =>
+            {
+                let groups = self.match_fields(&pattern, arg, depth, true)?;
+                if matches!(groups, Head::Null) {
+                    self.charge(128)?;
+                    return Ok(self.list(vec![arg]));
+                }
+                self.charge(384)?;
+                let empty = self.push(Thunk::Done(Head::String("".into())));
+                let group = self.push(Thunk::Done(groups));
+                return Ok(self.list(vec![empty, group, empty]));
+            }
+            other => other?,
+        };
         let input = self.force(arg, depth)?;
         let (Head::String(super::Plain { text, .. }) | Head::ContextString(text, _)) = &input
         else {
