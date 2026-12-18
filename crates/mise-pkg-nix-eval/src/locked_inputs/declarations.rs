@@ -31,8 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
 /// Only GitHub URLs accept a named component in place of FULL_REV.
 /// Both forges accept a literal structured `ref` matching `original.ref`.
-/// In either spelling, names must begin with a lowercase ASCII
-/// letter and contain only ASCII letters, digits, dots, underscores or hyphens.
+/// Names can be dotted numbers such as `24.05`, or start with a lowercase
+/// ASCII letter followed by ASCII letters, digits, dots, underscores or hyphens.
 /// Pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
 /// 255 bytes are unsupported. This only compares declarations. The caller
 /// must authenticate the lock, including the full revision and archive hash.
@@ -447,11 +447,14 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     Ok(url)
 }
 
-// Keep a narrow subset of Git names. A lowercase initial excludes symbolic
-// names like HEAD. Reject even abbreviated hexadecimal revision spellings.
+// Dotted numbers are literal refs, never compared as versions. Keep
+// symbolic names like HEAD and even abbreviated hexadecimal IDs out.
 pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
-        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && (name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            || name
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
         && component(name)
         && !name.contains("..")
         && !name.ends_with('.')
