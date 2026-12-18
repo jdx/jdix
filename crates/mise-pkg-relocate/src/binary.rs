@@ -68,7 +68,7 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// could itself write a tar magic number. A ZIP carries each entry's CRC-32.
 /// It starts with a local header or, after a prefix such as a
 /// self-extracting stub, ends with an end record whose central directory
-/// is in place. A tar's first header checks its own sum, `ustar` or not.
+/// is in place, or, in ZIP64, whose ZIP64 locator precedes it. A tar's first header checks its own sum, `ustar` or not.
 pub(crate) fn checksummed_archive(
     len: u64,
     mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
@@ -90,6 +90,11 @@ pub(crate) fn checksummed_archive(
         let Some(record) = tail.get(at..at + 22) else {
             continue;
         };
+        // The ZIP64 end record and its locator sit between the central
+        // directory and this record, which may hold no real size.
+        if at >= 20 && tail[at - 20..].starts_with(b"PK\x06\x07") {
+            return Ok(Some("ZIP"));
+        }
         let size = u32::from_le_bytes(record[12..16].try_into().unwrap());
         let Some(start) = (len - window + at as u64).checked_sub(size.into()) else {
             continue;
