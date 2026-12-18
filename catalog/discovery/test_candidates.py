@@ -147,9 +147,11 @@ class Replay(unittest.TestCase):
             platforms=["x86_64-linux", "aarch64-darwin"], badPlatforms=["x86_64-linux"],
         ))
         # Both names are legitimate attributes in the enclosing package map.
-        collision = encode({"version": "2", "packages": {"outputName": {}, "meta": {"name": "meta"}}})
-        with patch("catalog.discovery.release.subprocess.check_output", return_value=collision):
-            self.assertEqual(candidates.packages(b"")["meta"], {"name": "meta"})
+        package = {"name": "meta", "outputName": "out", "meta": {"available": True}}
+        for sibling in ({}, "out"):
+            collision = encode({"version": "2", "packages": {"outputName": sibling, "meta": package}})
+            with patch("catalog.discovery.release.subprocess.check_output", return_value=collision):
+                self.assertEqual(candidates.packages(b"")["meta"], package)
         duplicate = data.replace(b'"description": "unused"', b'"description": "unused", "description": "duplicate"')
         with patch("catalog.discovery.release.subprocess.check_output", return_value=duplicate):
             with self.assertRaisesRegex(ValueError, "duplicate metadata key"):

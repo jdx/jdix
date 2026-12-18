@@ -105,9 +105,12 @@ def release_inputs(root):
 
 def compact_package_metadata(pairs):
     value = unique(pairs)
-    if isinstance(value.get("outputName"), str) and isinstance(value.get("meta"), dict):
+    # The outer package map can itself have attributes named outputName and meta.
+    # Even a malformed outputName sibling must leave a package named meta intact.
+    metadata = value.get("meta")
+    if isinstance(value.get("outputName"), str) and isinstance(metadata, dict) and "meta" not in metadata:
         # Keep only the fields used by package_hint before the decoder retains the package map.
-        meta = {key: item for key, item in value["meta"].items() if key in HINT_METADATA}
+        meta = {key: item for key, item in metadata.items() if key in HINT_METADATA}
         for field in ("platforms", "badPlatforms"):
             systems = meta.get(field)
             if isinstance(systems, list):
