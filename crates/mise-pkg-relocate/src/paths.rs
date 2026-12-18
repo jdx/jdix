@@ -70,6 +70,50 @@ fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
 }
 
+/// Validate the prefix and the closure's identities. Maps each store path
+/// to its NAR hash.
+fn sources<'a>(
+    prefix: &Path,
+    closure: &'a [StoreObject],
+) -> io::Result<BTreeMap<&'a String, &'a String>> {
+    let root = prefix.as_os_str().as_bytes();
+    if !prefix.is_absolute()
+        || prefix.starts_with("/nix")
+        || root.ends_with(b"/")
+        || closure.is_empty()
+    {
+        return Err(invalid(
+            "expected a private absolute prefix and nonempty closure",
+        ));
+    }
+    if !crate::has_safe_prefix_chars(prefix) {
+        return Err(unsupported("prefix contains unsafe characters"));
+    }
+    let mut sources = BTreeMap::new();
+    for object in closure {
+        let path = &object.store_path;
+        let Some((hash, name)) = path.strip_prefix(STORE).and_then(|s| s.split_once('-')) else {
+            return Err(invalid("invalid store path"));
+        };
+        if hash.len() != 32
+            || !hash.bytes().all(|b| NIX32.contains(&b))
+            || name.is_empty()
+            || name.len() > 211
+            || !name.bytes().all(name_byte)
+        {
+            return Err(invalid(format!("invalid store path {path}")));
+        }
+        let nar = object.nar_hash.strip_prefix("sha256:").unwrap_or_default();
+        if nar.len() != 52 || nar.as_bytes()[0] > b'1' || !nar.bytes().all(|b| NIX32.contains(&b)) {
+            return Err(invalid(format!("invalid NAR hash for {path}")));
+        }
+        if sources.insert(path, &object.nar_hash).is_some() {
+            return Err(invalid(format!("duplicate store path {path}")));
+        }
+    }
+    Ok(sources)
+}
+
 pub(crate) struct Paths {
     pub by_source: BTreeMap<String, PathBuf>,
 }
@@ -77,46 +121,7 @@ pub(crate) struct Paths {
 impl Paths {
     pub fn new(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
         let root = prefix.as_os_str().as_bytes();
-        if !prefix.is_absolute()
-            || prefix.starts_with("/nix")
-            || root.ends_with(b"/")
-            || closure.is_empty()
-        {
-            return Err(invalid(
-                "expected a private absolute prefix and nonempty closure",
-            ));
-        }
-        if !crate::has_safe_prefix_chars(prefix) {
-            return Err(unsupported("prefix contains unsafe characters"));
-        }
-        let mut sources = BTreeMap::new();
-        for object in closure {
-            let path = &object.store_path;
-            let Some((hash, name)) = path.strip_prefix(STORE).and_then(|s| s.split_once('-'))
-            else {
-                return Err(invalid("invalid store path"));
-            };
-            if hash.len() != 32
-                || !hash.bytes().all(|b| NIX32.contains(&b))
-                || name.is_empty()
-                || name.len() > 211
-                || !name.bytes().all(name_byte)
-            {
-                return Err(invalid(format!("invalid store path {path}")));
-            }
-            let nar = object.nar_hash.strip_prefix("sha256:").unwrap_or_default();
-            if nar.len() != 52
-                || nar.as_bytes()[0] > b'1'
-                || !nar.bytes().all(|b| NIX32.contains(&b))
-            {
-                return Err(invalid(format!("invalid NAR hash for {path}")));
-            }
-
-            if sources.insert(path, &object.nar_hash).is_some() {
-                return Err(invalid(format!("duplicate store path {path}")));
-            }
-        }
-
+        let sources = sources(prefix, closure)?;
         // Each width has an independent namespace inside this empty prefix.
         // BTreeMap visits full store paths in canonical order regardless of
         // the caller's traversal order. Adding an object can change ranks.
@@ -144,6 +149,19 @@ impl Paths {
             paths.insert(path.clone(), prefix.join(alias));
         }
         Ok(Self { by_source: paths })
+    }
+
+    /// Keep every object's own base name under a store directory exactly as
+    /// long as `/nix/store`, so hash parts and names stay byte-identical.
+    pub fn store(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
+        if prefix.as_os_str().len() != STORE.len() - 1 {
+            return Err(invalid("expected a store directory as long as /nix/store"));
+        }
+        let by_source = sources(prefix, closure)?
+            .into_keys()
+            .map(|path| (path.clone(), prefix.join(&path[STORE.len()..])))
+            .collect();
+        Ok(Self { by_source })
     }
 
     /// Replace complete references at exactly the same byte offsets, including

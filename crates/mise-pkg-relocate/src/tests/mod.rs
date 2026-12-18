@@ -3,6 +3,7 @@ mod compact;
 #[cfg(target_os = "linux")]
 mod existing;
 mod fuzz;
+mod store;
 mod support;
 mod sync;
 mod terminfo;

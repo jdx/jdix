@@ -4,10 +4,18 @@ Build trusted native derivations locally. Store-path builds handle input-address
 
 There are two build modes:
 
-- **Store paths** (`StorePlan::from_runtime` and `BuildGraph`). Bubblewrap mounts verified, unrelocated objects read-only at their original `/nix/store/<hash>-<name>` paths, like Nix's sandbox. Builders keep the real store paths in shebangs, rpaths and wrappers. The output is relocated afterwards, like a cached object.
+- **Store paths** (`StorePlan::from_runtime` and `BuildGraph`). On Linux, Bubblewrap mounts verified, unrelocated objects read-only at their original `/nix/store/<hash>-<name>` paths, like Nix's sandbox. On macOS, Seatbelt runs the build in a relocated copy of the closure that keeps every `<hash>-<name>` (see [below](#store-path-builds-on-macos)). Builders keep the real store paths in shebangs, rpaths and wrappers. The output is relocated afterwards, like a cached object.
 - **Pre-relocated inputs** (`BuildPlan` and `RelocatedBuildGraph`). Inputs are relocated before the build and mounted at their private paths. The builder must be self-contained, and the output may not contain any `/nix/store/` reference. The native locked-flake builds and `BuildPlan::from_runtime` use this mode. It runs under Bubblewrap on Linux and Seatbelt on macOS.
 
-Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. `BuildGraph` realizes [fixed-output derivations](#fixed-output-derivations) natively, without running their builders. Otherwise both modes reject dynamic inputs, fixed-output or content-addressed builds, the reference constraints of ordinary derivations such as `allowedReferences`, and custom sandbox policies. Store-path builds support several outputs and structured attributes (`__structuredAttrs`), including their `outputChecks`. Pre-relocated builds reject both. Store-path builds are Linux only: on macOS, `StorePlan::from_runtime` and `BuildGraph::from_json` return `BuildError::Unsupported`, so use `RelocatedBuildGraph` there. There is no seccomp filter yet.
+Only run code you trust. The caller remains responsible for time and resource limits, supervision, verification and publication. Neither local digest authenticates an upstream artifact. `BuildGraph` realizes [fixed-output derivations](#fixed-output-derivations) natively, without running their builders. Otherwise both modes reject dynamic inputs, fixed-output or content-addressed builds, the reference constraints of ordinary derivations such as `allowedReferences`, and custom sandbox policies. Store-path builds support several outputs and structured attributes (`__structuredAttrs`), including their `outputChecks`. Pre-relocated builds reject both. There is no seccomp filter yet.
+
+## Store-path builds on macOS
+
+Without root there is no `/nix/store` on macOS, Seatbelt cannot mount anything, and nixpkgs' Darwin stdenv hard-codes store paths. Each build therefore gets a private store directory exactly as long as `/nix/store`: `/tmp/` and the first five characters of its first output's hash, such as `/tmp/y01my`, mode 0700. Every build of a derivation uses the same path, so tools that hash the paths they see, such as the linker computing a Mach-O image's UUID, still produce the same bytes on every machine. A new directory gets an extended attribute marking it as the executor's and is locked before it is renamed into place without replacing anything. Another build of the same derivation waits for the lock. A build removes its directory before unlocking it, so a directory still there once the lock is free was left by a build that did not finish, and its processes may still be able to write to it. That fails the build untouched, with a message to stop those processes and remove the directory, and so does anything else at the path, such as a directory another program made or one owned by another user. The build's closure is copied there with `mise_pkg_relocate::relocate_store`, keeping every object's `<hash>-<name>`, so only those ten bytes differ in any file, link, argument or variable. Hash parts, names and byte offsets are what Nix would show, so `stripHash`, unpacking by file extension and fixed-width Mach-O load commands work, and changed Mach-O images are signed again ad hoc. `NIX_STORE` names the private directory, and the build directory (`NIX_BUILD_TOP`, `TMPDIR`) is `<store>/.build-<digest>`, after a digest of the first output's name. No reference scan takes it for a store object.
+
+Seatbelt denies the network, IPC and every host file except what a dynamically linked program needs to start (dyld and its shared cache) and the host `/bin/sh`, which Darwin's stdenv lists in `__impureHostDeps`. The builder can read and execute its closure, write only the build directory and its own output paths, and see the metadata of their ancestors. Its output goes through a pipe to stderr, as under Nix: LLVM tools fail when they cannot inspect their output stream, as with a log file outside the sandbox. When the builder exits, its process group is killed and its outputs move out of the profile's reach, so nothing left running can change them. A builder process that leaves its group with `setsid` survives, as no other process of the user can be told apart from it without a separate build user. Through descriptors it opened during the build, it could still change those outputs' files while they are restored, and it could write to the same outputs of a later build of the same derivation, or, should another derivation's store directory have the same five-character name, to that build's copy of one of its outputs. It can only change bytes its own build produced, but the later build would then consume bytes that differ from the verified object. A builder still running when its executor is killed keeps its directory, as macOS has no signal for a parent's death, and the next build at that path fails until it is stopped and the directory removed. A later build of another derivation whose store directory has the same name uses other output and build directory names, which the old profile does not cover. The NAR hash and audit always describe the restored copy, which it cannot reach. This is why plans must be trusted and builders must wait for their children. Afterwards `mise_pkg_relocate::restore_store` copies each output to its original path in the build directory, replacing the private directory with `/nix/store` in every file and link, as Nix rewrites hash parts, and signs changed Mach-O images again. It opens every entry through its parent directory without following links. The audit then runs as on Linux, and the private directory is removed. The derivations and their `.drv` paths stay exactly Nix's, and outputs carry the canonical store paths, so dependents, NAR hashes, receipts and relocation treat them like Linux builds. Anything a build records about its build directory is restored as `/nix/store/.build-<digest>/...`, the same in every build of the derivation.
+
+Limits: an output that names the private directory by its canonical path (`/private/tmp/...`, from `realpath` or `pwd -P`) fails, as such a reference cannot be restored without changing lengths. A build that hashes or compresses a store path it can see records the private directory. Such outputs are reproducible but differ from Nix's own build, as do linked Mach-O images, whose UUIDs the linker derives from their contents. Inputs are byte-identical to the cache's objects except for the store directory, so a build that checks an input's digest fails. `sandbox_paths` other than `/bin/sh` are unsupported. Local sources for `ClosurePlan::with_sources` and recorded receipts (`RecordedPlan`) remain Linux only.
 
 ## Stream an explicit development command on Linux
 
@@ -134,7 +142,7 @@ cargo test --locked -p mise-pkg-nix-build --test fixed realizes_the_pinned_hello
 
 Keep `TMPDIR` short. Relocation uses fixed-width paths, so the prefix must be shorter than the store paths it replaces.
 
-## Substitute or build a flake package on Linux
+## Substitute or build a flake package on Linux or macOS
 
 `ClosurePlan` connects an evaluated closure to the binary cache, the [fixed-output fetcher](#fixed-output-derivations) and the store-path builder. For each derivation output the package needs, it installs the output from the cache when the cache has it, downloads an uncached fixed output, and builds the derivation otherwise, like Nix's substitution. It then relocates the package output and its runtime closure into a private prefix.
 
@@ -142,7 +150,8 @@ Keep `TMPDIR` short. Relocation uses fixed-width paths, so the prefix must be sh
 use mise_pkg_nix_build::{BuildCache, ClosurePlan};
 use mise_pkg_store::Client;
 
-let closure = fetched.closure(&root_nar, root_nar_hash, "x86_64-linux", "default")?;
+// The host's system, such as "x86_64-linux" or "aarch64-darwin".
+let closure = fetched.closure(&root_nar, root_nar_hash, "aarch64-darwin", "default")?;
 // `None` relocates the package's `outputName`, usually `out`.
 let plan = ClosurePlan::new(&closure, None, &Client::default(), &store, &builds, |key| {
     cache_get(key) // NotFound only for a definite miss, such as HTTP 404
@@ -196,6 +205,13 @@ The local tests in `tests/flake.rs` build two packages of the parity fixture in 
 MISE_PKG_TEST_NIXPKGS_TARBALL=$HOME/parity/nixpkgs.tar.gz MISE_PKG_TEST_CACHE=$HOME/parity/cache \
   MISE_PKG_TEST_CACHE_FILL=https://cache.nixos.org \
   cargo test --locked --release -p mise-pkg-nix-build --test flake -- --ignored --nocapture
+```
+
+On Apple Silicon the same command runs the tests in `tests/flake/darwin.rs` instead, for a flake with the same lock and three `aarch64-darwin` packages: a C program built with `stdenv.mkDerivation` with `out` and `dev`, a structured-attributes script, and a package like the parity fixture's `default`, whose source tarball the test hides from the mirror, so it is fetched from the GNU mirrors and checked against cache.nixos.org's NAR hash before the build. Each package is built twice from the same store into fresh private store directories, and the test checks that both builds produce the same NAR hashes. It then runs the relocated program or script. Set `TMPDIR=/tmp`, as macOS's per-user temporary directory is too long for the relocated prefix to fit the store paths.
+
+```sh
+TMPDIR=/tmp MISE_PKG_TEST_NIXPKGS_TARBALL=$HOME/parity/nixpkgs.tar.gz MISE_PKG_TEST_CACHE=$HOME/parity/cache \
+  cargo test --locked --release -p mise-pkg-nix-build --test flake -- --ignored --nocapture --test-threads 1
 ```
 
 ## Build with pre-relocated inputs on Linux or macOS

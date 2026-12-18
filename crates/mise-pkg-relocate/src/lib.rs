@@ -6,6 +6,7 @@
 
 mod binary;
 mod paths;
+mod restore;
 mod terminfo;
 #[cfg(test)]
 mod tests;
@@ -13,6 +14,8 @@ mod tree;
 
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+
+pub use restore::{Restored, restore_store};
 
 /// Check only the character set of a prospective relocation prefix.
 /// Paths are embedded verbatim in shebangs, shell fragments and runpaths.
@@ -253,6 +256,68 @@ pub fn relocate_scratch(
     let report = copy_trees(objects, prefix, prefix, state)?;
     report.verify_at(prefix)?;
     Ok(report.objects)
+}
+
+/// Copy verified objects into `store`, a store directory exactly as long as
+/// `/nix/store` (such as `/tmp/` and five more bytes), keeping each object's
+/// own `<hash>-<name>`. Only the store directory changes in files and links,
+/// so names, hash parts and byte offsets stay exactly as Nix wrote them.
+/// Read the requirements of [relocate_trees] for the trees.
+///
+/// `store` may pass through root-owned links such as macOS `/tmp`. Its
+/// canonical directory must already exist, be empty, private (0700),
+/// user-owned and exclusively held. Files go there; `store` is embedded.
+/// Like [relocate_scratch], this is for one sandboxed build or command:
+/// discard the directory afterwards and never publish or reuse it. The
+/// final trees are checked against the returned report before returning.
+pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::Result<Report> {
+    let physical = store_directory(store)?;
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    let paths = paths::Paths::store(store, &closure)?;
+    tree::check_private(&physical)?;
+    let mut sources = Vec::with_capacity(objects.len());
+    for (source, tree) in objects {
+        let tree = tree.canonicalize()?;
+        check_overlap(&tree, &physical, &physical)?;
+        sources.push((source, tree));
+    }
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut state = tree::CopyState::default();
+    #[cfg(target_os = "macos")]
+    {
+        state.scratch = true;
+    }
+    let report = copy_all(&sources, &paths, &physical, state)?;
+    for object in &report.objects {
+        let path = physical.join(object.path.file_name().unwrap());
+        if tree::digest(&path, 0)? != object.tree_sha256 {
+            return Err(invalid(format!(
+                "relocation mismatch for {}",
+                object.source.store_path
+            )));
+        }
+    }
+    Ok(report)
+}
+
+/// The canonical directory behind a store directory as long as `/nix/store`.
+/// Only root-owned links may lead there, such as `/tmp` on macOS.
+fn store_directory(store: &Path) -> io::Result<PathBuf> {
+    if !store.is_absolute() || store.as_os_str().len() != "/nix/store".len() {
+        return Err(invalid("expected a store directory as long as /nix/store"));
+    }
+    let mut checked = PathBuf::from("/");
+    for part in store.components().skip(1) {
+        checked.push(part);
+        let meta = checked.symlink_metadata()?;
+        if meta.file_type().is_symlink() && std::os::unix::fs::MetadataExt::uid(&meta) != 0 {
+            return Err(invalid(format!(
+                "store directory passes through a link not owned by root: {}",
+                checked.display()
+            )));
+        }
+    }
+    store.canonicalize()
 }
 
 fn copy_trees(

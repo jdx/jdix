@@ -358,10 +358,15 @@ fn checked_image(path: &Path, before: &[Slice<'_>]) -> io::Result<Vec<u8>> {
 pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
     use crate::tree::{INPUT_LIMIT, read_file};
 
+    sign_from(&read_file(input, INPUT_LIMIT)?, path)
+}
+
+/// Like [sign], comparing against the original image's bytes.
+#[cfg(target_os = "macos")]
+pub fn sign_from(original: &[u8], path: &Path) -> io::Result<Vec<u8>> {
     // Compare against the original file: the rewrite invalidates its signature
     // and could itself have changed a path embedded in the entitlements.
-    let original = read_file(input, INPUT_LIMIT)?;
-    let before = check_macho(&original)?;
+    let before = check_macho(original)?;
     let mut sign = SIGN.to_vec();
     if before
         .iter()
@@ -378,4 +383,9 @@ pub fn sign(_: &Path, _: &Path) -> io::Result<Vec<u8>> {
     Err(unsupported(
         "changed Mach-O files require macOS ad hoc signing",
     ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sign_from(_: &[u8], _: &Path) -> io::Result<Vec<u8>> {
+    sign(Path::new(""), Path::new(""))
 }

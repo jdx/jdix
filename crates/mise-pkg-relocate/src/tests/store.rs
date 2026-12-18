@@ -1,0 +1,261 @@
+use super::{fs, support, symlink};
+use crate::{Restored, StoreObject, relocate_store, restore_store};
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+const TOOL: &str = "/nix/store/0000000000000000000000000000000a-tool";
+const LIB: &str = "/nix/store/0000000000000000000000000000000b-lib-1.0";
+const OUT: &str = "/nix/store/0000000000000000000000000000000c-out";
+
+fn object(store_path: &str) -> StoreObject {
+    StoreObject {
+        store_path: store_path.into(),
+        nar_hash: format!("sha256:{}", "0".repeat(52)),
+    }
+}
+
+/// A fresh directory exactly as long as `/nix/store`, like the builder uses.
+fn store_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(5)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+fn sources(root: &Path) -> Vec<(StoreObject, PathBuf)> {
+    let tool = root.join("tool");
+    fs::create_dir_all(tool.join("bin")).unwrap();
+    fs::write(
+        tool.join("bin/run"),
+        format!("#!{TOOL}/bin/sh\nexec {LIB}/bin/lib \"$@\" # /nix/store\n"),
+    )
+    .unwrap();
+    fs::set_permissions(tool.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        tool.join("bin/elf"),
+        support::elf(&format!("{LIB}/ld.so"), &format!("{LIB}/lib")),
+    )
+    .unwrap();
+    symlink(format!("{LIB}/lib"), tool.join("lib")).unwrap();
+    let lib = root.join("lib");
+    fs::create_dir_all(lib.join("lib")).unwrap();
+    fs::write(lib.join("lib/data"), "plain\n").unwrap();
+    vec![(object(TOOL), tool), (object(LIB), lib)]
+}
+
+#[test]
+fn store_relocation_keeps_names_and_restores_outputs() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let store = store_dir();
+    let dir = store.path();
+    let report = relocate_store(&trees, dir).unwrap();
+    let name = |path: &str| path.strip_prefix("/nix/store/").unwrap().to_owned();
+    for (object, (expected, _)) in report.objects.iter().zip(&trees) {
+        assert_eq!(&object.source, expected);
+        assert_eq!(object.path, dir.join(name(&expected.store_path)));
+    }
+    let local = |path: &str| path.replace("/nix/store", dir.to_str().unwrap());
+    let tool = dir.join(name(TOOL));
+    assert_eq!(
+        fs::read_to_string(tool.join("bin/run")).unwrap(),
+        format!(
+            "#!{}/bin/sh\nexec {}/bin/lib \"$@\" # /nix/store\n",
+            local(TOOL),
+            local(LIB)
+        )
+    );
+    assert_eq!(
+        fs::read(tool.join("bin/elf")).unwrap(),
+        support::elf(
+            &format!("{}/ld.so", local(LIB)),
+            &format!("{}/lib", local(LIB))
+        )
+    );
+    assert_eq!(
+        fs::read_link(tool.join("lib")).unwrap(),
+        Path::new(&format!("{}/lib", local(LIB)))
+    );
+    assert_eq!(report.text_files_changed, 1);
+    assert_eq!(report.elf_files_changed, 1);
+
+    // A builder writes an output that mentions inputs, itself and the store.
+    let built = dir.join(name(OUT));
+    fs::create_dir_all(built.join("bin")).unwrap();
+    let script = format!(
+        "#!{}/bin/run\n{}/share NIX_STORE={}\n",
+        local(TOOL),
+        local(OUT),
+        dir.display()
+    );
+    fs::write(built.join("bin/out"), &script).unwrap();
+    fs::set_permissions(built.join("bin/out"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        built.join("bin/elf"),
+        support::elf(&format!("{}/ld.so", local(LIB)), "$ORIGIN"),
+    )
+    .unwrap();
+    symlink(format!("{}/bin", local(TOOL)), built.join("tools")).unwrap();
+    symlink("bin/out", built.join("relative")).unwrap();
+    fs::write(built.join("plain"), "no references").unwrap();
+
+    let target = source.path().join("restored");
+    let restored = restore_store(&built, &target, dir).unwrap();
+    assert_eq!(
+        restored,
+        Restored {
+            files_changed: 2,
+            links_changed: 1,
+            macho_files_signed: 0,
+        }
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("bin/out")).unwrap(),
+        format!("#!{TOOL}/bin/run\n{OUT}/share NIX_STORE=/nix/store\n")
+    );
+    let mode = fs::metadata(target.join("bin/out")).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o755);
+    assert_eq!(
+        fs::read(target.join("bin/elf")).unwrap(),
+        support::elf(&format!("{LIB}/ld.so"), "$ORIGIN")
+    );
+    assert_eq!(
+        fs::read_link(target.join("tools")).unwrap(),
+        Path::new(&format!("{TOOL}/bin"))
+    );
+    assert_eq!(
+        fs::read_link(target.join("relative")).unwrap(),
+        Path::new("bin/out")
+    );
+    assert_eq!(fs::read(target.join("plain")).unwrap(), b"no references");
+    // Never over an existing target.
+    assert_eq!(
+        restore_store(&built, &target, dir).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+}
+
+#[test]
+fn store_directories_must_be_private_short_and_empty() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let invalid = |dir: &Path| relocate_store(&trees, dir).unwrap_err().kind();
+
+    let long = super::private_prefix(25);
+    assert_eq!(invalid(long.path()), ErrorKind::InvalidData);
+    let store = store_dir();
+    fs::write(store.path().join("x"), "").unwrap();
+    assert_eq!(invalid(store.path()), ErrorKind::InvalidData);
+    fs::remove_file(store.path().join("x")).unwrap();
+    fs::set_permissions(store.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(invalid(store.path()), ErrorKind::InvalidData);
+
+    // Only links that root owns, such as macOS /tmp, may lead elsewhere.
+    let target = store_dir();
+    let name = store_dir().keep();
+    fs::remove_dir(&name).unwrap();
+    symlink(target.path(), &name).unwrap();
+    // Removed even when an assertion fails.
+    struct Link(PathBuf);
+    impl Drop for Link {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let link = Link(name);
+    // CI may run as root, whose links are trusted.
+    if rustix::process::geteuid().is_root() {
+        std::os::unix::fs::lchown(&link.0, Some(65534), Some(65534)).unwrap();
+    }
+    assert_eq!(invalid(&link.0), ErrorKind::InvalidData);
+    let short = Path::new("/tmp/x");
+    assert_eq!(
+        restore_store(short, short, short).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+/// A process the builder left running may swap an output's directory for a
+/// link to host files while it is restored. However the walk interleaves
+/// with the swaps, it fails or copies what the builder wrote, never the
+/// host's files.
+#[test]
+fn restore_never_follows_entries_swapped_for_links() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = store_dir();
+    let host = tempfile::tempdir().unwrap();
+    fs::write(host.path().join("secret"), "host").unwrap();
+    let built = store.path().join(&OUT[11..]);
+    fs::create_dir_all(built.join("sub")).unwrap();
+    fs::write(built.join("sub/secret"), "build").unwrap();
+    symlink(host.path(), built.join("link")).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = std::thread::spawn({
+        let (stop, built) = (stop.clone(), built.clone());
+        move || {
+            let (sub, parked, link) = (built.join("sub"), built.join("parked"), built.join("link"));
+            while !stop.load(Ordering::Relaxed) {
+                let _ = fs::rename(&sub, &parked);
+                let _ = fs::rename(&link, &sub);
+                let _ = fs::rename(&sub, &link);
+                let _ = fs::rename(&parked, &sub);
+            }
+        }
+    });
+    fn contents(path: &Path, found: &mut Vec<String>) {
+        let meta = path.symlink_metadata().unwrap();
+        if meta.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                contents(&entry.unwrap().path(), found);
+            }
+        } else if meta.is_file() {
+            found.push(fs::read_to_string(path).unwrap());
+        }
+    }
+    let targets = tempfile::tempdir().unwrap();
+    let mut restored = 0;
+    for round in 0..500 {
+        let target = targets.path().join(round.to_string());
+        if restore_store(&built, &target, store.path()).is_ok() {
+            restored += 1;
+            let mut found = Vec::new();
+            contents(&target, &mut found);
+            assert!(!found.iter().any(|text| text == "host"), "{found:?}");
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().unwrap();
+    // The walk raced the swaps rather than only ever failing early.
+    assert!(restored > 0);
+}
+
+/// As in a NAR, a restored file is executable when its owner may execute
+/// it, whatever the other bits say.
+#[test]
+fn restore_takes_the_owner_execute_bit() {
+    let store = store_dir();
+    let built = store.path().join(&OUT[11..]);
+    fs::create_dir(&built).unwrap();
+    for (name, mode) in [("group", 0o641), ("owner", 0o744)] {
+        fs::write(built.join(name), "x").unwrap();
+        fs::set_permissions(built.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let targets = tempfile::tempdir().unwrap();
+    let target = targets.path().join("out");
+    restore_store(&built, &target, store.path()).unwrap();
+    let mode = |name: &str| {
+        fs::metadata(target.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!((mode("group"), mode("owner")), (0o644, 0o755));
+}

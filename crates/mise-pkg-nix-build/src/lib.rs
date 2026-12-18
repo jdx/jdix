@@ -8,8 +8,11 @@
 //! each output for references like Nix, including references between
 //! outputs, and rejects references outside the input closure and cycles
 //! between outputs. [StoreOutput::relocate] then copies one output and its
-//! runtime closure into a private prefix with `mise_pkg_relocate`. This mode
-//! is Linux only.
+//! runtime closure into a private prefix with `mise_pkg_relocate`. macOS
+//! has no `/nix/store` without root, so there each build runs under Seatbelt
+//! in a relocated copy of its closure in a private store directory exactly as
+//! long as `/nix/store`, keeping every `<hash>-<name>`, and its outputs are
+//! restored to their original paths before the same audit.
 //!
 //! [BuildPlan] and [RelocatedBuildGraph] are the older mode for self-contained
 //! builders. Their inputs are relocated before the build and mounted at their

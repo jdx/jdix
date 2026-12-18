@@ -190,7 +190,8 @@ impl ClosurePlan {
     /// are never looked up, apart from a `mirror://` URL's mirrors list, which
     /// must be in the cache. Builds see `/bin/sh` as the shell of the
     /// package's `stdenv`, like Nix's `sandbox-paths`. The shell must be in
-    /// the closure and the cache.
+    /// the closure and the cache. On macOS, where Seatbelt cannot place it
+    /// there, builds use the host's `/bin/sh`, as Nix's Darwin sandbox does.
     ///
     /// `output` names the package output to relocate later, by default the
     /// closure's [FlakeClosure::output_name], which a package whose

@@ -6,8 +6,10 @@
 //! (read and execute), the private build directory (read, write and execute)
 //! and a few virtual devices. Unlike Linux, macOS has no supported static
 //! executables, so dyld and its shared cache stay readable. Nothing else
-//! from the host is, including `/bin/sh` and the libraries that Darwin
-//! derivations list in `__impureHostDeps`.
+//! from the host is, including the libraries that Darwin derivations list
+//! in `__impureHostDeps`. The one exception is the host `/bin/sh` (and the
+//! Bash or Dash it starts), which store-path builds allow only when the
+//! derivation maps `/bin/sh` among its sandbox paths, as Darwin stdenv does.
 
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan};
@@ -111,21 +113,31 @@ impl Profile {
     }
 }
 
-fn profile(inputs: &[PathBuf], directory: &Path) -> Profile {
+/// The host `/bin/sh` reads `/private/var/select/sh` and runs the shell it
+/// names, which is Bash unless an administrator selected Dash.
+const HOST_SHELL: &str = r#"(allow process-exec file-read*
+  (literal "/bin/sh")
+  (literal "/bin/bash")
+  (literal "/bin/dash"))
+(allow file-read* (literal "/private/var/select/sh"))
+"#;
+
+fn profile(read: &[PathBuf], write: &[PathBuf]) -> Profile {
     let mut profile = Profile {
         text: format!("{BASE}(allow process-exec file-read* (literal \"{ENV}\"))\n"),
         params: Vec::new(),
     };
-    for path in inputs {
+    for path in read {
         profile.allow("process-exec file-read*", "subpath", path);
     }
-    profile.allow("process-exec file-read* file-write*", "subpath", directory);
+    for path in write {
+        profile.allow("process-exec file-read* file-write*", "subpath", path);
+    }
     // Programs such as shells call getcwd, which needs to stat every ancestor
     // of the build directory. Metadata never includes a directory's entries.
-    let ancestors: BTreeSet<_> = inputs
+    let ancestors: BTreeSet<_> = read
         .iter()
-        .map(PathBuf::as_path)
-        .chain([directory])
+        .chain(write)
         .flat_map(|path| path.ancestors().skip(1))
         .filter(|path| path.parent().is_some())
         .collect();
@@ -144,6 +156,33 @@ pub(crate) fn isolate_command(
     directory: &Path,
     builder: &Command,
 ) -> Result<Command, BuildError> {
+    let profile = profile(inputs, &[directory.to_owned()]);
+    launch(profile, &directory.join("work"), builder)
+}
+
+/// Run a store-path build: execute and read `read`, also write `write`,
+/// starting in `cwd`. Builders name these through `store`, a path whose
+/// ancestors may be links, such as `/tmp` for `/private/tmp`. Resolving one
+/// needs its metadata. With `host_shell`, the host's `/bin/sh` works too.
+pub(crate) fn isolate_store_command(
+    read: &[PathBuf],
+    write: &[PathBuf],
+    store: &Path,
+    cwd: &Path,
+    host_shell: bool,
+    builder: &Command,
+) -> Result<Command, BuildError> {
+    let mut profile = profile(read, write);
+    for path in store.ancestors().skip(1).filter(|p| p.parent().is_some()) {
+        profile.allow("file-read-metadata", "literal", path);
+    }
+    if host_shell {
+        profile.text.push_str(HOST_SHELL);
+    }
+    launch(profile, cwd, builder)
+}
+
+fn launch(profile: Profile, cwd: &Path, builder: &Command) -> Result<Command, BuildError> {
     let program = builder.get_program();
     let assignment =
         |key: &std::ffi::OsStr| key.is_empty() || key.as_encoded_bytes().contains(&b'=');
@@ -154,9 +193,9 @@ pub(crate) fn isolate_command(
             "builder path or environment name for sandbox-exec".into(),
         ));
     }
-    let Profile { text, params } = profile(inputs, directory);
+    let Profile { text, params } = profile;
     let mut sandbox = sandbox_command();
-    sandbox.current_dir(directory.join("work"));
+    sandbox.current_dir(cwd);
     for param in params {
         sandbox.arg("-D").arg(param);
     }
