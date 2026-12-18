@@ -96,6 +96,13 @@ impl<'a> VerifiedSource<'a> {
         Self::verify_bounded(nar, nar_hash, MAX_NAR, nar.len())
     }
 
+    /// Verify a NAR containing exactly one non-executable regular file.
+    /// Read its contents with `file("")`.
+    pub fn verify_file(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
+        let digest = Self::check_digest(nar, nar_hash, MAX_NAR)?;
+        Self::index(nar, digest, 0, RootPolicy::File)
+    }
+
     fn verify_bounded(
         nar: &'a [u8],
         nar_hash: &str,
@@ -172,7 +179,9 @@ impl<'a> VerifiedSource<'a> {
     /// Look up a regular file by its exact slash-separated relative path.
     /// Reject aliases, traversal, directories and links (including ancestors).
     pub fn file(&self, path: &str) -> io::Result<&'a [u8]> {
-        validate_path(path)?;
+        if !path.is_empty() || !matches!(self.entries[0].1.entry, Entry::Regular { .. }) {
+            validate_path(path)?;
+        }
         for (i, _) in path.match_indices('/') {
             match self.get(&path.as_bytes()[..i]).map(|v| &v.entry) {
                 Some(Entry::Directory) => {}
@@ -248,6 +257,7 @@ pub fn check_local_links(nar: &[u8]) -> io::Result<()> {
 // download, count the entries without allocating an index that would be
 // immediately discarded. Only evaluation needs the borrowed tree.
 struct Scan<'a, const INDEX: bool> {
+    file_only: bool,
     count: usize,
     // The start slice and entry slot of each open node, bounded by decoder depth.
     starts: Vec<(&'a [u8], usize)>,
@@ -256,7 +266,9 @@ struct Scan<'a, const INDEX: bool> {
     link_bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootPolicy {
+    File,
     Directory,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Output,
@@ -265,10 +277,14 @@ enum RootPolicy {
 impl<'a, const INDEX: bool> Scan<'a, INDEX> {
     fn decode(nar: &'a [u8], link_bytes: usize, policy: RootPolicy) -> io::Result<Self> {
         nar::decode(nar, |root| match root {
+            Root::Directory if policy == RootPolicy::File => {
+                Err(invalid("expected a regular file NAR"))
+            }
             Root::File if matches!(policy, RootPolicy::Directory) => {
                 Err(invalid("expected a source directory"))
             }
             Root::Directory | Root::File => Ok(Self {
+                file_only: policy == RootPolicy::File,
                 count: 0,
                 entries: Vec::new(),
                 remaining: MAX_PATH_BYTES,
@@ -320,6 +336,9 @@ impl<'a, const INDEX: bool> Sink<&'a [u8]> for Scan<'a, INDEX> {
         input: &mut &'a [u8],
         len: u64,
     ) -> io::Result<()> {
+        if self.file_only && executable {
+            return Err(invalid("expected a non-executable regular file"));
+        }
         let (contents, rest) = usize::try_from(len)
             .ok()
             .and_then(|len| input.split_at_checked(len))

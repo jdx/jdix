@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 pub enum Location {
     /// Never open a host path or try a download. Use an existing NAR by hash.
     CachedPath,
+    /// Fetch literal bytes and authenticate a regular-file NAR.
+    File { url: String },
     /// A full commit on a forge. `host` is `None` for github.com or gitlab.com.
     Forge {
         forge: Forge,
@@ -92,7 +94,8 @@ impl FetchPin {
 /// List the fetchable pin of every non-root node in a v7 lock, keyed by node
 /// label. Unlike [super::resolve], this accepts `github` and `gitlab` nodes on
 /// any host, `tarball` nodes with an HTTPS URL and `git` nodes with an HTTPS
-/// URL. With `verified-sources`, an indirect nixpkgs lock pointing to the
+/// URL. Raw GitHub JSON files need an identical original URL and `flake = false`.
+/// With `verified-sources`, an indirect nixpkgs lock pointing to the
 /// exact content-addressed store path can return [Location::CachedPath].
 /// This never grants filesystem access. Other input types
 /// fail with [Error::UnsupportedType]. It does not resolve or check edges.
@@ -132,6 +135,22 @@ fn parse(id: &str, node: &wire::Node) -> Result<FetchPin, Error> {
     let kind = text("type")?;
     let allowed: &[&str] = match kind {
         "github" | "gitlab" => &["host", "owner", "repo", "rev"],
+        "file"
+            if node
+                .original
+                .as_ref()
+                .and_then(|o| o.get("type"))
+                .and_then(|v| v.as_str())
+                == Some("file") =>
+        {
+            let source = super::file::source(id, node)?;
+            return Ok(FetchPin {
+                location: Location::File {
+                    url: text("url")?.into(),
+                },
+                nar_hash: source.nar_hash,
+            });
+        }
         "tarball" => &["url", "rev"],
         #[cfg(feature = "verified-sources")]
         "path" if attrs.contains_key("path") => {

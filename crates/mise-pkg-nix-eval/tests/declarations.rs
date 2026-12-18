@@ -757,3 +757,60 @@ fn systems_indirect_accepts_only_the_pinned_default_repository() {
         }
     }
 }
+
+#[test]
+fn indirect_revisions_and_hydra_never_replace_the_locked_identity() {
+    for id in ["nixpkgs", "hydra"] {
+        let mut graph = lock();
+        let node = &mut graph["nodes"]["helpers_2"];
+        node["original"] = json!({"type":"indirect","id":id});
+        node["locked"]["owner"] = json!("NixOS");
+        node["locked"]["repo"] = json!(id);
+        let url = if id == "nixpkgs" {
+            node["original"]["rev"] = json!(REV);
+            format!("{id}/{REV}")
+        } else {
+            id.to_owned()
+        };
+        let root = flake(&format!(r#"lib.url = "{url}";"#));
+        assert!(reconcile(&root, &graph.to_string()).is_ok());
+        for (side, key, value) in [
+            ("original", "id", json!("custom")),
+            ("locked", "repo", json!("other")),
+            ("locked", "owner", json!("other")),
+            ("original", "rev", json!("f".repeat(40))),
+            ("locked", "rev", json!("0".repeat(40))),
+            ("original", "ref", json!("main")),
+        ] {
+            let mut bad = graph.clone();
+            bad["nodes"]["helpers_2"][side][key] = value;
+            assert!(
+                reconcile(&root, &bad.to_string()).is_err(),
+                "{id} {side}.{key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dotted_input_names_and_release_branches_are_literal() {
+    let mut graph = lock();
+    graph["nodes"]["app"]["inputs"] = json!({"lib.3":"helpers_2"});
+    let source = |name: &str| flake(&format!(r#""lib.3".url = "github:tools/helpers/{name}";"#));
+    graph["nodes"]["helpers_2"]["original"]["ref"] = json!("release/8.6.5-iohk");
+    let text = graph.to_string();
+    let root = source("release/8.6.5-iohk");
+    assert!(reconcile(&root, &text).is_ok());
+    assert!(reconcile(&root.replace("\"lib.3\"", "lib.3"), &text).is_err());
+    assert!(reconcile(&source("release/8.6.6-iohk"), &text).is_err());
+    for name in [
+        "release/..",
+        "release/8.x.lock",
+        "release/8/other",
+        "release/8.x.",
+        "release/9?dir=x",
+    ] {
+        graph["nodes"]["helpers_2"]["original"]["ref"] = json!(name);
+        assert!(reconcile(&source(name), &graph.to_string()).is_err());
+    }
+}

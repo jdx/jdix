@@ -1,4 +1,4 @@
-use super::{LargeSource, PinnedArchive, TarballLimits, VerifiedSource, nar};
+use super::{LargeSource, PinnedArchive, RootPolicy, TarballLimits, VerifiedSource, nar};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::sync::mpsc::sync_channel;
@@ -27,6 +27,25 @@ impl TarballLimits {
         reader: impl Read,
         nar_hash: &str,
     ) -> Result<PinnedArchive, ReadNarError> {
+        self.read_pinned(reader, nar_hash, RootPolicy::Directory)
+    }
+
+    /// Read cached NAR bytes for a non-executable regular file.
+    pub fn read_file_nar(
+        mut self,
+        reader: impl Read,
+        nar_hash: &str,
+    ) -> Result<PinnedArchive, ReadNarError> {
+        self.nar_bytes = self.nar_bytes.min(crate::source::MAX_NAR);
+        self.read_pinned(reader, nar_hash, RootPolicy::File)
+    }
+
+    fn read_pinned(
+        self,
+        reader: impl Read,
+        nar_hash: &str,
+        policy: RootPolicy,
+    ) -> Result<PinnedArchive, ReadNarError> {
         let max = self.nar_bytes.min(LargeSource::MAX_NAR);
         let mut reader = reader.take(max as u64);
         let mut bytes = Vec::new();
@@ -51,7 +70,7 @@ impl TarballLimits {
         }
         let digest = VerifiedSource::check_pin(hash.finalize().into(), nar_hash)
             .map_err(ReadNarError::Invalid)?;
-        self.checked_archive(bytes, digest)
+        self.checked_archive(bytes, digest, policy)
             .map_err(ReadNarError::Invalid)
     }
 }

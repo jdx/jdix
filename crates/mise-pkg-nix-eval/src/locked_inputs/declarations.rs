@@ -32,12 +32,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// FlakeHub nixpkgs-weekly archive or, with `verified-sources`, a source
 /// whose logical store path matches its SHA-256 NAR identity.
 /// For GitHub, the shorthand `nixpkgs/REF` requires an indirect original with that
-/// exact ID and named ref, locked to GitHub's `NixOS/nixpkgs` root.
+/// exact ID and named ref or matching full revision, locked to GitHub's `NixOS/nixpkgs` root.
 /// Only GitHub URLs accept a named component in place of FULL_REV.
 /// Both forges accept a literal structured `ref` matching `original.ref`.
 /// Names can be dotted numbers such as `24.05`, or start with a lowercase
 /// ASCII letter followed by ASCII letters, digits, dots, underscores or hyphens.
-/// GitHub original refs also accept `pull/N/head`, `pull/N/merge`, or
+/// GitHub raw JSON files require `flake = false`, an identical original and
+/// locked URL with a 7–40 digit lowercase hex locator, and a SHA-256 NAR hash.
+/// The declaration URL may include the explicit `file+` prefix.
+/// GitHub original refs also accept `release/NAME` where NAME starts with a
+/// digit, `pull/N/head`, `pull/N/merge`, or
 /// a 12–39 digit hex prefix matching the full locked commit.
 /// Other pure hex, consecutive dots, trailing dots, a `.lock` suffix and names over
 /// 255 bytes are unsupported. This only compares declarations. The caller
@@ -52,14 +56,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// child, including an optional revision, supported GitHub ref or subdirectory.
 /// A checked parent override may supply a required child output parameter
 /// with no input declaration.
-/// A required `flake-utils`, `systems` or `nixpkgs` outputs argument can omit its
+/// A required `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs argument can omit its
 /// declaration when the original is exactly the matching indirect ID and
 /// the lock pins the root of GitHub's `numtide/flake-utils`,
-/// `nix-systems/default` or `NixOS/nixpkgs` respectively, or the matching
+/// `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs` respectively, or the matching
 /// bare nixpkgs archive or cached path described above. No registry is consulted.
 /// Other implicit inputs are unsupported.
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
-/// underscores or hyphens. Direct edges require distinct nodes.
+/// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
 /// must reproduce the exact root-relative input path in the lock.
 /// At the root, an empty follows string names the root itself. When a
@@ -372,10 +376,12 @@ pub(super) fn direct_urls<'a>(
     let mut urls = BTreeMap::new();
     for node in raw.nodes.values() {
         for (name, edge) in &node.inputs {
-            if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+            if name.ends_with('.')
+                || name.contains("..")
+                || !name.starts_with(|c: char| c.is_ascii_alphabetic())
                 || !name
                     .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
             {
                 return Err(unsupported("input name"));
             }
@@ -394,6 +400,14 @@ pub(super) fn direct_urls<'a>(
 // Direct archive declarations must match the full pin. A replaced
 // child has no pin, and a query is checked against the validated URL.
 fn github_archive_ref(name: &str, rev: Option<&str>) -> bool {
+    if let Some(tail) = name.strip_prefix("release/") {
+        return name.len() <= 255
+            && tail.starts_with(|c: char| c.is_ascii_digit())
+            && component(tail)
+            && !tail.contains("..")
+            && !tail.ends_with('.')
+            && !tail.ends_with(".lock");
+    }
     if github_ref(name) {
         return true;
     }
@@ -442,6 +456,12 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         Forge::Gitlab => "gitlab",
         Forge::GithubGit => return super::git::declaration(id, node, original),
         Forge::NixosReleases => return super::release::declaration(id, source, original),
+        Forge::GithubFile => {
+            return Ok(format!(
+                "https://github.com/{}/{}",
+                source.owner, source.repo
+            ));
+        }
         Forge::CachedPath => return Ok("nixpkgs".into()),
         Forge::GithubTarball | Forge::FlakeHub => {
             return super::archives::declaration(id, source, original);
@@ -456,6 +476,7 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         let name = match (name, source.owner.as_str(), source.repo.as_str()) {
             (Some("flake-utils"), "numtide", "flake-utils") => "flake-utils",
             (Some("nixpkgs"), "NixOS", "nixpkgs") => "nixpkgs",
+            (Some("hydra"), "NixOS", "hydra") => "hydra",
             (Some("systems"), "nix-systems", "default") => "systems",
             _ => return Err(Error::UnsupportedSource(id.into())),
         };
@@ -468,6 +489,12 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
         }
         if name != "nixpkgs" || original.len() != 3 {
             return Err(Error::UnsupportedSource(id.into()));
+        }
+        if let Some(rev) = original.get("rev") {
+            if rev.as_str() != Some(source.rev.as_str()) || source.rev.bytes().all(|b| b == b'0') {
+                return Err(Error::InvalidSource(id.into()));
+            }
+            return Ok(format!("nixpkgs/{}", source.rev));
         }
         return Ok(format!("nixpkgs/{}", named_ref(id, source, original)?));
     }

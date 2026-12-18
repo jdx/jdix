@@ -31,8 +31,14 @@ pub(super) fn verify(
     hash: &str,
     limits: TarballLimits,
     label: &str,
+    file: bool,
 ) -> Result<(PinnedArchive, usize), BuildError> {
-    let archive = limits.read_nar(reader, hash).map_err(|err| match err {
+    let archive = if file {
+        limits.read_file_nar(reader, hash)
+    } else {
+        limits.read_nar(reader, hash)
+    }
+    .map_err(|err| match err {
         ReadNarError::Read(err) => BuildError::Io(err),
         ReadNarError::Invalid(err) => {
             BuildError::Invalid(format!("cached source node {label:?}: {err}"))
