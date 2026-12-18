@@ -31,7 +31,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 7;
+pub const TRANSFORM_VERSION: u32 = 8;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,8 +114,9 @@ impl Report {
 /// names can change with closure membership. Use the full source identities
 /// in the report for comparisons.
 ///
-/// This version handles UTF-8 text, classic terminfo tabset paths, CPython 3
-/// bytecode, little-endian ELF64 and little-endian
+/// This version handles UTF-8 text, classic terminfo tabset paths, strings in
+/// CPython 3.11+ bytecode (checked hash-based files become unchecked),
+/// little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.

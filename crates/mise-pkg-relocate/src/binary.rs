@@ -1,6 +1,11 @@
 mod archive;
+mod python;
 
-use crate::{Report, invalid, paths::Paths, unsupported};
+use crate::{
+    Report, invalid,
+    paths::{self, Paths},
+    unsupported,
+};
 use object::read::elf::{Dyn, FileHeader, ProgramHeader};
 use object::read::macho::{FatArch, LoadCommandVariant, MachHeader, MachOFatFile};
 use object::{LittleEndian, elf, macho};
@@ -15,6 +20,22 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
         }
         return Ok(false);
     }
+    if python_bytecode(bytes) {
+        if paths::next_reference(bytes, 0).is_none()
+            || !python::rewrite(bytes, |string| paths.rewrite(string))?
+        {
+            return Ok(false);
+        }
+        // The relocated file is what compiling the relocated source would
+        // give, but a checked file would compare it against the source's
+        // original hash and recompile, so trust it as nixpkgs' unchecked
+        // files are trusted. Store trees are immutable.
+        if bytes[4] == 3 {
+            bytes[4] = 1;
+        }
+        report.python_bytecode_changed += 1;
+        return Ok(false);
+    }
     if !paths.rewrite(bytes)? {
         return Ok(false);
     }
@@ -27,8 +48,6 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
     ) {
         check_macho(bytes)?;
         return Ok(true);
-    } else if python_bytecode(bytes) {
-        report.python_bytecode_changed += 1;
     } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
         report.text_files_changed += 1;
     } else {
@@ -39,16 +58,17 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
     Ok(false)
 }
 
-// CPython 3 bytecode (PEP 552): a 16-bit magic number and "\r\n", a flags
-// word using its two low bits, the source's mtime and size or its hash, then
-// a marshalled code object. Nothing covers the marshalled bytes, and their
-// strings carry their own lengths, so an equal-width rewrite keeps the file
-// valid. nixpkgs installs unchecked hash-based files.
+// CPython 3.11+ bytecode (PEP 552): a 16-bit magic number and "\r\n", a
+// flags word using its two low bits, the source's mtime and size or its
+// hash, then a marshalled code object. Nothing covers the marshalled bytes,
+// and their strings carry their own lengths, so an equal-width rewrite of
+// complete strings keeps the file valid. nixpkgs installs checked
+// hash-based files.
 fn python_bytecode(bytes: &[u8]) -> bool {
     let word =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     bytes.len() > 16
-        && (3000..4000).contains(&u16::from_le_bytes([bytes[0], bytes[1]]))
+        && (3495..4000).contains(&u16::from_le_bytes([bytes[0], bytes[1]]))
         && bytes[2..4] == *b"\r\n"
         && word(4) <= 3
         && bytes[16] & 0x7f == b'c'

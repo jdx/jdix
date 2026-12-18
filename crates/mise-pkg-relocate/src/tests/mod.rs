@@ -256,41 +256,68 @@ fn reject_external_links_missing_references_and_opaque_binaries() {
 }
 
 #[test]
-fn cpython_bytecode_keeps_its_width_and_header() {
+fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     let objects = jq();
     let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
     let path = &objects[0].store_path;
-    // Magic, flags, the source hash, then a code object holding a short
-    // ASCII string: type, length and the path, as `marshal` writes them.
+    let local = paths.by_source[path].display().to_string();
+    let short = |text: &str| [&[b'z', text.len() as u8], text.as_bytes()].concat();
+    // Magic, flags, the source hash, then a 3.11+ code object as `marshal`
+    // writes it: five ints, then code, consts, names, localsplusnames,
+    // localspluskinds, filename, name and qualname, firstlineno, linetable
+    // and exceptiontable. Two constants end at the store root right before
+    // the name-byte tags `N` and `r`.
     let pyc = |magic: u16, flags: u32, code: u8| {
         let mut data = magic.to_le_bytes().to_vec();
         data.extend_from_slice(b"\r\n");
         data.extend(flags.to_le_bytes());
         data.extend([7; 8]);
-        data.extend([code, 0, 0, 0, b'z', path.len() as u8]);
-        data.extend(format!("{path}/lib").bytes());
+        data.push(code);
+        data.extend([0; 20]);
+        data.extend(b"s\0\0\0\0)\x04");
+        data.extend(short(path));
+        data.push(b'N');
+        data.extend(short(path));
+        data.extend(b"r\0\0\0\0)\0)\0s\0\0\0\0");
+        data.extend(short(&format!("{path}/lib/python3.12/x.py")));
+        data.extend(short("<module>"));
+        data.extend(short("<module>"));
+        data.extend([1, 0, 0, 0]);
+        data.extend(b"s\0\0\0\0s\0\0\0\0");
         data
     };
-    // 3.12, 3.14 and 3.15, unchecked hash-based and timestamp-based.
-    for (magic, flags, code) in [(3531, 3, 0xe3), (3627, 3, 0xe3), (3666, 0, b'c')] {
+    // 3.12, 3.14 and 3.15: checked hash-based files become unchecked.
+    for (magic, flags, code, after) in [(3531, 3, 0xe3, 1), (3627, 1, 0xe3, 1), (3666, 0, b'c', 0)]
+    {
         let original = pyc(magic, flags, code);
         let mut data = original.clone();
         let mut report = Report::default();
         assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
         assert_eq!(report.python_bytecode_changed, 1);
         assert_eq!(data.len(), original.len());
-        assert_eq!(data[..23], original[..23]);
-        assert_ne!(data, original);
+        assert_eq!(data[..4], original[..4]);
+        assert_eq!(data[4..8], u32::to_le_bytes(after));
+        let restored = String::from_utf8_lossy(&data[8..]).replace(&*local, path);
+        assert_eq!(restored, String::from_utf8_lossy(&original[8..]));
+        let text = String::from_utf8_lossy(&data);
+        assert_eq!(text.matches(&*local).count(), 3);
+        assert!(!text.contains(path.as_str()));
     }
-    // Python 2, unknown flags or something other than a code object.
-    for (magic, flags, code) in [(62211, 0, 0xe3), (3627, 4, 0xe3), (3627, 3, b's')] {
-        let mut data = pyc(magic, flags, code);
-        assert_eq!(
-            binary::rewrite(&mut data, &paths, &mut Report::default())
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Unsupported
-        );
+    // Python 3.10, Python 2, unknown flags, something other than a code
+    // object, a truncated stream and a trailing byte.
+    let mut truncated = pyc(3531, 3, 0xe3);
+    truncated.pop();
+    let mut trailing = pyc(3531, 3, 0xe3);
+    trailing.push(b'N');
+    for mut data in [
+        pyc(3439, 3, 0xe3),
+        pyc(62211, 0, 0xe3),
+        pyc(3627, 4, 0xe3),
+        pyc(3627, 3, b's'),
+        truncated,
+        trailing,
+    ] {
+        assert!(binary::rewrite(&mut data, &paths, &mut Report::default()).is_err());
     }
 }
 
