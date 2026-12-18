@@ -179,6 +179,17 @@ pub(crate) fn placeholder(output: &str) -> String {
 
 /// Byte offset and base name of each complete store reference. Relocating
 /// the environment must use the same boundaries as checking its inputs.
+/// The longest allowed object name that a greedily matched reference starts
+/// with. Text may follow a store path directly, as in nixpkgs' Haskell
+/// builder: `echo "Build with ${ghc}."`. Nix finds references by hash, and
+/// a hash names one object.
+pub(super) fn bound_name(name: &str, allowed: impl Fn(&str) -> bool) -> Option<&str> {
+    (34..=name.len())
+        .rev()
+        .map(|end| &name[..end])
+        .find(|name| allowed(name))
+}
+
 pub(super) fn references(mut value: &str) -> Result<Vec<(usize, &str)>, BuildError> {
     let total = value.len();
     if value.contains('\0') {
@@ -217,11 +228,7 @@ pub(super) fn check_references(
         )));
     }
     let attrs = drv.structured_attrs.iter().flat_map(structured::strings);
-    // A reference ends where its name does, but text may follow a store path
-    // directly, as in nixpkgs' Haskell builder: `echo "Build with ${ghc}."`.
-    // Nix finds references by hash, and a hash names one object, so accept
-    // the longest allowed name the greedy match starts with.
-    let bound = |name: &str| (34..=name.len()).rev().any(|end| allowed(&name[..end]));
+    let bound = |name: &str| bound_name(name, &allowed).is_some();
     for value in drv
         .env
         .values()

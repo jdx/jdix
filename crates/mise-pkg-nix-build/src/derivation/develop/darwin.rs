@@ -6,7 +6,7 @@ mod snapshot;
 use self::snapshot::Snapshot;
 use super::DevShellPlan;
 use crate::derivation::store::{
-    private_dir, references, relocation_trees, remove_tree, store_name,
+    bound_name, private_dir, references, relocation_trees, remove_tree, store_name,
 };
 use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
@@ -182,14 +182,14 @@ fn cleanup_failure_preserves_the_command_result_without_logging_it() {
 fn environment_value(value: &str, names: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
     let mut result = String::with_capacity(value.len());
     let mut copied = 0;
+    // Bind references as planning checked them, so text right after a
+    // store path stays text.
     for (start, name) in references(value)? {
+        let bound = bound_name(name, |name| names.contains_key(name))
+            .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?;
         result.push_str(&value[copied..start]);
-        result.push_str(
-            names
-                .get(name)
-                .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?,
-        );
-        copied = start + STORE.len() + name.len();
+        result.push_str(names[bound]);
+        copied = start + STORE.len() + bound.len();
     }
     result.push_str(&value[copied..]);
     Ok(result)
@@ -204,5 +204,11 @@ fn rewrites_only_complete_selected_references() {
         environment_value(&value, &names).unwrap(),
         "/nix/store/:/nix/store/x:/nix/store/private/tool/bin:/private/tool"
     );
-    assert!(environment_value(&format!("{STORE}{name}-other"), &names).is_err());
+    // Text right after a bound path stays, as in `Build with ${ghc}.`.
+    assert_eq!(
+        environment_value(&format!("{STORE}{name}. {STORE}{name}-other"), &names).unwrap(),
+        "/private/tool. /private/tool-other"
+    );
+    let other = "cccccccccccccccccccccccccccccccc-tool";
+    assert!(environment_value(&format!("{STORE}{other}"), &names).is_err());
 }
