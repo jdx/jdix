@@ -218,7 +218,9 @@ review. All evidence comes from public sources. Treat artifacts as public,
 unapproved data. Never add secrets or private receipts to this workspace.
 
 Artifacts expire after three days. Use a new dispatch to retry a failed
-run. Disabled schedule ticks with a confirmed skipped job are ignored.
+run. Only the first attempt of a run can upload a checkpoint. Rerunning the
+workflow leaves the original attempt as the source of progress. Disabled
+schedule ticks with a confirmed skipped job are ignored.
 If the last successful artifact has expired or is missing, recovery
 stops. Dispatch with `restart` only to abandon that progress and begin
 again. The workflow limits the uncompressed upload to 1 GiB.

@@ -30,19 +30,28 @@ def api(path):
 def previous(run_id, run_number):
     current = api(f"runs/{run_id}")
     require(current["path"] == WORKFLOW and current["run_number"] == run_number, "wrong discovery workflow")
-    # Three days of retention span at most twelve six-hour schedule ticks.
-    runs = api(f"workflows/{current['workflow_id']}/runs?branch=main&status=success&per_page=20")
+    runs = api(f"workflows/{current['workflow_id']}/runs?branch=main&per_page=100")
     for run in runs["workflow_runs"]:
+        if run["id"] == run_id:
+            continue
+        # A rerun changes the run-level conclusion. Only attempt one can upload.
+        if run["run_attempt"] > 1:
+            original = api(f"runs/{run['id']}/attempts/1")
+            require(original["id"] == run["id"] and original["run_attempt"] == 1,
+                    "unexpected original workflow attempt")
+            run = original
+        if run["conclusion"] != "success":
+            continue
         require(
             run["workflow_id"] == current["workflow_id"] and run["path"] == WORKFLOW
             and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
             and run["head_branch"] == "main" and run["event"] in {"schedule", "workflow_dispatch"}
-            and run["run_number"] < run_number and run["run_attempt"] == 1 and run["conclusion"] == "success",
+            and run["run_number"] < run_number and run["run_attempt"] == 1,
             "untrusted or newer discovery run",
         )
         items = api(f"runs/{run['id']}/artifacts")
         if run["event"] == "schedule" and items["total_count"] == 0 and not items["artifacts"]:
-            jobs = api(f"runs/{run['id']}/jobs")
+            jobs = api(f"runs/{run['id']}/attempts/1/jobs")
             if jobs["total_count"] == len(jobs["jobs"]) == 1:
                 job = jobs["jobs"][0]
                 if job["name"] == "scan" and job["conclusion"] == "skipped":

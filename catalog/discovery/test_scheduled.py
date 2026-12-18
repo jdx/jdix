@@ -31,7 +31,7 @@ class Checkpoints(unittest.TestCase):
         for target, field, value in [
             (self.run, "head_repository", dict(full_name="fork/mise-pkg")),
             (self.run, "head_branch", "other"), (self.run, "event", "pull_request"),
-            (self.run, "workflow_id", 8), (self.run, "run_number", 3), (self.run, "run_attempt", 2),
+            (self.run, "workflow_id", 8), (self.run, "run_number", 3),
             (self.item, "expired", True), (self.item, "workflow_run", dict(id=12)),
         ]:
             with self.subTest(field=field), patch.dict(target, {field: value}):
@@ -40,6 +40,24 @@ class Checkpoints(unittest.TestCase):
         with patch.object(scheduled, "api", side_effect=[self.current, dict(workflow_runs=[])]):
             with self.assertRaisesRegex(ValueError, "restart"):
                 scheduled.previous(22, 2)
+
+    def test_reruns_cannot_hide_a_successful_restart_or_a_skipped_tick(self):
+        current = dict(self.current, id=22, run_number=5)
+        skipped = dict(self.run, id=12, run_number=2)
+        runs = dict(workflow_runs=[
+            current, dict(self.run, id=14, conclusion="failure"),
+            dict(skipped, run_attempt=2), dict(self.run, run_attempt=2, conclusion="failure"),
+            dict(self.run, id=10),
+        ])
+        replies = [current, runs, skipped, dict(total_count=0, artifacts=[]),
+                   dict(total_count=1, jobs=[dict(name="scan", conclusion="skipped")]),
+                   self.run, self.responses()[-1]]
+        with patch.object(scheduled, "api", side_effect=replies) as api:
+            self.assertEqual(scheduled.previous(22, 5), self.item)
+            paths = [call.args[0] for call in api.call_args_list]
+            self.assertNotIn("status=success", paths[1])
+            self.assertEqual(paths[2:], ["runs/12/attempts/1", "runs/12/artifacts", "runs/12/attempts/1/jobs",
+                                        "runs/11/attempts/1", "runs/11/artifacts"])
 
     def test_only_a_confirmed_skipped_scan_can_lack_an_artifact(self):
         current = dict(self.current, run_number=3)
