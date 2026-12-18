@@ -126,7 +126,8 @@ impl CopyState {
         executable: bool,
     ) -> io::Result<Copied> {
         let (mut reader, size) = open_file(input, u64::MAX)?;
-        let mut magic = [0; 4];
+        // Enough to tell a universal file from a Java class.
+        let mut magic = [0; 8];
         std::os::unix::fs::FileExt::read_exact_at(reader.get_ref(), &mut magic, 0)?;
         if binary::is_macho(&magic) {
             return Err(unsupported(format!(

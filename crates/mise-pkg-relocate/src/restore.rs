@@ -2,7 +2,6 @@
 
 use crate::{binary, invalid, unsupported};
 use memchr::memmem;
-use object::macho;
 use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, RawMode};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
@@ -247,8 +246,9 @@ impl Rewriter<'_> {
                 }
             };
             buffer.truncate(start + read);
-            if image.is_none() && (buffer.len() >= 4 || read == 0) {
-                image = Some(is_macho(&buffer));
+            // Enough to tell a universal file from a Java class.
+            if image.is_none() && (buffer.len() >= 8 || read == 0) {
+                image = Some(binary::is_macho(&buffer));
             }
             changed |= self.rewrite(&mut buffer)?;
             let emit = if read == 0 {
@@ -263,17 +263,6 @@ impl Rewriter<'_> {
             }
         }
     }
-}
-
-/// The magic numbers the relocator treats as Mach-O, so the same files that
-/// it signs after relocation are signed here.
-fn is_macho(bytes: &[u8]) -> bool {
-    bytes.first_chunk().is_some_and(|magic| {
-        matches!(
-            u32::from_be_bytes(*magic),
-            macho::MH_CIGAM_64 | macho::FAT_MAGIC | macho::FAT_MAGIC_64
-        )
-    })
 }
 
 #[cfg(test)]
@@ -322,9 +311,15 @@ mod tests {
     }
 
     #[test]
-    fn detects_images_only_by_magic() {
+    fn detects_images_by_magic_but_not_java_classes() {
+        use binary::is_macho;
         assert!(is_macho(&[0xcf, 0xfa, 0xed, 0xfe, 0]));
+        assert!(is_macho(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2]));
+        assert!(is_macho(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 44]));
         assert!(is_macho(&[0xca, 0xfe, 0xba, 0xbe]));
+        // A Java 1.1 and a Java 21 class.
+        assert!(!is_macho(&[0xca, 0xfe, 0xba, 0xbe, 0, 3, 0, 45]));
+        assert!(!is_macho(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 65]));
         assert!(!is_macho(b"#!/bin/sh"));
         assert!(!is_macho(&[0xcf, 0xfa]));
     }

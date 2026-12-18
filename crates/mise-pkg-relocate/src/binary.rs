@@ -47,10 +47,7 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
     if bytes.starts_with(b"\x7fELF") {
         check_elf(bytes)?;
         report.elf_files_changed += 1;
-    } else if matches!(
-        magic(bytes),
-        Some(macho::MH_CIGAM_64 | macho::FAT_MAGIC | macho::FAT_MAGIC_64)
-    ) {
+    } else if is_macho(bytes) {
         check_macho(bytes)?;
         return Ok(true);
     } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
@@ -95,14 +92,6 @@ pub(crate) fn count_renamed(head: &[u8], text: impl FnOnce() -> bool, report: &m
     } else if text() {
         report.text_files_changed += 1;
     }
-}
-
-/// The magic numbers of the Mach-O images that are signed after relocation.
-pub(crate) fn is_macho(bytes: &[u8]) -> bool {
-    matches!(
-        magic(bytes),
-        Some(macho::MH_CIGAM_64 | macho::FAT_MAGIC | macho::FAT_MAGIC_64)
-    )
 }
 
 // CPython 3.11 to 3.15 bytecode (PEP 552): the 16-bit magic number of a
@@ -226,6 +215,19 @@ struct Slice<'a> {
 
 fn magic(bytes: &[u8]) -> Option<u32> {
     bytes.first_chunk().copied().map(u32::from_be_bytes)
+}
+
+/// Whether a file starts like a Mach-O image, which is checked and signed
+/// again when relocation changes it. A Java class starts with FAT_MAGIC too,
+/// then its version, which is at least 45 (JDK 1.0); a universal file has
+/// its slice count there. As with file(1), a smaller number is a universal
+/// file, so unsupported slice counts still fail its checks.
+pub(crate) fn is_macho(bytes: &[u8]) -> bool {
+    match magic(bytes) {
+        Some(macho::MH_CIGAM_64 | macho::FAT_MAGIC_64) => true,
+        Some(macho::FAT_MAGIC) => magic(&bytes[4..]).is_none_or(|count| count < 45),
+        _ => false,
+    }
 }
 
 fn check_macho(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
