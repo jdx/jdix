@@ -320,18 +320,29 @@ fn replay_rechecks_rebuilt_siblings_but_retains_signed_cache_origins() {
     fs::write(src.path().join("flake.nix"), "{}").unwrap();
     let root = LocalFlake::snapshot(src.path(), |_| true).unwrap();
     let plan = root
-        .plan_recorded(&closure, &client, &dirs.store, &dirs.builds, |key| {
-            cache.fetch(key)
-        })
+        .plan_recorded(
+            (&closure, "doc"),
+            &client,
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
         .unwrap();
     let (first, receipt) = plan.execute_trusted(&dirs.prefix, &dirs.prefix).unwrap();
     let path = dirs.builds.parent().unwrap().join("receipt");
     let pin = receipt.publish(&path).unwrap();
     let saved = LocalBuildReceipt::open(&path, pin).unwrap();
+    assert_eq!(saved.store_path(), APP_DOC);
+    let wrong = Dirs::new();
+    assert!(matches!(
+        saved.replay(&root, (&closure, "out"), &client, &dirs.store, &dirs.builds, (&wrong.prefix, &wrong.prefix)),
+        Err(BuildError::Invalid(reason)) if reason.contains("selection mismatch")
+    ));
+    assert_eq!(wrong.prefix.read_dir().unwrap().count(), 0);
     let replay = |dst: &Dirs| {
         saved.replay(
             &root,
-            &closure,
+            (&closure, "doc"),
             &client,
             &dirs.store,
             &dirs.builds,
@@ -340,6 +351,7 @@ fn replay_rechecks_rebuilt_siblings_but_retains_signed_cache_origins() {
     };
     let dst = Dirs::new();
     let second = replay(&dst).unwrap();
+    assert_eq!(second.relocation.objects[0].source.store_path, APP_DOC);
     assert_eq!(second.origins[LIB], Origin::Cache);
     assert_eq!(second.origins, first.origins);
     assert_eq!(second.built, first.built);
@@ -371,11 +383,27 @@ fn recording_checks_unrequested_outputs_before_authorizing_a_build() {
     fs::write(src.path().join("flake.nix"), "{}").unwrap();
     let root = mise_pkg_nix_build::LocalFlake::snapshot(src.path(), |_| true).unwrap();
     let plan = |closure: &FlakeClosure| {
-        root.plan_recorded(closure, &cache.client(), &dirs.store, &dirs.builds, |key| {
-            cache.fetch(key)
-        })
+        root.plan_recorded(
+            (closure, "out"),
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            |key| cache.fetch(key),
+        )
     };
     assert_eq!(plan(&closure).unwrap().plan().builds(), [LIB_DRV, APP_DRV]);
+    let policy = mise_pkg_nix_build::PublicGoProxy::default();
+    let record = |name| {
+        root.plan_recorded_with_public_go_proxy(
+            (&closure, name),
+            &cache.client(),
+            (&dirs.store, &dirs.builds),
+            &policy,
+            |key| cache.fetch(key),
+        )
+    };
+    assert_eq!(record("doc").unwrap().plan().store_path(), APP_DOC);
+    assert!(record("missing").is_err());
     closure
         .derivations
         .get_mut(APP_DRV)

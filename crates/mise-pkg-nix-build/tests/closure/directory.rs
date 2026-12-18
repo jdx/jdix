@@ -56,7 +56,7 @@ fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
     let saved = LocalBuildReceipt::open(&path, pin).unwrap();
     assert_eq!(saved.store_path(), OUT);
     assert!(matches!(
-        saved.replay(&root, &producer, &client, &dirs.store, &dirs.builds, (&dirs.prefix, &dirs.prefix)),
+        saved.replay(&root, (&producer, "out"), &client, &dirs.store, &dirs.builds, (&dirs.prefix, &dirs.prefix)),
         Err(mise_pkg_nix_build::BuildError::Invalid(reason)) if reason.contains("selection mismatch")
     ));
     let replay = |root: &LocalFlake,
@@ -136,7 +136,7 @@ fn directory_recording_requires_explicit_download_and_refuses_file_outputs() {
     ));
     let package = root
         .plan_recorded(
-            &producer,
+            (&producer, "out"),
             &cache.client(),
             &dirs.store,
             &dirs.builds,

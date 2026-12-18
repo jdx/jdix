@@ -30,7 +30,7 @@ struct Inputs {
     narinfos: BTreeMap<String, Option<String>>,
 }
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// Only the version, read before the rest of a receipt.
 #[derive(Deserialize)]
@@ -64,7 +64,7 @@ pub struct LocalBuildReceipt(Record);
 
 #[derive(Serialize, Deserialize, PartialEq)]
 enum Target {
-    Package,
+    Package(String),
     Directory(String),
 }
 
@@ -81,21 +81,20 @@ impl Target {
 
     fn output(&self) -> &str {
         match self {
-            Self::Package => "out",
-            Self::Directory(name) => name,
+            Self::Package(name) | Self::Directory(name) => name,
         }
     }
 }
 
 impl LocalFlake {
-    /// Like [Self::plan] for a local `out` build, retaining signed metadata and
-    /// definite cache misses for offline replay. Supports multi-output
+    /// Like [Self::plan] for a selected `(closure, output_name)`. Retain signed
+    /// metadata and definite cache misses for offline replay. Supports multi-output
     /// builds and native fixed-output downloads. Inspect [ClosurePlan::fetches]
     /// before authorizing downloads via [RecordedPlan::execute_trusted_with_downloads].
     /// For fully cached packages use [ClosurePlan::substitute_recorded].
     pub fn plan_recorded<R: Read>(
         &self,
-        closure: &FlakeClosure,
+        (closure, output): (&FlakeClosure, &str),
         client: &Client,
         store: &Path,
         builds: &Path,
@@ -104,7 +103,7 @@ impl LocalFlake {
         RecordedPlan::prepare(
             self,
             closure,
-            Target::Package,
+            Target::Package(output.to_owned()),
             client,
             (store, builds),
             None,
@@ -118,7 +117,7 @@ impl LocalFlake {
     /// upstream to [RecordedPlan::execute_trusted_with_downloads].
     pub fn plan_recorded_with_public_go_proxy<R: Read>(
         &self,
-        closure: &FlakeClosure,
+        (closure, output): (&FlakeClosure, &str),
         client: &Client,
         directories: (&Path, &Path),
         proxy: &PublicGoProxy,
@@ -127,7 +126,7 @@ impl LocalFlake {
         RecordedPlan::prepare(
             self,
             closure,
-            Target::Package,
+            Target::Package(output.to_owned()),
             client,
             directories,
             Some(proxy),
@@ -202,7 +201,7 @@ impl RecordedPlan {
                 fetch,
             )?,
         };
-        if matches!(target, Target::Package)
+        if matches!(target, Target::Package(_))
             && plan.builds().is_empty()
             && plan.fetches().is_empty()
         {
@@ -309,7 +308,7 @@ impl RecordedPlan {
         output: &Path,
         prefix: &Path,
     ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
-        if self.inputs.target != Target::Package {
+        if !matches!(self.inputs.target, Target::Package(_)) {
             return Err(Invalid("expected a package plan".into()));
         }
         let mut cache = BuildCache::recording();
@@ -405,22 +404,22 @@ impl LocalBuildReceipt {
         Ok(Self(serde_json::from_slice(&bytes)?))
     }
 
-    /// Re-plan offline with the independently authenticated snapshot, closure
-    /// and trusted signing keys. Recheck every recipe and original output
-    /// before relocating into a fresh `(output, prefix)` as in
+    /// Re-plan offline with the independently authenticated snapshot,
+    /// selected `(closure, output_name)` and trusted signing keys. Recheck every
+    /// recipe and original output before relocating into a fresh `(output, prefix)` as in
     /// [ClosurePlan::execute_trusted]. Keep the same private store and builds
     /// exclusively held, immutable and protected from GC. No builder or
     /// download is available, including on any verification failure.
     pub fn replay(
         &self,
         root: &LocalFlake,
-        closure: &FlakeClosure,
+        package: (&FlakeClosure, &str),
         client: &Client,
         store: &Path,
         builds: &Path,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
-        self.replay_with_policy(root, closure, client, (store, builds), None, destination)
+        self.replay_with_policy(root, package, client, (store, builds), None, destination)
     }
 
     /// Like [Self::replay], with current host approvals for the Go recipes
@@ -430,7 +429,7 @@ impl LocalBuildReceipt {
     pub fn replay_with_public_go_proxy(
         &self,
         root: &LocalFlake,
-        closure: &FlakeClosure,
+        package: (&FlakeClosure, &str),
         client: &Client,
         directories: (&Path, &Path),
         proxy: &PublicGoProxy,
@@ -442,7 +441,7 @@ impl LocalBuildReceipt {
         let selected = proxy.restricted_to(self.0.fetched.iter().map(|output| output.drv.clone()));
         self.replay_with_policy(
             root,
-            closure,
+            package,
             client,
             directories,
             Some(&selected),
@@ -453,14 +452,20 @@ impl LocalBuildReceipt {
     fn replay_with_policy(
         &self,
         root: &LocalFlake,
-        closure: &FlakeClosure,
+        package: (&FlakeClosure, &str),
         client: &Client,
         directories: (&Path, &Path),
         proxy: Option<&PublicGoProxy>,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
-        let (plan, result) =
-            self.restore(root, closure, Target::Package, client, directories, proxy)?;
+        let (plan, result) = self.restore(
+            root,
+            package.0,
+            Target::Package(package.1.to_owned()),
+            client,
+            directories,
+            proxy,
+        )?;
         plan.relocate(
             &result.closure,
             result.cached,
@@ -614,7 +619,7 @@ mod tests {
                 snapshot,
                 attribute: String::new(),
                 drv: String::new(),
-                target: Target::Package,
+                target: Target::Package("out".into()),
                 store_path: String::new(),
                 narinfos: BTreeMap::new(),
             },

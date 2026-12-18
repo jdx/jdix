@@ -396,10 +396,10 @@ if let Some((first, receipt)) = ClosurePlan::substitute_recorded(
 
 ### Reuse a trusted local build on Linux
 
-Use this for the `out` output of a package with a local build or native fixed-output download. A derivation can produce several outputs. Replay verifies all of them, including unused siblings and local copies that a signed cache entry superseded. The signed entry keeps its cache origin. Authenticate the snapshot and evaluated closure independently. Use the substitution receipt above for a fully cached package.
+Use this for a selected package output with a local build or native fixed-output download. A derivation can produce several outputs. Replay verifies all of them, including unused siblings and local copies that a signed cache entry superseded. The signed entry keeps its cache origin. Authenticate the snapshot and evaluated closure independently. Use the substitution receipt above for a fully cached package.
 
 ```rust,ignore
-let recorded = root.plan_recorded(&closure, &client, &store, &builds, cache_get)?;
+let recorded = root.plan_recorded((&closure, "dev"), &client, &store, &builds, cache_get)?;
 // Inspect recorded.plan().builds(), the recipes and all their inputs.
 // Continue only after the caller explicitly authorizes this build.
 let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
@@ -409,7 +409,7 @@ let pin = receipt.publish(&receipt_path)?;
 // In another process, recover pin from that trusted state.
 let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
 let replayed = saved.replay(
-    &root, &closure, &client, &store, &builds, (&next_stage, &next_prefix),
+    &root, (&closure, "dev"), &client, &store, &builds, (&next_stage, &next_prefix),
 )?;
 ```
 
@@ -417,7 +417,7 @@ Check `recorded.plan().fetches()` before execution. If a fixed output needs a na
 
 Keep the receipt in a private directory outside the project, store and build trees. Publication creates a new file atomically, refuses replacement and caps the complete receipt at 16 MiB. A local digest beside the receipt provides no independent authentication. Ignore unpinned files left by an interrupted publication. Hold the original store and build directories exclusively and keep the inputs and outputs immutable and protected from collection. Publication does not make these trees durable.
 
-Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, download, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success. All local build receipts use version 4 and include a required target and a `fetched` list, empty for builds without downloads. `open` rejects every other version.
+Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, download, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success. All local build receipts use version 5 and include the output name and target kind and a `fetched` list, empty for builds without downloads. `open` rejects every other version.
 
 ### Replay a generated directory on Linux
 
