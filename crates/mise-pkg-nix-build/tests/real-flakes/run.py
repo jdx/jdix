@@ -231,12 +231,17 @@ def nix_attribute(names, kind):
 
 
 def graph(document):
-    """Normalize a `nix derivation show --recursive` document and find its root."""
+    """Normalize a `nix derivation show --recursive` document and find its root.
+
+    A derivation that names another one only as a source, as
+    `unsafeDiscardOutputDependency` makes it, still references it."""
     derivations = document.get("derivations", document)
     referenced = set()
     for drv in derivations.values():
         inputs = drv.get("inputs", {}).get("drvs", drv.get("inputDrvs", {}))
         referenced.update(inputs)
+        sources = drv.get("inputs", {}).get("srcs", drv.get("inputSrcs", []))
+        referenced.update(strip(s) for s in sources if s.endswith(".drv"))
     roots = sorted(set(derivations) - referenced)
     return derivations, roots
 
