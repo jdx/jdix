@@ -63,6 +63,18 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// A store directory as long as `/nix/store` changes only those bytes, so
 /// every offset, length and string width stays valid in any format, as
 /// with Nix's own hash rewriting. Only Mach-O signatures cover the bytes.
+/// The kind of archive whose headers check the bytes a rename changes: a
+/// ZIP's CRC-32 of each entry, or a tar header's sum of its own bytes.
+pub(crate) fn checksummed_archive(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        Some("ZIP")
+    } else if bytes.get(257..262) == Some(b"ustar") {
+        Some("tar")
+    } else {
+        None
+    }
+}
+
 fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
     // Strings the marshal walk renamed before the stream failed to parse.
     let mut walked = false;
@@ -98,14 +110,24 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         bytes,
         || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
         report,
-    );
+    )?;
     Ok(false)
 }
 
 /// Count a file other than a Mach-O image that renaming the store directory
 /// changed, by its first bytes, or as text when `text` finds it all NUL-free
-/// UTF-8. Any other format is accepted uncounted.
-pub(crate) fn count_renamed(head: &[u8], text: impl FnOnce() -> bool, report: &mut Report) {
+/// UTF-8. Any other format is accepted uncounted, except an archive whose
+/// checksums the rename left stale.
+pub(crate) fn count_renamed(
+    head: &[u8],
+    text: impl FnOnce() -> bool,
+    report: &mut Report,
+) -> io::Result<()> {
+    if let Some(kind) = checksummed_archive(head) {
+        return Err(unsupported(format!(
+            "store reference in a {kind} archive, whose checksums a rename leaves stale"
+        )));
+    }
     if head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n") {
         report.archives_changed += 1;
     } else if python_bytecode(head) {
@@ -115,6 +137,7 @@ pub(crate) fn count_renamed(head: &[u8], text: impl FnOnce() -> bool, report: &m
     } else if text() {
         report.text_files_changed += 1;
     }
+    Ok(())
 }
 
 // CPython 3.11 to 3.15 bytecode (PEP 552): the 16-bit magic number of a

@@ -173,6 +173,15 @@ impl Paths {
         if prefix.as_os_str().len() != STORE.len() - 1 {
             return Err(invalid("expected a store directory as long as /nix/store"));
         }
+        // Spelled plainly, as a join spells it, so every replacement keeps
+        // the length of the reference it replaces.
+        let plain: PathBuf = prefix.components().collect();
+        if !prefix.is_absolute()
+            || plain.as_os_str() != prefix.as_os_str()
+            || prefix.components().any(|c| c == Component::ParentDir)
+        {
+            return Err(invalid("expected a plain absolute store directory"));
+        }
         // Like `/nix/store`, so ASCII-only strings and text stay valid.
         if !prefix.as_os_str().is_ascii() {
             return Err(invalid("expected an ASCII store directory"));
@@ -257,7 +266,11 @@ impl Paths {
             let target = self
                 .target(key)
                 .ok_or_else(|| invalid(format!("unmapped store reference {key}")))?;
-            bytes[start..offset].copy_from_slice(target.as_os_str().as_bytes());
+            let target = target.as_os_str().as_bytes();
+            if target.len() != offset - start {
+                return Err(invalid(format!("{key} maps to a path of another length")));
+            }
+            bytes[start..offset].copy_from_slice(target);
             changed = true;
         }
         Ok(changed)

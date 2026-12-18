@@ -152,7 +152,7 @@ impl CopyState {
             return Err(invalid("file size changed during relocation"));
         }
         if renamed.changed {
-            binary::count_renamed(&renamed.head, || renamed.text, &mut self.report);
+            binary::count_renamed(&renamed.head, || renamed.text, &mut self.report)?;
         }
         file.set_permissions(Permissions::from_mode(if executable {
             0o755
@@ -596,8 +596,9 @@ pub(super) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 // overlap by one byte less see every reference. A reference that reaches the
 // end of a chunk waits for the next one, so its whole name is checked.
 pub(crate) const CHUNK: usize = 1 << 20;
-// Long enough for every format [binary::count_renamed] recognizes.
-const HEAD: usize = 64;
+// Long enough for every format [binary::count_renamed] recognizes, up to
+// the end of a tar header.
+const HEAD: usize = 512;
 
 pub(crate) struct Renamed {
     pub(crate) changed: bool,
