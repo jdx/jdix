@@ -38,7 +38,7 @@ source .buildkite/bootstrap.sh
 # (communique, hk) cannot stop it. mise run and mise x would otherwise install
 # every tool in mise.toml first. The cargo wrapper needs mr-boxington.
 case $task in
-  lint) tools=(mr-boxington cargo-deny jactionlint) ;;
+  lint) tools=(mr-boxington cargo-deny arbitre) ;;
   test) tools=(mr-boxington bats) ;;
   test:cargo) tools=(mr-boxington) ;;
   *)

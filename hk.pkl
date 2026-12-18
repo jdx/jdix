@@ -14,11 +14,11 @@ local linters = new Mapping<String, Step> {
             effect = "write"
         }
     }
-    ["jactionlint"] {
+    ["arbitre"] {
         glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml")
         batch = true
         check = new CommandSpec {
-            command = "jactionlint {{ files }}"
+            command = "arbitre {{ files }}"
             effect = "read"
         }
     }
