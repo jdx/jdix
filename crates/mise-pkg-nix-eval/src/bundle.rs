@@ -123,10 +123,15 @@ impl<'a> Bundle<'a> {
     }
 
     // Exact file access, without the directory fallback used by import.
-    pub(crate) fn read(&self, tree: TreeId, path: &str) -> Result<&str> {
+    pub(crate) fn read(
+        &self,
+        tree: TreeId,
+        path: &str,
+        #[cfg(feature = "verified-sources")] index_catalog: impl FnOnce(&'a str) -> bool,
+    ) -> Result<&str> {
         #[cfg(feature = "verified-sources")]
         if let Some(archive) = &self.archive {
-            return Ok(archive.get(tree, path, false)?.1.text);
+            return archive.read(tree, path, index_catalog);
         }
         self.trees
             .get(tree.0)

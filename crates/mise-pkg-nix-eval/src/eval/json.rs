@@ -1,4 +1,8 @@
 mod encode;
+#[cfg(feature = "verified-sources")]
+mod manifest;
+#[cfg(feature = "verified-sources")]
+pub(super) use manifest::Manifest;
 
 use super::{Eval, Head, Id, MAX_DATA_DEPTH, Thunk};
 use crate::{Error, Result};
@@ -13,19 +17,27 @@ impl<'a> Eval<'a> {
         let Head::String(text) = self.force(arg, depth)? else {
             return Err(Error::Type("string argument to fromJSON"));
         };
+        self.charge(text.len())?;
+        #[cfg(feature = "verified-sources")]
+        if let Some(value) = self.manifest.lookup(&text) {
+            return Ok(value);
+        }
         if text.len() > self.json_bytes {
             return Err(Error::Limit);
         }
-        self.charge(text.len())?;
         // Charge the original bytes before accepting one initial UTF-8 BOM.
         let document = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        self.json_value(document, 0)
+    }
+
+    fn json_value(&mut self, document: &str, depth: usize) -> Result<Head<'a>> {
         let bytes = self.integer_zeros(document)?;
         let mut parser = serde_json::Deserializer::from_slice(&bytes);
         let mut failure = Error::Type("valid JSON document");
         let value = Node {
             eval: self,
             failure: &mut failure,
-            depth: 0,
+            depth,
         }
         .deserialize(&mut parser)
         .and_then(|value| parser.end().map(|()| value));

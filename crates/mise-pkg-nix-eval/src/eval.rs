@@ -100,6 +100,8 @@ impl<'a> Scope<'a> {
 #[derive(Clone)]
 enum Thunk<'a> {
     Pending(&'a Expr, Env<'a>),
+    #[cfg(feature = "verified-sources")]
+    JsonRecord(&'a str),
     Inherited(Id, &'a str),
     // A flake has a single call per lock node. Keep this uncommon payload
     // and the corresponding flake self view out of every arena slot.
@@ -177,6 +179,8 @@ struct Eval<'a> {
     depth_limit: usize,
     toml_bytes: usize,
     json_bytes: usize,
+    #[cfg(feature = "verified-sources")]
+    manifest: json::Manifest<'a>,
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
     #[cfg(feature = "verified-sources")]
@@ -299,6 +303,8 @@ impl<'a> Eval<'a> {
             depth_limit: 96,
             toml_bytes: DEFAULT_TOML_BYTES,
             json_bytes: crate::parse::MAX_SOURCE,
+            #[cfg(feature = "verified-sources")]
+            manifest: Default::default(),
             #[cfg(feature = "verified-sources")]
             identities: Default::default(),
             #[cfg(feature = "verified-sources")]
@@ -581,6 +587,8 @@ impl<'a> Eval<'a> {
             other => other,
         };
         let result = match thunk {
+            #[cfg(feature = "verified-sources")]
+            Thunk::JsonRecord(record) => self.json_record(record)?,
             Thunk::Unsupported(feature) => return Err(Error::Unsupported(feature)),
             Thunk::Alias(target) => return self.force(target, depth),
             Thunk::Busy => return Err(Error::Recursion),

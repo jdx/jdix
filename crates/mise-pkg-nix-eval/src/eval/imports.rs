@@ -110,7 +110,13 @@ impl<'a> Eval<'a> {
             .imports
             .as_ref()
             .ok_or(Error::Unsupported("readFile"))?;
-        let text = imports.bundle.read(tree, path)?;
+        let bundle = imports.bundle;
+        let text = bundle.read(
+            tree,
+            path,
+            #[cfg(feature = "verified-sources")]
+            |source| self.index_manifest(source),
+        )?;
         self.charge(text.len())?;
         if text.contains('\0') {
             return Err(Error::Unsupported("NUL in readFile"));
