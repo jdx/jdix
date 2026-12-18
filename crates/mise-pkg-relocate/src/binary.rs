@@ -170,7 +170,7 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         bytes,
         || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
         report,
-    );
+    )?;
     Ok(false)
 }
 
@@ -182,8 +182,22 @@ pub(crate) fn stale_archive(kind: &str) -> io::Error {
 
 /// Count a file other than a Mach-O image that renaming the store directory
 /// changed, by its first bytes, or as text when `text` finds it all NUL-free
-/// UTF-8. Any other format is accepted uncounted.
-pub(crate) fn count_renamed(head: &[u8], text: impl FnOnce() -> bool, report: &mut Report) {
+/// UTF-8. Any other format is accepted uncounted, except a Mach-O image
+/// [is_macho] doesn't check: 32-bit or big-endian, whose signature the
+/// rename could leave stale.
+pub(crate) fn count_renamed(
+    head: &[u8],
+    text: impl FnOnce() -> bool,
+    report: &mut Report,
+) -> io::Result<()> {
+    if matches!(
+        magic(head),
+        Some(macho::MH_MAGIC | macho::MH_CIGAM | macho::MH_MAGIC_64)
+    ) {
+        return Err(unsupported(
+            "store reference in a 32-bit or big-endian Mach-O image",
+        ));
+    }
     if head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n") {
         report.archives_changed += 1;
     } else if python_bytecode(head) {
@@ -193,6 +207,7 @@ pub(crate) fn count_renamed(head: &[u8], text: impl FnOnce() -> bool, report: &m
     } else if text() {
         report.text_files_changed += 1;
     }
+    Ok(())
 }
 
 // CPython 3.11 to 3.15 bytecode (PEP 552): the 16-bit magic number of a

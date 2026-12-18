@@ -839,6 +839,39 @@ fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
     }
 }
 
+/// Only 64-bit little-endian and universal Mach-O images are checked and
+/// signed again. Another Mach-O image that mentions the store is refused,
+/// whether read whole or streamed; one that doesn't copies unchanged.
+#[test]
+fn store_relocation_refuses_unchecked_mach_o_images() {
+    let streamed = crate::tree::INPUT_LIMIT as usize + 1;
+    for magic in [
+        [0xce, 0xfa, 0xed, 0xfe],
+        [0xfe, 0xed, 0xfa, 0xce],
+        [0xfe, 0xed, 0xfa, 0xcf],
+    ] {
+        for size in [256, streamed] {
+            let mut image = magic.to_vec();
+            image.resize(size, 0);
+            let source = tempfile::tempdir().unwrap();
+            let trees = sources(source.path());
+            let path = trees[1].1.join("image");
+            fs::write(&path, &image).unwrap();
+            let store = store_dir();
+            relocate_store(&trees, store.path()).unwrap();
+            let copy = store.path().join(&LIB["/nix/store/".len()..]).join("image");
+            assert!(fs::read(copy).unwrap() == image, "{magic:x?} {size}");
+
+            let mention = format!("{TOOL}/bin/sh");
+            image[32..32 + mention.len()].copy_from_slice(mention.as_bytes());
+            fs::write(&path, &image).unwrap();
+            let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            assert!(error.to_string().contains("big-endian Mach-O"), "{error}");
+        }
+    }
+}
+
 /// The archive check reads the original bytes. A store directory can write
 /// `ustar` where a tar header has its magic, or a damaged header's bytes,
 /// and neither makes another file an archive.

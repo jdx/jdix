@@ -159,7 +159,7 @@ impl CopyState {
             if let Some(kind) = archive {
                 return Err(binary::stale_archive(kind));
             }
-            binary::count_renamed(&renamed.head, || renamed.text, &mut self.report);
+            binary::count_renamed(&renamed.head, || renamed.text, &mut self.report)?;
         }
         file.set_permissions(Permissions::from_mode(if executable {
             0o755
