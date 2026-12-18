@@ -104,7 +104,9 @@ fn lock_area(area: &Path, device: u64, uid: u32) -> io::Result<File> {
             "expected a private snapshot staging directory",
         ));
     }
-    directory.lock()?;
+    rustix::io::retry_on_intr(|| {
+        rustix::fs::flock(&directory, rustix::fs::FlockOperation::LockExclusive)
+    })?;
     let current = fs::symlink_metadata(area)?;
     if current.dev() != device || current.ino() != metadata.ino() {
         return Err(io::Error::other("snapshot staging directory changed"));
