@@ -770,3 +770,43 @@ fn reopenable_caches_keep_directory_inputs_out_of_memory() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(cached.archives().is_err());
 }
+
+// Past the open-file allowance, a cache file is read into memory and closed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn reopenable_caches_keep_a_bounded_number_of_files_open() {
+    let cache = FileCache(tempfile::tempdir().unwrap());
+    let other = github_tarball(b"{ outputs = _: { answer = 42; }; }\n");
+    let other = mise_pkg_store::source::nar_from_unpinned_tarball(&other, Default::default())
+        .unwrap()
+        .0
+        .archive
+        .nar()
+        .unwrap()
+        .into_owned();
+    let nars = [expected_nar(), other];
+    for nar in &nars {
+        super::SourceCache::store(&cache, &sri(nar), nar).unwrap();
+    }
+    let lock = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"lib": "lib", "other": "other"}},
+        "lib": github(&sri(&nars[0]), json!({})),
+        "other": github(&sri(&nars[1]), json!({})),
+    }})
+    .to_string();
+    for (files, kept) in [(0, 0), (1, 1), (2, 2)] {
+        let fetched = FetchedSources::fetch_inner::<&[u8]>(
+            &lock,
+            digest(&lock),
+            &cache,
+            false,
+            files,
+            |_| panic!("unexpected network"),
+        )
+        .unwrap();
+        let open = fetched.nars.iter().filter(|nar| !nar.is_resident());
+        assert_eq!(open.count(), kept);
+        assert_eq!(fetched.nar("lib").unwrap().unwrap(), nars[0]);
+        assert_eq!(fetched.nar("other").unwrap().unwrap(), nars[1]);
+    }
+}

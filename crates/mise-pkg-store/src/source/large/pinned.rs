@@ -15,7 +15,7 @@ pub use reader::ReadNarError;
 /// index from a cache is trusted. Every load must authenticate its own bytes.
 ///
 /// The archive and its index are kept together. An archive read with
-/// [TarballLimits::read_nar_file] keeps only the index, its link targets and
+/// `TarballLimits::read_nar_file` keeps only the index, its link targets and
 /// a digest of each 16 KiB block. It reads file bodies and copied subtrees
 /// from the file on demand and checks every block against its digest.
 pub struct PinnedArchive {

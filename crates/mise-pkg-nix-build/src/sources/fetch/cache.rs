@@ -62,18 +62,26 @@ pub(super) enum Cached<'a> {
     Reader(Box<dyn Read + 'a>),
 }
 
-/// Prefer a file for a directory input. A regular-file input is small and
-/// always read into memory.
+/// Prefer a file for a directory input while `keep` allows retaining one.
+/// A regular-file input is small and always read into memory, as is a
+/// directory input once no more files may stay open: its file is then read
+/// like a stream and closed. A failed [SourceCache::open_file] falls back
+/// to [SourceCache::open], which is verified the same way.
 pub(super) fn open<'a>(
     cache: &'a dyn SourceCache,
     hash: &str,
     file: bool,
+    keep: bool,
 ) -> io::Result<Option<Cached<'a>>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if !file && let Some(entry) = cache.open_file(hash)? {
-        return Ok(Some(Cached::File(entry)));
+    if !file && let Ok(Some(entry)) = cache.open_file(hash) {
+        return Ok(Some(if keep {
+            Cached::File(entry)
+        } else {
+            Cached::Reader(Box::new(entry))
+        }));
     }
-    let _ = file;
+    let _ = (file, keep);
     Ok(cache.open(hash)?.map(Cached::Reader))
 }
 

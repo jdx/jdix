@@ -254,11 +254,13 @@ impl Chunks<'_, '_> {
             self.oversized = true;
             return Err(invalid("source NAR exceeds size limit"));
         }
-        self.base = self.read;
-        self.read += len as u64;
+        // An empty refill at the end keeps the consumed position, so a NAR
+        // that ends on a chunk boundary still reports its own size.
         if len == 0 {
             return Ok(false);
         }
+        self.base = self.read;
+        self.read += len as u64;
         let chunk = Arc::new(buf);
         self.whole.feed(&chunk)?;
         self.blocks.feed(&chunk)?;

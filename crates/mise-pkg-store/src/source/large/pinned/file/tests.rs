@@ -94,6 +94,37 @@ fn file_backed_archives_index_and_read_like_resident_ones() {
 }
 
 #[test]
+fn archives_ending_on_a_chunk_boundary_keep_their_size() {
+    let nar_of = |len: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("f"), vec![b'x'; len]).unwrap();
+        (dir, nar_from_directory(&root, |_| true).unwrap())
+    };
+    let overhead = nar_of(0).1.len();
+    for size in [CHUNK - 8, CHUNK, CHUNK + 8, 2 * CHUNK] {
+        let (dir, nar) = nar_of(size - overhead);
+        assert_eq!(nar.len(), size);
+        let pin = nar_hash(&nar);
+        let memory = limits().verify_nar(nar.clone(), &pin).unwrap();
+        for parallel in [true, false] {
+            let archive = limits()
+                .read_nar_file_with(write(&dir, &nar), &pin, parallel)
+                .unwrap();
+            assert_eq!(archive.nar_size(), size, "{size}");
+            assert_eq!(archive.nar().unwrap(), nar);
+            let (lazy, resident) = (archive.index().unwrap(), memory.index().unwrap());
+            assert_eq!(
+                lazy.copied_nar_metered("", |_| Ok(())).unwrap(),
+                resident.copied_nar_metered("", |_| Ok(())).unwrap()
+            );
+            assert_eq!(lazy.file("f").unwrap(), resident.file("f").unwrap());
+        }
+    }
+}
+
+#[test]
 fn a_changed_or_truncated_file_fails_closed_after_verification() {
     let (dir, nar) = tree();
     let pin = nar_hash(&nar);

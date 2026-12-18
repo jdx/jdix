@@ -10,6 +10,9 @@ use std::io::{self, Read};
 // further limited by LargeSource: 256 MiB and 100,000 entries.
 const MAX_NAR_BYTES: usize = 1 << 30;
 const MAX_ENTRIES: usize = 400_000;
+// Cache files kept open for on-demand reads. Further inputs are read into
+// memory, so a large lock cannot exhaust the process's descriptors.
+const MAX_FILES: usize = 64;
 
 mod cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -119,9 +122,14 @@ impl FetchedSources {
         cache: &dyn SourceCache,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        Self::fetch_inner(lock, lock_sha256, cache, false, |request: &Request<'_>| {
-            fetch(request.url)
-        })
+        Self::fetch_inner(
+            lock,
+            lock_sha256,
+            cache,
+            false,
+            MAX_FILES,
+            |request: &Request<'_>| fetch(request.url),
+        )
     }
 
     /// Like [Self::fetch_cached] with a transport that can also send the
@@ -151,7 +159,7 @@ impl FetchedSources {
         cache: &dyn SourceCache,
         send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        Self::fetch_inner(lock, lock_sha256, cache, true, send)
+        Self::fetch_inner(lock, lock_sha256, cache, true, MAX_FILES, send)
     }
 
     /// The `sourceInfo` metadata of a fetched `git` node, or `None` for
@@ -165,6 +173,7 @@ impl FetchedSources {
         lock_sha256: [u8; 32],
         cache: &dyn SourceCache,
         git: bool,
+        mut files: usize,
         mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
         if lock.len() > 256 * 1024 {
@@ -241,7 +250,7 @@ impl FetchedSources {
                 Location::Git { last_modified, rev_count, .. }
                     if last_modified.is_some() || rev_count.is_some()
             );
-            let absent = claims && cache::open(cache, key.1, key.2)?.is_none();
+            let absent = claims && cache::open(cache, key.1, key.2, false)?.is_none();
             groups.push((key, pin, shared, absent));
         }
         for ((url, nar_hash, file), pin, shared, absent) in groups {
@@ -254,7 +263,7 @@ impl FetchedSources {
             let cached = if absent {
                 None
             } else {
-                cache::open(cache, nar_hash, file)?
+                cache::open(cache, nar_hash, file, files > 0)?
             };
             let (archive, count) = if let Some(cached) = cached {
                 cache::verify(cached, nar_hash, limits, shared[0], file)?
@@ -290,8 +299,15 @@ impl FetchedSources {
                 };
                 cache.store(nar_hash, &input.0.nar()?)?;
                 downloads += 1;
-                reopen(cache, nar_hash, limits, file).unwrap_or(input)
+                if files > 0 {
+                    reopen(cache, nar_hash, limits, file).unwrap_or(input)
+                } else {
+                    input
+                }
             };
+            if !archive.is_resident() {
+                files -= 1;
+            }
             nar_bytes -= archive.nar_size() * copies;
             entries -= count * copies;
             for label in shared {
