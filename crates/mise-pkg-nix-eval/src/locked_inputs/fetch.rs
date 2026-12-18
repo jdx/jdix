@@ -48,9 +48,10 @@ pub struct FetchPin {
 
 #[cfg(feature = "verified-sources")]
 impl FetchPin {
-    // Narrow literal identities only. The caller may construct a FetchPin
-    // directly, so do not assume it went through parse_git.
-    pub(crate) fn shallow_git_tree(&self) -> Option<(&str, &str, u64)> {
+    /// Return the literal HTTPS URL, full revision and committer time for
+    /// a supported shallow Git fetchTree pin with a canonical NAR hash.
+    /// Validates the shape only. The caller must authenticate the binding.
+    pub fn shallow_git_tree(&self) -> Option<(&str, &str, u64)> {
         let Location::Git {
             url,
             rev,
@@ -61,6 +62,16 @@ impl FetchPin {
         else {
             return None;
         };
+        Self::shallow_request(url, rev, Some(&self.nar_hash))?;
+        i64::try_from(*time)
+            .ok()
+            .map(|_| (url.as_str(), rev.as_str(), *time))
+    }
+
+    pub(crate) fn shallow_request(url: &str, rev: &str, hash: Option<&str>) -> Option<()> {
+        if url.len() > 4096 || hash.is_some_and(|h| !sha256_sri(h)) {
+            return None;
+        }
         let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
         let (owner, repo) = path.split_once('/')?;
         let owner = match host {
@@ -68,13 +79,11 @@ impl FetchPin {
             "git.sr.ht" => owner.strip_prefix('~')?,
             _ => return None,
         };
-        (url.len() <= 4096
-            && component(owner)
+        (component(owner)
             && component(repo.strip_suffix(".git").unwrap_or(repo))
             && super::source::revision(rev)
-            && !rev.bytes().all(|b| b == b'0')
-            && i64::try_from(*time).is_ok())
-        .then_some((url, rev, *time))
+            && !rev.bytes().all(|b| b == b'0'))
+        .then_some(())
     }
 }
 

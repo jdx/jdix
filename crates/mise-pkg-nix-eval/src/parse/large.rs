@@ -2,7 +2,7 @@
 //! Validate each field now, keeping its source, position and free variables.
 //! Only fields that evaluation actually forces get a persistent syntax tree.
 use super::{
-    Bindings, Expr, IdentifierOrder, Name, ParseState, Parser, Position, position::Cursor,
+    Bindings, Expr, IdentifierOrder, Name, ParseState, Parser, Position, Token, position::Cursor,
     tokenize, validate,
 };
 use crate::{Error, Result, bundle::Origin};
@@ -38,25 +38,61 @@ pub(super) fn parse(
     }
     let state = ParseState::archive(MAX_TOKENS, MAX_BYTES);
     let tokens = tokenize(source, true, &state)?;
-    let origin = Rc::new(origin);
+    let opening = trailing_set(&tokens)?;
     let mut parser = Parser {
+        compact: Some((opening, source)),
         stop: tokens.len().saturating_sub(FIELD_TOKENS),
         cursor: Some(Cursor::new(file, source)),
-        origin: Some(origin.clone()),
+        origin: Some(Rc::new(origin)),
         tokens: &tokens,
     };
-    // The optional function parameters and each field parse independently
-    // in bounded token windows, using the normal Nix grammar.
-    let mut params = Vec::new();
-    while let Some(param) = parser.parameter(params.len())? {
-        if params.len() >= 62 {
-            return Err(Error::Limit);
-        }
-        params.push(param);
-    }
-    if !parser.eat("{") {
+    let expr = parser.expression(0)?;
+    if parser.compact.is_some() || parser.tokens.len() != 1 {
         return Err(Error::Limit);
     }
+    // Symbol order is fixed by the original file, never by demand order.
+    order.record(&tokens, RETAINED_TOKENS)?;
+    Ok(expr)
+}
+
+// Let the ordinary grammar parse the wrapper, including a let expression
+// or a call like makeScope scope (self: { ... }). Keep the entire wrapper
+// within the existing header budget. The lexer includes interpolation
+// braces in the surrounding string or path segments.
+fn trailing_set(tokens: &[Token<'_>]) -> Result<usize> {
+    let (last, close) = tokens
+        .iter()
+        .enumerate()
+        .rev()
+        .skip(1)
+        .find(|(_, token)| token.text != ")")
+        .ok_or(Error::Limit)?;
+    if close.text != "}" {
+        return Err(Error::Limit);
+    }
+    let mut depth = 1;
+    for (i, token) in tokens[..last].iter().enumerate().rev() {
+        if token.text.ends_with('{') {
+            depth -= 1;
+            if depth == 0 {
+                if token.text != "{" || i + tokens.len() - last - 1 > FIELD_TOKENS {
+                    return Err(Error::Limit);
+                }
+                return Ok(token.offset);
+            }
+        }
+        if token.text.starts_with('}') {
+            depth += 1;
+        }
+    }
+    Err(Error::Limit)
+}
+
+pub(super) fn set(parser: &mut Parser<'_>, source: &str, depth: usize) -> Result<Expr> {
+    if depth > 62 {
+        return Err(Error::Limit);
+    }
+    let origin = parser.origin.clone().ok_or(Error::Limit)?;
     let remaining = Rc::new(Cell::new(RETAINED_TOKENS));
     let mut free_budget = RETAINED_TOKENS;
     let mut fields = Box::<Bindings>::default();
@@ -69,14 +105,14 @@ pub(super) fn parse(
             return Err(Error::Limit);
         }
         let pos = parser.position();
-        let Name::Static(key) = parser.name(params.len())? else {
+        let Name::Static(key) = parser.name(depth)? else {
             return Err(Error::Limit);
         };
         parser.expect("=", "equals sign")?;
         let start = parser.tokens[0].offset;
         let count = parser.tokens.len();
         let part_pos = parser.position().ok_or(Error::Limit)?;
-        let value = parser.expression(params.len() + 1)?;
+        let value = parser.expression(depth + 1)?;
         let end = parser.tokens[0].offset;
         let free = validate::free_names(&value)?;
         free_budget = free_budget.checked_sub(free.len()).ok_or(Error::Limit)?;
@@ -92,22 +128,12 @@ pub(super) fn parse(
         parser.expect(";", "semicolon")?;
         fields.assign(Name::Static(key), Expr::Compact(Box::new(part)), pos)?;
     }
-    if parser.tokens.len() != 1 {
-        return Err(Error::Limit);
-    }
-    // Symbol order is fixed by the original file, never by demand order.
-    order.record(&tokens, RETAINED_TOKENS)?;
-    let mut result = Expr::Set {
+    // Only bounded closing parentheses and the end marker remain.
+    parser.stop = 0;
+    Ok(Expr::Set {
         recursive: false,
         fields,
-    };
-    for param in params.into_iter().rev() {
-        result = Expr::Lambda(Box::new(super::Lambda {
-            param,
-            body: result,
-        }));
-    }
-    Ok(result)
+    })
 }
 
 impl Part {
@@ -140,6 +166,7 @@ impl Part {
             return Err(Error::Limit);
         }
         let mut parser = Parser {
+            compact: None,
             stop: 0,
             cursor: Some(Cursor::resume(&self.source, self.pos.clone())),
             origin: Some(self.origin.clone()),

@@ -199,3 +199,5 @@ fn rejects_bad_command_and_setup_cannot_exit_early_with_success() {
     assert_eq!(output.status.code(), Some(125), "{output:?}");
     assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
 }
+
+mod snapshot;

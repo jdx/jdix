@@ -105,7 +105,7 @@ impl CachedProgram {
         Self::stage_checked(root, executable, &BTreeSet::new(), store, clients, fetch)
     }
 
-    fn stage_checked<R: Read>(
+    pub(super) fn stage_checked<R: Read>(
         root: &str,
         executable: Option<&Path>,
         imported_outputs: &BTreeSet<String>,

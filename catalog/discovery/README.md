@@ -193,6 +193,47 @@ object count and byte totals, and the number of remaining jobs.
 Use the independent approval path to review project identity and verify
 serving-cache evidence before exporting rows.
 
+## Schedule discovery on GitHub Actions
+
+On `main`, dispatch **Nix candidate discovery** with `restart` once. This
+saves the verified channel pin before the first collection request. Dispatch
+again without `restart` to advance it. Set the repository variable
+`NIX_DISCOVERY_ENABLED=true` to run every six hours. This workflow needs
+only read access to repository contents and Actions. It has no publishing,
+signing or native execution steps.
+
+Each run restores the latest successful main run of this workflow, checks
+the artifact digest and the inventory of workspace files, then advances up
+to six pages of 20 jobs and 128 cache requests each. Throttling and pending
+retries stop the run early. No new page starts after the first 20 minutes
+of the 45-minute job, leaving time for the final page and artifact upload.
+The runner carries only the active release into
+the next artifact. A new approval digest starts a new sweep. A completed
+sweep allows a fresh channel lookup on the next run.
+
+Download `discovery-<run id>` from the successful run. Its `checkpoint.json`
+describes the last page and the files used for resumption. Collection runs
+also include `report/result.json` and `report/candidates/` for independent
+review. All evidence comes from public sources. Treat artifacts as public,
+unapproved data. Never add secrets or private receipts to this workspace.
+
+Artifacts expire after three days. Use a **new dispatch** to retry. The
+workflow queues up to 100 waiting runs so another dispatch cannot replace
+a pending restart. The runner walks workflow history across pages, ignoring
+disabled schedule ticks with a confirmed skipped job. If a higher-numbered
+scan has already succeeded, even a restart or manual recovery stops. Dispatch
+a new run to apply that request after the newer checkpoint.
+
+Avoid GitHub's **Re-run all jobs**. Only the first attempt can upload a
+checkpoint, and a rerun can remove that artifact. Restore checks the
+original attempt and stops if a successful checkpoint is missing or
+expired. To recover, find an earlier successful main run with a retained
+artifact. Enter the numeric ID from its Actions run URL in `recover_run`
+on a new dispatch. This discards progress after that checkpoint and
+applies the same identity and digest checks as an automatic resume.
+If no checkpoint remains, use `restart` to begin again. The two inputs
+are mutually exclusive. The upload limit is 1 GiB uncompressed.
+
 ## Compare pinned releases for updates
 
 To locate archived releases for reviewed nixpkgs revisions, pass their full

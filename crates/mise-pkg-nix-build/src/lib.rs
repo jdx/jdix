@@ -63,7 +63,7 @@ mod sources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::SubstitutionReceipt;
 #[cfg(target_os = "linux")]
-pub use closure::{LocalBuildReceipt, RecordedPlan};
+pub use closure::{GoVendorPackage, LocalBuildReceipt, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -89,9 +89,12 @@ pub use derivation::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits};
+pub use mise_pkg_nix_eval::locked_inputs::nixos_release_path;
 pub use mise_pkg_nix_eval::verified::{Installable, ResolvedInstallable};
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FetchedSources, FlakeSources, GitSourceInfo, Request, SourceCache};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};

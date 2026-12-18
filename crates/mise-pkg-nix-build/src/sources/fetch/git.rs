@@ -8,6 +8,8 @@ use mise_pkg_store::source::{PinnedArchive, TarballLimits};
 use std::collections::HashSet;
 use std::io::{self, Read};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) mod demand;
 mod pack;
 mod pkt;
 mod tree;
@@ -60,6 +62,21 @@ struct Fetch {
     limits: pack::Limits,
 }
 
+impl Fetch {
+    fn snapshot(deepen: bool, limits: TarballLimits, max_transfer: usize) -> Self {
+        Self {
+            deepen,
+            filter_trees: false,
+            max_transfer,
+            limits: pack::Limits {
+                // At most one tree or blob per node, plus the commit.
+                objects: limits.entries.saturating_add(1),
+                inflated: limits.nar_bytes.saturating_mul(2).saturating_add(16 << 20),
+            },
+        }
+    }
+}
+
 /// Fetch `pin.rev`, serialize its tree as a NAR and return it only if it
 /// matches `nar_hash`, together with its node count. A locked
 /// `lastModified` and `revCount` must match the fetched commit.
@@ -70,85 +87,26 @@ pub(super) fn download<R: Read>(
     limits: TarballLimits,
     label: &str,
 ) -> Result<(PinnedArchive, usize), BuildError> {
-    let fail = |err: io::Error| {
-        let message = format!("source node {label:?}: {err}");
-        match err.kind() {
-            io::ErrorKind::Unsupported => BuildError::Unsupported(message),
-            _ => BuildError::Invalid(message),
-        }
-    };
+    let fail = |e| failure(label, e);
     let rev = tree::hex_id(pin.rev.as_bytes())
         .ok_or_else(|| BuildError::Invalid(format!("source node {label:?}: invalid git rev")))?;
-    let base = pin.url.trim_end_matches('/');
-    let refs_url = format!("{base}/info/refs?service=git-upload-pack");
-    let advertisement = transfer(
-        send,
-        &Request {
-            url: &refs_url,
-            headers: &[("Git-Protocol", "version=2")],
-            body: None,
-        },
-        MAX_ADVERTISEMENT,
-        label,
-    )?;
-    let caps = capabilities(&advertisement).map_err(fail)?;
-    let upload_url = format!("{base}/git-upload-pack");
-    // Transport failures and budget overruns are final. A protocol error is
-    // returned inside, so the caller can tell a server refusal apart.
+    let remote = Remote::connect(send, pin.url, label)?;
+    let caps = &remote.caps;
     let mut upload = |fetch: Fetch| -> Result<io::Result<Objects>, BuildError> {
-        let body = request(&caps, &rev, fetch);
-        let response = transfer(
-            send,
-            &Request {
-                url: &upload_url,
-                headers: &UPLOAD_PACK_HEADERS,
-                body: Some(&body),
-            },
-            fetch.max_transfer,
-            label,
-        )?;
+        let response = remote.upload(send, rev, fetch)?;
         Ok(packfile(&response).and_then(|pack| pack::parse(&pack, fetch.limits)))
     };
 
     // A compressed pack can exceed the NAR through headers and
     // incompressible content, as for tarballs.
-    let tree_fetch = Fetch {
-        deepen: caps.shallow,
-        filter_trees: false,
-        max_transfer: limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
-        limits: pack::Limits {
-            // A commit, its trees and its blobs: at most one object per
-            // node, plus the commit.
-            objects: limits.entries.saturating_add(1),
-            inflated: limits.nar_bytes.saturating_mul(2).saturating_add(16 << 20),
-        },
-    };
+    let tree_fetch = Fetch::snapshot(
+        caps.shallow,
+        limits,
+        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
+    );
     let objects = upload(tree_fetch)?.map_err(fail)?;
-    let commit = match objects.get(&rev) {
-        Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
-        Some(_) => return Err(fail(invalid("git rev is not a commit"))),
-        None => return Err(fail(invalid("git pack does not contain the locked rev"))),
-    };
-    if pin.last_modified.is_some_and(|time| time != commit.time) {
-        return Err(BuildError::Invalid(format!(
-            "source node {label:?}: lastModified mismatch: locked {}, commit has {}",
-            pin.last_modified.unwrap_or_default(),
-            commit.time
-        )));
-    }
-    let (nar, entries) = tree::nar(
-        &objects,
-        &commit.tree,
-        tree::Limits {
-            bytes: limits.nar_bytes,
-            entries: limits.entries,
-        },
-    )
-    .map_err(fail)?;
-    let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
-        BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
-    })?;
-    let entries = archive.entries().max(entries);
+    let (archive, entries) =
+        verify_tree(&objects, rev, pin.last_modified, nar_hash, limits, label)?;
     // Without shallow support, the tree fetch already holds the history.
     let counted = (pin.rev_count.is_some() && !tree_fetch.deepen)
         .then(|| rev_count(&objects, rev))
@@ -187,6 +145,106 @@ pub(super) fn download<R: Read>(
             )));
         }
     }
+    Ok((archive, entries))
+}
+
+fn failure(label: &str, err: io::Error) -> BuildError {
+    let message = format!("source node {label:?}: {err}");
+    match err.kind() {
+        io::ErrorKind::Unsupported => BuildError::Unsupported(message),
+        _ => BuildError::Invalid(message),
+    }
+}
+
+struct Remote<'a> {
+    label: &'a str,
+    caps: Capabilities,
+    upload_url: String,
+}
+
+impl<'a> Remote<'a> {
+    fn connect<R: Read>(
+        send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+        url: &str,
+        label: &'a str,
+    ) -> Result<Self, BuildError> {
+        let base = url.trim_end_matches('/');
+        let refs_url = format!("{base}/info/refs?service=git-upload-pack");
+        let advertisement = transfer(
+            send,
+            &Request {
+                url: &refs_url,
+                headers: &[("Git-Protocol", "version=2")],
+                body: None,
+            },
+            MAX_ADVERTISEMENT,
+            label,
+        )?;
+        let caps = capabilities(&advertisement).map_err(|e| failure(label, e))?;
+        let upload_url = format!("{base}/git-upload-pack");
+        Ok(Self {
+            label,
+            caps,
+            upload_url,
+        })
+    }
+
+    // Keep transport errors separate from protocol refusals so a server
+    // refusing a history filter never masks a budget or transport failure.
+    fn upload<R: Read>(
+        &self,
+        send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+        rev: Oid,
+        fetch: Fetch,
+    ) -> Result<Vec<u8>, BuildError> {
+        let body = request(&self.caps, &rev, fetch);
+        transfer(
+            send,
+            &Request {
+                url: &self.upload_url,
+                headers: &UPLOAD_PACK_HEADERS,
+                body: Some(&body),
+            },
+            fetch.max_transfer,
+            self.label,
+        )
+    }
+}
+
+fn verify_tree(
+    objects: &Objects,
+    rev: Oid,
+    last_modified: Option<u64>,
+    nar_hash: &str,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, usize), BuildError> {
+    let fail = |e| failure(label, e);
+    let commit = match objects.get(&rev) {
+        Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
+        Some(_) => return Err(fail(invalid("git rev is not a commit"))),
+        None => return Err(fail(invalid("git pack does not contain the locked rev"))),
+    };
+    if last_modified.is_some_and(|time| time != commit.time) {
+        return Err(BuildError::Invalid(format!(
+            "source node {label:?}: lastModified mismatch: locked {}, commit has {}",
+            last_modified.unwrap_or_default(),
+            commit.time
+        )));
+    }
+    let (nar, entries) = tree::nar(
+        objects,
+        &commit.tree,
+        tree::Limits {
+            bytes: limits.nar_bytes,
+            entries: limits.entries,
+        },
+    )
+    .map_err(fail)?;
+    let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
+        BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
+    })?;
+    let entries = archive.entries().max(entries);
     Ok((archive, entries))
 }
 

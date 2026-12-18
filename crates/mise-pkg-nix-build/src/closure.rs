@@ -27,7 +27,7 @@ pub use program::{CachedProgram, CachedProgramReceipt, GoVendorLimits, GoVendorO
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
 #[cfg(target_os = "linux")]
-pub use replay::{LocalBuildReceipt, RecordedPlan};
+pub use replay::{GoVendorPackage, LocalBuildReceipt, RecordedPlan};
 
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.
@@ -1018,16 +1018,7 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         if self.objects.contains_key(path) {
             return Ok(true);
         }
-        let hash = store_name(path)?
-            .split_once('-')
-            .map(|(hash, _)| hash)
-            .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
-        let key = format!("{hash}.narinfo");
-        match self.transport.get(&key) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(BuildError::Fetch { url: key, source }),
-        }
+        self.transport.probe(path)
     }
 
     fn install(&mut self, path: &str) -> Result<(), BuildError> {
@@ -1083,6 +1074,19 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
         Self {
             fetch,
             narinfos: HashMap::new(),
+        }
+    }
+
+    fn probe(&mut self, path: &str) -> Result<bool, BuildError> {
+        let hash = store_name(path)?
+            .split_once('-')
+            .map(|(hash, _)| hash)
+            .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
+        let key = format!("{hash}.narinfo");
+        match self.get(&key) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(BuildError::Fetch { url: key, source }),
         }
     }
 

@@ -104,6 +104,12 @@ impl<'a> Eval<'a> {
                     };
                     (index, base + index)
                 }
+                Frame::Pattern(bindings) => {
+                    let (index, true) = self.field_index(bindings, name)? else {
+                        continue;
+                    };
+                    (index, bindings[index].1)
+                }
                 Frame::Shared(fields) => {
                     let (index, true) = fields.index_from(self, 0, name)? else {
                         continue;
@@ -178,5 +184,34 @@ fn an_argument_costs_the_same_to_search_as_one_shared_field() {
         assert_eq!(before - between, between - eval.budget);
         let address = |(slot, id): (LexicalSlot, Id)| (slot.parents, slot.index, id);
         assert_eq!(arg.map(address), field.map(address));
+    }
+}
+
+#[test]
+fn pattern_bindings_preserve_lexical_addresses_and_charges() {
+    use std::rc::Rc;
+
+    let names = ["a".to_owned(), "alias".to_owned(), "longer".to_owned()];
+    let (expr, order) = crate::parse::parse("1").unwrap();
+    let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
+    let pattern = env.extend(Frame::Pattern(Box::new([
+        (&names[0], 3),
+        (&names[1], 0),
+        (&names[2], 15),
+    ])));
+    let shared = env.extend(Frame::Shared(Rc::new(
+        vec![("a".into(), 3), ("alias".into(), 0), ("longer".into(), 15)].into(),
+    )));
+    for name in ["a", "alias", "longer", "b", "missing", "builtins"] {
+        let before = eval.budget;
+        let binding = eval.lexical(name, &pattern).unwrap();
+        let between = eval.budget;
+        let field = eval.lexical(name, &shared).unwrap();
+        assert_eq!(before - between, between - eval.budget);
+        let address = |(slot, id): (LexicalSlot, Id)| (slot.parents, slot.index, id);
+        assert_eq!(binding.map(address), field.map(address));
+        if let Some((0, index, id)) = binding.map(address) {
+            assert_eq!(pattern.binding(index as usize), Some(id));
+        }
     }
 }

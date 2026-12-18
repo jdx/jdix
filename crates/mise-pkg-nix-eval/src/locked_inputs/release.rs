@@ -1,30 +1,62 @@
-//! Recognize Nix's locked unstable-channel archives without following the
+//! Recognize Nix's locked channel archives without following the
 //! channel URL or consulting a registry. The full lock and NAR remain required.
 
 use super::source::{revision, sha256_sri};
 use super::{Error, Forge, Source, wire};
 
-// A release name ends in the first twelve digits of its full revision.
-// Only accept the two channel layouts and exact archive filenames.
-fn channel(path: &str, rev: &str) -> Option<&'static str> {
-    let (channel, suffix) = if let Some(name) = path.strip_prefix("nixos/unstable/nixos-") {
-        ("nixos-unstable", name)
+/// Return the exact relative archive key of an official NixOS stable,
+/// NixOS unstable or nixpkgs unstable release URL. Moving channel URLs,
+/// queries, fragments, encoded paths and other origins are rejected.
+///
+/// This checks syntax only. Use a fixed HTTPS origin with no redirects,
+/// authenticate the lock independently and verify the unpacked NAR.
+pub fn nixos_release_path(url: &str) -> Option<&str> {
+    release(url).map(|release| release.path)
+}
+
+struct Release<'a> {
+    path: &'a str,
+    channel: &'a str,
+    short_rev: &'a str,
+}
+
+fn release(url: &str) -> Option<Release<'_>> {
+    let path = url.strip_prefix("https://releases.nixos.org/")?;
+    if !super::fetch::https_url(url) {
+        return None;
+    }
+    let (name, file) = path.rsplit_once('/')?;
+    let (stem, short_rev) = name.rsplit_once('.')?;
+    // Unstable channels use YY.MMpreBUILD. Stable NixOS releases repeat
+    // the series in the directory and in the channel name before .BUILD.
+    let (channel, (series, build)) = if let Some(v) = stem.strip_prefix("nixos/unstable/nixos-") {
+        ("nixos-unstable", v.split_once("pre")?)
+    } else if let Some(v) = stem.strip_prefix("nixpkgs/nixpkgs-") {
+        ("nixpkgs-unstable", v.split_once("pre")?)
     } else {
-        ("nixpkgs-unstable", path.strip_prefix("nixpkgs/nixpkgs-")?)
+        let (dir, release) = stem.strip_prefix("nixos/")?.split_once('/')?;
+        let (channel, build) = release.rsplit_once('.')?;
+        if channel.strip_prefix("nixos-")? != dir {
+            return None;
+        }
+        (channel, (dir, build))
     };
-    let (release, file) = suffix.split_once('/')?;
-    let (version, short) = release.rsplit_once('.')?;
-    let (series, number) = version.split_once("pre")?;
     let (year, month) = series.split_once('.')?;
     (matches!(file, "nixexprs.tar.xz" | "nixexprs.tar.zst")
         && year.len() == 2
         && year.bytes().all(|b| b.is_ascii_digit())
         && matches!(month, "05" | "11")
-        && !number.is_empty()
-        && number.bytes().all(|b| b.is_ascii_digit())
-        && short.len() == 12
-        && rev.starts_with(short))
-    .then_some(channel)
+        && !build.is_empty()
+        && build.bytes().all(|b| b.is_ascii_digit())
+        && short_rev.len() == 12
+        && short_rev
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then_some(Release {
+        path,
+        channel,
+        short_rev,
+    })
 }
 
 pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
@@ -43,19 +75,15 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
             .and_then(|v| v.as_str())
             .ok_or_else(unsupported)
     };
-    let url = text("url")?;
-    if !super::fetch::https_url(url) {
-        return Err(unsupported());
-    }
-    let path = url
-        .strip_prefix("https://releases.nixos.org/")
-        .ok_or_else(unsupported)?;
+    let release = release(text("url")?).ok_or_else(unsupported)?;
     let rev = text("rev")?;
     let nar_hash = text("narHash")?;
     if !revision(rev) || rev.bytes().all(|b| b == b'0') || !sha256_sri(nar_hash) {
         return Err(Error::InvalidSource(id.into()));
     }
-    let name = channel(path, rev).ok_or_else(unsupported)?;
+    if !rev.starts_with(release.short_rev) {
+        return Err(unsupported());
+    }
     let modified = attrs
         .get("lastModified")
         .and_then(|v| v.as_u64())
@@ -63,8 +91,8 @@ pub(super) fn source(id: &str, attrs: &wire::Attrs) -> Result<Source, Error> {
         .ok_or_else(unsupported)?;
     Ok(Source {
         forge: Forge::NixosReleases,
-        owner: name.into(),
-        repo: path.into(),
+        owner: release.channel.into(),
+        repo: release.path.into(),
         rev: rev.into(),
         nar_hash: nar_hash.into(),
         last_modified: Some(modified),

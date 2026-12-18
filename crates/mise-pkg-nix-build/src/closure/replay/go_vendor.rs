@@ -1,0 +1,211 @@
+//! A root-module buildGoModule dependency with explicit host approvals.
+use super::{LocalBuildReceipt, RecordedPlan, Target};
+use crate::closure::Transport;
+use crate::derivation::store::{private_dir, store_name};
+use crate::{
+    BuildError, CachedProgram, ClosurePlan, ClosureReport, FixedOutputNars, GoProxyLimits,
+    GoVendorLimits, LocalFlake, PublicGoProxy,
+};
+use mise_pkg_nix_eval::verified::FlakeClosure;
+use mise_pkg_store::{
+    Client,
+    source::{LargeSource, nar_from_directory},
+};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::Path;
+
+/// A selected package with one pinned, directly declared Go vendor input.
+///
+/// Construct again with current approvals for offline reuse. A receipt
+/// cannot grant permission to contact a proxy or run a tool.
+pub struct GoVendorPackage<'a> {
+    root: &'a LocalFlake,
+    closure: &'a FlakeClosure,
+    name: &'a str,
+    drv: &'a str,
+    toolchain: &'a str,
+    proxy: &'a PublicGoProxy,
+    sums: &'a str,
+}
+
+impl<'a> GoVendorPackage<'a> {
+    /// Authenticate the flake and closure as for [LocalFlake::plan]. Supply the
+    /// selected package output name, reviewed vendor .drv and reviewed Go
+    /// store path. Approve each public module and version independently of
+    /// the project. This reads only the snapshot's own root go.sum and checks
+    /// the complete list before any cache or proxy request. A project, its
+    /// go.sum, and a previous receipt are never sources of host approval.
+    pub fn new(
+        root: &'a LocalFlake,
+        (closure, name): (&'a FlakeClosure, &'a str),
+        drv: &'a str,
+        toolchain: &'a str,
+        proxy: &'a PublicGoProxy,
+    ) -> Result<Self, BuildError> {
+        let unsupported =
+            || BuildError::Unsupported("expected a direct root Go vendor input".into());
+        let package = closure
+            .derivations
+            .get(&closure.drv_path)
+            .ok_or_else(unsupported)?;
+        store_name(toolchain)?;
+        let go = Path::new(toolchain).join("bin/go");
+        let recipe = root.vendor_recipe(closure, drv, &go)?;
+        if !package.outputs.contains_key(name)
+            || package.json["env"]["goModules"].as_str() != Some(recipe.output)
+            || package.json["env"]["src"].as_str() != Some(recipe.source)
+            || recipe.source_nar != root.nar()
+            || !package.json["inputs"]["drvs"][store_name(drv)?]["outputs"]
+                .as_array()
+                .is_some_and(|outputs| outputs.iter().any(|out| out == "out"))
+        {
+            return Err(unsupported());
+        }
+        let source = LargeSource::verify(root.nar(), root.nar_hash())?;
+        let sums = std::str::from_utf8(source.file("go.sum")?)
+            .map_err(|_| BuildError::Invalid("expected UTF-8 go.sum".into()))?;
+        proxy.check_go_sum(sums)?;
+        Ok(Self {
+            root,
+            closure,
+            name,
+            drv,
+            toolchain,
+            proxy,
+            sums,
+        })
+    }
+
+    fn target(&self) -> Target {
+        Target::GoVendor {
+            package: self.name.to_owned(),
+            drv: self.drv.to_owned(),
+            toolchain: self.toolchain.to_owned(),
+        }
+    }
+
+    /// Authorize only the selected signed Go tool to run offline on a definite
+    /// vendor cache miss. Supply the private (store, builds) directories, a
+    /// signed-cache transport and a separate restricted proxy transport as in
+    /// [PublicGoProxy::prepare_offline]. Only a transport-level NotFound
+    /// permits fallback. Keep these directories exclusively held throughout.
+    /// The module callback must enforce the approved HTTPS host, exact .mod
+    /// and .zip paths, redirect policy and network budget. An error aborts
+    /// preparation. Use [Self::replay] when offline.
+    ///
+    /// No package builder runs here. Inspect [RecordedPlan::plan] and approve
+    /// every builder before [RecordedPlan::execute_trusted].
+    pub fn plan_trusted<R: Read, M: Read>(
+        &self,
+        client: &Client,
+        directories: (&Path, &Path),
+        limits: (GoProxyLimits, GoVendorLimits),
+        fetch: impl FnMut(&str) -> io::Result<R>,
+        modules: impl FnMut(&str) -> io::Result<M>,
+    ) -> Result<RecordedPlan, BuildError> {
+        let (store, builds) = directories;
+        private_dir(store)?;
+        private_dir(builds)?;
+        let mut cache = Transport::new(fetch);
+        let output = &self.closure.derivations[self.drv].outputs["out"];
+        let target = if cache.probe(&self.closure.outputs()[self.name])? || cache.probe(output)? {
+            // Preserve ordinary signed-cache verification, including errors.
+            Target::Package(self.name.to_owned())
+        } else {
+            let (go, _) = CachedProgram::stage_checked(
+                self.toolchain,
+                Some(Path::new("bin/go")),
+                &self.closure.imported_outputs,
+                store,
+                &[client],
+                |_, key| cache.get(key),
+            )?
+            .ok_or_else(|| {
+                BuildError::Unsupported("Go toolchain missing from signed cache".into())
+            })?;
+            let proxy = self.proxy.prepare_offline(self.sums, limits.0, modules)?;
+            self.root.vendor_go_modules_trusted(
+                self.closure,
+                self.drv,
+                &go,
+                &proxy,
+                directories,
+                limits.1,
+            )?;
+            self.target()
+        };
+        RecordedPlan::prepare(
+            self.root,
+            self.closure,
+            target,
+            client,
+            directories,
+            None,
+            |key| cache.get(key),
+        )
+    }
+
+    /// Recheck the retained vendor tree and all package inputs offline before
+    /// relocation. Use the original private directories, trusted cache keys
+    /// and fresh (output, prefix) as for [LocalBuildReceipt::replay].
+    pub fn replay(
+        &self,
+        receipt: &LocalBuildReceipt,
+        client: &Client,
+        directories: (&Path, &Path),
+        destination: (&Path, &Path),
+    ) -> Result<ClosureReport, BuildError> {
+        if matches!(receipt.0.inputs.target, Target::Package(_)) {
+            return receipt.replay(
+                self.root,
+                (self.closure, self.name),
+                client,
+                directories.0,
+                directories.1,
+                destination,
+            );
+        }
+        let (plan, result) = receipt.restore(
+            self.root,
+            self.closure,
+            self.target(),
+            client,
+            directories,
+            None,
+        )?;
+        plan.relocate(
+            &result.closure,
+            result.cached,
+            result.fetched,
+            result.built,
+            destination.0,
+            destination.1,
+        )
+    }
+}
+
+impl Target {
+    pub(super) fn plan_with_vendor<R: Read>(
+        &self,
+        root: &LocalFlake,
+        closure: &FlakeClosure,
+        client: &Client,
+        directories: (&Path, &Path),
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<ClosurePlan, BuildError> {
+        let Self::GoVendor { drv, package, .. } = self else {
+            return Err(BuildError::Invalid("expected Go vendor target".into()));
+        };
+        private_dir(directories.0)?;
+        let path = &closure.derivations[drv].outputs["out"];
+        // Re-encode the bounded tree, including on replay. Supplying the
+        // bytes to the planner rechecks the recursive pin and store identity.
+        let nar = nar_from_directory(&directories.0.join(store_name(path)?), |_| true)?;
+        let fixed = FixedOutputNars::new(
+            BTreeMap::from([(path.clone(), nar.as_slice())]),
+            LargeSource::MAX_NAR,
+        )?;
+        root.plan_with_fixed_nars(closure, Some(package), client, directories, &fixed, fetch)
+    }
+}

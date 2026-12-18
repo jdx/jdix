@@ -218,6 +218,17 @@ let output = plan.run_relocated_trusted(&scratch, &["tool", "--version"])?;
 
 Keep the verified objects immutable and live. Each call relocates the selected input closure into a new private directory below `scratch`. Use a short canonical directory outside the inputs. The generated prefix needs ten bytes beyond the scratch path plus room for a slash and an alias in the shortest store path. The writable work tree is separate. Seatbelt denies network and checkout access to setup, the command and their children.
 
+To run in a writable copy of the project, pass the same in-memory selection used to evaluate the flake. For example, a Git host can select tracked files and parent directories during capture, excluding untracked files and Git metadata.
+
+```rust
+let source = local.source()?;
+let output = plan.run_relocated_trusted_in_snapshot(
+    &scratch, &["tool", "check"], &source, Path::new("src"),
+)?;
+```
+
+Use `.` for the selected tree root. The directory must exist in the archive without following links. Every link must resolve within the selection. The snapshot can contain up to `DevShellPlan::MAX_SNAPSHOT_ENTRIES` non-root entries and must round-trip on the scratch volume without changes. Both setup and the command can access all selected entries. Setup starts in the separate build directory. The command starts in the requested directory after setup. Changes affect only this invocation's private copy. Allow disk space for the copy and remove abandoned scratch after an interruption once all children have exited. The default call still exposes no project files.
+
 The shell must provide Bash and a self-contained `stdenv/setup`. The shell derivation's builder and `shellHook` never run. Pass a command name on the setup PATH and literal arguments. The call captures stdout and stderr with null stdin. Check the returned status, which includes setup. If final cleanup fails, inspect the command result and remaining directory in `BuildError::DevShellCleanup` before retrying. Structured shell roots, host interpreters such as `/bin/sh`, and inputs the relocator cannot rewrite are unsupported. There is no fallback to host Nix or an unsandboxed shell.
 
 ## Check the sandbox
@@ -297,7 +308,9 @@ Each archive is decompressed (gzip, xz, plain tar or, on Linux and macOS, zstd) 
 
 Labels with identical pins share one download, and `archives()` still returns one entry per non-root label. Each archive may hold 256 MiB of NAR bytes and 100,000 entries, which fits nixpkgs. Across all downloads the limits are 1 GiB and 400,000 entries. Each transfer is bounded by its NAR limit plus a quarter and 1 MiB for archive overhead. `FlakeSources::verify` still accepts only 64 MiB in total, so pass nixpkgs-sized inputs to `FetchedSources::closure` instead. Any transport, unpacking or hash failure stops the whole set. Set timeouts, send no credentials and restrict redirects in the transport.
 
-`FlakeSources::verify` currently accepts `github` and `gitlab` nodes on the default host, pinned official unstable-channel nixexprs release archives and pinned `git+https://github.com/OWNER/REPO[.git]` inputs. Git declarations can include a single matching `?shallow=1`, `?rev=FULL_REV` or simple `?ref=NAME`. The evaluator keeps Git trees distinct from forge archives and rejects Git subdirectory selectors. Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
+For official nixexprs archives, `mise_pkg_nix_build::nixos_release_path(url)` returns the validated key relative to `https://releases.nixos.org/`. For example, a `nixos-25.05` channel declaration can lock a `nixos/25.05/nixos-25.05.BUILD.REVISION/nixexprs.tar.xz` archive. Only use the locked release URL and disable redirects. The recognizer checks the URL shape. The evaluator checks the channel, the archive name and the twelve-digit revision prefix against the authenticated lock.
+
+`FlakeSources::verify` currently accepts `github` and `gitlab` nodes on the default host, pinned official stable and unstable nixexprs release archives and pinned `git+https://github.com/OWNER/REPO[.git]` inputs. Git declarations can include a single matching `?shallow=1`, `?rev=FULL_REV` or simple `?ref=NAME`. The evaluator keeps Git trees distinct from forge archives and rejects Git subdirectory selectors. Other fetched tarballs, other Git hosts and custom-host forge nodes are verified against their `narHash`, but they cannot yet be bound to a `FlakeSources` or evaluated by `closure`.
 
 #### Git inputs
 
@@ -417,7 +430,34 @@ Check `recorded.plan().fetches()` before execution. If a fixed output needs a na
 
 Keep the receipt in a private directory outside the project, store and build trees. Publication creates a new file atomically, refuses replacement and caps the complete receipt at 16 MiB. A local digest beside the receipt provides no independent authentication. Ignore unpinned files left by an interrupted publication. Hold the original store and build directories exclusively and keep the inputs and outputs immutable and protected from collection. Publication does not make these trees durable.
 
-Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, download, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success. All local build receipts use version 5 and include the output name and target kind and a `fetched` list, empty for builds without downloads. `open` rejects every other version.
+Replay verifies the receipt against the independent SHA-256 before parsing. It checks the selected snapshot, rebuilds the plan from signed metadata and recorded misses, then checks each recipe and original output in dependency order before relocation. The report keeps the original cache, download, local source and local build origins. A missing or changed dependency fails replay without downloading or running any builder. Only publish the staged prefix after success.
+
+All local build receipts use **version 6** and include the output name, target kind and a `fetched` list, empty for builds without downloads. `LocalBuildReceipt::open` rejects every other version, including version 5. Regenerate version 5 development receipts and their independent pins while the original build inputs are still available. Before switching an offline consumer, verify that it can replay the new receipt. Keep the matching reader and receipt together if you need to roll back.
+
+### Record a package with a pinned Go vendor input on Linux
+
+For a direct `goModules` input from the same root-module snapshot, independently approve the exact vendor derivation, signed Go store path and every public module/version pair. The package and vendor recipes must use ordinary environment attributes. A project’s `go.sum` supplies checksums and cannot grant permission to share module names.
+
+```rust,ignore
+let policy = PublicGoProxy::new(approved_versions)?;
+let package = GoVendorPackage::new(
+    &root, (&closure, "out"), vendor_drv, go_store_path, &policy,
+)?;
+// Authorize offline Go execution before this step.
+let recorded = package.plan_trusted(
+    &client, (&store, &builds), Default::default(), cache_get, approved_module_get,
+)?;
+// Review all package builders and inputs before executing.
+let (report, receipt) = recorded.execute_trusted(&stage, &prefix)?;
+let pin = receipt.publish(&receipt_path)?;
+// Persist the pin independently, bound to the selection and approvals.
+
+// In a fresh process reconstruct package with the current approvals first.
+let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
+let replayed = package.replay(&saved, &client, (&store, &builds), (&next_stage, &next_prefix))?;
+```
+
+Only definite package and vendor cache misses enable vendoring. Restrict the separate module transport to the approved HTTPS `.mod` and `.zip` URLs on `proxy.golang.org`, enforce byte and time limits, and refuse redirects. A refused request or invalid response aborts preparation. The signed Go program uses a verified file proxy inside Bubblewrap. Keep the verified vendor tree with the other private inputs. Offline replay rechecks its recursive pin without calling Go or a network transport.
 
 ### Replay a generated directory on Linux
 

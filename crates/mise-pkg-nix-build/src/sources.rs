@@ -6,6 +6,8 @@ mod plan;
 mod shallow;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use fetch::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use shallow::ShallowGitSources;
 
 pub use fetch::{FetchedSources, GitSourceInfo, Request, SourceCache};

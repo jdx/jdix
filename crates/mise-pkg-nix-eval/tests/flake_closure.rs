@@ -681,12 +681,22 @@ fn filter_source_captures_the_named_nar_with_executable_metadata() {
 
 #[test]
 fn release_tarballs_require_the_pinned_nar_before_evaluation() {
+    check_release_tarball(
+        "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz",
+        "https://releases.nixos.org/nixos/unstable/nixos-26.11pre1234.0123456789ab/nixexprs.tar.xz",
+    );
+    check_release_tarball(
+        "https://channels.nixos.org/nixos-25.11/nixexprs.tar.xz",
+        "https://releases.nixos.org/nixos/25.11/nixos-25.11.12484.0123456789ab/nixexprs.tar.xz",
+    );
+}
+
+fn check_release_tarball(channel: &str, url: &str) {
     let pkgs = nixpkgs();
-    let channel = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
     let flake = ROOT.replace("github:example/pkgs", channel);
     let node = json!({
         "original":{"type":"tarball","url":channel},
-        "locked":{"type":"tarball","url":"https://releases.nixos.org/nixos/unstable/nixos-26.11pre1234.0123456789ab/nixexprs.tar.xz",
+        "locked":{"type":"tarball","url":url,
             "rev":REV,"lastModified":123,"narHash":pkgs.hash}
     });
     let lock = lock(json!({"nixpkgs":node}), json!({"nixpkgs":"nixpkgs"}));

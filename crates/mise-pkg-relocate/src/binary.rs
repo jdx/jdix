@@ -231,14 +231,66 @@ pub fn verify(paths: &[std::path::PathBuf]) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+const SIGN: &[&str] = &["--force", "--sign", "-", "--timestamp=none"];
+
+/// Only images without entitlements can share a plain ad hoc signing
+/// command. Keep the original slice identities, never the payloads.
+#[cfg(target_os = "macos")]
+pub(crate) struct Unsigned {
+    pub path: std::path::PathBuf,
+    slices: Vec<Slice<'static>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Unsigned {
+    pub fn prepare(input: &Path, path: &Path) -> io::Result<Option<Self>> {
+        let original = crate::tree::read_file(input, crate::tree::INPUT_LIMIT)?;
+        let mut slices = Vec::new();
+        for slice in check_macho(&original)? {
+            if slice.entitlements != Entitlements::default() {
+                return Ok(None);
+            }
+            slices.push(Slice {
+                entitlements: Entitlements::default(),
+                ..slice
+            });
+        }
+        Ok(Some(Self {
+            path: path.to_owned(),
+            slices,
+        }))
+    }
+
+    pub fn sign(paths: &[&Path]) -> io::Result<()> {
+        codesign(SIGN, paths)
+    }
+
+    pub fn read_signed(&self) -> io::Result<Vec<u8>> {
+        checked_image(&self.path, &self.slices)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn checked_image(path: &Path, before: &[Slice<'_>]) -> io::Result<Vec<u8>> {
+    let signed = crate::tree::read_file(path, crate::tree::FINAL_LIMIT)?;
+    if before != check_macho(&signed)? {
+        return Err(invalid(format!(
+            "codesign changed Mach-O slices or entitlements for {}",
+            path.display()
+        )));
+    }
+    Ok(signed)
+}
+
+#[cfg(target_os = "macos")]
 pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
-    use crate::tree::{FINAL_LIMIT, INPUT_LIMIT, read_file};
+    use crate::tree::{INPUT_LIMIT, read_file};
 
     // Compare against the original file: the rewrite invalidates its signature
     // and could itself have changed a path embedded in the entitlements.
     let original = read_file(input, INPUT_LIMIT)?;
     let before = check_macho(&original)?;
-    let mut sign = vec!["--force", "--sign", "-", "--timestamp=none"];
+    let mut sign = SIGN.to_vec();
     if before
         .iter()
         .any(|s| s.entitlements != Entitlements::default())
@@ -246,15 +298,7 @@ pub fn sign(input: &Path, path: &Path) -> io::Result<Vec<u8>> {
         sign.push("--preserve-metadata=entitlements");
     }
     codesign(&sign, &[path])?;
-    let signed = read_file(path, FINAL_LIMIT)?;
-    let after = check_macho(&signed)?;
-    if before != after {
-        return Err(invalid(format!(
-            "codesign changed Mach-O slices or entitlements for {}",
-            path.display()
-        )));
-    }
-    Ok(signed)
+    checked_image(path, &before)
 }
 
 #[cfg(not(target_os = "macos"))]

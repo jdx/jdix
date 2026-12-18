@@ -12,6 +12,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod demand;
+
 const FLAKE: &[u8] = b"{ outputs = { self }: { }; }\n";
 const RUN: &[u8] = b"#!/bin/sh\necho hi\n";
 const LIB: &[u8] = b"{ }: { answer = 42; }\n";
