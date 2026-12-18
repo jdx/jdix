@@ -180,3 +180,6 @@ fn renamed_whole_trees_share_a_staging_budget() {
     closure.sources.insert(path(255));
     assert!(extras.plan_sources(&root, &closure).is_err());
 }
+
+#[path = "shallow/recorded.rs"]
+mod recorded;

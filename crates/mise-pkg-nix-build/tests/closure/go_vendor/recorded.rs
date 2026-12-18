@@ -215,7 +215,7 @@ printf 'example.org/module\n' > "$4/modules.txt"
     let file = dir.join("receipt");
     let digest = receipt.publish(&file).unwrap();
     let record: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    assert_eq!(record["version"], 7);
+    assert_eq!(record["version"], 8);
     assert_eq!(record["inputs"]["target"]["GoVendor"]["drv"], drv);
     assert_eq!(record["inputs"]["target"]["GoVendor"]["toolchain"], go);
     drop(cache);

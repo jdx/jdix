@@ -38,7 +38,7 @@ pub(crate) fn retry<R: Read>(
             git.with_trees(|trees| plan(trees, &imports))?
         };
         let producer = match step {
-            Ok(EvaluationStep::Resolved(found)) => return Ok(git.finish(found)),
+            Ok(EvaluationStep::Resolved(found)) => return git.finish(found),
             Ok(EvaluationStep::NeedsOutput { producer, .. }) => producer,
             Err(err) => {
                 git.demand(err, installable, &mut send)?;
@@ -56,7 +56,7 @@ pub(crate) fn retry<R: Read>(
                 producer.drv_path
             )));
         }
-        let (path, snapshot) = realize(&producer, &git.sources()?)?;
+        let (path, snapshot) = realize(&producer, &git.sources(&producer)?)?;
         let request = ImportRequest::new(&producer, &path)
             .map_err(|err| FetchedSources::selection_error(installable, err))?;
         remaining = remaining

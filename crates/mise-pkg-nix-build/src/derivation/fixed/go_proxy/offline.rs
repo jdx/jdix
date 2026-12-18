@@ -139,6 +139,13 @@ impl PublicGoProxy {
     }
 
     fn offline_pins(&self, go_sum: &str) -> Result<BTreeMap<GoModule, Pins>, BuildError> {
+        Self::parse_pins(go_sum, |module| self.allows(module))
+    }
+
+    fn parse_pins(
+        go_sum: &str,
+        approved: impl Fn(&GoModule) -> bool,
+    ) -> Result<BTreeMap<GoModule, Pins>, BuildError> {
         if go_sum.len() > MAX_SUM_BYTES {
             return Err(BuildError::Invalid("go.sum exceeds size limit".into()));
         }
@@ -157,7 +164,7 @@ impl PublicGoProxy {
             let module_file = version.ends_with("/go.mod");
             let version = version.strip_suffix("/go.mod").unwrap_or(version);
             let module = GoModule::new(path, version).ok_or_else(invalid_line)?;
-            if !self.allows(&module) {
+            if !approved(&module) {
                 return Err(BuildError::Unsupported(
                     "go.sum contains a module version without host approval".into(),
                 ));
@@ -184,6 +191,41 @@ impl PublicGoProxy {
             ));
         }
         Ok(pins)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl crate::LocalFlake {
+    /// Return the distinct module@version pairs in an independently reviewed
+    /// root go.sum. Supply a trusted SHA-256 of the exact file bytes, never a
+    /// pin computed automatically from the project. Approving this list for
+    /// public proxy access discloses all its names, including metadata-only pins.
+    pub fn reviewed_go_modules(&self, expected: [u8; 32]) -> Result<Vec<String>, BuildError> {
+        use mise_pkg_store::source::{Entry, LargeSource};
+
+        let source = LargeSource::verify(self.nar(), self.nar_hash())?;
+        let Some((_, Entry::Regular { contents, .. })) =
+            source.read_dir("")?.find(|(name, _)| *name == b"go.sum")
+        else {
+            return Err(BuildError::Invalid(
+                "expected a regular root go.sum in the snapshot".into(),
+            ));
+        };
+        if contents.len() > MAX_SUM_BYTES {
+            return Err(BuildError::Invalid("go.sum exceeds size limit".into()));
+        }
+        if Sha256::digest(contents)[..] != expected {
+            return Err(BuildError::Invalid(
+                "root go.sum does not match the reviewed SHA-256".into(),
+            ));
+        }
+        let text = std::str::from_utf8(contents)
+            .map_err(|_| BuildError::Invalid("expected UTF-8 go.sum".into()))?;
+        let pins = PublicGoProxy::parse_pins(text, |_| true)?;
+        Ok(pins
+            .into_keys()
+            .map(|m| format!("{}@{}", m.path, m.version))
+            .collect())
     }
 }
 

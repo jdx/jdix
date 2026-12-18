@@ -8,6 +8,7 @@ use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::{Client, InstalledSource, derivation::FixedHash, source::LargeSource};
 use serde::Serialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
 use std::path::Path;
@@ -56,7 +57,8 @@ pub struct ClosurePlan {
 pub struct FixedOutputNars<'a>(BTreeMap<String, &'a [u8]>);
 
 struct LocalInputs<'a> {
-    sources: &'a BTreeMap<String, &'a [u8]>,
+    sources: Cow<'a, BTreeMap<String, &'a [u8]>>,
+    git: Option<&'a crate::ShallowGitSources<'a>>,
     fixed_nars: &'a FixedOutputNars<'a>,
     public_go_proxy: Option<&'a PublicGoProxy>,
 }
@@ -262,7 +264,8 @@ impl ClosurePlan {
             client,
             directories,
             LocalInputs {
-                sources,
+                sources: Cow::Borrowed(sources),
+                git: None,
                 fixed_nars,
                 public_go_proxy: None,
             },
@@ -291,7 +294,8 @@ impl ClosurePlan {
             client,
             directories,
             LocalInputs {
-                sources,
+                sources: Cow::Borrowed(sources),
+                git: None,
                 fixed_nars: &FixedOutputNars::default(),
                 public_go_proxy: Some(proxy),
             },
@@ -308,7 +312,8 @@ impl ClosurePlan {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
         let LocalInputs {
-            sources,
+            mut sources,
+            git,
             fixed_nars,
             public_go_proxy,
         } = inputs;
@@ -526,6 +531,19 @@ impl ClosurePlan {
                 ));
             }
         }
+        // Only uncached, non-fixed builds stage their source edges. Count
+        // a shared Git path once, even if several builders need it.
+        if let Some(trees) = git {
+            let paths = local
+                .iter()
+                .filter(|&&drv| !fixed.contains_key(drv))
+                .flat_map(|&drv| &derivations.edges[drv].srcs)
+                .map(|src| format!("{STORE}{src}"))
+                .filter(|path| !supplied.contains_key(path.as_str()))
+                .collect();
+            trees.add_copies(sources.to_mut(), &paths)?;
+        }
+        let sources = sources.as_ref();
         for &drv in &local {
             document.insert(base(drv).to_owned(), closure.derivations[drv].json.clone());
             if fixed.contains_key(drv) {
