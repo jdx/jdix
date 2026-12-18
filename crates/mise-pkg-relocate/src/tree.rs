@@ -296,6 +296,19 @@ pub(super) fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn file_digest(executable: bool) -> Sha256 {
     Sha256::new()
         .chain_update(b"file\0")
@@ -420,7 +433,7 @@ pub fn digest(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
     } else if meta.is_file() {
         let (mut file, size) = open_file(path, FINAL_LIMIT)?;
         let mut hash = file_digest(meta.mode() & 0o111 != 0);
-        if io::copy(&mut file, &mut hash)? != size {
+        if io::copy(&mut file, &mut HashWriter(&mut hash))? != size {
             return Err(invalid("file size changed during verification"));
         }
         Ok(hash.finalize().into())
@@ -454,6 +467,18 @@ fn never_group_bundle_images() {
             &["a".into(), marker.into()]
         ));
     }
+}
+
+#[test]
+fn streamed_file_hash_matches_the_existing_receipt_format() -> io::Result<()> {
+    // SHA-256 of the non-executable file tag followed by 32 KiB + 1 of 'a'.
+    let file = tempfile::NamedTempFile::new()?;
+    fs::write(file.path(), vec![b'a'; 32 * 1024 + 1])?;
+    assert_eq!(
+        data_encoding::HEXLOWER.encode(&digest(file.path(), 0)?),
+        "39745de756ef3cfd1aa81fa6036c25b29e26ea3cf4d4acc4e32d804b792b0d40"
+    );
+    Ok(())
 }
 
 #[test]

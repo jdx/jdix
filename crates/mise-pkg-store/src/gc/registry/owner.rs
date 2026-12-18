@@ -330,7 +330,10 @@ impl Owner {
             .and_then(metadata::path_hash)
             .ok_or_else(|| invalid("invalid owner root"))?;
         let record = format!("owner\n{id}\n{root}");
-        let suffix = format!("{key}-{id}-{:x}", Sha256::digest(record.as_bytes()));
+        let suffix = format!(
+            "{key}-{id}-{}",
+            crate::identity::hex(&Sha256::digest(record.as_bytes()))
+        );
         Ok(Self {
             id: id.to_owned(),
             suffix,

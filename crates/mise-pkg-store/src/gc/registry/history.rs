@@ -46,8 +46,7 @@ pub(super) fn invalidate(registry: &Path, object: &Object) -> io::Result<()> {
 }
 
 fn marker_name(id: &[u8; 32]) -> String {
-    let digest = sha2::digest::Output::<Sha256>::from(*id);
-    format!("touch-{digest:x}")
+    format!("touch-{}", crate::identity::hex(id))
 }
 
 impl Registry {

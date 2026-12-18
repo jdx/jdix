@@ -14,6 +14,19 @@ use std::{collections::HashSet, fs::File, io};
 type Stamp = [u8; 32];
 type Nodes = HashSet<Stamp>;
 
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 // Device numbers can change on remount. Keep device and mount checks
 // local to each walk. The journal binds every node to its inode and
 // ancestry starting at the private store directory, plus content below.
@@ -137,7 +150,7 @@ impl Walk {
                 hash.update(b"f");
                 hash.update(stat.st_mode.to_be_bytes());
                 let file = open_child(parent, name, OFlags::RDONLY | OFlags::NONBLOCK, &stat)?;
-                let bytes = io::copy(&mut file.take(self.bytes + 1), &mut hash)?;
+                let bytes = io::copy(&mut file.take(self.bytes + 1), &mut HashWriter(&mut hash))?;
                 self.bytes = self
                     .bytes
                     .checked_sub(bytes)
