@@ -59,7 +59,7 @@ fn ignores_lazy_imports_and_does_not_infer_dependencies_from_text() {
 
 use super::{LargeSource, SYSTEM, archive};
 use mise_pkg_nix_eval::verified::{
-    EvaluationStep, ImportedOutput, Installable, plan_installable_at,
+    EvaluationStep, ImportedOutput, Installable, ResolvedInstallable, plan_installable_at,
 };
 use std::collections::BTreeMap;
 
@@ -492,5 +492,77 @@ fn unvisited_import_links_are_checked_relative_to_the_copied_root() {
             ),
             "{err}"
         );
+    }
+}
+
+// The same link copied on its own from an imported build output and from a
+// filtered view of a locked input. The input view is a persistent copy, so
+// the link is returned as a source without an archive, as from the input
+// alone, whichever copy is evaluated first.
+#[test]
+fn an_imported_copy_of_a_filtered_input_view_link_is_returned_in_either_order() {
+    use super::nar::{file, link, tokens};
+    let data = super::linked_source();
+    let data_source = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    let lock = super::linked_input_lock(&data);
+    let inputs = BTreeMap::from([("data".to_owned(), &data_source)]);
+    // The build output holds the same link and interpolates it the same way,
+    // so both copies have one store path.
+    let mut nar = vec![];
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    file(&mut nar, "default.nix", br#""${./link}""#);
+    file(&mut nar, "keep", b"one");
+    link(&mut nar, "link", b"keep");
+    tokens(&mut nar, &[b")"]);
+    let generated = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    for order in [
+        "builtins.seq imported viewed",
+        "builtins.seq viewed imported",
+    ] {
+        let flake = format!(
+            r#"{{
+  inputs.data = {{ url = "github:example/data"; flake = false; }};
+  outputs = {{ self, data }}: let
+    view = builtins.path {{ path = data.outPath; name = "view"; filter = p: t: true; }};
+    viewed = import "${{view}}/src.nix";
+    imported = import (derivation {{ name = "make"; system = "x86_64-linux"; builder = "/never"; }});
+  in {{ packages.x86_64-linux.default = derivation {{
+    name = "fixture";
+    system = "x86_64-linux";
+    builder = "/ignore";
+    src = {order};
+  }}; }};
+}}"#
+        );
+        let root = archive(&[("flake.nix", &flake), ("flake.lock", &lock)]);
+        let source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let resolve = |imports: &[ImportedOutput<'_>]| {
+            plan_installable_at(
+                &lock,
+                &source,
+                "",
+                &inputs,
+                SYSTEM,
+                Installable::Package("default"),
+                mise_pkg_nix_eval::verified::SourceOptions {
+                    imports,
+                    ..Default::default()
+                },
+            )
+        };
+        let EvaluationStep::NeedsOutput { producer, .. } = resolve(&[]).unwrap() else {
+            panic!("expected a generator")
+        };
+        let imported =
+            ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &generated)
+                .unwrap();
+        let EvaluationStep::Resolved(ResolvedInstallable { closure, .. }) =
+            resolve(&[imported]).unwrap_or_else(|e| panic!("{order}: {e}"))
+        else {
+            panic!("{order}: expected a closure")
+        };
+        let src = super::linked_src(&closure);
+        assert!(closure.sources.contains(&src), "{order}");
+        assert!(!closure.generated_sources.contains_key(&src), "{order}");
     }
 }

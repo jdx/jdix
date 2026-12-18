@@ -16,6 +16,8 @@ mod go_proxy;
 mod go_vendor;
 #[path = "closure/ifd.rs"]
 mod ifd;
+#[path = "closure/linked.rs"]
+mod linked;
 #[path = "closure/multi.rs"]
 mod multi;
 #[path = "closure/program.rs"]
