@@ -1,5 +1,5 @@
 {
-  "schema": "mise-pkg-approved-rows-v1",
-  "sha256": "5915d6897c921f9ccf45c4d6b679ad3dc8bf4ad9f94bb63a0ae862df89c47632",
-  "row_count": 231
+  "schema": "mise-pkg-approved-rows-v2",
+  "sha256": "d02f932be4b22a536ca8a65333e1a900d523b512f3f2c328b78d7e41444db6b0",
+  "row_count": 233
 }
