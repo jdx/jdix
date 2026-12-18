@@ -30,7 +30,7 @@ const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
 const MAX_FILE: u64 = 1 << 30;
 /// Largest mirrors list read from a bound object.
-const MAX_MIRRORS: u64 = 1 << 20;
+pub(crate) const MAX_MIRRORS: u64 = 1 << 20;
 
 type Transport<'a> = Box<dyn FnMut(&str) -> io::Result<Box<dyn Read + 'a>> + 'a>;
 

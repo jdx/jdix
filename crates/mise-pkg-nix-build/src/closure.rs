@@ -1,7 +1,7 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_name};
-use crate::derivation::{Download, fetch_input, read_list, supplied_nar_hash};
+use crate::derivation::{Download, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash};
 use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
@@ -504,11 +504,12 @@ impl ClosurePlan {
                     Some(src) => {
                         let path = format!("{STORE}{src}");
                         let text = if let Some(nar) = sources.get(&path) {
+                            // Bound it as a cached list's read is, before copying.
                             match local_file(nar) {
-                                Some(text) => text.to_vec(),
-                                None => {
+                                Some(text) if text.len() as u64 <= MAX_MIRRORS => text.to_vec(),
+                                _ => {
                                     reason.get_or_insert_with(|| {
-                                        format!("mirrors list {path} of {drv} is not a file")
+                                        format!("{drv}: unsupported mirrors list {path}")
                                     });
                                     continue;
                                 }

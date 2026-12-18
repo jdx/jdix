@@ -614,4 +614,11 @@ fn a_local_mirrors_list_is_staged_with_the_sources() {
     let dirs = Dirs::new();
     let plan = plan_with(&directory, &dirs).unwrap();
     assert_eq!(plan.fetches(), [SRC2_DRV]);
+    // So does a list larger than a cached one may be.
+    let mut large = Vec::new();
+    token(&mut large, b"nix-archive-1");
+    encode(&mut large, &Node::File(vec![b'#'; (1 << 20) + 1], false));
+    let dirs = Dirs::new();
+    let plan = plan_with(&large, &dirs).unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
 }
