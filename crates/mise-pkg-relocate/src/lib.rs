@@ -134,6 +134,11 @@ impl Report {
 /// succeeds, but such a file no longer parses. Use an ASCII prefix for
 /// closures that may contain one.
 ///
+/// Only verbatim references are rewritten. A value a compiler derived from a
+/// path keeps its original form, such as a C character or a CPython constant
+/// folded from indexing a path literal. A checked CPython cache then records
+/// the relocated source's hash although recompiling would fold differently.
+///
 /// Reserve a separate prefix for each complete closure. Every store path must
 /// leave room for a slash and at least one alias byte after the prefix. When
 /// fewer than 26 bytes remain for the alias, paths of that width are numbered
