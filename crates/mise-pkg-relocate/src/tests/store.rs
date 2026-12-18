@@ -691,6 +691,40 @@ fn store_renaming_reads_python_strings_whole() {
     assert!(error.to_string().contains("lib-1.0N"), "{error}");
 }
 
+/// The archive check finds a ZIP64 whose locator is just outside the
+/// longest comment, and a tar header whose checksum sums signed bytes.
+#[test]
+fn store_renaming_finds_archives_at_their_limits() {
+    let zip = prefixed_zip64(&[b' '; 0xffff]);
+    assert_eq!(crate::binary::archive_in(&zip).unwrap(), Some("ZIP"));
+    let mut tar = tar_header(true);
+    tar[..5].copy_from_slice(b"caf\xe9\0");
+    tar_checksum(&mut tar, true);
+    assert_eq!(crate::binary::archive_in(&tar).unwrap(), Some("tar"));
+    // A header summed the other way doesn't match.
+    let mut damaged = tar.clone();
+    damaged[148..155].copy_from_slice(b"0000001");
+    assert_eq!(crate::binary::archive_in(&damaged).unwrap(), None);
+}
+
+/// A tar whose first name bytes look like a terminfo record's magic is
+/// still refused, in the terminfo directory too.
+#[test]
+fn store_relocation_refuses_tars_that_look_like_terminfo_records() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = sources(source.path());
+    let entries = trees[0].1.join("share/terminfo/x");
+    fs::create_dir_all(&entries).unwrap();
+    let mut tar = tar_header(true);
+    tar[..2].copy_from_slice(&0x011au16.to_le_bytes());
+    let link = format!("{LIB}/lib");
+    tar[157..157 + link.len()].copy_from_slice(link.as_bytes());
+    tar_checksum(&mut tar, false);
+    fs::write(entries.join("x"), &tar).unwrap();
+    let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+    assert!(error.to_string().contains("tar archive"), "{error}");
+}
+
 /// A terminfo record may name another object's tabset files, which prefix
 /// relocation refuses. Renaming the store directory moves them in place.
 #[test]
@@ -780,10 +814,19 @@ fn tar_header(ustar: bool) -> Vec<u8> {
     if ustar {
         header[257..263].copy_from_slice(b"ustar\0");
     }
-    header[148..156].fill(b' ');
-    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
-    header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    tar_checksum(&mut header, false);
     header
+}
+
+/// Write a tar header's checksum, summing its bytes as unsigned or signed.
+fn tar_checksum(header: &mut [u8], signed: bool) {
+    header[148..156].fill(b' ');
+    let sum: i64 = if signed {
+        header[..512].iter().map(|&b| i64::from(b as i8)).sum()
+    } else {
+        header[..512].iter().map(|&b| i64::from(b)).sum()
+    };
+    header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
 }
 
 /// A ZIP behind a script stub, as self-extracting archives are: an entry,
@@ -816,7 +859,7 @@ fn prefixed_zip(signature: Option<bool>) -> Vec<u8> {
 /// A ZIP64 behind a script stub: the ZIP64 end record and its locator sit
 /// between the central directory and the end record, whose sizes are all
 /// ones.
-fn prefixed_zip64() -> Vec<u8> {
+fn prefixed_zip64(comment: &[u8]) -> Vec<u8> {
     let mut zip = b"#!/bin/sh\nexit 0\n".to_vec();
     zip.extend(b"PK\x03\x04");
     zip.extend([0; 26]);
@@ -832,7 +875,8 @@ fn prefixed_zip64() -> Vec<u8> {
     zip.extend(1u32.to_le_bytes());
     zip.extend(b"PK\x05\x06");
     zip.extend([0xff; 16]);
-    zip.extend([0; 2]);
+    zip.extend((comment.len() as u16).to_le_bytes());
+    zip.extend(comment);
     zip
 }
 
@@ -848,7 +892,7 @@ fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
         ("ZIP", prefixed_zip(None)),
         ("ZIP", prefixed_zip(Some(false))),
         ("ZIP", prefixed_zip(Some(true))),
-        ("ZIP", prefixed_zip64()),
+        ("ZIP", prefixed_zip64(b"")),
         ("tar", tar_header(true)),
         ("tar", tar_header(false)),
     ];

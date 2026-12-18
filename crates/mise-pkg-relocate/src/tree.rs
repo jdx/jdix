@@ -416,10 +416,15 @@ fn copy_node(
         let terminfo = !executable && depth == 4 && crate::terminfo::candidate(input, &data);
         let sign = if terminfo && paths.renames_store() {
             // Renaming the store directory keeps every length, so terminfo
-            // records need none of their prefix-mode checks.
-            paths.rewrite(&mut data).map(|changed| {
+            // records need none of their prefix-mode checks. The candidate
+            // check reads only two bytes, which can start a tar header.
+            binary::archive_in(&data).and_then(|archive| {
+                let changed = paths.rewrite(&mut data)?;
+                if let (true, Some(kind)) = (changed, archive) {
+                    return Err(binary::stale_archive(kind));
+                }
                 state.report.terminfo_files_changed += usize::from(changed);
-                false
+                Ok(false)
             })
         } else if terminfo {
             crate::terminfo::rewrite(input, &mut data, paths, source).map(|()| {

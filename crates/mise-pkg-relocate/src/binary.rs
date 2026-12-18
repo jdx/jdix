@@ -81,11 +81,25 @@ pub(crate) fn checksummed_archive(
     if read == 512 && tar_header(&head) {
         return Ok(Some("tar"));
     }
-    // The end record is 22 bytes, then a comment of at most 65535.
-    let window = len.min(22 + 0xffff);
+    // The end record is 22 bytes, then a comment of at most 65535. A ZIP64
+    // locator or a signature record, 6 bytes and at most 65535 of data, may
+    // precede it, so one read covers both.
+    const END: u64 = 22 + 0xffff;
+    let window = len.min(END + 6 + 0xffff);
+    let base = len - window;
     let mut tail = vec![0; window as usize];
-    read_at(len - window, &mut tail)?;
-    for at in memchr::memmem::rfind_iter(&tail, b"PK\x05\x06") {
+    read_at(base, &mut tail)?;
+    // Signature records, by the offset where each ends.
+    let mut signatures = std::collections::HashMap::<usize, Vec<usize>>::new();
+    for at in memchr::memmem::find_iter(&tail, b"PK\x05\x05") {
+        if let Some(&[low, high]) = tail.get(at + 4..at + 6) {
+            let end = at + 6 + usize::from(u16::from_le_bytes([low, high]));
+            signatures.entry(end).or_default().push(at);
+        }
+    }
+    let first = window.saturating_sub(END) as usize;
+    for at in memchr::memmem::rfind_iter(&tail[first..], b"PK\x05\x06") {
+        let at = first + at;
         let Some(record) = tail.get(at..at + 22) else {
             continue;
         };
@@ -94,30 +108,22 @@ pub(crate) fn checksummed_archive(
         if at >= 20 && tail[at - 20..].starts_with(b"PK\x06\x07") {
             return Ok(Some("ZIP"));
         }
-        let size = u32::from_le_bytes(record[12..16].try_into().unwrap());
-        let end = len - window + at as u64;
-        let mut ends = vec![end];
-        // A signature record is 6 bytes, then at most 65535 of data.
-        let span = end.min(6 + 0xffff);
-        let mut before = vec![0; span as usize];
-        read_at(end - span, &mut before)?;
-        for signature in memchr::memmem::rfind_iter(&before, b"PK\x05\x05") {
-            let data = before.get(signature + 4..signature + 6);
-            let data = data.map_or(0, |data| u16::from_le_bytes([data[0], data[1]]));
-            if signature + 6 + usize::from(data) == before.len() {
-                ends.push(end - span + signature as u64);
-            }
+        let size = u64::from(u32::from_le_bytes(record[12..16].try_into().unwrap()));
+        if size < 4 {
+            continue;
         }
+        let ends = std::iter::once(at).chain(signatures.get(&at).into_iter().flatten().copied());
         for end in ends {
-            let Some(start) = end.checked_sub(size.into()) else {
+            let Some(start) = (base + end as u64).checked_sub(size) else {
                 continue;
             };
             let mut entry = [0; 4];
-            if size >= 4 {
-                read_at(start, &mut entry)?;
-                if entry == *b"PK\x01\x02" {
-                    return Ok(Some("ZIP"));
-                }
+            match start.checked_sub(base) {
+                Some(offset) => entry.copy_from_slice(&tail[offset as usize..][..4]),
+                None => read_at(start, &mut entry)?,
+            }
+            if entry == *b"PK\x01\x02" {
+                return Ok(Some("ZIP"));
             }
         }
     }
@@ -125,7 +131,7 @@ pub(crate) fn checksummed_archive(
 }
 
 // The checksum field holds the octal sum of the header's bytes, counting
-// the field itself as eight spaces.
+// the field itself as eight spaces. Some writers sum them as signed bytes.
 fn tar_header(header: &[u8; 512]) -> bool {
     let field = &header[148..156];
     let start = field.iter().take_while(|&&b| b == b' ').count();
@@ -139,10 +145,13 @@ fn tar_header(header: &[u8; 512]) -> bool {
     let recorded = field[start..start + digits]
         .iter()
         .fold(0u64, |sum, &b| sum * 8 + u64::from(b - b'0'));
-    let sum: u64 = header.iter().map(|&b| u64::from(b)).sum::<u64>()
-        - field.iter().map(|&b| u64::from(b)).sum::<u64>()
-        + 8 * u64::from(b' ');
-    sum == recorded
+    // The field's own bytes are ASCII, so it sums the same either way.
+    let field_sum: i64 = field.iter().map(|&b| i64::from(b)).sum();
+    let unsigned: i64 = header.iter().map(|&b| i64::from(b)).sum();
+    let signed: i64 = header.iter().map(|&b| i64::from(b as i8)).sum();
+    [unsigned, signed]
+        .iter()
+        .any(|sum| u64::try_from(sum - field_sum + 8 * i64::from(b' ')) == Ok(recorded))
 }
 
 /// A store directory as long as `/nix/store` changes only those bytes, so
@@ -150,11 +159,7 @@ fn tar_header(header: &[u8; 512]) -> bool {
 /// with Nix's own hash rewriting. Mach-O signatures and the checksums of
 /// ZIP and tar archives cover the bytes.
 fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
-    let archive = checksummed_archive(bytes.len() as u64, |at, buffer| {
-        let at = at as usize;
-        buffer.copy_from_slice(&bytes[at..at + buffer.len()]);
-        Ok(())
-    })?;
+    let archive = archive_in(bytes)?;
     // Strings the marshal walk renamed before the stream failed to parse.
     let mut walked = false;
     if python_bytecode(bytes) {
@@ -194,6 +199,15 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
         report,
     )?;
     Ok(false)
+}
+
+/// [checksummed_archive] of a file read whole.
+pub(crate) fn archive_in(bytes: &[u8]) -> io::Result<Option<&'static str>> {
+    checksummed_archive(bytes.len() as u64, |at, buffer| {
+        let at = at as usize;
+        buffer.copy_from_slice(&bytes[at..at + buffer.len()]);
+        Ok(())
+    })
 }
 
 pub(crate) fn stale_archive(kind: &str) -> io::Error {
