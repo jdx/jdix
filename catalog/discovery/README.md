@@ -226,7 +226,8 @@ revision and recompute the digest over sorted filenames (including
 An exact registry name, bin, program and GitHub project match can move a
 pair of host jobs earlier. The scheduler inserts up to two pairs after each
 15–16 ordinary jobs, keeps pairs together when packing pages, and limits
-each page to four promoted jobs. A collection interruption can still split
+each page to four promoted jobs. A pair already ahead of its insertion point
+keeps its place. A collection interruption can still split
 the results. Hints only influence order. All eligibility, signature,
 native verification and review requirements still apply.
 
@@ -281,6 +282,11 @@ If rolling back to a workflow without `start_after`, dispatch it with
 `restart` before resuming scheduled discovery. This discards any in-progress
 suffix an older reader cannot interpret. A finished suffix already
 leaves a fresh cursor for the next pass.
+
+A workflow without registry ordering cannot resume a checkpoint that binds
+an order digest, even one saved after the registry fallback. To roll back,
+dispatch the older workflow with `restart`, or with `recover_run` set to a
+successful run from before the change. Both discard newer sweep progress.
 
 ## Verify new native candidates
 
