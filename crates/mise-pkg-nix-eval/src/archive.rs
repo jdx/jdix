@@ -62,7 +62,7 @@ pub enum ClosureProfile {
     #[default]
     Standard,
     /// For large nixpkgs workloads, allow 4,096 files, 4,608 lookup paths,
-    /// 24 MiB of ordinary source, 2,621,440 tokens, depth 640, 3.5 MiB per
+    /// 40 MiB of ordinary source, 3,670,016 tokens, depth 640, 3.5 MiB per
     /// ordinary JSON document and 1,536 times the basic work budget (capped
     /// at `usize::MAX`). The scoped worker still has a 64 MiB stack. Large
     /// evaluations can use over 2 GiB of memory. Bound concurrent evaluations
@@ -90,8 +90,11 @@ impl ClosureProfile {
                 // Proxmox opens 3,835 distinct files and 463 directories.
                 // Keep both probes bounded without increasing file capacity.
                 paths: 4608,
-                bytes: 24 << 20,
-                tokens: 5 << 19,
+                // rust-overlay at d7247da5 forces all 960 release manifests
+                // (26.6 MB) for its package set: 32,621,991 source bytes and
+                // 2,942,802 tokens with nixpkgs. Official Nix reads them too.
+                bytes: 40 << 20,
+                tokens: 7 << 19,
                 work: eval::WORK_BUDGET.saturating_mul(1536),
                 ..standard
             },
@@ -189,7 +192,7 @@ mod tests {
             (ArchiveProfile::Standard.limits(), 131_072),
             (ArchiveProfile::Nixpkgs.limits(), 589_824),
             (ClosureProfile::Standard.limits(), 1_048_576),
-            (ClosureProfile::Nixpkgs.limits(), 2_621_440),
+            (ClosureProfile::Nixpkgs.limits(), 3_670_016),
         ] {
             let state = parse::ParseState::archive(limits.tokens, limits.module_bytes);
             for _ in 0..tokens / CHUNK {
