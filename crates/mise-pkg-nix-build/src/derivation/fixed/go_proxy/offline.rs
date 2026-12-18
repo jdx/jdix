@@ -133,6 +133,11 @@ impl PublicGoProxy {
         Ok(GoProxyInput { nar })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_go_sum(&self, go_sum: &str) -> Result<(), BuildError> {
+        self.offline_pins(go_sum).map(drop)
+    }
+
     fn offline_pins(&self, go_sum: &str) -> Result<BTreeMap<GoModule, Pins>, BuildError> {
         if go_sum.len() > MAX_SUM_BYTES {
             return Err(BuildError::Invalid("go.sum exceeds size limit".into()));

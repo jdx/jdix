@@ -18,6 +18,9 @@ use std::path::Path;
 // Bound the complete wire format, including JSON escaping and local records.
 const LIMIT: usize = 16 * 1024 * 1024;
 
+mod go_vendor;
+pub use go_vendor::GoVendorPackage;
+
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Inputs {
@@ -30,7 +33,7 @@ struct Inputs {
     narinfos: BTreeMap<String, Option<String>>,
 }
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 /// Only the version, read before the rest of a receipt.
 #[derive(Deserialize)]
@@ -64,6 +67,11 @@ pub struct LocalBuildReceipt(Record);
 
 #[derive(Serialize, Deserialize, PartialEq)]
 enum Target {
+    GoVendor {
+        package: String,
+        drv: String,
+        toolchain: String,
+    },
     Package(String),
     Directory(String),
 }
@@ -81,6 +89,7 @@ impl Target {
 
     fn output(&self) -> &str {
         match self {
+            Self::GoVendor { package, .. } => package,
             Self::Package(name) | Self::Directory(name) => name,
         }
     }
@@ -192,6 +201,9 @@ impl RecordedPlan {
                 proxy,
                 fetch,
             )?,
+            None if matches!(target, Target::GoVendor { .. }) => {
+                target.plan_with_vendor(root, closure, client, directories, fetch)?
+            }
             None => root.plan(
                 closure,
                 Some(output),
@@ -201,7 +213,7 @@ impl RecordedPlan {
                 fetch,
             )?,
         };
-        if matches!(target, Target::Package(_))
+        if matches!(target, Target::Package(_) | Target::GoVendor { .. })
             && plan.builds().is_empty()
             && plan.fetches().is_empty()
         {
@@ -308,7 +320,10 @@ impl RecordedPlan {
         output: &Path,
         prefix: &Path,
     ) -> Result<(ClosureReport, LocalBuildReceipt), BuildError> {
-        if !matches!(self.inputs.target, Target::Package(_)) {
+        if !matches!(
+            self.inputs.target,
+            Target::Package(_) | Target::GoVendor { .. }
+        ) {
             return Err(Invalid("expected a package plan".into()));
         }
         let mut cache = BuildCache::recording();
