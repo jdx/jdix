@@ -214,7 +214,10 @@ fn damaged_application_cannot_be_mistaken_for_an_idle_lease() {
         .path();
     let text = fs::read_to_string(&active).unwrap();
     let root = text.splitn(3, '\n').nth(2).unwrap();
-    let idle = directory.join(format!("lease-{:x}", Sha256::digest(root.as_bytes())));
+    let idle = directory.join(format!(
+        "lease-{}",
+        crate::identity::hex(&Sha256::digest(root.as_bytes()))
+    ));
     fs::rename(&active, &idle).unwrap();
     let entries = [Entry {
         object: &object,

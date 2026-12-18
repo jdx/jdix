@@ -26,8 +26,7 @@ fn key(path: &str) -> io::Result<String> {
 // signed identity alongside the proof so they can reject conflicts under
 // the same registry lock. It is never a substitute for the signature.
 fn header(object: &Object) -> io::Result<String> {
-    let hash = sha2::digest::Output::<sha2::Sha256>::from(identity(object)?);
-    Ok(format!("{hash:x}\n"))
+    Ok(format!("{}\n", crate::identity::hex(&identity(object)?)))
 }
 
 fn check_header(record: &str, object: &Object) -> io::Result<()> {
