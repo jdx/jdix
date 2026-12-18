@@ -7,8 +7,10 @@ use crate::unsupported;
 use std::io;
 use std::ops::Range;
 
-// CPython's own limit on marshal nesting.
-const MAX_DEPTH: usize = 2000;
+// The walk keeps its own stack, so deep input cannot exhaust the thread's.
+// A nesting level queues at most four entries, so this bound still admits
+// CPython's own marshal nesting limit of 2000.
+const MAX_PENDING: usize = 4 * 2000;
 
 /// Rewrites each string payload after the 16-byte header with `rewrite` and
 /// returns whether any changed. The stream must end with its object.
@@ -22,7 +24,7 @@ pub(super) fn rewrite(
         rewrite,
         changed: false,
     };
-    walk.object(0)?;
+    walk.run()?;
     if walk.at != walk.bytes.len() {
         return Err(malformed());
     }
@@ -70,22 +72,43 @@ impl<F: FnMut(&mut [u8]) -> io::Result<bool>> Walk<'_, F> {
         usize::try_from(self.long()?).map_err(|_| malformed())
     }
 
-    fn string(&mut self, len: usize) -> io::Result<()> {
+    // CPython reads the ASCII string types one byte per character, so a
+    // non-ASCII prefix written into one would load as other text.
+    fn string(&mut self, len: usize, ascii: bool) -> io::Result<()> {
         let range = self.take(len)?;
-        self.changed |= (self.rewrite)(&mut self.bytes[range])?;
+        let payload = &mut self.bytes[range];
+        if (self.rewrite)(payload)? {
+            if ascii && !payload.is_ascii() {
+                return Err(unsupported("non-ASCII prefix in a CPython ASCII string"));
+            }
+            self.changed = true;
+        }
         Ok(())
     }
 
-    fn objects(&mut self, count: usize, depth: usize) -> io::Result<()> {
-        (0..count).try_for_each(|_| self.object(depth))
+    fn run(&mut self) -> io::Result<()> {
+        let mut pending = vec![Pending::Objects(1)];
+        while let Some(next) = pending.pop() {
+            match next {
+                Pending::Objects(0) => {}
+                Pending::Objects(count) => {
+                    pending.push(Pending::Objects(count - 1));
+                    self.object(&mut pending)?;
+                }
+                Pending::Skip(len) => self.skip(len)?,
+                Pending::Pairs if self.bytes.get(self.at) == Some(&b'0') => self.at += 1,
+                Pending::Pairs => pending.extend([Pending::Pairs, Pending::Objects(2)]),
+            }
+            if pending.len() > MAX_PENDING {
+                return Err(malformed());
+            }
+        }
+        Ok(())
     }
 
     // Types from CPython's marshal.c; the high bit only marks a reference.
-    fn object(&mut self, depth: usize) -> io::Result<()> {
-        if depth >= MAX_DEPTH {
-            return Err(malformed());
-        }
-        let depth = depth + 1;
+    // Nested objects are queued in `pending`, last to read first.
+    fn object(&mut self, pending: &mut Vec<Pending>) -> io::Result<()> {
         match self.byte()? as u8 & 0x7f {
             b'0' | b'N' | b'F' | b'T' | b'S' | b'.' => {}
             b'i' | b'r' => self.skip(4)?,
@@ -105,43 +128,36 @@ impl<F: FnMut(&mut [u8]) -> io::Result<bool>> Walk<'_, F> {
                 let digits = self.long()?.unsigned_abs() as usize;
                 self.skip(digits.checked_mul(2).ok_or_else(malformed)?)?;
             }
-            b's' | b't' | b'u' | b'a' | b'A' => {
+            tag @ (b's' | b't' | b'u' | b'a' | b'A') => {
                 let len = self.count()?;
-                self.string(len)?;
+                self.string(len, matches!(tag, b'a' | b'A'))?;
             }
             b'z' | b'Z' => {
                 let len = self.byte()?;
-                self.string(len)?;
+                self.string(len, true)?;
             }
-            b'(' | b'[' | b'<' | b'>' => {
-                let count = self.count()?;
-                self.objects(count, depth)?;
-            }
-            b')' => {
-                let count = self.byte()?;
-                self.objects(count, depth)?;
-            }
-            b':' => self.objects(3, depth)?,
+            b'(' | b'[' | b'<' | b'>' => pending.push(Pending::Objects(self.count()?)),
+            b')' => pending.push(Pending::Objects(self.byte()?)),
+            b':' => pending.push(Pending::Objects(3)),
             // Key and value pairs up to a NULL key: a dict or, from 3.15,
             // a frozendict.
-            b'{' | b'}' => {
-                while self.bytes.get(self.at) != Some(&b'0') {
-                    self.objects(2, depth)?;
-                }
-                self.at += 1;
-            }
+            b'{' | b'}' => pending.push(Pending::Pairs),
             // 3.11+: argcount, posonlyargcount, kwonlyargcount, stacksize
             // and flags; code, consts, names, localsplusnames,
             // localspluskinds, filename, name and qualname; firstlineno;
             // linetable and exceptiontable.
             b'c' => {
                 self.skip(5 * 4)?;
-                self.objects(8, depth)?;
-                self.skip(4)?;
-                self.objects(2, depth)?;
+                pending.extend([Pending::Objects(2), Pending::Skip(4), Pending::Objects(8)]);
             }
             _ => return Err(malformed()),
         }
         Ok(())
     }
+}
+
+enum Pending {
+    Objects(usize),
+    Skip(usize),
+    Pairs,
 }

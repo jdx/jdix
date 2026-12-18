@@ -261,13 +261,18 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
     let path = &objects[0].store_path;
     let local = paths.by_source[path].display().to_string();
+    // Short ASCII strings, as CPython writes ASCII text, and UTF-8 strings.
     let short = |text: &str| [&[b'z', text.len() as u8], text.as_bytes()].concat();
+    let utf8 = |text: &str| {
+        let len = u32::try_from(text.len()).unwrap().to_le_bytes();
+        [b"u".as_slice(), &len, text.as_bytes()].concat()
+    };
     // Magic, flags, the source hash, then a 3.11+ code object as `marshal`
     // writes it: five ints, then code, consts, names, localsplusnames,
     // localspluskinds, filename, name and qualname, firstlineno, linetable
     // and exceptiontable. Two constants end at the store root right before
     // the name-byte tags `N` and `r`, and a 3.15 frozendict holds another.
-    let pyc = |magic: u16, flags: u32, code: u8| {
+    let build = |magic: u16, flags: u32, code: u8, string: &dyn Fn(&str) -> Vec<u8>| {
         let mut data = magic.to_le_bytes().to_vec();
         data.extend_from_slice(b"\r\n");
         data.extend(flags.to_le_bytes());
@@ -275,20 +280,21 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         data.push(code);
         data.extend([0; 20]);
         data.extend(b"s\0\0\0\0)\x05");
-        data.extend(short(path));
+        data.extend(string(path));
         data.push(b'N');
-        data.extend(short(path));
+        data.extend(string(path));
         data.extend(b"r\0\0\0\0}");
-        data.extend(short(path));
-        data.extend(short("v"));
+        data.extend(string(path));
+        data.extend(string("v"));
         data.extend(b"0)\0)\0s\0\0\0\0");
-        data.extend(short(&format!("{path}/lib/python3.12/x.py")));
-        data.extend(short("<module>"));
-        data.extend(short("<module>"));
+        data.extend(string(&format!("{path}/lib/python3.12/x.py")));
+        data.extend(string("<module>"));
+        data.extend(string("<module>"));
         data.extend([1, 0, 0, 0]);
         data.extend(b"s\0\0\0\0s\0\0\0\0");
         data
     };
+    let pyc = |magic: u16, flags: u32, code: u8| build(magic, flags, code, &short);
     // 3.12, 3.14 and 3.15: checked hash-based files become unchecked.
     for (magic, flags, code, after) in [(3531, 3, 0xe3, 1), (3627, 1, 0xe3, 1), (3666, 0, b'c', 0)]
     {
@@ -323,6 +329,40 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     ] {
         assert!(binary::rewrite(&mut data, &paths, &mut Report::default()).is_err());
     }
+    // CPython reads ASCII strings one byte per character, so a non-ASCII
+    // prefix is refused there and kept in UTF-8 strings.
+    let unicode = Paths::new(Path::new("/home/é/.p"), &objects).unwrap();
+    let mut data = pyc(3531, 3, 0xe3);
+    let error = binary::rewrite(&mut data, &unicode, &mut Report::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    let mut data = build(3531, 3, 0xe3, &utf8);
+    let mut report = Report::default();
+    binary::rewrite(&mut data, &unicode, &mut report).unwrap();
+    assert_eq!(report.python_bytecode_changed, 1);
+    let local = unicode.by_source[path].display().to_string();
+    assert_eq!(String::from_utf8_lossy(&data).matches(&*local).count(), 4);
+    // The walk keeps its own stack: constants nested in 1990 tuples
+    // relocate on a 64 KiB thread, and a far deeper stream is refused.
+    let nested = |depth: usize| {
+        let mut data = pyc(3531, 3, 0xe3);
+        // After the header, the code tag, five ints and the empty code.
+        data.splice(42..42, b")\x01".repeat(depth));
+        data
+    };
+    let mut data = nested(1990);
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn_scoped(scope, || {
+                binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+    let mut data = nested(100_000);
+    let error = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
 }
 
 #[test]
