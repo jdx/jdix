@@ -1,11 +1,14 @@
 //! Downloads for fetches an evaluated expression locks itself, as pure Nix
 //! allows: GitHub commits and HTTPS tarballs with a NAR hash.
 use super::{Request, SourceCache, cache};
+use crate::derivation::store::store_name;
 use crate::{BuildError, FlakeClosure};
 use mise_pkg_nix_eval::verified::{FetchedArchive, LockedFetch, LockedFetcher};
+use mise_pkg_store::identity;
 use mise_pkg_store::source::{
     LargeSource, PinnedArchive, TarballLimits, nar_from_tarball, nar_from_unpinned_tarball,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::sync::{Mutex, OnceLock};
@@ -66,9 +69,14 @@ struct Budget {
 /// before it is cached or returned, and the evaluator checks it again. Any
 /// transport, unpacking, hash or cache error fails the evaluation.
 ///
-/// The transport gets one HTTPS GET per download, with a URL the evaluated
-/// code chose. Send no credentials, set timeouts and restrict redirects to
-/// HTTPS. Return an error from it to stay offline: cached fetches still work.
+/// The transport gets HTTPS requests with URLs the evaluated code chose:
+/// one GET per GitHub or tarball download, and for a Git commit the smart
+/// HTTP requests of [crate::FetchedSources::fetch_with], a GET of
+/// `info/refs` and a POST to `git-upload-pack`. Send each request's headers
+/// and body unchanged, decode any `Content-Encoding` and fail on a
+/// non-success status. Send no credentials, set timeouts and restrict
+/// redirects to HTTPS. Return an error from it to stay offline: cached
+/// fetches still work.
 pub struct LockedFetches<'a, F> {
     cache: &'a (dyn SourceCache + Sync),
     send: Mutex<F>,
@@ -113,19 +121,32 @@ where
 
     /// The NARs of fetched trees that `closure` uses as sources, keyed by
     /// store path, for [crate::ClosurePlan::with_sources] next to the root's
-    /// own sources. Trees copied under another name are not included.
+    /// own sources. A whole tree copied under another name, as
+    /// `builtins.path` may name it, is included. Copies of a subpath or
+    /// filtered copies are not.
     pub fn plan_sources(
         &self,
         closure: &FlakeClosure,
     ) -> Result<BTreeMap<String, &[u8]>, BuildError> {
+        let digests: Vec<([u8; 32], &[u8])> = self
+            .slots
+            .iter()
+            .map_while(OnceLock::get)
+            .map(|fetched| {
+                let nar = fetched.archive.nar();
+                (Sha256::digest(nar).into(), nar)
+            })
+            .collect();
         let mut sources = BTreeMap::new();
-        for fetched in self.slots.iter().map_while(OnceLock::get) {
-            let index = fetched.archive.index()?;
-            let path = index
-                .source_path()
-                .map_err(|err| BuildError::Invalid(err.to_string()))?;
-            if closure.sources.contains(&path) {
-                sources.insert(path, fetched.archive.nar());
+        // A store path fixes both the name and the NAR digest, so check
+        // each source by its own name.
+        for path in &closure.sources {
+            let name = &store_name(path)?[33..];
+            for (digest, nar) in &digests {
+                if identity::nar(name, *digest, &[])? == *path {
+                    sources.insert(path.clone(), *nar);
+                    break;
+                }
             }
         }
         Ok(sources)

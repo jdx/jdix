@@ -41,10 +41,7 @@ impl SourceCache for DirCache {
     }
 
     fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()> {
-        let path = self.path(nar_hash);
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, nar)?;
-        fs::rename(tmp, path)
+        write_atomic(&self.path(nar_hash), nar)
     }
 
     fn open_record(&self, key: &str) -> io::Result<Option<String>> {
@@ -58,10 +55,30 @@ impl SourceCache for DirCache {
     fn store_record(&self, key: &str, record: &str) -> io::Result<()> {
         let path = self.record(key);
         fs::create_dir_all(path.parent().expect("records directory"))?;
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, record)?;
-        fs::rename(tmp, path)
+        write_atomic(&path, record.as_bytes())
     }
+}
+
+// Parallel jobs share the cache from separate PID namespaces, so a process
+// ID alone can collide. Claim each temporary name exclusively.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    for attempt in 0..64u32 {
+        let tmp = path.with_extension(format!("tmp{}-{nanos}-{attempt}", std::process::id()));
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        return written
+            .and_then(|()| fs::rename(&tmp, path))
+            .inspect_err(|_| drop(fs::remove_file(&tmp)));
+    }
+    Err(io::Error::other("no free temporary name in the cache"))
 }
 
 impl DirCache {

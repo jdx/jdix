@@ -37,6 +37,28 @@ impl LocalFlake {
         ClosurePlan::with_sources(closure, output, client, store, builds, &sources, fetch)
     }
 
+    /// Like [Self::plan], also supplying the trees `fetches` fetched while
+    /// evaluating `closure`, as [crate::LockedFetches::plan_sources] finds
+    /// them.
+    #[cfg(target_os = "linux")]
+    pub fn plan_with_fetches<R: Read, F, T: Read>(
+        &self,
+        closure: &FlakeClosure,
+        output: Option<&str>,
+        (client, store, builds): (&Client, &Path, &Path),
+        fetches: &crate::LockedFetches<'_, F>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<ClosurePlan, BuildError>
+    where
+        F: FnMut(&crate::Request<'_>) -> io::Result<T> + Send,
+    {
+        let mut sources = self.plan_sources(closure)?;
+        for (path, nar) in fetches.plan_sources(closure)? {
+            sources.entry(path).or_insert(nar);
+        }
+        ClosurePlan::with_sources(closure, output, client, store, builds, &sources, fetch)
+    }
+
     /// Like [Self::plan], including explicitly supplied NARs for recursive
     /// fixed outputs after cache misses. Supply `directories` as the private
     /// store and build directory. See [ClosurePlan::with_fixed_nars].

@@ -106,6 +106,7 @@ fn flake(data_hash: &str) -> String {
                 name = "fetched-${{(import lib).greeting}}-${{builtins.readFile "${{data}}/value.txt"}}";
                 builder = "/bin/sh"; system = "x86_64-linux";
                 inherit lib data;
+                renamed = builtins.path {{ path = data; name = "renamed"; }};
                 modified = toString lib.lastModified;
             }};
         }};
@@ -204,10 +205,14 @@ fn forced_fetches_download_once_then_resolve_offline_from_the_cache() {
     let lib = source_path(nars[1].1, &served.github_hash);
     assert_eq!(env["lib"], lib);
     assert_eq!(env["data"], data);
+    // A whole fetched tree copied under another name keeps its NAR.
+    let renamed = env["renamed"].as_str().unwrap().to_owned();
+    assert!(renamed.ends_with("-renamed"), "{renamed}");
     let planned = online.plan_sources(&closure).unwrap();
-    assert_eq!(planned.len(), 2);
+    assert_eq!(planned.len(), 3);
     assert_eq!(planned[&data], nars[0].1);
     assert_eq!(planned[&lib], nars[1].1);
+    assert_eq!(planned[&renamed], nars[0].1);
     // A second evaluation reads the same identities from the cache alone.
     let cached = LockedFetches::new(&cache, LockedFetchPolicy::default(), offline);
     let again = resolve(&root, &cached).unwrap();
