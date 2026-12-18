@@ -38,6 +38,8 @@ fn stage_only_requested_git_trees_alongside_local_and_generated_sources() {
         name = builtins.readFile "${src}/language";
         inherit system stdenv src;
         builder = shell;
+        copy = builtins.path { path = src; };
+        renamed = builtins.path { path = src; name = "parser"; };
         root = self;
         file = ./data;
       }; };
@@ -72,8 +74,15 @@ fn stage_only_requested_git_trees_alongside_local_and_generated_sources() {
     let env = &closure.derivations[&closure.drv_path].json["env"];
     let src = env["src"].as_str().unwrap();
     let sources = extras.plan_sources(&snapshot, &closure).unwrap();
-    assert_eq!(sources.len(), 3);
-    assert_eq!(sources[src], nar);
+    let copies = [
+        src,
+        env["copy"].as_str().unwrap(),
+        env["renamed"].as_str().unwrap(),
+    ];
+    for path in copies {
+        assert_eq!(sources.get(path), Some(&nar.as_slice()), "missing {path}");
+    }
+    assert_eq!(sources.len(), 5);
     assert_eq!(sources[env["root"].as_str().unwrap()], snapshot.nar());
     let file = env["file"].as_str().unwrap();
     assert_eq!(sources[file], closure.generated_sources[file]);
@@ -99,9 +108,11 @@ fn stage_only_requested_git_trees_alongside_local_and_generated_sources() {
     )
     .unwrap();
     assert_eq!(plan.builds(), [closure.drv_path.as_str()]);
-    let staged = plan.objects().find(|o| o.store_path == src).unwrap();
-    assert_eq!(fs::read(staged.path.join("language")).unwrap(), b"grammar");
-    assert!(!cache.requested(src));
+    for path in copies {
+        let staged = plan.objects().find(|o| o.store_path == path).unwrap();
+        assert_eq!(fs::read(staged.path.join("language")).unwrap(), b"grammar");
+        assert!(!cache.requested(path));
+    }
 
     let path = src.to_owned();
     let mut conflicting = closure;
@@ -135,4 +146,36 @@ fn refuse_wrong_archives_conflicting_metadata_and_oversized_grants() {
     };
     oversized(512, &nar);
     oversized(257, &vec![0; 1 << 20]);
+}
+
+#[test]
+fn renamed_whole_trees_share_a_staging_budget() {
+    use mise_pkg_nix_eval::verified::FlakeClosure;
+    use mise_pkg_store::source::LargeSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("flake.nix"), "{}").unwrap();
+    let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+    let (mut pin, _) = grammar("grammar");
+    let nar = nar_from_files([("data", vec![0; 1 << 20].as_slice(), false)]).unwrap();
+    pin.nar_hash = nar_hash(&nar);
+    let index = LargeSource::verify(&nar, &pin.nar_hash).unwrap();
+    let extras = ShallowGitSources::from_trusted_pins(&[(&pin, &nar)]).unwrap();
+    // 256 copies of a 1 MiB file exceed the budget once NAR framing is included.
+    let path = |n| {
+        index
+            .named_path_metered("", &format!("copy-{n}"), |_| Ok(()))
+            .unwrap()
+    };
+    let mut closure = FlakeClosure {
+        attribute: "default".into(),
+        drv_path: String::new(),
+        output_name: None,
+        derivations: BTreeMap::new(),
+        sources: (0..255).map(path).collect(),
+        generated_sources: BTreeMap::new(),
+    };
+    assert_eq!(extras.plan_sources(&root, &closure).unwrap().len(), 255);
+    closure.sources.insert(path(255));
+    assert!(extras.plan_sources(&root, &closure).is_err());
 }
