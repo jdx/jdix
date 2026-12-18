@@ -13,25 +13,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-26]
+        runner: [macos-15, macos-26, xcode-27]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build trusted synthetic store tests
-        run: |
-          set -o pipefail
-          cargo test -j2 -p mise-pkg-store --lib --locked --no-run --message-format=json |
-            jq -r 'select(.executable != null) | .executable' > "$RUNNER_TEMP/check"
-      - name: Check empty private store with synthetic trees offline
+      - name: Build trusted checker
+        run: cargo build -j2 --locked --target-dir "$RUNNER_TEMP/target" -p mise-pkg --example check_platform
+      - name: Verify synthetic store publication in sandbox
         run: |
           umask 077
-          checker=$(cat "$RUNNER_TEMP/check")
-          work=$(mktemp -d /private/tmp/v.XXXXXXXX)
-          cache=$(mktemp -d /private/tmp/cache.XXXXXXXX)
-          profile="$PWD/catalog/discovery/native.sb"
-          cd "$work"
-          env -i TMPDIR="$work" /usr/bin/sandbox-exec -f "$profile" -D CHECKER="$checker" -D CACHE="$cache" -D WORK="$work" \
-            "$checker" --test-threads=1 --nocapture source_mtimes_are_normalized apple_permissions
+          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$(command -v python3)" -B - "$RUNNER_TEMP/target/debug/examples/check_platform" <<'PYTHON'
+          from catalog.discovery import native_worker as w
+          from pathlib import Path
+          import sys,tempfile
+          with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+              r = w.check("aarch64-darwin", Path(sys.argv[1]).resolve(), Path(directory).resolve(), [])
+              print("publish", r)
+              assert r.returncode == 0 and r.stdout == b"read-only store publication succeeded\n"
+          PYTHON

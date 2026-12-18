@@ -267,6 +267,20 @@ mod native {
         fs::remove_dir_all(store)
     }
 
+    // Exercise the same publication primitive as the immutable store, in
+    // the same sandbox, before a worker starts downloading any archives.
+    fn probe_store(work: &Path) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+        let root = tempfile::tempdir_in(work)?;
+        let staged = root.path().join("staged");
+        let published = root.path().join("published");
+        fs::create_dir(&staged)?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o555))?;
+        renameat_with(CWD, &staged, CWD, &published, RenameFlags::NOREPLACE)?;
+        root.close()
+    }
+
     pub fn check() -> Result<()> {
         let system = match (env::consts::OS, env::consts::ARCH) {
             ("linux", "x86_64") => "x86_64-linux",
@@ -276,8 +290,16 @@ mod native {
         let mut args = env::args_os().skip(1);
         let work = PathBuf::from(args.next().ok_or("expected a private work directory")?)
             .canonicalize()?;
-        // For local offline reproduction only. CI passes no cache argument.
+        // The offline verifier supplies a private, read-only cache.
         let cache = args.next().map(PathBuf::from);
+        if let Some(option) = args.next() {
+            if option != "--probe-store" || args.next().is_some() {
+                return Err("unexpected checker arguments".into());
+            }
+            probe_store(&work)?;
+            println!("read-only store publication succeeded");
+            return Ok(());
+        }
         let rows = approvals(io::stdin().lock(), system)?;
         let client = Client::default();
         let mut downloads = Downloads::default();
@@ -319,6 +341,14 @@ mod native {
     mod tests {
         use super::*;
         use serde_json::json;
+
+        #[test]
+        fn can_publish_a_read_only_directory_without_leaving_a_store() -> Result<()> {
+            let work = tempfile::tempdir()?;
+            probe_store(work.path())?;
+            assert!(work.path().read_dir()?.next().is_none());
+            Ok(())
+        }
 
         #[test]
         fn filters_by_host_and_rejects_empty_or_duplicate_selections() {
