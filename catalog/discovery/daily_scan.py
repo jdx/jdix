@@ -307,6 +307,7 @@ def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, recei
                     selection = dict(release=release, source=source, generation=generation, inputs_sha256=ledger,
                                      approval_sha256=approval_sha256, shard=shard)
                     if saved is None:
+                        # A sweep begins here. Earlier capture failures can retry channel resolution.
                         document(pin, selection)
                     else:
                         require(saved == selection, "pinned sweep identity changed")
