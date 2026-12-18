@@ -14,14 +14,7 @@ local linters = new Mapping<String, Step> {
             effect = "write"
         }
     }
-    ["arbitre"] {
-        glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml")
-        batch = true
-        check = new CommandSpec {
-            command = "arbitre {{ files }}"
-            effect = "read"
-        }
-    }
+    ["arbitre"] = Builtins.arbitre
 }
 
 hooks {

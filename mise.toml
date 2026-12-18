@@ -7,7 +7,7 @@ cargo-deny = { version = "latest", lazy = true }
 "cargo:cargo-fuzz" = { version = "0.13.2", lazy = true, lazy_bins = ["cargo-fuzz"] }
 communique = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
-arbitre = "latest"
+arbitre = { version = "latest", minimum_release_age = "0s" }
 mr-boxington = { version = "latest", minimum_release_age = "0s" }
 
 [wrappers.cargo]
