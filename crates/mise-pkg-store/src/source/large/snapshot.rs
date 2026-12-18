@@ -34,6 +34,11 @@ impl DirectorySnapshot {
         &self.nar
     }
 
+    /// Raw SHA-256 digest of the canonical archive, computed during capture.
+    pub fn nar_digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
     /// SHA-256 SRI of the complete local archive.
     pub fn nar_hash(&self) -> &str {
         &self.hash

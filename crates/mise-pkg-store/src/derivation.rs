@@ -46,7 +46,7 @@ pub struct Computed {
 }
 
 /// Digest of a fixed output with no references.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixedHash {
     /// SHA-256 of the file bytes.
     Flat([u8; 32]),

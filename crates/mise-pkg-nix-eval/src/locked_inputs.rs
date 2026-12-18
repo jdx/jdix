@@ -1,6 +1,6 @@
 //! Inspect a version 7 [flake lock](https://nix.dev/manual/nix/2.36/command-ref/new-cli/nix3-flake#lock-files)
 //! in memory. The graph is bounded and allows a `follows` alias to refer
-//! back to the root. It never opens a file,
+//! back to a parent flake. It never opens a file,
 //! contacts a forge, evaluates a flake or authenticates source bytes.
 //!
 //! [resolve] inspects only the graph. [reconcile] additionally checks root input
@@ -12,9 +12,13 @@
 
 mod declarations;
 mod fetch;
+mod git;
+mod release;
 mod source;
 mod trees;
 mod wire;
+
+pub(crate) const MAX_NODES: usize = 512;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -128,10 +132,14 @@ impl std::error::Error for Error {
 /// Resolve input names from the declared root of a v7 lock.
 ///
 /// Accepts up to 256 KiB, 512 nodes, 4096 edges, 256 bytes per label or
-/// input name and 64 components per follows path. Only default-host GitHub
-/// and GitLab sources with a full revision and SHA-256 NAR pin are supported.
+/// input name and 64 components per follows path. Supports default-host GitHub
+/// and GitLab sources and official unstable-channel nixexprs release archives.
+/// All require a full revision and a SHA-256 NAR pin.
+/// This includes public GitHub smart HTTPS Git trees without submodules,
+/// Git LFS, export filtering or a subdirectory selector.
 /// The `original` reference is descriptive and never used for resolution.
-/// Resolved `follows` edges can refer to the root. Other cycles are rejected.
+/// A resolved `follows` can refer back to the root or a direct ancestor
+/// along an unambiguous parent chain. Other cycles are rejected.
 ///
 /// ```
 /// use mise_pkg_nix_eval::locked_inputs::resolve;
@@ -234,17 +242,41 @@ fn resolve_edge<'a>(
 impl Graph {
     // Alias loops above are distinct from cycles in the resulting graph.
     fn check_connected(&self, raw: &wire::Lock) -> Result<(), Error> {
-        // A follows path ending at the root reuses its lazy value. Keep such
-        // edges in the graph for evaluation, but omit them from cycle checking.
+        // A nested flake's empty follows is stored as the root-relative
+        // path to that flake. Its child can reuse the enclosing lazy value.
+        // Only direct inputs establish parentage. Never infer an ancestor
+        // through another alias or choose between multiple parents.
+        let mut parents = BTreeMap::new();
+        for (id, node) in &raw.nodes {
+            for link in node.inputs.values() {
+                if let wire::Input::Direct(child) = link {
+                    parents
+                        .entry(child.as_str())
+                        .and_modify(|parent| {
+                            if *parent != Some(id.as_str()) {
+                                *parent = None;
+                            }
+                        })
+                        .or_insert(Some(id.as_str()));
+                }
+            }
+        }
+        let ancestor = |parent, target: &str| {
+            // Direct cycles have not yet been ruled out.
+            std::iter::successors(parent, |current| parents.get(current).copied().flatten())
+                .take(self.nodes.len())
+                .any(|parent| parent == target)
+        };
         let edges = |id: &str| {
             let node = &raw.nodes[id];
+            let parent = parents.get(id).copied().flatten();
             self.nodes[id]
                 .inputs
                 .iter()
                 .filter_map(move |(name, target)| {
-                    let root_alias = target == &self.root
-                        && matches!(&node.inputs[name], wire::Input::Follows(_));
-                    (!root_alias).then_some(target)
+                    let alias = matches!(&node.inputs[name], wire::Input::Follows(_))
+                        && (target == &self.root || ancestor(parent, target));
+                    (!alias).then_some(target)
                 })
         };
         let mut incoming: BTreeMap<_, usize> = self.nodes.keys().map(|id| (id, 0)).collect();

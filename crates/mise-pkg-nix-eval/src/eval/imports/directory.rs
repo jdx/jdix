@@ -1,5 +1,6 @@
 use super::{Eval, Head, Id, Thunk};
 use crate::bundle::{SourcePath, TreeId};
+use crate::eval::context::ArchiveCopy;
 use crate::eval::{Fields, Primitive};
 use crate::{Error, Result};
 use mise_pkg_store::source::{Entry, LargeSource};
@@ -31,9 +32,8 @@ impl<'a> Eval<'a> {
     /// Resolve a string, or a set coerced through `outPath`, that names a
     /// complete verified archive or a path inside one, such as a flake
     /// input. Only the evaluator issues that authority: a copy of a typed
-    /// archive root or a locked input's `outPath`, possibly extended by
-    /// concatenation. Plain text, reconstructed contexts and copied
-    /// subpaths, which have their own store identities, return None.
+    /// directory or a locked input's `outPath`, possibly extended by
+    /// concatenation. Plain text and reconstructed contexts return None.
     pub(in crate::eval) fn archive_string_path(
         &mut self,
         value: Head<'a>,
@@ -63,20 +63,57 @@ impl<'a> Eval<'a> {
         let Head::ContextString(text, context) = value else {
             return Ok(None);
         };
+        if let Some(reference) = self.known_output(&text, &context)? {
+            return Err(Error::UnrealizedOutput {
+                drv_path: reference.drv.into(),
+                output: reference.output.into(),
+            });
+        }
         self.charge(128 + text.len())?;
-        let Some((tree, rest)) = self.archive_tree_of(&text) else {
+        let Some((root, deps)) = context.first_key_value() else {
             return Ok(None);
         };
-        let (_, root) = self.archive(tree)?;
-        let issued = context.len() == 1
-            && context
-                .get(root)
-                .is_some_and(|deps| deps.path && deps.archive_root_copy);
-        if !issued {
+        if context.len() != 1 || !deps.path {
             return Ok(None);
         }
-        // Text that leaves the tree, such as a parent component, is no
-        // path inside it.
+        let Some(suffix) = text.strip_prefix(root.as_ref()) else {
+            return Ok(None);
+        };
+        let rest = match suffix.strip_prefix('/') {
+            Some(rest) => rest,
+            None if suffix.is_empty() => suffix,
+            None => return Ok(None),
+        };
+        let bundle = self
+            .imports
+            .as_ref()
+            .ok_or(Error::InvalidSourcePath)?
+            .bundle;
+        let target = match &deps.archive_copy {
+            None => return Ok(None),
+            Some(ArchiveCopy::Root(origin)) => bundle.copy_tree(*origin, root),
+            Some(ArchiveCopy::Subpath(path)) => {
+                self.charge(512 + path.target_len())?;
+                let (origin, relative) = path.target();
+                if let Some(tree) = bundle.copy_tree(origin, root) {
+                    Some(tree)
+                } else {
+                    bundle.register_directory_copy(origin, &relative, root, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })?;
+                    bundle.copy_tree(origin, root)
+                }
+            }
+        };
+        let Some(tree) = target else { return Ok(None) };
+        // A fetchTree user can supply "." as the default subdirectory.
+        // Strip only this leading component after authenticating the root.
+        // archive_entry still rejects parent, empty and interior dot components.
+        let rest = match deps.archive_copy {
+            Some(ArchiveCopy::Root(_)) => rest.strip_prefix("./").unwrap_or(rest),
+            _ => rest,
+        };
         Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
     }
 
@@ -96,6 +133,9 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         let literal = match self.force(arg, depth)? {
             Head::Path(literal) => literal,
+            Head::String(text) if matches!(op, Primitive::PathExists) && text.origin.is_some() => {
+                self.lexical_source_path(&text)?
+            }
             value => match self.archive_string_path(value.clone(), depth)? {
                 Some(literal) => literal,
                 None => match value {

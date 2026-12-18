@@ -1,6 +1,6 @@
 #[cfg(feature = "verified-sources")]
 use super::builtins;
-use super::{Env, Eval, Head, Scope, StringBuffer, Thunk, attributes::Access};
+use super::{Env, Eval, Frame, Head, StringBuffer, Thunk, attributes::Access};
 use crate::parse::{Comparison, Expr};
 use crate::{Error, Result};
 use std::rc::Rc;
@@ -49,7 +49,7 @@ impl<'a> Eval<'a> {
                 // The same inert path as repeated dirOf above a verified input.
                 // It has no tree identity and cannot grant filesystem access.
                 #[cfg(feature = "verified-sources")]
-                Expr::FilesystemRoot if self.archive_mode() => Ok(Head::ArchiveAncestor("/")),
+                Expr::FilesystemRoot if self.archive_mode() => Ok(Head::ArchiveAncestor("/", None)),
                 Expr::FilesystemRoot
                 | Expr::BlockedPath
                 | Expr::InterpolatedPath(_)
@@ -64,6 +64,7 @@ impl<'a> Eval<'a> {
                 Expr::CurrentPosition(Some(pos)) => self.position_value(pos),
                 Expr::CurrentPosition(None) => Ok(Head::Null),
                 Expr::Int(n) => Ok(Head::Int(*n)),
+                Expr::Float(n) => Ok(Head::Float(*n)),
                 Expr::String(s) => {
                     self.charge(s.len())?;
                     Ok(Head::String(s.as_str().into()))
@@ -73,11 +74,8 @@ impl<'a> Eval<'a> {
                     None => self.resolve_with(name, env, depth),
                 },
                 Expr::With(source, body) => {
-                    scope = Some(Rc::new(Scope {
-                        parent: Some(env.clone()),
-                        with_source: Some(self.push(Thunk::Pending(source, env.clone()))),
-                        ..Scope::default()
-                    }));
+                    let id = self.push(Thunk::Pending(source, env.clone()));
+                    scope = Some(env.extend(Frame::With(id)));
                     expr = body;
                     continue;
                 }
@@ -97,8 +95,7 @@ impl<'a> Eval<'a> {
                     ))
                 }
                 Expr::Let(fields, body) => {
-                    let bindings = self.bind(fields, env, true, depth)?;
-                    scope = Some(env.extend(bindings));
+                    scope = Some(self.bind_let(fields, env)?);
                     expr = body;
                     continue;
                 }
@@ -124,7 +121,7 @@ impl<'a> Eval<'a> {
                         .map_or(Access::Required, Access::Fallback);
                     self.access(head, path, mode, env, depth)
                 }
-                Expr::Lambda(param, body) => Ok(Head::Closure(param, body, env.clone())),
+                Expr::Lambda(lambda) => Ok(Head::Closure(&lambda.param, &lambda.body, env.clone())),
                 Expr::Call(func, args) => {
                     let mut head = self.evaluate(func, env, depth + 1)?;
                     for arg in args {

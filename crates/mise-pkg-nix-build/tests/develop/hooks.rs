@@ -1,0 +1,179 @@
+use super::*;
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn hooks_are_explicit_and_scoped_to_one_command() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    stage_bash(&objects[1]);
+    fs::write(
+        objects[0].path.join("setup"),
+        r#"
+[[ ! -v shellHook && ! -v TEST && $mise_dev_hook == "from derivation" ]]
+mise_dev_hook=changed
+export FROM_SETUP=ready
+set -eu -o pipefail
+shopt -s inherit_errexit nullglob
+set -- ignored
+"#,
+    )
+    .unwrap();
+    let argv = [
+        "/bin/sh",
+        "-c",
+        r#"printf 'command:%s:%s:%s:%s\n' "$TEST" "$1" "$2" "${shellHook+x}"; exit 37"#,
+        "bash",
+        "two words",
+        "$(exit 88)",
+    ];
+    let placeholder = closure.derivations[&closure.drv_path].json["env"]["INSTALL_PREFIX"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut with_hook = |hook: Option<&str>| {
+        let env = &mut closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"];
+        if let Some(text) = hook {
+            env["shellHook"] = json!(text);
+        } else {
+            env.as_object_mut().unwrap().remove("shellHook");
+        }
+        DevShellPlan::new(&closure, &objects).unwrap()
+    };
+    let plan = with_hook(Some(
+        r#"
+[[ $FROM_SETUP == ready && $PWD == /build && ! -e /build/hooked ]] || exit 90
+[[ ! -e /proc/self/fd/4 ]] || exit 91
+for cmdline in /proc/[0-9]*/cmdline; do
+    while IFS= read -r -d '' arg; do
+        [[ $arg != *private-hook-marker* ]] || exit 92
+    done < "$cmdline"
+done
+: > /build/hooked
+echo hook
+echo diagnostic >&2
+export TEST="a value"
+set -- replaced
+"#,
+    ));
+    for _ in 0..2 {
+        let out = plan.run_trusted_with_hook(&argv).unwrap();
+        assert_eq!(out.status.code(), Some(37), "{out:?}");
+        assert_eq!(
+            out.stdout,
+            b"hook\ncommand:a value:two words:$(exit 88):x\n"
+        );
+        assert_eq!(out.stderr, b"diagnostic\n");
+        let plain = plan.run_trusted(&argv).unwrap();
+        assert_eq!(plain.stdout, b"command::two words:$(exit 88):\n");
+    }
+    for (hook, code, stdout) in [
+        (
+            "echo hook; false",
+            37,
+            "hook\ncommand::two words:$(exit 88):x\n",
+        ),
+        ("echo hook; exit 42", 42, "hook\n"),
+        ("echo hook; exit 0", 0, "hook\n"),
+        (
+            "false; echo survived",
+            37,
+            "survived\ncommand::two words:$(exit 88):x\n",
+        ),
+        ("set -e; false; echo bad", 1, ""),
+        (
+            r#"set -e
+[[ $# == 0 ]]
+value=$(false; echo ok)
+printf '%s:%s\n' "$value" /build/no-match-*
+"#,
+            37,
+            "ok:/build/no-match-*\ncommand::two words:$(exit 88):x\n",
+        ),
+    ] {
+        let out = with_hook(Some(hook)).run_trusted_with_hook(&argv).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{hook}: {out:?}");
+        assert_eq!(out.stdout, stdout.as_bytes(), "{hook}");
+    }
+    let original = format!("echo {placeholder}");
+    let plan = with_hook(Some(&original));
+    assert_eq!(plan.shell_hook(), Some(original.as_str()));
+    let out = plan
+        .run_trusted_with_hook(&["/bin/sh", "-c", "exit 0"])
+        .unwrap();
+    assert_eq!(out.stdout, b"/build/out\n");
+    let hook = "printf '%s' \"$shellHook\"; exit 0\n\n";
+    let out = with_hook(Some(hook)).run_trusted_with_hook(&argv).unwrap();
+    assert_eq!(out.stdout, hook.as_bytes());
+    let plan = with_hook(None);
+    assert_eq!(
+        plan.run_trusted_with_hook(&argv).unwrap().stdout,
+        b"command::two words:$(exit 88):\n"
+    );
+    let plan = with_hook(Some("exit 43"));
+    assert_eq!(
+        plan.status_trusted_with_hook(&argv).unwrap().code(),
+        Some(43)
+    );
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn checkout_hook_has_only_the_sandbox_view() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    stage_bash(&objects[1]);
+    fs::write(
+        objects[0].path.join("setup"),
+        "[[ $PWD == /build && ! -v shellHook ]]",
+    )
+    .unwrap();
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["passAsFile"] =
+        json!("MESSAGE");
+    let root = temp.path().join("checkout");
+    fs::create_dir_all(root.join("sub dir")).unwrap();
+    fs::write(root.join("sub dir/message"), "test").unwrap();
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["shellHook"] = json!(
+        r#"
+[[ $PWD == '/workspace/sub dir' && $(<message) == test && ! -w . && ! -w message ]] || exit 91
+[[ ! -e /sys/class/net/eth0 && ! -e /etc/shadow && ! -e /proc/self/fd/3 && ! -e /proc/self/fd/4 ]] || exit 92
+[[ ! -e /proc/self/fd/5 && $(<"$MESSAGEPath") == 'literal $(exit 77)' ]] || exit 94
+[[ -r /proc/net/dev ]] || exit 93
+while read -r interface rest; do
+    [[ $interface != *: || $interface == lo: ]] || exit 93
+done < /proc/net/dev
+export VALUE="$(<message)"
+"#
+    );
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let status = plan
+        .status_trusted_in_with_hook(
+            &[
+                "/bin/sh",
+                "-ec",
+                r#"[[ $VALUE == test && $1 == '$(exit 88)' ]]"#,
+                "bash",
+                "$(exit 88)",
+            ],
+            &root,
+            Path::new("sub dir"),
+        )
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert!(
+        plan.status_trusted_in_with_hook(&["/bin/sh"], &root, Path::new(".."))
+            .is_err()
+    );
+}
+
+#[test]
+fn oversized_export_is_rejected_before_launch_only_when_requested() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    let hook = "x".repeat(128 * 1024 - "shellHook=".len());
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["shellHook"] = json!(hook);
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    assert_eq!(plan.shell_hook(), Some(hook.as_str()));
+    assert!(
+        matches!(plan.run_trusted_with_hook(&["/bin/sh"]),Err(BuildError::Unsupported(m)) if m.contains("128 KiB"))
+    );
+}

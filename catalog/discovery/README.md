@@ -220,8 +220,10 @@ python3 -B -m catalog.discovery.updates "$proposal" \
 The comparator starts from the approved preferred row or sole resolution in
 each tool and platform group. Its previous snapshot must reproduce that
 exact pin. The newer release must retain the nixpkgs attribute, output and
-executable, declare the same GitHub homepage repository and have a complete
-signed cache closure. New versions must match the upstream project's latest
+executable, declare the same upstream GitHub repository and have a complete
+signed cache closure. A version-specific GitHub release changelog can
+identify the repository when the homepage points to a documentation site.
+New versions must match the upstream project's latest
 stable GitHub release. Recognized tags are the exact version, `v` followed
 by the version, or the nixpkgs attribute followed by a hyphen and the
 version. The older stable tag must use the same convention and predate the

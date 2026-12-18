@@ -584,7 +584,7 @@ fn rejects_a_nar_hash_mismatch() {
     let server = Server::new(fixture.repo);
     let err = fetch(&server, &lock).err().unwrap();
     assert!(
-        matches!(&err, BuildError::Invalid(message) if message.contains("NAR hash mismatch")),
+        matches!(&err, BuildError::Invalid(message) if message.contains("source NAR SHA-256 mismatch") && message.contains(&sri(b"something else")) && message.contains(&sri(&expected_nar()))),
         "{err}"
     );
 

@@ -23,8 +23,8 @@ fn offsets_survive_growth_and_out_of_order_hard_links() {
         entries: 6,
     };
     let result = nar_from_tarball(&archive, &sri(&unpacked), limits).unwrap();
-    assert_eq!(result.entries, 6);
-    assert_eq!(result.nar, unpacked);
+    assert_eq!(result.archive.entries(), 6);
+    assert_eq!(result.archive.nar(), unpacked);
     let short = TarballLimits {
         nar_bytes: limits.nar_bytes - 1,
         ..limits
@@ -55,4 +55,22 @@ fn file_storage_checks_overflow_and_budget_before_growing() {
     assert_eq!(reserve_file(&mut data, 1, 9).unwrap(), 8..9);
     assert_eq!(data.len(), 8);
     assert!(data.capacity() >= 9);
+}
+
+#[test]
+fn implied_directories_count_toward_the_nar_entry_limit() {
+    let suffix = "d/".repeat(MAX_DEPTH - 2);
+    let paths: Vec<_> = (0..=nar::MAX_NODES / MAX_DEPTH)
+        .map(|prefix| format!("{prefix}/{suffix}file"))
+        .collect();
+    let err = nar_from_files(
+        paths
+            .iter()
+            .map(|path| (path.as_str(), b"".as_slice(), false)),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "source files exceed the archive entry limit"
+    );
 }

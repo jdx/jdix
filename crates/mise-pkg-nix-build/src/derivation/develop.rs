@@ -4,15 +4,16 @@ use super::store::{Context, LocalObject, Pool, StorePlan, check_sandbox_paths};
 use super::{Derivation, STORE};
 use crate::{BuildError, Input};
 #[cfg(target_os = "linux")]
-use crate::{SandboxError, check_sandbox};
+use crate::{SandboxError, check_sandbox, sandbox::Workspace};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
+#[cfg(target_os = "linux")]
+use mise_pkg_store::source::{Entry, LargeSource};
 use std::collections::BTreeMap;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::{
     ffi::OsStr,
-    os::fd::OwnedFd,
     path::{Component, PathBuf},
     process::{Command, ExitStatus, Output},
 };
@@ -87,8 +88,10 @@ pub struct DevShellPlan {
 impl DevShellPlan {
     /// Plan without running anything. Supply the selected flake closure and
     /// authenticated, immutable store objects for its direct inputs and their
-    /// transitive references, including the stdenv shell. Extra objects are
-    /// not mounted. No shell output, package build or host Nix is needed.
+    /// transitive references, including the stdenv shell. On Linux ordinary
+    /// passAsFile values are staged in the command's private /build. The
+    /// shell hook and shell control variables cannot use file transport.
+    /// Extra objects are not mounted. No shell output, package build or host Nix is needed.
     pub fn new(closure: &FlakeClosure, objects: &[LocalObject]) -> Result<Self, BuildError> {
         let shell = crate::closure::dev_shell(closure)?;
         let name = closure
@@ -104,7 +107,13 @@ impl DevShellPlan {
                 "structured development shell attributes".into(),
             ));
         }
+        #[cfg(target_os = "macos")]
         let out = drv.validate_without_build_files(name)?;
+        #[cfg(target_os = "linux")]
+        let out = {
+            drv.validate(name)?;
+            drv.single_out()?
+        };
         if root.outputs.len() != 1 || root.outputs.get("out") != drv.env.get("out") {
             return Err(Invalid(format!("inconsistent shell output {out}")));
         }
@@ -144,6 +153,13 @@ impl DevShellPlan {
             sandbox_paths: &sandbox_paths,
         };
         let mut plan = StorePlan::prepare(&drv, b"dev-shell", &context, &bindings)?;
+        // Never let passAsFile turn the withheld hook into a readable
+        // shellHookPath, or replace a required setup binding by a file.
+        for key in ["shellHook", "stdenv", "out", "IN_NIX_SHELL"] {
+            if drv.env.contains_key(key) && !plan.env.contains_key(key) {
+                return Err(Unsupported(format!("passAsFile for {key}")));
+            }
+        }
         if !bindings
             .values()
             .any(|path| Some(path) == plan.env.get("stdenv"))
@@ -161,7 +177,11 @@ impl DevShellPlan {
         #[cfg(target_os = "linux")]
         {
             let output = format!("{STORE}{out}");
-            for value in plan.env.values_mut() {
+            for value in plan
+                .env
+                .values_mut()
+                .chain(plan.build_files.iter_mut().map(|(_, text)| text))
+            {
                 if value.contains(&output) {
                     *value = value.replace(&output, "/build/out");
                 }
@@ -272,10 +292,54 @@ impl DevShellPlan {
         )
     }
 
+    /// Run a command in a disposable writable copy of selected project files.
+    /// Like [Self::status_trusted_in], this does not run the shell hook.
+    ///
+    /// Pass a [LargeSource] such as [crate::LocalFlake::source] or a selected
+    /// [mise_pkg_store::source::DirectorySnapshot::index] safe to share with
+    /// setup and the command. No live checkout is mounted. Each invocation
+    /// creates a fresh /workspace in tmpfs, including any selected Git metadata.
+    /// Writes disappear on exit. Use a relative directory in the snapshot as
+    /// `cwd`, or `.` for its root. Links are not followed when choosing it.
+    ///
+    /// Requires Bubblewrap --args and one available descriptor per regular
+    /// file. Limited to 512 entries and 1 MiB of launch metadata. Supply
+    /// external memory and runtime limits as for [Self::run_trusted].
+    pub fn status_trusted_in_snapshot(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: &LargeSource<'_>,
+        cwd: &Path,
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(
+            argv,
+            Some(Checkout::snapshot(snapshot, cwd)?),
+            None,
+            Command::status,
+        )
+    }
+
+    /// Like [Self::status_trusted_in_snapshot], explicitly running the
+    /// trusted hook first. It may edit the private copy, read the command's
+    /// streams or exit before the command runs. See [Self::run_trusted_with_hook].
+    pub fn status_trusted_in_snapshot_with_hook(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: &LargeSource<'_>,
+        cwd: &Path,
+    ) -> Result<ExitStatus, BuildError> {
+        self.invoke(
+            argv,
+            Some(Checkout::snapshot(snapshot, cwd)?),
+            self.command_hook.as_deref(),
+            Command::status,
+        )
+    }
+
     fn invoke<T>(
         &self,
         argv: &[impl AsRef<OsStr>],
-        checkout: Option<Checkout>,
+        checkout: Option<Checkout<'_>>,
         hook: Option<&str>,
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
     ) -> Result<T, BuildError> {
@@ -313,25 +377,14 @@ impl DevShellPlan {
 }
 
 #[cfg(target_os = "linux")]
-struct Checkout {
-    root: OwnedFd,
+struct Checkout<'a> {
+    root: Workspace<'a>,
     cwd: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
-impl Checkout {
-    fn open(root: &Path, cwd: &Path) -> Result<Self, BuildError> {
-        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
-
-        if !root.is_absolute()
-            || root.parent().is_none()
-            || root.components().any(|c| c == Component::ParentDir)
-            || ["/proc", "/sys", "/dev"]
-                .iter()
-                .any(|p| root.starts_with(p))
-        {
-            return Err(Invalid("expected an absolute checkout directory".into()));
-        }
+impl<'a> Checkout<'a> {
+    fn directory(cwd: &Path) -> Result<PathBuf, BuildError> {
         let mut directory = PathBuf::from("/workspace");
         for component in cwd.components() {
             match component {
@@ -345,6 +398,47 @@ impl Checkout {
             }
         }
 
+        Ok(directory)
+    }
+
+    fn snapshot(source: &'a LargeSource<'a>, cwd: &Path) -> Result<Self, BuildError> {
+        let directory = Self::directory(cwd)?;
+        const MAX_ENTRIES: usize = 512;
+        // The root itself is not copied. Check before allocating file descriptors.
+        if source.entries().nth(MAX_ENTRIES + 1).is_some() {
+            return Err(Unsupported(
+                "development snapshot exceeds 512 entries".into(),
+            ));
+        }
+        let relative = directory
+            .strip_prefix("/workspace")
+            .expect("checked directory");
+        if !source.entries().any(|(path, node)| {
+            path == relative.as_os_str().as_encoded_bytes() && matches!(node, Entry::Directory)
+        }) {
+            return Err(Invalid(
+                "expected a directory in the checkout snapshot".into(),
+            ));
+        }
+        Ok(Self {
+            root: Workspace::Snapshot(source),
+            cwd: directory,
+        })
+    }
+
+    fn open(root: &Path, cwd: &Path) -> Result<Self, BuildError> {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+
+        if !root.is_absolute()
+            || root.parent().is_none()
+            || root.components().any(|c| c == Component::ParentDir)
+            || ["/proc", "/sys", "/dev"]
+                .iter()
+                .any(|p| root.starts_with(p))
+        {
+            return Err(Invalid("expected an absolute checkout directory".into()));
+        }
+        let directory = Self::directory(cwd)?;
         // Pin the mount source without following links in any component.
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let root = openat2(CWD, root, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
@@ -360,7 +454,7 @@ impl Checkout {
             .map_err(|err| Invalid(format!("opening checkout working directory: {err}")))?;
         }
         Ok(Self {
-            root,
+            root: Workspace::ReadOnly(root),
             cwd: directory,
         })
     }

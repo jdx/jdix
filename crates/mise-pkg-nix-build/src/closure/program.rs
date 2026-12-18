@@ -10,8 +10,11 @@ use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{Child, Command, ExitStatus};
+
+mod substitution;
 
 /// A selected executable and its authenticated, verbatim runtime closure.
 pub struct CachedProgram {
@@ -107,11 +110,39 @@ impl CachedProgram {
     /// Launch requires the Linux close_range syscall with CLOSE_RANGE_CLOEXEC
     /// support, available since Linux 5.11.
     pub fn status_trusted(&self, args: &[impl AsRef<OsStr>]) -> Result<ExitStatus, BuildError> {
-        check_sandbox()?;
-        sandbox::program_command(&self.executable, &self.objects)?
-            .args(args)
+        self.command(args)?
             .status()
             .map_err(|err| SandboxError::Launch(err).into())
+    }
+
+    /// Spawn the verified sandbox for a caller that supervises its lifetime.
+    /// The trust, isolation and stream requirements of [Self::status_trusted]
+    /// apply. Keep the store immutable and protected until you reap the child.
+    ///
+    /// The thread calling this method must stay alive until the monitor is
+    /// reaped. Bubblewrap uses `--die-with-parent`, so exiting the launching
+    /// thread can kill the monitor even if another thread owns the child.
+    ///
+    /// The returned child is the Bubblewrap monitor in its own process group.
+    /// This keeps a terminal interrupt from killing the monitor before the
+    /// caller can signal the program in its separate sandbox session.
+    ///
+    /// Callers that need graceful shutdown must supply their own way to
+    /// identify the program, detect readiness and request shutdown. Spawning
+    /// only confirms launch of the monitor. Killing it tears down the sandbox
+    /// without a cleanup opportunity.
+    pub fn spawn_trusted(&self, args: &[impl AsRef<OsStr>]) -> Result<Child, BuildError> {
+        self.command(args)?
+            .process_group(0)
+            .spawn()
+            .map_err(|err| SandboxError::Launch(err).into())
+    }
+
+    fn command(&self, args: &[impl AsRef<OsStr>]) -> Result<Command, BuildError> {
+        check_sandbox()?;
+        let mut command = sandbox::program_command(&self.executable, &self.objects)?;
+        command.args(args);
+        Ok(command)
     }
 
     fn verified(executable: PathBuf, objects: Vec<Installed>) -> Result<Self, BuildError> {

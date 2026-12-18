@@ -95,7 +95,7 @@ fn assert_subpaths_are_staged(package: &str) {
     let plan = snapshot
         .plan(
             &closure,
-            "out",
+            Some("out"),
             &cache.client(),
             &dirs.store,
             &dirs.builds,
@@ -133,7 +133,7 @@ fn planning_uses_only_referenced_snapshot_and_filtered_sources() {
         let plan = snapshot
             .plan(
                 &closure,
-                "out",
+                None,
                 &cache.client(),
                 &dirs.store,
                 &dirs.builds,
@@ -188,7 +188,7 @@ fn generated_bytes_are_reverified_without_cache_fallback() {
     let dirs = Dirs::new();
     let plan = snapshot.plan(
         &closure,
-        "out",
+        None,
         &cache.client(),
         &dirs.store,
         &dirs.builds,

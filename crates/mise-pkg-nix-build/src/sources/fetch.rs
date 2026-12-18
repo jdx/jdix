@@ -1,7 +1,7 @@
 use crate::{BuildError, Installable, ResolvedInstallable};
 use mise_pkg_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use mise_pkg_nix_eval::verified::{self, FlakeClosure, LocalGitRevision};
-use mise_pkg_store::source::{LargeSource, TarballLimits, nar_from_tarball};
+use mise_pkg_store::source::{LargeSource, PinnedArchive, TarballLimits, nar_from_tarball};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -22,7 +22,7 @@ pub struct FetchedSources {
     lock: String,
     downloads: usize,
     // Each distinct input with the narHash it matched.
-    nars: Vec<(Vec<u8>, String)>,
+    nars: Vec<PinnedArchive>,
     labels: BTreeMap<String, usize>,
     git: BTreeMap<String, GitSourceInfo>,
 }
@@ -89,7 +89,7 @@ impl FetchedSources {
     /// and 1 MiB for archive overhead. Across all labels the limits are
     /// 1 GiB of NAR bytes and 400,000 entries. [super::FlakeSources::verify]
     /// accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
-    /// are accepted.
+    /// are accepted. Linux and macOS also support zstd.
     pub fn fetch<R: Read>(
         lock: &str,
         lock_sha256: [u8; 32],
@@ -236,7 +236,7 @@ impl FetchedSources {
             };
             // A group present at the start that has since gone is downloaded.
             let cached = if absent { None } else { cache.open(nar_hash)? };
-            let (nar, count) = if let Some(reader) = cached {
+            let (archive, count) = if let Some(reader) = cached {
                 cache::verify(reader, nar_hash, limits, shared[0])?
             } else {
                 let input = match &pin.location {
@@ -260,16 +260,16 @@ impl FetchedSources {
                     )?,
                     _ => download(&mut send, &url, nar_hash, limits, shared[0])?,
                 };
-                cache.store(nar_hash, &input.0)?;
+                cache.store(nar_hash, input.0.nar())?;
                 downloads += 1;
                 input
             };
-            nar_bytes -= nar.len() * copies;
+            nar_bytes -= archive.nar().len() * copies;
             entries -= count * copies;
             for label in shared {
                 labels.insert(label.to_owned(), nars.len());
             }
-            nars.push((nar, nar_hash.to_owned()));
+            nars.push(archive);
         }
         Ok(Self {
             lock: lock.to_owned(),
@@ -303,11 +303,13 @@ impl FetchedSources {
     /// root's `flake.lock` must equal the fetched lock; only a lock without
     /// inputs may be absent. `dir` only selects an entrypoint, as in Nix:
     /// evaluated code can read any file of each verified archive. Each fetched
-    /// archive is verified again here as a [mise_pkg_store::source::LargeSource],
+    /// archive is indexed here as a [mise_pkg_store::source::LargeSource],
     /// whose limits can reject an archive that [Self::fetch] accepted: in
     /// particular, symlink targets across the whole archive may total at
-    /// most 8 MiB, even outside the selected `dir`. Only GitHub and GitLab inputs on their
-    /// default hosts can be evaluated. See [verified::flake_closure] for
+    /// most 8 MiB, even outside the selected `dir`. Evaluation supports GitHub and GitLab
+    /// inputs on their default hosts and pinned official unstable-channel
+    /// nixexprs archives. A supported pin still needs a verified NAR or a
+    /// supported archive decoder. See [verified::flake_closure] for
     /// the evaluation, its limits and errors. The closure is an untrusted
     /// description: it grants no permission to run its builders.
     pub fn closure(
@@ -365,9 +367,10 @@ impl FetchedSources {
     ) -> Result<ResolvedInstallable, BuildError> {
         let mut sources = BTreeMap::new();
         let mut verified = Vec::with_capacity(self.nars.len());
-        for (nar, nar_hash) in &self.nars {
+        for archive in &self.nars {
             verified.push(
-                LargeSource::verify(nar, nar_hash)
+                archive
+                    .index()
                     .map_err(|err| BuildError::Invalid(format!("source: {err}")))?,
             );
         }
@@ -397,15 +400,27 @@ impl FetchedSources {
     pub fn archives(&self) -> BTreeMap<String, &[u8]> {
         self.labels
             .iter()
-            .map(|(label, index)| (label.clone(), self.nars[*index].0.as_slice()))
+            .map(|(label, index)| (label.clone(), self.nars[*index].nar()))
             .collect()
+    }
+
+    /// Index a complete, verified input archive for direct evaluation
+    /// (for example, a pinned nixpkgs tree). This does not select a flake
+    /// subdirectory. The root and unknown labels have no fetched archive.
+    /// As in [Self::closure], indexing enforces the evaluation link budget.
+    pub fn source(&self, label: &str) -> Result<LargeSource<'_>, BuildError> {
+        let index = self
+            .labels
+            .get(label)
+            .ok_or_else(|| BuildError::Invalid(format!("missing source node {label:?}")))?;
+        self.nars[*index]
+            .index()
+            .map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))
     }
 
     /// The verified NAR of one node label.
     pub fn nar(&self, label: &str) -> Option<&[u8]> {
-        self.labels
-            .get(label)
-            .map(|index| self.nars[*index].0.as_slice())
+        self.labels.get(label).map(|index| self.nars[*index].nar())
     }
 
     /// Number of distinct downloads, excluding cache hits.
@@ -420,7 +435,7 @@ fn download<R: Read>(
     nar_hash: &str,
     limits: TarballLimits,
     label: &str,
-) -> Result<(Vec<u8>, usize), BuildError> {
+) -> Result<(PinnedArchive, usize), BuildError> {
     // One transfer serves every label sharing the pin. A compressed
     // archive can exceed its NAR through headers, padding and
     // incompressible content, so allow a quarter more plus 1 MiB.
@@ -449,7 +464,8 @@ fn download<R: Read>(
             _ => BuildError::Invalid(message),
         }
     })?;
-    Ok((unpacked.nar, unpacked.entries))
+    let entries = unpacked.archive.entries();
+    Ok((unpacked.archive, entries))
 }
 
 /// The archive URL Nix's fetchers use for a pin.

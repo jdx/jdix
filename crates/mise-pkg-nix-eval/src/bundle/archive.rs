@@ -1,3 +1,5 @@
+mod copies;
+
 use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
 use crate::{Error, Result, parse};
 use mise_pkg_store::source::{Entry, LargeSource};
@@ -7,12 +9,15 @@ use std::io::ErrorKind;
 use std::rc::Rc;
 
 // Imported closures borrow their syntax until evaluation ends. Only populate
-// slots on demand, never copy or UTF-8 decode the rest of an archive. All
-// trees of one evaluation share the file slots and the byte budget.
+// slots on demand. A regular entry always borrows the verified NAR bytes,
+// even in a rebased directory. Charge the full text once per canonical path
+// and tree, just as for a separately allocated module.
 pub(super) struct Archives<'a> {
-    sources: Vec<&'a LargeSource<'a>>,
-    trees: Vec<OnceCell<Archive>>,
-    slots: Vec<OnceCell<(Rc<str>, Source<String>)>>,
+    trees: Vec<OnceCell<Archive<'a>>>,
+    // Plain path lookup must never reveal extra fetchTree inputs or their copies.
+    visible_sources: usize,
+    copy_index: Cell<usize>,
+    slots: Vec<OnceCell<(Rc<str>, Source<'a>)>>,
     // Symlinks to one canonical path share a slot. A copied root has
     // a distinct tree ID, even when its source bytes are identical.
     canonical: RefCell<BTreeMap<(TreeId, Rc<str>), usize>>,
@@ -31,8 +36,26 @@ struct LargeImport {
     charged_as_text: Cell<bool>,
 }
 
-struct Archive {
+#[derive(Clone)]
+enum Storage<'a> {
+    Input(&'a LargeSource<'a>),
+    Directory(Rc<LargeSource<'a>>),
+}
+
+impl<'a> Storage<'a> {
+    fn source(&self) -> &LargeSource<'a> {
+        match self {
+            Self::Input(input) => input,
+            Self::Directory(copy) => copy,
+        }
+    }
+}
+
+struct Archive<'a> {
+    // Preserve the input's identity even if another tree has the same
+    // bytes and therefore the same store path.
     source: usize,
+    storage: Storage<'a>,
     root: String,
     copied: Cell<bool>,
     // Cache link traversal too. A directory has no file slot.
@@ -54,42 +77,14 @@ impl<'a> Bundle<'a> {
     }
 
     /// The verified source and logical store path of an archive tree.
-    pub(crate) fn archive(&self, tree: TreeId) -> Option<(&'a LargeSource<'a>, &str)> {
+    pub(crate) fn archive(&self, tree: TreeId) -> Option<(&LargeSource<'a>, &str)> {
         let archives = self.archive.as_ref()?;
         let archive = archives.trees.get(tree.0)?.get()?;
-        Some((archives.sources[archive.source], archive.root.as_str()))
-    }
-
-    /// A complete root copy has a deterministic new store name. Give it
-    /// its own module cache and source positions, backed by the same
-    /// verified bytes. Never register arbitrary strings or partial copies.
-    pub(crate) fn register_root_copy(&self, tree: TreeId, root: &str) -> Result<()> {
-        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
-        let trees = &archives.trees;
-        let original = trees
-            .get(tree.0)
-            .and_then(OnceCell::get)
-            .ok_or(Error::InvalidSourcePath)?;
-        if !original.copied.get() {
-            let index = trees.partition_point(|slot| slot.get().is_some());
-            trees
-                .get(index)
-                .ok_or(Error::Limit)?
-                .set(Archive {
-                    source: original.source,
-                    root: root.into(),
-                    copied: Cell::new(false),
-                    paths: RefCell::default(),
-                })
-                .map_err(|_| Error::Limit)?;
-            original.copied.set(true);
-        }
-        Ok(())
+        Some((archive.storage.source(), archive.root.as_str()))
     }
 
     /// Find the archive whose logical store path is `text` or a parent of
-    /// it, and return the remaining relative path. Copied subpaths have
-    /// their own identities and are never resolved here.
+    /// it, and return the remaining relative path.
     pub(crate) fn archive_tree<'t>(&self, text: &'t str) -> Option<(TreeId, &'t str)> {
         let archives = self.archive.as_ref()?;
         archives
@@ -98,6 +93,9 @@ impl<'a> Bundle<'a> {
             .map_while(OnceCell::get)
             .enumerate()
             .find_map(|(i, archive)| {
+                if archive.source >= archives.visible_sources {
+                    return None;
+                }
                 let rest = text.strip_prefix(archive.root.as_str())?;
                 let rest = match rest.strip_prefix('/') {
                     Some(rest) => rest,
@@ -123,6 +121,15 @@ impl<'a> Bundle<'a> {
         sources: &[&'a LargeSource<'a>],
         limits: &crate::archive::Limits,
     ) -> Result<(Self, parse::Expr)> {
+        Self::from_archives_with_extras(expression, sources, std::iter::empty(), limits)
+    }
+
+    pub(crate) fn from_archives_with_extras(
+        expression: &str,
+        sources: &[&'a LargeSource<'a>],
+        extras: impl Iterator<Item = &'a LargeSource<'a>>,
+        limits: &crate::archive::Limits,
+    ) -> Result<(Self, parse::Expr)> {
         let bytes = limits
             .bytes
             .checked_sub(expression.len())
@@ -131,10 +138,11 @@ impl<'a> Bundle<'a> {
         state.large_set = limits.large_set;
         let expr = parse::parse_file(expression, Some(Origin::root()), &state)?;
         let mut trees = Vec::new();
-        for source in sources {
+        for source in sources.iter().copied().chain(extras) {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
                 source: trees.len(),
+                storage: Storage::Input(source),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
                 paths: RefCell::default(),
             }));
@@ -144,7 +152,7 @@ impl<'a> Bundle<'a> {
         // Additional file slots do not increase the number of copied
         // roots or distinct lookups that an evaluation can request.
         let roots = limits.files.min(1024);
-        trees.resize_with(sources.len() + roots, OnceCell::new);
+        trees.resize_with(trees.len() + roots, OnceCell::new);
         Ok((
             Self {
                 trees: Vec::new(),
@@ -152,8 +160,11 @@ impl<'a> Bundle<'a> {
                 remaining_bytes: 0,
                 state,
                 archive: Some(Archives {
-                    sources: sources.to_vec(),
+                    // Bound all on-demand subdirectory indices independently
+                    // from the original source set and the shared work limit.
+                    copy_index: Cell::new(16 << 20),
                     trees,
+                    visible_sources: sources.len(),
                     canonical: RefCell::default(),
                     slots: (1..limits.files).map(|_| OnceCell::new()).collect(),
                     bytes: Cell::new(bytes),
@@ -163,7 +174,7 @@ impl<'a> Bundle<'a> {
                         charged_as_text: Cell::new(false),
                     }),
                     cached: Cell::new(0),
-                    path_limit: 2 * roots,
+                    path_limit: limits.paths,
                 }),
             },
             expr,
@@ -171,13 +182,20 @@ impl<'a> Bundle<'a> {
     }
 }
 
-impl Archives<'_> {
+impl<'a> Archives<'a> {
+    fn tree(&self, tree: TreeId) -> Result<&Archive<'a>> {
+        self.trees
+            .get(tree.0)
+            .and_then(OnceCell::get)
+            .ok_or(Error::InvalidSourcePath)
+    }
+
     pub(super) fn get(
         &self,
         tree: TreeId,
         path: &str,
         import: bool,
-    ) -> Result<(&str, &Source<String>)> {
+    ) -> Result<(&str, &Source<'a>)> {
         match self.lookup(tree, path, import)? {
             Some(slot) => Ok(slot),
             None if import => {
@@ -207,15 +225,11 @@ impl Archives<'_> {
         tree: TreeId,
         path: &str,
         import: bool,
-    ) -> Result<Option<(&str, &Source<String>)>> {
+    ) -> Result<Option<(&str, &Source<'a>)>> {
         if path.len() > MAX_PATH {
             return Err(Error::InvalidSourcePath);
         }
-        let archive = self
-            .trees
-            .get(tree.0)
-            .and_then(OnceCell::get)
-            .ok_or(Error::InvalidSourcePath)?;
+        let archive = self.tree(tree)?;
         let mut paths = archive.paths.borrow_mut();
         let index = match paths.get(path) {
             Some(index) => *index,
@@ -223,13 +237,12 @@ impl Archives<'_> {
                 if self.cached.get() >= self.path_limit {
                     return Err(Error::Limit);
                 }
-                let (name, entry) =
-                    self.sources[archive.source]
-                        .resolve(path)
-                        .map_err(|e| match e.kind() {
-                            ErrorKind::NotFound => Error::MissingSource(path.into()),
-                            _ => Error::InvalidSourcePath,
-                        })?;
+                let (name, entry) = archive.storage.source().resolve(path).map_err(|e| match e
+                    .kind()
+                {
+                    ErrorKind::NotFound => Error::MissingSource(path.into()),
+                    _ => Error::InvalidSourcePath,
+                })?;
                 let index = match entry {
                     Entry::Directory => None,
                     Entry::Regular { contents, .. } => {
@@ -272,7 +285,7 @@ impl Archives<'_> {
         Ok(Some((name.as_ref(), file)))
     }
 
-    fn admit(&self, tree: TreeId, name: String, contents: &[u8], import: bool) -> Result<usize> {
+    fn admit(&self, tree: TreeId, name: String, contents: &'a [u8], import: bool) -> Result<usize> {
         // resolve() confines the canonical path to this archive. A symlink
         // can name entries that cannot be spelled as a Nix path literal.
         if name.len() > MAX_PATH {
@@ -309,7 +322,7 @@ impl Archives<'_> {
             (
                 name,
                 Source {
-                    text: text.to_owned(),
+                    text,
                     expr: OnceCell::new(),
                 },
             )
@@ -317,6 +330,28 @@ impl Archives<'_> {
         entry.insert(i);
         Ok(i)
     }
+}
+
+#[test]
+fn archive_files_borrow_verified_text_and_charge_once_per_tree() {
+    use crate::archive::Limits;
+    use mise_pkg_store::source::{nar_from_files, nar_hash};
+
+    let nar = nar_from_files([("mod/default.nix", b"42".as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let bytes = source.file("mod/default.nix").unwrap();
+    let mut limits = Limits::verified_closure();
+    limits.bytes = 1 + bytes.len();
+    let (bundle, _) = Bundle::from_archives("1", &[&source, &source], &limits).unwrap();
+    let files = bundle.archive.unwrap();
+    let (_, module) = files.get(TreeId(0), "mod", true).unwrap();
+    assert!(std::ptr::eq(module.text.as_bytes(), bytes));
+    let (_, reread) = files.get(TreeId(0), "mod/default.nix", false).unwrap();
+    assert!(std::ptr::eq(module, reread));
+    assert!(matches!(
+        files.get(TreeId(1), "mod", true),
+        Err(Error::Limit)
+    ));
 }
 
 #[test]
@@ -328,7 +363,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
     for (limits, files, chunks, paths) in [
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
-        (Limits::verified_closure(), 1408, 33, 2048),
+        (Limits::verified_closure(), 2048, 48, 3072),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.
@@ -341,7 +376,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         };
         let slots = archives();
         assert_eq!(slots.path_limit, paths);
-        assert_eq!(slots.trees.len(), paths / 2);
+        assert_eq!(slots.trees.len(), files.min(1024));
         for i in 1..files {
             slots
                 .admit(TreeId(i % 2), i.to_string(), b"1", true)
@@ -381,8 +416,8 @@ fn file_capacity_does_not_allow_unbounded_directory_lookups() {
     // A directory import costs two lookup keys but only one file. Force
     // every slot with near-identical names, then try a new spelling of
     // an already admitted file. Its bytes do not grant a new lookup.
-    const FILES: usize = 1407;
-    const DIRS: usize = 2048 - FILES;
+    const FILES: usize = 2047;
+    const DIRS: usize = 3072 - FILES;
     let names = (0..FILES)
         .map(|i| format!("modules/module-{i:04}/default.nix"))
         .collect::<Vec<_>>();

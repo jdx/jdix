@@ -7,7 +7,6 @@ use std::rc::Rc;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Bool,
-    // isFloat is meaningful even though float literals are unsupported.
     Float,
     Int,
     Lambda,
@@ -143,7 +142,7 @@ impl<'a> Eval<'a> {
             Head::String(_) | Head::ContextString(..) | Head::RawPath(..) => Kind::String,
             Head::Path(_) => Kind::Path,
             #[cfg(feature = "verified-sources")]
-            Head::ArchiveAncestor(_) => Kind::Path,
+            Head::ArchiveAncestor(..) => Kind::Path,
             Head::List(_) => Kind::List,
             Head::Closure(..) | Head::Primitive(_) => Kind::Lambda,
             Head::Set(_)

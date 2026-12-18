@@ -46,6 +46,11 @@ fn transfer_hash(value: &str) -> Result<String, &'static str> {
     Ok(canonical)
 }
 
+// Transfers and decoded NARs are hashed into separate temporary files.
+// The larger bound applies only to the signed, uncompressed size.
+const MAX_FILE_SIZE: u64 = 1 << 30;
+pub(crate) const MAX_NAR_SIZE: u64 = 4 << 30;
+
 impl Client {
     /// Use a trusted key in `name:base64` form, supplied independently of the cache.
     pub fn new(public_key: &str) -> Result<Self, Error> {
@@ -98,10 +103,10 @@ impl Client {
         if field("StorePath")? != path {
             return Err("store path mismatch");
         }
-        let size = |key| {
+        let size = |key, limit| {
             let value = field(key)?;
             let size = value.parse::<u64>().map_err(|_| "invalid size")?;
-            if !(1..=1 << 30).contains(&size) || size.to_string() != value {
+            if !(1..=limit).contains(&size) || size.to_string() != value {
                 return Err("invalid or excessive size");
             }
             Ok(size)
@@ -110,7 +115,7 @@ impl Client {
         if !nar_hash.strip_prefix("sha256:").is_some_and(digest) {
             return Err("expected a SHA-256 hash in Nix base32");
         }
-        let nar_size = size("NarSize")?;
+        let nar_size = size("NarSize", MAX_NAR_SIZE)?;
         let mut references = Vec::new();
         for name in fields
             .get("References")
@@ -157,7 +162,7 @@ impl Client {
             url: url.into(),
             compression,
             file_hash: transfer_hash(field("FileHash")?)?,
-            file_size: size("FileSize")?,
+            file_size: size("FileSize", MAX_FILE_SIZE)?,
         })
     }
 }

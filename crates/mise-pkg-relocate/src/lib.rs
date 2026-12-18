@@ -31,7 +31,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 6;
+pub const TRANSFORM_VERSION: u32 = 7;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,6 +61,7 @@ pub struct Report {
     pub elf_files_changed: usize,
     pub terminfo_files_changed: usize,
     pub macho_files_signed: usize,
+    pub archives_changed: usize,
     pub links_changed: usize,
 }
 
@@ -116,7 +117,10 @@ impl Report {
 /// little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
-/// blobs in both slices. Changed Mach-O files require ad hoc signing on macOS.
+/// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
+/// In BSD static archives only fixed-width references in the C string
+/// section of unsigned arm64 Mach-O object members can change. These
+/// members are linker inputs and are never individually signed.
 /// Inputs are limited to 256 MiB per file. Signed Mach-O images may grow
 /// to 272 MiB. Verification streams the final bytes with the same upper bound.
 /// Unrecognized binaries without store references are copied unchanged.
@@ -131,8 +135,45 @@ pub fn relocate(
 ) -> io::Result<Report> {
     let paths = paths::Paths::new(prefix, closure)?;
     check_targets(output, prefix)?;
+    walk_store(extracted, output, prefix, &paths, closure, None)
+}
+
+/// On Linux, verify an existing private prefix against an independently verified,
+/// immutable verbatim store. Returns the same report as [relocate] without
+/// creating files, signing images or trusting a previously stored report.
+///
+/// Hold exclusive access to both trees and keep the result immutable while
+/// using it. The caller authenticates the complete ordered closure and its
+/// source trees, and ensures stable, trusted mounts. Checks every alias,
+/// directory entry, link target, file mode and byte against the transformation
+/// for this exact prefix. Requires Linux statx mount IDs and inspectable
+/// extended attributes. Nested mounts, additional links to files, extended
+/// attributes and images requiring ad hoc signing are rejected. This includes
+/// automatically assigned SELinux labels, which a NAR cannot authenticate.
+/// Use fresh [relocate] into a separate empty prefix on unsupported hosts.
+pub fn verify_relocated(
+    extracted: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+) -> io::Result<Report> {
+    let paths = paths::Paths::new(prefix, closure)?;
+    let existing = tree::Existing::open(prefix, &paths)?;
+    walk_store(extracted, prefix, prefix, &paths, closure, Some(existing))
+}
+
+fn walk_store(
+    extracted: &Path,
+    output: &Path,
+    prefix: &Path,
+    paths: &paths::Paths,
+    closure: &[StoreObject],
+    existing: Option<tree::Existing>,
+) -> io::Result<Report> {
     let extracted = extracted.canonicalize()?;
     check_overlap(&extracted, output, prefix)?;
+    if existing.is_some() && extracted.starts_with(prefix) {
+        return Err(invalid("relocation contains its source tree"));
+    }
     let sources = closure
         .iter()
         .map(|source| {
@@ -140,7 +181,9 @@ pub fn relocate(
             (source, input)
         })
         .collect::<Vec<_>>();
-    copy_all(&sources, &paths, output)
+    let mut state = tree::CopyState::default();
+    state.existing = existing;
+    copy_all(&sources, paths, output, state)
 }
 
 /// Like [relocate], but read each object from its own unrelocated tree rather
@@ -153,6 +196,33 @@ pub fn relocate_trees(
     output: &Path,
     prefix: &Path,
 ) -> io::Result<Report> {
+    copy_trees(objects, output, prefix, tree::CopyState::default())
+}
+
+/// Relocate for one macOS command in a fresh, exclusively held private
+/// directory. The caller must authenticate the input trees as for
+/// [relocate_trees] and discard the destination after use or interruption.
+/// Never publish or reuse it. Files are synced to the OS without requesting
+/// a device cache flush per file. Recheck the final bytes against the
+/// in-memory report before returning the paths to the caller.
+#[cfg(target_os = "macos")]
+pub fn relocate_scratch(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+) -> io::Result<Vec<RelocatedObject>> {
+    let mut state = tree::CopyState::default();
+    state.scratch = true;
+    let report = copy_trees(objects, prefix, prefix, state)?;
+    report.verify_at(prefix)?;
+    Ok(report.objects)
+}
+
+fn copy_trees(
+    objects: &[(StoreObject, PathBuf)],
+    output: &Path,
+    prefix: &Path,
+    state: tree::CopyState,
+) -> io::Result<Report> {
     let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
     let paths = paths::Paths::new(prefix, &closure)?;
     check_targets(output, prefix)?;
@@ -162,7 +232,7 @@ pub fn relocate_trees(
         check_overlap(&tree, output, prefix)?;
         sources.push((source, tree));
     }
-    copy_all(&sources, &paths, output)
+    copy_all(&sources, &paths, output, state)
 }
 
 fn check_targets(output: &Path, prefix: &Path) -> io::Result<()> {
@@ -184,8 +254,8 @@ fn copy_all(
     sources: &[(&StoreObject, PathBuf)],
     paths: &paths::Paths,
     output: &Path,
+    mut state: tree::CopyState,
 ) -> io::Result<Report> {
-    let mut state = tree::CopyState::default();
     state.report.transform_version = TRANSFORM_VERSION;
     for (source, input) in sources {
         let path = &paths.by_source[&source.store_path];

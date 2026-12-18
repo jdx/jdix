@@ -16,15 +16,17 @@ mod native;
 mod relocated;
 pub(crate) mod store;
 mod structured;
-pub use fixed::Fetcher;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use fixed::{Download, FixedSource, fetch_input};
+pub(crate) use fixed::{Download, FixedSource, fetch_input, supplied_nar_hash};
+pub use fixed::{Fetcher, PublicGoProxy};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use fixed::{GoProxyInput, GoProxyLimits};
 pub use graph::{BuildCache, BuildGraph};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
-pub use store::{LocalObject, StoreInputs, StoreOutput, StorePlan};
+pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
 const STORE: &str = "/nix/store/";
 
@@ -104,7 +106,40 @@ pub(crate) fn host_system() -> String {
 }
 
 impl Derivation {
-    fn validate(&self, name: &str) -> Result<&str, BuildError> {
+    /// Parse one derivation, naming content-addressed and other outputs
+    /// without a store path instead of failing on their extra fields.
+    fn parse(name: &str, json: &str) -> Result<Self, BuildError> {
+        serde_json::from_str(json).map_err(|error| {
+            let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+            let outputs = value.get("outputs").and_then(|o| o.as_object());
+            match outputs.and_then(|o| o.iter().find(|(_, o)| o.get("path").is_none())) {
+                Some((output, _)) => {
+                    Unsupported(format!("content-addressed output {output} of {name}"))
+                }
+                None => error.into(),
+            }
+        })
+    }
+
+    fn validate(&self, name: &str) -> Result<(), BuildError> {
+        self.validate_build(name, false)
+    }
+
+    fn validate_store_build(&self, name: &str) -> Result<(), BuildError> {
+        self.validate_build(name, true)
+    }
+
+    fn output_checks(
+        &self,
+        outputs: &BTreeMap<&str, &str>,
+    ) -> Result<BTreeMap<String, structured::OutputChecks>, BuildError> {
+        match &self.structured_attrs {
+            Some(attrs) => structured::OutputChecks::parse(attrs, outputs),
+            None => structured::OutputChecks::parse_legacy(&self.env, outputs),
+        }
+    }
+
+    fn validate_build(&self, name: &str, audits_legacy_denylists: bool) -> Result<(), BuildError> {
         check_name(name)?;
         if !name.ends_with(".drv") || self.version != 4 {
             return Err(Unsupported("expected v4 .drv".into()));
@@ -119,20 +154,26 @@ impl Derivation {
         if self.system != host_system() || !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Unsupported(format!("system {}", self.system)));
         }
-        let out = self
-            .outputs
-            .get("out")
-            .filter(|_| self.outputs.len() == 1)
-            .ok_or_else(|| Unsupported("expected one output named out".into()))?;
-        check_name(&out.path)?;
+        let outputs = self.output_paths()?;
         if let Some(attrs) = &self.structured_attrs {
             let fields = [
                 ("builder", self.builder.as_str()),
                 ("name", self.name.as_str()),
                 ("system", self.system.as_str()),
             ];
-            structured::validate(attrs, &self.env, fields, &out.path)?;
-            return Ok(&out.path);
+            return structured::validate(attrs, &self.env, fields, &outputs);
+        }
+        // Without an `outputs` attribute, Nix declares only `out`. With one,
+        // the variable lists every output once, the first being the default.
+        let declared: Vec<&str> = match self.env.get("outputs") {
+            Some(names) => names.split(' ').collect(),
+            None => vec!["out"],
+        };
+        let unique: BTreeSet<&str> = declared.iter().copied().collect();
+        if unique.len() != declared.len() || !unique.iter().eq(outputs.keys()) {
+            return Err(Invalid(
+                "outputs does not match the declared outputs".into(),
+            ));
         }
         for (key, value) in &self.env {
             if key.is_empty() || key.contains(['=', '\0']) {
@@ -142,15 +183,20 @@ impl Derivation {
                 "builder" if value == &self.builder => (),
                 "system" if value == &self.system => (),
                 "name" if value == &self.name => (),
-                "outputs" if value == "out" => (),
-                "builder" | "system" | "name" | "outputs" => return Err(Invalid(key.clone())),
+                // Checked above, as are the output paths below.
+                "outputs" => (),
+                key if outputs.contains_key(key) => (),
+                "builder" | "system" | "name" => return Err(Invalid(key.clone())),
                 "__darwinAllowLocalNetworking"
                 | "__structuredAttrs"
                 | "__sandboxProfile"
                 | "__propagatedSandboxProfile"
                 | "__propagatedImpureHostDeps"
+                | "disallowedReferences"
+                | "disallowedRequisites"
                 | "requiredSystemFeatures"
                     if value.is_empty() => {}
+                "disallowedReferences" | "disallowedRequisites" if audits_legacy_denylists => {}
                 // Ordinary Darwin stdenv declares these system files even for
                 // a pure build. No additional host paths or profiles.
                 "__impureHostDeps"
@@ -194,15 +240,59 @@ impl Derivation {
                 _ => (),
             }
         }
-        if self.env.get("out").and_then(|p| p.strip_prefix(STORE)) != Some(&out.path) {
-            return Err(Invalid("out does not match output path".into()));
+        for (name, path) in &outputs {
+            if self.env.get(*name).and_then(|p| p.strip_prefix(STORE)) != Some(path) {
+                return Err(Invalid(format!("{name} does not match its output path")));
+            }
         }
-        Ok(&out.path)
+        if audits_legacy_denylists {
+            self.output_checks(&outputs)?;
+        }
+        Ok(())
     }
 
-    /// Relocated builds and development commands do not stage attribute files.
+    /// Output names and store base names of an input-addressed derivation.
+    /// Fixed and content-addressed outputs carry other fields and fail to
+    /// parse earlier. Each path is named like Nix's: the derivation name,
+    /// with `-<output>` for any output but `out`.
+    fn output_paths(&self) -> Result<BTreeMap<&str, &str>, BuildError> {
+        if self.outputs.is_empty() {
+            return Err(Unsupported("expected at least one output".into()));
+        }
+        let mut paths = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for (name, output) in &self.outputs {
+            if !output_name(name) {
+                return Err(Unsupported(format!("output name {name:?}")));
+            }
+            check_name(&output.path)?;
+            let suffix = match name.as_str() {
+                "out" => self.name.clone(),
+                _ => format!("{}-{name}", self.name),
+            };
+            if output.path[33..] != suffix || !seen.insert(&output.path[..32]) {
+                return Err(Invalid(format!("unexpected path for output {name}")));
+            }
+            paths.insert(name.as_str(), output.path.as_str());
+        }
+        Ok(paths)
+    }
+
+    /// The store base name of the single output `out`, for builders that
+    /// support no other.
+    fn single_out(&self) -> Result<&str, BuildError> {
+        self.outputs
+            .get("out")
+            .filter(|_| self.outputs.len() == 1)
+            .map(|out| out.path.as_str())
+            .ok_or_else(|| Unsupported("expected one output named out".into()))
+    }
+
+    /// Relocated builds and macOS development commands do not stage
+    /// attribute files, and build only the single output `out`.
     fn validate_without_build_files(&self, name: &str) -> Result<&str, BuildError> {
-        let out = self.validate(name)?;
+        self.validate(name)?;
+        let out = self.single_out()?;
         if self.env.get("passAsFile").is_some_and(|v| !v.is_empty()) {
             return Err(Unsupported("passAsFile".into()));
         }
@@ -213,6 +303,37 @@ impl Derivation {
         }
         Ok(out)
     }
+}
+
+/// An output name Nix accepts that cannot also name a variable the build
+/// sets itself or a special derivation attribute.
+fn output_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(name_byte)
+        && !name.starts_with("__")
+        && !matches!(
+            name,
+            "drvPath"
+                | "builder"
+                | "system"
+                | "name"
+                | "outputs"
+                | "args"
+                | "PATH"
+                | "HOME"
+                | "NIX_STORE"
+                | "NIX_BUILD_TOP"
+                | "NIX_BUILD_CORES"
+                | "NIX_ATTRS_JSON_FILE"
+                | "NIX_ATTRS_SH_FILE"
+                | "NIX_LOG_FD"
+                | "PWD"
+                | "TERM"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "TEMPDIR"
+        )
 }
 
 impl Inputs {
@@ -226,8 +347,11 @@ impl Inputs {
         }
         for (drv, dep) in &self.drvs {
             check_name(drv)?;
-            if !drv.ends_with(".drv") || dep.outputs.is_empty() || !dep.dynamic_outputs.is_empty() {
+            if !drv.ends_with(".drv") || dep.outputs.is_empty() {
                 return Err(Unsupported(format!("input derivation {drv}")));
+            }
+            if !dep.dynamic_outputs.is_empty() {
+                return Err(Unsupported(format!("dynamic outputs of {drv}")));
             }
             for output in &dep.outputs {
                 if output.is_empty()

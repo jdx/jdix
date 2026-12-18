@@ -1,7 +1,6 @@
 mod encode;
 
 use super::{Eval, Head, Id, MAX_DATA_DEPTH, Thunk};
-use crate::parse::MAX_SOURCE;
 use crate::{Error, Result};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
@@ -14,7 +13,7 @@ impl<'a> Eval<'a> {
         let Head::String(text) = self.force(arg, depth)? else {
             return Err(Error::Type("string argument to fromJSON"));
         };
-        if text.len() > MAX_SOURCE {
+        if text.len() > self.json_bytes {
             return Err(Error::Limit);
         }
         self.charge(text.len())?;

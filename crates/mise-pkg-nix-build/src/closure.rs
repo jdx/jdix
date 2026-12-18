@@ -1,11 +1,11 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_name};
-use crate::derivation::{Download, FixedSource, fetch_input};
-use crate::{BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs};
+use crate::derivation::{Download, fetch_input, supplied_nar_hash};
+use crate::{BuildError, BuildGraph, Input, LocalObject, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
-use mise_pkg_store::Client;
+use mise_pkg_store::{Client, InstalledSource, derivation::FixedHash, source::LargeSource};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -13,14 +13,19 @@ use std::io::{self, Cursor, Read};
 use std::path::Path;
 
 mod develop;
+mod execute;
 #[cfg(target_os = "linux")]
 mod program;
 mod receipt;
+#[cfg(target_os = "linux")]
+mod replay;
 pub use develop::dev_shell_inputs;
 #[cfg(target_os = "linux")]
 pub use program::{CachedProgram, CachedProgramReceipt};
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
+#[cfg(target_os = "linux")]
+pub use replay::{LocalBuildReceipt, RecordedPlan};
 
 const STORE: &str = "/nix/store/";
 /// The client rejects larger narinfos. Read one byte more so it can.
@@ -31,6 +36,7 @@ const MAX_NARINFO: u64 = 64 * 1024 + 1;
 /// substitution does. Planning installs the cached outputs and validates the
 /// remaining [BuildGraph]. Nothing runs until [Self::execute_trusted].
 pub struct ClosurePlan {
+    output: String,
     store_path: String,
     objects: BTreeMap<String, LocalObject>,
     local_sources: BTreeSet<String>,
@@ -38,6 +44,42 @@ pub struct ClosurePlan {
     fetches: Vec<String>,
     builds: Vec<String>,
     graph: Option<BuildGraph>,
+    public_go_proxy: Option<PublicGoProxy>,
+}
+
+/// Uncompressed NARs supplied for recursive fixed-output derivations.
+/// The plan verifies each needed archive against the authenticated
+/// derivation's full digest and store identity after a binary-cache miss.
+#[derive(Default)]
+pub struct FixedOutputNars<'a>(BTreeMap<String, &'a [u8]>);
+
+struct LocalInputs<'a> {
+    sources: &'a BTreeMap<String, &'a [u8]>,
+    fixed_nars: &'a FixedOutputNars<'a>,
+    public_go_proxy: Option<&'a PublicGoProxy>,
+}
+
+impl<'a> FixedOutputNars<'a> {
+    /// Key the archives by their full output paths. Set the aggregate byte
+    /// budget for this operation and bound any reads before collecting these
+    /// slices. Individual archives are also limited to [LargeSource::MAX_NAR].
+    pub fn new(
+        archives: BTreeMap<String, &'a [u8]>,
+        mut remaining_bytes: usize,
+    ) -> Result<Self, BuildError> {
+        for (path, nar) in &archives {
+            store_name(path)?;
+            if nar.len() > LargeSource::MAX_NAR {
+                return Err(Invalid(format!("fixed output NAR is too large: {path}")));
+            }
+            remaining_bytes = remaining_bytes.checked_sub(nar.len()).ok_or_else(|| {
+                Invalid(format!(
+                    "fixed output NARs exceed the byte budget at {path}"
+                ))
+            })?;
+        }
+        Ok(Self(archives))
+    }
 }
 
 /// A derivation output installed from the binary cache.
@@ -50,8 +92,13 @@ pub struct CachedOutput {
 }
 
 /// A fixed output downloaded and checked against its pinned hash, by this
-/// execution or an earlier one that shared the [BuildCache].
+/// execution or an earlier one that shared the [crate::BuildCache].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(
+    target_os = "linux",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct FetchedOutput {
     /// The full `.drv` store path of the derivation this plan realized the
     /// output for. When the bytes come from an earlier execution's download,
@@ -63,11 +110,17 @@ pub struct FetchedOutput {
     pub nar_hash: String,
 }
 
-/// A derivation built locally.
+/// A derivation output built locally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(
+    target_os = "linux",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct LocalBuild {
     /// The full `.drv` store path.
     pub drv: String,
+    pub output: String,
     pub store_path: String,
     /// See [crate::StorePlan::recipe_id].
     pub recipe_id: String,
@@ -97,11 +150,12 @@ pub struct ClosureReport {
     /// The origin of every relocated object, by original store path.
     pub origins: BTreeMap<String, Origin>,
     /// Every derivation output installed from the cache: those planned, then
-    /// any planned fetch that reused a [BuildCache] receipt from a binary cache.
+    /// any planned fetch that reused a [crate::BuildCache] receipt from a binary cache.
     pub cached: Vec<CachedOutput>,
     /// Every planned fetch whose bytes were downloaded, before its consumers.
     pub fetched: Vec<FetchedOutput>,
-    /// Every derivation built locally, dependencies first.
+    /// Every derivation output built locally, dependencies first. An output
+    /// the cache had is not listed even if its derivation was built.
     pub built: Vec<LocalBuild>,
 }
 
@@ -111,17 +165,21 @@ impl ClosurePlan {
     /// [Client::install_verbatim], which checks signatures and NAR hashes,
     /// along with its runtime closure. Inputs of a derivation whose needed outputs are
     /// all cached are never looked up. The remaining derivations, which
-    /// always include the package itself, form the build graph. Their sources
-    /// must be in the cache unless supplied to [Self::with_sources]. An
-    /// uncached fixed output joins the graph to be downloaded by
+    /// always include the package itself, form the build graph, where each
+    /// one builds all of its outputs. As in Nix, outputs the cache has are
+    /// installed even then, and the build keeps them in place of its own
+    /// copies once it has checked that both have the same store path. Their
+    /// sources must be in the cache unless supplied to [Self::with_sources].
+    /// An uncached fixed output joins the graph to be downloaded by
     /// [crate::Fetcher] at execution. Its builder never runs, so its inputs
     /// are never looked up, apart from a `mirror://` URL's mirrors list, which
     /// must be in the cache. Builds see `/bin/sh` as the shell of the
     /// package's `stdenv`, like Nix's `sandbox-paths`. The shell must be in
     /// the closure and the cache.
     ///
-    /// `output` names the package output to relocate later. A built package
-    /// has only `out`. `store` and `builds` must be existing, canonical,
+    /// `output` names the package output to relocate later, by default the
+    /// closure's [FlakeClosure::output_name], which a package whose
+    /// `outputName` is not a string or throws lacks. `store` and `builds` must be existing, canonical,
     /// private directories. Dedicate `store` to verbatim objects. `fetch`
     /// gets cache keys as for [Client::install]. It must return [io::ErrorKind::NotFound] only for
     /// a key the cache definitely does not have, such as an HTTP 404. A
@@ -131,12 +189,12 @@ impl ClosurePlan {
     ///
     /// An uncached fixed output that no derivation with its output path can
     /// fetch, because none has a supported `fetchurl` or `fetchzip` (with any
-    /// mirrors list cached), uncached sources, multiple outputs and the other limits of
-    /// [BuildGraph] fail with [BuildError::Unsupported] before any builder
-    /// runs.
+    /// mirrors list cached), uncached sources, content-addressed and dynamic
+    /// outputs and the other limits of [BuildGraph] fail with
+    /// [BuildError::Unsupported] before any builder runs.
     pub fn new<R: Read>(
         closure: &FlakeClosure,
-        output: &str,
+        output: Option<&str>,
         client: &Client,
         store: &Path,
         builds: &Path,
@@ -164,14 +222,95 @@ impl ClosurePlan {
     /// Keep the private store immutable through execution.
     pub fn with_sources<R: Read>(
         closure: &FlakeClosure,
-        output: &str,
+        output: Option<&str>,
         client: &Client,
         store: &Path,
         builds: &Path,
         sources: &BTreeMap<String, &[u8]>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        if !sources.is_empty() && !cfg!(target_os = "linux") {
+        Self::with_fixed_nars(
+            closure,
+            output,
+            client,
+            (store, builds),
+            sources,
+            &FixedOutputNars::default(),
+            fetch,
+        )
+    }
+
+    /// Like [Self::with_sources], with caller-supplied recursive fixed-output
+    /// NARs for the authenticated closure. Each archive must name a declared
+    /// fixed output. A definite cache miss permits the supplied NAR to replace
+    /// its build-time dependencies. An invalid NAR stops planning.
+    /// Supply `directories` as the private store and build directory.
+    pub fn with_fixed_nars<R: Read>(
+        closure: &FlakeClosure,
+        output: Option<&str>,
+        client: &Client,
+        directories: (&Path, &Path),
+        sources: &BTreeMap<String, &[u8]>,
+        fixed_nars: &FixedOutputNars<'_>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        Self::with_local_inputs(
+            closure,
+            output,
+            client,
+            directories,
+            LocalInputs {
+                sources,
+                fixed_nars,
+                public_go_proxy: None,
+            },
+            fetch,
+        )
+    }
+
+    /// Like [Self::with_sources], enabling the reviewed Go-module recipe
+    /// for the public module versions the host has explicitly approved.
+    /// Supply `directories` as the private store and build directory.
+    /// On a signed-cache miss, execution requests allowed module ZIPs from
+    /// `https://proxy.golang.org` through the caller's upstream transport.
+    /// The transport controls redirects and aggregate download budgets.
+    pub fn with_public_go_proxy<R: Read>(
+        closure: &FlakeClosure,
+        output: Option<&str>,
+        client: &Client,
+        directories: (&Path, &Path),
+        sources: &BTreeMap<String, &[u8]>,
+        proxy: &PublicGoProxy,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        Self::with_local_inputs(
+            closure,
+            output,
+            client,
+            directories,
+            LocalInputs {
+                sources,
+                fixed_nars: &FixedOutputNars::default(),
+                public_go_proxy: Some(proxy),
+            },
+            fetch,
+        )
+    }
+
+    fn with_local_inputs<R: Read>(
+        closure: &FlakeClosure,
+        output: Option<&str>,
+        client: &Client,
+        directories: (&Path, &Path),
+        inputs: LocalInputs<'_>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        let LocalInputs {
+            sources,
+            fixed_nars,
+            public_go_proxy,
+        } = inputs;
+        if !(sources.is_empty() && fixed_nars.0.is_empty()) && !cfg!(target_os = "linux") {
             return Err(Unsupported("local closure sources require Linux".into()));
         }
         for path in sources.keys() {
@@ -179,10 +318,25 @@ impl ClosurePlan {
                 return Err(Invalid(format!("undeclared local source {path}")));
             }
         }
+        let (store, builds) = directories;
         private_dir(store)?;
         private_dir(builds)?;
+        let Some(output) = output.or(closure.output_name.as_deref()) else {
+            return Err(Unsupported(format!(
+                "{}: outputName is not a string, so name the output to relocate",
+                closure.attribute
+            )));
+        };
         let root = closure.drv_path.as_str();
         let derivations = Derivations::new(closure)?;
+        for path in fixed_nars.0.keys() {
+            if !derivations.order.iter().any(|drv| {
+                derivations.is_fixed(drv)
+                    && derivations.output(drv, "out").is_ok_and(|out| out == path)
+            }) {
+                return Err(Invalid(format!("undeclared fixed output NAR {path}")));
+            }
+        }
         let mut cache = Cache {
             client,
             store,
@@ -199,6 +353,7 @@ impl ClosurePlan {
         // why its fetcher is unsupported. A sibling with the same output may
         // still be fetchable, so that is decided per output path below.
         let mut fixed: BTreeMap<&str, Result<Download, String>> = BTreeMap::new();
+        let mut supplied = BTreeMap::new();
         for &drv in derivations.order.iter().rev() {
             let Some(outputs) = wanted.remove(drv) else {
                 continue;
@@ -207,32 +362,54 @@ impl ClosurePlan {
             for &name in &outputs {
                 paths.push((name, derivations.output(drv, name)?));
             }
-            let mut substitutable = true;
-            for (_, path) in &paths {
-                if !cache.probe(path)? {
-                    substitutable = false;
-                    break;
+            let mut found = Vec::new();
+            for (name, path) in &paths {
+                if cache.probe(path)? {
+                    found.push((*name, *path));
                 }
             }
+            let substitutable = found.len() == paths.len();
+            // A fixed output has only `out`, so a miss is never partial.
+            if !substitutable && !derivations.is_fixed(drv) {
+                derivations.check_buildable(drv)?;
+            }
+            for (name, path) in found {
+                cache.install(path)?;
+                cached.push(CachedOutput {
+                    drv: drv.to_owned(),
+                    output: name.to_owned(),
+                    store_path: path.to_owned(),
+                });
+            }
             if substitutable {
-                for (name, path) in paths {
-                    cache.install(path)?;
-                    cached.push(CachedOutput {
-                        drv: drv.to_owned(),
-                        output: name.to_owned(),
-                        store_path: path.to_owned(),
-                    });
-                }
                 continue;
             }
             // Only a definite miss reaches here. Fetch the pinned output
             // instead of running its builder, so its inputs are not needed.
             if derivations.is_fixed(drv) {
                 let json = serde_json::to_string(&closure.derivations[drv].json)?;
+                let declared = derivations.output(drv, "out")?;
+                if let Some(&nar) = fixed_nars.0.get(declared) {
+                    if outputs.len() != 1 || !outputs.contains("out") {
+                        return Err(Invalid(format!(
+                            "{drv}: expected only the fixed out output"
+                        )));
+                    }
+                    let hash = supplied_nar_hash(base(drv), &json, declared)?;
+                    if supplied
+                        .insert(declared, (hash, nar))
+                        .is_some_and(|(other, _)| other != hash)
+                    {
+                        return Err(Invalid(format!(
+                            "conflicting fixed output digests for {declared}"
+                        )));
+                    }
+                    continue;
+                }
                 // BuildGraph parses every fixed derivation, so one it cannot
                 // parse fails now. Only an unsupported fetcher can be left to
                 // a sibling with the same output path.
-                let mirrors = fetch_input(base(drv), &json, derivations.output(drv, "out")?)
+                let mirrors = fetch_input(base(drv), &json, declared, public_go_proxy)
                     .map_err(|e| match e {
                         Unsupported(reason) => {
                             Unsupported(format!("{drv} is not in the binary cache: {reason}"))
@@ -244,7 +421,6 @@ impl ClosurePlan {
                 local.push(drv);
                 continue;
             }
-            derivations.check_buildable(drv)?;
             for (input, names) in &derivations.edges[drv].drvs {
                 wanted
                     .entry(input.as_str())
@@ -256,14 +432,18 @@ impl ClosurePlan {
 
         let store_path = derivations.output(root, output)?.to_owned();
         let Some(&first) = local.first() else {
+            let mut local_sources = BTreeSet::new();
+            cache.install_fixed_nars(supplied, &mut local_sources)?;
             return Ok(Self {
+                output: output.to_owned(),
                 store_path,
                 objects: cache.objects,
-                local_sources: BTreeSet::new(),
+                local_sources,
                 cached,
                 fetches: Vec::new(),
                 builds: Vec::new(),
                 graph: None,
+                public_go_proxy: None,
             });
         };
         debug_assert_eq!(first, root);
@@ -350,7 +530,9 @@ impl ClosurePlan {
             let edges = &derivations.edges[drv];
             for src in &edges.srcs {
                 let path = format!("{STORE}{src}");
-                cache.source(&path, drv, sources, &mut required_sources)?;
+                if !supplied.contains_key(path.as_str()) {
+                    cache.source(&path, drv, sources, &mut required_sources)?;
+                }
                 bindings.insert(Input::Source(src.clone()), path);
             }
             for (input, names) in &edges.drvs {
@@ -371,11 +553,35 @@ impl ClosurePlan {
             true => Some(derivations.shell(root)?),
             false => None,
         };
-        let local_sources = cache.finish_inputs(shell.as_deref(), required_sources, sources)?;
+        let mut local_sources = cache.finish_inputs(shell.as_deref(), required_sources, sources)?;
+        cache.install_fixed_nars(supplied, &mut local_sources)?;
         let sandbox_paths = shell
             .into_iter()
             .map(|shell| ("/bin/sh".to_owned(), shell))
             .collect();
+        // Outputs of a local build that the cache already supplied, as needed
+        // outputs or in the closure of any installed object (the shell and
+        // sources included), stay valid. Bind them only once every input is
+        // installed, so none enters the pool unbound.
+        for &drv in local.iter().filter(|drv| !fixed.contains_key(*drv)) {
+            for (name, path) in &closure.derivations[drv].outputs {
+                if cache.objects.contains_key(path) {
+                    let edge = Input::Output {
+                        drv: base(drv).to_owned(),
+                        output: name.clone(),
+                    };
+                    bindings.insert(edge, path.clone());
+                    // One that came in another object's closure is cached too.
+                    if !cached.iter().any(|c| c.store_path == *path) {
+                        cached.push(CachedOutput {
+                            drv: drv.to_owned(),
+                            output: name.clone(),
+                            store_path: path.clone(),
+                        });
+                    }
+                }
+            }
+        }
         let inputs = StoreInputs {
             objects: cache.objects.values().cloned().collect(),
             bindings,
@@ -392,6 +598,7 @@ impl ClosurePlan {
             .map(|name| format!("{STORE}{name}"))
             .partition(|drv| fixed.contains_key(drv.as_str()));
         Ok(Self {
+            output: output.to_owned(),
             store_path,
             objects: cache.objects,
             local_sources,
@@ -399,7 +606,13 @@ impl ClosurePlan {
             fetches,
             builds,
             graph: Some(graph),
+            public_go_proxy: public_go_proxy.cloned(),
         })
+    }
+
+    /// The package output to relocate.
+    pub fn output(&self) -> &str {
+        &self.output
     }
 
     /// The original store path of the requested package output.
@@ -407,7 +620,9 @@ impl ClosurePlan {
         &self.store_path
     }
 
-    /// Every needed derivation output found in the cache, parents first.
+    /// Every needed derivation output found in the cache, parents first, then
+    /// every other output of a locally built derivation that the cache
+    /// supplied in another object's closure and the build keeps.
     pub fn cached(&self) -> &[CachedOutput] {
         &self.cached
     }
@@ -430,68 +645,16 @@ impl ClosurePlan {
         self.objects.values()
     }
 
-    /// Fetch and build the uncached derivations with
-    /// [BuildGraph::execute_trusted_with_fetcher], then relocate the package
-    /// output and its runtime closure into `prefix` with
-    /// [crate::StoreOutput::relocate]. `output` and `prefix` follow
-    /// [mise_pkg_relocate::relocate]. The same trust requirements apply.
-    /// Publish only after success.
-    ///
-    /// `upstream` downloads the sources of [Self::fetches], as for
-    /// [Fetcher::new]. Planning already found them missing from the binary
-    /// cache, so it is not asked again. A download that does not match the
-    /// pinned hash fails before any consumer is built.
-    pub fn execute_trusted<R: Read>(
+    fn relocate(
         &self,
-        cache: &mut BuildCache,
-        upstream: impl FnMut(&str) -> io::Result<R>,
+        closure: &[LocalObject],
+        cached: Vec<CachedOutput>,
+        fetched: Vec<FetchedOutput>,
+        built: Vec<LocalBuild>,
         output: &Path,
         prefix: &Path,
     ) -> Result<ClosureReport, BuildError> {
-        let mut cached = self.cached.clone();
-        let mut fetched = Vec::new();
-        let mut built = Vec::new();
-        let closure = match &self.graph {
-            Some(graph) => {
-                let mut fetcher = Fetcher::new(upstream);
-                let nodes = graph.execute_each_trusted(cache, Some(&mut fetcher))?;
-                for (name, node, source) in &nodes {
-                    let drv = format!("{STORE}{name}");
-                    let store_path = node.object.store_path.clone();
-                    // Report where the bytes came from, not what was planned:
-                    // a shared BuildCache can hold a receipt from a binary cache.
-                    match source {
-                        Some(FixedSource::Download) => {
-                            fetched.push(FetchedOutput {
-                                drv,
-                                store_path,
-                                nar_hash: node.object.nar_hash.clone(),
-                            });
-                            continue;
-                        }
-                        Some(FixedSource::Cache) => {
-                            cached.push(CachedOutput {
-                                drv,
-                                output: "out".to_owned(),
-                                store_path,
-                            });
-                            continue;
-                        }
-                        None => {}
-                    }
-                    built.push(LocalBuild {
-                        drv,
-                        store_path,
-                        recipe_id: node.recipe_id.clone(),
-                        nar_hash: node.object.nar_hash.clone(),
-                    });
-                }
-                let (_, root, _) = nodes.into_iter().last().expect("a graph contains its root");
-                root.runtime_closure
-            }
-            None => self.runtime_closure()?,
-        };
-        let relocation = relocate_objects(&closure, output, prefix)?;
+        let relocation = relocate_objects(closure, output, prefix)?;
         let origins = closure
             .iter()
             .map(|object| {
@@ -785,23 +948,46 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Cache<'_, F> {
         for path in required_sources {
             let installed = mise_pkg_store::install_source(self.store, &path, sources[&path])
                 .map_err(|e| Invalid(format!("local source {path}: {e}")))?;
-            let object = LocalObject {
-                store_path: path.clone(),
-                nar_hash: installed.nar_hash,
-                path: installed.path,
-                references: BTreeSet::new(),
-            };
-            if let Some(cached) = self.objects.get(&path) {
-                // A signed runtime dependency retains its cache provenance.
-                if cached != &object {
-                    return Err(Invalid(format!("conflicting local source {path}")));
-                }
-            } else {
-                local_sources.insert(path.clone());
-                self.objects.insert(path, object);
-            }
+            self.add_local_source(path, installed, &mut local_sources)?;
         }
         Ok(local_sources)
+    }
+
+    fn install_fixed_nars(
+        &mut self,
+        supplied: BTreeMap<&str, (FixedHash, &[u8])>,
+        local_sources: &mut BTreeSet<String>,
+    ) -> Result<(), BuildError> {
+        for (path, (hash, nar)) in supplied {
+            let installed = mise_pkg_store::install_fixed_nar(self.store, path, hash, nar)
+                .map_err(|e| Invalid(format!("supplied fixed output NAR {path}: {e}")))?;
+            self.add_local_source(path.to_owned(), installed, local_sources)?;
+        }
+        Ok(())
+    }
+
+    fn add_local_source(
+        &mut self,
+        path: String,
+        installed: InstalledSource,
+        local_sources: &mut BTreeSet<String>,
+    ) -> Result<(), BuildError> {
+        let object = LocalObject {
+            store_path: path.clone(),
+            nar_hash: installed.nar_hash,
+            path: installed.path,
+            references: BTreeSet::new(),
+        };
+        if let Some(cached) = self.objects.get(&path) {
+            // A signed runtime dependency retains its cache provenance.
+            if cached != &object {
+                return Err(Invalid(format!("conflicting local source {path}")));
+            }
+        } else {
+            local_sources.insert(path.clone());
+            self.objects.insert(path, object);
+        }
+        Ok(())
     }
 
     /// Whether the cache has a narinfo for this path. Its signature is

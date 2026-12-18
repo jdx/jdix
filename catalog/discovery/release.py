@@ -2,18 +2,23 @@
 
 from collections import defaultdict
 import hashlib
+import json
 import lzma
 import os
 import re
 import subprocess
 
 from catalog.discovery.capture import Capture, decode, digest
-from catalog.discovery.discover import HYDRA, STORE, SYSTEMS, require
+from catalog.discovery.discover import HYDRA, STORE, SYSTEMS, require, unique
 
 BASE = "https://releases.nixos.org/nixpkgs/"
 RELEASE = re.compile(r"nixpkgs-[0-9.]+pre[0-9]+\.[a-f0-9]{12}")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.-]{0,127}")
 RELEASE_FILES = {"git-revision": 40, "packages.json.br": 32 << 20, "store-paths.xz": 32 << 20}
+HINT_METADATA = {
+    "available", "badPlatforms", "broken", "changelog", "homepage", "insecure", "mainProgram",
+    "outputsToInstall", "platforms", "position", "unfree", "unsupported",
+}
 
 
 def commit_tree(commit, revision):
@@ -98,6 +103,22 @@ def release_inputs(root):
     )
 
 
+def compact_package_metadata(pairs):
+    value = unique(pairs)
+    # The outer package map can itself have attributes named outputName and meta.
+    # Even a malformed outputName sibling must leave a package named meta intact.
+    metadata = value.get("meta")
+    if isinstance(value.get("outputName"), str) and isinstance(metadata, dict) and "meta" not in metadata:
+        # Keep only the fields used by package_hint before the decoder retains the package map.
+        meta = {key: item for key, item in metadata.items() if key in HINT_METADATA}
+        for field in ("platforms", "badPlatforms"):
+            systems = meta.get(field)
+            if isinstance(systems, list):
+                meta[field] = [system for system in systems if isinstance(system, str) and system in SYSTEMS]
+        value["meta"] = meta
+    return value
+
+
 def packages(blob):
     # Brotli is absent from the Python standard library. Run a fixed decoder.
     raw = subprocess.check_output(
@@ -105,7 +126,7 @@ def packages(blob):
          "require('node:fs').readFileSync(0),{maxOutputLength:536870912}))"],
         input=blob, env={"PATH": os.environ.get("PATH", os.defpath)}, timeout=90,
     )
-    document = decode(raw)
+    document = json.loads(raw, object_pairs_hook=compact_package_metadata)
     require(document["version"] == "2", "unsupported package metadata")
     require(isinstance(document["packages"], dict), "invalid release package map")
     return document["packages"]
@@ -151,10 +172,12 @@ def package_hint(attr, package, paths):
     systems = [s for s in sorted(SYSTEMS) if s in meta.get("platforms", []) and s not in meta.get("badPlatforms", [])]
     require(systems, "no_target_platform")
     homepage = meta.get("homepage")
+    changelog = meta.get("changelog")
     position = meta.get("position")
     return dict(
         attr=attr, version=version, output=output, name=name, program=program,
         systems=systems, paths=sorted(matches),
         homepage=homepage if isinstance(homepage, str) and len(homepage) <= 2048 else None,
+        changelog=changelog if isinstance(changelog, str) and len(changelog) <= 2048 else None,
         position=position if isinstance(position, str) and len(position) <= 512 else None,
     )

@@ -6,6 +6,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
+mod existing;
+pub(crate) use existing::Existing;
 #[cfg(target_os = "linux")]
 mod sync;
 
@@ -49,10 +51,13 @@ const VERIFY_BATCH: usize = 32;
 #[derive(Default)]
 pub struct CopyState {
     pub report: Report,
+    pub(crate) existing: Option<Existing>,
     #[cfg(target_os = "linux")]
     writes: sync::Writes,
     #[cfg(target_os = "macos")]
     pending: Vec<std::path::PathBuf>,
+    #[cfg(target_os = "macos")]
+    pub(super) scratch: bool,
 }
 
 impl CopyState {
@@ -66,6 +71,54 @@ impl CopyState {
             self.pending.clear();
         }
         Ok(())
+    }
+
+    fn finish_file(
+        &mut self,
+        input: &Path,
+        output: &Path,
+        mut data: Vec<u8>,
+        executable: bool,
+        sign: bool,
+    ) -> io::Result<[u8; 32]> {
+        let mode = if executable { 0o755 } else { 0o644 };
+        if let Some(existing) = self.existing {
+            if sign {
+                return Err(unsupported("cannot reproduce a signed Mach-O image"));
+            }
+            existing.file(output, mode, &data)?;
+        } else {
+            let mut file = File::create_new(output)?;
+            file.write_all(&data)?;
+            file.set_permissions(Permissions::from_mode(mode))?;
+            #[cfg(target_os = "linux")]
+            self.writes.sync(file)?;
+            #[cfg(not(target_os = "linux"))]
+            self.sync_file(file)?;
+            if sign {
+                drop(data);
+                data = binary::sign(input, output)?;
+                #[cfg(target_os = "macos")]
+                self.queue_check(output)?;
+                self.report.macho_files_signed += 1;
+            }
+        }
+        Ok(file_digest(executable)
+            .chain_update(&data)
+            .finalize()
+            .into())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn sync_file(&self, file: File) -> io::Result<()> {
+        // On macOS both File::sync_all and File::sync_data request
+        // F_FULLFSYNC. Scratch never survives a restart as usable state.
+        // Still surface writeback errors and close the file before signing.
+        #[cfg(target_os = "macos")]
+        if self.scratch {
+            return Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(&file))?);
+        }
+        file.sync_all()
     }
 
     pub fn finish(self) -> io::Result<Report> {
@@ -96,10 +149,14 @@ pub fn copy(
     }
     let meta = input.symlink_metadata()?;
     if meta.is_dir() {
-        fs::create_dir(output)?;
-        // Creation modes are filtered through the caller's umask.
-        fs::set_permissions(output, Permissions::from_mode(0o700))?;
-        directory_digest(input, |name| {
+        if let Some(existing) = state.existing {
+            existing.directory(output)?;
+        } else {
+            fs::create_dir(output)?;
+            // Creation modes are filtered through the caller's umask.
+            fs::set_permissions(output, Permissions::from_mode(0o700))?;
+        }
+        directory_digest(input, state.existing.map(|_| output), |name| {
             copy(
                 &input.join(name),
                 &output.join(name),
@@ -112,7 +169,11 @@ pub fn copy(
     } else if meta.is_symlink() {
         let old = fs::read_link(input)?;
         let target = paths.link(&old, depth)?;
-        symlink(&target, output)?;
+        if let Some(existing) = state.existing {
+            existing.link(output, &target)?;
+        } else {
+            symlink(&target, output)?;
+        }
         state.report.links_changed += usize::from(old != target);
         Ok(link_digest(&target))
     } else if meta.is_file() {
@@ -129,31 +190,7 @@ pub fn copy(
             binary::rewrite(&mut data, paths, &mut state.report)
         }
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
-        let mut file = File::create_new(output)?;
-        file.write_all(&data)?;
-        file.set_permissions(Permissions::from_mode(if executable {
-            0o755
-        } else {
-            0o644
-        }))?;
-        #[cfg(target_os = "linux")]
-        state.writes.sync(file)?;
-        #[cfg(not(target_os = "linux"))]
-        {
-            file.sync_all()?;
-            drop(file);
-        }
-        if sign {
-            drop(data);
-            data = binary::sign(input, output)?;
-            #[cfg(target_os = "macos")]
-            state.queue_check(output)?;
-            state.report.macho_files_signed += 1;
-        }
-        Ok(file_digest(executable)
-            .chain_update(&data)
-            .finalize()
-            .into())
+        state.finish_file(input, output, data, executable, sign)
     } else {
         Err(invalid("unexpected special file in extracted tree"))
     }
@@ -203,6 +240,7 @@ fn link_digest(target: &Path) -> [u8; 32] {
 
 fn directory_digest(
     dir: &Path,
+    compare: Option<&Path>,
     mut child: impl FnMut(&std::ffi::OsStr) -> io::Result<[u8; 32]>,
 ) -> io::Result<[u8; 32]> {
     let mut hash = Sha256::new().chain_update(b"directory\0");
@@ -210,6 +248,9 @@ fn directory_digest(
         .read_dir()?
         .map(|r| r.map(|e| e.file_name()))
         .collect::<io::Result<Vec<_>>>()?;
+    if let Some(other) = compare {
+        existing::names(other, names.iter().map(|name| name.as_os_str()))?;
+    }
     names.sort();
     for name in names {
         hash.update((name.len() as u64).to_be_bytes());
@@ -226,7 +267,7 @@ pub fn digest(path: &Path, depth: usize) -> io::Result<[u8; 32]> {
     }
     let meta = path.symlink_metadata()?;
     if meta.is_dir() {
-        directory_digest(path, |name| digest(&path.join(name), depth + 1))
+        directory_digest(path, None, |name| digest(&path.join(name), depth + 1))
     } else if meta.is_symlink() {
         Ok(link_digest(&fs::read_link(path)?))
     } else if meta.is_file() {

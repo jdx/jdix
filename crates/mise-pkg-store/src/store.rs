@@ -1,7 +1,7 @@
-use crate::metadata::PREFIX;
 use crate::{CacheSource, Client, Compression, Error, Object, require_root, resolve_caches};
+use crate::{derivation::FixedHash, metadata::PREFIX};
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, Write};
@@ -40,6 +40,29 @@ pub struct InstalledSource {
 /// Links must stay within the object under [Client::install]'s rules.
 /// This grants no cache signature, build permission or reference bindings.
 pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<InstalledSource> {
+    install_recursive_nar(store, store_path, nar, None)
+}
+
+/// Materialize an uncompressed, reference-free recursive fixed output.
+/// The caller authenticates the derivation's expected `hash` and `store_path`.
+/// Verify the full digest and store identity before publication or reuse.
+/// The NAR size, supported nodes and private store requirements are those
+/// of [install_source].
+pub fn install_fixed_nar(
+    store: &Path,
+    store_path: &str,
+    hash: FixedHash,
+    nar: &[u8],
+) -> io::Result<InstalledSource> {
+    install_recursive_nar(store, store_path, nar, Some(hash))
+}
+
+fn install_recursive_nar(
+    store: &Path,
+    store_path: &str,
+    nar: &[u8],
+    fixed: Option<FixedHash>,
+) -> io::Result<InstalledSource> {
     let bad_path = || invalid("invalid recursive source store path");
     crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
     if nar.len() > crate::source::LargeSource::MAX_NAR {
@@ -47,8 +70,25 @@ pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<
     }
     let basename = &store_path[PREFIX.len()..];
     let (_, name) = basename.split_once('-').ok_or_else(bad_path)?;
-    let digest = Sha256::digest(nar).into();
-    if crate::identity::nar(name, digest, &[]).map_err(|_| bad_path())? != store_path {
+    let digest: [u8; 32] = Sha256::digest(nar).into();
+    let hash = match fixed {
+        Some(FixedHash::Nar(expected)) if expected == digest => FixedHash::Nar(expected),
+        Some(FixedHash::NarSha512(expected))
+            if <[u8; 64]>::from(Sha512::digest(nar)) == expected =>
+        {
+            FixedHash::NarSha512(expected)
+        }
+        Some(FixedHash::Nar(_) | FixedHash::NarSha512(_)) => {
+            return Err(invalid("fixed output NAR digest mismatch"));
+        }
+        Some(_) => return Err(invalid("expected a recursive fixed output hash")),
+        None => FixedHash::Nar(digest),
+    };
+    if crate::identity::FixedOutput::from_hash(name, hash)
+        .map_err(|_| bad_path())?
+        .path
+        != store_path
+    {
         return Err(invalid("source NAR does not match its store path"));
     }
     if store.starts_with("/nix") || store.canonicalize()?.as_os_str() != store.as_os_str() {
@@ -418,7 +458,7 @@ fn install_one<R: Read>(
         let archive = match object.compression {
             Compression::Zstd => {
                 let mut decoder = zstd::Decoder::new(transfer)?;
-                decoder.window_log_max(26)?; // 64 MiB maximum decoder window.
+                decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
                 verified_file(store, decoder, object.nar_size, &object.nar_hash)?
             }
             Compression::Xz => {

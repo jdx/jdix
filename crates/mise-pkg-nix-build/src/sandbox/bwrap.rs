@@ -1,5 +1,9 @@
 //! Bubblewrap isolation for Linux builds.
 
+#[cfg(target_os = "linux")]
+use super::Workspace;
+#[cfg(target_os = "linux")]
+mod snapshot;
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan, StorePlan};
 use std::fs;
@@ -194,6 +198,24 @@ pub(crate) fn program_command(
     Ok(sandbox)
 }
 
+#[cfg(target_os = "linux")]
+fn dev_file(child_fd: i32, contents: &[u8], terminate: bool) -> io::Result<command_fds::FdMapping> {
+    use rustix::fs::{MemfdFlags, memfd_create};
+    use std::io::{Seek, Write};
+
+    let fd = memfd_create(c"mise-develop", MemfdFlags::CLOEXEC).map_err(io::Error::from)?;
+    let mut body = fs::File::from(fd);
+    body.write_all(contents)?;
+    if terminate {
+        body.write_all(&[0])?;
+    }
+    body.rewind()?;
+    Ok(command_fds::FdMapping {
+        parent_fd: body.into(),
+        child_fd,
+    })
+}
+
 impl StorePlan {
     /// Mount the closure read-only at its original store paths, over a
     /// writable private `/nix/store` that receives the output. Bubblewrap
@@ -215,7 +237,7 @@ impl StorePlan {
     pub(crate) fn dev_command(
         &self,
         etc: &Path,
-        checkout: Option<std::os::fd::OwnedFd>,
+        checkout: Option<Workspace<'_>>,
         hook: Option<&str>,
     ) -> Result<Command, BuildError> {
         use command_fds::{CommandFdExt, FdMapping};
@@ -223,30 +245,31 @@ impl StorePlan {
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
         self.mount_inputs(&mut sandbox);
         let mut mappings = Vec::new();
-        if let Some(root) = checkout {
-            mappings.push(FdMapping {
-                parent_fd: root,
-                child_fd: 3,
-            });
-            sandbox.args(["--ro-bind-fd", "3", "/workspace"]);
-        }
         if let Some(code) = hook {
-            use rustix::fs::{MemfdFlags, memfd_create};
-            use std::io::{Seek, Write};
-
-            // Keep the prepared hook out of both launcher and Bash argv.
-            // Bubblewrap consumes this descriptor before starting the shell.
-            let fd =
-                memfd_create(c"mise-shell-hook", MemfdFlags::CLOEXEC).map_err(io::Error::from)?;
-            let mut body = fs::File::from(fd);
-            body.write_all(code.as_bytes())?;
-            body.write_all(&[0])?;
-            body.rewind()?;
-            mappings.push(FdMapping {
-                parent_fd: body.into(),
-                child_fd: 4,
-            });
+            // Descriptor 4 remains dedicated to the NUL-terminated hook.
+            mappings.push(dev_file(4, code.as_bytes(), true)?);
             sandbox.args(["--ro-bind-data", "4", "/mise-shell-hook"]);
+        }
+        // Copy into the sandbox's fresh tmpfs before setup. Only the
+        // hashed names and descriptor numbers appear in launcher argv.
+        for (index, (name, text)) in self.build_files.iter().enumerate() {
+            let fd = i32::try_from(index + 5)
+                .map_err(|_| BuildError::Unsupported("too many development files".into()))?;
+            mappings.push(dev_file(fd, text.as_bytes(), false)?);
+            sandbox.args(["--file", &fd.to_string(), &format!("/build/{name}")]);
+        }
+        match checkout {
+            Some(Workspace::ReadOnly(root)) => {
+                mappings.push(FdMapping {
+                    parent_fd: root,
+                    child_fd: 3,
+                });
+                sandbox.args(["--ro-bind-fd", "3", "/workspace"]);
+            }
+            Some(Workspace::Snapshot(source)) => {
+                snapshot::mount(source, self.build_files.len(), &mut sandbox, &mut mappings)?;
+            }
+            None => {}
         }
         if !mappings.is_empty() {
             sandbox.fd_mappings(mappings).map_err(io::Error::other)?;
@@ -339,12 +362,12 @@ mod tests {
         StorePlan {
             id: "fixture".into(),
             directory: "/private/builds/fixture".into(),
-            output: "cccccccccccccccccccccccccccccccc-out".into(),
+            outputs: [("out".into(), "cccccccccccccccccccccccccccccccc-out".into())].into(),
             builder: format!("/nix/store/{name}/bin/sh"),
             args: vec!["-c".into(), "two words".into()],
             env: [("LD_PRELOAD".to_owned(), "inside".to_owned())].into(),
             build_files: Vec::new(),
-            checks: None,
+            checks: Default::default(),
             closure: [(
                 name.to_owned(),
                 crate::LocalObject {
@@ -356,6 +379,8 @@ mod tests {
             )]
             .into(),
             sandbox_paths: vec![("/bin/sh".into(), "/private/objects/tool/bin/sh".into())],
+            kept: Default::default(),
+            kept_closure: Default::default(),
         }
     }
 

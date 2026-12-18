@@ -5,14 +5,45 @@ use super::{Error, wire};
 pub enum Forge {
     Github,
     Gitlab,
+    /// A Git tree fetched over HTTPS from GitHub, not a forge archive.
+    GithubGit,
+    /// A pinned channel archive on releases.nixos.org. The corresponding
+    /// download location is [super::Location::Tarball].
+    NixosReleases,
 }
 
-/// A declared pin on the default forge host, never proof of source contents.
+impl Forge {
+    pub(super) fn valid_owner(self, owner: &str) -> bool {
+        match self {
+            Self::Github => component(owner),
+            Self::Gitlab => owner
+                .split("%2F")
+                .flat_map(|s| s.split("%2f"))
+                .all(component),
+            Self::GithubGit => github_owner(owner),
+            Self::NixosReleases => false, // Release paths have their own grammar.
+        }
+    }
+}
+
+fn github_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= 39
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A declared source pin, never proof of source contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub forge: Forge,
     /// GitLab subgroup separators stay percent-encoded as supplied by the lock.
+    /// For [Forge::NixosReleases], the channel name.
     pub owner: String,
+    /// For [Forge::NixosReleases], the exact release path relative to the host.
     pub repo: String,
     pub rev: String,
     /// Canonical SHA-256 SRI of the entire expected NAR, including when
@@ -24,6 +55,19 @@ pub struct Source {
 }
 
 impl Source {
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn is_github_tree(&self) -> bool {
+        self.forge == Forge::Github
+            && github_owner(&self.owner)
+            && self.repo.len() <= 100
+            && component(&self.repo)
+            && revision(&self.rev)
+            && !self.rev.bytes().all(|b| b == b'0')
+            && self.last_modified.is_some_and(|t| i64::try_from(t).is_ok())
+            && self.dir.is_none()
+            && self.rev_count.is_none()
+    }
+
     pub(super) fn parse(id: &str, node: &wire::Node) -> Result<Self, Error> {
         let invalid = || Error::InvalidSource(id.into());
         let unlocked = || Error::Unlocked(id.into());
@@ -36,9 +80,21 @@ impl Source {
                 .map(|v| v.as_u64().ok_or_else(invalid))
                 .transpose()
         };
+        // Original declarations may be indirect and never supply pin fields.
+        if node
+            .original
+            .as_ref()
+            .and_then(|a| a.get("type"))
+            .and_then(|v| v.as_str())
+            .is_none_or(str::is_empty)
+        {
+            return Err(Error::InvalidLock);
+        }
         let forge = match text("type")? {
+            "tarball" => return super::release::source(id, attrs),
             "github" => Forge::Github,
             "gitlab" => Forge::Gitlab,
+            "git" => return super::git::source(id, attrs),
             _ => return Err(unsupported()),
         };
         // Do not discard fetcher options that can change the source tree.
@@ -58,30 +114,13 @@ impl Source {
         let rev = text("rev")?;
         let nar_hash = text("narHash")?;
         let dir = attrs.get("dir").map(|_| text("dir")).transpose()?;
-        let valid_owner = match forge {
-            Forge::Github => component(owner),
-            Forge::Gitlab => owner
-                .split("%2F")
-                .flat_map(|s| s.split("%2f"))
-                .all(component),
-        };
-        if !valid_owner
+        if !forge.valid_owner(owner)
             || !component(repo)
             || !revision(rev)
             || !sha256_sri(nar_hash)
             || dir.is_some_and(|path| !subdirectory(path))
         {
             return Err(invalid());
-        }
-        // Original declarations may be indirect and never supply pin fields.
-        if node
-            .original
-            .as_ref()
-            .and_then(|a| a.get("type"))
-            .and_then(|v| v.as_str())
-            .is_none_or(str::is_empty)
-        {
-            return Err(Error::InvalidLock);
         }
         Ok(Self {
             forge,

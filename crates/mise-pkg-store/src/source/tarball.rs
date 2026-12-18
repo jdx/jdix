@@ -2,7 +2,7 @@
 //! locked `github`, `gitlab` or `tarball` input. Extraction happens in memory.
 //! No host path is created, read or followed.
 
-use super::{Limited, MAX_PATH, VerifiedSource, invalid};
+use super::{Limited, MAX_PATH, invalid};
 use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
 use flate2::read::MultiGzDecoder;
 use lzma_rust2::XzReader;
@@ -21,23 +21,8 @@ pub struct TarballLimits {
     pub entries: usize,
 }
 
-impl TarballLimits {
-    /// Check a cached tarball's canonical directory NAR against the same
-    /// hash and size limits as [nar_from_tarball]. Return the number of
-    /// nodes, including the root, to charge an aggregate input budget.
-    pub fn verify_nar(self, nar: &[u8], nar_hash: &str) -> io::Result<usize> {
-        let max = self.nar_bytes.min(super::LargeSource::MAX_NAR);
-        let source = VerifiedSource::verify_bounded(nar, nar_hash, max, nar.len())?;
-        let count = source.entries.len();
-        if count > self.entries.min(nar::MAX_NODES) {
-            return Err(invalid("source archive exceeds entry limit"));
-        }
-        Ok(count)
-    }
-}
-
 impl Default for TarballLimits {
-    /// The single-source limits of [VerifiedSource::verify]: 64 MiB and
+    /// The single-source limits of [super::VerifiedSource::verify]: 64 MiB and
     /// 100,000 entries.
     fn default() -> Self {
         Self {
@@ -50,10 +35,8 @@ impl Default for TarballLimits {
 /// A canonical NAR that matched its pinned `narHash`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TarballNar {
-    /// The complete, uncompressed archive. Pass it to [VerifiedSource::verify].
-    pub nar: Vec<u8>,
-    /// Nodes in the archive, including the root directory.
-    pub entries: usize,
+    /// The complete, authenticated archive and its node count.
+    pub archive: super::PinnedArchive,
     /// Entries at the top level of the archive, before a lone directory is
     /// stripped. fetchzip with `stripRoot` requires exactly one.
     pub top_level: usize,
@@ -61,7 +44,7 @@ pub struct TarballNar {
 
 /// Unpack a gzip, xz or uncompressed tar archive and serialize it as a NAR
 /// the way Nix's tarball fetchers do. Return it only if its SHA-256 matches
-/// the caller-pinned SRI `nar_hash`.
+/// the caller-pinned SRI `nar_hash`. Linux and macOS also accept zstd archives.
 ///
 /// As in current Nix, a lone top-level directory becomes the root. Otherwise,
 /// including for a lone file, the archive root itself is kept. Directories
@@ -141,10 +124,8 @@ pub fn nar_from_tarball(
     drop(tree.data);
     let nar = out.bytes;
     // Authenticate the exact bytes and re-check them with the shared decoder.
-    let entries = limits.verify_nar(&nar, nar_hash)?;
     Ok(TarballNar {
-        nar,
-        entries,
+        archive: limits.verify_nar(nar, nar_hash)?,
         top_level,
     })
 }
@@ -153,7 +134,7 @@ pub fn nar_from_tarball(
 /// Nix would copy them into its store. Paths are slash-separated and
 /// relative. Parent directories are implied, so empty directories and
 /// symlinks cannot be expressed. Reject duplicates, conflicting entries,
-/// traversal and archives larger than [super::LargeSource::MAX_NAR].
+/// traversal and archives exceeding the store's NAR limits.
 pub fn nar_from_files<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a [u8], bool)>,
 ) -> io::Result<Vec<u8>> {
@@ -162,9 +143,13 @@ pub fn nar_from_files<'a>(
     // and contents once, so their sum is a lower bound on its size.
     // Encoding checks the full size, including shared directory names.
     let mut size = 0usize;
+    let mut entries = 1;
     let mut data = Vec::new();
     for (path, contents, executable) in files {
         let parts = components(path.as_bytes())?;
+        if parts.len() > MAX_DEPTH {
+            return Err(invalid("source files exceed the archive depth limit"));
+        }
         let (name, parents) = parts
             .split_last()
             .ok_or_else(|| invalid("invalid source file path"))?;
@@ -175,13 +160,24 @@ pub fn nar_from_files<'a>(
             .ok_or_else(|| invalid("source files exceed the archive size limit"))?;
         let mut dir = &mut root;
         for part in parents {
-            let node = dir
-                .entry(part.to_vec())
-                .or_insert_with(|| Node::Directory(BTreeMap::new()));
+            let node = match dir.entry(part.to_vec()) {
+                Slot::Occupied(slot) => slot.into_mut(),
+                Slot::Vacant(slot) => {
+                    entries += 1;
+                    if entries > nar::MAX_NODES {
+                        return Err(invalid("source files exceed the archive entry limit"));
+                    }
+                    slot.insert(Node::Directory(BTreeMap::new()))
+                }
+            };
             let Node::Directory(children) = node else {
                 return Err(invalid("source file path conflicts with a file"));
             };
             dir = children;
+        }
+        entries += 1;
+        if entries > nar::MAX_NODES {
+            return Err(invalid("source files exceed the archive entry limit"));
         }
         let range = reserve_file(&mut data, contents.len(), super::LargeSource::MAX_NAR)?;
         data.extend_from_slice(contents);
@@ -205,6 +201,18 @@ pub fn nar_from_files<'a>(
 fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
     Ok(match archive {
         [0x1f, 0x8b, ..] => Box::new(MultiGzDecoder::new(archive)),
+        // A zstd stream can start with one or more skippable frames.
+        // Let the same bounded decoder consume their lengths and payloads.
+        [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let mut decoder = zstd::Decoder::with_buffer(archive)?;
+                decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
+                Box::new(decoder)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         // Check each block's dictionary before allocating it. 96 MiB covers
         // the 64 MiB dictionary of `xz -9`.
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => {

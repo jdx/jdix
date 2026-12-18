@@ -135,8 +135,11 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         match op {
-            // Resolving a function value is pure. Applying it would need an
-            // authenticated input supplied by the caller. Never fetch here.
+            // Only the verified flake evaluator can supply trees. Never fetch here.
+            #[cfg(feature = "verified-sources")]
+            Primitive::SourceFetcher("fetchTree") if self.identities.records.is_some() => {
+                self.fetch_tree(arg, depth)
+            }
             Primitive::SourceFetcher(name) => Err(Error::UnsupportedBuiltin(name.into())),
             // The public result carries only the primary error. Nix uses the
             // first argument solely for trace rendering. Even a failing
@@ -381,11 +384,14 @@ impl<'a> Eval<'a> {
                             self.charge(128 + path.target_len())?;
                             return Ok(match path.archive_parent() {
                                 Some(parent) => Head::Path(parent.into()),
-                                None => Head::ArchiveAncestor("/nix/store"),
+                                None => Head::ArchiveAncestor(
+                                    "/nix/store",
+                                    self.identities.records.as_ref().map(|_| path.clone()),
+                                ),
                             });
                         }
-                        Head::ArchiveAncestor(path) => {
-                            return Ok(Head::ArchiveAncestor(dir_of(path)));
+                        Head::ArchiveAncestor(path, origin) => {
+                            return Ok(Head::ArchiveAncestor(dir_of(path), origin.clone()));
                         }
                         _ => {}
                     }
@@ -402,7 +408,7 @@ impl<'a> Eval<'a> {
                         Coercion::PathName
                     },
                 )?;
-                let StringBuffer { text, context } = text;
+                let StringBuffer { text, context, .. } = text;
                 if matches!(op, Primitive::StringLength) {
                     return Ok(Head::Int(text.len() as i64));
                 }
@@ -420,6 +426,12 @@ impl<'a> Eval<'a> {
             Primitive::ToString => {
                 let value = self.force(arg, depth)?;
                 let mut output = StringBuffer::default();
+                #[cfg(feature = "verified-sources")]
+                if self.identities.records.is_some()
+                    && let Head::Path(path) = &value
+                {
+                    output.origin = Some(path.clone());
+                }
                 self.stringify(
                     value,
                     &mut output,
@@ -462,29 +474,10 @@ impl<'a> Eval<'a> {
                 self.force(*id, depth)
             }
             Primitive::TryEval => {
-                // Evaluate only to the outer value. Nix documents that tryEval
-                // catches throw and failed assertions. A lookup path fails the
-                // same way under pure evaluation. Everything else, including
-                // abort, limits and unsupported features, still propagates.
-                let start = self.unwind.len();
-                let located = self.error_at;
-                self.catching += 1;
-                let result = self.force(arg, depth);
-                self.catching -= 1;
-                // After success no thunk forced here is still Busy. After an
-                // error, put each one back, latest first.
-                for (id, previous) in self.unwind.drain(start..).rev() {
-                    if matches!(self.heap[id], super::Thunk::Busy) {
-                        self.heap[id] = previous;
-                    }
-                }
-                let (success, value) = match result {
-                    Ok(_) => (true, arg),
-                    Err(Error::Throw(_) | Error::AssertionFailed | Error::LookupPath(_)) => {
-                        self.error_at = located;
-                        (false, self.push(super::Thunk::Done(Head::Bool(false))))
-                    }
-                    Err(other) => return Err(other),
+                // Evaluate only to the outer value.
+                let (success, value) = match self.recover(|eval| eval.force(arg, depth))? {
+                    Some(_) => (true, arg),
+                    None => (false, self.push(super::Thunk::Done(Head::Bool(false)))),
                 };
                 let success = self.push(super::Thunk::Done(Head::Bool(success)));
                 Ok(Head::Set(std::rc::Rc::new(vec![

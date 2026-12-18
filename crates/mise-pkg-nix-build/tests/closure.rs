@@ -4,8 +4,18 @@
 
 #[path = "closure/develop.rs"]
 mod develop;
+#[path = "closure/directory.rs"]
+mod directory;
+#[path = "closure/fixed_nars.rs"]
+mod fixed_nars;
+#[path = "closure/go_proxy.rs"]
+mod go_proxy;
+#[path = "closure/multi.rs"]
+mod multi;
 #[path = "closure/program.rs"]
 mod program;
+#[path = "closure/replay.rs"]
+mod replay;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
@@ -366,6 +376,7 @@ fn closure() -> FlakeClosure {
     FlakeClosure {
         attribute: "packages.x86_64-linux.default".into(),
         drv_path: ROOT_DRV.into(),
+        output_name: Some("out".into()),
         derivations,
         sources: [BUILDER, BOOT].map(String::from).into(),
         generated_sources: BTreeMap::new(),
@@ -411,7 +422,7 @@ impl Dirs {
     ) -> Result<ClosurePlan, BuildError> {
         ClosurePlan::new(
             closure,
-            "out",
+            Some("out"),
             &cache.client(),
             &self.store,
             &self.builds,
@@ -909,7 +920,7 @@ fn fixed_outputs_with_one_path_are_fetched_once() {
             &mut Fetcher::new(|url: &str| upstream.get(url)),
         )
         .unwrap();
-    assert_eq!(output.object.store_path, src());
+    assert_eq!(output["out"].object.store_path, src());
     assert_eq!(upstream.requested(), [SRC2_URL]);
 
     // Ordinary builds sharing an output are still ambiguous.
@@ -1135,7 +1146,7 @@ fn a_source_for_another_build_does_not_change_the_chosen_sibling() {
     let dirs = Dirs::new();
     let plan = ClosurePlan::with_sources(
         &closure,
-        "out",
+        Some("out"),
         &cache.client(),
         &dirs.store,
         &dirs.builds,
@@ -1174,7 +1185,7 @@ fn dynamic_outputs_matter_only_for_local_builds() {
     let plan = |cache: &FakeCache, dirs: &Dirs| {
         ClosurePlan::new(
             &with_dynamic(),
-            "out",
+            None,
             &cache.client(),
             &dirs.store,
             &dirs.builds,
@@ -1207,7 +1218,7 @@ fn cache_failures_fail_closed() {
     populate(&mut cache, b"", &everything);
     let error = ClosurePlan::new(
         &closure(),
-        "out",
+        None,
         &cache.client(),
         &dirs.store,
         &dirs.builds,
@@ -1229,7 +1240,7 @@ fn cache_failures_fail_closed() {
     }
     let error = ClosurePlan::new(
         &closure(),
-        "out",
+        None,
         &cache.client(),
         &dirs.store,
         &dirs.builds,
@@ -1247,7 +1258,7 @@ fn cache_failures_fail_closed() {
     populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
     let error = ClosurePlan::new(
         &closure(),
-        "out",
+        Some("out"),
         &cache.client(),
         &dirs.store,
         &dirs.builds,
@@ -1278,7 +1289,7 @@ fn cache_failures_fail_closed() {
     };
     let error = ClosurePlan::new(
         &closure(),
-        "out",
+        None,
         &other.client(),
         &dirs.store,
         &dirs.builds,
@@ -1485,7 +1496,7 @@ fn src_self_binds_the_verified_root_without_a_cache_request() {
     let plan = |source: &str, bytes: &[u8]| {
         ClosurePlan::with_sources(
             &app,
-            "out",
+            None,
             &cache.client(),
             &dirs.store,
             &dirs.builds,
@@ -1542,7 +1553,7 @@ fn src_self_build_reads_snapshot_and_reports_its_origin() {
         let dirs = Dirs::new();
         let plan = ClosurePlan::with_sources(
             &app,
-            "out",
+            None,
             &cache.client(),
             &dirs.store,
             &dirs.builds,
@@ -1579,7 +1590,7 @@ fn local_sources_never_replace_signed_cache_references_or_the_shell() {
     let plan = |app: &FlakeClosure, cache: &FakeCache| {
         ClosurePlan::with_sources(
             app,
-            "out",
+            None,
             &cache.client(),
             &dirs.store,
             &dirs.builds,

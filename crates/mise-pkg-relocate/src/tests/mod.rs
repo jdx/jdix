@@ -1,4 +1,7 @@
+mod archive;
 mod compact;
+#[cfg(target_os = "linux")]
+mod existing;
 mod fuzz;
 mod support;
 mod sync;
@@ -418,15 +421,20 @@ fn check_signed_rpath(arch_flags: &[&str]) {
     let original = entitlements(&binary);
     let report = relocate(source.path(), output.path(), output.path(), &objects[..1]).unwrap();
     assert_eq!(report.macho_files_signed, 1);
-    assert_eq!(original, entitlements(&report.objects[0].path));
-    assert!(
-        Command::new("/usr/bin/codesign")
-            .arg("--verify")
-            .arg(&report.objects[0].path)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let scratch = private_prefix(50);
+    let trees = [(objects[0].clone(), binary)];
+    let temporary = crate::relocate_scratch(&trees, scratch.path()).unwrap();
+    for object in [&report.objects[0], &temporary[0]] {
+        assert_eq!(original, entitlements(&object.path));
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--all-architectures"])
+                .arg(&object.path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 }
 
 #[test]

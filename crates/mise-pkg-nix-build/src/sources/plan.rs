@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use {
-    crate::ClosurePlan,
+    crate::{ClosurePlan, FixedOutputNars, PublicGoProxy},
     mise_pkg_store::Client,
     std::{
         io::{self, Read},
@@ -27,7 +27,7 @@ impl LocalFlake {
     pub fn plan<R: Read>(
         &self,
         closure: &FlakeClosure,
-        output: &str,
+        output: Option<&str>,
         client: &Client,
         store: &Path,
         builds: &Path,
@@ -35,6 +35,55 @@ impl LocalFlake {
     ) -> Result<ClosurePlan, BuildError> {
         let sources = self.plan_sources(closure)?;
         ClosurePlan::with_sources(closure, output, client, store, builds, &sources, fetch)
+    }
+
+    /// Like [Self::plan], including explicitly supplied NARs for recursive
+    /// fixed outputs after cache misses. Supply `directories` as the private
+    /// store and build directory. See [ClosurePlan::with_fixed_nars].
+    #[cfg(target_os = "linux")]
+    pub fn plan_with_fixed_nars<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        output: Option<&str>,
+        client: &Client,
+        directories: (&Path, &Path),
+        fixed_nars: &FixedOutputNars<'_>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<ClosurePlan, BuildError> {
+        let sources = self.plan_sources(closure)?;
+        ClosurePlan::with_fixed_nars(
+            closure,
+            output,
+            client,
+            directories,
+            &sources,
+            fixed_nars,
+            fetch,
+        )
+    }
+
+    /// Like [Self::plan], with downloads for explicitly approved public Go
+    /// modules enabled through [ClosurePlan::with_public_go_proxy].
+    #[cfg(target_os = "linux")]
+    pub fn plan_with_public_go_proxy<R: Read>(
+        &self,
+        closure: &FlakeClosure,
+        output: Option<&str>,
+        client: &Client,
+        directories: (&Path, &Path),
+        proxy: &PublicGoProxy,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<ClosurePlan, BuildError> {
+        let sources = self.plan_sources(closure)?;
+        ClosurePlan::with_public_go_proxy(
+            closure,
+            output,
+            client,
+            directories,
+            &sources,
+            proxy,
+            fetch,
+        )
     }
 
     pub(crate) fn plan_sources<'a>(

@@ -1,0 +1,109 @@
+use super::{
+    BTreeMap, Error, FlakeClosure, LargeSource, SYSTEM, archive, flake_closure, json, lock,
+};
+
+const FLAKE: &str = r#"{
+  outputs = { self }:
+    let copy = "${./dev}";
+        nested = import (copy + "/flake.nix");
+    in {
+      packages.x86_64-linux.default = derivation {
+        name = nested.name;
+        system = "x86_64-linux";
+        builder = "/nonexistent";
+        lexical = nested.lexical;
+        copied = copy;
+      };
+    };
+}
+"#;
+
+const NESTED: &str = "{ name = import ./name.nix; lexical = toString ./.; }\n";
+
+fn plan(flake: &str, module: &str) -> Result<FlakeClosure, Error> {
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("flake.lock", &lock),
+        ("dev/flake.nix", module),
+        ("dev/name.nix", "\"flattened-root\"\n"),
+        ("name.nix", "\"unrelated\"\n"),
+    ]);
+    let source = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    flake_closure(&lock, &source, &BTreeMap::new(), SYSTEM, "default")
+}
+
+#[test]
+fn copied_subdirectory_has_its_own_origin_and_relative_imports() {
+    // Nix 2.36.0 derivation show on this synthetic copied-directory flake.
+    let result = plan(FLAKE, NESTED).unwrap();
+    let root = "/nix/store/9pk2icxlgp7z1dyxyik7bbpk2qmzrgl7-dev";
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/nwib22jjf85dfbqgbqid5fx7wii8rcdb-flattened-root.drv"
+    );
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["lexical"], root);
+    assert_eq!(env["copied"], root);
+    assert!(result.sources.contains(root));
+}
+
+#[test]
+fn copies_cannot_open_parent_files_or_transfer_authority_to_forged_context() {
+    for expr in [
+        r#"import (copy + "/../name.nix")"#,
+        r#"import (copy + "suffix/name.nix")"#,
+        r#"import (builtins.unsafeDiscardStringContext copy + "/name.nix")"#,
+        r#"import (builtins.appendContext (builtins.unsafeDiscardStringContext copy) (builtins.getContext copy) + "/name.nix")"#,
+        r#"import ("/etc/passwd" + builtins.substring 0 0 copy)"#,
+    ] {
+        // Register the genuine copy first. Knowledge of its store path and
+        // of its public string context still cannot authorize another read.
+        let flake = FLAKE.replace(
+            "name = nested.name;",
+            &format!("name = builtins.seq nested.name ({expr});"),
+        );
+        assert!(plan(&flake, NESTED).is_err(), "{expr}");
+    }
+    let escaping = NESTED.replace("./name.nix", "../name.nix");
+    assert!(plan(FLAKE, &escaping).is_err());
+}
+
+#[test]
+fn fileset_can_reconstruct_its_own_archive_from_typed_ancestors() {
+    // lib.path.splitRoot walks to /, then lib.path.append reconstructs
+    // the common base before lib.fileset enumerates its files.
+    let rebuilt = r#"let
+        root = dirOf (dirOf (dirOf (dirOf ./dev)));
+        base = root + ("/." + toString ./.);
+    in if (builtins.readDir base).dev == "directory"
+       then import (base + "/dev/name.nix")
+       else throw "missing directory""#;
+    let flake = FLAKE.replace("nested.name", &format!("({rebuilt})"));
+    let result = plan(&flake, NESTED).unwrap();
+    assert!(result.drv_path.ends_with("-flattened-root.drv"));
+}
+
+#[test]
+fn ancestor_reconstruction_cannot_switch_archives_or_read_from_literal_root() {
+    for invalid in [
+        r#"(/. + ("/." + toString ./.))"#,
+        r#"(dirOf (dirOf (dirOf ./.)) + ("/." + nested.lexical))"#,
+        r#"(dirOf (dirOf (dirOf ./.)) + (toString ./. + "/dev"))"#,
+    ] {
+        let flake = FLAKE.replace(
+            "nested.name",
+            &format!(
+                r#"builtins.seq nested.name (builtins.seq (builtins.readDir {invalid}) "leak")"#
+            ),
+        );
+        let err = plan(&flake, NESTED).expect_err("forged path was readable");
+        assert!(
+            matches!(
+                err.root(),
+                Error::InvalidSourcePath | Error::Unsupported("expected an archive path")
+            ),
+            "{invalid} gave {err:?}"
+        );
+    }
+}

@@ -30,6 +30,7 @@ pub(crate) enum Meta {
 /// One lock node bound to an archive tree.
 pub(crate) struct LockedNode<'s> {
     pub tree: TreeId,
+    pub pin: Option<&'s crate::locked_inputs::Source>,
     pub flake: bool,
     /// The flake's subdirectory inside its archive, or empty.
     pub dir: &'s str,
@@ -44,16 +45,22 @@ pub(crate) struct Evaluated {
     pub attribute: String,
     pub program: Option<String>,
     pub drv_path: String,
+    pub output_name: Option<String>,
     pub derivations: BTreeMap<String, (BTreeMap<String, String>, Json)>,
     pub sources: BTreeSet<String>,
     pub generated_sources: BTreeMap<String, Vec<u8>>,
 }
 
-pub(crate) fn evaluate(
-    bundle: &Bundle<'_>,
+pub(crate) struct Inputs<'s> {
+    pub nodes: &'s BTreeMap<String, LockedNode<'s>>,
+    pub root: &'s str,
+    pub extras: &'s [crate::verified::GitHubTree<'s>],
+}
+
+pub(crate) fn evaluate<'a>(
+    bundle: &'a Bundle<'a>,
     expr: &crate::parse::Expr,
-    nodes: &BTreeMap<String, LockedNode<'_>>,
-    root: &str,
+    inputs: Inputs<'_>,
     system: &str,
     installable: Installable<'_>,
     limits: &crate::archive::Limits,
@@ -61,7 +68,18 @@ pub(crate) fn evaluate(
     let (mut eval, _) =
         Eval::new_archive(expr, bundle, crate::CompatibilityTarget::Nix2_36, limits)?;
     eval.identities.records = Some(BTreeMap::new());
-    match eval.locked_package(nodes, root, system, installable) {
+    // Extras follow the graph archives in the bundle. Register only their
+    // sourceInfo, without adding names, inputs or callable flakes.
+    for (offset, extra) in inputs.extras.iter().enumerate() {
+        let tree = TreeId::archive(inputs.nodes.len() + offset);
+        eval.source_overlay(
+            tree,
+            "",
+            Some(extra.pin),
+            &crate::verified::source_info(extra.pin),
+        )?;
+    }
+    match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
         Ok(found) => Ok(found),
         Err(error) => Err(eval.located(error)),
     }
@@ -89,11 +107,37 @@ impl<'a> Eval<'a> {
         let flake = self.force(ids[root], 0)?;
         let (attribute, value) = self.installable(flake, system, installable)?;
         if matches!(installable, Installable::App(_)) {
-            let (drv_path, program) = self.app(&attribute, value)?;
-            return self.closure(attribute, drv_path, Some(program));
+            let (drv_path, program, output) = self.app(&attribute, value)?;
+            return self.closure(attribute, drv_path, Some(output), Some(program));
         }
         let drv_path = self.package_drv(&value)?;
-        self.closure(attribute, drv_path, None)
+        // `nix develop` uses the derivation itself, never its outputName.
+        let output = match installable {
+            Installable::DevShell(_) => None,
+            _ => self.package_output(&value)?,
+        };
+        self.closure(attribute, drv_path, output, None)
+    }
+
+    /// The package's `outputName`, the output `nix build` selects when
+    /// `meta.outputsToInstall` does not list others. `out` when absent.
+    /// `None` when it is not a string or fails as `builtins.tryEval` would
+    /// catch: like Nix, that fails only once the default output is needed,
+    /// not for a caller that names the output.
+    fn package_output(&mut self, value: &Head<'a>) -> Result<Option<String>> {
+        let name = self.recover(|eval| {
+            Ok(
+                match eval
+                    .try_select(value, "outputName", 0)?
+                    .map(Head::without_context)
+                {
+                    None => Some("out".into()),
+                    Some(Head::String(name)) => Some(name.to_string()),
+                    Some(_) => None,
+                },
+            )
+        })?;
+        Ok(name.flatten())
     }
 
     fn package_drv(&mut self, value: &Head<'a>) -> Result<String> {
@@ -109,22 +153,21 @@ impl<'a> Eval<'a> {
         }
     }
 
-    // Nix's call-flake gives each flake `outputs // sourceInfo // { outPath;
-    // inputs; outputs; sourceInfo; _type = "flake"; }`. A source-only input
-    // is `sourceInfo // { outPath; sourceInfo; }`.
-    fn locked_node(
+    fn source_overlay(
         &mut self,
-        node: &LockedNode<'_>,
-        ids: &BTreeMap<&str, Id>,
-    ) -> Result<Thunk<'a>> {
-        let (_, store_path) = self.archive(node.tree)?;
-        self.charge(1024 + 2 * store_path.len() + node.dir.len())?;
+        tree: TreeId,
+        dir: &str,
+        pin: Option<&crate::locked_inputs::Source>,
+        metadata: &[(&'static str, Meta)],
+    ) -> Result<BTreeMap<FieldName<'a>, Id>> {
+        let (_, store_path) = self.archive(tree)?;
+        self.charge(1024 + 2 * store_path.len() + dir.len())?;
         let context = |path: &str| {
             Context::from([(
                 Rc::from(path),
                 Dependencies {
                     path: true,
-                    archive_root_copy: true,
+                    archive_copy: Some(super::context::ArchiveCopy::Root(tree)),
                     ..Default::default()
                 },
             )])
@@ -133,14 +176,14 @@ impl<'a> Eval<'a> {
             store_path.into(),
             context(store_path),
         )));
-        let out_path = if node.dir.is_empty() {
+        let out_path = if dir.is_empty() {
             source_path
         } else {
-            let path = format!("{store_path}/{}", node.dir);
+            let path = format!("{store_path}/{}", dir);
             self.push(Thunk::Done(contextual(path.into(), context(store_path))))
         };
         let mut info = BTreeMap::from([(FieldName::from("outPath"), source_path)]);
-        for (key, value) in &node.info {
+        for (key, value) in metadata {
             let value = match value {
                 Meta::Bool(b) => Head::Bool(*b),
                 Meta::Int(n) => Head::Int(*n),
@@ -153,9 +196,24 @@ impl<'a> Eval<'a> {
         }
         let source_info: Fields<'a> = info.clone().into_iter().collect();
         let source_info = self.push(Thunk::Done(Head::Set(Rc::new(source_info))));
+        if let Some(pin) = pin {
+            self.register_tree(pin, source_info)?;
+        }
         let mut overlay = info;
         overlay.insert(FieldName::from("outPath"), out_path);
         overlay.insert(FieldName::from("sourceInfo"), source_info);
+        Ok(overlay)
+    }
+
+    // Nix's call-flake gives each flake `outputs // sourceInfo // { outPath;
+    // inputs; outputs; sourceInfo; _type = "flake"; }`. A source-only input
+    // is `sourceInfo // { outPath; sourceInfo; }`.
+    fn locked_node(
+        &mut self,
+        node: &LockedNode<'_>,
+        ids: &BTreeMap<&str, Id>,
+    ) -> Result<Thunk<'a>> {
+        let mut overlay = self.source_overlay(node.tree, node.dir, node.pin, &node.info)?;
         if !node.flake {
             return Ok(Thunk::Done(Head::Set(Rc::new(
                 overlay.into_iter().collect(),
@@ -226,8 +284,12 @@ impl<'a> Eval<'a> {
         &mut self,
         attribute: String,
         drv_path: String,
+        output_name: Option<String>,
         program: Option<String>,
     ) -> Result<Evaluated> {
+        // Selection has forced all required paths. Release the thunks before
+        // expanding each reachable input edge into its version 4 JSON object.
+        self.heap = Vec::new();
         let mut records = self.identities.records.take().unwrap_or_default();
         let mut derivations = BTreeMap::new();
         let mut sources = BTreeSet::new();
@@ -239,9 +301,7 @@ impl<'a> Eval<'a> {
             let record = records
                 .remove(&path)
                 .ok_or(Error::Unsupported("unknown input derivation"))?;
-            pending.extend(record.inputs);
-            sources.extend(record.sources);
-            derivations.insert(path, (record.outputs, record.json));
+            derivations.insert(path, record.finish(&mut pending, &mut sources));
         }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));
@@ -268,6 +328,7 @@ impl<'a> Eval<'a> {
             attribute,
             program,
             drv_path,
+            output_name,
             derivations,
             sources,
             generated_sources,
@@ -285,7 +346,7 @@ fn only_closure_planning_gets_the_larger_work_budget() {
     for (limits, multiplier) in [
         (ArchiveProfile::Standard.limits(), 1),
         (ArchiveProfile::Nixpkgs.limits(), 144),
-        (Limits::verified_closure(), 384),
+        (Limits::verified_closure(), 512),
     ] {
         let (mut eval, _) = Eval::new_archive(
             bundle.root().unwrap(),
@@ -294,7 +355,8 @@ fn only_closure_planning_gets_the_larger_work_budget() {
             &limits,
         )
         .unwrap();
-        eval.charge(multiplier * super::WORK_BUDGET).unwrap();
+        eval.charge(super::WORK_BUDGET.saturating_mul(multiplier))
+            .unwrap();
         assert!(matches!(eval.charge(1), Err(Error::Limit)));
     }
 }

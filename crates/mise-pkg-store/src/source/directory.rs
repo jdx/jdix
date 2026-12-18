@@ -18,7 +18,8 @@ const READ: OFlags = OFlags::RDONLY
 /// Returning false for a directory excludes its whole subtree. Include all
 /// paths for a Nix `path:` source, or select tracked paths and their parents
 /// for a Git worktree. No ignore rules are applied implicitly. Symlinks are
-/// copied as link text, never traversed. Only the owner execute bit matters.
+/// copied as link text, never traversed. The archive, paths and link targets
+/// must fit the same bounds as [LargeSource::verify]. Only the owner execute bit matters.
 /// This is a bounded read, not an atomic filesystem snapshot. Use the
 /// returned bytes for both hashing and evaluation, never reopen the inputs.
 pub fn nar_from_directory(root: &Path, include: impl FnMut(&Path) -> bool) -> io::Result<Vec<u8>> {
@@ -32,8 +33,17 @@ pub fn nar_from_directory(root: &Path, include: impl FnMut(&Path) -> bool) -> io
 /// followed, or descended into.
 pub fn nar_from_directory_with_empty_dirs(
     root: &Path,
+    include: impl FnMut(&Path) -> bool,
+    empty_dirs: &BTreeSet<PathBuf>,
+) -> io::Result<Vec<u8>> {
+    capture(root, include, empty_dirs, super::large::MAX_LINK_BYTES)
+}
+
+fn capture(
+    root: &Path,
     mut include: impl FnMut(&Path) -> bool,
     empty_dirs: &BTreeSet<PathBuf>,
+    link_bytes: usize,
 ) -> io::Result<Vec<u8>> {
     let dir = File::from(open(root, READ | OFlags::DIRECTORY, Mode::empty())?);
     let mut snapshot = Snapshot {
@@ -44,6 +54,7 @@ pub fn nar_from_directory_with_empty_dirs(
         },
         entries: MAX_NODES - 1,
         paths: MAX_PATH_BYTES,
+        link_bytes,
     };
     write_string(&mut snapshot.out, MAGIC)?;
     snapshot.directory(&dir, Path::new(""), 0, &mut include)?;
@@ -55,6 +66,7 @@ struct Snapshot<'a> {
     out: Limited,
     entries: usize,
     paths: usize,
+    link_bytes: usize,
 }
 
 impl Snapshot<'_> {
@@ -117,14 +129,15 @@ impl Snapshot<'_> {
                 }
                 FileType::Symlink => {
                     let target = readlinkat(dir, name, Vec::new())?;
-                    self.tokens(&[
-                        b"(",
-                        b"type",
-                        b"symlink",
-                        b"target",
-                        target.as_bytes(),
-                        b")",
-                    ])?;
+                    let target = target.as_bytes();
+                    if target.is_empty() || target.len() > MAX_PATH {
+                        return Err(invalid("invalid symlink target"));
+                    }
+                    self.link_bytes = self
+                        .link_bytes
+                        .checked_sub(target.len())
+                        .ok_or_else(|| invalid("source NAR link targets exceed limit"))?;
+                    self.tokens(&[b"(", b"type", b"symlink", b"target", target, b")"])?;
                 }
                 _ => return Err(invalid("unsupported local source file type")),
             }
@@ -161,5 +174,24 @@ impl Snapshot<'_> {
             write_string(&mut self.out, token)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn link_budget_counts_only_selected_targets_and_is_shared_across_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        symlink("one", root.join("a")).unwrap();
+        symlink("two", root.join("sub/b")).unwrap();
+        let all = |limit| capture(root, |_| true, &BTreeSet::new(), limit);
+        assert!(all(6).is_ok());
+        assert!(all(5).unwrap_err().to_string().contains("link targets"));
+        assert!(capture(root, |path| path != Path::new("a"), &BTreeSet::new(), 3).is_ok());
     }
 }

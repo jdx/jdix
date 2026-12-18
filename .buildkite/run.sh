@@ -16,7 +16,13 @@ cache() {
   for name; do
     args+=(--name "$name")
   done
-  buildkite-agent cache "${args[@]}"
+  # Saving is best effort. A stalled upload after the tests must not run
+  # out the entire job timeout. Never interrupt a restore mid-extraction.
+  if [[ ${args[0]} == save ]]; then
+    python3 -I .buildkite/save-cache.py 180 "${args[@]:1}"
+  else
+    buildkite-agent cache "${args[@]}"
+  fi
 }
 restore() {
   cache restore "$@" || echo "Continuing without cached $*"

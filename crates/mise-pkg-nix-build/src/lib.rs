@@ -3,11 +3,13 @@
 //! [StorePlan::from_runtime] and [BuildGraph] mount verified, unrelocated
 //! [LocalObject]s read-only at their original `/nix/store` paths inside Linux
 //! Bubblewrap, as Nix's sandbox does. Builders keep their real store paths in
-//! shebangs, rpaths and wrappers, and create the output at its original path.
-//! The executor maps that path to a private build directory, scans the output
-//! for references like Nix and rejects references outside the input closure.
-//! [StoreOutput::relocate] then copies the output and its runtime closure into
-//! a private prefix with `mise_pkg_relocate`. This mode is Linux only.
+//! shebangs, rpaths and wrappers, and create every output at its original
+//! path. The executor maps those paths to a private build directory, scans
+//! each output for references like Nix, including references between
+//! outputs, and rejects references outside the input closure and cycles
+//! between outputs. [StoreOutput::relocate] then copies one output and its
+//! runtime closure into a private prefix with `mise_pkg_relocate`. This mode
+//! is Linux only.
 //!
 //! [BuildPlan] and [RelocatedBuildGraph] are the older mode for self-contained
 //! builders. Their inputs are relocated before the build and mounted at their
@@ -39,12 +41,13 @@
 //! derivations without running their builders: from a binary cache, or by
 //! downloading nixpkgs' `fetchurl` and `fetchzip` sources through a [Fetcher]
 //! and checking the pinned hash. Builds otherwise exclude dynamic inputs,
-//! multiple outputs, fixed and content-addressed outputs, custom sandbox
-//! requests and the reference constraints of ordinary derivations such as
-//! `allowedReferences`. Store-path builds support structured attributes as Nix
-//! 2.36 does: the builder gets `.attrs.json` and `.attrs.sh` instead of
-//! environment variables, and `outputChecks.out` is enforced. Pre-relocated
-//! builds reject them. Outputs must be a regular file or directory. The byte
+//! fixed and content-addressed outputs, custom sandbox requests and the
+//! reference constraints of ordinary derivations such as `allowedReferences`.
+//! Store-path builds support input-addressed derivations with several
+//! outputs, and structured attributes as Nix 2.36 does: the builder gets
+//! `.attrs.json` and `.attrs.sh` instead of environment variables, and each
+//! `outputChecks.<output>` is enforced. Pre-relocated builds support only a
+//! single output `out` and reject structured attributes. Outputs must be a regular file or directory. The byte
 //! scans cannot discover computed runtime references.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -59,11 +62,15 @@ mod sandbox;
 mod sources;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::SubstitutionReceipt;
+#[cfg(target_os = "linux")]
+pub use closure::{LocalBuildReceipt, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use local::LocalFlake;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use closure::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, Origin};
+pub use closure::{
+    CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, FixedOutputNars, LocalBuild, Origin,
+};
 #[cfg(target_os = "linux")]
 pub use closure::{CachedProgram, CachedProgramReceipt};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -72,10 +79,14 @@ pub use closure::{DevShellReceipt, dev_shell_inputs};
 pub use derivation::AppProgram;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::DevShellPlan;
+pub use derivation::PublicGoProxy;
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle,
-    RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput, StorePlan,
+    RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput,
+    StoreOutputs, StorePlan,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use derivation::{GoProxyInput, GoProxyLimits};
 pub use mise_pkg_nix_eval::verified::{Installable, ResolvedInstallable};
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{BoundSource, FetchedSources, FlakeSources, GitSourceInfo, Request, SourceCache};
@@ -134,6 +145,10 @@ pub enum BuildError {
     Output(PathBuf),
     #[error("output {output} references {reference} outside its input closure")]
     Reference { output: PathBuf, reference: String },
+    /// Like Nix, outputs of one derivation may refer to each other only
+    /// without a cycle.
+    #[error("cycle detected in the references of output {output} from output {from}")]
+    OutputCycle { output: String, from: String },
     #[error("output {output} is not allowed to refer to {}", .paths.join(", "))]
     Disallowed { output: String, paths: Vec<String> },
     #[error("output {output} is too large at {size} bytes; the limit is {limit} bytes")]

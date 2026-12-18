@@ -110,7 +110,9 @@ fn document(checks: Value) -> Value {
 
 fn build(builds: &Path, inputs: &StoreInputs, checks: Value) -> Result<StoreOutput, BuildError> {
     let json = serde_json::to_vec(&document(checks)).unwrap();
-    BuildGraph::from_json(&json, DRV, builds, inputs)?.execute_trusted(&mut BuildCache::default())
+    let mut outputs = BuildGraph::from_json(&json, DRV, builds, inputs)?
+        .execute_trusted(&mut BuildCache::default())?;
+    Ok(outputs.remove("out").unwrap())
 }
 
 #[test]

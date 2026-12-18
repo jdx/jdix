@@ -1,5 +1,5 @@
 use super::*;
-use mise_pkg_nix_build::{CachedProgram, CachedProgramReceipt};
+use mise_pkg_nix_build::{CachedProgram, CachedProgramReceipt, SubstitutionReceipt};
 
 const RUNTIME_DATA: &str = "/nix/store/55555555555555555555555555555555-runtime-data";
 
@@ -46,6 +46,10 @@ fn cached_program_replays_signed_metadata_and_verifies_each_object() {
     assert!(matches!(
         receipt.replay(OUT, exe, &dirs.store, &keys),
         Err(BuildError::Cache(mise_pkg_store::Error::Store { .. }))
+    ));
+    assert!(matches!(
+        SubstitutionReceipt::try_from(receipt),
+        Err(BuildError::Invalid(_))
     ));
 }
 
@@ -190,6 +194,19 @@ exit 37
             .status_trusted(&["literal $(exit 99)", name])
             .unwrap();
         assert_eq!(status.code(), Some(37));
+
+        let mut child = program
+            .spawn_trusted(&["literal $(exit 99)", name])
+            .unwrap();
+        // Even a fast child retains its process group until reaped.
+        let stat = fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        let status = child.wait().unwrap();
+        let (_, fields) = stat.rsplit_once(')').unwrap();
+        assert_eq!(
+            fields.split_whitespace().nth(2).unwrap(),
+            child.id().to_string()
+        );
+        assert_eq!(status.code(), Some(37));
     }
     assert_eq!(
         fs::read(dirs.store.join(base(STDENV)).join("file")).unwrap(),
@@ -209,4 +226,52 @@ exit 37
         .unwrap();
     let args: &[&str] = &[];
     assert_eq!(direct.status_trusted(args).unwrap().code(), Some(41));
+}
+
+#[test]
+fn one_receipt_supports_both_sandboxed_and_relocated_runs() {
+    let dirs = Dirs::new();
+    let mut cache = FakeCache::new();
+    cache.add(
+        OUT,
+        Node::Dir(vec![("hello", Node::File(b"exit 37\n".to_vec(), true))]),
+        &[RUNTIME_DATA],
+    );
+    cache.add(RUNTIME_DATA, Node::File(b"actual".to_vec(), false), &[]);
+    let client = cache.client();
+    let exe = Some(Path::new("hello"));
+    let (_, program) =
+        CachedProgram::stage_recorded(OUT, exe, &dirs.store, &[&client], |_, key| cache.fetch(key))
+            .unwrap()
+            .unwrap();
+    let receipt = SubstitutionReceipt::try_from(program).unwrap();
+    let report = receipt
+        .replay(
+            &closure(),
+            "out",
+            &client,
+            &dirs.store,
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(report.objects.len(), 2);
+    assert_eq!(
+        fs::read(report.objects[0].path.join("hello")).unwrap(),
+        b"exit 37\n"
+    );
+
+    let receipt = CachedProgramReceipt::from(receipt);
+    receipt.replay(OUT, exe, &dirs.store, &[&client]).unwrap();
+    assert!(
+        receipt
+            .replay(OUT, Some(Path::new("missing")), &dirs.store, &[&client])
+            .is_err()
+    );
+    assert!(receipt.replay(TOOL, exe, &dirs.store, &[&client]).is_err());
+    assert!(
+        receipt
+            .replay(OUT, exe, &dirs.store, &[&Client::default()])
+            .is_err()
+    );
 }

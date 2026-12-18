@@ -7,90 +7,92 @@ impl<'a> Eval<'a> {
         system: &str,
         installable: Installable<'_>,
     ) -> Result<(String, Head<'a>)> {
-        let (name, group, legacy) = match installable {
-            Installable::Package(package) => return self.package(flake, system, package),
-            Installable::DevShell(name) => (name, "devShells", "devShell"),
-            Installable::App(name) => (name, "apps", "defaultApp"),
-        };
         // Search the actual outputs, excluding the call-flake metadata
         // overlay (including its synthetic `inputs` and `outputs`).
         let outputs = self.select(flake, "outputs", 0)?;
-        let candidates = candidates(system, name, group, legacy)?;
+        let candidates = candidates(system, installable)?;
         'candidate: for path in &candidates {
             let mut value = outputs.clone();
-            for component in path.split('.') {
+            let fields = components(path)?;
+            for &name in &fields {
                 // A scalar intermediate cannot contain the requested
                 // field. Errors forcing an existing field propagate.
-                let Some(next) = self.try_select(&value, component, 0)? else {
+                let Some(next) = self.try_select(&value, name, 0)? else {
                     continue 'candidate;
                 };
                 value = next;
             }
-            return Ok((path.clone(), value));
+            // The first component also determines whether nix run
+            // expects an app. Normalize redundant quotes on simple names.
+            let attribute = fields
+                .iter()
+                .map(|name| {
+                    if name.contains('.') {
+                        format!("\"{name}\"")
+                    } else {
+                        (*name).to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(".");
+            return Ok((attribute, value));
         }
         Err(Error::Missing(candidates.join(" or ")))
     }
-
-    // `nix build .#NAME` tries packages, then legacyPackages, for the
-    // current system. Only a missing attribute moves on to the next one.
-    fn package(
-        &mut self,
-        flake: Head<'a>,
-        system: &str,
-        package: &str,
-    ) -> Result<(String, Head<'a>)> {
-        for prefix in ["packages", "legacyPackages"] {
-            let mut value = flake.clone();
-            let mut found = true;
-            for name in [prefix, system, package] {
-                match self.try_select(&value, name, 0)? {
-                    Some(next) => value = next,
-                    None if matches!(value, Head::Set(_)) => {
-                        found = false;
-                        break;
-                    }
-                    None => return Err(Error::Type("attribute set")),
-                }
-            }
-            if found {
-                return Ok((format!("{prefix}.{system}.{package}"), value));
-            }
-        }
-        Err(Error::Missing(format!(
-            "packages.{system}.{package} or legacyPackages.{system}.{package}"
-        )))
-    }
 }
 
-fn candidates(system: &str, name: Option<&str>, group: &str, legacy: &str) -> Result<Vec<String>> {
+fn candidates(system: &str, installable: Installable<'_>) -> Result<Vec<String>> {
     if system.is_empty() || system.len() > 4096 || system.contains(['.', '"', '^', '\0']) {
         return Err(Error::Unsupported("flake system name"));
     }
-    let Some(name) = name.filter(|s| !s.is_empty()) else {
-        return Ok(vec![
-            format!("{group}.{system}.default"),
-            format!("{legacy}.{system}"),
-            format!("packages.{system}.default"),
-            format!("defaultPackage.{system}"),
-        ]);
+    let (name, extra) = match installable {
+        Installable::Package(name) => (Some(name), None),
+        Installable::DevShell(name) => (name, Some(("devShells", "devShell"))),
+        Installable::App(name) => (name, Some(("apps", "defaultApp"))),
     };
-    if name.len() > 4096
-        || name.contains(['"', '^', '\0'])
-        || name
-            .strip_prefix('.')
-            .unwrap_or(name)
-            .split('.')
-            .any(str::is_empty)
-    {
-        return Err(Error::Unsupported("flake attribute path"));
+    let mut paths = Vec::with_capacity(4);
+    if let Some(name) = name.filter(|s| !s.is_empty()) {
+        if name.len() > 4096 || name.contains(['^', '\0']) {
+            return Err(Error::Unsupported("flake attribute path"));
+        }
+        if let Some(raw) = name.strip_prefix('.') {
+            return Ok(vec![raw.to_owned()]);
+        }
+        if let Some((group, _)) = extra {
+            paths.push(format!("{group}.{system}.{name}"));
+        }
+        paths.push(format!("packages.{system}.{name}"));
+        paths.push(format!("legacyPackages.{system}.{name}"));
+        paths.push(name.to_owned());
+    } else {
+        if let Some((group, legacy)) = extra {
+            paths.push(format!("{group}.{system}.default"));
+            paths.push(format!("{legacy}.{system}"));
+        }
+        paths.push(format!("packages.{system}.default"));
+        paths.push(format!("defaultPackage.{system}"));
     }
-    if let Some(raw) = name.strip_prefix('.') {
-        return Ok(vec![raw.to_owned()]);
+    Ok(paths)
+}
+
+// Fragments are data, never Nix expressions. Allow a quoted component
+// to include dots without changing the meaning of an unquoted path.
+fn components(mut path: &str) -> Result<Vec<&str>> {
+    let invalid = || Error::Unsupported("flake attribute path");
+    let mut fields = Vec::new();
+    loop {
+        let (field, rest) = if let Some(quoted) = path.strip_prefix('"') {
+            quoted.split_once('"').ok_or_else(invalid)?
+        } else {
+            path.split_at(path.find('.').unwrap_or(path.len()))
+        };
+        if field.is_empty() || field.contains('"') {
+            return Err(invalid());
+        }
+        fields.push(field);
+        if rest.is_empty() {
+            return Ok(fields);
+        }
+        path = rest.strip_prefix('.').ok_or_else(invalid)?;
     }
-    Ok(vec![
-        format!("{group}.{system}.{name}"),
-        format!("packages.{system}.{name}"),
-        format!("legacyPackages.{system}.{name}"),
-        name.to_owned(),
-    ])
 }

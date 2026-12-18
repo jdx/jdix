@@ -1,5 +1,8 @@
+#[path = "source/copied_directory.rs"]
+mod copied_directory;
+
 use base64::prelude::*;
-use mise_pkg_store::source::{Entry, LargeSource, VerifiedSource};
+use mise_pkg_store::source::{Entry, LargeSource, TarballLimits, VerifiedSource};
 use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 
@@ -58,6 +61,24 @@ fn full_nar_identity_includes_unselected_files_and_modes() {
         assert!(nar.as_ptr_range().contains(&data.as_ptr()));
         let entries: Vec<_> = source.entries().collect();
         assert_eq!(entries.len(), 6);
+        let limits = TarballLimits {
+            entries: 6,
+            nar_bytes: nar.len(),
+        };
+        let pinned = limits.verify_nar(nar.clone(), hash).unwrap();
+        assert_eq!(pinned.entries(), entries.len());
+        assert_eq!(
+            pinned.index().unwrap().entries().collect::<Vec<_>>(),
+            entries
+        );
+        assert!(
+            TarballLimits {
+                entries: 5,
+                ..limits
+            }
+            .verify_nar(nar.clone(), hash)
+            .is_err()
+        );
         assert_eq!(entries[0], (b"".as_slice(), &Entry::Directory));
         assert_eq!(
             entries[5],
@@ -148,11 +169,27 @@ fn retained_non_utf8_names_and_absolute_links() {
 }
 
 fn invalid(nar: &[u8]) {
-    assert!(VerifiedSource::verify(nar, &pin(nar)).is_err());
+    let hash = pin(nar);
+    assert!(VerifiedSource::verify(nar, &hash).is_err());
+    assert!(
+        TarballLimits::default()
+            .verify_nar(nar.to_vec(), &hash)
+            .is_err()
+    );
 }
 
 #[test]
 fn valid_digest_does_not_override_the_format_or_limits() {
+    for token in [b"directory\0".as_slice(), &[b'x'; 17], b""] {
+        invalid(&pack(&[b"nix-archive-1", b"(", b"type", token, b")"]));
+    }
+    invalid(&pack(&[
+        b"nix-archive-1",
+        b"(\0",
+        b"type",
+        b"directory",
+        b")",
+    ]));
     let empty = pack(&[b"nix-archive-1", b"(", b"type", b"directory", b")"]);
     assert!(
         VerifiedSource::verify(
@@ -242,6 +279,9 @@ fn repeated_prefixes_are_charged_for_every_entry() {
     assert!(nar.len() < 512 * 1024);
     let err = VerifiedSource::verify(&nar, &pin(&nar)).err().unwrap();
     assert_eq!(err.to_string(), "source NAR paths exceed limits");
+    let hash = pin(&nar);
+    let scan_error = TarballLimits::default().verify_nar(nar, &hash).unwrap_err();
+    assert_eq!(scan_error.to_string(), err.to_string());
 }
 
 #[test]

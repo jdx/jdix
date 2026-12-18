@@ -251,6 +251,9 @@ fn rejects_unsupported_derivations_during_planning() {
         ("/env/out", json!("/tmp/elsewhere")),
         ("/env/passAsFile", json!("attr")),
         ("/env/allowedReferences", json!("")),
+        ("/env/allowedRequisites", json!("")),
+        ("/env/disallowedReferences", json!("out")),
+        ("/env/disallowedRequisites", json!("out")),
         ("/env/__noChroot", json!("1")),
         ("/env/__structuredAttrs", json!("1")),
         ("/env/requiredSystemFeatures", json!("recursive-nix")),
@@ -279,6 +282,15 @@ fn rejects_unsupported_derivations_during_planning() {
     f.json = json;
     f.json["derivations"][DRV]["inputs"]["drvs"][TOOL_DRV]["dynamicOutputs"] = json!({"out":{}});
     assert!(f.plan().is_err());
+}
+
+#[test]
+fn accepts_empty_reference_denylists() {
+    let mut f = Fixture::new(":");
+    let env = &mut f.json["derivations"][DRV]["env"];
+    env["disallowedReferences"] = json!("");
+    env["disallowedRequisites"] = json!("");
+    f.plan().unwrap();
 }
 
 #[test]

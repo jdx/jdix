@@ -44,7 +44,8 @@ impl<'a> Eval<'a> {
             Head::Null => Ok(Value::Null),
             Head::Bool(b) => Ok(Value::Bool(b)),
             Head::Int(n) => Ok(n.into()),
-            Head::String(ref s) | Head::ContextString(ref s, _) => {
+            Head::String(crate::eval::Plain { text: ref s, .. })
+            | Head::ContextString(ref s, _) => {
                 self.charge(s.len().saturating_mul(16))?;
                 if let Head::ContextString(_, deps) = &value {
                     self.merge_context(context, deps)?;
@@ -82,8 +83,26 @@ impl<'a> Eval<'a> {
                 }
                 Ok(Value::Object(map))
             }
+            Head::Float(n) if fixed_decimal(n) => Ok(Value::from(n)),
             Head::Float(_) => Err(Error::Unsupported("JSON float formatting")),
             _ => Err(Error::Type("JSON-compatible value")),
         }
     }
+}
+
+// Nix and serde_json can spell the same binary64 differently, even without
+// an exponent. Restrict output to the common fixed-point range with up to
+// 15 digits, at most two fractional. The scaled integer is then below 2^53.
+// Check the exact round trip and serialize the original, including -0.0.
+fn fixed_decimal(value: f64) -> bool {
+    let scale = if value.abs() < 1e13 {
+        100.0
+    } else if value.abs() < 1e14 {
+        10.0
+    } else if value.abs() < 1e15 {
+        1.0
+    } else {
+        return false;
+    };
+    (value * scale).round() / scale == value
 }

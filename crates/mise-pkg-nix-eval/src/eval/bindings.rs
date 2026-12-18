@@ -1,11 +1,46 @@
-use super::{Env, Eval, FieldName, Fields, Head, Id, Thunk};
-use crate::parse::{Binding, Bindings, Expr, Param};
+use super::{Env, Eval, FieldName, Fields, Frame, Head, Id, Thunk};
+use crate::parse::{Binding, Bindings, Definition, Expr, Let, Param};
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 impl<'a> Eval<'a> {
+    pub(super) fn bind_let(&mut self, fields: &'a Let, env: &Env<'a>) -> Result<Env<'a>> {
+        self.charge(128 * fields.named.len())?;
+        for (name, _) in &fields.named {
+            self.charge(name.len())?;
+        }
+        let scope = env.extend(Frame::Let(fields, self.heap.len()));
+        self.bind_static(fields.iter(), &fields.sources, env, &scope)?;
+        Ok(scope)
+    }
+
+    // Keep the names in lookup order. Both the let frame and the set
+    // bindings have already reserved these exact indices for their thunks.
+    fn bind_static(
+        &mut self,
+        named: impl ExactSizeIterator<Item = (&'a String, &'a Definition)>,
+        sources: &'a [Expr],
+        env: &Env<'a>,
+        scope: &Env<'a>,
+    ) -> Result<()> {
+        self.charge(128 * sources.len())?;
+        let source_base = self.heap.len() + named.len();
+        for (name, (binding, pos)) in named {
+            self.note_position(pos)?;
+            self.push(match binding {
+                Binding::Value(expr) => Thunk::Pending(expr, scope.clone()),
+                Binding::Outer(var) => Thunk::Pending(var, env.clone()),
+                Binding::From(index) => Thunk::Inherited(source_base + index, name),
+            });
+        }
+        for source in sources {
+            self.push(Thunk::Pending(source, scope.clone()));
+        }
+        Ok(())
+    }
+
     pub(super) fn bind(
         &mut self,
         fields: &'a Bindings,
@@ -22,23 +57,11 @@ impl<'a> Eval<'a> {
         // Only static names introduce lexical bindings, even in a recursive set.
         let ids = Rc::new(ids);
         let scope = if recursive {
-            env.extend(ids.clone())
+            env.extend(Frame::Shared(ids.clone()))
         } else {
             env.clone()
         };
-        self.charge(128 * fields.sources.len())?;
-        let source_base = self.heap.len() + ids.len();
-        for (name, (binding, pos)) in &fields.named {
-            self.note_position(pos)?;
-            self.push(match binding {
-                Binding::Value(expr) => Thunk::Pending(expr, scope.clone()),
-                Binding::Outer(var) => Thunk::Pending(var, env.clone()),
-                Binding::From(index) => Thunk::Inherited(source_base + index, name),
-            });
-        }
-        for source in &fields.sources {
-            self.push(Thunk::Pending(source, scope.clone()));
-        }
+        self.bind_static(fields.named.iter(), &fields.sources, env, &scope)?;
         if fields.dynamic.is_empty() {
             return Ok(ids);
         }
@@ -198,7 +221,7 @@ impl<'a> Eval<'a> {
         let bindings = match param {
             Param::Name(name) => {
                 self.charge(name.len())?;
-                [(self.names.parsed(name), arg)].into()
+                return Ok(env.extend(Frame::Argument(name, arg)));
             }
             Param::Fields { names, open, alias } => {
                 let fields = match self.force(arg, depth)? {
@@ -257,7 +280,7 @@ impl<'a> Eval<'a> {
         };
         // Install all parameters before capturing the scope for defaults.
         // A missing field can refer to any sibling, including a later default.
-        let scope = env.extend(Rc::new(bindings));
+        let scope = env.extend(Frame::Shared(Rc::new(bindings)));
         self.heap.extend(
             defaults
                 .into_iter()

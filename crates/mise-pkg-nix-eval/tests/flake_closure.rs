@@ -6,15 +6,21 @@
 mod builtins;
 
 use mise_pkg_nix_eval::Error;
-use mise_pkg_nix_eval::verified::{FlakeClosure, flake_closure};
+use mise_pkg_nix_eval::verified::{FlakeClosure, Installable, flake_closure, installable_closure};
 use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[path = "flake_closure/copies.rs"]
+mod copies;
+#[path = "flake_closure/fetch_tree.rs"]
+mod fetch_tree;
 #[path = "flake_closure/metadata.rs"]
 mod metadata;
 #[path = "flake_closure/tails.rs"]
 mod tails;
+#[path = "flake_closure/unrealized.rs"]
+mod unrealized;
 
 const SYSTEM: &str = "x86_64-linux";
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -546,6 +552,71 @@ fn unsupported_features_name_the_builtin_and_position() {
 }
 
 #[test]
+fn the_closure_records_the_selected_output_name() {
+    let flake = r#"{
+      outputs = { self }:
+        let
+          drv = derivation {
+            name = "multi";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+            outputs = [ "out" "dev" ];
+          };
+        in {
+          packages.x86_64-linux = {
+            default = drv;
+            dev = drv.dev;
+            bare = builtins.removeAttrs drv [ "outputName" ];
+            odd = drv // { outputName = 1; };
+            thrown = drv // { outputName = throw "unused"; };
+            asserted = drv // { outputName = assert false; "out"; };
+            aborted = drv // { outputName = abort "fatal"; };
+          };
+          # nix develop never reads outputName, so even abort is unused.
+          devShells.x86_64-linux.default = drv // { outputName = abort "unused"; };
+        };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let default = closure(flake, &lock, &[], "default").unwrap();
+    assert_eq!(default.output_name.as_deref(), Some("out"));
+    assert_eq!(default.outputs().keys().collect::<Vec<_>>(), ["dev", "out"]);
+    let dev = closure(flake, &lock, &[], "dev").unwrap();
+    assert_eq!(
+        (dev.drv_path.as_str(), dev.output_name.as_deref()),
+        (default.drv_path.as_str(), Some("dev"))
+    );
+    let bare = closure(flake, &lock, &[], "bare").unwrap();
+    assert_eq!(bare.output_name.as_deref(), Some("out"));
+    // Like Nix, a non-string outputName fails only once the default output
+    // is needed, so the closure still evaluates.
+    // So does one that fails as builtins.tryEval would catch.
+    for name in ["odd", "thrown", "asserted"] {
+        let odd = closure(flake, &lock, &[], name).unwrap();
+        assert_eq!(
+            (odd.drv_path.as_str(), odd.output_name),
+            (default.drv_path.as_str(), None),
+            "{name}"
+        );
+    }
+    let error = closure(flake, &lock, &[], "aborted").unwrap_err();
+    assert!(error.to_string().contains("fatal"), "{error}");
+    let root = archive(&[("flake.nix", flake), ("flake.lock", &lock)]);
+    let root = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let shell = installable_closure(
+        &lock,
+        &root,
+        &BTreeMap::new(),
+        SYSTEM,
+        Installable::DevShell(None),
+    )
+    .unwrap();
+    assert_eq!(
+        (shell.drv_path, shell.output_name),
+        (default.drv_path, None)
+    );
+}
+
+#[test]
 fn extra_sha256_sri_padding_is_preserved_in_the_recipe_only() {
     // Nix 2.36.0 derivation show on this synthetic fixed output.
     let flake = r#"{ outputs = { self }: {
@@ -604,4 +675,83 @@ fn filter_source_captures_the_named_nar_with_executable_metadata() {
     let nar = nar_from_files([("keep", b"one".as_slice(), true)]).unwrap();
     assert_eq!(result.sources, [path.to_owned()].into());
     assert_eq!(result.generated_sources, [(path.to_owned(), nar)].into());
+}
+
+#[test]
+fn release_tarballs_require_the_pinned_nar_before_evaluation() {
+    let pkgs = nixpkgs();
+    let channel = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
+    let flake = ROOT.replace("github:example/pkgs", channel);
+    let node = json!({
+        "original":{"type":"tarball","url":channel},
+        "locked":{"type":"tarball","url":"https://releases.nixos.org/nixos/unstable/nixos-26.11pre1234.0123456789ab/nixexprs.tar.xz",
+            "rev":REV,"lastModified":123,"narHash":pkgs.hash}
+    });
+    let lock = lock(json!({"nixpkgs":node}), json!({"nixpkgs":"nixpkgs"}));
+    let inputs = [("nixpkgs", &pkgs)];
+    let actual = closure(&flake, &lock, &inputs, "default").unwrap();
+    let expected = closure(ROOT, &root_lock(&pkgs), &inputs, "default").unwrap();
+    assert_eq!(actual.drv_path, expected.drv_path);
+    let changed = archive(&[("flake.nix", PKGS_FLAKE)]);
+    let wrong = closure(&flake, &lock, &[("nixpkgs", &changed)], "default").unwrap_err();
+    assert!(matches!(wrong, Error::Inputs(_)), "{wrong:?}");
+}
+
+#[test]
+fn nested_parent_follows_is_lazy_as_in_nix_2_36() {
+    let root = r#"{
+      inputs.parent.url = "github:example/parent";
+      outputs = { self, parent }: {
+        packages.x86_64-linux.default = derivation {
+          name = parent.childName;
+          builder = "/never";
+          system = "x86_64-linux";
+        };
+      };
+    }"#;
+    let parent = r#"{
+      inputs.child.url = "github:example/child";
+      inputs.child.inputs.back.follows = "";
+      outputs = { self, child }: {
+        label = "via-parent";
+        childName = child.result;
+      };
+    }"#;
+    let child = archive(&[(
+        "flake.nix",
+        r#"{
+      inputs.back.url = "github:example/parent";
+      outputs = { self, back }: { result = back.label; };
+    }"#,
+    )]);
+    let run = |source: &str| {
+        let mid = archive(&[("flake.nix", source)]);
+        let pin = |repo: &str, hash: &str, inputs: Value| {
+            json!({
+              "original":{"type":"github","owner":"example","repo":repo},
+              "locked":{"type":"github","owner":"example","repo":repo,"rev":REV,
+                        "lastModified":1700000000,"narHash":hash},
+              "inputs": inputs
+            })
+        };
+        let lock = lock(
+            json!({
+                "mid":pin("parent",&mid.hash,json!({"child":"child"})),
+                "child":pin("child",&child.hash,json!({"back":["parent"]})),
+            }),
+            json!({"parent":"mid"}),
+        );
+        closure(root, &lock, &[("mid", &mid), ("child", &child)], "default")
+    };
+    let result = run(parent).unwrap();
+    assert_eq!(
+        result.drv_path,
+        "/nix/store/rbqzwz9jkvpqrdbwi7irz13dbbzkjk7y-via-parent.drv"
+    );
+    assert_eq!(
+        result.outputs()["out"],
+        "/nix/store/396x8g628sbqay7q7pxd5f752cnyw0fc-via-parent"
+    );
+    let error = run(&parent.replace("\"via-parent\"", "child.result")).unwrap_err();
+    assert_eq!(error.root(), &Error::Recursion);
 }

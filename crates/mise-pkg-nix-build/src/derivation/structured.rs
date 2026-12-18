@@ -44,18 +44,39 @@ fn empty(value: &Value) -> bool {
     }
 }
 
-/// Check a structured derivation before anything runs. `out` is the store
-/// path of its single output.
+/// Check a structured derivation before anything runs. `outputs` maps each
+/// output name to its store base name.
 pub(super) fn validate(
     attrs: &Map<String, Value>,
     env: &BTreeMap<String, String>,
     fields: [(&str, &str); 3],
-    out: &str,
+    outputs: &BTreeMap<&str, &str>,
 ) -> Result<(), BuildError> {
     // Nix keeps only the output paths in the environment of such a
     // derivation and passes none of it to the builder.
-    if env.len() != 1 || env.get("out").and_then(|p| p.strip_prefix(STORE)) != Some(out) {
-        return Err(Invalid("out does not match output path".into()));
+    if env.len() != outputs.len()
+        || !outputs
+            .iter()
+            .all(|(name, path)| env.get(*name).and_then(|p| p.strip_prefix(STORE)) == Some(path))
+    {
+        return Err(Invalid(
+            "environment does not match the output paths".into(),
+        ));
+    }
+    // Without an `outputs` attribute, Nix declares only `out`.
+    let declared = match attrs.get("outputs") {
+        None => vec!["out"],
+        Some(Value::Array(names)) => names
+            .iter()
+            .map(|name| name.as_str().ok_or_else(|| Invalid("outputs".into())))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(Invalid("outputs".into())),
+    };
+    let unique: BTreeSet<&str> = declared.iter().copied().collect();
+    if unique.len() != declared.len() || !unique.iter().eq(outputs.keys()) {
+        return Err(Invalid(
+            "outputs does not match the declared outputs".into(),
+        ));
     }
     for (key, value) in attrs {
         match key.as_str() {
@@ -65,11 +86,9 @@ pub(super) fn validate(
                     return Err(Invalid(format!("structured attribute {key}")));
                 }
             }
-            "outputs" if value != &Value::from(["out"]) => {
-                return Err(Unsupported("expected one output named out".into()));
-            }
+            "outputs" => (),
             "outputChecks" => {
-                OutputChecks::parse(attrs, out)?;
+                OutputChecks::parse(attrs, outputs)?;
             }
             key if (UNSUPPORTED.contains(&key) || key.starts_with("__")) && !empty(value) => {
                 return Err(Unsupported(key.to_owned()));
@@ -106,10 +125,15 @@ pub(super) fn strings(attrs: &Map<String, Value>) -> Vec<&str> {
 
 /// The two files for the build directory: the attributes with `outputs`
 /// mapped to the full output paths, as JSON and as Bash declarations.
-pub(super) fn files(attrs: &Map<String, Value>, out: &str) -> (String, String) {
+pub(super) fn files(
+    attrs: &Map<String, Value>,
+    outputs: &BTreeMap<String, String>,
+) -> (String, String) {
     let mut attrs = attrs.clone();
-    let mut outputs = Map::new();
-    outputs.insert("out".into(), Value::String(format!("{STORE}{out}")));
+    let outputs = outputs
+        .iter()
+        .map(|(name, path)| (name.clone(), Value::String(format!("{STORE}{path}"))))
+        .collect();
     attrs.insert("outputs".into(), Value::Object(outputs));
     let mut json = String::new();
     write_json(&mut json, &Value::Object(attrs.clone()));
@@ -309,11 +333,12 @@ fn shell(attrs: &Map<String, Value>) -> String {
     out
 }
 
-/// `outputChecks.out` of a structured derivation. Nix 2.36 ignores checks
-/// for outputs a derivation does not have, unknown keys and
+/// Checks for a derivation output. For `outputChecks.<output>`, Nix 2.36 ignores
+/// checks for outputs a derivation does not have, unknown keys and
 /// `ignoreSelfRefs`, and treats the output itself as one of its requisites.
-/// The top-level `allowedReferences` and similar attributes have no effect
-/// with structured attributes.
+/// An output name in a list stands for that output's path, any output of the
+/// derivation. The top-level `allowedReferences` and similar attributes have
+/// no effect with structured attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OutputChecks {
     allowed_references: Option<BTreeSet<String>>,
@@ -324,40 +349,55 @@ pub(crate) struct OutputChecks {
 }
 
 impl OutputChecks {
-    /// The checks for the output with store name `out`, if any.
-    pub(super) fn parse(attrs: &Map<String, Value>, out: &str) -> Result<Option<Self>, BuildError> {
-        let invalid = |what: &str| Invalid(format!("outputChecks.out.{what}"));
+    /// The checks by output name. `outputs` maps every output of the
+    /// derivation to its store base name.
+    pub(super) fn parse(
+        attrs: &Map<String, Value>,
+        outputs: &BTreeMap<&str, &str>,
+    ) -> Result<BTreeMap<String, Self>, BuildError> {
         let checks = match attrs.get("outputChecks") {
-            None => return Ok(None),
-            Some(Value::Object(checks)) => {
-                // Nix checks the types in every entry, even for outputs the
-                // derivation does not have, whose checks are then ignored.
-                for (name, entry) in checks {
-                    let bad = |what: &str| Invalid(format!("outputChecks.{name}{what}"));
-                    let entry = entry.as_object().ok_or_else(|| bad(""))?;
-                    for (key, value) in entry {
-                        let ok = match key.as_str() {
-                            "allowedReferences"
-                            | "allowedRequisites"
-                            | "disallowedReferences"
-                            | "disallowedRequisites" => value
-                                .as_array()
-                                .is_some_and(|items| items.iter().all(Value::is_string)),
-                            "maxSize" | "maxClosureSize" => value.is_number(),
-                            _ => true,
-                        };
-                        if !ok {
-                            return Err(bad(&format!(".{key}")));
-                        }
-                    }
-                }
-                match checks.get("out") {
-                    Some(Value::Object(checks)) => checks,
-                    _ => return Ok(None),
-                }
-            }
+            None => return Ok(BTreeMap::new()),
+            Some(Value::Object(checks)) => checks,
             Some(_) => return Err(Invalid("outputChecks".into())),
         };
+        // Nix checks the types in every entry, even for outputs the
+        // derivation does not have, whose checks are then ignored.
+        for (name, entry) in checks {
+            let bad = |what: &str| Invalid(format!("outputChecks.{name}{what}"));
+            let entry = entry.as_object().ok_or_else(|| bad(""))?;
+            for (key, value) in entry {
+                let ok = match key.as_str() {
+                    "allowedReferences"
+                    | "allowedRequisites"
+                    | "disallowedReferences"
+                    | "disallowedRequisites" => value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_string)),
+                    "maxSize" | "maxClosureSize" => value.is_number(),
+                    _ => true,
+                };
+                if !ok {
+                    return Err(bad(&format!(".{key}")));
+                }
+            }
+        }
+        let mut parsed = BTreeMap::new();
+        for (name, entry) in checks {
+            if let Some(entry) = entry.as_object()
+                && outputs.contains_key(name.as_str())
+            {
+                parsed.insert(name.clone(), Self::parse_one(name, entry, outputs)?);
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn parse_one(
+        output: &str,
+        checks: &Map<String, Value>,
+        outputs: &BTreeMap<&str, &str>,
+    ) -> Result<Self, BuildError> {
+        let invalid = |what: &str| Invalid(format!("outputChecks.{output}.{what}"));
         let paths = |key: &str| -> Result<Option<BTreeSet<String>>, BuildError> {
             let Some(value) = checks.get(key) else {
                 return Ok(None);
@@ -366,26 +406,20 @@ impl OutputChecks {
             let mut paths = BTreeSet::new();
             for item in items {
                 let item = item.as_str().ok_or_else(|| invalid(key))?;
-                // A store path, or else the name of an output.
-                let path = match item.strip_prefix(STORE) {
-                    Some(name) if check_name(name).is_ok() => item.to_owned(),
-                    _ if item == "out" => format!("{STORE}{out}"),
-                    _ => {
-                        return Err(Invalid(format!(
-                            "outputChecks.out.{key} names output {item:?}, \
-                             which this derivation does not have"
-                        )));
-                    }
-                };
+                let path = checked_reference(item, outputs).ok_or_else(|| {
+                    Invalid(format!(
+                        "outputChecks.{output}.{key} names output {item:?}, \
+                         which this derivation does not have"
+                    ))
+                })?;
                 paths.insert(path);
             }
             Ok(Some(paths))
         };
         if checks.contains_key("maxClosureSize") {
-            return Err(Unsupported(
-                "outputChecks.out.maxClosureSize: the closure sizes of cached inputs are unknown"
-                    .into(),
-            ));
+            return Err(Unsupported(format!(
+                "outputChecks.{output}.maxClosureSize: the closure sizes of cached inputs are unknown"
+            )));
         }
         let max_size = match checks.get("maxSize") {
             None => None,
@@ -406,32 +440,84 @@ impl OutputChecks {
                     .ok_or_else(|| invalid("maxSize"))?,
             ),
         };
-        Ok(Some(Self {
+        Ok(Self {
             allowed_references: paths("allowedReferences")?,
             allowed_requisites: paths("allowedRequisites")?,
             disallowed_references: paths("disallowedReferences")?.unwrap_or_default(),
             disallowed_requisites: paths("disallowedRequisites")?.unwrap_or_default(),
             max_size,
-        }))
+        })
+    }
+
+    pub(super) fn parse_legacy(
+        env: &BTreeMap<String, String>,
+        outputs: &BTreeMap<&str, &str>,
+    ) -> Result<BTreeMap<String, Self>, BuildError> {
+        let paths = |key| -> Result<BTreeSet<_>, BuildError> {
+            env.get(key)
+                .into_iter()
+                .flat_map(|value| value.split([' ', '\t', '\n', '\r']))
+                .filter(|path| !path.is_empty())
+                .map(|path| {
+                    checked_reference(path, outputs)
+                        .ok_or_else(|| Invalid(format!("invalid {key} path or output {path:?}")))
+                })
+                .collect()
+        };
+        let disallowed_references = paths("disallowedReferences")?;
+        let mut disallowed_requisites = paths("disallowedRequisites")?;
+        if disallowed_references.is_empty() && disallowed_requisites.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let Some(out) = outputs.get("out").filter(|_| outputs.len() == 1) else {
+            return Err(Unsupported(
+                "legacy output denylists require one output named out".into(),
+            ));
+        };
+        // Nix excludes the output itself from legacy recursive checks.
+        disallowed_requisites.remove(&format!("{STORE}{out}"));
+        Ok(BTreeMap::from([(
+            "out".into(),
+            Self {
+                disallowed_references,
+                disallowed_requisites,
+                ..Self::default()
+            },
+        )]))
     }
 
     /// Check a built output: its NAR size, its references and its runtime
     /// closure, which includes the output itself.
     pub(crate) fn check(&self, output: &StoreOutput, nar_size: u64) -> Result<(), BuildError> {
-        let store_path = &output.object.store_path;
-        if let Some(limit) = self.max_size.filter(|limit| nar_size > *limit) {
-            return Err(BuildError::TooLarge {
-                output: store_path.clone(),
-                size: nar_size,
-                limit,
-            });
-        }
-        let references = &output.object.references;
         let requisites: BTreeSet<_> = output
             .runtime_closure
             .iter()
             .map(|o| o.store_path.clone())
             .collect();
+        self.check_paths(
+            &output.object.store_path,
+            nar_size,
+            &output.object.references,
+            &requisites,
+        )
+    }
+
+    /// Like [Self::check], with the references and requisites as store
+    /// paths. Checking part of the closure never rejects a valid output.
+    pub(crate) fn check_paths(
+        &self,
+        store_path: &str,
+        nar_size: u64,
+        references: &BTreeSet<String>,
+        requisites: &BTreeSet<String>,
+    ) -> Result<(), BuildError> {
+        if let Some(limit) = self.max_size.filter(|limit| nar_size > *limit) {
+            return Err(BuildError::TooLarge {
+                output: store_path.to_owned(),
+                size: nar_size,
+                limit,
+            });
+        }
         let outside = |found: &BTreeSet<String>, allowed: &Option<BTreeSet<String>>| {
             allowed
                 .as_ref()
@@ -442,21 +528,28 @@ impl OutputChecks {
         };
         for bad in [
             outside(references, &self.allowed_references),
-            outside(&requisites, &self.allowed_requisites),
+            outside(requisites, &self.allowed_requisites),
             inside(references, &self.disallowed_references),
-            inside(&requisites, &self.disallowed_requisites),
+            inside(requisites, &self.disallowed_requisites),
         ]
         .into_iter()
         .flatten()
         {
             if !bad.is_empty() {
                 return Err(BuildError::Disallowed {
-                    output: store_path.clone(),
+                    output: store_path.to_owned(),
                     paths: bad.into_iter().collect(),
                 });
             }
         }
         Ok(())
+    }
+}
+
+fn checked_reference(value: &str, outputs: &BTreeMap<&str, &str>) -> Option<String> {
+    match value.strip_prefix(STORE) {
+        Some(name) if check_name(name).is_ok() => Some(value.to_owned()),
+        _ => outputs.get(value).map(|name| format!("{STORE}{name}")),
     }
 }
 

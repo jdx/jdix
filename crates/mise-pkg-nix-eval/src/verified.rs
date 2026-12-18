@@ -9,6 +9,9 @@
 //! across at most 64 MiB of NAR data, 100,000 entries and 8 MiB of indexed
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
+mod fetch_tree;
+pub use fetch_tree::{GitHubTree, SourceOptions};
+
 use crate::archive::{Limits, on_worker};
 use crate::bundle::{Bundle, TreeId};
 use crate::eval::closure::{self, LockedNode, Meta};
@@ -94,20 +97,22 @@ pub fn check_declarations(
     with_graph(root, lock, archives, |_| Ok(()))
 }
 
-/// Which derivation to select from a locked flake.
+/// Which derivation to select from a locked flake. Supply a decoded
+/// attribute path without the leading `#`. A leading dot bypasses the
+/// system prefixes. Quote a whole component to include literal dots.
+/// Output specifiers and paths longer than 4096 bytes are unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Installable<'a> {
-    /// A literal package name under `packages` or `legacyPackages`.
+    /// A `nix build` output. An empty fragment tries `packages.<system>.default`
+    /// then `defaultPackage.<system>`. An explicit name tries `packages` and
+    /// `legacyPackages` for this system, then the root outputs.
     Package(&'a str),
     /// A `nix develop` output. An omitted or empty fragment tries
     /// `devShells.<system>.default`, `devShell.<system>`,
     /// `packages.<system>.default`, then `defaultPackage.<system>`.
     /// An explicit name (including `default`) tries `devShells`, `packages`
     /// and `legacyPackages` for the system, then the root outputs.
-    /// Supply a decoded, unquoted attribute path without the leading `#`.
-    /// A leading dot bypasses the system prefixes. Output specifiers and
-    /// paths longer than 4096 bytes are unsupported.
     DevShell(Option<&'a str>),
     /// A `nix run` output. Search as for [Self::DevShell], replacing
     /// `devShells` and `devShell` with `apps` and `defaultApp`.
@@ -123,7 +128,7 @@ pub struct ResolvedInstallable {
     /// Only present for [Installable::App]. An untrusted logical store path,
     /// with no guarantee that the file exists or is safe to run.
     pub program: Option<String>,
-    /// Untrusted cache suggestions in `nixConfig` across the locked flakes.
+    /// Untrusted settings in `nixConfig` across the locked flakes.
     /// Only recognized setting names are reported, once each in sorted order.
     /// The values are never applied. Callers may warn about the ignored names.
     pub ignored_nix_config: Vec<&'static str>,
@@ -147,6 +152,12 @@ pub struct FlakeClosure {
     pub attribute: String,
     /// The package's `.drv` store path.
     pub drv_path: String,
+    /// The output `nix build` selects: the package's `outputName`, `out`
+    /// when it has none, or for an app the output that holds its program.
+    /// `None` when `outputName` is not a string or throws, so only a caller
+    /// that names the output itself can use the package, as with Nix's
+    /// `^out`. Also `None` for a development shell, which never reads it.
+    pub output_name: Option<String>,
     /// Every derivation in the closure, including the package, by full
     /// `.drv` store path.
     pub derivations: BTreeMap<String, ClosureDerivation>,
@@ -181,9 +192,9 @@ impl FlakeClosure {
     }
 }
 
-/// Evaluate `packages.<system>.<package>` of a locked flake, falling back
-/// to `legacyPackages.<system>.<package>` as `nix build` does, and return
-/// its complete derivation closure.
+/// Evaluate the [Installable::Package] fragment of a locked flake and
+/// return its complete derivation closure. Pass the empty string to
+/// request the implicit default.
 ///
 /// `root` is the root flake's directory as a verified archive, which Nix
 /// would copy to the store. Its `flake.lock` must be exactly `lock`, as
@@ -205,15 +216,24 @@ impl FlakeClosure {
 /// only `outPath` and `narHash`, like a `path:` flake without
 /// modification time. `import`, `builtins.readFile`, `pathExists` and
 /// `readDir` accept an input, its `outPath` or a string below it.
+/// When `lib.fileset` walks up to `/` with `dirOf`, appending the exact
+/// original archive root restores the typed path. A literal `/.` or an
+/// ancestor of another archive cannot grant access to that root.
 /// `builtins.path` can also compute the store identity of a regular file
 /// from its exact logical path in a verified archive. Such plain strings
 /// support no filters, links, directory copies, reads or imports.
 ///
+/// `builtins.fetchTree` can reuse a verified GitHub input by exact `owner`,
+/// `repo` and full `rev` with `type = "github"`. An optional `narHash` must
+/// match. The locked archive must have a timestamp and no revision count.
+/// Missing or conflicting inputs and other fetch options fail without I/O.
+///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
-/// with larger shared budgets of 1,408 files, 2,048 lookup paths, 8.25 MiB
-/// of source, 786,432 tokens and 384 times the usual work budget across
-/// all trees on one scoped worker. One imported
-/// module above 2 MiB may contain a flat set of static bindings, optionally
+/// with larger shared budgets of 2,048 files, 3,072 lookup paths, 12 MiB
+/// of source, 1,048,576 tokens and 512 times the usual work budget
+/// (capped at `usize::MAX`) across all trees on one scoped worker.
+/// Each `fromJSON` document and ordinary imported module may use up to
+/// 3 MiB. One larger module may contain a flat set of static bindings, optionally
 /// behind function parameters. It has a separate allowance of 16 MiB and
 /// 2,097,152 tokens. Up to 32,768 fields, 8,192 tokens per field or header,
 /// 131,072 additional identifiers, 131,072 free variable references and
@@ -291,6 +311,35 @@ pub fn resolve_installable_at_with_git(
     installable: Installable<'_>,
     git: Option<&LocalGitRevision>,
 ) -> Result<ResolvedInstallable> {
+    resolve_installable_at_with_sources(
+        lock,
+        root,
+        root_dir,
+        inputs,
+        system,
+        installable,
+        SourceOptions {
+            git,
+            ..Default::default()
+        },
+    )
+}
+
+/// Like [resolve_installable_at_with_git], with opt-in non-flake GitHub
+/// archives. The caller must authenticate every [GitHubTree] independently.
+/// An exact `fetchTree` request can read its entire archive, including from
+/// transitive code. Extra trees cannot replace lock inputs, overlap an
+/// existing GitHub pin, or be selected by a plain store path. The root,
+/// locked nodes and additional trees together may number at most 512.
+pub fn resolve_installable_at_with_sources(
+    lock: &str,
+    root: &LargeSource<'_>,
+    root_dir: &str,
+    inputs: &BTreeMap<String, &LargeSource<'_>>,
+    system: &str,
+    installable: Installable<'_>,
+    options: SourceOptions<'_>,
+) -> Result<ResolvedInstallable> {
     let (resolved, _) = root
         .resolve(root_dir)
         .map_err(|_| Error::InvalidSourcePath)?;
@@ -319,6 +368,7 @@ pub fn resolve_installable_at_with_git(
                 && graph.nodes.len() == 1 => {}
         _ => return Err(Error::InvalidPackage("root flake.lock must equal the lock")),
     }
+    options.check(&graph)?;
     // The root is the first tree. Inputs follow in label order.
     let mut sources = vec![root];
     let mut trees = BTreeMap::from([(
@@ -342,7 +392,12 @@ pub fn resolve_installable_at_with_git(
     }
     let limits = Limits::verified_closure();
     let (found, ignored_nix_config) = on_worker(&limits, || {
-        let (bundle, expr) = Bundle::from_archives("null", &sources, &limits)?;
+        let (bundle, expr) = Bundle::from_archives_with_extras(
+            "null",
+            &sources,
+            options.fetch_trees.iter().map(|tree| tree.archive),
+            &limits,
+        )?;
         let ignored = locked_inputs::check_archives(lock, &bundle, &trees).map_err(invalid)?;
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
@@ -351,7 +406,7 @@ pub fn resolve_installable_at_with_git(
                 Some(pin) => (pin.dir.as_deref().unwrap_or(""), source_info(pin)),
                 None => {
                     let mut info = vec![("narHash", Meta::Text(root.nar_hash().to_owned()))];
-                    if let Some(git) = git {
+                    if let Some(git) = options.git {
                         info.extend(git.source_fields());
                     }
                     (root_dir, info)
@@ -361,6 +416,7 @@ pub fn resolve_installable_at_with_git(
                 label.clone(),
                 LockedNode {
                     tree,
+                    pin: node.source.as_ref(),
                     flake: node.flake,
                     dir,
                     inputs: &node.inputs,
@@ -371,8 +427,11 @@ pub fn resolve_installable_at_with_git(
         let result = closure::evaluate(
             &bundle,
             &expr,
-            &nodes,
-            &graph.root,
+            closure::Inputs {
+                nodes: &nodes,
+                root: &graph.root,
+                extras: options.fetch_trees,
+            },
             system,
             installable,
             &limits,
@@ -382,6 +441,7 @@ pub fn resolve_installable_at_with_git(
     let closure = FlakeClosure {
         attribute: found.attribute,
         drv_path: found.drv_path,
+        output_name: found.output_name,
         derivations: found
             .derivations
             .into_iter()
@@ -397,13 +457,16 @@ pub fn resolve_installable_at_with_git(
     })
 }
 
-// The metadata Nix's fetchers report for a locked GitHub or GitLab input.
-fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
+// Revision metadata for a locked input.
+pub(crate) fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Meta)> {
     let mut info = vec![
         ("narHash", Meta::Text(pin.nar_hash.clone())),
         ("rev", Meta::Text(pin.rev.clone())),
         ("shortRev", Meta::Text(pin.rev.chars().take(7).collect())),
     ];
+    if pin.forge == locked_inputs::Forge::GithubGit {
+        info.push(("submodules", Meta::Bool(false)));
+    }
     if let Some(time) = pin.last_modified {
         info.extend(modified_fields(time));
     }

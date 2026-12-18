@@ -1,0 +1,166 @@
+// Compare with the result of the regular relocation walk. Only the
+// authenticated source determines which paths we descend into or how
+// many names and bytes we will accept from an existing tree.
+use crate::{invalid, paths::Paths, unsupported};
+use rustix::fs::{Mode, OFlags, open};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Existing {
+    mount: u64,
+}
+
+impl Existing {
+    pub(crate) fn open(prefix: &Path, paths: &Paths) -> io::Result<Self> {
+        super::check_prefix(prefix)?;
+        let target = Self {
+            mount: checked_mount(prefix)?,
+        };
+        target.directory(prefix)?;
+        names(
+            prefix,
+            paths.by_source.values().map(|p| p.file_name().unwrap()),
+        )?;
+        Ok(target)
+    }
+
+    fn metadata(self, path: &Path) -> io::Result<fs::Metadata> {
+        let meta = path.symlink_metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw()
+            || checked_mount(path)? != self.mount
+            || (!meta.is_dir() && meta.nlink() != 1)
+        {
+            return Err(mismatch(path));
+        }
+        Ok(meta)
+    }
+
+    pub(super) fn directory(self, path: &Path) -> io::Result<()> {
+        let meta = self.metadata(path)?;
+        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 {
+            return Err(mismatch(path));
+        }
+        Ok(())
+    }
+
+    pub(super) fn link(self, path: &Path, target: &Path) -> io::Result<()> {
+        if !self.metadata(path)?.is_symlink()
+            || fs::read_link(path)?.as_os_str() != target.as_os_str()
+        {
+            return Err(mismatch(path));
+        }
+        Ok(())
+    }
+
+    pub(super) fn file(self, path: &Path, mode: u32, expected: &[u8]) -> io::Result<()> {
+        let meta = self.metadata(path)?;
+        if !meta.is_file() || meta.mode() & 0o7777 != mode || meta.len() != expected.len() as u64 {
+            return Err(mismatch(path));
+        }
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let mut file = File::from(open(path, flags, Mode::empty())?);
+        let opened = file.metadata()?;
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return Err(mismatch(path));
+        }
+        let mut buffer = [0; 16 * 1024];
+        for chunk in expected.chunks(buffer.len()) {
+            let bytes = &mut buffer[..chunk.len()];
+            file.read_exact(bytes)?;
+            if chunk != bytes {
+                return Err(mismatch(path));
+            }
+        }
+        if file.read(&mut buffer[..1])? != 0 {
+            return Err(mismatch(path));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn names<'a>(dir: &Path, expected: impl Iterator<Item = &'a OsStr>) -> io::Result<()> {
+    let mut remaining = expected.collect::<BTreeSet<_>>();
+    for entry in dir.read_dir()? {
+        if !remaining.remove(entry?.file_name().as_os_str()) {
+            return Err(mismatch(dir));
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(mismatch(dir));
+    }
+    Ok(())
+}
+
+// OverlayFS files and their parent can have different device numbers.
+// Check the actual mount instead, which also rejects same-device bind mounts.
+#[cfg(target_os = "linux")]
+fn checked_mount(path: &Path) -> io::Result<u64> {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+
+    let id = StatxFlags::MNT_ID;
+    let info = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, id)?;
+    if info.stx_mask & id.bits() == 0 {
+        return Err(unsupported("cannot determine relocation mount ID"));
+    }
+    let mut buf = [0; SELINUX.len()];
+    let names = rustix::fs::llistxattr(path, &mut buf[..]).map(|size| &buf[..size]);
+    check_attributes(names)?;
+    Ok(info.stx_mnt_id)
+}
+
+#[cfg(target_os = "linux")]
+const SELINUX: &[u8] = b"security.selinux\0";
+
+// NARs have no labels. An inherited SELinux label is indistinguishable
+// from a later edit without a trusted policy for this prefix. Distinguish
+// that limitation from unexpected metadata such as capabilities or ACLs.
+#[cfg(target_os = "linux")]
+fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<()> {
+    use rustix::io::Errno;
+    match names {
+        Ok([]) => Ok(()),
+        Ok(SELINUX) => Err(unsupported("cannot authenticate SELinux labels for reuse")),
+        Err(Errno::NOTSUP) => Err(unsupported("reuse requires extended attribute inspection")),
+        Ok(_) | Err(Errno::RANGE) => Err(invalid("unexpected relocated extended attributes")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn distinguishes_platform_limits_from_unexpected_metadata() {
+    use rustix::io::Errno;
+    use std::io::ErrorKind;
+    for result in [Ok(SELINUX), Err(Errno::NOTSUP)] {
+        assert_eq!(
+            check_attributes(result).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+    for result in [Ok(b"security.capability\0".as_slice()), Err(Errno::RANGE)] {
+        assert_eq!(
+            check_attributes(result).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    assert_eq!(
+        check_attributes(Err(Errno::ACCESS)).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn checked_mount(_: &Path) -> io::Result<u64> {
+    Err(unsupported(
+        "cannot verify relocated metadata on this platform",
+    ))
+}
+
+fn mismatch(path: &Path) -> io::Error {
+    invalid(format!("relocation mismatch at {}", path.display()))
+}

@@ -1,6 +1,7 @@
 #[cfg(feature = "verified-sources")]
 pub(crate) mod large;
 mod lexer;
+mod number;
 mod validate;
 pub(crate) use validate::validate;
 mod position;
@@ -21,10 +22,25 @@ pub(crate) enum Name {
 
 #[derive(Default)]
 pub(crate) struct Bindings {
-    pub named: BTreeMap<String, (Binding, Option<Position>)>,
+    pub named: BTreeMap<String, Definition>,
     pub sources: Vec<Expr>,
     pub dynamic: Vec<(Expr, Expr, Option<Position>)>,
 }
+
+// Unlike a set, a let expression never has dynamic keys. Freeze the map
+// after combining dotted paths so lexical slots can index it directly.
+pub(crate) struct Let {
+    pub named: Vec<(String, Definition)>,
+    pub sources: Vec<Expr>,
+}
+
+impl Let {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&String, &Definition)> + Clone {
+        self.named.iter().map(|(name, def)| (name, def))
+    }
+}
+
+pub(crate) type Definition = (Binding, Option<Position>);
 
 pub(crate) enum Binding {
     Value(Expr),
@@ -59,15 +75,24 @@ pub(crate) enum Arithmetic {
 
 // A variable's lexical address is local to this syntax tree. The fields
 // store positions, never thunk IDs or values from a particular invocation.
+// Checked 32-bit offsets keep Expr::Var small even with its cache populated.
 #[derive(Clone, Copy)]
 pub(crate) struct LexicalSlot {
-    pub parents: usize,
-    pub index: usize,
+    pub parents: u32,
+    pub index: u32,
+}
+
+// Keep both parts behind the same allocation. Inlining the parameter
+// pattern here would increase the size of every parsed expression.
+pub(crate) struct Lambda {
+    pub param: Param,
+    pub body: Expr,
 }
 
 pub(crate) enum Expr {
     CurrentPosition(Option<Position>),
     Int(i64),
+    Float(f64),
     String(String),
     Interpolate(Vec<Expr>),
     List(Vec<Expr>),
@@ -80,7 +105,7 @@ pub(crate) enum Expr {
     FetchUrlPath,
     // The name inside <...>. No search path is ever configured.
     LookupPath(String),
-    Let(Box<Bindings>, Box<Expr>),
+    Let(Box<Let>, Box<Expr>),
     Set {
         recursive: bool,
         fields: Box<Bindings>,
@@ -100,7 +125,7 @@ pub(crate) enum Expr {
         right: Box<Expr>,
         comparison: Comparison,
     },
-    Lambda(Param, Box<Expr>),
+    Lambda(Box<Lambda>),
     Call(Box<Expr>, Vec<Expr>),
     Arithmetic(Box<Expr>, Vec<(Arithmetic, Expr)>),
     Not(Box<Expr>),
@@ -148,7 +173,6 @@ pub(crate) struct ParseState {
 }
 
 impl ParseState {
-    #[cfg(feature = "verified-sources")]
     pub(crate) fn archive(tokens: usize, module_bytes: usize) -> Self {
         Self {
             archive: true,
@@ -302,7 +326,12 @@ impl<'a> Parser<'a> {
                 return Err(Error::Unsupported("legacy let expression"));
             }
             let bindings = self.bindings("in", depth)?;
-            return Ok(Expr::Let(bindings, Box::new(self.expression(depth + 1)?)));
+            debug_assert!(bindings.dynamic.is_empty());
+            let fields = Box::new(Let {
+                named: bindings.named.into_iter().collect(),
+                sources: bindings.sources,
+            });
+            return Ok(Expr::Let(fields, Box::new(self.expression(depth + 1)?)));
         }
         if self.eat("if") {
             let test = self.expression(depth + 1)?;
@@ -313,7 +342,10 @@ impl<'a> Parser<'a> {
             return Ok(Expr::If(Box::new(test), Box::new(yes), Box::new(no)));
         }
         if let Some(param) = self.parameter(depth)? {
-            return Ok(Expr::Lambda(param, Box::new(self.expression(depth + 1)?)));
+            return Ok(Expr::Lambda(Box::new(Lambda {
+                param,
+                body: self.expression(depth + 1)?,
+            })));
         }
         self.chain(depth, "->", Self::disjunction, Expr::Imply)
     }
@@ -543,7 +575,7 @@ impl<'a> Parser<'a> {
                 && !matches!(next, "rec" | "{" | "(" | "[")
                 && !next.starts_with('"')
                 && !next.starts_with("''")
-                && !next.starts_with(|c: char| c.is_ascii_digit())
+                && !number::starts(next.as_bytes())
             {
                 break;
             }
@@ -606,9 +638,7 @@ impl<'a> Parser<'a> {
             }
             text if text.starts_with('"') => self.string(depth)?,
             text if text.starts_with("''") => self.indented_string(depth)?,
-            text if text.starts_with(|c: char| c.is_ascii_digit()) => {
-                Expr::Int(self.take().parse().map_err(|_| Error::Overflow)?)
-            }
+            text if number::starts(text.as_bytes()) => number::literal(self.take())?,
             _ => return Err(self.syntax("expression")),
         };
         if !self.eat(".") {

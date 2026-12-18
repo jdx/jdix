@@ -77,7 +77,7 @@ impl<'a> Eval<'a> {
             Head::Int(n) => Ok(Value::Int(n)),
             Head::Float(n) if target == Target::Arguments => Ok(Value::String(self.float_text(n)?)),
             Head::Float(_) => Err(Error::Unsupported("float in plain data")),
-            Head::String(s) | Head::ContextString(s, _) => {
+            Head::String(super::Plain { text: s, .. }) | Head::ContextString(s, _) => {
                 self.charge(s.len())?;
                 Ok(Value::String(s.to_string()))
             }
@@ -133,7 +133,7 @@ impl<'a> Eval<'a> {
             }
             Head::FlakeSelf(_) => Err(Error::Unsupported("flake self in plain data")),
             #[cfg(feature = "verified-sources")]
-            Head::ArchiveAncestor(_) => Err(Error::Unsupported("path in plain data")),
+            Head::ArchiveAncestor(..) => Err(Error::Unsupported("path in plain data")),
             Head::Path(_) | Head::Raw(..) | Head::RawPath(..) => {
                 Err(Error::Unsupported("path in plain data"))
             }

@@ -13,6 +13,8 @@ mod derivation;
 mod equality;
 mod expression;
 #[cfg(feature = "verified-sources")]
+mod fetch_tree;
+#[cfg(feature = "verified-sources")]
 mod fetch_url;
 mod field_name;
 mod flakes;
@@ -21,6 +23,7 @@ mod inspect;
 mod json;
 mod lists;
 mod matching;
+mod plain;
 mod position;
 mod replace;
 mod sets;
@@ -41,6 +44,7 @@ use field_name::FieldName;
 pub(crate) use flakes::graph_package;
 use imports::Imports;
 use inspect::Kind;
+use plain::Plain;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -54,19 +58,36 @@ pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 type Fields<'a> = Vec<(FieldName<'a>, Id)>;
 type Env<'a> = Rc<Scope<'a>>;
 
-#[derive(Default)]
 struct Scope<'a> {
     parent: Option<Env<'a>>,
-    with_source: Option<Id>,
-    fields: Rc<Fields<'a>>,
+    frame: Frame<'a>,
+}
+
+enum Frame<'a> {
+    Shared(Rc<Fields<'a>>),
+    // A let expression always installs its statically sorted bindings in one
+    // consecutive range. Only the starting slot differs between invocations.
+    Let(&'a crate::parse::Let, Id),
+    // A positional argument only belongs to this frame. Store its binding
+    // here instead of allocating a shared vector for a single entry.
+    Argument(&'a str, Id),
+    With(Id),
 }
 
 impl<'a> Scope<'a> {
-    fn extend(self: &Rc<Self>, fields: Rc<Fields<'a>>) -> Env<'a> {
+    fn binding(&self, index: usize) -> Option<Id> {
+        match &self.frame {
+            Frame::Shared(fields) => fields.get(index).map(|(_, id)| *id),
+            Frame::Let(fields, base) if index < fields.named.len() => Some(base + index),
+            Frame::Argument(_, id) if index == 0 => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn extend(self: &Rc<Self>, frame: Frame<'a>) -> Env<'a> {
         Rc::new(Self {
             parent: Some(self.clone()),
-            with_source: None,
-            fields,
+            frame,
         })
     }
 }
@@ -99,6 +120,10 @@ enum Thunk<'a> {
         key: FieldName<'a>,
         argument: u32,
     },
+    Generated {
+        function: Id,
+        index: i64,
+    },
     Mapped {
         function: Id,
         argument: Id,
@@ -117,12 +142,13 @@ enum Head<'a> {
     Bool(bool),
     Int(i64),
     Float(f64),
-    String(Rc<str>),
+    String(Plain),
     ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
-    // Lexical archive root or one of its parents. No tree ID or file access.
+    // Ancestors are inert. A verified closure may remember which typed
+    // archive root we ascended from, solely to return to that same root.
     #[cfg(feature = "verified-sources")]
-    ArchiveAncestor(&'a str),
+    ArchiveAncestor(&'a str, Option<Rc<SourcePath>>),
     Set(Rc<Fields<'a>>),
     List(Rc<Vec<Id>>),
     Builtins,
@@ -144,8 +170,11 @@ struct Eval<'a> {
     budget: usize,
     depth_limit: usize,
     toml_bytes: usize,
+    json_bytes: usize,
     #[cfg(feature = "verified-sources")]
     identities: derivation::Identities,
+    #[cfg(feature = "verified-sources")]
+    github_trees: Vec<(crate::locked_inputs::Source, Id)>,
     #[cfg(feature = "verified-sources")]
     builtin_fields: Option<Rc<Fields<'a>>>,
     derivations: bool,
@@ -185,9 +214,9 @@ pub(crate) fn run(
 }
 
 #[cfg(feature = "verified-sources")]
-pub(crate) fn archive(
-    expr: &Expr,
-    bundle: &Bundle<'_>,
+pub(crate) fn archive<'a>(
+    expr: &'a Expr,
+    bundle: &'a Bundle<'a>,
     target: crate::CompatibilityTarget,
     limits: &crate::archive::Limits,
 ) -> Result<Value> {
@@ -196,10 +225,10 @@ pub(crate) fn archive(
     eval.materialize(head, &mut Vec::new())
 }
 
-pub(crate) fn package(
-    expr: &Expr,
-    order: &IdentifierOrder,
-    bundle: Option<&Bundle<'_>>,
+pub(crate) fn package<'a>(
+    expr: &'a Expr,
+    order: &'a IdentifierOrder,
+    bundle: Option<&'a Bundle<'a>>,
     system: &str,
     name: &str,
 ) -> Result<Value> {
@@ -239,6 +268,7 @@ impl<'a> Eval<'a> {
         eval.depth_limit = limits.depth;
         eval.budget = limits.work;
         eval.toml_bytes = limits.toml_bytes;
+        eval.json_bytes = limits.json_bytes;
         Ok((eval, globals))
     }
 
@@ -257,8 +287,11 @@ impl<'a> Eval<'a> {
             budget: WORK_BUDGET,
             depth_limit: 96,
             toml_bytes: DEFAULT_TOML_BYTES,
+            json_bytes: crate::parse::MAX_SOURCE,
             #[cfg(feature = "verified-sources")]
             identities: Default::default(),
+            #[cfg(feature = "verified-sources")]
+            github_trees: Vec::new(),
             #[cfg(feature = "verified-sources")]
             builtin_fields: None,
             derivations,
@@ -396,8 +429,8 @@ impl<'a> Eval<'a> {
             .map(|(name, thunk)| (name.into(), eval.push(thunk)))
             .collect();
         let scope = Rc::new(Scope {
-            fields: Rc::new(fields),
-            ..Scope::default()
+            parent: None,
+            frame: Frame::Shared(Rc::new(fields)),
         });
         eval.imports = bundle.map(|bundle| Imports::new(bundle, scope.clone()));
         Ok((eval, scope))
@@ -442,6 +475,33 @@ impl<'a> Eval<'a> {
         }
     }
 
+    /// Run `f` as `builtins.tryEval` would: `None` for an error Nix documents
+    /// as catchable, a throw or failed assertion. A lookup path fails the
+    /// same way under pure evaluation. Everything else, including abort,
+    /// limits and unsupported features, still propagates.
+    fn recover<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+        let start = self.unwind.len();
+        let located = self.error_at;
+        self.catching += 1;
+        let result = f(self);
+        self.catching -= 1;
+        // After success no thunk forced here is still Busy. After an
+        // error, put each one back, latest first.
+        for (id, previous) in self.unwind.drain(start..).rev() {
+            if matches!(self.heap[id], Thunk::Busy) {
+                self.heap[id] = previous;
+            }
+        }
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::Throw(_) | Error::AssertionFailed | Error::LookupPath(_)) => {
+                self.error_at = located;
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     fn force(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
         let result = self.force_thunk(id, depth);
         if result.is_err() && self.error_at.is_none() {
@@ -470,6 +530,21 @@ impl<'a> Eval<'a> {
             },
             _ => error,
         }
+    }
+
+    fn force_mapped(
+        &mut self,
+        id: Id,
+        function: Id,
+        argument: Id,
+        depth: usize,
+    ) -> Result<Head<'a>> {
+        if depth >= self.depth_limit {
+            return Err(Error::Limit);
+        }
+        self.busy(id);
+        let func = self.force(function, depth + 1)?;
+        self.apply(func, argument, depth + 1)
     }
 
     fn force_thunk(&mut self, id: Id, depth: usize) -> Result<Head<'a>> {
@@ -537,13 +612,15 @@ impl<'a> Eval<'a> {
                 let partial = self.apply(func, key, depth + 2)?;
                 self.apply(partial, argument as usize, depth + 1)?
             }
+            Thunk::Generated { function, index } => {
+                // genList already paid for this argument. Publish the mapping
+                // before busy() logs it so tryEval retries reuse the same slot.
+                let argument = self.push(Thunk::Done(Head::Int(index)));
+                self.heap[id] = Thunk::Mapped { function, argument };
+                self.force_mapped(id, function, argument, depth)?
+            }
             Thunk::Mapped { function, argument } => {
-                if depth >= self.depth_limit {
-                    return Err(Error::Limit);
-                }
-                self.busy(id);
-                let func = self.force(function, depth + 1)?;
-                self.apply(func, argument, depth + 1)?
+                self.force_mapped(id, function, argument, depth)?
             }
             Thunk::Flake(node) => {
                 self.busy(id);

@@ -481,6 +481,23 @@ fn verified_nars_replay_offline_across_projects_by_hash() {
     let cached = offline().unwrap();
     assert_eq!(cached.downloads(), 0);
     assert_eq!(cached.archives(), fetched.archives());
+    for inputs in [&fetched, &cached] {
+        for label in ["lib", "lib_2", "other"] {
+            let source = inputs.source(label).unwrap();
+            assert_eq!(source.nar_hash(), hash);
+            let file = source.file("flake.nix").unwrap();
+            assert_eq!(file, FLAKE);
+            assert!(
+                inputs
+                    .nar(label)
+                    .unwrap()
+                    .as_ptr_range()
+                    .contains(&file.as_ptr())
+            );
+        }
+        assert!(inputs.source("root").is_err());
+        assert!(inputs.source("missing").is_err());
+    }
 
     cache.0.borrow_mut().get_mut(&hash).unwrap()[0] ^= 1;
     assert!(matches!(offline(), Err(BuildError::Invalid(msg)) if msg.contains("cached source")));
@@ -555,6 +572,10 @@ fn replay_uses_the_same_link_budget_as_tarball_downloads() {
         })
         .unwrap();
         assert_eq!(inputs.downloads(), expected);
+        // Fetch and replay admit the archive, while evaluation still
+        // charges every link, including ones outside the selected dir.
+        let err = inputs.nars[0].index().err().unwrap();
+        assert!(err.to_string().contains("link targets exceed limit"));
         assert_eq!(inputs.nar("lib").unwrap(), nar);
     }
 }

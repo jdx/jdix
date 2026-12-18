@@ -135,6 +135,30 @@ class Replay(unittest.TestCase):
         candidates.run(self.capture, dest, self.approved, self.approved_hash)
         return dest
 
+    def test_release_package_decoder_prunes_unused_metadata_without_skipping_validation(self):
+        data = encode({"version": "2", "packages": {"example": {"outputName": "out", "meta": {
+            "description": "unused", "homepage": "https://github.com/example/example",
+            "changelog": "https://github.com/example/example/releases/tag/v1.2",
+            "platforms": ["i686-linux", "x86_64-linux", "aarch64-darwin", {"arch": "arm64"}],
+            "badPlatforms": ["x86_64-linux", "armv7l-linux"],
+        }}}})
+        with patch("catalog.discovery.release.subprocess.check_output", return_value=data):
+            meta = candidates.packages(b"")["example"]["meta"]
+        self.assertEqual(meta, dict(
+            homepage="https://github.com/example/example", changelog="https://github.com/example/example/releases/tag/v1.2",
+            platforms=["x86_64-linux", "aarch64-darwin"], badPlatforms=["x86_64-linux"],
+        ))
+        # Both names are legitimate attributes in the enclosing package map.
+        package = {"name": "meta", "outputName": "out", "meta": {"available": True}}
+        for sibling in ({}, "out"):
+            collision = encode({"version": "2", "packages": {"outputName": sibling, "meta": package}})
+            with patch("catalog.discovery.release.subprocess.check_output", return_value=collision):
+                self.assertEqual(candidates.packages(b"")["meta"], package)
+        duplicate = data.replace(b'"description": "unused"', b'"description": "unused", "description": "duplicate"')
+        with patch("catalog.discovery.release.subprocess.check_output", return_value=duplicate):
+            with self.assertRaisesRegex(ValueError, "duplicate metadata key"):
+                candidates.packages(b"")
+
     def test_collector_retries_inconsistent_release_seed(self):
         original = candidates.Capture(self.capture / "inputs", required=True)
         assets = {entry["url"]: (original.root / name).read_bytes() for name, entry in original.records.items()}

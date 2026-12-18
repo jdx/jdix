@@ -123,10 +123,10 @@ pub fn plan_locked_package_graph(
     recipe(eval::graph_package(&sources, system, package)?, system)
 }
 
-fn plan(
-    expr: &Expr,
-    order: &parse::IdentifierOrder,
-    bundle: Option<&Bundle<'_>>,
+fn plan<'a>(
+    expr: &'a Expr,
+    order: &'a parse::IdentifierOrder,
+    bundle: Option<&'a Bundle<'a>>,
     system: &str,
     package: &str,
 ) -> Result<PackagePlan> {
@@ -248,8 +248,11 @@ fn check_flake(expr: &Expr) -> Result<()> {
                     && fields.dynamic.is_empty()
                     && fields.sources.is_empty() => {}
             ("inputs", _) => return Err(Error::Unsupported("external flake inputs")),
-            ("outputs", Expr::Lambda(Param::Fields { names, .. }, _))
-                if names.keys().any(|n| n != "self") =>
+            ("outputs", Expr::Lambda(lambda))
+                if matches!(
+                    &lambda.param,
+                    Param::Fields { names, .. } if names.keys().any(|n| n != "self")
+                ) =>
             {
                 return Err(Error::Unsupported("implicit flake inputs"));
             }

@@ -176,3 +176,66 @@ fn curried_division_matches_checked_division() {
         assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
     }
 }
+
+#[test]
+fn decimal_literals_follow_nix_2_36_token_boundaries() {
+    for (number, expected) in [
+        (".1", "0.100000"),
+        ("1.", "1.000000"),
+        ("0.0", "0.000000"),
+        ("1.e2", "100.000000"),
+        (".5e1", "5.000000"),
+        ("1.5E-03", "0.001500"),
+        ("1.2e+4", "12000.000000"),
+        ("2.2250738585072014e-308", "0.000000"),
+        ("0.0e500", "0.000000"),
+        ("-0.0", "0.000000"),
+        ("1.0 / 2.0", "0.500000"),
+    ] {
+        assert_eq!(
+            evaluate(&format!("toString ({number})")),
+            Ok(Value::String(expected.into())),
+            "{number}"
+        );
+    }
+    for expr in [
+        "builtins.isFloat .7",
+        "builtins.length [ 01.1 ] == 2",
+        "builtins.length [ 00.0 ] == 2",
+        "1.0 == 1",
+        "(0.5 + 1.25) * 4 == 7",
+        "if true then true else 0.0",
+    ] {
+        assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
+    }
+    for invalid in ["0.", "1e2", "1.2e", "1.2E+", "0.e2", "1.0/2.0"] {
+        assert!(
+            evaluate(&format!("toString ({invalid})")).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn decimal_limits_apply_during_parsing_even_for_lazy_fields() {
+    for number in ["1.23e400", "1.23e-400", "0.1e-320"] {
+        assert_eq!(
+            evaluate(&format!("let unused = {number}; in 1")),
+            Err(Error::Unsupported("out-of-range floating-point literal")),
+            "{number}"
+        );
+    }
+    let zeros = "0".repeat(1022);
+    assert_eq!(
+        evaluate(&format!("builtins.isFloat 1.{zeros}")),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        evaluate(&format!("builtins.isFloat 1.{zeros}0")),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        evaluate("0.5"),
+        Err(Error::Unsupported("float in plain data"))
+    );
+}

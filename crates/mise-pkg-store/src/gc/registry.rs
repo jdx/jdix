@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+mod history;
 mod install;
 pub use install::LeasedInstall;
 
@@ -286,6 +287,7 @@ impl Registry {
         } else {
             self.prepare_durable(object, &activity, dir)?
         };
+        history::invalidate(&directory, object)?;
         let mut pending = pending_record(&directory)?;
         pending.write_all(record.as_bytes())?;
         pending.as_file().sync_all()?;
@@ -323,12 +325,21 @@ impl Registry {
         now: u64,
         grace: u64,
     ) -> io::Result<Plan<'a>> {
+        let _activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
+        let (graph, roots) = self.snapshot(inventory, now)?;
+        decide(graph, &roots, now, grace).map_err(invalid)
+    }
+
+    fn snapshot<'a>(
+        &self,
+        inventory: &Inventory<'a>,
+        now: u64,
+    ) -> io::Result<(Graph<'a>, Vec<Root<'a>>)> {
         if !inventory.complete {
             return Err(invalid(Error::Incomplete));
         }
         // New leases cannot start under this lock. Concurrent drops can
         // only over-retain objects until the next snapshot.
-        let _activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
         let graph = validate(inventory.entries, now).map_err(invalid)?;
         let mut missing: BTreeSet<_> = graph.keys().copied().collect();
         for entry in fs::read_dir(&self.store)? {
@@ -349,7 +360,7 @@ impl Registry {
         for entry in inventory.entries {
             store::verify_inventory_object(&self.store, entry.object)?;
         }
-        decide(graph, &roots, now, grace).map_err(invalid)
+        Ok((graph, roots))
     }
 
     fn read_roots<'a>(&self, graph: &Graph<'a>, roots: &mut Vec<Root<'a>>) -> io::Result<()> {
@@ -358,23 +369,21 @@ impl Registry {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let name = entry.file_name();
+            if name == history::DIRECTORY {
+                store::open_private(&entry.path())?;
+                continue;
+            }
             if name == owner::RETIRED {
                 // Only a successful retirement can move a record here. Validate
                 // the directory, but leave history out of live-root scans.
                 store::open_private(&entry.path())?;
                 continue;
             }
-            let bytes = name.as_encoded_bytes();
-            let pending = bytes
-                .strip_prefix(PENDING.as_bytes())
-                .is_some_and(|suffix| {
-                    suffix.len() == RANDOM_LEN && suffix.iter().all(u8::is_ascii_alphanumeric)
-                });
             if !entry.file_type()?.is_file() {
                 return Err(invalid("unexpected root registry entry"));
             }
             let (file, record) = read_record(&entry.path())?;
-            if pending {
+            if is_pending(&name) {
                 // An interrupted write cannot commit a root. Only private,
                 // regular staging files are eligible for this exception.
                 continue;
@@ -423,6 +432,14 @@ impl Registry {
 mod owner;
 pub use owner::{ApplicationLease, ClaimError};
 
+fn is_pending(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes()
+        .strip_prefix(PENDING.as_bytes())
+        .is_some_and(|suffix| {
+            suffix.len() == RANDOM_LEN && suffix.iter().all(u8::is_ascii_alphanumeric)
+        })
+}
+
 fn pending_record(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
     tempfile::Builder::new()
         .prefix(PENDING)
@@ -435,7 +452,7 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
     let hash = &object.nar_hash;
     let key = metadata::path_hash(path).ok_or_else(|| invalid("invalid root path"))?;
     if !hash.strip_prefix("sha256:").is_some_and(metadata::digest)
-        || !(1..=1 << 30).contains(&object.nar_size)
+        || !(1..=metadata::MAX_NAR_SIZE).contains(&object.nar_size)
         || object.references.windows(2).any(|pair| pair[0] >= pair[1])
     {
         return Err(invalid("invalid root metadata"));

@@ -180,7 +180,7 @@ fn reject_invalid_identities_references_and_ambiguous_cache_keys() {
             ..valid.clone()
         },
         Object {
-            nar_size: (1 << 30) + 1,
+            nar_size: metadata::MAX_NAR_SIZE + 1,
             ..valid.clone()
         },
         object(1, &[1, 1]),

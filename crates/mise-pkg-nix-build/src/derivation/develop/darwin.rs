@@ -3,7 +3,7 @@
 
 use super::DevShellPlan;
 use crate::derivation::store::{
-    private_dir, references, relocate_objects, remove_tree, store_name,
+    private_dir, references, relocation_trees, remove_tree, store_name,
 };
 use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
@@ -60,11 +60,11 @@ impl DevShellPlan {
         fs::create_dir(&build)?;
         fs::create_dir(&work)?;
 
-        let objects: Vec<_> = plan.closure.values().cloned().collect();
-        let report = relocate_objects(&objects, &prefix, &prefix)?;
+        let trees = relocation_trees(plan.closure.values());
+        let objects = mise_pkg_relocate::relocate_scratch(&trees, &prefix)?;
         let mut names = BTreeMap::new();
         let mut inputs = Vec::new();
-        for object in &report.objects {
+        for object in &objects {
             names.insert(
                 store_name(&object.source.store_path)?,
                 physical(&object.path)?,
@@ -76,7 +76,8 @@ impl DevShellPlan {
             return Err(Invalid("expected a relocated stdenv shell".into()));
         }
         let out = work.join("out");
-        names.insert(&plan.output, physical(&out)?);
+        // A development shell has only `out`.
+        names.insert(plan.outputs["out"].as_str(), physical(&out)?);
         let mut command = Command::new(shell);
         command.env_clear().args(&plan.args).arg(&work).args(argv);
         for (key, value) in &plan.env {
