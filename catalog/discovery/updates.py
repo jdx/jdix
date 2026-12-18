@@ -9,10 +9,9 @@ from urllib.parse import unquote
 
 from catalog.discovery.capture import Capture, Missing, decode, digest, read
 from catalog.discovery.discover import (
-    GITHUB, NIXPKGS, SYSTEMS, release_tag_observation, release_tag_segment, release_time, require, validate_shape,
+    GITHUB, NIXPKGS, SYSTEMS, approved_groups, release_tag_observation, release_tag_segment, release_time, require,
 )
 from catalog.discovery.release import BASE, RELEASE
-from catalog.rows import resolution
 from tools.native_batches import CHECKER_PROGRAMS, candidates, checked
 
 
@@ -68,23 +67,6 @@ class Evidence:
                     self.pending[name] = url
                 raise
         return self.decoded[name]
-
-
-def approved_groups(rows):
-    require(isinstance(rows, list) and rows, "expected a nonempty approved array")
-    groups, keys = defaultdict(list), set()
-    for index, item in enumerate(rows):
-        row = resolution(item)
-        validate_shape(row)
-        group = row["tool"], row["system"]
-        key = (*group, row["attr"], row["version"], row["output"])
-        require(key not in keys, "duplicate approved resolution")
-        keys.add(key)
-        groups[group].append((index, row))
-    for pins in groups.values():
-        preferred = [item for item in pins if "preferred" in rows[item[0]]]
-        require(len(preferred) == 1 or len(pins) == 1, "expected one preferred approved row per tool and system")
-        yield (preferred or pins)[0], {row["version"] for _, row in pins}
 
 
 def github_project(hint):

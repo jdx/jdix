@@ -6,6 +6,7 @@ import http.client
 import json
 import re
 import sys
+from collections import defaultdict
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -256,29 +257,31 @@ def verify_cache(paths):
         pending.extend(references(fetch("cache.nixos.org", f"/{key}.narinfo", 65536), path))
 
 
-def managed_batch(rows):
-    require(isinstance(rows, list) and rows, "invalid approved list")
-    resolutions = [resolution(row) for row in rows]
-    groups, seen = {}, set()
-    for index, row in enumerate(resolutions):
+def approved_groups(rows):
+    require(isinstance(rows, list) and rows, "expected a nonempty approved array")
+    groups, keys = defaultdict(list), set()
+    for index, item in enumerate(rows):
+        row = resolution(item)
         validate_shape(row)
-        pair = (row["tool"], row["system"])
-        key = (*pair, row["attr"], row["version"], row["output"])
-        require(key not in seen, "duplicate approved resolution")
-        seen.add(key)
-        groups.setdefault(pair, []).append(index)
+        group = row["tool"], row["system"]
+        key = (*group, row["attr"], row["version"], row["output"])
+        require(key not in keys, "duplicate approved resolution")
+        keys.add(key)
+        groups[group].append((index, row))
+    for pins in groups.values():
+        preferred = [item for item in pins if "preferred" in rows[item[0]]]
+        require(len(preferred) == 1 or len(pins) == 1, "expected one preferred approved row per tool and system")
+        yield (preferred or pins)[0], {row["version"] for _, row in pins}
 
-    # The mapped updater manages only implicit singleton preferences.
-    for (tool, system), indexes in groups.items():
-        if len(indexes) != 1 or tool not in PROJECTS or system not in SYSTEMS:
+
+def managed_batch(rows):
+    for (index, row), versions in approved_groups(rows):
+        tool = row["tool"]
+        if tool not in PROJECTS or row["system"] not in SYSTEMS:
             continue
-        index = indexes[0]
-        if "preferred" in rows[index]:
-            continue
-        row = resolutions[index]
         if row["attr"] == tool and row["output"] == PROJECTS[tool][2]:
             validate(row)
-            yield index, row
+            yield index, row, versions
 
 
 def discover(rows):
@@ -289,18 +292,28 @@ def discover(rows):
     )
     if not batch:
         return rows.copy()
-    builds = [latest(row) for _, row in batch]
+    builds = [latest(row) for _, row, _ in batch]
     revision = snapshot(builds)
     proposed, checked = rows.copy(), set()
-    for (index, row), build in zip(batch, builds):
+    paths = {row["store_path"] for _, row, _ in batch}
+    for (index, row, versions), build in zip(batch, builds):
         prefix = row["attr"] + "-"
         require(build["nixname"].startswith(prefix), "unexpected derivation name")
         version = build["nixname"][len(prefix) :]
         path = build["buildoutputs"][row["output"]]["path"]
         candidate = dict(row, version=version, store_path=path, flake=dict(NIXPKGS, rev=revision))
         validate(candidate)
-        # Same-version rebuilds need separate review, even if the path changed.
-        if version == row["version"] or not newer_release(row, version):
+        # Neither a rebuild nor an old version should displace the preference.
+        if version in versions:
+            continue
+        try:
+            if not newer_release(row, version):
+                continue
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError) as error:
+            # This repository's release metadata is independent of the
+            # shared Hydra evaluation, ancestry and cache checks below.
+            print(f"Keeping {row['tool']} {row['system']}: release check failed ({type(error).__name__})",
+                  file=sys.stderr)
             continue
         old = row["flake"]["rev"]
         if old not in checked:
@@ -317,8 +330,10 @@ def discover(rows):
             f"{row['tool']} {row['system']} {row['version']} -> {version}, build {build['id']}",
             file=sys.stderr,
         )
-        proposed[index] = candidate
-    verify_cache(proposed[index]["store_path"] for index, _ in batch)
+        proposed[index] = row
+        proposed.append(dict(preferred=candidate))
+        paths.add(path)
+    verify_cache(paths)
     return proposed
 
 

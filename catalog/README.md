@@ -19,8 +19,10 @@ diff -u <(jq -S . "$work/approved.json") <(jq -S . "$work/proposed.json")
 "$cli" catalog rehearse
 ```
 
-Discovery checks groups with a reviewed release mapping and a single pin for
-the tool and system. It compares that batch with successful builds from one
+Discovery checks the preferred pin or sole pin for each mapped tool and
+system. An update retains the previous pin and marks the new pin preferred.
+If a project's release metadata is unavailable, its pins stay unchanged.
+The other projects can still receive proposals. Discovery requires one
 Hydra evaluation and checks the upstream stable release, publication date,
 nixpkgs ancestry and cache signatures. Additional tools, outputs and historical
 pins stay in the proposed array for review. A new build of the same version

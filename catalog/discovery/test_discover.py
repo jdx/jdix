@@ -115,7 +115,8 @@ class Discovery(unittest.TestCase):
         self.evaluation["builds"].append(92)
         expected = [
             mac,
-            dict(self.old, version="1.10.0", store_path=self.new, flake=dict(d.NIXPKGS, rev=NEW)),
+            self.old,
+            dict(preferred=dict(self.old, version="1.10.0", store_path=self.new, flake=dict(d.NIXPKGS, rev=NEW))),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             approved, out = Path(tmp) / "approved", Path(tmp) / "out"
@@ -133,11 +134,56 @@ class Discovery(unittest.TestCase):
         self.responses[d.GITHUB, "/repos/jqlang/jq/releases/latest"]["tag_name"] = "jq-1.10.0"
         self.assertEqual(d.discover([self.old]), [self.old])
 
-    def test_existing_discovery_preserves_explicit_preferences(self):
-        preferred = {"preferred": self.old}
-        history = dict(self.old, version="1.7.1", store_path=output("3", "jq-1.7.1-bin"))
-        self.assertEqual(d.discover([preferred]), [preferred])
-        self.assertEqual(d.discover([preferred, history]), [preferred, history])
+    def test_preferred_pin_keeps_advancing_without_losing_history(self):
+        first = d.discover([self.old])
+        active = first[-1]["preferred"]
+        self.assertEqual(first, [self.old, dict(preferred=active)])
+        self.assertEqual(d.discover(first), first)
+        self.responses[d.GITHUB, "/repos/jqlang/jq/releases/tags/jq-1.10.0"] = release("jq-1.10.0", 2026)
+        self.offer("1.11.0", year=2027)
+        self.new = output("5", "jq-1.11.0-bin")
+        self.build["buildoutputs"]["bin"]["path"] = self.new
+        self.cache(active["store_path"])
+        self.cache(self.new)
+        self.source["revision"] = "c" * 40
+        self.responses[d.GITHUB, f"/repos/NixOS/nixpkgs/compare/{NEW}...{'c' * 40}?page=2&per_page=1"] = dict(
+            status="ahead", base_commit={"sha": NEW}
+        )
+        second = d.discover(first)
+        self.assertEqual(second[:2], [self.old, active])
+        self.assertEqual(second[2]["preferred"]["version"], "1.11.0")
+        self.offer("1.8.2", year=2028)
+        self.assertEqual(d.discover(second), second)
+
+    def test_release_failure_keeps_that_tool_and_proposes_other_updates(self):
+        age = dict(self.old, tool="age", attr="age", output="out", version="1.4.0",
+                   store_path=output("4", "age-1.4.0"))
+        self.cache(age["store_path"])
+        self.responses[d.HYDRA, "/job/nixpkgs/unstable/age.x86_64-linux/latest"] = 92
+        self.responses[d.HYDRA, "/build/92"] = dict(
+            self.build, id=92, job="age.x86_64-linux", nixname="age-1.5.0",
+            buildoutputs={"out": {"path": output("5", "age-1.5.0")}},
+        )
+        self.evaluation["builds"].append(92)
+        fetch = self.fetch.side_effect
+
+        def unavailable(host, path, *args):
+            if path == "/repos/FiloSottile/age/releases/latest":
+                raise TimeoutError()
+            return fetch(host, path, *args)
+
+        self.fetch.side_effect = unavailable
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            proposed = d.discover([dict(preferred=age), self.old])
+        self.assertIn("Keeping age x86_64-linux", log.getvalue())
+        self.assertEqual(proposed[:2], [dict(preferred=age), self.old])
+        self.assertEqual(proposed[2]["preferred"]["store_path"], self.new)
+
+    def test_ambiguous_preferences_are_rejected_before_fetch(self):
+        other = dict(self.old, version="1.7.1", store_path=output("3", "jq-1.7.1-bin"))
+        for group in [[self.old, other], [dict(preferred=self.old), dict(preferred=other)]]:
+            with self.assertRaisesRegex(ValueError, "one preferred"):
+                d.discover(group)
         self.fetch.assert_not_called()
 
     def test_no_mapping_or_revision_switch(self):
@@ -173,14 +219,14 @@ class Discovery(unittest.TestCase):
             )
             for name in (f"manual-{i}" for i in range(449))
         ]
-        darwin = dict(self.old, system="aarch64-darwin")
+        darwin = dict(self.old, system="aarch64-darwin", attr="manual")
         history = dict(darwin, version="1.8.1", store_path=output("3", "jq-1.8.1-bin"))
-        rows = [darwin, *manual[:200], self.old, *manual[200:], history]
+        rows = [dict(preferred=darwin), *manual[:200], self.old, *manual[200:], history]
         proposed = d.discover(rows)
         updated = dict(
             self.old, version="1.10.0", store_path=self.new, flake=dict(d.NIXPKGS, rev=NEW)
         )
-        self.assertEqual(proposed, [darwin, *manual[:200], updated, *manual[200:], history])
+        self.assertEqual(proposed, [*rows, dict(preferred=updated)])
         jobs = [
             args[1]
             for args, _ in self.fetch.call_args_list
