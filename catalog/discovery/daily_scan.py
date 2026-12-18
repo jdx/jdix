@@ -2,6 +2,7 @@
 
 import argparse
 import errno
+import http.client
 from collections import defaultdict
 from contextlib import redirect_stdout
 from hashlib import sha256
@@ -17,7 +18,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from catalog import rows
-from catalog.discovery import candidates, plan_jobs
+from catalog.discovery import candidates, plan_jobs, release_locations
 from catalog.discovery.capture import decode, digest, read
 from catalog.discovery.collect import (
     MAX_JOBS, MAX_NARINFO, collect, initialize, private_capture, replace_bytes, sync_directory,
@@ -268,7 +269,7 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
 
 
 def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, receipts):
-    require(RELEASE.fullmatch(release), "expected an immutable nixpkgs release name")
+    require(release == "current" or RELEASE.fullmatch(release), "expected current or an immutable nixpkgs release name")
     require(shard is None or plan_jobs.BUCKET.fullmatch(shard), "expected a two-digit hexadecimal shard")
     require(0 < jobs <= MAX_JOBS and 0 <= narinfos <= MAX_NARINFO, "discovery budgets are outside limits")
     require(len({check[0] for check in checks}) == len(checks), "duplicate native check system")
@@ -278,27 +279,52 @@ def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, recei
         native_batches.digest(installer_sha)
     with private_capture(workspace):
         approval, approval_sha256 = reviewed_baseline(cli, workspace)
+        automatic = release == "current"
+        pin = workspace / f"current-{approval_sha256}-{shard or 'all'}.json"
+        saved = None
+        if automatic:
+            if pin.exists() or pin.is_symlink():
+                saved = decode(read(pin, 4096))
+                release = saved["release"]
+                require(RELEASE.fullmatch(release), "invalid pinned release")
+                revision = saved["source"]["revision"]
+            else:
+                release = release_locations.current_release()
+                revision = release_locations.revision_at(release)
         release_root = workspace / release
         with private_capture(release_root):
             capture = release_root / "capture"
             with private_capture(capture):
                 if not (capture / "inputs" / "sources.jsonl").exists():
+                    require(saved is None, "missing pinned release capture")
                     with redirect_stdout(sys.stderr):
                         initialize(capture, release)
-                source, _, _, _ = release_inputs(capture / "inputs")
+                source, _, _, ledger = release_inputs(capture / "inputs")
                 require(source["release"] == BASE + release, "stored capture belongs to another release")
                 generation = capture_generation(capture)
+                if automatic:
+                    require(source["revision"] == revision, "channel revision differs from captured release")
+                    selection = dict(release=release, source=source, generation=generation, inputs_sha256=ledger,
+                                     approval_sha256=approval_sha256, shard=shard)
+                    if saved is None:
+                        document(pin, selection)
+                    else:
+                        require(saved == selection, "pinned sweep identity changed")
                 progress = release_root / f"scan-{approval_sha256}-{shard or 'all'}-{generation}"
                 with private_capture(progress):
-                    return advance(
+                    result = advance(
                         capture, progress, output, approval, approval_sha256,
                         source=source, shard=shard, jobs=jobs, narinfos=narinfos, checks=checks, receipts=receipts,
                     )
+                if automatic and result["complete"]:
+                    pin.unlink()
+                    sync_directory(workspace)
+                return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("release")
+    parser.add_argument("release", help="immutable nixpkgs release name or current to follow completed sweeps")
     parser.add_argument("workspace", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("cli", type=Path)
@@ -316,7 +342,7 @@ def main():
                 "trusted receipts require one native check for each supplied system")
         result = run(args.release, args.workspace, args.output, args.cli.resolve(),
                      shard=args.shard, jobs=args.jobs, narinfos=args.narinfos, checks=args.native, receipts=receipts)
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
+    except (http.client.HTTPException, KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(json.dumps(result, sort_keys=True))
 

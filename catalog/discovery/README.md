@@ -143,6 +143,21 @@ python3 -B -m catalog.discovery.daily_scan "$release" "$workspace" "$output" "$c
   --trusted x86_64-linux "$receipts" "$receipt_digest"
 ```
 
+For scheduled runs, use `current` in place of `"$release"`. On the first run
+for a shard (or the full sweep) and approval digest, the scan resolves the
+nixpkgs-unstable redirect and full revision over HTTPS. It compares that
+revision with the verified capture before saving the release, evaluation,
+commit tree, input ledger digest and capture generation. Interrupted runs resume the pin even
+if the channel has moved. The next invocation after completion checks the
+channel again. An unchanged release reuses its completed checkpoint.
+
+On ephemeral runners, mount the same private, durable workspace with
+exclusive access, or restore the entire workspace from trusted storage
+and save it after each run, including failures. Preserve dotfiles and
+directory permissions. Serialize jobs sharing a workspace. A missing or
+changed pinned capture stops the scan. Restore the original workspace or
+use a fresh one to start over.
+
 Keep the private workspace between invocations and choose a new output
 directory for each run. The scan verifies the checkout's reviewed rows,
 collects one bounded page and checkpoints progress for the release,
