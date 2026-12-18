@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -285,6 +286,11 @@ class Replay(unittest.TestCase):
             self.assertEqual(self.advance_daily("held")["held"], 2)
         self.narinfo(self.new, [self.dependency])
         with patch.object(daily_scan, "collect") as collect_batch:
+            with patch.object(daily_scan, "sync_snapshot", side_effect=OSError("sync failed")):
+                with self.assertRaisesRegex(OSError, "sync failed"):
+                    self.advance_daily("interrupted-repair")
+            state = candidates.decode((self.root / "daily-progress" / "state.json").read_bytes())
+            self.assertEqual(len(state["held"]), 2)
             result = self.advance_daily("repaired")
         collect_batch.assert_not_called()
         self.assertTrue(result["complete"])
@@ -318,6 +324,13 @@ class Replay(unittest.TestCase):
         self.assertTrue(result["complete"])
 
     def test_daily_scan_retains_complete_output_when_an_ancestor_denies_sync(self):
+        self.check_retained_output(shared=True)
+
+    def test_daily_scan_retains_complete_output_without_hard_links(self):
+        with patch.object(daily_scan.os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+            self.check_retained_output(shared=False)
+
+    def check_retained_output(self, shared):
         ancestor = self.root / "traverse-only"
         ancestor.mkdir(mode=0o300)
         self.addCleanup(ancestor.chmod, 0o700)
@@ -353,7 +366,7 @@ class Replay(unittest.TestCase):
         retained = Path(result["retained_output"])
         earlier = Path(first["retained_output"])
         self.assertNotEqual(retained, earlier)
-        self.assertTrue((retained / "candidates/inventory.json").samefile(earlier / "candidates/inventory.json"))
+        self.assertEqual((retained / "candidates/inventory.json").samefile(earlier / "candidates/inventory.json"), shared)
         self.assertEqual(set(retained.parent.glob("output-*")), {earlier, retained})
         self.assertEqual(retained.parent, self.root / "daily-progress")
         files = {path.relative_to(public): path.read_bytes() for path in public.rglob("*") if path.is_file()}

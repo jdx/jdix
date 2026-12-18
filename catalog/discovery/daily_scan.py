@@ -1,6 +1,7 @@
 """Advance one bounded discovery batch and prepare isolated native work orders."""
 
 import argparse
+import errno
 from collections import defaultdict
 from contextlib import redirect_stdout
 from hashlib import sha256
@@ -96,6 +97,16 @@ def file_checksum(path):
     return checksum.hexdigest()
 
 
+def try_link(source, destination):
+    try:
+        os.link(source, destination, follow_symlinks=False)
+        return True
+    except OSError as error:
+        if error.errno not in {errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EMLINK, errno.EXDEV, errno.ENOSYS}:
+            raise
+        return False
+
+
 def retain_report(output, progress, files, summary):
     paths = {f"candidates/{name}": checksum for name, checksum in files.items()}
     paths["candidates/manifest.json"] = summary["candidate_manifest_sha256"]
@@ -114,16 +125,18 @@ def retain_report(output, progress, files, summary):
                 obj = objects / checksum
                 path = copy / name
                 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                if obj.exists():
+                cached = obj.exists()
+                if cached:
                     require(file_checksum(obj) == checksum, f"retained report file digest mismatch: {name}")
-                    os.link(obj, path, follow_symlinks=False)
-                else:
-                    shutil.copyfile(output / name, path, follow_symlinks=False)
-                    require(file_checksum(path) == checksum, f"retained report file digest mismatch: {name}")
-                    with path.open("r+b") as stream:
-                        os.fchmod(stream.fileno(), 0o400)
-                        os.fsync(stream.fileno())
-                    os.link(path, obj, follow_symlinks=False)
+                    if try_link(obj, path):
+                        continue
+                shutil.copyfile(output / name, path, follow_symlinks=False)
+                require(file_checksum(path) == checksum, f"retained report file digest mismatch: {name}")
+                with path.open("r+b") as stream:
+                    os.fchmod(stream.fileno(), 0o400)
+                    os.fsync(stream.fileno())
+                if not cached:
+                    try_link(path, obj)
             sync_directory(objects)
             sync_directories(copy, paths)
             document(copy / "result.json", summary)
@@ -236,6 +249,7 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
     sha256 = digest(manifest)
     files = decode(manifest)["files"]
     # Export only writes row files for complete signed closures.
+    previous_holds = len(state["held"])
     for job in tuple(state["held"]):
         attr, system = job.rsplit(".", 1)
         if f"rows/{attr}-{system}.json" in files:
@@ -245,10 +259,10 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
                    attempted=attempted, held=len(state["held"]), complete=state["complete"],
                    pending_jobs=state["pending"]["jobs"] if state["pending"] else [],
                    retry_jobs=state["pending"]["retries"] if state["pending"] else [])
-    if already_complete:
+    if already_complete and previous_holds == summary["held"]:
         document(output / "result.json", summary)
-    else:
-        write_report(output, progress, files, summary)
+        return summary
+    write_report(output, progress, files, summary)
     document(journal, state)
     return summary
 
