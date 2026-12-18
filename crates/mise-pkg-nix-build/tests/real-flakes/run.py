@@ -214,34 +214,61 @@ def leader_exited(proc):
         kqueue.close()
 
 
+def group_members(pgid):
+    found = subprocess.run(["pgrep", "-g", str(pgid)], capture_output=True, text=True).stdout
+    return {int(pid) for pid in found.split()}
+
+
 def group_running(proc):
     """Whether any process of the group `proc` leads still runs. The leader
     stays a zombie in its group until reaped, so count it only while it runs."""
-    if not leader_exited(proc):
-        return True
-    found = subprocess.run(["pgrep", "-g", str(proc.pid)], capture_output=True, text=True).stdout
-    return any(int(pid) != proc.pid for pid in found.split())
+    return not leader_exited(proc) or bool(group_members(proc.pid) - {proc.pid})
+
+
+def descendant_groups(procs):
+    """The groups of descendants of `procs` that left their group, as the
+    library's local builders do on macOS. Seatbelt does not stop a builder
+    whose parent died, so the driver stops these groups too. Found while the
+    leaders still link them: an orphan's parent is no longer its ancestor."""
+    table = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout
+    children, group = {}, {}
+    for line in table.splitlines():
+        pid, ppid, pgid = map(int, line.split())
+        children.setdefault(ppid, []).append(pid)
+        group[pid] = pgid
+    found, stack = set(), [proc.pid for proc in procs]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            stack.append(child)
+            found.add(group[child])
+    return found - {proc.pid for proc in procs} - {os.getpgrp()}
 
 
 def stop_groups(procs, grace):
-    """SIGTERM each process's group, then SIGKILL the groups still running
-    once `grace` seconds have passed. A leader may exit before the rest of
-    its group, so wait for the groups, not the leaders. The leaders must
-    not have been reaped, or their pids could name an unrelated group."""
-    def signal_groups(procs, sig):
-        for proc in procs:
-            try:
-                os.killpg(proc.pid, sig)
-            # macOS refuses to signal a group holding only a zombie leader.
-            except (ProcessLookupError, PermissionError):
-                pass
+    """SIGTERM each process's group and the groups its descendants started,
+    then SIGKILL the groups still running once `grace` seconds have passed.
+    A leader may exit before the rest of its group, so wait for the groups,
+    not the leaders. The leaders must not have been reaped, or their pids
+    could name an unrelated group. A descendant group is signalled only
+    while it has members, found first while its ancestor still runs."""
+    def kill(pgid, sig):
+        try:
+            os.killpg(pgid, sig)
+        # macOS refuses to signal a group holding only a zombie leader.
+        except (ProcessLookupError, PermissionError):
+            pass
+    def running():
+        return [proc for proc in procs if group_running(proc)], {g for g in others if group_members(g)}
+    others = descendant_groups(procs)
     deadline = time.monotonic() + grace
-    signal_groups(procs, signal.SIGTERM)
-    procs = [proc for proc in procs if group_running(proc)]
-    while procs and time.monotonic() < deadline:
+    for pgid in [proc.pid for proc in procs] + sorted(others):
+        kill(pgid, signal.SIGTERM)
+    procs, others = running()
+    while (procs or others) and time.monotonic() < deadline:
         time.sleep(0.1)
-        procs = [proc for proc in procs if group_running(proc)]
-    signal_groups(procs, signal.SIGKILL)
+        procs, others = running()
+    for pgid in [proc.pid for proc in procs] + sorted(others):
+        kill(pgid, signal.SIGKILL)
 
 
 @contextlib.contextmanager
