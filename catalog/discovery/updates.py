@@ -9,10 +9,10 @@ from urllib.parse import unquote
 
 from catalog.discovery.capture import Capture, Missing, decode, digest, read
 from catalog.discovery.discover import (
-    GITHUB, NIXPKGS, SYSTEMS, release_tag_observation, release_tag_segment, release_time, require, validate_shape,
+    GITHUB, NIXPKGS, PROJECTS, SYSTEMS, approved_groups, release_tag_observation, release_tag_segment, release_time, require,
+    verify_ancestry,
 )
 from catalog.discovery.release import BASE, RELEASE
-from catalog.rows import resolution
 from tools.native_batches import CHECKER_PROGRAMS, candidates, checked
 
 
@@ -70,21 +70,12 @@ class Evidence:
         return self.decoded[name]
 
 
-def approved_groups(rows):
-    require(isinstance(rows, list) and rows, "expected a nonempty approved array")
-    groups, keys = defaultdict(list), set()
-    for index, item in enumerate(rows):
-        row = resolution(item)
-        validate_shape(row)
-        group = row["tool"], row["system"]
-        key = (*group, row["attr"], row["version"], row["output"])
-        require(key not in keys, "duplicate approved resolution")
-        keys.add(key)
-        groups[group].append((index, row))
-    for pins in groups.values():
-        preferred = [item for item in pins if "preferred" in rows[item[0]]]
-        require(len(preferred) == 1 or len(pins) == 1, "expected one preferred approved row per tool and system")
-        yield (preferred or pins)[0], {row["version"] for _, row in pins}
+def tag_prefixes(attr, repo):
+    generic = ("", "v", attr + "-")
+    project = PROJECTS.get(attr)
+    if project and project[0].lower() == repo and project[1] not in generic:
+        return (*generic, project[1])
+    return generic
 
 
 def github_project(hint):
@@ -96,12 +87,12 @@ def github_project(hint):
         if match is None:
             return None
         version = hint["version"]
-        tags = (version, f"v{version}", f"{hint['attr']}-{version}")
+        prefixes = tag_prefixes(hint["attr"], match[1].lower().removesuffix(".git"))
         try:
             tag = unquote(match[2], errors="strict")
         except UnicodeDecodeError:
             return None
-        if tag not in tags:
+        if not any(tag == prefix + version for prefix in prefixes):
             return None
     repo = match[1].lower().removesuffix(".git")
     return repo if repo.split("/")[1] not in {"", ".", ".."} else None
@@ -126,15 +117,11 @@ def verify_update(evidence, repo, before, after, snapshot):
         f"ancestry/{earlier}...{later}.json",
         f"/repos/NixOS/nixpkgs/compare/{earlier}...{later}?page=2&per_page=1",
     )
-    require(
-        comparison["status"] == "ahead" and comparison["base_commit"]["sha"] == earlier
-        and comparison["merge_base_commit"]["sha"] == earlier,
-        "nixpkgs release does not descend from approved revision",
-    )
+    verify_ancestry(comparison, earlier)
     base = f"/repos/{repo}/releases"
     latest = evidence.github(f"releases/{repo}/latest.json", base + "/latest")
     tag = latest["tag_name"]
-    prefixes = ("", "v", before["attr"] + "-")
+    prefixes = tag_prefixes(before["attr"], repo)
     prefix = next((value for value in prefixes if tag == value + after["version"]), None)
     require(prefix is not None, "channel version is not the latest stable upstream tag")
     old_tag = prefix + before["version"]

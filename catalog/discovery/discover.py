@@ -6,6 +6,7 @@ import http.client
 import json
 import re
 import sys
+from collections import Counter, defaultdict
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -20,10 +21,41 @@ HYDRA = "hydra.nixos.org"
 GITHUB = "api.github.com"
 # Attribute -> (official release repository, tag prefix, executable output).
 PROJECTS = {
+    "age": ("FiloSottile/age", "v", "out"),
+    "atlantis": ("runatlantis/atlantis", "v", "out"),
+    "brig": ("sahib/brig", "v", "out"),
+    "brush": ("reubeno/brush", "brush-shell-v", "out"),
+    "certinfo": ("pete911/certinfo", "v", "out"),
+    "csview": ("wfxr/csview", "v", "out"),
+    "dcm2niix": ("rordenlab/dcm2niix", "v", "out"),
+    "diego": ("kent-tokyo/diego", "v", "out"),
+    "dts-lsp": ("igor-prusov/dts-lsp", "", "out"),
+    "gci": ("daixiang0/gci", "v", "out"),
+    "ghalint": ("suzuki-shunsuke/ghalint", "v", "out"),
+    "gitcs": ("hrtsegv/gitcs", "v", "out"),
+    "gleam": ("gleam-lang/gleam", "v", "out"),
     "gum": ("charmbracelet/gum", "v", "out"),
+    "http-nu": ("cablehead/http-nu", "v", "out"),
     "jq": ("jqlang/jq", "jq-", "bin"),
+    "matterircd": ("42wim/matterircd", "v", "out"),
+    "miasma": ("austin-weeks/miasma", "v", "out"),
     "miller": ("johnkerl/miller", "v", "out"),
+    "neocmakelsp": ("neocmakelsp/neocmakelsp", "v", "out"),
+    "papilo": ("scipopt/papilo", "v", "out"),
+    "pnpm-shell-completion": ("g-plane/pnpm-shell-completion", "v", "out"),
+    "protobuf-language-server": ("lasorda/protobuf-language-server", "v", "out"),
+    "pspg": ("okbob/pspg", "", "out"),
+    "rancher": ("rancher/cli", "v", "out"),
+    "regex-tui": ("vitor-mariano/regex-tui", "v", "out"),
     "shfmt": ("mvdan/sh", "v", "out"),
+    "sshping": ("spook/sshping", "v", "out"),
+    "terminalmap": ("psmux/TerminalMap", "v", "out"),
+    "tflint": ("terraform-linters/tflint", "v", "out"),
+    "the-way": ("out-of-cheese-error/the-way", "v", "out"),
+    "theattyr": ("orhun/theattyr", "v", "out"),
+    "tokstat": ("pbek/tokstat", "v", "out"),
+    "tuxedo": ("webstonehq/tuxedo", "v", "out"),
+    "url-parser": ("thegeeklab/url-parser", "v", "out"),
     "yq-go": ("mikefarah/yq", "v", "out"),
 }
 NIXPKGS = {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}
@@ -108,37 +140,36 @@ def latest(row):
     build_id = fetch(HYDRA, f"/job/nixpkgs/unstable/{job}/latest")
     build = fetch(HYDRA, f"/build/{build_id}")
     require(
-        build["id"] == build_id
+        type(build["id"]) is int and build["id"] == build_id
         and build["project"] == "nixpkgs"
         and build["jobset"] == "unstable"
         and build["job"] == job
         and build["system"] == row["system"]
-        and build["finished"] == 1
-        and build["buildstatus"] == 0,
+        and type(build["finished"]) is int and build["finished"] == 1
+        and type(build["buildstatus"]) is int and build["buildstatus"] == 0,
         f"unexpected build for {job}",
     )
     return build
 
 
-def snapshot(builds):
-    # A latest build can be reused in many evaluations. Require one snapshot
-    # containing every approved job, with membership checked in both directions.
-    common = set.intersection(*(set(b["jobsetevals"]) for b in builds))
-    require(common and all(type(i) is int and i > 0 for i in common), "no common Hydra evaluation")
-    eid = max(common)
+def snapshot(eid):
+    # All new proposals must share a snapshot. Check membership both ways.
     evaluation = fetch(HYDRA, f"/eval/{eid}", 4_000_000)
     src = evaluation["jobsetevalinputs"]["nixpkgs"]
     require(
-        evaluation["id"] == eid
+        type(evaluation["id"]) is int and evaluation["id"] == eid
         and src["type"] == "git"
+        and isinstance(src["uri"], str)
         and src["uri"].lower() == "https://github.com/nixos/nixpkgs.git"
         and re.fullmatch("[0-9a-f]{40}", src["revision"]),
         "unexpected Hydra evaluation",
     )
-    members = set(evaluation["builds"])
-    require(all(b["id"] in members for b in builds), "build missing from Hydra evaluation")
+    builds = evaluation["builds"]
+    require(isinstance(builds, list) and all(type(i) is int and i > 0 for i in builds),
+            "invalid evaluation build IDs")
+    members = set(builds)
     print(f"Hydra evaluation {eid}, nixpkgs {src['revision']}", file=sys.stderr)
-    return src["revision"]
+    return src["revision"], members
 
 
 def release_time(release):
@@ -228,42 +259,136 @@ def references(text, path):
     return cache_record(text, path)["references"]
 
 
-def verify_cache(paths):
-    pending = list(paths)
-    seen = set()
+def walk_cache(root, records):
+    pending, seen = [root], set()
     while pending:
         path = pending.pop()
         if path in seen:
             continue
-        require(len(seen) < 256, "cache metadata budget exceeded")
         seen.add(path)
-        key = STORE.fullmatch(path)[1]
-        pending.extend(references(fetch("cache.nixos.org", f"/{key}.narinfo", 65536), path))
+        if path not in records:
+            require(len(records) < 256, "cache metadata budget exceeded")
+            # A failed fetch counts against the budget too. Every proposal
+            # sharing that dependency must also fail verification.
+            records[path] = None
+            key = STORE.fullmatch(path)[1]
+            records[path] = references(fetch("cache.nixos.org", f"/{key}.narinfo", 65536), path)
+        require(records[path] is not None, "unverified cache dependency")
+        pending.extend(records[path])
+        yield
+
+
+def verified_roots(paths):
+    # Share requests and interleave walks so a large closure can't exhaust
+    # the whole run before smaller proposals have had a chance to finish.
+    records, verified = {}, set()
+    walks = {path: walk_cache(path, records) for path in paths}
+    failure = None
+    while walks:
+        for path, walk in list(walks.items()):
+            try:
+                next(walk)
+                continue
+            except StopIteration:
+                verified.add(path)
+            except METADATA_ERRORS as error:
+                failure = error
+                print(f"Holding {path}: cache check failed ({type(error).__name__})", file=sys.stderr)
+            del walks[path]
+    if failure and not verified:
+        raise failure
+    return verified
+
+
+def approved_groups(rows):
+    require(isinstance(rows, list) and rows, "expected a nonempty approved array")
+    groups, keys = defaultdict(list), set()
+    for index, item in enumerate(rows):
+        row = resolution(item)
+        validate_shape(row)
+        group = row["tool"], row["system"]
+        key = (*group, row["attr"], row["version"], row["output"])
+        require(key not in keys, "duplicate approved resolution")
+        keys.add(key)
+        groups[group].append((index, row))
+    for pins in groups.values():
+        preferred = [item for item in pins if "preferred" in rows[item[0]]]
+        require(len(preferred) == 1 or len(pins) == 1, "expected one preferred approved row per tool and system")
+        yield (preferred or pins)[0], {row["version"] for _, row in pins}
 
 
 def managed_batch(rows):
-    require(isinstance(rows, list) and rows, "invalid approved list")
-    resolutions = [resolution(row) for row in rows]
-    groups, seen = {}, set()
-    for index, row in enumerate(resolutions):
-        validate_shape(row)
-        pair = (row["tool"], row["system"])
-        key = (*pair, row["attr"], row["version"], row["output"])
-        require(key not in seen, "duplicate approved resolution")
-        seen.add(key)
-        groups.setdefault(pair, []).append(index)
-
-    # The mapped updater manages only implicit singleton preferences.
-    for (tool, system), indexes in groups.items():
-        if len(indexes) != 1 or tool not in PROJECTS or system not in SYSTEMS:
+    for (index, row), versions in approved_groups(rows):
+        tool = row["tool"]
+        if tool not in PROJECTS or row["system"] not in SYSTEMS:
             continue
-        index = indexes[0]
-        if "preferred" in rows[index]:
-            continue
-        row = resolutions[index]
-        if row["attr"] == tool and row["output"] == PROJECTS[tool][2]:
+        # Only official nixpkgs jobs are eligible. A manual or third-party
+        # pin with the same short name must never be silently redirected.
+        flake = row["flake"]
+        if (row["attr"] == tool and row["output"] == PROJECTS[tool][2]
+                and flake == dict(NIXPKGS, rev=flake.get("rev"))):
             validate(row)
-            yield index, row
+            yield index, row, versions
+
+
+METADATA_ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError)
+
+
+def eligible_updates(batch):
+    updates = []
+    coverage = Counter()
+    available = 0
+    for index, row, versions in batch:
+        try:
+            build = latest(row)
+            evaluations = build["jobsetevals"]
+            require(isinstance(evaluations, list) and evaluations
+                    and all(type(eid) is int and eid > 0 for eid in evaluations), "invalid evaluations")
+            prefix = row["attr"] + "-"
+            name = build["nixname"]
+            require(isinstance(name, str) and name.startswith(prefix), "unexpected derivation name")
+            version = name[len(prefix):]
+            path = build["buildoutputs"][row["output"]]["path"]
+            candidate = dict(row, version=version, store_path=path)
+            validate(candidate)
+        except METADATA_ERRORS as error:
+            print(f"Keeping {row['tool']} {row['system']}: Hydra check failed ({type(error).__name__})",
+                  file=sys.stderr)
+            continue
+        available += 1
+        if version in versions:
+            continue
+        try:
+            if not newer_release(row, version):
+                continue
+        except METADATA_ERRORS as error:
+            print(f"Keeping {row['tool']} {row['system']}: release check failed ({type(error).__name__})",
+                  file=sys.stderr)
+            continue
+        updates.append((index, row, build, candidate))
+        coverage.update(set(evaluations))
+    require(available, "no usable Hydra jobs")
+    if not updates:
+        return
+    # Prefer the most eligible updates, then the newest evaluation on ties.
+    eid = max(coverage, key=lambda key: (coverage[key], key))
+    revision, members = snapshot(eid)
+    confirmed = False
+    for index, row, build, candidate in updates:
+        if eid not in build["jobsetevals"] or build["id"] not in members:
+            print(f"Keeping {row['tool']} {row['system']}: outside evaluation {eid}", file=sys.stderr)
+            continue
+        confirmed = True
+        yield index, row, build, dict(candidate, flake=dict(NIXPKGS, rev=revision))
+    require(confirmed, "build missing from Hydra evaluation")
+
+
+def verify_ancestry(comparison, old):
+    require(
+        comparison["status"] == "ahead" and comparison["base_commit"]["sha"] == old
+        and comparison["merge_base_commit"]["sha"] == old,
+        "nixpkgs release does not descend from approved revision",
+    )
 
 
 def discover(rows):
@@ -274,36 +399,39 @@ def discover(rows):
     )
     if not batch:
         return rows.copy()
-    builds = [latest(row) for _, row in batch]
-    revision = snapshot(builds)
-    proposed, checked = rows.copy(), set()
-    for (index, row), build in zip(batch, builds):
-        prefix = row["attr"] + "-"
-        require(build["nixname"].startswith(prefix), "unexpected derivation name")
-        version = build["nixname"][len(prefix) :]
-        path = build["buildoutputs"][row["output"]]["path"]
-        candidate = dict(row, version=version, store_path=path, flake=dict(NIXPKGS, rev=revision))
-        validate(candidate)
-        # Same-version rebuilds need separate review, even if the path changed.
-        if version == row["version"] or not newer_release(row, version):
-            continue
+    candidates, checked = [], {}
+    for index, row, build, candidate in eligible_updates(batch):
+        revision = candidate["flake"]["rev"]
         old = row["flake"]["rev"]
-        if old not in checked:
-            # Page two omits the potentially large file diff.
-            comparison = fetch(
-                GITHUB, f"/repos/NixOS/nixpkgs/compare/{old}...{revision}?page=2&per_page=1"
-            )
-            require(
-                comparison["status"] == "ahead" and comparison["base_commit"]["sha"] == old,
-                "nixpkgs revision is not a descendant of the approved pin",
-            )
-            checked.add(old)
+        pair = old, revision
+        if pair not in checked:
+            try:
+                # Page two omits the potentially large file diff.
+                comparison = fetch(
+                    GITHUB, f"/repos/NixOS/nixpkgs/compare/{old}...{revision}?page=2&per_page=1"
+                )
+                verify_ancestry(comparison, old)
+                checked[pair] = True
+            except METADATA_ERRORS as error:
+                checked[pair] = False
+                print(f"Ancestry check failed for {old}...{revision} ({type(error).__name__})", file=sys.stderr)
+        if not checked[pair]:
+            print(f"Keeping {row['tool']} {row['system']}: unproven ancestry", file=sys.stderr)
+            continue
+        candidates.append((index, row, build, candidate))
+    require(not checked or any(checked.values()), "no update has verified nixpkgs ancestry")
+    # Rehearsal and signing still verify every historical pin.
+    verified = verified_roots(candidate["store_path"] for _, _, _, candidate in candidates)
+    proposed = rows.copy()
+    for index, row, build, candidate in candidates:
+        if candidate["store_path"] not in verified:
+            continue
         print(
-            f"{row['tool']} {row['system']} {row['version']} -> {version}, build {build['id']}",
+            f"{row['tool']} {row['system']} {row['version']} -> {candidate['version']}, build {build['id']}",
             file=sys.stderr,
         )
-        proposed[index] = candidate
-    verify_cache(proposed[index]["store_path"] for index, _ in batch)
+        proposed[index] = row
+        proposed.append(dict(preferred=candidate))
     return proposed
 
 
