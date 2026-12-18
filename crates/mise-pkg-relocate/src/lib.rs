@@ -148,7 +148,10 @@ impl Report {
 ///
 /// This version handles UTF-8 text, classic terminfo tabset paths, strings in
 /// hash-based CPython 3.11 to 3.15 bytecode (checked files record the
-/// relocated source's hash and must match the original source),
+/// relocated source's hash and must match the original source; a source
+/// that relocates may be reached through one relative link to a file of its
+/// object, but not through other links, a linked cache or a linked
+/// `__pycache__`),
 /// little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
