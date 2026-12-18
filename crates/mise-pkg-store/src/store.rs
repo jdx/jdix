@@ -442,8 +442,9 @@ fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
 }
 
 // A publisher and a cleaner contend only for the same stage. The lock
-// follows its inode through rename and is released on process exit.
-fn try_lock_stage(path: &Path) -> io::Result<Option<File>> {
+// follows its inode through rename. StoreLock explicitly unlocks it
+// even if a concurrent spawn still holds a duplicate descriptor.
+fn try_lock_stage(path: &Path) -> io::Result<Option<StoreLock>> {
     use rustix::fs::{Mode, OFlags, open};
     use rustix::io::Errno;
 
@@ -453,25 +454,25 @@ fn try_lock_stage(path: &Path) -> io::Result<Option<File>> {
         Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    match directory.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(fs::TryLockError::Error(error)) => return Err(error),
-    }
+    let lock = match StoreLock::try_exclusive(directory) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(error),
+    };
     // The stage may have been published or removed between open and lock.
     let current = match path.symlink_metadata() {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let locked = directory.metadata()?;
-    Ok((current.dev() == locked.dev() && current.ino() == locked.ino()).then_some(directory))
+    let locked = lock.0.metadata()?;
+    Ok((current.dev() == locked.dev() && current.ino() == locked.ino()).then_some(lock))
 }
 
 struct Stage {
     // Drop the temporary tree before releasing the lock, including on errors.
     dir: tempfile::TempDir,
-    _lock: File,
+    _lock: StoreLock,
 }
 
 impl Stage {
