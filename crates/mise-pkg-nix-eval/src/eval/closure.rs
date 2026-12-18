@@ -7,7 +7,7 @@ mod selector;
 use super::context::{Context, Dependencies, contextual};
 use super::{Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::bundle::{Bundle, TreeId};
-use crate::verified::Installable;
+use crate::verified::{Installable, TreePin};
 use crate::{Error, Result};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,7 +54,7 @@ pub(crate) struct Evaluated {
 pub(crate) struct Inputs<'s> {
     pub nodes: &'s BTreeMap<String, LockedNode<'s>>,
     pub root: &'s str,
-    pub extras: &'s [crate::verified::GitHubTree<'s>],
+    pub extras: &'s [crate::verified::FetchTree<'s>],
 }
 
 pub(crate) fn evaluate<'a>(
@@ -72,12 +72,7 @@ pub(crate) fn evaluate<'a>(
     // sourceInfo, without adding names, inputs or callable flakes.
     for (offset, extra) in inputs.extras.iter().enumerate() {
         let tree = TreeId::archive(inputs.nodes.len() + offset);
-        eval.source_overlay(
-            tree,
-            "",
-            Some(extra.pin),
-            &crate::verified::source_info(extra.pin),
-        )?;
+        eval.source_overlay(tree, "", Some(extra.pin), &extra.pin.info())?;
     }
     match eval.locked_package(inputs.nodes, inputs.root, system, installable) {
         Ok(found) => Ok(found),
@@ -157,7 +152,7 @@ impl<'a> Eval<'a> {
         &mut self,
         tree: TreeId,
         dir: &str,
-        pin: Option<&crate::locked_inputs::Source>,
+        pin: Option<TreePin<'_>>,
         metadata: &[(&'static str, Meta)],
     ) -> Result<BTreeMap<FieldName<'a>, Id>> {
         let (_, store_path) = self.archive(tree)?;
@@ -213,7 +208,14 @@ impl<'a> Eval<'a> {
         node: &LockedNode<'_>,
         ids: &BTreeMap<&str, Id>,
     ) -> Result<Thunk<'a>> {
-        let mut overlay = self.source_overlay(node.tree, node.dir, node.pin, &node.info)?;
+        let mut overlay = self.source_overlay(
+            node.tree,
+            node.dir,
+            node.pin
+                .filter(|p| p.forge == crate::locked_inputs::Forge::Github)
+                .map(TreePin::GitHub),
+            &node.info,
+        )?;
         if !node.flake {
             return Ok(Thunk::Done(Head::Set(Rc::new(
                 overlay.into_iter().collect(),
