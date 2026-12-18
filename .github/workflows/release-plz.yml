@@ -111,18 +111,34 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Queued pushes and reruns must refresh the PR from current main.
           ref: refs/heads/main
           fetch-depth: 0
           persist-credentials: false
-      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+      - id: prepare
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
           version: 0.5.0
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+      - name: Update the separate fuzz workspace lockfile
+        if: steps.prepare.outputs.prs_created == 'true'
+        env:
+          MAIN_SHA: ${{ steps.main.outputs.commit }}
+          RELEASE_PR: ${{ steps.prepare.outputs.pr }}
+        run: bash scripts/release-fuzz-lock.sh
+      - name: Commit the fuzz lockfile to the generated release branch
+        if: steps.prepare.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/fuzz-lock-commit.json" ]]; then
+            gh api graphql --input "$RUNNER_TEMP/fuzz-lock-commit.json"
+          fi
 
   release:
     needs: select
