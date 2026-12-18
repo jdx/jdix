@@ -159,6 +159,10 @@ fn store_directories_must_be_private_short_and_empty() {
     let name = store_dir().keep();
     fs::remove_dir(&name).unwrap();
     symlink(target.path(), &name).unwrap();
+    // CI may run as root, whose links are trusted.
+    if rustix::process::geteuid().is_root() {
+        std::os::unix::fs::lchown(&name, Some(65534), Some(65534)).unwrap();
+    }
     let kind = invalid(&name);
     fs::remove_file(&name).unwrap();
     assert_eq!(kind, ErrorKind::InvalidData);
