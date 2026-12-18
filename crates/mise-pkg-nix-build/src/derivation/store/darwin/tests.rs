@@ -125,10 +125,10 @@ read -r line < "$tool/data"
 test "$line" = tool
 read -r line < "$NIX_BUILD_TOP/.attr-$ATTR"
 test "$line" = "$out"
-! (printf x > "$tool/data") 2>/dev/null
-! (printf x > "$tool/new") 2>/dev/null
-! (printf x > "$NIX_STORE/escape") 2>/dev/null
-! (read -r line < /etc/hosts) 2>/dev/null
+! (printf x > "$tool/data") 2>/dev/null || exit 1
+! (printf x > "$tool/new") 2>/dev/null || exit 1
+! (printf x > "$NIX_STORE/escape") 2>/dev/null || exit 1
+! (read -r line < /etc/hosts) 2>/dev/null || exit 1
 /bin/sh -c 'exit 0'
 printf scratch > scratch
 test "$("$probe/bin/probe")" = "$tool/data"

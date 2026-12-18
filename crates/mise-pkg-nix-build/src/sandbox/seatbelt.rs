@@ -393,17 +393,18 @@ pub(crate) mod tests {
             test "$line" = staged
             read -r line < "$store/alias/data"
             test "$line" = staged
-            ! (printf x > "$tool/data") 2>/dev/null
-            ! (printf x > "$tool/new") 2>/dev/null
-            ! (read -r line < "$store/secret") 2>/dev/null
-            ! (printf x > "$store/escape") 2>/dev/null
-            ! (read -r line < /etc/hosts) 2>/dev/null
+            ! (printf x > "$tool/data") 2>/dev/null || exit 1
+            ! (printf x > "$tool/new") 2>/dev/null || exit 1
+            ! (read -r line < "$store/secret") 2>/dev/null || exit 1
+            ! (printf x > "$store/escape") 2>/dev/null || exit 1
+            ! (read -r line < /etc/hosts) 2>/dev/null || exit 1
             read -r line < /System/Library/CoreServices/SystemVersion.plist
             test "$line" = '<?xml version="1.0" encoding="UTF-8"?>'
-            ! (read -r line < /System/Library/CoreServices/iOSSystemVersion.plist) 2>/dev/null
-            ! test -e /bin/sh
-            ! test -e /usr/bin/env
-            ! (/usr/bin/true) 2>/dev/null
+            ! (read -r line < /System/Library/CoreServices/iOSSystemVersion.plist) 2>/dev/null || exit 1
+            ! test -e /bin/sh || exit 1
+            # Only the environment trampoline, /usr/bin/env, of the host's tools.
+            ! test -e /usr/bin/uname || exit 1
+            ! (/usr/bin/true) 2>/dev/null || exit 1
             printf scratch > scratch
             "$tool/bin/sh" -c 'printf "%s\n" "$0" > "$out"' built
             "#,
