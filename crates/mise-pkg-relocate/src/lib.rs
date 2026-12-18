@@ -140,7 +140,7 @@ impl Report {
 /// in the report for comparisons.
 ///
 /// This version handles UTF-8 text, classic terminfo tabset paths, strings in
-/// CPython 3.11+ bytecode (checked hash-based files become unchecked),
+/// CPython 3.11 to 3.15 bytecode (checked hash-based files become unchecked),
 /// little-endian ELF64 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement

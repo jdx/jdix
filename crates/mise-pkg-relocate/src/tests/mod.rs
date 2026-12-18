@@ -266,7 +266,7 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     // writes it: five ints, then code, consts, names, localsplusnames,
     // localspluskinds, filename, name and qualname, firstlineno, linetable
     // and exceptiontable. Two constants end at the store root right before
-    // the name-byte tags `N` and `r`.
+    // the name-byte tags `N` and `r`, and a 3.15 frozendict holds another.
     let pyc = |magic: u16, flags: u32, code: u8| {
         let mut data = magic.to_le_bytes().to_vec();
         data.extend_from_slice(b"\r\n");
@@ -274,11 +274,14 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         data.extend([7; 8]);
         data.push(code);
         data.extend([0; 20]);
-        data.extend(b"s\0\0\0\0)\x04");
+        data.extend(b"s\0\0\0\0)\x05");
         data.extend(short(path));
         data.push(b'N');
         data.extend(short(path));
-        data.extend(b"r\0\0\0\0)\0)\0s\0\0\0\0");
+        data.extend(b"r\0\0\0\0}");
+        data.extend(short(path));
+        data.extend(short("v"));
+        data.extend(b"0)\0)\0s\0\0\0\0");
         data.extend(short(&format!("{path}/lib/python3.12/x.py")));
         data.extend(short("<module>"));
         data.extend(short("<module>"));
@@ -300,10 +303,10 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         let restored = String::from_utf8_lossy(&data[8..]).replace(&*local, path);
         assert_eq!(restored, String::from_utf8_lossy(&original[8..]));
         let text = String::from_utf8_lossy(&data);
-        assert_eq!(text.matches(&*local).count(), 3);
+        assert_eq!(text.matches(&*local).count(), 4);
         assert!(!text.contains(path.as_str()));
     }
-    // Python 3.10, Python 2, unknown flags, something other than a code
+    // Python 3.10 or 3.16, Python 2, unknown flags, something other than a code
     // object, a truncated stream and a trailing byte.
     let mut truncated = pyc(3531, 3, 0xe3);
     truncated.pop();
@@ -311,6 +314,7 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     trailing.push(b'N');
     for mut data in [
         pyc(3439, 3, 0xe3),
+        pyc(3700, 3, 0xe3),
         pyc(62211, 0, 0xe3),
         pyc(3627, 4, 0xe3),
         pyc(3627, 3, b's'),

@@ -1,4 +1,4 @@
-// CPython 3.11+ bytecode. Marshalled strings carry their own lengths, so a
+// CPython 3.11 to 3.15 bytecode. Marshalled strings carry their own lengths, so a
 // store path can end a string right before a tag byte such as `N` or `r`,
 // which the generic scan would take as part of the name. Walk the marshal
 // stream and rewrite only inside complete string payloads.
@@ -122,8 +122,9 @@ impl<F: FnMut(&mut [u8]) -> io::Result<bool>> Walk<'_, F> {
                 self.objects(count, depth)?;
             }
             b':' => self.objects(3, depth)?,
-            // Key and value pairs up to a NULL key.
-            b'{' => {
+            // Key and value pairs up to a NULL key: a dict or, from 3.15,
+            // a frozendict.
+            b'{' | b'}' => {
                 while self.bytes.get(self.at) != Some(&b'0') {
                     self.objects(2, depth)?;
                 }
