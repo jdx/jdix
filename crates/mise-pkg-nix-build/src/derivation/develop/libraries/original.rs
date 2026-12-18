@@ -18,7 +18,8 @@ impl DevShellLibraries {
     /// Keep the installed generation and the authenticated store leased.
     /// Only selected outputs contribute search paths. The full closure is
     /// visible at the original store names. The regular store may represent
-    /// absolute dependency links as equivalent relative links.
+    /// absolute dependency links as equivalent relative links. Only real
+    /// directories provide discovery hints. Linked aliases are skipped.
     pub fn from_store(group: VerifiedGroup, lease: File) -> Result<Self, BuildError> {
         let mut pcs = Vec::new();
         let mut cmake = Vec::new();
@@ -58,15 +59,13 @@ impl DevShellLibraries {
     }
 }
 
-// Never resolve a discovery link through the host filesystem.
+// Replay has already checked signed links against the closure. Never
+// descend through one on the host, even for a common lib64 -> lib alias.
+// A real sibling still contributes its own search path.
 fn directory(path: &Path) -> Result<bool, BuildError> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
-        Ok(m) if m.is_symlink() => Err(Unsupported(format!(
-            "linked discovery directory {}",
-            path.display()
-        ))),
         Ok(m) => Ok(m.is_dir()),
     }
 }

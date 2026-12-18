@@ -12,6 +12,18 @@ fn libraries(group: &mut Fixture, tool: &[u8]) -> (DevShellLibraries, PathBuf) {
         nar_from_files([("include/api.h", b"header".as_slice(), false)]).unwrap(),
     );
     group.add(RUNTIME, "", tool, true);
+    let infos = install(group);
+    let entries = group
+        .client
+        .replay_group(&[LIBRARY], &group.store, infos)
+        .unwrap();
+    let headers = entries.roots()[0].path.join("include");
+    let result =
+        DevShellLibraries::from_store(entries, File::open(&group.prefix).unwrap()).unwrap();
+    (result, headers)
+}
+
+fn install(group: &Fixture) -> BTreeMap<String, String> {
     let mut infos = BTreeMap::new();
     group
         .client
@@ -23,14 +35,38 @@ fn libraries(group: &mut Fixture, tool: &[u8]) -> (DevShellLibraries, PathBuf) {
             Ok(bytes)
         })
         .unwrap();
-    let entries = group
-        .client
-        .replay_group(&[LIBRARY], &group.store, infos)
-        .unwrap();
-    let headers = entries.roots()[0].path.join("include");
-    let result =
-        DevShellLibraries::from_store(entries, File::open(&group.prefix).unwrap()).unwrap();
-    (result, headers)
+    infos
+}
+
+#[test]
+fn a_signed_lib64_alias_keeps_the_real_lib_hint() {
+    use std::os::unix::fs::symlink;
+    let source = tempfile::tempdir().unwrap();
+    fs::create_dir(source.path().join("lib")).unwrap();
+    fs::write(source.path().join("lib/archive.a"), b"library").unwrap();
+    symlink("lib", source.path().join("lib64")).unwrap();
+    let nar = mise_pkg_store::source::nar_from_directory(source.path(), |_| true).unwrap();
+    let mut group = Fixture::new();
+    group.add_nar(LIBRARY, "", nar);
+    let infos = install(&group);
+    let replay = || {
+        group
+            .client
+            .replay_group(&[LIBRARY], &group.store, infos.clone())
+    };
+    let verified = replay().unwrap();
+    let root = verified.roots()[0].path.clone();
+    let mounted =
+        DevShellLibraries::from_store(verified, File::open(&group.prefix).unwrap()).unwrap();
+    drop(mounted);
+
+    // A valid sibling never excuses a changed link through a host path.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(root.join("lib64")).unwrap();
+    symlink("/usr/lib", root.join("lib64")).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(replay().is_err());
+    fs::set_permissions(root.join("lib"), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
