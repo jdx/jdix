@@ -275,6 +275,33 @@ fn object(path: &str, references: &[&str]) -> LocalObject {
     }
 }
 
+#[test]
+fn legacy_requisite_checks_exclude_the_output_itself() {
+    let me = format!("{STORE}{OUT}");
+    let root = object(&me, &[&me, DEP]);
+    let output = StoreOutput {
+        object: root.clone(),
+        recipe_id: String::new(),
+        runtime_closure: vec![root, object(DEP, &[])],
+    };
+    let check = |attr: &str, value: &str| {
+        OutputChecks::parse_legacy(&BTreeMap::from([(attr.into(), value.into())]), &outs()).unwrap()
+            ["out"]
+            .check(&output, 0)
+    };
+    for path in ["out", &me] {
+        check("disallowedRequisites", path).unwrap();
+        assert!(matches!(
+            check("disallowedRequisites", &format!("{path} {DEP}")),
+            Err(BuildError::Disallowed { paths, .. }) if paths == [DEP]
+        ));
+        assert!(matches!(
+            check("disallowedReferences", path),
+            Err(BuildError::Disallowed { paths, .. }) if paths == [me.as_str()]
+        ));
+    }
+}
+
 /// The cases official Nix 2.36 was probed with: which output checks fail
 /// for an output that refers to itself, to `DEP` or to `DEP2`, which in turn
 /// refers to `DEP`.

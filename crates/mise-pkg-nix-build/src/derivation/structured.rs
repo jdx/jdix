@@ -465,15 +465,17 @@ impl OutputChecks {
                 .collect()
         };
         let disallowed_references = paths("disallowedReferences")?;
-        let disallowed_requisites = paths("disallowedRequisites")?;
+        let mut disallowed_requisites = paths("disallowedRequisites")?;
         if disallowed_references.is_empty() && disallowed_requisites.is_empty() {
             return Ok(BTreeMap::new());
         }
-        if outputs.len() != 1 || !outputs.contains_key("out") {
+        let Some(out) = outputs.get("out").filter(|_| outputs.len() == 1) else {
             return Err(Unsupported(
                 "legacy output denylists require one output named out".into(),
             ));
-        }
+        };
+        // Nix excludes the output itself from legacy recursive checks.
+        disallowed_requisites.remove(&format!("{STORE}{out}"));
         Ok(BTreeMap::from([(
             "out".into(),
             Self {
