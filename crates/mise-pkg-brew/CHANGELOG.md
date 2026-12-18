@@ -6,3 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.0.3](https://github.com/jdx/mise-pkg/compare/mise-pkg-brew-v0.0.2...mise-pkg-brew-v0.0.3) - 2026-12-18
+
+### Added
+
+- *(brew)* lock and install independent development libraries together ([#153](https://github.com/jdx/mise-pkg/pull/153))
+- *(brew)* [**breaking**] lock and install Apple silicon bottles on macOS ([#113](https://github.com/jdx/mise-pkg/pull/113))
+- lock and install whole package groups across providers ([#71](https://github.com/jdx/mise-pkg/pull/71))
+- *(brew)* verify locked Linux library installs offline with local receipts ([#62](https://github.com/jdx/mise-pkg/pull/62))
+- *(brew)* lock and verify Linux bottle groups before downloading archives ([#55](https://github.com/jdx/mise-pkg/pull/55))
+- *(brew)* install a verified Linux library and its dependency together ([#35](https://github.com/jdx/mise-pkg/pull/35))
+- *(brew)* install verified Linux library bottles in a private prefix ([#3](https://github.com/jdx/mise-pkg/pull/3))
+
+### Other
+
+- forbid unsafe code through shared workspace lints ([#69](https://github.com/jdx/mise-pkg/pull/69))

@@ -10,7 +10,7 @@ description = "Independent evaluator for a pure subset of the Nix language"
 verified-sources = ["dep:mise-pkg-store"]
 
 [dependencies]
-mise-pkg-store = { version = "=0.0.2", path = "../mise-pkg-store", optional = true }
+mise-pkg-store = { version = "=0.0.3", path = "../mise-pkg-store", optional = true }
 serde.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip"] }
 toml = { version = "1.2", default-features = false, features = ["parse"] }
