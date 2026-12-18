@@ -106,8 +106,9 @@ derivation, or read the working directory. The official side would fetch or
 build these with the network and its default settings.
 
 Some flakes fetch during evaluation sources that the root lock does not
-list: `fetchTree` of a GitHub commit or of a tarball with a `narHash`, or
-`fetchTarball` with a `sha256`. Pure Nix allows these. `--fetch` runs the
+list: `fetchTree` of a GitHub commit or of a tarball or file with a
+`narHash`, or `fetchTarball` with a `sha256`. Pure Nix allows these, and
+refuses the same calls without a commit or hash. `--fetch` runs the
 comparison with the network shared into both sandboxes. The native side
 uses `LockedFetches`, which downloads each forced request over HTTPS and
 writes the verified NAR and a small record (its hash and `lastModified`)
