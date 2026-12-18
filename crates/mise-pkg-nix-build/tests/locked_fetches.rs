@@ -246,7 +246,7 @@ fn wrong_content_policy_and_transport_failures_fail_closed() {
     let cache = Cache::default();
     cache
         .store_record(
-            &format!("locked-fetch-v1 {TARBALL} {}", served.data_hash),
+            &format!("locked-fetch-v2 {TARBALL} {}", served.data_hash),
             &format!(r#"{{"narHash":"{}","lastModified":1}}"#, served.github_hash),
         )
         .unwrap();

@@ -141,6 +141,9 @@ impl<'a> Eval<'a> {
             .ok_or(REQUEST)?;
         let reference = self.text_field(args, "ref", depth, REQUEST)?;
         let hash = self.text_field(args, "narHash", depth, REQUEST)?;
+        let hash = hash
+            .map(|hash| sri(&hash, "fetchTree narHash"))
+            .transpose()?;
         // Nix reports the archive's own time and ignores this attribute.
         self.int_field(args, "lastModified", depth)?;
         let Some(rev) = self.text_field(args, "rev", depth, REQUEST)? else {
@@ -155,6 +158,8 @@ impl<'a> Eval<'a> {
             return Err(REQUEST);
         }
         // A tree from the root lock keeps its identity and lock metadata.
+        // Only a missing tree may be fetched. Ambiguous pins and exhausted
+        // budgets stay errors.
         let fetcher = self.fetched.fetcher;
         let id = match self.github_tree(&owner, &repo, &rev) {
             Ok((expected, id)) => {
@@ -163,16 +168,13 @@ impl<'a> Eval<'a> {
                 }
                 id
             }
-            Err(err) if fetcher.is_none() => return Err(err),
+            Err(err) if fetcher.is_none() || err != MISSING => return Err(err),
             Err(_) => {
-                let nar_hash = hash
-                    .map(|hash| sri(&hash, "fetchTree narHash"))
-                    .transpose()?;
                 let request = LockedFetch::GitHub {
                     owner,
                     repo,
                     rev: rev.clone(),
-                    nar_hash,
+                    nar_hash: hash,
                 };
                 let (tree, modified) = self.locked_fetch(request)?;
                 let (source, _) = self.archive(tree)?;

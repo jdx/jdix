@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::sync::{Mutex, OnceLock};
 
 const MAX_FETCHES: usize = 512;
-const RECORD: &str = "locked-fetch-v1";
+const RECORD: &str = "locked-fetch-v2";
 
 /// Limits and authority for [LockedFetches].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,15 +301,33 @@ fn download<R: Read>(
     })
 }
 
-// Keyed by the download and the pinned hash, never by a label.
+// Keyed by the fetch, which names its kind, and the pinned hash, never by
+// a label. A Git commit and a tarball at one URL never share a record.
 fn key(request: &LockedFetch) -> String {
-    format!(
-        "{RECORD} {} {}",
-        request.url(),
-        request.nar_hash().unwrap_or("-")
-    )
+    format!("{RECORD} {request} {}", request.nar_hash().unwrap_or("-"))
 }
 
 fn poisoned() -> BuildError {
     BuildError::Invalid("locked fetch state is inconsistent".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_name_the_kind_of_fetch() {
+        let url = "https://example.com/a";
+        let hash = "sha256-aaV2Kpry8ORXeD1WiQK3Qt6utxo+Nfc/s04ELY+PBa0=".to_owned();
+        let git = LockedFetch::Git {
+            url: url.into(),
+            rev: "86d69d58eb7b2ebb43f9bf98e972d91ca5b6d0a3".into(),
+            nar_hash: Some(hash.clone()),
+        };
+        let tarball = LockedFetch::Tarball {
+            url: url.into(),
+            nar_hash: hash,
+        };
+        assert_ne!(key(&git), key(&tarball));
+    }
 }

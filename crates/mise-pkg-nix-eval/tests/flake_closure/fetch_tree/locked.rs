@@ -2,7 +2,9 @@
 //! Attribute sets, contexts and store paths follow Nix 2.36.0 fetching
 //! the same kind of request from GitHub.
 use super::super::{BTreeMap, LargeSource, SYSTEM};
-use super::{Error, FlakeClosure, HASH, REQUEST, REV, SOURCE, archive, grammar, json, lock};
+use super::{
+    Archive, Error, FlakeClosure, HASH, REQUEST, REV, SOURCE, archive, grammar, json, lock, node,
+};
 use mise_pkg_nix_eval::verified::{
     FetchedArchive, Installable, LockedFetch, LockedFetcher, SourceOptions,
     resolve_installable_at_with_sources,
@@ -67,14 +69,32 @@ fn evaluate(fetcher: Option<&Fetcher>, value: &str) -> Result<FlakeClosure, Erro
         };
     }"#
     .replace("VALUE", value);
-    let lock = lock(json!({}), json!({}));
-    let root = archive(&[("flake.nix", &flake), ("flake.lock", &lock)]);
+    resolve(fetcher, &flake, &lock(json!({}), json!({})), &[])
+}
+
+fn resolve(
+    fetcher: Option<&Fetcher>,
+    flake: &str,
+    lock: &str,
+    inputs: &[(&str, &Archive)],
+) -> Result<FlakeClosure, Error> {
+    let root = archive(&[("flake.nix", flake), ("flake.lock", lock)]);
     let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let inputs: Vec<_> = inputs
+        .iter()
+        .map(|(label, a)| {
+            (
+                label.to_string(),
+                LargeSource::verify(&a.nar, &a.hash).unwrap(),
+            )
+        })
+        .collect();
+    let inputs: BTreeMap<_, _> = inputs.iter().map(|(l, s)| (l.clone(), s)).collect();
     Ok(resolve_installable_at_with_sources(
-        &lock,
+        lock,
         &verified,
         "",
-        &BTreeMap::new(),
+        &inputs,
         SYSTEM,
         Installable::Package("default"),
         SourceOptions {
@@ -345,5 +365,45 @@ fn shallow_git_commits_fetch_like_an_explicit_grant() {
             "{request}: {err}"
         );
     }
+    assert!(fetcher.calls().is_empty());
+}
+
+#[test]
+fn lock_trees_win_and_only_a_missing_one_is_fetched() {
+    // Nix 2.36.0 accepts a narHash in any SHA-256 encoding.
+    let files = grammar();
+    let fetcher = Fetcher::new();
+    let flake = r#"{
+        inputs.a = { url = "github:example/grammars"; flake = false; };
+        inputs.b = { url = "github:example/grammars"; flake = false; };
+        outputs = { self, ... }: {
+            packages.x86_64-linux.default = derivation {
+                name = "two"; builder = "/ignore"; system = "x86_64-linux";
+                src = builtins.fetchTree { REQUEST
+                    narHash = "69a5762a9af2f0e457783d568902b742deaeb71a3e35f73fb34e042d8f8f05ad"; };
+            };
+        };
+    }"#
+    .replace("REQUEST", REQUEST);
+    let run = |second: &Archive| {
+        let lock = lock(
+            json!({"a":node(&files),"b":node(second)}),
+            json!({"a":"a","b":"b"}),
+        );
+        resolve(
+            Some(&fetcher),
+            &flake,
+            &lock,
+            &[("a", &files), ("b", second)],
+        )
+    };
+    assert_eq!(run(&files).unwrap().sources, [SOURCE.to_owned()].into());
+    // Two lock pins disagree: an error, never a download.
+    let other = archive(&[("tree-sitter.json", "{}")]);
+    let err = run(&other).unwrap_err();
+    assert!(
+        err.to_string().contains("ambiguous builtins.fetchTree"),
+        "{err}"
+    );
     assert!(fetcher.calls().is_empty());
 }
