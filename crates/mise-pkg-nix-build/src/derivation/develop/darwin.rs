@@ -1,12 +1,16 @@
 //! Seatbelt has no bind mounts. Relocate only the validated input closure
 //! before launching its shell, keeping the writable directory separate.
 
+mod snapshot;
+
+use self::snapshot::Snapshot;
 use super::DevShellPlan;
 use crate::derivation::store::{
     private_dir, references, relocation_trees, remove_tree, store_name,
 };
 use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
+use mise_pkg_store::source::LargeSource;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -32,6 +36,38 @@ impl DevShellPlan {
         &self,
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
+    ) -> Result<Output, BuildError> {
+        self.invoke_relocated(scratch, argv, None)
+    }
+
+    /// Like [Self::run_relocated_trusted], with a disposable writable copy
+    /// of the selected project. Supply the exact [LargeSource] safe to
+    /// expose to setup and the command, for example [crate::LocalFlake::source].
+    /// All selected files are exposed, including any selected Git metadata.
+    /// No live checkout is opened. The shell hook stays disabled.
+    ///
+    /// Use a relative directory in the archive for `cwd`, or `.` for its
+    /// root. Setup starts in the separate build directory. The command runs
+    /// in the requested directory. Links must resolve within the archive,
+    /// and the working directory cannot traverse a link. Limited to
+    /// [Self::MAX_SNAPSHOT_ENTRIES] and names representable on this volume.
+    /// Leave room for the copy on disk. An interrupted run may leave data
+    /// under the caller's private scratch directory.
+    pub fn run_relocated_trusted_in_snapshot(
+        &self,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: &LargeSource<'_>,
+        cwd: &Path,
+    ) -> Result<Output, BuildError> {
+        self.invoke_relocated(scratch, argv, Some(Snapshot::new(snapshot, cwd)?))
+    }
+
+    fn invoke_relocated(
+        &self,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: Option<Snapshot<'_>>,
     ) -> Result<Output, BuildError> {
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();
@@ -60,6 +96,12 @@ impl DevShellPlan {
         fs::create_dir(&build)?;
         fs::create_dir(&work)?;
 
+        let workspace = build.join("workspace");
+        let cwd = match snapshot {
+            Some(snapshot) => snapshot.stage(&workspace)?,
+            None => work.clone(),
+        };
+
         let trees = relocation_trees(plan.closure.values());
         let objects = mise_pkg_relocate::relocate_scratch(&trees, &prefix)?;
         let mut names = BTreeMap::new();
@@ -79,7 +121,12 @@ impl DevShellPlan {
         // A development shell has only `out`.
         names.insert(plan.outputs["out"].as_str(), physical(&out)?);
         let mut command = Command::new(shell);
-        command.env_clear().args(&plan.args).arg(&work).args(argv);
+        command
+            .env_clear()
+            .args(&plan.args)
+            .arg(cwd)
+            .arg(workspace)
+            .args(argv);
         for (key, value) in &plan.env {
             command.env(key, environment_value(value, &names)?);
         }

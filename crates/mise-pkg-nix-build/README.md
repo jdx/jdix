@@ -218,6 +218,17 @@ let output = plan.run_relocated_trusted(&scratch, &["tool", "--version"])?;
 
 Keep the verified objects immutable and live. Each call relocates the selected input closure into a new private directory below `scratch`. Use a short canonical directory outside the inputs. The generated prefix needs ten bytes beyond the scratch path plus room for a slash and an alias in the shortest store path. The writable work tree is separate. Seatbelt denies network and checkout access to setup, the command and their children.
 
+To run in a writable copy of the project, pass the same in-memory selection used to evaluate the flake. For example, a Git host can select tracked files and parent directories during capture, excluding untracked files and Git metadata.
+
+```rust
+let source = local.source()?;
+let output = plan.run_relocated_trusted_in_snapshot(
+    &scratch, &["tool", "check"], &source, Path::new("src"),
+)?;
+```
+
+Use `.` for the selected tree root. The directory must exist in the archive without following links. Every link must resolve within the selection. The snapshot can contain up to `DevShellPlan::MAX_SNAPSHOT_ENTRIES` non-root entries and must round-trip on the scratch volume without changes. Both setup and the command can access all selected entries. Setup starts in the separate build directory. The command starts in the requested directory after setup. Changes affect only this invocation's private copy. Allow disk space for the copy and remove abandoned scratch after an interruption once all children have exited. The default call still exposes no project files.
+
 The shell must provide Bash and a self-contained `stdenv/setup`. The shell derivation's builder and `shellHook` never run. Pass a command name on the setup PATH and literal arguments. The call captures stdout and stderr with null stdin. Check the returned status, which includes setup. If final cleanup fails, inspect the command result and remaining directory in `BuildError::DevShellCleanup` before retrying. Structured shell roots, host interpreters such as `/bin/sh`, and inputs the relocator cannot rewrite are unsupported. There is no fallback to host Nix or an unsandboxed shell.
 
 ## Check the sandbox

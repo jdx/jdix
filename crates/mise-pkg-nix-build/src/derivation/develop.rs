@@ -7,14 +7,12 @@ use crate::{BuildError, Input};
 use crate::{SandboxError, check_sandbox, sandbox::Workspace};
 use BuildError::{Invalid, Unsupported};
 use mise_pkg_nix_eval::verified::FlakeClosure;
-#[cfg(target_os = "linux")]
 use mise_pkg_store::source::{Entry, LargeSource};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::{
     ffi::OsStr,
-    path::{Component, PathBuf},
     process::{Command, ExitStatus, Output},
 };
 
@@ -27,12 +25,13 @@ const SETUP: &str = r#"
 set -e
 readonly mise_dev_home="$NIX_BUILD_TOP"
 readonly mise_dev_dir="$1"
-shift
+readonly mise_dev_root="$2"
+shift 2
 readonly -a mise_dev_argv=("$@")
 set --
 # Check access under the actual sandbox identity before setup runs.
 if [[ $mise_dev_dir != "$mise_dev_home" ]] &&
-   [[ ! -r /workspace || ! -x /workspace || ! -r $mise_dev_dir || ! -x $mise_dev_dir ]]; then
+   [[ ! -r $mise_dev_root || ! -x $mise_dev_root || ! -r $mise_dev_dir || ! -x $mise_dev_dir ]]; then
     echo "development checkout or working directory is inaccessible in the sandbox" >&2
     exit 125
 fi
@@ -43,7 +42,7 @@ if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
 export HOME="$mise_dev_home"
 builtin cd -P -- "$mise_dev_dir" || exit 125
 [[ . -ef "$mise_dev_dir" ]] || exit 125
-if [[ $mise_dev_dir != "$mise_dev_home" && $PWD != /workspace && $PWD != /workspace/* ]]; then
+if [[ $mise_dev_dir != "$mise_dev_home" && $PWD != "$mise_dev_root" && $PWD != "$mise_dev_root"/* ]]; then
     exit 125
 fi
 "#;
@@ -76,8 +75,8 @@ exec -- "${mise_dev_argv[@]}"
 /// Like `nix develop --command`, run the tool in the environment initialized
 /// by the shell's stdenv instead of building the shell output. This is a pure,
 /// disposable environment with no host network or inherited environment.
-/// Checkout access and evaluation of the derivation's shell hook each
-/// require explicit opt-in for each Linux command.
+/// Project files require explicit opt-in per invocation. Only Linux also
+/// supports opting into a live checkout or running the shell hook.
 pub struct DevShellPlan {
     plan: StorePlan,
     hook: Option<String>,
@@ -86,6 +85,10 @@ pub struct DevShellPlan {
 }
 
 impl DevShellPlan {
+    /// Maximum number of non-root files, directories and links combined
+    /// in a development snapshot. Hosts can check this before staging inputs.
+    pub const MAX_SNAPSHOT_ENTRIES: usize = 16_384;
+
     /// Plan without running anything. Supply the selected flake closure and
     /// authenticated, immutable store objects for its direct inputs and their
     /// transitive references, including the stdenv shell. On Linux ordinary
@@ -292,10 +295,6 @@ impl DevShellPlan {
         )
     }
 
-    /// Maximum number of non-root files, directories and links combined
-    /// in a development snapshot. Hosts can check this before staging inputs.
-    pub const MAX_SNAPSHOT_ENTRIES: usize = 16_384;
-
     /// Run a command in a disposable writable copy of selected project files.
     /// Like [Self::status_trusted_in], this does not run the shell hook.
     ///
@@ -384,7 +383,7 @@ impl DevShellPlan {
         command
             .arg(format!("{SETUP}{extra}{EXEC}"))
             .arg("mise-develop");
-        let outcome = run(command.arg(cwd).args(argv));
+        let outcome = run(command.arg(cwd).arg("/workspace").args(argv));
         drop(command);
         if let Some(lower) = lower {
             let path = lower.path().to_owned();
@@ -420,6 +419,41 @@ impl CommandOutcome for Output {
     }
 }
 
+fn relative_directory(cwd: &Path) -> Result<PathBuf, BuildError> {
+    let mut directory = PathBuf::new();
+    for component in cwd.components() {
+        match component {
+            Component::Normal(name) => directory.push(name),
+            Component::CurDir => (),
+            _ => {
+                return Err(Invalid(
+                    "expected a checkout-relative working directory".into(),
+                ));
+            }
+        }
+    }
+    Ok(directory)
+}
+
+fn snapshot_directory(source: &LargeSource<'_>, cwd: &Path) -> Result<PathBuf, BuildError> {
+    let directory = relative_directory(cwd)?;
+    const MAX_ENTRIES: usize = DevShellPlan::MAX_SNAPSHOT_ENTRIES;
+    // The root itself is not copied. Check before allocating file descriptors.
+    if source.entries().nth(MAX_ENTRIES + 1).is_some() {
+        return Err(Unsupported(format!(
+            "development snapshot exceeds {MAX_ENTRIES} entries"
+        )));
+    }
+    if !source.entries().any(|(path, node)| {
+        path == directory.as_os_str().as_encoded_bytes() && matches!(node, Entry::Directory)
+    }) {
+        return Err(Invalid(
+            "expected a directory in the checkout snapshot".into(),
+        ));
+    }
+    Ok(directory)
+}
+
 #[cfg(target_os = "linux")]
 struct Checkout<'a> {
     root: Workspace<'a>,
@@ -428,45 +462,10 @@ struct Checkout<'a> {
 
 #[cfg(target_os = "linux")]
 impl<'a> Checkout<'a> {
-    fn directory(cwd: &Path) -> Result<PathBuf, BuildError> {
-        let mut directory = PathBuf::from("/workspace");
-        for component in cwd.components() {
-            match component {
-                Component::Normal(name) => directory.push(name),
-                Component::CurDir => (),
-                _ => {
-                    return Err(Invalid(
-                        "expected a checkout-relative working directory".into(),
-                    ));
-                }
-            }
-        }
-
-        Ok(directory)
-    }
-
     fn snapshot(source: &'a LargeSource<'a>, cwd: &Path) -> Result<Self, BuildError> {
-        let directory = Self::directory(cwd)?;
-        const MAX_ENTRIES: usize = DevShellPlan::MAX_SNAPSHOT_ENTRIES;
-        // The root itself is not copied. Check before allocating file descriptors.
-        if source.entries().nth(MAX_ENTRIES + 1).is_some() {
-            return Err(Unsupported(format!(
-                "development snapshot exceeds {MAX_ENTRIES} entries"
-            )));
-        }
-        let relative = directory
-            .strip_prefix("/workspace")
-            .expect("checked directory");
-        if !source.entries().any(|(path, node)| {
-            path == relative.as_os_str().as_encoded_bytes() && matches!(node, Entry::Directory)
-        }) {
-            return Err(Invalid(
-                "expected a directory in the checkout snapshot".into(),
-            ));
-        }
         Ok(Self {
             root: Workspace::Snapshot(source),
-            cwd: directory,
+            cwd: Path::new("/workspace").join(snapshot_directory(source, cwd)?),
         })
     }
 
@@ -482,7 +481,7 @@ impl<'a> Checkout<'a> {
         {
             return Err(Invalid("expected an absolute checkout directory".into()));
         }
-        let directory = Self::directory(cwd)?;
+        let directory = Path::new("/workspace").join(relative_directory(cwd)?);
         // Pin the mount source without following links in any component.
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let root = openat2(CWD, root, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
