@@ -214,6 +214,10 @@ printf 'example.org/module\n' > "$4/modules.txt"
     let dir = dirs.store.parent().unwrap();
     let file = dir.join("receipt");
     let digest = receipt.publish(&file).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(record["version"], 6);
+    assert_eq!(record["inputs"]["target"]["GoVendor"]["drv"], drv);
+    assert_eq!(record["inputs"]["target"]["GoVendor"]["toolchain"], go);
     drop(cache);
     fs::rename(dirs.store.join(base(&go)), dirs.store.join("unavailable")).unwrap();
     let receipt = LocalBuildReceipt::open(&file, digest).unwrap();

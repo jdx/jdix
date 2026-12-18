@@ -33,7 +33,7 @@ struct Inputs {
     narinfos: BTreeMap<String, Option<String>>,
 }
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 /// Only the version, read before the rest of a receipt.
 #[derive(Deserialize)]
