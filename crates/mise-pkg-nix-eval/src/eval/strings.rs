@@ -309,13 +309,12 @@ impl<'a> Eval<'a> {
                 } else {
                     None
                 };
-                // As in merge_context, an ordinary grant wins over a
-                // filtered one for the same store path.
-                if grant.is_some()
-                    && (deps.archive_copy.is_none()
-                        || (self.restricted_grant(&deps.archive_copy)
-                            && !self.restricted_grant(&grant)))
-                {
+                // The latest grant applies, except that a filtered grant
+                // never replaces an ordinary one for the same store path.
+                let keep = deps.archive_copy.is_some()
+                    && !self.restricted_grant(&deps.archive_copy)
+                    && self.restricted_grant(&grant);
+                if grant.is_some() && !keep {
                     deps.archive_copy = grant;
                 }
             }
