@@ -934,6 +934,23 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different_evaluation"):
             candidates.resolve(hint, self.system, build, {"revision": self.revision, "evaluation": 8}, {92})
 
+    def test_failed_build_with_another_name_is_not_retried(self):
+        hint = dict(attr="demo", version="1.2", name="demo-1.2", output="out", paths=[self.demo])
+        build = dict(job="demo." + self.system, system=self.system, project="nixpkgs", jobset="unstable",
+                     id=92, jobsetevals=[8], finished=1, buildstatus=1, nixname="other-1.2", buildoutputs={})
+        source = {"revision": self.revision, "evaluation": 8}
+        with self.assertRaisesRegex(ValueError, "^wrong_build_name$") as caught:
+            candidates.resolve(hint, self.system, build, source, {92})
+        self.assertNotIsInstance(caught.exception, candidates.FailedBuild)
+        build["nixname"] = hint["name"]
+        with self.assertRaisesRegex(candidates.FailedBuild, "^unsuccessful_build$"):
+            candidates.resolve(hint, self.system, build, source, {92})
+        # An unfinished build keeps its delayed retry whatever its name.
+        build.update(finished=0, nixname="other-1.2")
+        with self.assertRaisesRegex(ValueError, "^unsuccessful_build$") as caught:
+            candidates.resolve(hint, self.system, build, source, {92})
+        self.assertNotIsInstance(caught.exception, candidates.FailedBuild)
+
     def test_rejects_job_observation_from_other_eval(self):
         job = "demo.x86_64-linux"
         jobs = candidates.Capture(self.capture / "hydra")

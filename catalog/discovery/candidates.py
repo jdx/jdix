@@ -87,9 +87,10 @@ def resolve(hint, system, build, source, members):
         and type(build["buildstatus"]) is int and build["buildstatus"] >= 0,
         "unsuccessful_build",
     )
+    # A finished build of another name is not this job's failure to retry.
+    require(build["nixname"] == hint["name"], "wrong_build_name")
     if build["buildstatus"] != 0:
         raise FailedBuild("unsuccessful_build")
-    require(build["nixname"] == hint["name"], "wrong_build_name")
     outputs = build["buildoutputs"]
     require(output in outputs and (output == "bin" or "bin" not in outputs), "wrong_build_output")
     path = outputs[output]["path"]
