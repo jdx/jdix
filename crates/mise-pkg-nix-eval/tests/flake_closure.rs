@@ -477,6 +477,62 @@ fn files_interpolated_in_filtered_views_of_inputs_are_exported() {
     assert_eq!(result.generated_sources.get(&file), Some(&nar));
 }
 
+// A subdirectory grant and a root grant can name one store path: a copy of
+// ./lib's root keeps its complete basename, and ./<that basename> holds the
+// same files. The later grant applies within one interpolation, and either
+// order resolves the same child directory and file.
+#[test]
+fn root_and_subdirectory_grants_for_one_store_path_resolve_in_either_order() {
+    let lib = [("default.nix", "./."), ("child/default.nix", "./.")];
+    let alone = archive(&lib);
+    let copied = LargeSource::verify(&alone.nar, &alone.hash)
+        .unwrap()
+        .named_path_metered("", "lib", |_| Ok(()))
+        .unwrap();
+    let twin = copied.rsplit('/').next().unwrap();
+    let flake = r#"{
+      outputs = { self }: let
+        sub = ./TWIN;
+        root = import "${./lib}";
+        first = s: builtins.substring 0 (builtins.stringLength "${sub}") s;
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        values = VALUES;
+      }; };
+    }"#
+    .replace("TWIN", twin);
+    let mut files = Vec::new();
+    for (name, text) in lib {
+        files.push((format!("lib/{name}"), text));
+        files.push((format!("{twin}/{name}"), text));
+    }
+    let evaluate = |values: &str| {
+        let flake = flake.replace("VALUES", values);
+        let mut entries = vec![("flake.nix", flake.as_str())];
+        entries.extend(files.iter().map(|(name, text)| (name.as_str(), *text)));
+        let root = archive(&entries);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"]["values"].clone())
+    };
+    let names = evaluate(r#"[ "${sub}" "${root}" ]"#).unwrap();
+    let names: Vec<_> = names.as_str().unwrap().split(' ').collect();
+    // Both name the copy of ./lib's copied root, not ./lib's own copy.
+    assert_eq!(names[0], names[1]);
+    assert!(names[0].ends_with(&format!("-{twin}")));
+    let child = |s: &str| {
+        evaluate(&format!(
+            r#"[ "${{import "${{{s}}}/child"}}" (builtins.readFile "${{{s}}}/./child/default.nix") ]"#
+        ))
+    };
+    let expected = child(r#""${root}""#).unwrap();
+    assert_eq!(child(r#"first "${sub}${root}""#).unwrap(), expected);
+    assert_eq!(child(r#"first "${root}${sub}""#).unwrap(), expected);
+}
+
 // A module inside a filtered copy that interpolates its own root makes a
 // renamed copy of the filtered archive, which the closure exports.
 #[test]
