@@ -244,13 +244,25 @@ impl LocalFlake {
     /// charging each label. Only regular flake.nix files enter the parser, up
     /// to 128 files and 1 MiB total, regardless of [Self::with_closure_profile].
     /// Every input needs an independent pin. Linked input manifests, ancestor
-    /// aliases and declarations requesting Git submodules are unsupported.
+    /// aliases and expanded Git snapshots are unsupported. Declarations
+    /// requesting submodules also fail.
     /// A missing entry is an error. No downloads, writes or output evaluation.
     /// This grants no permissions. Fetch and verify again before evaluation.
     pub fn check_cached_declarations(
         &self,
         cache: &dyn crate::SourceCache,
     ) -> Result<(), BuildError> {
+        // File-map reconciliation assumes submodules are disabled. Do not
+        // let an explicit false declaration pass on an expanded snapshot.
+        if self
+            .git
+            .as_ref()
+            .is_some_and(LocalGitRevision::has_submodules)
+        {
+            return Err(BuildError::Unsupported(
+                "cached declaration checks cannot bind expanded Git snapshots".into(),
+            ));
+        }
         let root = self.source()?;
         let path = if self.flake_dir.is_empty() {
             "flake.nix".into()

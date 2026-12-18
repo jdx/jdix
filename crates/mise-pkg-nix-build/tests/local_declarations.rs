@@ -219,3 +219,23 @@ fn file_maps_cannot_bind_ancestor_inputs_or_enable_submodules() {
     .unwrap();
     assert!(check().is_err());
 }
+
+#[test]
+fn expanded_snapshots_cannot_claim_submodules_are_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("flake.nix"),
+        "{ inputs.self.submodules = false; outputs = args: {}; }",
+    )
+    .unwrap();
+    let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+    root.check_cached_declarations(&Cache(None)).unwrap();
+    let hash = root.nar_hash().to_owned();
+    let expanded = root
+        .with_git_submodules(&"a".repeat(40), 1, None, &hash)
+        .unwrap();
+    let err = expanded
+        .check_cached_declarations(&Cache(None))
+        .unwrap_err();
+    assert!(err.to_string().contains("expanded Git snapshot"));
+}
