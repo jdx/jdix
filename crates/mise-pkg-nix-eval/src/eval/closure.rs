@@ -368,13 +368,13 @@ impl<'a> Eval<'a> {
             if let Some(nar) = nar {
                 generated_sources.insert(path, nar);
             } else if !self.identities.persistent_copies.contains(&path)
-                && self
-                    .imports
-                    .as_ref()
-                    .is_some_and(|i| i.bundle.is_import_tree(tree))
+                && self.imports.as_ref().is_some_and(|i| {
+                    i.bundle.is_import_tree(tree) || i.bundle.filtered_copy(tree).is_some()
+                })
             {
                 // A symlink at the root of a source NAR cannot be installed.
-                // Never return a graph whose private input vanished on return.
+                // Never return a graph whose private input vanished on return,
+                // or a link that no whole snapshot can stage.
                 return Err(Error::Unsupported(
                     "imported symlink as a standalone source",
                 ));
