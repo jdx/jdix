@@ -153,23 +153,25 @@ def sbpl_string(path):
 def run_limited(cmd, limit, grace, **kwargs):
     """Run `cmd` in a new process group and return its exit status, or 124 as
     timeout(1) does after `limit` seconds. Then the whole group gets SIGTERM,
-    and SIGKILL `grace` seconds later, so the programs it started stop too.
-    Pass files, not pipes, for output: a descendant that left the group could
-    otherwise hold a pipe open."""
+    and SIGKILL once it has had `grace` seconds to exit, so the programs it
+    started stop too. A descendant that leaves the group gets neither; pass
+    files, not pipes, for output, which such a process could hold open."""
     proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
     try:
         return proc.wait(limit)
     except subprocess.TimeoutExpired:
         pass
-    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, None)):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            break
-        try:
-            proc.wait(wait)
-        except subprocess.TimeoutExpired:
-            pass
+    deadline = time.monotonic() + grace
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        # The leader may exit first; the rest of the group gets the full time.
+        while time.monotonic() < deadline:
+            proc.poll()
+            os.killpg(proc.pid, 0)
+            time.sleep(0.1)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     proc.wait()
     return 124
 
