@@ -240,10 +240,17 @@ impl StorePlan {
                 result => result?,
             }
         }
+        // A reader still blocked in a write to the caller's full stderr
+        // cannot be interrupted without changing stderr for the whole
+        // process: leave it to finish when the caller reads again.
         if logged.recv_timeout(Duration::from_secs(1)).is_err() {
             stop.store(true, Ordering::Relaxed);
+            if logged.recv_timeout(Duration::from_secs(1)).is_ok() {
+                let _ = reader.join();
+            }
+        } else {
+            let _ = reader.join();
         }
-        let _ = reader.join();
         if !status.success() {
             return Err(BuildError::Failed(status));
         }
@@ -302,8 +309,9 @@ impl StorePlan {
 
 /// Copy a build log to stderr until every writer has exited, or until
 /// `stop` once the builder has, when a process that left its group holds
-/// the pipe open or the caller's stderr is full. A failed write drops the
-/// rest rather than stall the builder.
+/// the pipe open or the caller's stderr is full. `stop` is checked between
+/// writes, not during one. A failed write drops the rest rather than stall
+/// the builder.
 fn forward(log: io::PipeReader, stop: &AtomicBool) {
     let mut buffer = [0; 8192];
     while wait(&log, PollFlags::IN, stop) {
@@ -313,7 +321,6 @@ fn forward(log: io::PipeReader, stop: &AtomicBool) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        // A pipe that polls writable takes this much without blocking.
         for chunk in buffer[..read].chunks(512) {
             if !wait(io::stderr(), PollFlags::OUT, stop) || io::stderr().write_all(chunk).is_err() {
                 return;

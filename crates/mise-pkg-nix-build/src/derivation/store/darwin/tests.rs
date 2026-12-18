@@ -340,12 +340,12 @@ impl Placed {
             .create_new(true)
             .open(&lock)
             .unwrap_or_else(|e| panic!("{} is held by another test run: {e}", lock.display()));
-        let placed = Placed(lock);
-        assert!(
-            Path::new(MULTI_STORE).symlink_metadata().is_err(),
-            "{MULTI_STORE} exists; remove it to run this test"
-        );
-        placed
+        // Arm the guard only once nothing else is at the path.
+        if Path::new(MULTI_STORE).symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&lock);
+            panic!("{MULTI_STORE} exists; remove it to run this test");
+        }
+        Placed(lock)
     }
 }
 
