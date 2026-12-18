@@ -271,8 +271,14 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     // writes it: five ints, then code, consts, names, localsplusnames,
     // localspluskinds, filename, name and qualname, firstlineno, linetable
     // and exceptiontable. Two constants end at the store root right before
-    // the name-byte tags `N` and `r`, and a 3.15 frozendict holds another.
-    let build = |magic: u16, flags: u32, code: u8, string: &dyn Fn(&str) -> Vec<u8>| {
+    // the name-byte tags `N` and `r`, and a dict holds another. From 3.14 the
+    // `N` is in a slice, and from 3.15 the dict is a frozendict.
+    let build = |magic: u16,
+                 flags: u32,
+                 code: u8,
+                 string: &dyn Fn(&str) -> Vec<u8>,
+                 slice: bool,
+                 dict: u8| {
         let mut data = magic.to_le_bytes().to_vec();
         data.extend_from_slice(b"\r\n");
         data.extend(flags.to_le_bytes());
@@ -281,9 +287,12 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         data.extend([0; 20]);
         data.extend(b"s\0\0\0\0)\x05");
         data.extend(string(path));
+        data.extend(if slice { b":N".as_slice() } else { b"" });
         data.push(b'N');
+        data.extend(if slice { b"N".as_slice() } else { b"" });
         data.extend(string(path));
-        data.extend(b"r\0\0\0\0}");
+        data.extend(b"r\0\0\0\0");
+        data.push(dict);
         data.extend(string(path));
         data.extend(string("v"));
         data.extend(b"0)\0)\0s\0\0\0\0");
@@ -294,26 +303,28 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         data.extend(b"s\0\0\0\0s\0\0\0\0");
         data
     };
-    let pyc = |magic: u16, flags: u32, code: u8| build(magic, flags, code, &short);
-    // 3.12, 3.14 and 3.15: checked hash-based files become unchecked.
-    for (magic, flags, code, after) in [(3531, 3, 0xe3, 1), (3627, 1, 0xe3, 1), (3666, 0, b'c', 0)]
-    {
+    let tags = |magic: u16| (magic >= 3608, if magic >= 3650 { b'}' } else { b'{' });
+    let pyc = |magic: u16, flags: u32, code: u8| {
+        let (slice, dict) = tags(magic);
+        build(magic, flags, code, &short, slice, dict)
+    };
+    // 3.12, 3.14 and 3.15 with each kind of header, whose flags stay.
+    for (magic, flags, code) in [(3531, 3, 0xe3), (3627, 1, 0xe3), (3666, 0, b'c')] {
         let original = pyc(magic, flags, code);
         let mut data = original.clone();
         let mut report = Report::default();
         assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
         assert_eq!(report.python_bytecode_changed, 1);
         assert_eq!(data.len(), original.len());
-        assert_eq!(data[..4], original[..4]);
-        assert_eq!(data[4..8], u32::to_le_bytes(after));
-        let restored = String::from_utf8_lossy(&data[8..]).replace(&*local, path);
-        assert_eq!(restored, String::from_utf8_lossy(&original[8..]));
+        let restored = String::from_utf8_lossy(&data).replace(&*local, path);
+        assert_eq!(restored, String::from_utf8_lossy(&original));
         let text = String::from_utf8_lossy(&data);
         assert_eq!(text.matches(&*local).count(), 4);
         assert!(!text.contains(path.as_str()));
     }
     // Python 3.10 or 3.16, Python 2, unknown flags, something other than a code
-    // object, a truncated stream and a trailing byte.
+    // object, a truncated stream, a trailing byte, and a slice or frozendict
+    // before the version that added it.
     let mut truncated = pyc(3531, 3, 0xe3);
     truncated.pop();
     let mut trailing = pyc(3531, 3, 0xe3);
@@ -326,6 +337,8 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         pyc(3627, 3, b's'),
         truncated,
         trailing,
+        build(3531, 3, 0xe3, &short, true, b'{'),
+        build(3627, 3, 0xe3, &short, true, b'}'),
     ] {
         assert!(binary::rewrite(&mut data, &paths, &mut Report::default()).is_err());
     }
@@ -335,21 +348,23 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     let mut data = pyc(3531, 3, 0xe3);
     let error = binary::rewrite(&mut data, &unicode, &mut Report::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
-    let mut data = build(3531, 3, 0xe3, &utf8);
+    let mut data = build(3531, 3, 0xe3, &utf8, false, b'{');
     let mut report = Report::default();
     binary::rewrite(&mut data, &unicode, &mut report).unwrap();
     assert_eq!(report.python_bytecode_changed, 1);
     let local = unicode.by_source[path].display().to_string();
     assert_eq!(String::from_utf8_lossy(&data).matches(&*local).count(), 4);
-    // The walk keeps its own stack: constants nested in 1990 tuples
-    // relocate on a 64 KiB thread, and a far deeper stream is refused.
+    // CPython's limit of 2000 levels: the dict's entries sit in the code
+    // object, the consts tuple and the dict, so 1996 more tuples reach it
+    // exactly. The walk keeps its own stack, so they relocate on a 64 KiB
+    // thread, and one more tuple is refused.
     let nested = |depth: usize| {
         let mut data = pyc(3531, 3, 0xe3);
         // After the header, the code tag, five ints and the empty code.
         data.splice(42..42, b")\x01".repeat(depth));
         data
     };
-    let mut data = nested(1990);
+    let mut data = nested(1996);
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(64 << 10)
@@ -360,7 +375,7 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
             .join()
             .unwrap();
     });
-    let mut data = nested(100_000);
+    let mut data = nested(1997);
     let error = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
 }

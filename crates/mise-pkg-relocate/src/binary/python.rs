@@ -7,10 +7,13 @@ use crate::unsupported;
 use std::io;
 use std::ops::Range;
 
-// The walk keeps its own stack, so deep input cannot exhaust the thread's.
-// A nesting level queues at most four entries, so this bound still admits
-// CPython's own marshal nesting limit of 2000.
-const MAX_PENDING: usize = 4 * 2000;
+// CPython's own limit on marshal nesting. The walk keeps its own stack, a
+// few entries per level, so deep input cannot exhaust the thread's.
+const MAX_DEPTH: usize = 2000;
+// Slice constants from 3.14a1 (magic 3608), and frozendicts from 3.15, which
+// starts at magic 3650.
+const SLICE: u16 = 3608;
+const FROZENDICT: u16 = 3650;
 
 /// Rewrites each string payload after the 16-byte header with `rewrite` and
 /// returns whether any changed. The stream must end with its object.
@@ -18,8 +21,10 @@ pub(super) fn rewrite(
     bytes: &mut [u8],
     rewrite: impl FnMut(&mut [u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
+    let magic = u16::from_le_bytes([bytes[0], bytes[1]]);
     let mut walk = Walk {
         bytes,
+        magic,
         at: 16,
         rewrite,
         changed: false,
@@ -37,6 +42,7 @@ fn malformed() -> io::Error {
 
 struct Walk<'a, F> {
     bytes: &'a mut [u8],
+    magic: u16,
     at: usize,
     rewrite: F,
     changed: bool,
@@ -87,28 +93,29 @@ impl<F: FnMut(&mut [u8]) -> io::Result<bool>> Walk<'_, F> {
     }
 
     fn run(&mut self) -> io::Result<()> {
-        let mut pending = vec![Pending::Objects(1)];
+        let mut pending = vec![Pending::Objects(1, 1)];
         while let Some(next) = pending.pop() {
             match next {
-                Pending::Objects(0) => {}
-                Pending::Objects(count) => {
-                    pending.push(Pending::Objects(count - 1));
-                    self.object(&mut pending)?;
+                Pending::Objects(0, _) => {}
+                Pending::Objects(_, depth) if depth > MAX_DEPTH => return Err(malformed()),
+                Pending::Objects(count, depth) => {
+                    pending.push(Pending::Objects(count - 1, depth));
+                    self.object(depth + 1, &mut pending)?;
                 }
                 Pending::Skip(len) => self.skip(len)?,
-                Pending::Pairs if self.bytes.get(self.at) == Some(&b'0') => self.at += 1,
-                Pending::Pairs => pending.extend([Pending::Pairs, Pending::Objects(2)]),
-            }
-            if pending.len() > MAX_PENDING {
-                return Err(malformed());
+                Pending::Pairs(_) if self.bytes.get(self.at) == Some(&b'0') => self.at += 1,
+                Pending::Pairs(depth) => {
+                    pending.extend([Pending::Pairs(depth), Pending::Objects(2, depth)]);
+                }
             }
         }
         Ok(())
     }
 
     // Types from CPython's marshal.c; the high bit only marks a reference.
-    // Nested objects are queued in `pending`, last to read first.
-    fn object(&mut self, pending: &mut Vec<Pending>) -> io::Result<()> {
+    // Nested objects are queued in `pending`, last to read first, at `inner`
+    // depth.
+    fn object(&mut self, inner: usize, pending: &mut Vec<Pending>) -> io::Result<()> {
         match self.byte()? as u8 & 0x7f {
             b'0' | b'N' | b'F' | b'T' | b'S' | b'.' => {}
             b'i' | b'r' => self.skip(4)?,
@@ -136,19 +143,23 @@ impl<F: FnMut(&mut [u8]) -> io::Result<bool>> Walk<'_, F> {
                 let len = self.byte()?;
                 self.string(len, true)?;
             }
-            b'(' | b'[' | b'<' | b'>' => pending.push(Pending::Objects(self.count()?)),
-            b')' => pending.push(Pending::Objects(self.byte()?)),
-            b':' => pending.push(Pending::Objects(3)),
-            // Key and value pairs up to a NULL key: a dict or, from 3.15,
-            // a frozendict.
-            b'{' | b'}' => pending.push(Pending::Pairs),
+            b'(' | b'[' | b'<' | b'>' => pending.push(Pending::Objects(self.count()?, inner)),
+            b')' => pending.push(Pending::Objects(self.byte()?, inner)),
+            b':' if self.magic >= SLICE => pending.push(Pending::Objects(3, inner)),
+            // Key and value pairs up to a NULL key: a dict or a frozendict.
+            b'{' => pending.push(Pending::Pairs(inner)),
+            b'}' if self.magic >= FROZENDICT => pending.push(Pending::Pairs(inner)),
             // 3.11+: argcount, posonlyargcount, kwonlyargcount, stacksize
             // and flags; code, consts, names, localsplusnames,
             // localspluskinds, filename, name and qualname; firstlineno;
             // linetable and exceptiontable.
             b'c' => {
                 self.skip(5 * 4)?;
-                pending.extend([Pending::Objects(2), Pending::Skip(4), Pending::Objects(8)]);
+                pending.extend([
+                    Pending::Objects(2, inner),
+                    Pending::Skip(4),
+                    Pending::Objects(8, inner),
+                ]);
             }
             _ => return Err(malformed()),
         }
@@ -156,8 +167,9 @@ impl<F: FnMut(&mut [u8]) -> io::Result<bool>> Walk<'_, F> {
     }
 }
 
+// Objects and key-value pairs carry the depth they are read at.
 enum Pending {
-    Objects(usize),
+    Objects(usize, usize),
     Skip(usize),
-    Pairs,
+    Pairs(usize),
 }

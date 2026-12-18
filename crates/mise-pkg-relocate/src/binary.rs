@@ -26,13 +26,9 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
         {
             return Ok(false);
         }
-        // The relocated file is what compiling the relocated source would
-        // give, but a checked file would compare it against the source's
-        // original hash and recompile, so trust it as nixpkgs' unchecked
-        // files are trusted. Store trees are immutable.
-        if bytes[4] == 3 {
-            bytes[4] = 1;
-        }
+        // The header keeps its flags. A checked file still matches a source
+        // without store paths, which keeps its hash, and CPython recompiles
+        // from any relocated or stale source rather than trusting the cache.
         report.python_bytecode_changed += 1;
         return Ok(false);
     }
