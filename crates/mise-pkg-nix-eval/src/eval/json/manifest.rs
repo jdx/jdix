@@ -37,18 +37,23 @@ impl<'a> Eval<'a> {
     // Require a large catalog first, then allow up to three companion
     // tables, all sharing the same source, record and forcing budgets.
     pub(in crate::eval) fn index_manifest(&mut self, source: &'a str) -> bool {
-        let docs = &self.manifest.documents;
         let size = source.len();
-        let eligible = if docs.is_empty() {
-            size > self.json_bytes
-        } else {
-            (MIN_COMPANION..=self.json_bytes).contains(&size)
-        };
-        if !eligible
+        if size < MIN_COMPANION || (self.manifest.documents.is_empty() && size <= self.json_bytes) {
+            return false;
+        }
+        // Distinct paths and trees can contain identical data. Charge the
+        // comparison, but spend catalog bytes and record slots only once.
+        if self.charge(size).is_err() {
+            return false;
+        }
+        if self.manifest.lookup(source).is_some() {
+            return true;
+        }
+        let docs = &self.manifest.documents;
+        if (!docs.is_empty() && size > self.json_bytes)
             || docs.len() >= MAX_DOCUMENTS
             || docs.iter().map(|(s, _)| s.len()).sum::<usize>() + size
                 > crate::archive::MAX_MANIFEST
-            || self.charge(size).is_err()
         {
             return false;
         }

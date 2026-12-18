@@ -247,7 +247,8 @@ impl FlakeClosure {
 ///
 /// A verified `readFile` can index one catalog larger than 3 MiB and up to
 /// three subsequent catalogs of 64 KiB to 3 MiB each, up to 8 MiB combined
-/// outside the ordinary byte budget. Each is a JSON object of up to 32
+/// outside the ordinary byte budget. Identical files share a catalog across
+/// paths and trees. Each is a JSON object of up to 32
 /// tables, with up to 40,960 object or string records across all catalogs
 /// including overwritten entries. Table and record names may use 512 bytes.
 /// All records are validated at read time. `fromJSON` on the same text
