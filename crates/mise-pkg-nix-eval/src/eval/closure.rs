@@ -287,6 +287,9 @@ impl<'a> Eval<'a> {
         output_name: Option<String>,
         program: Option<String>,
     ) -> Result<Evaluated> {
+        // Selection has forced all required paths. Release the thunks before
+        // expanding each reachable input edge into its version 4 JSON object.
+        self.heap = Vec::new();
         let mut records = self.identities.records.take().unwrap_or_default();
         let mut derivations = BTreeMap::new();
         let mut sources = BTreeSet::new();
@@ -298,9 +301,7 @@ impl<'a> Eval<'a> {
             let record = records
                 .remove(&path)
                 .ok_or(Error::Unsupported("unknown input derivation"))?;
-            pending.extend(record.inputs);
-            sources.extend(record.sources);
-            derivations.insert(path, (record.outputs, record.json));
+            derivations.insert(path, record.finish(&mut pending, &mut sources));
         }
         let mut generated_sources = std::mem::take(&mut self.identities.generated_sources);
         generated_sources.retain(|path, _| sources.contains(path));
