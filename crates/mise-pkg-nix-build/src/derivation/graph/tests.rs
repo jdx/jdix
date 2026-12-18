@@ -168,6 +168,44 @@ fn pass_as_file_matches_nix_and_keeps_references_checked() {
 }
 
 #[test]
+fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
+    let context = Context {
+        builds: &builds,
+        pool: &Pool::new(&inputs.objects).unwrap(),
+        sandbox_paths: &inputs.sandbox_paths,
+    };
+    let prepare = |message: String| {
+        let mut doc = document();
+        let drv = &mut doc["derivations"][SEED];
+        drv["env"]["message"] = json!(message);
+        let drv: Derivation = serde_json::from_value(drv.take()).unwrap();
+        StorePlan::prepare(&drv, b"fixture", &context, &inputs.bindings)
+    };
+    // nixpkgs' Haskell builder runs `echo "Build with ${ghc}."`. Nix finds
+    // references by hash, and a hash names one object.
+    for message in [
+        format!("Build with {TOOL}."),
+        format!("{TOOL}.d/{TOOL}-extra and {TOOL}_x"),
+    ] {
+        let plan = prepare(message.clone()).unwrap_or_else(|e| panic!("{message}: {e}"));
+        assert_eq!(plan.env["message"], message);
+    }
+    // A different hash, or a name that only shares a prefix with no
+    // bound object, is still unbound.
+    for message in [
+        "Build with /nix/store/99999999999999999999999999999999-tool.".to_owned(),
+        format!("{}x.", &TOOL[..TOOL.len() - 2]),
+    ] {
+        assert!(
+            matches!(prepare(message.clone()), Err(Invalid(s)) if s.contains("unbound")),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn plans_only_a_complete_acyclic_graph_before_running_anything() {
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");

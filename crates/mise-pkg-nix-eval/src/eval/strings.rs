@@ -238,10 +238,16 @@ impl<'a> Eval<'a> {
                 self.charge(512 + literal.target_len())?;
                 let (tree, path) = literal.target();
                 let (source, root) = self.archive(tree)?;
-                // A locked flake already resides at <hash>-source. Copying
-                // its root keeps that complete basename, unlike the first
-                // import of a standalone archive named "source".
-                let flake_root = path.is_empty() && self.identities.records.is_some();
+                // A locked flake already resides at <hash>-source, and a
+                // filtered copy at <hash>-<name>. Copying either root keeps
+                // that complete basename, unlike the first import of a
+                // standalone archive named "source".
+                let flake_root = path.is_empty()
+                    && (self.identities.records.is_some()
+                        || self
+                            .imports
+                            .as_ref()
+                            .is_some_and(|i| i.bundle.filtered_copy(tree).is_some()));
                 let charge = |bytes| {
                     self.charge(bytes + 32)
                         .map_err(|_| ErrorKind::QuotaExceeded.into())
@@ -265,7 +271,18 @@ impl<'a> Eval<'a> {
                 if flake_root {
                     bundle.register_root_copy(tree, &copied)?;
                 }
-                if self.identities.records.is_some() {
+                // The root of a filtered view keeps no archive bytes. Export
+                // the filtered copy's archive under the new name instead.
+                let filtered_root = flake_root && bundle.filtered_copy(tree).is_some();
+                if filtered_root && let Some(nar) = self.identities.generated_sources.get(root) {
+                    let nar = nar.clone();
+                    self.charge(nar.len())?;
+                    self.identities
+                        .generated_sources
+                        .entry(copied.clone())
+                        .or_insert(nar);
+                }
+                if self.identities.records.is_some() && !filtered_root {
                     let imported = bundle.is_import_tree(tree);
                     // An identical copy may come from the project or a locked
                     // input as well as from a temporary generated archive.
@@ -274,7 +291,11 @@ impl<'a> Eval<'a> {
                         self.charge(128 + copied.len())?;
                         self.identities.persistent_copies.insert(copied.clone());
                     }
-                    if imported || (!flake_root && bundle.is_local_root_tree(tree)) {
+                    // A filtered view of a locked input is neither, but the
+                    // closure must still export its retained files.
+                    let local =
+                        bundle.is_local_root_tree(tree) || bundle.filtered_copy(tree).is_some();
+                    if imported || (!flake_root && local) {
                         self.identities
                             .copied_subpaths
                             .entry(copied.clone())
@@ -284,10 +305,20 @@ impl<'a> Eval<'a> {
                 output.text.push_str(&copied);
                 let deps = output.context.dependencies(copied.into());
                 deps.path = true;
-                if literal.target_len() == 0 {
-                    deps.archive_copy = Some(super::context::ArchiveCopy::Root(tree));
+                let grant = if literal.target_len() == 0 {
+                    Some(super::context::ArchiveCopy::Root(tree))
                 } else if self.identities.records.is_some() {
-                    deps.archive_copy = Some(super::context::ArchiveCopy::Subpath(literal));
+                    Some(super::context::ArchiveCopy::Subpath(literal))
+                } else {
+                    None
+                };
+                // The latest grant applies, except that a filtered grant
+                // never replaces an ordinary one for the same store path.
+                let keep = deps.archive_copy.is_some()
+                    && !self.restricted_grant(&deps.archive_copy)
+                    && self.restricted_grant(&grant);
+                if grant.is_some() && !keep {
+                    deps.archive_copy = grant;
                 }
             }
             Head::Path(_) => return Err(Error::Unsupported("path string coercion")),

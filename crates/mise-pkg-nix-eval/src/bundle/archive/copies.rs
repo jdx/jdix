@@ -4,23 +4,38 @@ use std::cell::{Cell, OnceCell, RefCell};
 impl<'a> Bundle<'a> {
     /// Resolve an issued copy only within its originating input. Identical
     /// root and dependency subtrees must retain separate module caches.
-    pub(crate) fn copy_tree(&self, origin: TreeId, root: &str) -> Option<TreeId> {
+    /// A filtered view and an ordinary copy with the same store path stay
+    /// apart, because only the ordinary copy can copy its subdirectories.
+    pub(crate) fn copy_tree(&self, origin: TreeId, root: &str, filtered: bool) -> Option<TreeId> {
         let archives = self.archive.as_ref()?;
         let source = archives.tree(origin).ok()?.source;
         archives
             .trees
             .iter()
             .map_while(OnceCell::get)
-            .position(|entry| entry.source == source && entry.root == root)
+            .position(|entry| {
+                entry.source == source && entry.root == root && entry.filtered.is_some() == filtered
+            })
             .map(TreeId)
     }
 
-    /// Full root copies share their source and retain independent module caches.
+    /// The filtered copy a mounted read-only view shows, if any.
+    pub(crate) fn filtered_copy(&self, tree: TreeId) -> Option<Rc<crate::eval::FilteredCopy>> {
+        self.archive.as_ref()?.tree(tree).ok()?.filtered.clone()
+    }
+
+    /// Full root copies share their source and retain independent module
+    /// caches. A copy of a filtered view stays a filtered view.
     pub(crate) fn register_root_copy(&self, tree: TreeId, root: &str) -> Result<()> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let original = archives.tree(tree)?;
         if !original.copied.get() {
-            archives.mount(original.source, original.storage.clone(), root)?;
+            archives.mount(
+                original.source,
+                original.storage.clone(),
+                root,
+                original.filtered.clone(),
+            )?;
             original.copied.set(true);
         }
         Ok(())
@@ -60,12 +75,69 @@ impl<'a> Bundle<'a> {
             original.source,
             Storage::Directory(Rc::new(directory)),
             root,
+            None,
+        )
+    }
+
+    /// Mount a read-only view of a filtered directory copy at its store
+    /// path. Lookups see only entries the filter kept, and copies of its
+    /// subdirectories fail. See [mise_pkg_store::source::LargeSource::filtered_directory_metered].
+    pub(crate) fn register_filtered_copy(
+        &self,
+        copy: &Rc<crate::eval::FilteredCopy>,
+        root: &str,
+        mut charge: impl FnMut(usize) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
+        let original = archives.tree(copy.tree)?;
+        let mut remaining = archives.copy_index.get();
+        let result = original.storage.source().filtered_directory_metered(
+            &copy.path,
+            copy.digest,
+            copy.nar_size,
+            |path| copy.kept.contains(path),
+            &mut remaining,
+            &mut charge,
+        );
+        archives.copy_index.set(remaining);
+        let invalid = |error: std::io::Error| match error.kind() {
+            ErrorKind::QuotaExceeded => Error::Limit,
+            _ => Error::InvalidSourcePath,
+        };
+        let Some(directory) = result.map_err(invalid)? else {
+            return Ok(());
+        };
+        // The copy's store name follows the hash in its basename.
+        let name = root
+            .rsplit('/')
+            .next()
+            .and_then(|base| base.split_once('-'))
+            .map(|(_, name)| name)
+            .ok_or(Error::InvalidSourcePath)?;
+        if directory
+            .named_path_metered("", name, charge)
+            .map_err(invalid)?
+            != root
+        {
+            return Err(Error::InvalidSourcePath);
+        }
+        archives.mount(
+            original.source,
+            Storage::Directory(Rc::new(directory)),
+            root,
+            Some(copy.clone()),
         )
     }
 }
 
 impl<'a> Archives<'a> {
-    fn mount(&self, source: usize, storage: Storage<'a>, root: &str) -> Result<()> {
+    fn mount(
+        &self,
+        source: usize,
+        storage: Storage<'a>,
+        root: &str,
+        filtered: Option<Rc<crate::eval::FilteredCopy>>,
+    ) -> Result<()> {
         let index = self.trees.partition_point(|slot| slot.get().is_some());
         self.trees
             .get(index)
@@ -75,6 +147,7 @@ impl<'a> Archives<'a> {
                 storage,
                 root: root.into(),
                 copied: Cell::new(false),
+                filtered,
                 paths: RefCell::default(),
             })
             .map_err(|_| Error::Limit)
@@ -110,22 +183,122 @@ fn identical_directory_copies_remain_local_to_their_input() {
     let (bundle, _) =
         Bundle::from_archives("1", &[&source, &source], &Limits::verified_closure()).unwrap();
     for origin in [TreeId(0), TreeId(1)] {
-        assert!(bundle.copy_tree(origin, &path).is_none());
+        assert!(bundle.copy_tree(origin, &path, false).is_none());
         bundle
             .register_directory_copy(origin, "sub", &path, |_| Ok(()))
             .unwrap();
-        let tree = bundle.copy_tree(origin, &path).unwrap();
+        let tree = bundle.copy_tree(origin, &path, false).unwrap();
         let (dir, _) = bundle.archive(tree).unwrap();
         let alias = dir
             .named_path_metered("", path.rsplit('/').next().unwrap(), |_| Ok(()))
             .unwrap();
         bundle.register_root_copy(tree, &alias).unwrap();
-        assert!(bundle.copy_tree(origin, &alias).is_some());
-        let copy = bundle.copy_tree(tree, &alias).unwrap();
+        assert!(bundle.copy_tree(origin, &alias, false).is_some());
+        let copy = bundle.copy_tree(tree, &alias, false).unwrap();
         assert_eq!(
             bundle.archive.as_ref().unwrap().tree(copy).unwrap().source,
             origin.0
         );
     }
-    assert!(bundle.copy_tree(TreeId(0), &path) != bundle.copy_tree(TreeId(1), &path));
+    assert!(bundle.copy_tree(TreeId(0), &path, false) != bundle.copy_tree(TreeId(1), &path, false));
+}
+
+#[test]
+fn filtered_views_and_ordinary_copies_keep_separate_mounts() {
+    use crate::archive::Limits;
+    use crate::eval::FilteredCopy;
+    use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    let bytes = nar_from_files([("sub/inner/default.nix", b"1".as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&bytes, &nar_hash(&bytes)).unwrap();
+    let path = source.copied_path("sub").unwrap();
+    let (bundle, _) = Bundle::from_archives("1", &[&source], &Limits::verified_closure()).unwrap();
+    // A filter that keeps everything gives the ordinary copy's store path.
+    let mut kept = std::collections::BTreeSet::new();
+    let (copied, nar) = source
+        .filtered_path("sub", "sub", |child, _, _| {
+            kept.insert(Box::from(child));
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(copied, path);
+    let copy = Rc::new(FilteredCopy {
+        tree: TreeId(0),
+        path: "sub".into(),
+        digest: <sha2::Sha256 as sha2::Digest>::digest(&nar).into(),
+        nar_size: nar.len(),
+        kept,
+    });
+    bundle
+        .register_filtered_copy(&copy, &path, |_| Ok(()))
+        .unwrap();
+    let view = bundle.copy_tree(TreeId(0), &path, true).unwrap();
+    assert!(bundle.filtered_copy(view).is_some());
+    assert!(bundle.copy_tree(TreeId(0), &path, false).is_none());
+    bundle
+        .register_directory_copy(TreeId(0), "sub", &path, |_| Ok(()))
+        .unwrap();
+    let ordinary = bundle.copy_tree(TreeId(0), &path, false).unwrap();
+    assert!(view != ordinary);
+    assert!(bundle.filtered_copy(ordinary).is_none());
+    // Only the ordinary copy can copy its subdirectories.
+    let mut remaining = usize::MAX;
+    let (dir, _) = bundle.archive(ordinary).unwrap();
+    assert!(
+        dir.copied_directory_metered("inner", &mut remaining, |_| Ok(()))
+            .unwrap()
+            .is_some()
+    );
+    let (dir, _) = bundle.archive(view).unwrap();
+    assert!(
+        dir.copied_directory_metered("inner", &mut remaining, |_| Ok(()))
+            .is_err()
+    );
+}
+
+#[test]
+fn filtered_views_keep_their_tag_and_cannot_be_named_by_text() {
+    use crate::archive::Limits;
+    use crate::eval::FilteredCopy;
+    use mise_pkg_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    let bytes = nar_from_files([
+        ("keep", b"1".as_slice(), false),
+        ("drop", b"2".as_slice(), false),
+    ])
+    .unwrap();
+    let source = LargeSource::verify(&bytes, &nar_hash(&bytes)).unwrap();
+    let (bundle, _) = Bundle::from_archives("1", &[&source], &Limits::verified_closure()).unwrap();
+    let mut kept = std::collections::BTreeSet::new();
+    let (root, nar) = source
+        .filtered_path("", "view", |child, _, _| {
+            let keep = child == b"keep";
+            if keep {
+                kept.insert(Box::from(child));
+            }
+            Ok(keep)
+        })
+        .unwrap();
+    let copy = Rc::new(FilteredCopy {
+        tree: TreeId(0),
+        path: String::new(),
+        digest: <sha2::Sha256 as sha2::Digest>::digest(&nar).into(),
+        nar_size: nar.len(),
+        kept,
+    });
+    bundle
+        .register_filtered_copy(&copy, &root, |_| Ok(()))
+        .unwrap();
+    let view = bundle.copy_tree(TreeId(0), &root, true).unwrap();
+    // A plain string cannot reach the view or its retained file.
+    assert!(bundle.archive_tree(&root).is_none());
+    assert!(bundle.archive_tree(&format!("{root}/keep")).is_none());
+    // Copying the view's root makes another filtered view, which ordinary
+    // copies with the same store path do not reuse.
+    let alias = "/nix/store/00000000000000000000000000000000-alias";
+    bundle.register_root_copy(view, alias).unwrap();
+    let copied = bundle.copy_tree(view, alias, true).unwrap();
+    assert!(bundle.filtered_copy(copied).is_some());
+    assert!(bundle.copy_tree(view, alias, false).is_none());
+    assert!(bundle.archive_tree(alias).is_none());
 }

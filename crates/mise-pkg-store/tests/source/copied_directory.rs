@@ -99,3 +99,92 @@ fn directory_copies_share_the_index_allowance_and_charge_for_rehashing() {
         .unwrap();
     assert_eq!(err.kind(), ErrorKind::Interrupted);
 }
+
+#[test]
+fn filtered_views_match_the_filtered_copy_and_refuse_directory_copies() {
+    let nar = source();
+    let original = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+    let keep = |path: &[u8]| !path.ends_with(b"secret") && !path.ends_with(b"escape");
+    let (copied, filtered) = original
+        .filtered_path("", "filtered", |path, _, _| Ok(keep(path)))
+        .unwrap();
+    let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&filtered).into();
+    let mut remaining = 4096;
+    let view = original
+        .filtered_directory_metered("", digest, filtered.len(), keep, &mut remaining, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    // The root has the copy's identity; files keep their own bytes.
+    assert_eq!(view.nar_hash(), pin(&filtered));
+    assert_eq!(
+        view.named_path_metered("", "filtered", |_| Ok(())).unwrap(),
+        copied
+    );
+    assert_eq!(view.file("dev/return").unwrap(), b"ok");
+    assert_eq!(
+        view.copied_path("dev/value").unwrap(),
+        original.copied_path("dev/value").unwrap()
+    );
+    for path in ["secret", "dev/escape"] {
+        assert_eq!(view.file(path).unwrap_err().kind(), ErrorKind::NotFound);
+    }
+    // The original subdirectory node still lists dev/escape.
+    assert!(view.copied_path("dev").is_err());
+    assert!(
+        view.copied_nar_metered("dev", |_| Ok(()))
+            .unwrap_err()
+            .kind()
+            != ErrorKind::NotFound
+    );
+    assert!(view.copied_nar_metered("", |_| Ok(())).is_err());
+    let mut remaining = 4096;
+    assert!(
+        view.copied_directory_metered("dev", &mut remaining, |_| Ok(()))
+            .is_err()
+    );
+    // Not a directory.
+    let mut remaining = 4096;
+    assert!(
+        original
+            .filtered_directory_metered(
+                "dev/value",
+                digest,
+                1,
+                |_| true,
+                &mut remaining,
+                |_| Ok(())
+            )
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn filtered_views_charge_for_entries_they_skip() {
+    let nar = mise_pkg_store::source::nar_from_files([
+        ("keep", b"1".as_slice(), false),
+        ("skip/a", b"2".as_slice(), false),
+        ("skip/bb", b"3".as_slice(), false),
+    ])
+    .unwrap();
+    let original = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+    let keep = |path: &[u8]| path == b"keep";
+    let (_, filtered) = original
+        .filtered_path("", "filtered", |path, _, _| Ok(keep(path)))
+        .unwrap();
+    let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&filtered).into();
+    let mut charges = Vec::new();
+    let mut remaining = 4096;
+    original
+        .filtered_directory_metered("", digest, filtered.len(), keep, &mut remaining, |bytes| {
+            charges.push(bytes);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    // The pruned directory and both of its entries are still scanned.
+    assert_eq!(
+        charges[charges.len() - 3..],
+        [32 + "skip".len(), 32 + "skip/a".len(), 32 + "skip/bb".len()]
+    );
+}
