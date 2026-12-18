@@ -11,6 +11,7 @@ runs nothing from a project; `--realize` and `--develop` do, sandboxed.
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -22,6 +23,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -150,30 +152,79 @@ def sbpl_string(path):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+# Commands started by run_limited and not yet waited for. Each runs in its
+# own session, out of reach of the terminal's signals, so an interrupted
+# driver stops them itself.
+RUNNING = set()
+RUNNING_LOCK = threading.Lock()
+STOPPING = threading.Event()
+
+
 def run_limited(cmd, limit, grace, **kwargs):
     """Run `cmd` in a new process group and return its exit status, or 124 as
     timeout(1) does after `limit` seconds. Then the whole group gets SIGTERM,
     and SIGKILL once it has had `grace` seconds to exit, so the programs it
     started stop too. A descendant that leaves the group gets neither; pass
     files, not pipes, for output, which such a process could hold open."""
-    proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+    with RUNNING_LOCK:
+        if STOPPING.is_set():
+            raise KeyboardInterrupt
+        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+        RUNNING.add(proc)
     try:
-        return proc.wait(limit)
-    except subprocess.TimeoutExpired:
-        pass
-    deadline = time.monotonic() + grace
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-        # The leader may exit first; the rest of the group gets the full time.
-        while time.monotonic() < deadline:
+        try:
+            return proc.wait(limit)
+        except subprocess.TimeoutExpired:
+            pass
+        stop_groups([proc], grace)
+        return 124
+    finally:
+        with RUNNING_LOCK:
+            RUNNING.discard(proc)
+
+
+def stop_groups(procs, grace):
+    """SIGTERM each process's group, then SIGKILL the groups still there once
+    `grace` seconds have passed. A leader may exit before the rest of its
+    group, so wait for the groups, not the leaders."""
+    def signal_groups(procs, sig):
+        alive = []
+        for proc in procs:
             proc.poll()
-            os.killpg(proc.pid, 0)
-            time.sleep(0.1)
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    proc.wait()
-    return 124
+            try:
+                os.killpg(proc.pid, sig)
+                alive.append(proc)
+            except ProcessLookupError:
+                pass
+        return alive
+    deadline = time.monotonic() + grace
+    procs = signal_groups(procs, signal.SIGTERM)
+    while procs and time.monotonic() < deadline:
+        time.sleep(0.1)
+        procs = signal_groups(procs, 0)
+    signal_groups(procs, signal.SIGKILL)
+
+
+@contextlib.contextmanager
+def interruptible(jobs):
+    """A thread pool whose commands stop when the driver is interrupted or
+    told to stop: queued work is cancelled, no command starts, and every
+    running group gets SIGTERM and then SIGKILL. Results are published
+    only by the main thread, so an interrupted run publishes nothing more."""
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        try:
+            yield pool
+        except BaseException:
+            STOPPING.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            with RUNNING_LOCK:
+                running = list(RUNNING)
+            stop_groups(running, 10)
+            raise
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
 
 
 def darwin_eval_profile(out):
@@ -738,6 +789,9 @@ def main():
                         help="compare with the network, so both sides can fetch and cache "
                              "sources that evaluation locks itself")
     args = parser.parse_args()
+    # A closed terminal or a plain kill stops the commands as Ctrl-C does.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
     if DARWIN and args.fetch:
         parser.error("--fetch compares with official Nix, which runs on Linux only")
     data = args.data.resolve()
@@ -759,7 +813,7 @@ def main():
         # an app keeps its own selection and program.
         chosen = chosen_rows(compared, ids, ["shell"] if args.develop else ["package", "app"])
         realized_file = results / ("develop.json" if args.develop else "realize.json")
-        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        with interruptible(args.jobs) as pool:
             for result in pool.map(lambda r: realize_project(data, results, binary, r, args.system, args.develop),
                                    chosen.values()):
                 runs = result.get("offline", {}).get("runs", [])
@@ -775,7 +829,7 @@ def main():
     if results_file.exists():
         for row in json.loads(results_file.read_text()):
             previous[(row["id"], row["kind"])] = row
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+    with interruptible(args.jobs) as pool:
         if args.recorded_nix:
             if not previous:
                 sys.exit(f"{results_file} has no recorded official rows")
