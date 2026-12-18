@@ -6,7 +6,7 @@ mod snapshot;
 use self::snapshot::Snapshot;
 use super::DevShellPlan;
 use crate::derivation::store::{
-    private_dir, references, relocation_trees, remove_tree, store_name,
+    bound_name, private_dir, references, relocation_trees, remove_tree, store_name,
 };
 use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
@@ -182,14 +182,31 @@ fn cleanup_failure_preserves_the_command_result_without_logging_it() {
 fn environment_value(value: &str, names: &BTreeMap<&str, &str>) -> Result<String, BuildError> {
     let mut result = String::with_capacity(value.len());
     let mut copied = 0;
+    // Bind references as planning checked them, so text right after a
+    // store path stays text.
     for (start, name) in references(value)? {
+        let bound = bound_name(name, |name| names.contains_key(name))
+            .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?;
+        // Relocated aliases are chosen per width, so an alias followed by
+        // that text could spell another selected object's path. The text
+        // then means something other than in the store: refuse it. Default
+        // macOS volumes ignore case, and store names are ASCII, so compare
+        // ignoring ASCII case; that only refuses more on other volumes.
+        let relocated = names[bound];
+        let text = &name[bound.len()..];
+        let spelled = format!("{relocated}{text}");
+        if !text.is_empty()
+            && names
+                .values()
+                .any(|path| path.eq_ignore_ascii_case(&spelled))
+        {
+            return Err(Invalid(format!(
+                "{STORE}{name} would name another relocated object"
+            )));
+        }
         result.push_str(&value[copied..start]);
-        result.push_str(
-            names
-                .get(name)
-                .ok_or_else(|| Invalid(format!("unbound {STORE}{name}")))?,
-        );
-        copied = start + STORE.len() + name.len();
+        result.push_str(relocated);
+        copied = start + STORE.len() + bound.len();
     }
     result.push_str(&value[copied..]);
     Ok(result)
@@ -204,5 +221,19 @@ fn rewrites_only_complete_selected_references() {
         environment_value(&value, &names).unwrap(),
         "/nix/store/:/nix/store/x:/nix/store/private/tool/bin:/private/tool"
     );
-    assert!(environment_value(&format!("{STORE}{name}-other"), &names).is_err());
+    // Text right after a bound path stays, as in `Build with ${ghc}.`.
+    assert_eq!(
+        environment_value(&format!("{STORE}{name}. {STORE}{name}-other"), &names).unwrap(),
+        "/private/tool. /private/tool-other"
+    );
+    let other = "cccccccccccccccccccccccccccccccc-tool";
+    assert!(environment_value(&format!("{STORE}{other}"), &names).is_err());
+    // Text that would turn one alias into another selected one is refused.
+    let names = BTreeMap::from([(name, "/private/AB"), (other, "/private/ABX")]);
+    assert!(environment_value(&format!("{STORE}{name}X"), &names).is_err());
+    assert!(environment_value(&format!("{STORE}{name}x"), &names).is_err());
+    assert_eq!(
+        environment_value(&format!("{STORE}{name}Y"), &names).unwrap(),
+        "/private/ABY"
+    );
 }
