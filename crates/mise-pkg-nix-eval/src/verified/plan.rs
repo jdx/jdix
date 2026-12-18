@@ -5,7 +5,7 @@ use super::{
 use crate::eval::closure::{Evaluated, Selection};
 use crate::{Error, Result};
 use mise_pkg_store::source::LargeSource;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The first action needed when evaluating a locked flake. Neither
 /// variant authorizes a build, substitution or access to the host store.
@@ -46,10 +46,14 @@ pub fn plan_installable_at(
 }
 
 impl EvaluationStep {
-    pub(super) fn from_selection(found: Selection, ignored_nix_config: Vec<&'static str>) -> Self {
+    pub(super) fn from_selection(
+        found: Selection,
+        ignored_nix_config: Vec<&'static str>,
+        imported_outputs: BTreeSet<String>,
+    ) -> Self {
         match found {
             Selection::Ready(found) => {
-                let (closure, program) = unpack(found);
+                let (closure, program) = unpack(found, imported_outputs);
                 Self::Resolved(ResolvedInstallable {
                     closure,
                     program,
@@ -57,7 +61,7 @@ impl EvaluationStep {
                 })
             }
             Selection::NeedsOutput { producer, reason } => Self::NeedsOutput {
-                producer: unpack(producer).0,
+                producer: unpack(producer, imported_outputs).0,
                 reason,
                 ignored_nix_config,
             },
@@ -65,8 +69,9 @@ impl EvaluationStep {
     }
 }
 
-fn unpack(found: Evaluated) -> (FlakeClosure, Option<String>) {
+fn unpack(found: Evaluated, imported_outputs: BTreeSet<String>) -> (FlakeClosure, Option<String>) {
     let closure = FlakeClosure {
+        imported_outputs,
         attribute: found.attribute,
         drv_path: found.drv_path,
         output_name: found.output_name,

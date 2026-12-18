@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 // Normalize the metadata omitted by the NAR that builders can observe.
 const STORE_MTIME: Timespec = Timespec {
@@ -29,24 +29,6 @@ pub(super) fn normalize_mtime(path: &Path) -> io::Result<()> {
         AtFlags::SYMLINK_NOFOLLOW,
     )
     .map_err(io::Error::from)
-}
-
-fn check_link(target: &Path, depth: usize) -> io::Result<()> {
-    // Permit leading .. within this object. After a named component, .. is
-    // unsafe because that component may itself be a link to another directory.
-    if target.as_os_str().is_empty() || depth == 0 {
-        return Err(invalid("invalid symlink"));
-    }
-    let mut parents = depth - 1;
-    for component in target.components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(_) => parents = 0,
-            Component::ParentDir if parents > 0 => parents -= 1,
-            _ => return Err(invalid("symlink may escape store object")),
-        }
-    }
-    Ok(())
 }
 
 // The NAR has no symlink roots, so a link always sits inside a directory
@@ -112,7 +94,7 @@ impl Links<'_> {
             self.check_dependency(path)?;
             return Ok(format!("{}{path}", "../".repeat(depth)).into());
         }
-        check_link(target, depth)?;
+        nar::check_link(target.as_os_str().as_bytes(), depth)?;
         Ok(target.to_owned())
     }
 
@@ -130,7 +112,7 @@ impl Links<'_> {
             self.check_dependency(path)?;
             return Ok(format!("{PREFIX}{path}").into());
         }
-        check_link(target, depth)?;
+        nar::check_link(target.as_os_str().as_bytes(), depth)?;
         Ok(target.to_owned())
     }
 }

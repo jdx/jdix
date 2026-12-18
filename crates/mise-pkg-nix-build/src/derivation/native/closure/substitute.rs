@@ -100,6 +100,9 @@ impl ClosurePlan {
         let Some(installed) = Client::install_verbatim_from_caches(&path, store, caches)? else {
             return Ok(None);
         };
+        for entry in &installed {
+            crate::closure::check_import(&closure.imported_outputs, &entry.object.store_path)?;
+        }
         let objects = installed
             .into_iter()
             .map(|entry| StoreObject {

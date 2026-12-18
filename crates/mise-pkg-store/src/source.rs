@@ -209,6 +209,33 @@ fn validate_path(path: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Check the confinement of every link in a standalone source NAR.
+/// A link that stays inside the original archive can escape a copied
+/// subtree. The caller still needs to authenticate the source identity.
+pub fn check_local_links(nar: &[u8]) -> io::Result<()> {
+    struct LocalLinks;
+
+    impl Sink<&[u8]> for LocalLinks {
+        fn directory(&mut self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn file(&mut self, _: &[u8], _: bool, input: &mut &[u8], len: u64) -> io::Result<()> {
+            let len = usize::try_from(len).map_err(|_| invalid("oversized source file"))?;
+            *input = input
+                .get(len..)
+                .ok_or_else(|| invalid("truncated source file"))?;
+            Ok(())
+        }
+
+        fn symlink(&mut self, _: &[u8], target: Vec<u8>, depth: usize) -> io::Result<()> {
+            nar::check_link(&target, depth)
+        }
+    }
+
+    nar::decode(nar, |_| Ok(LocalLinks)).map(drop)
+}
+
 // The same decoder and budgets validate both passes. When checking a
 // download, count the entries without allocating an index that would be
 // immediately discarded. Only evaluation needs the borrowed tree.

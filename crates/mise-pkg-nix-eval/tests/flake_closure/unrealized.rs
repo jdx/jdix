@@ -172,7 +172,11 @@ fn replays_a_directory_import_with_the_producer_output_as_its_logical_root() {
     let source = LargeSource::verify(&nar.nar, &nar.hash).unwrap();
     let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
     let inputs = &[bound];
-    let expected = step(r#"mk "generated-package""#).unwrap();
+    let mut expected = step(r#"mk "generated-package""#).unwrap();
+    let EvaluationStep::Resolved(selected) = &mut expected else {
+        panic!()
+    };
+    selected.closure.imported_outputs.insert(path.clone());
     assert_eq!(with_imports(expr, inputs).unwrap(), expected);
     assert_eq!(
         with_imports(r#"mk (builtins.readFile "${generated.dev}/data")"#, inputs).unwrap(),
@@ -246,9 +250,22 @@ fn a_second_demand_uses_a_distinct_graph_and_archive() {
     assert_eq!(second.derivations.len(), 1);
     let second_import =
         ImportedOutput::from_trusted_output(&second, &second.outputs()["out"], &answer).unwrap();
+    let mut expected = step(r#"mk "answer""#).unwrap();
+    let EvaluationStep::Resolved(selected) = &mut expected else {
+        panic!()
+    };
+    assert_eq!(
+        second.imported_outputs,
+        [first.outputs()["dev"].clone()].into()
+    );
+    selected.closure.imported_outputs = [
+        first.outputs()["dev"].clone(),
+        second.outputs()["out"].clone(),
+    ]
+    .into();
     assert_eq!(
         with_imports(expr, &[second_import, first_import]).unwrap(),
-        step(r#"mk "answer""#).unwrap()
+        expected
     );
 }
 
@@ -440,4 +457,40 @@ fn equivalent_project_link_is_available_in_either_evaluation_order() {
         evaluate("remote", "different").unwrap_err().root(),
         Error::Unsupported("imported symlink as a standalone source")
     ));
+}
+
+#[test]
+fn unvisited_import_links_are_checked_relative_to_the_copied_root() {
+    use super::nar::{entry, file, link, tokens};
+    let expr = r#"derivation { name = "pkg"; system = "x86_64-linux";
+        builder = "/never"; src = import generated.dev; }"#;
+    let EvaluationStep::NeedsOutput { producer, .. } = step(expr).unwrap() else {
+        panic!()
+    };
+    let path = &producer.outputs()["dev"];
+    let evaluate = |module: &str| {
+        let mut nar = vec![];
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        file(&mut nar, "default.nix", module.as_bytes());
+        entry(&mut nar, "sub", b"directory");
+        link(&mut nar, "unvisited", b"../default.nix");
+        tokens(&mut nar, &[b")", b")", b")"]);
+        let source = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+        let bound = ImportedOutput::from_trusted_output(&producer, path, &source).unwrap();
+        with_imports(expr, &[bound])
+    };
+    assert!(matches!(evaluate("./."), Ok(EvaluationStep::Resolved(_))));
+    for module in [
+        "./sub",
+        "builtins.path { path = ./sub; filter = _: _: true; }",
+    ] {
+        let err = evaluate(module).unwrap_err();
+        assert!(
+            matches!(
+                err.root(),
+                Error::Unsupported("generated source with unconfined links")
+            ),
+            "{err}"
+        );
+    }
 }

@@ -6,6 +6,29 @@ pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+// The installer's link policy also applies when evaluation copies part
+// of an archive as a new source. Use Unix path semantics on every host.
+pub(crate) fn check_link(target: &[u8], depth: usize) -> io::Result<()> {
+    if target.is_empty() || depth == 0 {
+        return Err(invalid("invalid symlink"));
+    }
+    if target.starts_with(b"/") {
+        return Err(invalid("symlink may escape store object"));
+    }
+    // After a named component, .. is unsafe because that component can
+    // itself be a link to another directory.
+    let mut parents = depth - 1;
+    for component in target.split(|b| *b == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." if parents > 0 => parents -= 1,
+            b".." => return Err(invalid("symlink may escape store object")),
+            _ => parents = 0,
+        }
+    }
+    Ok(())
+}
+
 pub(crate) const MAGIC: &[u8] = b"nix-archive-1";
 pub(crate) const MAX_NODES: usize = 100_000;
 pub(crate) const MAX_DEPTH: usize = 64;

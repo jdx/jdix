@@ -140,15 +140,15 @@ impl<'a> Bundle<'a> {
     pub(crate) fn check_output_overlap<'p>(
         &self,
         paths: impl Iterator<Item = &'p String>,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<String>> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
-        let read = archives.read_outputs.borrow();
+        let read = archives.read_outputs.take();
         if !read.is_empty() && paths.into_iter().any(|path| read.contains(path)) {
             return Err(Error::Unsupported(
                 "a generated import is also required by the build graph",
             ));
         }
-        Ok(())
+        Ok(read)
     }
 
     /// Find the archive whose logical store path is `text` or a parent of

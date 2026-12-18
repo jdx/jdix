@@ -175,6 +175,11 @@ pub struct FlakeClosure {
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
+    /// Logical paths read during evaluation. They are disjoint from the
+    /// derivation graph. A planner must also exclude these paths from
+    /// transitive cache references before exposing any inputs to a build.
+    /// This is evaluation evidence, never part of a derivation hash.
+    pub imported_outputs: BTreeSet<String>,
 }
 
 impl FlakeClosure {
@@ -418,7 +423,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
         sources.push(archive);
     }
     let limits = Limits::verified_closure();
-    let (found, ignored_nix_config) = on_worker(&limits, || {
+    let (found, ignored_nix_config, imported_outputs) = on_worker(&limits, || {
         let (bundle, expr) = Bundle::from_archives_with_extras(
             "null",
             &sources,
@@ -469,7 +474,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
             closure::Selection::Ready(found) => found,
             closure::Selection::NeedsOutput { producer, .. } => producer,
         };
-        bundle.check_output_overlap(
+        let imported_outputs = bundle.check_output_overlap(
             graph.sources.iter().chain(
                 graph
                     .derivations
@@ -477,9 +482,21 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
                     .flat_map(|(outputs, _)| outputs.values()),
             ),
         )?;
-        Ok((result, ignored))
+        if !imported_outputs.is_empty() {
+            // Also check filtered builtins.path copies. A link can be
+            // valid in the authenticated output but escape the new root.
+            for nar in graph.generated_sources.values() {
+                mise_pkg_store::source::check_local_links(nar)
+                    .map_err(|_| Error::Unsupported("generated source with unconfined links"))?;
+            }
+        }
+        Ok((result, ignored, imported_outputs))
     })?;
-    Ok(EvaluationStep::from_selection(found, ignored_nix_config))
+    Ok(EvaluationStep::from_selection(
+        found,
+        ignored_nix_config,
+        imported_outputs,
+    ))
 }
 
 // Revision metadata for a locked input.
