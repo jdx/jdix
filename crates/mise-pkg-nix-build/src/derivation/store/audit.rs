@@ -46,7 +46,8 @@ impl StorePlan {
         let mut outputs = BTreeMap::new();
         for (name, audit) in &audits {
             let path = self.outputs[*name].as_str();
-            let output = self.finish(&objects, path);
+            let mut output = self.finish(&objects, path);
+            output.dangling = audit.dangling.clone();
             if self.kept.contains(*name) {
                 // Both the rebuilt copy and the valid object kept in its
                 // place must pass the output's checks.
@@ -159,6 +160,7 @@ impl StorePlan {
             object,
             recipe_id: self.id.clone(),
             runtime_closure,
+            dangling: BTreeSet::new(),
         }
     }
 }

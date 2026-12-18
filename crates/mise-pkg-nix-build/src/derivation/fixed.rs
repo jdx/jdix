@@ -567,6 +567,8 @@ impl Fixed {
             runtime_closure: vec![object.clone()],
             object,
             recipe_id: id,
+            // A fixed output is pinned by its hash, not scanned.
+            dangling: Default::default(),
         };
         Ok((output, source))
     }

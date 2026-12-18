@@ -100,6 +100,8 @@ const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 const MAX_NAME: usize = 244;
 /// Bytes kept between reads, enough for a store directory and a whole name.
 const KEEP: usize = STORE.len() + MAX_NAME;
+/// Distinct dangling references one output may contain, as for relocation.
+const MAX_DANGLING: usize = 4096;
 
 fn nix32_byte(b: u8) -> bool {
     NIX32.contains(&b)
@@ -114,6 +116,7 @@ fn name_byte(b: u8) -> bool {
 pub(super) struct Scanner<'a> {
     candidates: &'a BTreeMap<[u8; 32], String>,
     found: BTreeSet<String>,
+    dangling: BTreeSet<String>,
     foreign: Option<String>,
     window: Vec<u8>,
 }
@@ -123,6 +126,7 @@ impl<'a> Scanner<'a> {
         Self {
             candidates,
             found: BTreeSet::new(),
+            dangling: BTreeSet::new(),
             foreign: None,
             window: Vec::new(),
         }
@@ -153,7 +157,10 @@ impl<'a> Scanner<'a> {
 
     /// Check complete `/nix/store/<hash>-<name>` references against the
     /// exact candidate paths, as relocation will. A name that may continue
-    /// in the next read is checked then.
+    /// in the next read is checked then. A path whose hash part names no
+    /// candidate is text to Nix. Record it as dangling, never as a reference.
+    /// A different name with a candidate's hash part is a reference to Nix
+    /// that relocation cannot map.
     fn check_paths(&mut self, end: bool) {
         let data = &self.window;
         let mut offset = 0;
@@ -174,23 +181,31 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             let name = &tail[..n];
-            if !self
-                .candidates
-                .get(&name[..32])
-                .is_some_and(|path| path.as_bytes()[STORE.len()..] == *name)
-            {
-                let name = String::from_utf8_lossy(name);
-                self.foreign = Some(format!("/nix/store/{name}"));
+            let path = || format!("/nix/store/{}", String::from_utf8_lossy(name));
+            match self.candidates.get(&name[..32]) {
+                Some(candidate) if candidate.as_bytes()[STORE.len()..] == *name => {}
+                Some(_) => self.foreign = Some(path()),
+                None if self.dangling.len() < MAX_DANGLING => {
+                    self.dangling.insert(path());
+                }
+                None if !self.dangling.contains(&path()) => {
+                    self.foreign = Some(format!(
+                        "{} (more than {MAX_DANGLING} dangling store paths)",
+                        path()
+                    ));
+                }
+                None => {}
             }
             offset = start + STORE.len() + n;
         }
     }
 
-    pub(super) fn finish(mut self) -> Result<BTreeSet<String>, String> {
+    /// The references found by hash, and the dangling store paths.
+    pub(super) fn finish(mut self) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
         self.check_paths(true);
         match self.foreign {
             Some(reference) => Err(reference),
-            None => Ok(self.found),
+            None => Ok((self.found, self.dangling)),
         }
     }
 }
@@ -200,6 +215,9 @@ pub(super) struct Audit {
     pub nar_sha256: [u8; 32],
     pub nar_size: u64,
     pub references: BTreeSet<String>,
+    /// Store paths in the output that name no input or output. Like Nix,
+    /// these are text, never references, so they never enter a closure.
+    pub dangling: BTreeSet<String>,
 }
 
 struct Nar<'a> {
@@ -526,7 +544,7 @@ pub(super) fn audit_store(
         scanner,
         ..
     } = nar;
-    let references = scanner
+    let (references, dangling) = scanner
         .finish()
         .map_err(|reference| BuildError::Reference {
             output: root.to_owned(),
@@ -536,6 +554,7 @@ pub(super) fn audit_store(
         nar_sha256: hash.finalize().into(),
         nar_size: size,
         references,
+        dangling,
     })
 }
 
@@ -565,13 +584,14 @@ mod tests {
             {
                 scanner.feed(chunk);
             }
-            let found = scanner.finish().unwrap();
+            let (found, dangling) = scanner.finish().unwrap();
             assert_eq!(found, BTreeSet::from([A.into(), SELF.into()]), "{split}");
+            assert!(dangling.is_empty());
         }
     }
 
     #[test]
-    fn only_complete_references_to_other_paths_are_rejected() {
+    fn other_paths_are_dangling_text_and_other_names_are_rejected() {
         let candidates = candidates();
         let scan = |text: &str| {
             let mut scanner = Scanner::new(&candidates);
@@ -580,21 +600,34 @@ mod tests {
             }
             scanner.finish()
         };
+        // Like Nix, a hash that names no candidate is not a reference.
         let other = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
-        assert!(scan(&format!("ok {A} then {other}/lib")).is_err());
+        assert_eq!(
+            scan(&format!("ok {A} then {other}/lib")),
+            Ok((BTreeSet::from([A.into()]), BTreeSet::from([other.into()])))
+        );
         // A store directory followed directly by a reference shares a slash.
         let nested = format!("/nix/store{other}/lib");
-        assert!(scan(&nested).is_err());
+        let dangling = Ok((BTreeSet::new(), BTreeSet::from([other.into()])));
+        assert_eq!(scan(&nested), dangling);
         let mut scanner = Scanner::new(&candidates);
         scanner.feed(nested.as_bytes());
-        assert!(scanner.finish().is_err());
-        // A known hash with another name is a different path.
+        assert_eq!(scanner.finish(), dangling);
+        // A known hash with another name is a reference Nix would record,
+        // to a path relocation cannot map.
         assert!(scan(&format!("{}-other/bin", &A[..43])).is_err());
         assert!(scan(&format!("{}-other", &A[..43])).is_err());
         assert_eq!(
             scan(&format!("{A}/bin {SELF}")),
-            Ok(BTreeSet::from([A.into(), SELF.into()]))
+            Ok((BTreeSet::from([A.into(), SELF.into()]), BTreeSet::new()))
         );
+        // The number of distinct dangling paths is bounded.
+        let many: String = (0..=MAX_DANGLING)
+            .map(|i| format!("/nix/store/{:0>32}-x\n", nix32_number(i)))
+            .collect();
+        let mut scanner = Scanner::new(&candidates);
+        scanner.feed(many.as_bytes());
+        assert!(scanner.finish().is_err());
         // Mentions of the store, scrubbed hashes and partial names are inert.
         for text in [
             "/nix/store/",
@@ -603,8 +636,18 @@ mod tests {
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-",
         ] {
-            assert_eq!(scan(text), Ok(BTreeSet::new()), "{text}");
+            assert_eq!(scan(text), Ok(Default::default()), "{text}");
         }
+    }
+
+    fn nix32_number(mut n: usize) -> String {
+        let mut digits = Vec::new();
+        while n > 0 {
+            digits.push(NIX32[n % 32]);
+            n /= 32;
+        }
+        digits.reverse();
+        String::from_utf8(digits).unwrap()
     }
 
     fn token(out: &mut Vec<u8>, bytes: &[u8]) {

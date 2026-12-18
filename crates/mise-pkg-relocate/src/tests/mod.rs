@@ -1,5 +1,6 @@
 mod archive;
 mod compact;
+mod dangling;
 #[cfg(target_os = "linux")]
 mod existing;
 mod fuzz;

@@ -12,6 +12,7 @@ mod terminfo;
 mod tests;
 mod tree;
 
+use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
@@ -52,7 +53,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 10;
+pub const TRANSFORM_VERSION: u32 = 11;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +88,11 @@ pub struct Report {
     pub macho_files_signed: usize,
     pub archives_changed: usize,
     pub links_changed: usize,
+    /// Store paths that name no object of the closure, which relocation
+    /// pointed at nonexistent paths in the prefix's reserved namespace.
+    /// Nix ignores such text when it scans for references, so these are
+    /// never dependencies.
+    pub dangling: BTreeSet<String>,
 }
 
 impl Report {
@@ -147,6 +153,14 @@ impl Report {
 /// path keeps its original form, such as a C character or a CPython constant
 /// folded from indexing a path literal. A checked CPython cache then records
 /// the relocated source's hash although recompiling would fold differently.
+///
+/// A complete store path whose hash part names no object of the closure is
+/// plain text to Nix, which finds references by hash. Relocation points it
+/// at `prefix/_<digest>`, a path of the same length that depends only on the
+/// reference. Relocation never creates a name starting with `_` in the prefix,
+/// so the path never exists, and it lists each one in [Report::dangling]. A
+/// path that shares an object's hash part, a symlink to a missing object, and
+/// any reference in [relocate_store] still fail.
 ///
 /// Reserve a separate prefix for each complete closure. Every store path must
 /// leave room for a slash and at least one alias byte after the prefix. When
@@ -384,7 +398,12 @@ fn copy_all(
     let sealing = state.existing.is_none();
     for (source, input) in sources {
         let path = &paths.by_source[&source.store_path];
-        let target = output.join(path.file_name().unwrap());
+        let name = path.file_name().unwrap();
+        // Dangling references point into this namespace. Never create it.
+        if paths::is_reserved(name.as_encoded_bytes()) {
+            return Err(invalid(format!("reserved name for {}", source.store_path)));
+        }
+        let target = output.join(name);
         let tree_sha256 = tree::copy(input, &target, paths, &source.store_path, &mut state)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.report.objects.push(RelocatedObject {
@@ -393,6 +412,7 @@ fn copy_all(
             tree_sha256,
         });
     }
+    state.report.dangling = paths.dangling();
     let report = state.finish()?;
     if sealing {
         for object in &report.objects {

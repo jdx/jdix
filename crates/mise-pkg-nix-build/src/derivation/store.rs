@@ -107,6 +107,11 @@ pub struct StoreOutput {
     /// The output first, then every object reachable from its references,
     /// including other outputs of the same derivation.
     pub runtime_closure: Vec<LocalObject>,
+    /// Store paths the output mentions that name no input or output. Like
+    /// Nix, the audit treats them as text: they are never references and
+    /// never enter the runtime closure. Relocation points them at paths
+    /// that never exist and lists them in its report.
+    pub dangling: BTreeSet<String>,
 }
 
 /// Every output of one build, by output name.
@@ -187,12 +192,11 @@ pub(crate) fn placeholder(output: &str) -> String {
     format!("/{}", &hash["sha256:".len()..])
 }
 
-/// Byte offset and base name of each complete store reference. Relocating
-/// the environment must use the same boundaries as checking its inputs.
 /// The longest allowed object name that a greedily matched reference starts
 /// with. Text may follow a store path directly, as in nixpkgs' Haskell
 /// builder: `echo "Build with ${ghc}."`. Nix finds references by hash, and
 /// a hash names one object.
+#[cfg(target_os = "macos")]
 pub(super) fn bound_name(name: &str, allowed: impl Fn(&str) -> bool) -> Option<&str> {
     (34..=name.len())
         .rev()
@@ -200,6 +204,8 @@ pub(super) fn bound_name(name: &str, allowed: impl Fn(&str) -> bool) -> Option<&
         .find(|name| allowed(name))
 }
 
+/// Byte offset and base name of each complete store reference. Relocating
+/// the environment must use the same boundaries as checking its inputs.
 pub(super) fn references(mut value: &str) -> Result<Vec<(usize, &str)>, BuildError> {
     let total = value.len();
     if value.contains('\0') {
@@ -223,8 +229,15 @@ pub(super) fn references(mut value: &str) -> Result<Vec<(usize, &str)>, BuildErr
     Ok(found)
 }
 
-/// Check that every literal store reference in the builder, arguments and
-/// environment is allowed. The builder must start inside a mounted object.
+/// Check that the builder starts inside a mounted object, and that the
+/// arguments and environment contain no NUL.
+///
+/// Like Nix, pass any other literal store path through as text. Nix makes
+/// only the inputs available, and a path without string context is not one.
+/// Such a path is never mounted, and the sandbox's private `/nix/store`
+/// hides the host's, so it names nothing inside the build. Whatever the
+/// builder creates there besides its outputs fails the build. Relocated
+/// builds still refuse these paths, as they cannot rewrite them.
 pub(super) fn check_references(
     drv: &Derivation,
     allowed: impl Fn(&str) -> bool,
@@ -238,7 +251,6 @@ pub(super) fn check_references(
         )));
     }
     let attrs = drv.structured_attrs.iter().flat_map(structured::strings);
-    let bound = |name: &str| bound_name(name, &allowed).is_some();
     for value in drv
         .env
         .values()
@@ -246,12 +258,7 @@ pub(super) fn check_references(
         .chain(drv.args.iter().map(String::as_str))
         .chain(attrs)
     {
-        if let Some((_, name)) = references(value)?
-            .into_iter()
-            .find(|(_, name)| !bound(name))
-        {
-            return Err(Invalid(format!("unbound {STORE}{name}")));
-        }
+        references(value)?;
     }
     Ok(())
 }
