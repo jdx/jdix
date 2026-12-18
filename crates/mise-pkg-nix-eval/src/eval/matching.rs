@@ -1,310 +1,300 @@
 use super::class::Class;
 use super::{Eval, Head, Id, Thunk};
 use crate::{Error, Result};
-use std::ops::Range;
-
-enum Atom {
-    // Separate a quantified capture's start offset from the preceding
-    // capture's end. An optional capture can jump over its entire body.
-    Enter { skip: Option<usize> },
-    // The first branch of ($|expr) can match only at the subject's end.
-    EndOr { end: usize },
-    // A loop always passes a mandatory byte before it can return here.
-    Repeat { start: usize, required: usize },
-    Single(Single),
-    Alternatives(Vec<Choice>),
-}
-
-struct Single {
-    class: Class,
-    optional: bool,
-    repeat: bool,
-}
-
-struct Pattern {
-    atoms: Vec<Atom>,
-    alternative_bytes: usize,
-    captures: Vec<Range<usize>>,
-}
+use std::{iter::Peekable, ops::Range, str::Bytes};
 
 const MAX_PATTERN: usize = 1024;
+const MAX_NESTING: usize = 16;
 const META: &[u8] = br"\[{()^$?*+|.";
+const INVALID: Error = Error::Unsupported("match regular expression");
 
-// A branch is a nonempty sequence of literal bytes and single-byte
-// wildcards (None). Leave other groups to the normal parser, including
-// brackets containing a literal pipe.
-type Choice = Vec<Option<u8>>;
-
-fn choices(rest: &str) -> Option<(usize, Vec<Choice>)> {
-    let mut bytes = rest.bytes();
-    let mut choices = Vec::new();
-    let mut choice = Vec::new();
-    loop {
-        match bytes.next()? {
-            b'\\' => choice.push(Some(bytes.next().filter(|b| META.contains(b))?)),
-            b'|' if !choice.is_empty() => choices.push(std::mem::take(&mut choice)),
-            b')' if !choices.is_empty() && !choice.is_empty() => {
-                choices.push(choice);
-                return Some((rest.len() - bytes.len() - 1, choices));
-            }
-            b'.' => choice.push(None),
-            b if META.contains(&b) => return None,
-            b => choice.push(Some(b)),
-        }
-    }
+struct Parser<'p, F> {
+    bytes: Peekable<Bytes<'p>>,
+    remaining: usize,
+    captures: usize,
+    charge: F,
 }
 
-impl Pattern {
-    fn parse(pattern: &str, mut charge: impl FnMut(usize) -> Result<()>) -> Result<Self> {
-        let unsupported = Error::Unsupported("match regular expression");
-        if !pattern.is_ascii() || pattern.contains('\0') {
-            return Err(unsupported);
+#[derive(Default)]
+struct Expression(Vec<Vec<Term>>);
+
+enum Term {
+    Byte(Class, Option<u8>),
+    Capture(usize, Expression, Option<u8>),
+    Begin,
+    End,
+}
+
+impl<F: FnMut(usize) -> Result<()>> Parser<'_, F> {
+    fn count(&mut self) -> Result<usize> {
+        let mut n = 0;
+        let mut found = false;
+        while let Some(digit) = self.bytes.next_if(u8::is_ascii_digit) {
+            found = true;
+            n = n * 10 + usize::from(digit - b'0');
+            if n > MAX_PATTERN {
+                return Err(Error::Limit);
+            }
         }
-        // The pattern already accounts for at most one atom per byte.
-        // Reserve extra rows for exact counts before expanding any atom.
-        let mut remaining = MAX_PATTERN.checked_sub(pattern.len()).ok_or(Error::Limit)?;
-        // match requires the entire subject, so one leading anchor is
-        // redundant. Keep interior and escaped carets for the parser.
-        let pattern = pattern.strip_prefix('^').unwrap_or(pattern);
-        let mut bytes = pattern.bytes().peekable();
-        let mut captures = Vec::new();
-        let mut atoms = Vec::with_capacity(pattern.len());
-        let mut open = Vec::new();
-        let mut alternative_bytes = 0;
-        while let Some(byte) = bytes.next() {
+        found.then_some(n).ok_or(INVALID)
+    }
+
+    fn quantifier(&mut self) -> Option<u8> {
+        self.bytes.next_if(|b| matches!(b, b'?' | b'*' | b'+'))
+    }
+
+    fn expression(&mut self, depth: usize) -> Result<Expression> {
+        if depth > MAX_NESTING {
+            return Err(INVALID);
+        }
+        let mut expr = Expression::default();
+        let mut terms = Vec::new();
+        while let Some(byte) = self.bytes.next_if(|b| *b != b')') {
             let class = match byte {
-                // A final unescaped anchor is redundant for a whole match.
-                b'$' if open.is_empty() && bytes.len() == 0 => break,
-                b'(' if open.len() < 2 => {
-                    let start = atoms.len();
-                    // Number captures by opening parenthesis. Reserve an
-                    // entry row before any child so an optional parent
-                    // can skip its body without moving child jumps.
-                    open.push((start, captures.len()));
-                    captures.push(start..start);
-                    atoms.push(Atom::Enter { skip: None });
-                    let rest = &pattern[pattern.len() - bytes.len()..];
-                    if rest.starts_with("$|") {
-                        bytes.nth(1);
-                        atoms[start] = Atom::EndOr { end: 0 };
-                    } else if let Some((length, choices)) = choices(rest) {
-                        alternative_bytes += length;
-                        atoms.push(Atom::Alternatives(choices));
-                        // Let the usual closing parenthesis handle the capture.
-                        bytes.nth(length - 1);
-                    }
+                b'|' if !terms.is_empty() => {
+                    expr.0.push(std::mem::take(&mut terms));
                     continue;
                 }
-                b')' => {
-                    let Some((start, index)) = open.pop() else {
-                        return Err(unsupported);
-                    };
-                    if matches!(atoms[start], Atom::EndOr { .. }) {
-                        let end = atoms.len();
-                        if start + 1 == end {
-                            return Err(unsupported);
-                        }
-                        atoms[start] = Atom::EndOr { end };
-                        captures[index] = start..end;
-                        continue;
+                b'^' if terms.is_empty() => {
+                    terms.push(Term::Begin);
+                    continue;
+                }
+                b'$' if matches!(self.bytes.peek(), None | Some(b'|' | b')')) => {
+                    terms.push(Term::End);
+                    continue;
+                }
+                b'(' => {
+                    let id = self.captures;
+                    self.captures += 1;
+                    let inner = self.expression(depth + 1)?;
+                    if self.bytes.next() != Some(b')') {
+                        return Err(INVALID);
                     }
-                    if let Some(op) = bytes.next_if(|b| matches!(b, b'*' | b'+' | b'?')) {
-                        let repeat = op != b'?';
-                        // The loop solver needs a flat body. In particular
-                        // it cannot infer a mandatory byte inside a group.
-                        if repeat && (!open.is_empty() || index + 1 != captures.len()) {
-                            return Err(unsupported);
-                        }
-                        let end = atoms.len();
-                        let skip = (op != b'+').then_some(end + usize::from(repeat));
-                        atoms[start] = Atom::Enter { skip };
-                        // An empty optional body always participates when
-                        // reached. Keep its entry offset: the endpoint can
-                        // also be the target of a skipped enclosing group.
-                        captures[index] = if start + 1 == end {
-                            start..end
-                        } else {
-                            start + 1..end
-                        };
-                        if repeat {
-                            // Reject nullable bodies. Their final iteration
-                            // can be empty and would create a zero-byte cycle.
-                            let start = start + 1;
-                            let required = (start..end).find(|&i| {
-                                matches!(&atoms[i], Atom::Single(single) if !single.optional)
-                            }).ok_or(unsupported.clone())?;
-                            atoms.push(Atom::Repeat { start, required });
-                        }
-                    } else {
-                        // Avoid another table row for ordinary flat captures.
-                        // A nested capture needs its own entry even when
-                        // empty, to distinguish a skipped parent from a
-                        // successful zero-length match.
-                        if open.is_empty() && index + 1 == captures.len() {
-                            atoms.remove(start);
-                        }
-                        captures[index] = start..atoms.len();
-                    }
+                    terms.push(Term::Capture(id, inner, self.quantifier()));
                     continue;
                 }
                 b'.' => Class::ANY,
-                b'[' => Class::parse(&mut bytes)
+                b'[' => Class::parse(&mut self.bytes)
                     .ok_or(Error::Unsupported("match bracket expression"))?,
-                b'\\' => {
-                    let Some(escaped) = bytes.next().filter(|b| META.contains(b)) else {
-                        return Err(unsupported);
-                    };
-                    Class::literal(escaped)
-                }
-                _ if META.contains(&byte) => return Err(unsupported),
+                b'\\' => Class::literal(
+                    self.bytes
+                        .next()
+                        .filter(|b| META.contains(b))
+                        .ok_or(INVALID)?,
+                ),
+                _ if META.contains(&byte) => return Err(INVALID),
                 _ => Class::literal(byte),
             };
-            if bytes.next_if_eq(&b'{').is_some() {
-                let mut n = 0usize;
-                while let Some(digit) = bytes.next_if(u8::is_ascii_digit) {
-                    n = n * 10 + usize::from(digit - b'0');
-                    if n > MAX_PATTERN {
-                        return Err(Error::Limit);
-                    }
+            if self.bytes.next_if_eq(&b'{').is_some() {
+                let min = self.count()?;
+                let max = if self.bytes.next_if_eq(&b',').is_some() {
+                    self.count()?
+                } else {
+                    min
+                };
+                if max == 0 || min > max || self.bytes.next() != Some(b'}') {
+                    return Err(INVALID);
                 }
-                if n == 0 || bytes.next() != Some(b'}') {
-                    return Err(unsupported);
-                }
-                remaining = remaining.checked_sub(n - 1).ok_or(Error::Limit)?;
-                charge(64 * (n - 1))?;
-                atoms.extend((0..n).map(|_| {
-                    Atom::Single(Single {
-                        class: class.clone(),
-                        optional: false,
-                        repeat: false,
-                    })
-                }));
-                continue;
-            }
-            let quantifier = bytes.next_if(|b| matches!(b, b'?' | b'*' | b'+'));
-            atoms.push(Atom::Single(Single {
-                class,
-                optional: matches!(quantifier, Some(b'?' | b'*')),
-                repeat: matches!(quantifier, Some(b'+' | b'*')),
-            }));
-        }
-        if !open.is_empty() {
-            return Err(unsupported);
-        }
-        Ok(Self {
-            atoms,
-            captures,
-            alternative_bytes,
-        })
-    }
-
-    // Each cell gives the greedy end of one atom, provided the remaining
-    // atoms can consume the entire suffix. Compute once from right to left.
-    fn boundaries(&self, text: &[u8], cells: usize) -> Option<Vec<Option<Range<usize>>>> {
-        let width = text.len() + 1;
-        let mut ends = vec![None; cells];
-        ends[cells - 1] = Some(text.len());
-        let mut row = self.atoms.len();
-        while row > 0 {
-            row -= 1;
-            if let Atom::Repeat { start, required } = self.atoms[row] {
-                // The suffix after the loop is already known. At each byte
-                // compute the mandatory atom first, using only later columns.
-                // Its entry then determines whether the loop can repeat,
-                // even if the body ends with optional atoms.
-                for j in (0..width).rev() {
-                    for i in (start..=required).rev().chain((required + 1..=row).rev()) {
-                        let pos = i * width + j;
-                        ends[pos] = self.atoms[i].end(text, j, &ends, pos);
-                    }
-                }
-                row = start;
+                self.remaining = self.remaining.checked_sub(max - 1).ok_or(Error::Limit)?;
+                (self.charge)(64 * (max - 1))?;
+                terms.extend(
+                    (0..max).map(|i| Term::Byte(class.clone(), (i >= min).then_some(b'?'))),
+                );
             } else {
-                for j in (0..width).rev() {
-                    let pos = row * width + j;
-                    ends[pos] = self.atoms[row].end(text, j, &ends, pos);
-                }
+                terms.push(Term::Byte(class, self.quantifier()));
             }
         }
-        ends[0]?;
-        let mut offsets = vec![Some(0)];
-        while offsets.len() <= self.atoms.len() {
-            let i = offsets.len() - 1;
-            let j = offsets[i]?;
-            match self.atoms[i] {
-                Atom::Enter { skip: Some(end) } if ends[(i + 1) * width + j].is_none() => {
-                    // Skipping differs from participating with an empty match.
-                    offsets.resize(end, None);
-                }
-                Atom::EndOr { end } if j == text.len() => {
-                    // The first alternative won. Keep this capture's two
-                    // endpoints and mark the entire second branch absent.
-                    offsets.resize(end, None);
-                }
-                Atom::Repeat { start, .. } if ends[start * width + j].is_some() => {
-                    // Prefer another iteration to the suffix whenever both
-                    // can finish. Keep offsets only for the final iteration.
-                    offsets.truncate(start);
-                }
-                _ => {}
-            }
-            offsets.push(Some(ends[i * width + j]?));
+        if !expr.0.is_empty() && terms.is_empty() {
+            return Err(INVALID);
         }
-        Some(
-            self.captures
-                .iter()
-                .map(|range| Some(offsets[range.start]?..offsets[range.end]?))
-                .collect(),
-        )
+        expr.0.push(terms);
+        Ok(expr)
     }
 }
 
-impl Atom {
-    fn end(&self, text: &[u8], j: usize, ends: &[Option<usize>], pos: usize) -> Option<usize> {
-        let width = text.len() + 1;
-        let atom = match self {
-            Self::Enter { skip } => {
-                return (ends[pos + width].is_some()
-                    || skip.is_some_and(|end| ends[end * width + j].is_some()))
-                .then_some(j);
-            }
-            Self::EndOr { end } => {
-                let suffix = if j == text.len() {
-                    end * width + j
-                } else {
-                    pos + width
-                };
-                return ends[suffix].is_some().then_some(j);
-            }
-            Self::Repeat { start, .. } => {
-                return (ends[start * width + j].is_some() || ends[pos + width].is_some())
-                    .then_some(j);
-            }
-            Self::Single(atom) => atom,
-            Self::Alternatives(choices) => {
-                // Keep declaration order for ties.
-                return choices.iter().find_map(|choice| {
-                    (text[j..]
-                        .get(..choice.len())?
-                        .iter()
-                        .zip(choice)
-                        .all(|(byte, expected)| expected.is_none_or(|c| c == *byte))
-                        && ends[pos + width + choice.len()].is_some())
-                    .then_some(j + choice.len())
-                });
-            }
+// Compile backwards so every branch ends at the same suffix. Split tries
+// its first edge first, including the greedy edge of a quantifier.
+enum Step {
+    Accept,
+    Byte(Class, usize),
+    Split(usize, usize),
+    Save(usize, usize),
+    Anchor(bool, usize),
+}
+
+struct Pattern {
+    steps: Vec<Step>,
+    start: usize,
+    captures: usize,
+    order: Vec<usize>,
+}
+
+impl Pattern {
+    fn parse(pattern: &str, charge: impl FnMut(usize) -> Result<()>) -> Result<Self> {
+        if !pattern.is_ascii() || pattern.contains('\0') {
+            return Err(INVALID);
+        }
+        let mut parser = Parser {
+            bytes: pattern.bytes().peekable(),
+            remaining: MAX_PATTERN.checked_sub(pattern.len()).ok_or(Error::Limit)?,
+            captures: 0,
+            charge,
         };
-        if j < text.len() && atom.class.contains(text[j]) {
-            if atom.repeat
-                && let Some(end) = ends[pos + 1]
-            {
-                return Some(end);
+        let expr = parser.expression(0)?;
+        if parser.bytes.next().is_some() {
+            return Err(INVALID);
+        }
+        let mut result = Self {
+            steps: vec![Step::Accept],
+            start: 0,
+            captures: parser.captures,
+            order: Vec::new(),
+        };
+        result.start = result.compile(expr, 0);
+        result.schedule()?;
+        Ok(result)
+    }
+
+    fn push(&mut self, step: Step) -> usize {
+        let id = self.steps.len();
+        self.steps.push(step);
+        id
+    }
+
+    fn compile(&mut self, expr: Expression, end: usize) -> usize {
+        let mut fallback = None;
+        for terms in expr.0.into_iter().rev() {
+            let mut next = end;
+            for term in terms.into_iter().rev() {
+                let op = match &term {
+                    Term::Byte(_, op) | Term::Capture(_, _, op) => *op,
+                    _ => None,
+                };
+                let repeat = matches!(op, Some(b'*' | b'+'));
+                let tail = if repeat {
+                    self.push(Step::Accept)
+                } else {
+                    next
+                };
+                let body = match term {
+                    Term::Byte(class, _) => self.push(Step::Byte(class, tail)),
+                    Term::Capture(id, inner, _) => {
+                        let close = self.push(Step::Save(2 * id + 1, tail));
+                        let inner = self.compile(inner, close);
+                        self.push(Step::Save(2 * id, inner))
+                    }
+                    Term::Begin => self.push(Step::Anchor(true, tail)),
+                    Term::End => self.push(Step::Anchor(false, tail)),
+                };
+                if repeat {
+                    self.steps[tail] = Step::Split(body, next);
+                }
+                next = match op {
+                    Some(b'*') => tail,
+                    Some(b'?') => self.push(Step::Split(body, next)),
+                    _ => body,
+                };
             }
-            if ends[pos + width + 1].is_some() {
-                return Some(j + 1);
+            fallback = Some(if let Some(other) = fallback {
+                self.push(Step::Split(next, other))
+            } else {
+                next
+            });
+        }
+        fallback.unwrap_or(end)
+    }
+
+    // Byte edges use the next column. All other edges must be acyclic:
+    // a cycle would repeat a group without consuming any text. Compute
+    // the dependency order once, before forcing the subject.
+    fn schedule(&mut self) -> Result<()> {
+        let mut edges = vec![Vec::new(); self.steps.len()];
+        let mut needed = vec![0u8; self.steps.len()];
+        for (i, step) in self.steps.iter().enumerate() {
+            let mut depends = |j: usize| {
+                edges[j].push(i);
+                needed[i] += 1;
+            };
+            match *step {
+                Step::Split(x, y) => {
+                    depends(x);
+                    depends(y);
+                }
+                Step::Save(_, x) | Step::Anchor(_, x) => depends(x),
+                Step::Byte(..) | Step::Accept => self.order.push(i),
             }
         }
-        (atom.optional && ends[pos + width].is_some()).then_some(j)
+        let mut i = 0;
+        while i < self.order.len() {
+            for &parent in &edges[self.order[i]] {
+                needed[parent] -= 1;
+                if needed[parent] == 0 {
+                    self.order.push(parent);
+                }
+            }
+            i += 1;
+        }
+        if self.order.len() != self.steps.len() {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    fn boundaries(&self, text: &[u8], cells: usize) -> Option<Vec<Option<Range<usize>>>> {
+        // Can this instruction and offset finish the entire subject?
+        let stride = self.steps.len();
+        let mut ok = vec![false; cells];
+        for pos in (0..=text.len()).rev() {
+            let base = pos * stride;
+            for &i in &self.order {
+                ok[base + i] = match &self.steps[i] {
+                    Step::Accept => pos == text.len(),
+                    Step::Byte(c, next) => {
+                        pos < text.len() && c.contains(text[pos]) && ok[base + stride + next]
+                    }
+                    Step::Split(x, y) => ok[base + x] || ok[base + y],
+                    Step::Save(_, next) => ok[base + next],
+                    Step::Anchor(begin, next) => {
+                        pos == if *begin { 0 } else { text.len() } && ok[base + next]
+                    }
+                };
+            }
+        }
+        if !ok[self.start] {
+            return None;
+        }
+        // Only walk the winning path. A capture skipped by a later
+        // iteration retains its most recent participating match.
+        let mut slots = vec![[None; 2]; self.captures];
+        let mut i = self.start;
+        let mut pos = 0;
+        loop {
+            i = match self.steps[i] {
+                Step::Accept => break,
+                Step::Byte(_, next) => {
+                    pos += 1;
+                    next
+                }
+                Step::Split(x, y) => {
+                    if ok[pos * stride + x] {
+                        x
+                    } else {
+                        y
+                    }
+                }
+                Step::Save(slot, next) => {
+                    slots[slot / 2][slot % 2] = Some(pos);
+                    next
+                }
+                Step::Anchor(_, next) => next,
+            };
+        }
+        Some(
+            slots
+                .into_iter()
+                .map(|[start, end]| Some(start?..end?))
+                .collect(),
+        )
     }
 }
 
@@ -323,21 +313,10 @@ impl<'a> Eval<'a> {
             return Err(Error::Type("string argument to match"));
         };
         let width = text.len() + 1;
-        // Charge all candidate comparisons at every offset, even though
-        // only one table row is allocated per group of alternatives.
-        self.charge(
-            width
-                .checked_mul(pattern.alternative_bytes)
-                .ok_or(Error::Limit)?,
-        )?;
-        let cells = width
-            .checked_mul(pattern.atoms.len() + 1)
-            .ok_or(Error::Limit)?;
-        self.charge(
-            cells
-                .checked_mul(size_of::<Option<usize>>())
-                .ok_or(Error::Limit)?,
-        )?;
+        let cells = width.checked_mul(pattern.steps.len()).ok_or(Error::Limit)?;
+        // Charge each cell for both reachability and the walk that
+        // reconstructs captures. Only one boolean is retained per cell.
+        self.charge(cells.checked_mul(16).ok_or(Error::Limit)?)?;
         let Some(captures) = pattern.boundaries(text.as_bytes(), cells) else {
             return Ok(Head::Null);
         };

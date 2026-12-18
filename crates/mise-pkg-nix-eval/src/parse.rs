@@ -66,6 +66,7 @@ pub(crate) enum Comparison {
     NotLess,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Arithmetic {
     Add,
     Subtract,

@@ -32,20 +32,11 @@ fn full_matches_and_greedy_captures() {
 #[test]
 fn match_rejects_unsupported_patterns_before_forcing_text() {
     for pattern in [
-        "a|ab",
         "(a|)",
         "($|)",
-        "($|a|b)",
-        "($|a)?",
         "($|x)*",
-        "(x|$)",
-        "($|((a)))",
         "(|b)",
         "(a||b)",
-        "(a|b)*",
-        "(a|b+)",
-        "(a|[b])",
-        "((a|b)*)",
         "(a|b",
         "a$b",
         "a$$",
@@ -58,27 +49,25 @@ fn match_rejects_unsupported_patterns_before_forcing_text() {
         "[[.x.]]",
         "[[:unknown:]]",
         "[[:digit:]-z]",
-        "(((a)))",
         "a{0}",
         "a{}",
         "a{2",
-        "a{1,2}",
         "a{1,}",
+        "a{3,2}",
+        "a{,3}",
+        "a{1,2,3}",
         "(ab){2}",
         "a{2}{2}",
         "a{2}+",
         "a**",
         "a^b",
         "^^a",
-        "(^a)",
-        "((a))+",
         "(a?)*",
         "(a*b?)+",
         "()*",
         "(ab)**",
         "(ab)??",
         "(ab)?+",
-        "((ab)+)?",
         "a*?",
         "?",
         "(ab",
@@ -337,7 +326,7 @@ fn repeated_groups_charge_loop_rows_and_require_progress() {
         evaluate(&format!(r#"builtins.match "{pattern}" "{input}""#)),
         Err(Error::Limit)
     );
-    for re in ["(a?)*b", "(a*)+(b)+", "(a)+(b?)*c", "(a|b)+c"] {
+    for re in ["(a?)*b", "(a*)+(b)+", "(a)+(b?)*c", "(a|b*)+c"] {
         let expr = format!(r#"builtins.match "{re}" (throw "unused")"#);
         assert!(
             matches!(evaluate(&expr), Err(Error::Unsupported(_))),
@@ -358,7 +347,7 @@ fn literal_choices_decode_escaped_metacharacters_like_nix_2_36() {
     ] {
         assert_eq!(evaluate(expr), Ok(Value::Bool(true)), "{expr}");
     }
-    for pattern in [r"(a|\\d)", r"(\\||)", r"(a|b*)"] {
+    for pattern in [r"(a|\\d)", r"(\\||)", r"(a|b*)+"] {
         let expr = format!(r#"builtins.match "{pattern}" (throw "unused")"#);
         assert!(
             matches!(evaluate(&expr), Err(Error::Unsupported(_))),
@@ -474,6 +463,57 @@ fn end_branch_charges_both_rows_even_when_the_first_would_succeed() {
     let text = "x".repeat(1600);
     assert_eq!(
         evaluate(&format!(r#"builtins.match "{pattern}" "{text}""#)),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn grouped_choices_respect_suffixes_and_preserve_participating_captures() {
+    // Compared with Nix 2.36.0. Skipping an inner capture on a later
+    // iteration does not erase its most recent successful match.
+    for source in [
+        r#"builtins.match "a|ab" "ab" == []"#,
+        r#"builtins.match "($|a|b)" "b" == ["b"]"#,
+        r#"builtins.match "($|a)?" "" == [""]"#,
+        r#"builtins.match "(x|$)" "" == [""]"#,
+        r#"builtins.match "($|((a)))" "" == ["" null null]"#,
+        r#"builtins.match "(a|[b])" "b" == ["b"]"#,
+        r#"builtins.match "(^a)" "a" == ["a"]"#,
+        r#"builtins.match "((a))+" "aaa" == ["a" "a"]"#,
+        r#"builtins.match "((ab)+)?" "" == [null null]"#,
+        r#"builtins.match "((a)|(b))+" "ab" == ["b" "a" "b"]"#,
+        r#"builtins.match "((a)?b)+" "abb" == ["b" "a"]"#,
+        r#"builtins.match "((a|ab)*)b" "abab" == ["aba" "a"]"#,
+        r#"builtins.match "(a|aa)+" "aa" == ["a"]"#,
+        r#"builtins.match "(aa|a)+" "aa" == ["aa"]"#,
+        r#"builtins.match "(ab*|b)*" "abb" == ["abb"]"#,
+        r#"builtins.match "(a|b+)*" "" == [null]"#,
+        r#"builtins.match "(a|b+)*" "abbb" == ["bbb"]"#,
+        r#"builtins.match "([[:alpha:]]+)|([0-9]+)" "42" == [null "42"]"#,
+        r#"builtins.match "^$|^(a?)$" "" == [null]"#,
+        r#"builtins.match "(a{0,2})(a{1,2})" "aa" == ["a" "a"]"#,
+        r#"builtins.match "([nrt]|x[0-9A-Fa-f]{2})" "x0d" == ["x0d"]"#,
+        r#"builtins.match "([^\"[:space:]]|\"[^\"]*\")+" "a\"abc de\"" == ["\"abc de\""]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
+}
+
+#[test]
+fn nested_and_counted_matches_are_bounded_before_forcing_the_subject() {
+    for pattern in ["(a|(b?))*", "((a*)+)+", "((a|b)?)*", "(^|x)*"] {
+        assert!(matches!(
+            evaluate(&format!(r#"builtins.match "{pattern}" (throw "unused")"#)),
+            Err(Error::Unsupported(_))
+        ));
+    }
+    let nested = format!("{}x{}", "(".repeat(17), ")".repeat(17));
+    assert!(matches!(
+        evaluate(&format!(r#"builtins.match "{nested}" (throw "unused")"#)),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(
+        evaluate(r#"builtins.match "x{0,600}y{1,600}" (throw "unused")"#),
         Err(Error::Limit)
     );
 }

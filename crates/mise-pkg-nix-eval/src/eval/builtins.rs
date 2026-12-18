@@ -12,7 +12,7 @@ pub(super) enum Primitive {
     GetEnv,
     ParseDrvName,
     SplitVersion,
-    Div(Option<Id>),
+    Numeric(crate::parse::Arithmetic, Option<Id>),
     Match(Option<Id>),
     Split(Option<Id>),
     Substring(Option<Id>),
@@ -169,11 +169,11 @@ impl<'a> Eval<'a> {
             Primitive::FromToml => self.decode_toml(arg, depth),
             Primitive::ParseDrvName => self.parse_drv_name(arg, depth),
             Primitive::SplitVersion => self.split_version(arg, depth),
-            Primitive::Div(None) => Ok(Head::Primitive(Primitive::Div(Some(arg)))),
-            Primitive::Div(Some(left)) => {
+            Primitive::Numeric(op, None) => Ok(Head::Primitive(Primitive::Numeric(op, Some(arg)))),
+            Primitive::Numeric(op, Some(left)) => {
                 let lhs = self.force(left, depth)?;
                 let rhs = self.force(arg, depth)?;
-                self.arithmetic(lhs, &crate::parse::Arithmetic::Divide, rhs, depth)
+                super::arithmetic::numeric(lhs, &op, rhs)
             }
             Primitive::Substring(None) => Ok(Head::Primitive(Primitive::Substring(Some(arg)))),
             Primitive::Substring(Some(start)) => {
@@ -384,14 +384,15 @@ impl<'a> Eval<'a> {
                             self.charge(128 + path.target_len())?;
                             return Ok(match path.archive_parent() {
                                 Some(parent) => Head::Path(parent.into()),
-                                None => Head::ArchiveAncestor(
-                                    "/nix/store",
+                                None => Head::LexicalPath(
+                                    "/nix/store".into(),
                                     self.identities.records.as_ref().map(|_| path.clone()),
                                 ),
                             });
                         }
-                        Head::ArchiveAncestor(path, origin) => {
-                            return Ok(Head::ArchiveAncestor(dir_of(path), origin.clone()));
+                        Head::LexicalPath(path, origin) => {
+                            self.charge(128 + path.len())?;
+                            return Ok(Head::LexicalPath(dir_of(path).into(), origin.clone()));
                         }
                         _ => {}
                     }

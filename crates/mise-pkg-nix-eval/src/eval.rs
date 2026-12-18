@@ -37,7 +37,7 @@ mod versions;
 
 use crate::bundle::{Bundle, SourcePath, TreeId, source_suffix};
 use crate::parse::validate;
-use crate::parse::{Expr, IdentifierOrder, Param};
+use crate::parse::{Arithmetic, Expr, IdentifierOrder, Param};
 use crate::{Error, Result, Value};
 use builtins::Primitive;
 use context::{Context, StringBuffer};
@@ -152,10 +152,10 @@ enum Head<'a> {
     String(Plain),
     ContextString(Rc<str>, Rc<Context>),
     Path(Rc<SourcePath>),
-    // Ancestors are inert. A verified closure may remember which typed
+    // Lexical paths are inert. A verified closure may remember which typed
     // archive root we ascended from, solely to return to that same root.
     #[cfg(feature = "verified-sources")]
-    ArchiveAncestor(&'a str, Option<Rc<SourcePath>>),
+    LexicalPath(Rc<str>, Option<Rc<SourcePath>>),
     Set(Rc<Fields<'a>>),
     List(Rc<[Id]>),
     Builtins,
@@ -320,6 +320,7 @@ impl<'a> Eval<'a> {
             unwind: Vec::new(),
             error_at: None,
         };
+        let numeric = |op| Thunk::Done(Head::Primitive(Primitive::Numeric(op, None)));
         let mut globals = BTreeMap::from([
             (
                 "__elem",
@@ -338,7 +339,10 @@ impl<'a> Eval<'a> {
                 Thunk::Done(Head::Primitive(Primitive::AddErrorContext)),
             ),
             ("__toJSON", Thunk::Done(Head::Primitive(Primitive::ToJson))),
-            ("__div", Thunk::Done(Head::Primitive(Primitive::Div(None)))),
+            ("__add", numeric(Arithmetic::Add)),
+            ("__sub", numeric(Arithmetic::Subtract)),
+            ("__mul", numeric(Arithmetic::Multiply)),
+            ("__div", numeric(Arithmetic::Divide)),
             (
                 "__parseDrvName",
                 Thunk::Done(Head::Primitive(Primitive::ParseDrvName)),

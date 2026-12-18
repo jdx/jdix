@@ -211,11 +211,11 @@ impl<'a> Eval<'a> {
             }
             Head::FlakeSelf(_) => return Err(Error::Unsupported("flake self string coercion")),
             #[cfg(feature = "verified-sources")]
-            Head::ArchiveAncestor(path, _)
+            Head::LexicalPath(path, _)
                 if matches!(mode, Coercion::Explicit | Coercion::PathName) =>
             {
                 self.charge(path.len())?;
-                output.text.push_str(path);
+                output.text.push_str(&path);
             }
             #[cfg(feature = "verified-sources")]
             Head::Path(literal) if matches!(mode, Coercion::Explicit | Coercion::PathName) => {
