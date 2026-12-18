@@ -571,6 +571,66 @@ fn files_interpolated_in_filtered_views_of_inputs_are_exported() {
     assert_eq!(result.generated_sources.get(&file), Some(&nar));
 }
 
+// Nix copies a path inside a locked input to a new store path, even the
+// input's root, which becomes <hash>-<input hash>-source, as nixpkgs' `path`
+// does. No cache has these copies, so the closure exports each one it uses.
+#[test]
+fn copies_of_locked_inputs_are_exported() {
+    let data = archive(&[
+        (
+            "src.nix",
+            r#"{
+              whole = "${./.}";
+              file = "${./keep}";
+              named = builtins.path { path = ./keep; name = "named"; };
+              unused = "${./drop}";
+            }"#,
+        ),
+        ("keep", "one"),
+        ("drop", "two"),
+    ]);
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    let lock = lock(json!({ "data": node }), json!({ "data": "data" }));
+    let flake = r#"{
+      inputs.data = { url = "github:example/data"; flake = false; };
+      outputs = { self, data }: let src = import "${data}/src.nix"; in {
+        packages.x86_64-linux.default = builtins.seq src.unused (derivation {
+          name = "fixture";
+          system = "x86_64-linux";
+          builder = "/ignore";
+          inherit (src) whole file named;
+        });
+      };
+    }"#;
+    let result = closure(flake, &lock, &[("data", &data)], "default").unwrap();
+    let source = LargeSource::verify(&data.nar, &data.hash).unwrap();
+    let root = source.source_path().unwrap();
+    let whole = source
+        .named_path_metered("", &root[11..], |_| Ok(()))
+        .unwrap();
+    let (file, keep) = source
+        .filtered_path("keep", "keep", |_, _, _| Ok(false))
+        .unwrap();
+    let named = source
+        .named_path_metered("keep", "named", |_| Ok(()))
+        .unwrap();
+    let env = &result.derivations[&result.drv_path].json["env"];
+    assert_eq!(env["whole"], whole);
+    assert_eq!(env["file"], file);
+    assert_eq!(env["named"], named);
+    // The whole copy has the input's own archive under the new name.
+    assert_eq!(
+        result.generated_sources,
+        [
+            (whole, data.nar.clone()),
+            (file, keep.clone()),
+            (named, keep)
+        ]
+        .into()
+    );
+}
+
 // A plain copy of a file in a filtered view needs only its identity during
 // evaluation. Its archive is built and charged only if the closure exports
 // it, so many unexported copies of a large file stay within the allowance.

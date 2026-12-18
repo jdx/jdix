@@ -48,7 +48,9 @@ fn short_and_interrupted_reads_match_the_in_memory_verifier() {
             fail_at_eof: false,
         };
         let verified = limits.read_nar(reader, &pin).unwrap();
-        assert_eq!(verified, limits.verify_nar(nar, &pin).unwrap());
+        let expected = limits.verify_nar(nar, &pin).unwrap();
+        assert_eq!(verified.nar().unwrap(), expected.nar().unwrap());
+        assert_eq!(verified.entries(), expected.entries());
     }
 }
 

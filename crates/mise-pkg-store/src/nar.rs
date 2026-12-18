@@ -54,7 +54,9 @@ pub(crate) trait Sink<R> {
     fn end_directory(&mut self, _path: &[u8]) {}
     // Consume exactly len bytes. Padding belongs to the decoder.
     fn file(&mut self, path: &[u8], executable: bool, input: &mut R, len: u64) -> io::Result<()>;
-    fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize) -> io::Result<()>;
+    // The input has consumed the padded target, so a positioned sink can
+    // locate it.
+    fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize, input: &R) -> io::Result<()>;
 }
 
 #[derive(Clone, Copy)]
@@ -214,7 +216,7 @@ impl<R: Read> Archive<R> {
                 if target.is_empty() || target.contains(&0) {
                     return Err(invalid("invalid symlink target"));
                 }
-                sink.symlink(path, target, depth)?;
+                sink.symlink(path, target, depth, &self.input)?;
             }
             _ => return Err(invalid("unknown NAR node type")),
         }

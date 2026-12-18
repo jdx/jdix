@@ -20,7 +20,7 @@ fuzz_target!(|nar: &[u8]| {
             && !path.is_empty()
             && let Ok(found) = source.file(path)
         {
-            assert_eq!(found, *contents);
+            assert_eq!(found, contents.bytes().unwrap());
         }
     }
 });
