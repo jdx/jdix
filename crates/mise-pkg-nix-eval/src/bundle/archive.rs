@@ -62,6 +62,9 @@ struct Archive<'a> {
     storage: Storage<'a>,
     root: String,
     copied: Cell<bool>,
+    // A read-only view of a filtered copy. Ordinary copies never share
+    // its slot, since the view cannot copy its subdirectories.
+    filtered: Option<Rc<crate::eval::FilteredCopy>>,
     // Cache link traversal too. A directory has no file slot.
     paths: RefCell<BTreeMap<String, Option<usize>>>,
 }
@@ -162,7 +165,9 @@ impl<'a> Bundle<'a> {
             .map_while(OnceCell::get)
             .enumerate()
             .find_map(|(i, archive)| {
-                if archive.source >= archives.visible_sources {
+                // A filtered view is reachable only through the typed
+                // path or context the filter issued, never by its name.
+                if archive.source >= archives.visible_sources || archive.filtered.is_some() {
                     return None;
                 }
                 let rest = text.strip_prefix(archive.root.as_str())?;
@@ -211,6 +216,7 @@ impl<'a> Bundle<'a> {
         for source in sources.iter().copied().chain(extras) {
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
+                filtered: None,
                 source: trees.len(),
                 storage: Storage::Input(source),
                 root: source.source_path().map_err(|_| Error::InvalidSourcePath)?,
@@ -231,6 +237,7 @@ impl<'a> Bundle<'a> {
             }
             trees.push(OnceCell::from(Archive {
                 copied: Cell::new(false),
+                filtered: None,
                 source: index,
                 storage: Storage::Input(output.archive),
                 root: output.path.to_owned(),

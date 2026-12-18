@@ -85,6 +85,22 @@ impl From<[(Rc<str>, Dependencies); 1]> for Context {
 pub(super) enum ArchiveCopy {
     Root(crate::bundle::TreeId),
     Subpath(Rc<crate::bundle::SourcePath>),
+    /// A directory copied through a path filter. Reads go through a view
+    /// of the original tree that the bundle mounts on first use.
+    Filtered(Rc<FilteredCopy>),
+}
+
+/// What a path filter kept when copying a directory.
+#[cfg(feature = "verified-sources")]
+pub(crate) struct FilteredCopy {
+    pub(crate) tree: crate::bundle::TreeId,
+    /// The canonical archive path of the copied directory.
+    pub(crate) path: String,
+    /// SHA-256 and size of the copy's NAR.
+    pub(crate) digest: [u8; 32],
+    pub(crate) nar_size: usize,
+    /// Canonical archive paths the filter accepted.
+    pub(crate) kept: std::collections::BTreeSet<Box<[u8]>>,
 }
 
 #[derive(Default)]
@@ -140,14 +156,35 @@ impl<'a> Head<'a> {
 }
 
 impl Eval<'_> {
+    /// Whether a grant reaches only a filtered view, which cannot copy its
+    /// subdirectories.
+    #[cfg(feature = "verified-sources")]
+    pub(super) fn restricted_grant(&self, copy: &Option<ArchiveCopy>) -> bool {
+        let tree = match copy {
+            Some(ArchiveCopy::Filtered(_)) => return true,
+            Some(ArchiveCopy::Root(tree)) => *tree,
+            Some(ArchiveCopy::Subpath(path)) => path.target().0,
+            None => return false,
+        };
+        self.imports
+            .as_ref()
+            .is_some_and(|i| i.bundle.filtered_copy(tree).is_some())
+    }
+
     pub(super) fn merge_context(&mut self, dest: &mut Context, source: &Context) -> Result<()> {
         for (path, deps) in source.iter() {
             // Charge even repeated dependencies and output comparisons.
             self.charge_insert(path, dest.len())?;
             let entry = dest.dependencies(path.clone());
             entry.path |= deps.path;
+            // An ordinary grant can copy anything a filtered one with the
+            // same store path can, so it wins whichever came first.
             #[cfg(feature = "verified-sources")]
-            if entry.archive_copy.is_none() {
+            if deps.archive_copy.is_some()
+                && (entry.archive_copy.is_none()
+                    || (self.restricted_grant(&entry.archive_copy)
+                        && !self.restricted_grant(&deps.archive_copy)))
+            {
                 entry.archive_copy = deps.archive_copy.clone();
             }
             entry.all_outputs |= deps.all_outputs;

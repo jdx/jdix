@@ -323,6 +323,253 @@ fn closure_exports_only_referenced_filtered_nars() {
     assert_eq!(result.generated_sources, [(path, expected.nar)].into());
 }
 
+// A plain copy of a filtered copy, or of a file inside it, still exports
+// its own archive.
+#[test]
+fn plain_copies_of_filtered_copies_are_exported() {
+    let flake = r#"{
+      outputs = { self }: let
+        tree = builtins.path {
+          path = self.outPath;
+          name = "tree";
+          filter = p: t: builtins.baseNameOf p != "drop" && builtins.baseNameOf p != "flake.nix";
+        };
+        renamed = builtins.path { path = tree; name = "renamed"; };
+        file = builtins.path { path = "${tree}/lib/keep"; name = "file"; };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ renamed file ];
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("drop", "zero"),
+        ("lib/keep", "one"),
+        ("lib/drop", "two"),
+    ]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let tree = archive(&[("lib/keep", "one")]);
+    let renamed = LargeSource::verify(&tree.nar, &tree.hash)
+        .unwrap()
+        .named_path_metered("", "renamed", |_| Ok(()))
+        .unwrap();
+    let (file_path, file) = LargeSource::verify(&tree.nar, &tree.hash)
+        .unwrap()
+        .filtered_path("lib/keep", "file", |_, _, _| Ok(false))
+        .unwrap();
+    assert_eq!(
+        result.generated_sources,
+        [(renamed, tree.nar), (file_path, file)].into()
+    );
+}
+
+// A filter that keeps a whole directory under its basename has the same
+// store path as an ordinary copy. When a string carries both, the ordinary
+// grant, which can copy a subdirectory, wins in either order.
+#[test]
+fn ordinary_grants_win_over_filtered_grants_for_one_store_path() {
+    let flake = r#"{
+      outputs = { self }: let
+        all = builtins.path { path = ./lib; name = "lib"; filter = p: t: true; };
+        ordinary = "${./lib}";
+        filtered = "${all}${builtins.substring 0 0 ordinary}";
+        plain = "${ordinary}${builtins.substring 0 0 "${all}"}";
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        values = VALUES;
+      }; };
+    }"#;
+    let evaluate = |values: &str| {
+        let flake = flake.replace("VALUES", values);
+        let root = archive(&[("flake.nix", &flake), ("lib/child/default.nix", "./.")]);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"]["values"].clone())
+    };
+    let child = |string: &str| evaluate(&format!(r#""${{import "${{{string}}}/child"}}""#));
+    // The ordinary copy of the child directory.
+    let copied = child("ordinary").unwrap();
+    assert_eq!(child("plain").unwrap(), copied);
+    assert_eq!(child("filtered").unwrap(), copied);
+    // The filtered view alone keeps no bytes for its subdirectories.
+    assert!(child("all").is_err());
+}
+
+// Interpolating the same store path's root through a filtered view and an
+// ordinary copy keeps the ordinary grant in either order.
+#[test]
+fn ordinary_root_grants_win_within_one_interpolation() {
+    let flake = r#"{
+      outputs = { self }: let
+        all = builtins.path { path = ./lib; name = "lib"; filter = p: t: true; };
+        ordinary = import "${./lib}";
+        filtered = import "${all}";
+        first = s: builtins.substring 0 (builtins.stringLength "${ordinary}") s;
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        values = VALUES;
+      }; };
+    }"#;
+    let evaluate = |values: &str| {
+        let flake = flake.replace("VALUES", values);
+        let root = archive(&[
+            ("flake.nix", &flake),
+            ("lib/default.nix", "./."),
+            ("lib/child/default.nix", "./."),
+        ]);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"]["values"].clone())
+    };
+    let child = |string: &str| evaluate(&format!(r#""${{import "${{{string}}}/child"}}""#));
+    let copied = child("ordinary").unwrap();
+    assert_eq!(child(r#"first "${ordinary}${filtered}""#).unwrap(), copied);
+    assert_eq!(child(r#"first "${filtered}${ordinary}""#).unwrap(), copied);
+    assert!(child("filtered").is_err());
+}
+
+// A module inside a filtered view of a locked input that interpolates a
+// retained file exports that file's archive, as builtins.path does.
+#[test]
+fn files_interpolated_in_filtered_views_of_inputs_are_exported() {
+    let data = archive(&[
+        ("src.nix", r#""${./keep}""#),
+        ("keep", "one"),
+        ("drop", "two"),
+    ]);
+    let mut node = github("data", &data.hash);
+    node["flake"] = json!(false);
+    let lock = lock(json!({ "data": node }), json!({ "data": "data" }));
+    let flake = r#"{
+      inputs.data = { url = "github:example/data"; flake = false; };
+      outputs = { self, data }: let
+        view = builtins.path {
+          path = data.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p != "drop";
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = import "${view}/src.nix";
+      }; };
+    }"#;
+    let result = closure(flake, &lock, &[("data", &data)], "default").unwrap();
+    let (file, nar) = LargeSource::verify(&data.nar, &data.hash)
+        .unwrap()
+        .filtered_path("keep", "keep", |_, _, _| Ok(false))
+        .unwrap();
+    assert_eq!(
+        result.derivations[&result.drv_path].json["env"]["src"],
+        file
+    );
+    assert_eq!(result.generated_sources.get(&file), Some(&nar));
+}
+
+// A subdirectory grant and a root grant can name one store path: a copy of
+// ./lib's root keeps its complete basename, and ./<that basename> holds the
+// same files. The later grant applies within one interpolation, and either
+// order resolves the same child directory and file.
+#[test]
+fn root_and_subdirectory_grants_for_one_store_path_resolve_in_either_order() {
+    let lib = [("default.nix", "./."), ("child/default.nix", "./.")];
+    let alone = archive(&lib);
+    let copied = LargeSource::verify(&alone.nar, &alone.hash)
+        .unwrap()
+        .named_path_metered("", "lib", |_| Ok(()))
+        .unwrap();
+    let twin = copied.rsplit('/').next().unwrap();
+    let flake = r#"{
+      outputs = { self }: let
+        sub = ./TWIN;
+        root = import "${./lib}";
+        first = s: builtins.substring 0 (builtins.stringLength "${sub}") s;
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        values = VALUES;
+      }; };
+    }"#
+    .replace("TWIN", twin);
+    let mut files = Vec::new();
+    for (name, text) in lib {
+        files.push((format!("lib/{name}"), text));
+        files.push((format!("{twin}/{name}"), text));
+    }
+    let evaluate = |values: &str| {
+        let flake = flake.replace("VALUES", values);
+        let mut entries = vec![("flake.nix", flake.as_str())];
+        entries.extend(files.iter().map(|(name, text)| (name.as_str(), *text)));
+        let root = archive(&entries);
+        let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let lock = lock(json!({}), json!({}));
+        flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default")
+            .map(|result| result.derivations[&result.drv_path].json["env"]["values"].clone())
+    };
+    let names = evaluate(r#"[ "${sub}" "${root}" ]"#).unwrap();
+    let names: Vec<_> = names.as_str().unwrap().split(' ').collect();
+    // Both name the copy of ./lib's copied root, not ./lib's own copy.
+    assert_eq!(names[0], names[1]);
+    assert!(names[0].ends_with(&format!("-{twin}")));
+    let child = |s: &str| {
+        evaluate(&format!(
+            r#"[ "${{import "${{{s}}}/child"}}" (builtins.readFile "${{{s}}}/./child/default.nix") ]"#
+        ))
+    };
+    let expected = child(r#""${root}""#).unwrap();
+    assert_eq!(child(r#"first "${sub}${root}""#).unwrap(), expected);
+    assert_eq!(child(r#"first "${root}${sub}""#).unwrap(), expected);
+}
+
+// A module inside a filtered copy that interpolates its own root makes a
+// renamed copy of the filtered archive, which the closure exports.
+#[test]
+fn typed_roots_of_filtered_copies_are_exported() {
+    let flake = r#"{
+      outputs = { self }: let
+        tree = builtins.path {
+          path = self.outPath;
+          name = "tree";
+          filter = p: t: builtins.baseNameOf p != "drop" && builtins.baseNameOf p != "flake.nix";
+        };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        src = import "${tree}/root.nix";
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("drop", "zero"),
+        ("root.nix", r#""${./.}""#),
+    ]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let tree = archive(&[("root.nix", r#""${./.}""#)]);
+    let filtered = LargeSource::verify(&tree.nar, &tree.hash).unwrap();
+    let tree_path = filtered.named_path_metered("", "tree", |_| Ok(())).unwrap();
+    // Nix copies the store path's root again under its complete basename.
+    let copied = filtered
+        .named_path_metered("", tree_path.rsplit('/').next().unwrap(), |_| Ok(()))
+        .unwrap();
+    assert_eq!(result.sources, [copied.clone()].into());
+    assert_eq!(result.generated_sources, [(copied, tree.nar)].into());
+}
+
 const ROOT: &str = include_str!("fixtures/flake-closure/app/flake.nix");
 
 fn root_lock(pkgs: &Archive) -> String {

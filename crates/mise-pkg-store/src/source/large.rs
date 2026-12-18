@@ -85,7 +85,7 @@ impl<'a> LargeSource<'a> {
         if matches!(entry, Entry::Symlink { .. }) {
             return Ok(None);
         }
-        let node = self.indexed(&resolved)?.node;
+        let node = self.node(&resolved)?;
         let len = 8 + nar::MAGIC.len() + nar::padding(nar::MAGIC.len() as u64).len() + node.len();
         charge(len)?;
         let mut bytes = Vec::with_capacity(len);
@@ -191,7 +191,7 @@ impl<'a> LargeSource<'a> {
         if resolved.is_empty() {
             return Ok((self.0.digest, self.0.nar_size));
         }
-        let node = self.indexed(resolved)?.node;
+        let node = self.node(resolved)?;
         let len = nar::MAGIC.len() as u64;
         let padding = nar::padding(len);
         let size = 8 + nar::MAGIC.len() + padding.len() + node.len();
@@ -248,6 +248,14 @@ impl<'a> LargeSource<'a> {
 
     fn lookup(&self, path: &str) -> io::Result<&Entry<'a>> {
         Ok(&self.indexed(path)?.entry)
+    }
+
+    // A filtered view keeps no bytes for its directories.
+    fn node(&self, path: &str) -> io::Result<&'a [u8]> {
+        match self.indexed(path)?.node {
+            [] => Err(invalid("cannot copy a directory of a filtered source")),
+            node => Ok(node),
+        }
     }
 
     fn indexed(&self, path: &str) -> io::Result<&Indexed<'a>> {

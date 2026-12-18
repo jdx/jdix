@@ -21,10 +21,85 @@ impl<'a> LargeSource<'a> {
             return Ok(None);
         }
         let (digest, nar_size) = self.node_digest(&resolved, &mut charge)?;
+        self.rebased(&resolved, digest, nar_size, |_| true, index_budget, charge)
+            .map(Some)
+    }
+
+    /// A read-only view of the copy that [Self::filtered_path] made from
+    /// the directory at `path`, so evaluation can read the copy. `digest`
+    /// and `nar_size` describe that copy's archive and set the view's
+    /// identity. Pass the SHA-256 of exactly those bytes. `kept` must
+    /// return true for exactly the canonical archive-relative paths the
+    /// filter accepted. As in the copy, a rejected directory hides its
+    /// whole subtree. Contents borrow the verified bytes. Directories
+    /// below the root keep no NAR bytes, so their copies and archives fail
+    /// instead of exposing entries the filter removed.
+    ///
+    /// Charges as for [Self::copied_directory_metered]. A regular file or
+    /// final symlink at `path` is not a directory and returns `None`.
+    pub fn filtered_directory_metered(
+        &self,
+        path: &str,
+        digest: [u8; 32],
+        nar_size: usize,
+        mut kept: impl FnMut(&[u8]) -> bool,
+        index_budget: &mut usize,
+        mut charge: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<Option<Self>> {
+        let (resolved, entry) = self.resolve_metered(path, true, &mut charge)?;
+        if !matches!(entry, Entry::Directory) {
+            return Ok(None);
+        }
+        let mut prefix = resolved.as_bytes().to_vec();
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        let view = self.rebased(
+            &resolved,
+            digest,
+            nar_size,
+            |suffix| {
+                prefix.truncate(resolved.len() + usize::from(!resolved.is_empty()));
+                prefix.extend_from_slice(suffix);
+                kept(&prefix)
+            },
+            index_budget,
+            charge,
+        )?;
+        Ok(Some(Self(VerifiedSource {
+            entries: view
+                .0
+                .entries
+                .into_iter()
+                .map(|(key, mut indexed)| {
+                    if matches!(indexed.entry, Entry::Directory) {
+                        indexed.node = &[];
+                    }
+                    (key, indexed)
+                })
+                .collect(),
+            ..view.0
+        })))
+    }
+
+    // Index the subtree at a resolved directory as its own archive, keeping
+    // the root and the descendants `include` selects by relative path.
+    fn rebased(
+        &self,
+        resolved: &str,
+        digest: [u8; 32],
+        nar_size: usize,
+        mut include: impl FnMut(&[u8]) -> bool,
+        index_budget: &mut usize,
+        mut charge: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<Self> {
         // The root sorts first and stripping a common prefix preserves
         // the order of all remaining entries.
         let mut entries = Vec::new();
-        let mut insert = |suffix: &[u8], indexed: &Indexed<'a>| -> io::Result<()> {
+        let mut insert = |suffix: &[u8],
+                          indexed: &Indexed<'a>,
+                          charge: &mut dyn FnMut(usize) -> io::Result<()>|
+         -> io::Result<()> {
             let link_bytes = match &indexed.entry {
                 Entry::Symlink { target } => target.len(),
                 _ => 0,
@@ -56,19 +131,31 @@ impl<'a> LargeSource<'a> {
             ));
             Ok(())
         };
-        insert(b"", self.indexed(&resolved)?)?;
-        let prefix = format!("{resolved}/").into_bytes();
+        insert(b"", self.indexed(resolved)?, &mut charge)?;
+        let prefix = match resolved {
+            "" => Vec::new(),
+            dir => format!("{dir}/").into_bytes(),
+        };
         for (key, indexed) in self.0.entries_from(&prefix) {
             let Some(suffix) = key.strip_prefix(prefix.as_slice()) else {
                 break;
             };
-            insert(suffix, indexed)?;
+            // The archive root sorts first and was inserted above.
+            if suffix.is_empty() {
+                continue;
+            }
+            if include(suffix) {
+                insert(suffix, indexed, &mut charge)?;
+            } else {
+                // A filtered view still scans what the filter removed.
+                charge(32 + suffix.len())?;
+            }
         }
-        Ok(Some(Self(VerifiedSource {
+        Ok(Self(VerifiedSource {
             nar_hash: format!("sha256-{}", BASE64_STANDARD.encode(digest)),
             digest,
             nar_size,
             entries,
-        })))
+        }))
     }
 }
