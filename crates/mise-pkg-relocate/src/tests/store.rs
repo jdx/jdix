@@ -788,14 +788,23 @@ fn tar_header(ustar: bool) -> Vec<u8> {
 
 /// A ZIP behind a script stub, as self-extracting archives are: an entry,
 /// its central directory record, and the end record pointing at it.
-fn prefixed_zip() -> Vec<u8> {
+///
+/// A digital signature record, if given, follows the central directory
+/// without being counted in its size, or with it.
+fn prefixed_zip(signature: Option<bool>) -> Vec<u8> {
     let mut zip = b"#!/bin/sh\nexit 0\n".to_vec();
     zip.extend(b"PK\x03\x04");
     zip.extend([0; 26]);
     let central = zip.len();
     zip.extend(b"PK\x01\x02");
     zip.extend([0; 42]);
-    let size = (zip.len() - central) as u32;
+    let mut size = (zip.len() - central) as u32;
+    if let Some(counted) = signature {
+        zip.extend(b"PK\x05\x05\x03\x00sig");
+        if counted {
+            size += 9;
+        }
+    }
     zip.extend(b"PK\x05\x06");
     zip.extend([0; 8]);
     zip.extend(size.to_le_bytes());
@@ -836,7 +845,9 @@ fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
     zip.extend([0; 26]);
     let archives = [
         ("ZIP", zip),
-        ("ZIP", prefixed_zip()),
+        ("ZIP", prefixed_zip(None)),
+        ("ZIP", prefixed_zip(Some(false))),
+        ("ZIP", prefixed_zip(Some(true))),
         ("ZIP", prefixed_zip64()),
         ("tar", tar_header(true)),
         ("tar", tar_header(false)),
