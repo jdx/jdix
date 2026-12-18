@@ -108,6 +108,8 @@ fn planning_needs_no_shell_execution_and_rejects_missing_inputs() {
 mod files;
 #[path = "develop/hooks.rs"]
 mod hooks;
+#[path = "develop/libraries.rs"]
+mod libraries;
 #[path = "develop/snapshot.rs"]
 mod snapshot;
 

@@ -79,6 +79,8 @@ pub use closure::{CachedProgram, CachedProgramReceipt, GoVendorLimits, GoVendorO
 pub use closure::{DevShellReceipt, dev_shell_inputs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::AppProgram;
+#[cfg(target_os = "linux")]
+pub use derivation::DevShellLibraries;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::DevShellPlan;
 pub use derivation::PublicGoProxy;

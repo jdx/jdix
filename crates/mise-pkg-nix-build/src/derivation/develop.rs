@@ -18,6 +18,26 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(target_os = "linux")]
+mod libraries;
+#[cfg(target_os = "linux")]
+pub use libraries::DevShellLibraries;
+
+#[cfg(target_os = "linux")]
+const READ_LIBRARIES: &str = r#"
+readonly mise_pkg_config="$1" mise_cmake="$2" || exit 125
+shift 2
+"#;
+
+#[cfg(target_os = "linux")]
+const EXPORT_LIBRARIES: &str = r#"
+if [[ -n $mise_pkg_config ]]; then
+    export PKG_CONFIG_PATH="$mise_pkg_config${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" || exit 125
+fi
+if [[ -n $mise_cmake ]]; then
+    export CMAKE_PREFIX_PATH="$mise_cmake${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}" || exit 125
+fi
+"#;
 
 // Source at Bash top level so declarations survive. Keep the original argv
 // even if setup uses `set --`. Never interpolate user text into shell code.
@@ -256,6 +276,20 @@ impl DevShellPlan {
         )
     }
 
+    /// Run in a read-only checkout with one verified library group.
+    /// Prepend its discovery paths after setup. This never runs shellHook.
+    pub fn status_trusted_in_with_libraries(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: &Path,
+        cwd: &Path,
+        libraries: &DevShellLibraries,
+    ) -> Result<ExitStatus, BuildError> {
+        let mut checkout = Checkout::open(checkout, cwd)?;
+        checkout.libraries = Some(libraries);
+        self.invoke(argv, Some(checkout), None, Command::status)
+    }
+
     /// Like [Self::run_trusted], explicitly trusting the shell hook as Bash
     /// code for this invocation. The hook runs after setup in the same shell
     /// that launches the command, with access to its streams and arguments.
@@ -371,18 +405,25 @@ impl DevShellPlan {
         check_sandbox()?;
         let etc = tempfile::tempdir()?;
         StorePlan::write_etc(etc.path())?;
-        let (root, cwd) = match checkout {
-            Some(checkout) => (Some(checkout.root), checkout.cwd),
-            None => (None, PathBuf::from("/build")),
+        let (root, cwd, libraries) = match checkout {
+            Some(checkout) => (Some(checkout.root), checkout.cwd, checkout.libraries),
+            None => (None, PathBuf::from("/build"), None),
         };
         // Keep the private lower tree alive until the child has exited.
-        let (mut command, lower) = self.plan.dev_command(etc.path(), root, hook)?;
+        let (mut command, lower) = self.plan.dev_command(etc.path(), root, hook, libraries)?;
         // Only fixed script fragments belong in Bash source. Neither hook
         // text nor user arguments are interpolated into it.
-        let extra = if hook.is_some() { HOOK } else { "" };
+        let (before, extra) = match (libraries, hook) {
+            (Some(_), _) => (READ_LIBRARIES, EXPORT_LIBRARIES),
+            (_, Some(_)) => ("", HOOK),
+            _ => ("", ""),
+        };
         command
-            .arg(format!("{SETUP}{extra}{EXEC}"))
+            .arg(format!("{before}{SETUP}{extra}{EXEC}"))
             .arg("mise-develop");
+        if let Some(group) = libraries {
+            command.arg(&group.pkg_config).arg(&group.cmake);
+        }
         let outcome = run(command.arg(cwd).arg("/workspace").args(argv));
         drop(command);
         if let Some(lower) = lower {
@@ -456,6 +497,7 @@ fn snapshot_directory(source: &LargeSource<'_>, cwd: &Path) -> Result<PathBuf, B
 
 #[cfg(target_os = "linux")]
 struct Checkout<'a> {
+    libraries: Option<&'a DevShellLibraries>,
     root: Workspace<'a>,
     cwd: PathBuf,
 }
@@ -464,6 +506,7 @@ struct Checkout<'a> {
 impl<'a> Checkout<'a> {
     fn snapshot(source: &'a LargeSource<'a>, cwd: &Path) -> Result<Self, BuildError> {
         Ok(Self {
+            libraries: None,
             root: Workspace::Snapshot(source),
             cwd: Path::new("/workspace").join(snapshot_directory(source, cwd)?),
         })
@@ -497,6 +540,7 @@ impl<'a> Checkout<'a> {
             .map_err(|err| Invalid(format!("opening checkout working directory: {err}")))?;
         }
         Ok(Self {
+            libraries: None,
             root: Workspace::ReadOnly(root),
             cwd: directory,
         })

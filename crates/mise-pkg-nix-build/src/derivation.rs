@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod develop;
+#[cfg(target_os = "linux")]
+pub use develop::DevShellLibraries;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use develop::DevShellPlan;
 
