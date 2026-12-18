@@ -200,7 +200,22 @@ impl Paths {
             && base[32] == b'-'
             && base[..32].iter().all(|b| NIX32.contains(b))
             && base[33..].iter().all(|&b| name_byte(b));
-        valid.then(|| Cow::Owned(store.join(&source[STORE.len()..])))
+        if !valid || self.case_alias(source) {
+            return None;
+        }
+        Some(Cow::Owned(store.join(&source[STORE.len()..])))
+    }
+
+    /// Whether `source`, a valid store path outside the closure, differs
+    /// from a closure object only in case. macOS volumes usually ignore
+    /// case, so it would reach that object, unlike in Nix's store.
+    fn case_alias(&self, source: &str) -> bool {
+        use std::ops::Bound;
+        let object = &source[..STORE.len() + 33];
+        self.by_source
+            .range::<str, _>((Bound::Included(object), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(object))
+            .any(|(path, _)| path.eq_ignore_ascii_case(source))
     }
 
     /// Replace complete references at exactly the same byte offsets, including
