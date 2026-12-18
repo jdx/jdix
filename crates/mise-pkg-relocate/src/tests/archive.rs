@@ -225,18 +225,19 @@ fn macho_archive_separates_zero_fill_from_file_ranges() {
 
 #[test]
 fn macho_archive_symbols_name_member_headers() {
-    let with_symbol = |offset: u32| {
+    let with_names = |offset: u32, names: &[u8; 8]| {
         let mut index = 8_u32.to_le_bytes().to_vec();
         index.extend_from_slice(&0_u32.to_le_bytes());
         index.extend_from_slice(&offset.to_le_bytes());
         index.extend_from_slice(&8_u32.to_le_bytes());
-        index.extend_from_slice(b"_symbol\0");
+        index.extend_from_slice(names);
         let mut bytes = b"!<arch>\n".to_vec();
         member(&mut bytes, b"__.SYMDEF SORTED", &index);
         let first = bytes.len() as u32;
         member(&mut bytes, b"first.o", &object(ROOT));
         (bytes, first)
     };
+    let with_symbol = |offset| with_names(offset, b"_symbol\0");
     let (_, first) = with_symbol(0);
     let prefix = private();
     let paths = Paths::new(prefix.path(), &[source()]).unwrap();
@@ -245,4 +246,6 @@ fn macho_archive_symbols_name_member_headers() {
     for offset in [first - 8, first + 8, 8] {
         rejected(with_symbol(offset).0);
     }
+    // The only name runs off the end of the pool.
+    rejected(with_names(first, b"_symbols").0);
 }

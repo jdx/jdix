@@ -326,18 +326,18 @@ fn gnu_archive_rejects_unsafe_objects_and_sections() {
         put(&mut data, at, value, width);
         cases.push(data);
     }
-    for (field, value) in [
-        (FLAGS, 0x33),  // SHF_WRITE
-        (FLAGS, 0x36),  // SHF_EXECINSTR
-        (FLAGS, 0x832), // SHF_COMPRESSED
-        (FLAGS, 0x12),  // not strings
-        (FLAGS, 0x22),  // not mergeable
-        (TYPE, 7),      // SHT_NOTE
-        (ENTSIZE, 2),
+    for (field, value, width) in [
+        (FLAGS, 0x33, 8),  // SHF_WRITE
+        (FLAGS, 0x36, 8),  // SHF_EXECINSTR
+        (FLAGS, 0x832, 8), // SHF_COMPRESSED
+        (FLAGS, 0x12, 8),  // not strings
+        (FLAGS, 0x22, 8),  // not mergeable
+        (TYPE, 7, 4),      // SHT_NOTE
+        (ENTSIZE, 2, 8),
     ] {
         let mut data = elf(ROOT, &[0; 8]);
         let at = sh(&data, STRINGS, field);
-        put(&mut data, at, value, 8);
+        put(&mut data, at, value, width);
         cases.push(data);
     }
     // Shrink the strings so the last literal is unterminated.
@@ -381,11 +381,20 @@ fn gnu_archive_rejects_unsafe_objects_and_sections() {
         put(&mut data, at, STRINGS as u64, 4);
         cases.push(data);
     }
-    // The section table overlaps the strings.
-    let mut data = elf(ROOT, &[0; 8]);
+    // The strings run on through the section table, which ends in NUL. The
+    // section names move into the code bytes, which become an empty `.text`,
+    // so the table is the only other range the strings overlap.
+    let mut data = elf(ROOT, SHSTRTAB);
+    for (section, field, value) in [(3, OFFSET, 64), (TEXT, SIZE, 0)] {
+        let at = sh(&data, section, field);
+        put(&mut data, at, value, 8);
+    }
     let at = sh(&data, STRINGS, OFFSET);
-    let strings = data[at..at + 8].to_vec();
-    data[40..48].copy_from_slice(&strings);
+    let strings = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    let size = data.len() as u64 - strings;
+    let at = sh(&data, STRINGS, SIZE);
+    put(&mut data, at, size, 8);
+    assert_eq!(data.last(), Some(&0));
     cases.push(data);
     for (i, data) in cases.into_iter().enumerate() {
         refused(i, one(data));

@@ -182,12 +182,13 @@ fn check(bytes: &[u8], mut reference: Range<usize>) -> Option<()> {
             Style::Gnu => elf_strings(data)?,
             Style::Bsd => vec![cstrings(macho_object(data)?, data)?],
         };
+        // The ranges are disjoint and sorted by start, so only the last one
+        // starting at or before a reference can contain it.
         let base = member.data.start;
         while reference.start < member.next {
-            let inside = |s: &Range<usize>| {
-                reference.start >= base + s.start && reference.end <= base + s.end
-            };
-            strings.iter().any(inside).then_some(())?;
+            let after = strings.partition_point(|s| base + s.start <= reference.start);
+            let range = &strings[after.checked_sub(1)?];
+            (reference.end <= base + range.end).then_some(())?;
             reference = next_reference(bytes, reference.end).unwrap_or(bytes.len()..bytes.len());
         }
     }
@@ -219,9 +220,11 @@ fn ranlib(data: &[u8], objects: &[usize]) -> Option<()> {
     let len = word(0)?;
     len.is_multiple_of(8).then_some(())?;
     let names = word(4 + len)?;
-    data.get(8 + len..8 + len + names)?;
+    // Every name must end at a NUL inside the pool.
+    let last = memchr::memrchr(0, data.get(8 + len..8 + len + names)?);
     for at in (4..4 + len).step_by(8) {
-        (word(at)? < names).then_some(())?;
+        let name = word(at)?;
+        last.is_some_and(|nul| name <= nul).then_some(())?;
         objects.binary_search(&word(at + 4)?).ok()?;
     }
     Some(())
@@ -254,11 +257,16 @@ fn elf_strings(data: &[u8]) -> Option<Vec<Range<usize>>> {
             false,
         ),
     ];
-    let relocated: Vec<u32> = sections
-        .iter()
-        .filter(|s| matches!(s.sh_type(LE), elf::SHT_REL | elf::SHT_RELA | elf::SHT_CREL))
-        .map(|s| s.sh_info(LE))
-        .collect();
+    let mut relocated = vec![false; sections.len()];
+    for section in sections.iter() {
+        if matches!(
+            section.sh_type(LE),
+            elf::SHT_REL | elf::SHT_RELA | elf::SHT_CREL
+        ) && let Some(target) = relocated.get_mut(section.sh_info(LE) as usize)
+        {
+            *target = true;
+        }
+    }
     // Header zero holds extended counts rather than describing file data.
     for (index, section) in sections.iter().enumerate().skip(1) {
         let Some((offset, size)) = section.file_range(LE) else {
@@ -278,7 +286,7 @@ fn elf_strings(data: &[u8]) -> Option<Vec<Range<usize>>> {
             && flags & mutable == 0
             && section.sh_entsize(LE) == 1
             && bytes.last() == Some(&0)
-            && !relocated.contains(&u32::try_from(index).ok()?);
+            && !relocated[index];
         used.push((range, string));
     }
     // After sorting by start, a range overlaps another exactly when an
