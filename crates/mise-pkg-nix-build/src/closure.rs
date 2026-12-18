@@ -755,13 +755,33 @@ impl ClosurePlan {
     }
 }
 
-/// The contents of a NAR holding one regular file, as a local mirrors list.
-fn local_file(nar: &[u8]) -> Option<&[u8]> {
-    let hash = mise_pkg_store::source::nar_hash(nar);
-    mise_pkg_store::source::VerifiedSource::verify_file(nar, &hash)
-        .ok()?
-        .file("")
-        .ok()
+/// The contents of a canonical NAR holding one regular file, executable or
+/// not, as a local mirrors list. Anything else is `None`. Installing the list
+/// checks its store identity afterwards.
+fn local_file(mut nar: &[u8]) -> Option<&[u8]> {
+    fn token<'n>(nar: &mut &'n [u8]) -> Option<&'n [u8]> {
+        let (len, rest) = nar.split_first_chunk::<8>()?;
+        let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+        let padded = len.checked_next_multiple_of(8)?;
+        let (bytes, rest) = rest.split_at_checked(padded)?;
+        let (value, padding) = bytes.split_at(len);
+        if padding.iter().any(|&b| b != 0) {
+            return None;
+        }
+        *nar = rest;
+        Some(value)
+    }
+    for expected in [b"nix-archive-1".as_slice(), b"(", b"type", b"regular"] {
+        (token(&mut nar)? == expected).then_some(())?;
+    }
+    let mut key = token(&mut nar)?;
+    if key == b"executable" {
+        token(&mut nar)?.is_empty().then_some(())?;
+        key = token(&mut nar)?;
+    }
+    (key == b"contents").then_some(())?;
+    let contents = token(&mut nar)?;
+    (token(&mut nar)? == b")" && nar.is_empty()).then_some(contents)
 }
 
 fn base(path: &str) -> &str {

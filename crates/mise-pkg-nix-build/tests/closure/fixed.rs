@@ -581,6 +581,31 @@ fn a_local_mirrors_list_is_staged_with_the_sources() {
         "{error}"
     );
 
+    // An executable list is read like the cached one would be.
+    let mut executable = Vec::new();
+    token(&mut executable, b"nix-archive-1");
+    encode(&mut executable, &Node::File(text.to_vec(), true));
+    let list_x =
+        mise_pkg_store::identity::nar("mirrors-list", Sha256::digest(&executable).into(), &[])
+            .unwrap();
+    let mut closure_x = closure.clone();
+    let first = &mut closure_x.derivations.get_mut(SRC_DRV).unwrap().json;
+    first["inputs"]["srcs"] = json!([base(&list_x)]);
+    first["structuredAttrs"]["mirrorsListFile"] = json!(list_x);
+    closure_x.sources.insert(list_x.clone());
+    let dirs = Dirs::new();
+    let plan = ClosurePlan::with_sources(
+        &closure_x,
+        Some("out"),
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        &BTreeMap::from([(list_x.clone(), executable.as_slice())]),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+
     // A local list that is not a single file leaves the choice to the
     // sibling, whose URL needs no list.
     let mut directory = Vec::new();
