@@ -243,11 +243,11 @@ impl<'a> Eval<'a> {
         let rev = self.text_field(args, "rev", depth, REQUEST)?;
         let rev_count = self.int_field(args, "revCount", depth)?;
         // Nix accepts and ignores `unpack` for both types, as it does any
-        // string, Boolean or integer input attribute.
+        // string, Boolean or non-negative integer input attribute.
         if let Some(id) = self.lookup(args, "unpack")?
             && !matches!(
                 self.force(id, depth)?,
-                Head::Bool(_) | Head::Int(_) | Head::String(_)
+                Head::Bool(_) | Head::Int(0..) | Head::String(_)
             )
         {
             return Err(REQUEST);

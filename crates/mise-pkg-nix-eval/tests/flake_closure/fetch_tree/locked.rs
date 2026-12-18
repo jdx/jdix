@@ -401,7 +401,7 @@ fn tarball_names_follow_nix_store_path_rules() {
         # Nix ignores `unpack` given as a string, Boolean or integer.
         assert builtins.all (unpack: (builtins.fetchTree {{
             type = "tarball"; url = "{URL}"; narHash = "{HASH}"; inherit unpack; }}).outPath == "{SOURCE}")
-            [ "yes" 1 false ];
+            [ "yes" 0 1 false ];
         builtins.fetchTree {{ {REQUEST} }}"#,
         tarball("source"),
         tarball("foo"),
@@ -533,6 +533,9 @@ fn fetches_are_lazy_and_need_a_fetcher_and_an_https_url() {
         ),
         format!(
             r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{HASH}"; unpack = null; }}"#
+        ),
+        format!(
+            r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{HASH}"; unpack = -1; }}"#
         ),
         format!(r#"builtins.fetchTree {{ {REQUEST} ref = "main"; }}"#),
         format!(
