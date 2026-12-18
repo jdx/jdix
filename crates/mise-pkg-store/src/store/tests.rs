@@ -679,7 +679,6 @@ fn dependency_links_are_relative_and_rehashed_as_signed() {
         format!("{DEP}//file"),
         format!("{DEP}/link/./file"),
         format!("{DEP}/file/."),
-        format!("../{dep_name}/file"),
     ] {
         assert!(install(&bad, DEP).is_err(), "{bad}");
         assert!(!store.join(NAME).exists());
@@ -704,6 +703,79 @@ fn dependency_links_are_relative_and_rehashed_as_signed() {
     assert!(install(&target, DEP).is_err());
     for entry in installed {
         fs::set_permissions(entry.path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn relative_links_into_a_referenced_object_keep_the_signed_spelling() {
+    use std::os::unix::ffi::OsStrExt;
+
+    // glibc-bin's `bin/ld.so -> ../../<glibc>/lib/ld-linux-x86-64.so.2`
+    // climbs to the store directory and continues into a reference.
+    let dep_name = &DEP[PREFIX.len()..];
+    let bytes = tree("file", ".");
+    let dep = Cache::signed(DEP, "", &bytes, &bytes);
+    for (target, on_disk) in [
+        (
+            format!("../{dep_name}/file"),
+            format!("./../{dep_name}/file"),
+        ),
+        (
+            format!("./../{dep_name}/file"),
+            format!("././../{dep_name}/file"),
+        ),
+        (
+            format!("..//{dep_name}/file"),
+            format!("./..//{dep_name}/file"),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let install = |reference| install_link(&store, &dep, &target, reference);
+        // The object it names must be a verified reference.
+        assert!(install("").is_err(), "{target}");
+        let installed = install(DEP).unwrap();
+        let root = &installed[0].path;
+        let link = root.join("link");
+        // It resolves as signed, and its spelling differs from the `../`
+        // form of an absolute link, so reuse encodes it as signed.
+        assert_eq!(
+            fs::read_link(&link).unwrap().as_os_str().as_bytes(),
+            on_disk.as_bytes()
+        );
+        assert_eq!(fs::read(&link).unwrap(), b"data");
+        assert_eq!(install(DEP).unwrap(), installed);
+        // Respelled as an absolute link's private form, it no longer matches.
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(format!("../{dep_name}/file"), &link).unwrap();
+        nar::normalize_mtime(&link).unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(install(DEP).is_err(), "{target}");
+        for entry in installed {
+            fs::set_permissions(entry.path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    // Such a link still cannot leave the store, take a parent after naming
+    // an object, follow another link, or name a whole object.
+    for bad in [
+        format!("../../{dep_name}/file"),
+        format!("../{dep_name}/../{dep_name}/file"),
+        format!("../{dep_name}/link/file"),
+        format!("../{dep_name}//file"),
+        format!("../{dep_name}"),
+        "../missing/file".to_owned(),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        assert!(install_link(&store, &dep, &bad, DEP).is_err(), "{bad}");
+        assert!(!store.join(NAME).exists());
+        if let Ok(entries) = fs::read_dir(&store) {
+            for entry in entries {
+                let _ =
+                    fs::set_permissions(entry.unwrap().path(), fs::Permissions::from_mode(0o700));
+            }
+        }
     }
 }
 

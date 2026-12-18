@@ -164,8 +164,10 @@ impl<'a> Scanner<'a> {
     /// in the next read is checked then: its start is returned, so the
     /// window keeps it whole. A path whose hash part names no
     /// candidate is text to Nix. Record it as dangling, never as a reference.
-    /// A different name with a candidate's hash part is a reference to Nix
-    /// that relocation cannot map.
+    /// A candidate's path followed by more name bytes, such as
+    /// `<hash>-strip.sh-config`, is that reference with a suffix, which
+    /// relocation keeps. Another name with a candidate's hash part is a
+    /// reference to Nix that relocation cannot map.
     fn check_paths(&mut self, end: bool) -> Option<usize> {
         let data = &self.window;
         let mut offset = 0;
@@ -198,7 +200,7 @@ impl<'a> Scanner<'a> {
             let name = &tail[..n];
             let path = || format!("/nix/store/{}", String::from_utf8_lossy(name));
             match self.candidates.get(&name[..32]) {
-                Some(candidate) if candidate.as_bytes()[STORE.len()..] == *name => {}
+                Some(candidate) if name.starts_with(&candidate.as_bytes()[STORE.len()..]) => {}
                 Some(_) => self.foreign = Some(path()),
                 None if self.dangling.len() < MAX_DANGLING => {
                     self.dangling.insert(path());
@@ -671,6 +673,13 @@ mod tests {
         // to a path relocation cannot map.
         assert!(scan(&format!("{}-other/bin", &A[..43])).is_err());
         assert!(scan(&format!("{}-other", &A[..43])).is_err());
+        // A candidate's path with more name bytes is that reference, which
+        // relocation maps keeping the suffix (pkg-config-wrapper's
+        // `<hash>-strip.sh-config`).
+        assert_eq!(
+            scan(&format!("{A}-config {A}.d/x")),
+            Ok((BTreeSet::from([A.into()]), BTreeSet::new()))
+        );
         assert_eq!(
             scan(&format!("{A}/bin {SELF}")),
             Ok((BTreeSet::from([A.into(), SELF.into()]), BTreeSet::new()))

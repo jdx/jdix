@@ -29,6 +29,26 @@ pub(crate) fn check_link(target: &[u8], depth: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Where a relative link that climbs exactly to the store directory names
+/// another object, as glibc's `bin/ld.so -> ../../<hash>-glibc/lib/ld.so`:
+/// the offset of `<hash>-glibc/lib/ld.so`. [check_link] refuses these.
+pub(crate) fn sibling(target: &[u8], depth: usize) -> Option<usize> {
+    let mut parents = 0;
+    let mut offset = 0;
+    for component in target.split(|b| *b == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => parents += 1,
+            _ => {
+                return (depth > 0 && parents == depth && !target.starts_with(b"/"))
+                    .then_some(offset);
+            }
+        }
+        offset += component.len() + 1;
+    }
+    None
+}
+
 pub(crate) const MAGIC: &[u8] = b"nix-archive-1";
 pub(crate) const MAX_NODES: usize = 100_000;
 pub(crate) const MAX_DEPTH: usize = 64;
