@@ -122,7 +122,11 @@ impl<'a> Eval<'a> {
         // Strip only this leading component after authenticating the root.
         // archive_entry still rejects parent, empty and interior dot components.
         let rest = match deps.archive_copy {
-            Some(ArchiveCopy::Root(_)) => rest.strip_prefix("./").unwrap_or(rest),
+            // Keep a bare `./`, whose empty component stays invalid below.
+            Some(ArchiveCopy::Root(_)) => rest
+                .strip_prefix("./")
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(rest),
             _ => rest,
         };
         // Nix preserves the literal ../.. suffix of an in-snapshot
