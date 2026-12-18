@@ -79,6 +79,10 @@ impl<'a> Bundle<'a> {
             .is_some_and(|archive| archive.source == super::ROOT_TREE.0)
     }
 
+    pub(crate) fn has_imports(&self) -> bool {
+        self.archive.as_ref().is_some_and(|a| !a.imports.is_empty())
+    }
+
     // A generated output is available only during evaluation. Its copies
     // must travel with the returned graph, including copies of its root.
     pub(crate) fn is_import_tree(&self, tree: TreeId) -> bool {

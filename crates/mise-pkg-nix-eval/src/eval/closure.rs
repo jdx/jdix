@@ -346,10 +346,11 @@ impl<'a> Eval<'a> {
                 })?;
             if let Some(nar) = nar {
                 generated_sources.insert(path, nar);
-            } else if self
-                .imports
-                .as_ref()
-                .is_some_and(|i| i.bundle.is_import_tree(tree))
+            } else if !self.identities.persistent_copies.contains(&path)
+                && self
+                    .imports
+                    .as_ref()
+                    .is_some_and(|i| i.bundle.is_import_tree(tree))
             {
                 // A symlink at the root of a source NAR cannot be installed.
                 // Never return a graph whose private input vanished on return.

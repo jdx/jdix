@@ -379,3 +379,65 @@ fn a_named_copy_follows_a_long_import_link_but_a_standalone_link_fails_closed() 
         Some(&expected)
     );
 }
+
+#[test]
+fn equivalent_project_link_is_available_in_either_evaluation_order() {
+    use super::nar::{file, link, tokens};
+    let linked = |name: &str, contents: &str, target: &str| {
+        let mut nar = vec![];
+        tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+        file(&mut nar, name, contents.as_bytes());
+        link(&mut nar, "link", target.as_bytes());
+        tokens(&mut nar, &[b")"]);
+        nar
+    };
+    let nar = linked("default.nix", "./link", "target");
+    let generated = LargeSource::verify(&nar, &super::nar_hash(&nar)).unwrap();
+    let lock = lock(json!({}), json!({}));
+    let evaluate = |first: &str, target: &str| {
+        let flake = r#"{
+          outputs = { self }: let
+            generated = derivation {
+              name = "make"; system = "x86_64-linux"; builder = "/never";
+            };
+            remote = import generated;
+            local = ./link;
+          in {
+            packages.x86_64-linux.default = builtins.seq "${FIRST}" (derivation {
+              name = "use"; system = "x86_64-linux"; builder = "/never";
+              inherit remote local;
+            });
+          };
+        }"#
+        .replace("FIRST", first);
+        let root = linked("flake.nix", &flake, target);
+        let source = LargeSource::verify(&root, &super::nar_hash(&root)).unwrap();
+        let resolve = |imports: &[ImportedOutput<'_>]| {
+            plan_installable_at(
+                &lock,
+                &source,
+                "",
+                &BTreeMap::new(),
+                SYSTEM,
+                Installable::Package(""),
+                mise_pkg_nix_eval::verified::SourceOptions {
+                    imports,
+                    ..Default::default()
+                },
+            )
+        };
+        let EvaluationStep::NeedsOutput { producer, .. } = resolve(&[]).unwrap() else {
+            panic!("expected a generator")
+        };
+        let imported =
+            ImportedOutput::from_trusted_output(&producer, &producer.outputs()["out"], &generated)
+                .unwrap();
+        resolve(&[imported])
+    };
+    let local = evaluate("local", "target").unwrap();
+    assert_eq!(evaluate("remote", "target").unwrap(), local);
+    assert!(matches!(
+        evaluate("remote", "different").unwrap_err().root(),
+        Error::Unsupported("imported symlink as a standalone source")
+    ));
+}

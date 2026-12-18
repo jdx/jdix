@@ -265,14 +265,21 @@ impl<'a> Eval<'a> {
                 if flake_root {
                     bundle.register_root_copy(tree, &copied)?;
                 }
-                if self.identities.records.is_some()
-                    && (bundle.is_import_tree(tree)
-                        || (!flake_root && bundle.is_local_root_tree(tree)))
-                {
-                    self.identities
-                        .copied_subpaths
-                        .entry(copied.clone())
-                        .or_insert((tree, path));
+                if self.identities.records.is_some() {
+                    let imported = bundle.is_import_tree(tree);
+                    // An identical copy may come from the project or a locked
+                    // input as well as from a temporary generated archive.
+                    // Track both independently of which was forced first.
+                    if !imported && bundle.has_imports() {
+                        self.charge(128 + copied.len())?;
+                        self.identities.persistent_copies.insert(copied.clone());
+                    }
+                    if imported || (!flake_root && bundle.is_local_root_tree(tree)) {
+                        self.identities
+                            .copied_subpaths
+                            .entry(copied.clone())
+                            .or_insert((tree, path));
+                    }
                 }
                 output.text.push_str(&copied);
                 let deps = output.context.entry(copied.into()).or_default();
