@@ -279,9 +279,9 @@ pub fn relocate_scratch(
     Ok(report.objects)
 }
 
-/// Copy verified objects into `store`, a store directory exactly as long as
-/// `/nix/store` (such as `/tmp/` and five more bytes), keeping each object's
-/// own `<hash>-<name>`. Only the store directory changes in files and links,
+/// Copy verified objects into `store`, an ASCII store directory exactly as
+/// long as `/nix/store` (such as `/tmp/` and five more letters), keeping each
+/// object's own `<hash>-<name>`. Only the store directory changes in files and links,
 /// so names, hash parts and byte offsets stay exactly as Nix wrote them.
 /// Read the requirements of [relocate_trees] for the trees.
 ///

@@ -701,3 +701,30 @@ fn store_relocation_keeps_caches_of_linked_sources() {
     let local = TOOL.replace("/nix/store", dir.to_str().unwrap());
     assert_eq!(fs::read(copy).unwrap(), pyc(3, &[&local]));
 }
+
+/// Only an ASCII directory keeps ASCII-only strings, such as CPython's short
+/// ASCII constants, valid.
+#[test]
+fn store_relocation_requires_an_ascii_directory() {
+    let dir = Path::new("/tmp/abc\u{e9}");
+    assert_eq!(dir.as_os_str().len(), "/nix/store".len());
+    let error = crate::paths::Paths::store(dir, &[object(LIB)])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("ASCII"), "{error}");
+}
+
+/// Bytecode whose strings were renamed before its stream failed to parse
+/// is renamed and counted like any other.
+#[test]
+fn store_renaming_counts_bytecode_renamed_before_a_parse_failure() {
+    let paths = crate::paths::Paths::store(Path::new("/tmp/abcde"), &[object(LIB)]).unwrap();
+    let mut report = crate::Report::default();
+    let mut data = pyc(1, &[LIB]);
+    data.push(b'?');
+    assert!(!crate::binary::rewrite(&mut data, &paths, &mut report).unwrap());
+    let mut expected = pyc(1, &[&LIB.replace("/nix/store", "/tmp/abcde")]);
+    expected.push(b'?');
+    assert_eq!(data, expected);
+    assert_eq!(report.python_bytecode_changed, 1);
+}

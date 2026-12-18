@@ -64,14 +64,18 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// every offset, length and string width stays valid in any format, as
 /// with Nix's own hash rewriting. Only Mach-O signatures cover the bytes.
 fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
+    // Strings the marshal walk renamed before the stream failed to parse.
+    let mut walked = false;
     if python_bytecode(bytes) {
         // A marshal tag such as `N` can follow a string's last byte, and a
         // scan of the whole file would read it as part of the name. Check
         // whole strings when the stream parses, else rename the file whole.
+        // The store directory is ASCII, so no ASCII string is refused.
         let mut refused = false;
         let rename = |string: &mut [u8]| {
             let renamed = paths.rewrite(string);
             refused |= renamed.is_err();
+            walked |= matches!(renamed, Ok(true));
             renamed
         };
         match python::rewrite(bytes, rename) {
@@ -83,7 +87,7 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
             Err(_) => {}
         }
     }
-    if !paths.rewrite(bytes)? {
+    if !paths.rewrite(bytes)? && !walked {
         return Ok(false);
     }
     if is_macho(bytes) {

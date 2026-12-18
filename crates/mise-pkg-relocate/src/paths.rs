@@ -173,6 +173,10 @@ impl Paths {
         if prefix.as_os_str().len() != STORE.len() - 1 {
             return Err(invalid("expected a store directory as long as /nix/store"));
         }
+        // Like `/nix/store`, so ASCII-only strings and text stay valid.
+        if !prefix.as_os_str().is_ascii() {
+            return Err(invalid("expected an ASCII store directory"));
+        }
         let by_source = sources(prefix, closure)?
             .into_keys()
             .map(|path| (path.clone(), prefix.join(&path[STORE.len()..])))
