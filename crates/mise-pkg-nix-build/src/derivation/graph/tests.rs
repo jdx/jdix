@@ -111,7 +111,7 @@ fn replay_checks_every_recipe_and_output_in_dependency_order() {
 }
 
 #[test]
-fn pass_as_file_matches_nix_and_keeps_references_checked() {
+fn pass_as_file_matches_nix_and_keeps_literal_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let mut doc = document();
@@ -160,11 +160,16 @@ fn pass_as_file_matches_nix_and_keeps_references_checked() {
             (foo.into(), "value".into()),
         ]
     );
-    drv.env.insert(
-        "buildCommand".into(),
-        "/nix/store/99999999999999999999999999999999-unknown".into(),
-    );
-    assert!(matches!(prepare(&drv), Err(Invalid(s)) if s.contains("unbound")));
+    // Like Nix, a path without string context is text: it is neither
+    // mounted nor refused, and reaches the builder unchanged.
+    let unknown = "/nix/store/99999999999999999999999999999999-unknown";
+    drv.env.insert("buildCommand".into(), unknown.into());
+    let plan = prepare(&drv).unwrap();
+    assert_eq!(plan.build_files[0], (command.into(), unknown.into()));
+    assert!(!plan.closure.contains_key(&unknown["/nix/store/".len()..]));
+    // The builder itself must still start inside a mounted object.
+    drv.builder = format!("{unknown}/bin/sh");
+    assert!(matches!(prepare(&drv), Err(Invalid(s)) if s.contains("builder outside")));
 }
 
 #[test]
@@ -193,15 +198,13 @@ fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
         assert_eq!(plan.env["message"], message);
     }
     // A different hash, or a name that only shares a prefix with no
-    // bound object, is still unbound.
+    // bound object, is text that reaches the builder unchanged.
     for message in [
         "Build with /nix/store/99999999999999999999999999999999-tool.".to_owned(),
         format!("{}x.", &TOOL[..TOOL.len() - 2]),
     ] {
-        assert!(
-            matches!(prepare(message.clone()), Err(Invalid(s)) if s.contains("unbound")),
-            "{message}"
-        );
+        let plan = prepare(message.clone()).unwrap_or_else(|e| panic!("{message}: {e}"));
+        assert_eq!(plan.env["message"], message);
     }
 }
 
@@ -234,25 +237,23 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
     let mut bad = doc.clone();
     bad["derivations"][ROOT]["inputs"]["drvs"][LEFT]["outputs"] = json!(["dev"]);
     assert!(plan(&bad, ROOT, &inputs).is_err());
-    // The seed has no local inputs, so a reference to another node's output
-    // can never be mounted.
-    let mut undeclared = doc.clone();
-    undeclared["derivations"][SEED]["args"][2] =
-        json!("/nix/store/66666666666666666666666666666666-left");
-    assert!(plan(&undeclared, ROOT, &inputs).is_err());
-    // No local input can supply a name that is neither a verified object
-    // nor a declared output, so that fails before anything runs.
-    let mut unknown = doc.clone();
-    unknown["derivations"][ROOT]["args"][2] =
-        json!("/nix/store/99999999999999999999999999999999-unknown");
-    assert!(plan(&unknown, ROOT, &inputs).is_err());
-    // The root's local inputs might reference the seed, so the check waits
-    // for their outputs. Neither does here, so planning the root fails.
+    // Like Nix, a literal path without string context is text, whether it
+    // names another node's output, an object nothing declares, or a node
+    // that only builds later. It is never mounted, and planning accepts it.
+    for (node, path) in [
+        (SEED, "/nix/store/66666666666666666666666666666666-left"),
+        (ROOT, "/nix/store/99999999999999999999999999999999-unknown"),
+        (ROOT, "/nix/store/55555555555555555555555555555555-seed"),
+    ] {
+        let mut text = doc.clone();
+        text["derivations"][node]["args"][2] = json!(path);
+        plan(&text, ROOT, &inputs).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
     let mut deferred = doc.clone();
     deferred["derivations"][ROOT]["args"][2] =
         json!("/nix/store/55555555555555555555555555555555-seed");
     let graph = plan(&deferred, ROOT, &inputs).unwrap();
-    let error = graph
+    graph
         .run(&mut BuildCache::default(), None, |plan: StorePlan| {
             fs::create_dir(&plan.directory)?;
             let path = &plan.output_paths()["out"];
@@ -260,8 +261,7 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
             crate::output::canonicalize(path, 0)?;
             plan.audit()
         })
-        .unwrap_err();
-    assert!(matches!(error, BuildError::Invalid(s) if s.contains("55555555")));
+        .unwrap();
     for entry in builds.read_dir().unwrap() {
         crate::derivation::store::remove_tree(&entry.unwrap().path()).unwrap();
     }

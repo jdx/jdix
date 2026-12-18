@@ -241,17 +241,42 @@ fn builds_at_store_paths_detects_references_and_relocates() {
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode(&tree.join("bin/hello")), 0o555);
     assert_eq!(mode(&tree.join("share/ref")), 0o444);
-    assert_eq!(mode(&answer.join("bin/hello")), 0o755);
+    assert_eq!(mode(&answer.join("bin/hello")), 0o555);
     assert_eq!(fs::read_to_string(data.join("value")).unwrap(), "42\n");
     for file in ["share/ref", "share/self", "share/env", "bin/hello"] {
         assert!(!read(file).contains("/nix/store/1"), "{file}");
     }
 
-    // A reference outside the closure fails the build and frees its directory.
+    // Like Nix, a path that names no input or output is text. The audit
+    // lists it without adding it to the closure, and relocation points it
+    // at a path in the prefix that never exists.
+    let foreign = format!("/nix/store/{FOREIGN}");
+    let output = build(&builds, &inputs, Some(FOREIGN)).unwrap();
+    assert_eq!(output.dangling, BTreeSet::from([foreign.clone()]));
+    assert_eq!(output.object.references, expected);
+    assert!(
+        output
+            .runtime_closure
+            .iter()
+            .all(|o| o.store_path != foreign)
+    );
+    let prefix = root.join("q");
+    fs::create_dir(&prefix).unwrap();
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = output.relocate(&prefix, &prefix).unwrap();
+    assert_eq!(report.dangling, BTreeSet::from([foreign.clone()]));
+    let extra = fs::read_to_string(report.objects[0].path.join("share/extra")).unwrap();
+    let dangling = Path::new(extra.trim_end());
+    assert_eq!(dangling.as_os_str().len(), foreign.len());
+    assert!(dangling.starts_with(&prefix) && dangling.symlink_metadata().is_err());
+
+    // An input's hash with another name is a reference to Nix that
+    // relocation cannot map. It fails the build and frees its directory.
     let before = builds.read_dir().unwrap().count();
-    match build(&builds, &inputs, Some(FOREIGN)) {
+    let renamed = format!("{}-other", &DATA[11..43]);
+    match build(&builds, &inputs, Some(&renamed)) {
         Err(BuildError::Reference { reference, .. }) => {
-            assert!(reference.starts_with(&format!("/nix/store/{}", &FOREIGN[..32])));
+            assert_eq!(reference, format!("/nix/store/{renamed}"));
         }
         other => panic!("expected a reference error, got {other:?}"),
     }

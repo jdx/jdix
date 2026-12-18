@@ -6,9 +6,13 @@
 //! shebangs, rpaths and wrappers, and create every output at its original
 //! path. The executor maps those paths to a private build directory, scans
 //! each output for references like Nix, including references between
-//! outputs, and rejects references outside the input closure and cycles
-//! between outputs. [StoreOutput::relocate] then copies one output and its
-//! runtime closure into a private prefix with `mise_pkg_relocate`. macOS
+//! outputs, and rejects cycles between outputs and unmappable references:
+//! a different name with an input's hash part. Like Nix, a store path whose
+//! hash names no input or output is text, in the environment as in outputs.
+//! It is never mounted or added to a closure, and [StoreOutput::dangling]
+//! lists it. [StoreOutput::relocate] then copies one output and its
+//! runtime closure into a private prefix with `mise_pkg_relocate`, which
+//! points such text at paths that never exist. macOS
 //! has no `/nix/store` without root, so there each build runs under Seatbelt
 //! in a relocated copy of its closure in a private store directory exactly as
 //! long as `/nix/store`, keeping every `<hash>-<name>`, and its outputs are
@@ -192,7 +196,7 @@ pub enum BuildError {
     Failed(ExitStatus),
     #[error("invalid private output: {0}")]
     Output(PathBuf),
-    #[error("output {output} references {reference} outside its input closure")]
+    #[error("output {output} references {reference}, which relocation cannot map")]
     Reference { output: PathBuf, reference: String },
     /// Like Nix, outputs of one derivation may refer to each other only
     /// without a cycle.
