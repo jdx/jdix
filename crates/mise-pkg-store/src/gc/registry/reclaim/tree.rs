@@ -49,8 +49,9 @@ fn open_child(
     flags: OFlags,
     stat: &rustix::fs::Stat,
 ) -> io::Result<File> {
-    let flags = flags | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    // st_dev alone cannot distinguish Linux bind mounts on the same device.
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // On Linux an overlay can report distinct devices within one mount.
+    // NO_XDEV enforces the actual boundary, including same-device bind mounts.
     #[cfg(target_os = "linux")]
     let fd = rustix::fs::openat2(
         parent,
@@ -87,10 +88,12 @@ impl Walk {
             return Err(invalid("reclamation tree exceeds limits"));
         }
         let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if stat.st_dev != fstat(parent)?.st_dev
-            || stat.st_uid != rustix::process::geteuid().as_raw()
-        {
-            return Err(invalid("unexpected reclamation device or owner"));
+        if stat.st_uid != rustix::process::geteuid().as_raw() {
+            return Err(invalid("unexpected reclamation owner"));
+        }
+        #[cfg(target_os = "macos")]
+        if stat.st_dev != fstat(parent)?.st_dev {
+            return Err(invalid("unexpected reclamation device"));
         }
         let mut hash = Sha256::new_with_prefix(ancestry);
         // The root changes name on detach. Descendant names are raw bytes.
@@ -112,12 +115,17 @@ impl Walk {
                     return Err(invalid("unexpected directory permissions"));
                 }
                 hash.update(b"d");
-                directory = Some(open_child(parent, name, OFlags::DIRECTORY, &stat)?);
+                directory = Some(open_child(
+                    parent,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY,
+                    &stat,
+                )?);
             }
             FileType::RegularFile => {
                 hash.update(b"f");
                 hash.update(stat.st_mode.to_be_bytes());
-                let file = open_child(parent, name, OFlags::empty(), &stat)?;
+                let file = open_child(parent, name, OFlags::RDONLY | OFlags::NONBLOCK, &stat)?;
                 let bytes = io::copy(&mut file.take(self.bytes + 1), &mut hash)?;
                 self.bytes = self
                     .bytes
@@ -126,7 +134,14 @@ impl Walk {
             }
             FileType::Symlink => {
                 hash.update(b"l");
-                hash.update(readlinkat(parent, name, Vec::new())?.as_bytes());
+                #[cfg(target_os = "linux")]
+                let target = {
+                    let link = open_child(parent, name, OFlags::PATH, &stat)?;
+                    readlinkat(&link, "", Vec::new())?
+                };
+                #[cfg(target_os = "macos")]
+                let target = readlinkat(parent, name, Vec::new())?;
+                hash.update(target.as_bytes());
             }
             _ => return Err(invalid("unexpected detached node")),
         }
