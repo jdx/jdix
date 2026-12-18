@@ -63,6 +63,18 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// A store directory as long as `/nix/store` changes only those bytes, so
 /// every offset, length and string width stays valid in any format, as
 /// with Nix's own hash rewriting. Only Mach-O signatures cover the bytes.
+/// The kind of archive whose headers check the bytes a rename changes: a
+/// ZIP's CRC-32 of each entry, or a tar header's sum of its own bytes.
+pub(crate) fn checksummed_archive(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        Some("ZIP")
+    } else if bytes.get(257..262) == Some(b"ustar") {
+        Some("tar")
+    } else {
+        None
+    }
+}
+
 fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
     // Strings the marshal walk renamed before the stream failed to parse.
     let mut walked = false;
@@ -89,6 +101,11 @@ fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Res
     }
     if !paths.rewrite(bytes)? && !walked {
         return Ok(false);
+    }
+    if let Some(kind) = checksummed_archive(bytes) {
+        return Err(unsupported(format!(
+            "store reference in a {kind} archive, whose checksums a rename leaves stale"
+        )));
     }
     if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
         report.archives_changed += 1;

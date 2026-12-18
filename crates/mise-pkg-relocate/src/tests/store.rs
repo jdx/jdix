@@ -575,6 +575,50 @@ fn store_relocation_keeps_stale_caches_stale() {
     assert_eq!(fs::read(copy).unwrap(), pyc(3, &[&local]));
 }
 
+/// The directory must be spelled plainly, or the joined replacement would
+/// not be as long as the reference it replaces.
+#[test]
+fn store_relocation_requires_a_plain_directory() {
+    for dir in ["/tmp/abcd/", "/tmp/./abc", "/tmp//abcd", "tmp/abcdef"] {
+        assert_eq!(dir.len(), "/nix/store".len());
+        let error = crate::paths::Paths::store(Path::new(dir), &[object(LIB)])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("plain"), "{dir}: {error}");
+    }
+}
+
+/// ZIP and tar archives check their bytes, which a rename would leave
+/// stale, so a store mention in one fails at the copy. Without one, they
+/// copy unchanged.
+#[test]
+fn store_relocation_refuses_archives_whose_checksums_would_go_stale() {
+    let mut zip = b"PK\x03\x04".to_vec();
+    zip.extend([0; 26]);
+    let mut tar = vec![0; 512];
+    tar[257..262].copy_from_slice(b"ustar");
+    for (kind, header) in [("ZIP", zip), ("tar", tar)] {
+        let mut mentioning = header.clone();
+        mentioning.extend(format!("{TOOL}/bin/sh\n").as_bytes());
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        fs::write(trees[1].1.join("archive"), &mentioning).unwrap();
+        let error = relocate_store(&trees, store_dir().path()).unwrap_err();
+        assert!(error.to_string().contains(kind), "{kind}: {error}");
+
+        let source = tempfile::tempdir().unwrap();
+        let trees = sources(source.path());
+        fs::write(trees[1].1.join("archive"), &header).unwrap();
+        let store = store_dir();
+        relocate_store(&trees, store.path()).unwrap();
+        let copy = store
+            .path()
+            .join(&LIB["/nix/store/".len()..])
+            .join("archive");
+        assert_eq!(fs::read(copy).unwrap(), header);
+    }
+}
+
 /// Only an ASCII directory keeps ASCII-only strings, such as CPython's short
 /// ASCII constants, valid.
 #[test]
