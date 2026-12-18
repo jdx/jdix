@@ -241,26 +241,78 @@ fn wait(
     mut mount: sandbox::GoVendorMount,
     deadline: Instant,
 ) -> Result<fs::File, BuildError> {
+    use rustix::process::{Pid, Signal, kill_process_group};
+
     let mut output = None;
     let result = (|| loop {
         if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(BuildError::Failed(status));
-            }
-            return output.ok_or_else(|| BuildError::Invalid("missing vendor output mount".into()));
+            return Ok(status);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "Go vendoring timed out").into());
         }
-        if output.is_none() {
-            output = mount.try_open()?;
+        if output.is_none()
+            && let Some(volume) = mount.try_open()?
+        {
+            if Instant::now() >= deadline {
+                continue;
+            }
+            mount.release()?;
+            output = Some(volume);
         }
         thread::sleep(remaining.min(Duration::from_millis(10)));
     })();
-    if result.is_err() {
-        let _ = child.kill();
-        child.wait()?;
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            // Before exec, the namespace child can still be blocked on the
+            // release pipe without a parent-death signal. Closing the writer
+            // would release it. Kill the group while the monitor is unreaped.
+            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+            let _ = child.kill();
+            child.wait()?;
+            return Err(error);
+        }
+    };
+    if !status.success() {
+        return Err(BuildError::Failed(status));
     }
-    result
+    output.ok_or_else(|| BuildError::Invalid("missing vendor output mount".into()))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Linux Bubblewrap"]
+fn timeout_before_release_does_not_start_the_vendor_command() {
+    use std::process::Stdio;
+
+    let input = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (mut command, mount) = sandbox::go_vendor_command(
+        Path::new("/missing-go"),
+        &[],
+        (input.path(), input.path()),
+        work.path(),
+        &GoVendorEnv {
+            root: Path::new("/tool"),
+            arch: "amd64",
+            cgo: "0",
+        },
+        GoVendorLimits::default(),
+    )
+    .unwrap();
+    // A child released by EOF would attempt exec and report the missing binary.
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+    drop(command);
+    let stderr = child.stderr.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mount.try_open().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let result = wait(child, mount, Instant::now());
+    assert!(matches!(result, Err(BuildError::Io(err)) if err.kind() == io::ErrorKind::TimedOut));
+    let message = io::read_to_string(stderr).unwrap();
+    assert!(!message.contains("missing-go"), "{message}");
 }

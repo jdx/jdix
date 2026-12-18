@@ -232,6 +232,7 @@ pub(crate) fn go_vendor_command(
     limits: crate::GoVendorLimits,
 ) -> Result<(Command, GoVendorMount), BuildError> {
     use command_fds::{CommandFdExt, FdMapping};
+    use std::os::unix::process::CommandExt;
 
     let (source, proxy) = inputs;
     let capacity = vendor_tmpfs_size(limits.work_bytes)?;
@@ -240,6 +241,7 @@ pub(crate) fn go_vendor_command(
     let (reader, release) = io::pipe()?;
     let mut limited = Command::new("/usr/bin/prlimit");
     limited
+        .process_group(0)
         .arg(format!("--as={}", limits.address_space_bytes))
         .arg(format!("--cpu={}", limits.cpu_seconds))
         .arg(format!("--fsize={}", limits.file_bytes))
@@ -334,8 +336,7 @@ pub(crate) struct GoVendorMount {
 
 #[cfg(target_os = "linux")]
 impl GoVendorMount {
-    pub(crate) fn try_open(&mut self) -> Result<Option<fs::File>, BuildError> {
-        use std::io::Write;
+    pub(crate) fn try_open(&self) -> Result<Option<fs::File>, BuildError> {
         use std::os::unix::fs::FileExt;
 
         #[derive(serde::Deserialize)]
@@ -369,8 +370,12 @@ impl GoVendorMount {
                 "invalid Go vendor tmpfs capacity".into(),
             ));
         }
-        self.release.write_all(&[1])?;
         Ok(Some(output))
+    }
+
+    pub(crate) fn release(&mut self) -> io::Result<()> {
+        use std::io::Write;
+        self.release.write_all(&[1])
     }
 }
 
