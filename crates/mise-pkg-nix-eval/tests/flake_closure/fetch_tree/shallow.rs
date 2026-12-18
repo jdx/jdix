@@ -68,7 +68,11 @@ fn git_requests_require_the_exact_authorized_identity_and_options() {
     let req = request(URL);
     let expr = format!(r#"fetchTree {{ {req} narHash = "{HASH}"; }}"#);
     evaluate(&[tree()], &expr).unwrap();
-    assert!(evaluate(&[], &expr).is_err());
+    assert!(matches!(
+        evaluate(&[], &expr).unwrap_err().root(),
+        Error::MissingShallowGit(request)
+            if &*request.url == URL && &*request.rev == REV && request.nar_hash.as_deref() == Some(HASH)
+    ));
     assert!(matches!(
         evaluate(&[tree(), tree()], &expr),
         Err(Error::InvalidPackage("duplicate Git fetchTree pin"))

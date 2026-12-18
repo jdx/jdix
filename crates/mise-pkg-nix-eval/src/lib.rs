@@ -202,6 +202,16 @@ pub enum Value {
     Attrs(BTreeMap<String, Value>),
 }
 
+/// An untrusted shallow Git request. Match against independent grants
+/// before any I/O. An expression can never authorize a download.
+#[cfg(feature = "verified-sources")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShallowGitRequest {
+    pub url: Box<str>,
+    pub rev: Box<str>,
+    pub nar_hash: Option<Box<str>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -224,6 +234,10 @@ pub enum Error {
         drv_path: String,
         output: String,
     },
+    /// A supported shallow Git request was demanded without a binding.
+    #[cfg(feature = "verified-sources")]
+    // Keep recursive evaluation frames small even on the success path.
+    MissingShallowGit(Box<ShallowGitRequest>),
     InvalidSourcePath,
     MissingSource(String),
     InvalidPackage(&'static str),
@@ -270,6 +284,10 @@ impl fmt::Display for Error {
             Self::Unexpected(name) => write!(f, "unexpected argument {name:?}"),
             Self::Type(expected) => write!(f, "expected {expected}"),
             Self::Index(n) => write!(f, "list index {n} out of bounds"),
+            #[cfg(feature = "verified-sources")]
+            Self::MissingShallowGit(_) => f.write_str(
+                "unsupported Nix feature: builtins.fetchTree without a matching verified Git input",
+            ),
             Self::InvalidSourcePath => f.write_str("invalid virtual source path"),
             Self::MissingSource(path) => write!(f, "missing source file {path:?}"),
             Self::Inputs(error) => write!(f, "checking flake inputs: {error}"),
