@@ -52,7 +52,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 8;
+pub const TRANSFORM_VERSION: u32 = 9;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -159,9 +159,13 @@ impl Report {
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
-/// In BSD static archives only fixed-width references in the C string
-/// section of unsigned arm64 Mach-O object members can change. These
-/// members are linker inputs and are never individually signed.
+/// In static archives only references in object string literals can change:
+/// in GNU archives, uncompressed read-only merged string sections of x86-64
+/// and arm64 ELF relocatable objects; in BSD archives, the C string section
+/// of unsigned arm64 Mach-O objects. These members are linker inputs and are
+/// never individually signed. Compressed sections, including GCC's LTO
+/// bytecode in fat objects, keep the original paths: a link that uses that
+/// bytecode compiles them in.
 /// Inputs are limited to 256 MiB per file. Signed Mach-O images may grow
 /// to 272 MiB. Verification streams the final bytes with the same upper bound.
 /// Unrecognized binaries without store references are copied unchanged.
