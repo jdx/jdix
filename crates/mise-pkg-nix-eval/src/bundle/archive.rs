@@ -490,7 +490,7 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         (ArchiveProfile::Standard.limits(), 128, 4, 256),
         (ArchiveProfile::Nixpkgs.limits(), 512, 24, 1024),
         (ClosureProfile::Standard.limits(), 2048, 48, 3072),
-        (ClosureProfile::Nixpkgs.limits(), 4096, 96, 4608),
+        (ClosureProfile::Nixpkgs.limits(), 4096, 160, 4608),
     ] {
         // The expression occupies one file and one byte. Both trees
         // spend the remaining allowance together.
