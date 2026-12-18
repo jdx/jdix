@@ -206,10 +206,7 @@ impl<'a> Eval<'a> {
                     .map_err(source_error)?;
                 if resolved.is_empty() {
                     if self.identities.records.is_some() {
-                        self.identities
-                            .filtered_copies
-                            .entry(copied.clone())
-                            .or_insert_with(|| (view.clone(), name.to_owned()));
+                        self.record_filtered_copy(&copied, &view, name)?;
                     }
                     filtered = Some(view);
                 } else if self.identities.records.is_some() {
@@ -290,5 +287,26 @@ impl<'a> Eval<'a> {
             self.charge(2 * leaf_bytes)?;
         }
         Ok(keep)
+    }
+}
+
+impl Eval<'_> {
+    /// Record a renamed copy of a filtered view for the closure to rebuild.
+    /// Its digest is cached, so charge the archive the closure will build
+    /// now, once for each new store path.
+    pub(in crate::eval) fn record_filtered_copy(
+        &mut self,
+        copied: &str,
+        view: &Rc<FilteredCopy>,
+        name: &str,
+    ) -> Result<()> {
+        if self.identities.filtered_copies.contains_key(copied) {
+            return Ok(());
+        }
+        self.charge(view.nar_size + copied.len())?;
+        self.identities
+            .filtered_copies
+            .insert(copied.to_owned(), (view.clone(), name.to_owned()));
+        Ok(())
     }
 }

@@ -271,10 +271,7 @@ impl<'a> Eval<'a> {
                 let filtered_root = view.is_some();
                 if let Some(view) = view {
                     let name = root.rsplit('/').next().unwrap();
-                    self.identities
-                        .filtered_copies
-                        .entry(copied.clone())
-                        .or_insert_with(|| (view, name.to_owned()));
+                    self.record_filtered_copy(&copied, &view, name)?;
                 }
                 if self.identities.records.is_some() && !filtered_root {
                     let imported = bundle.is_import_tree(tree);

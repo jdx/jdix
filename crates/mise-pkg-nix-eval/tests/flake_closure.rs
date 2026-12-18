@@ -432,6 +432,35 @@ fn plain_copies_of_filtered_copies_are_exported() {
     );
 }
 
+// Renamed copies of a filtered view reuse its cached digest, but the closure
+// rebuilds each one, so each new name is charged for its archive.
+#[test]
+fn renamed_copies_of_filtered_views_are_charged_for_their_archives() {
+    let flake = r#"{ outputs = { self }: let
+        view = builtins.path {
+          path = self.outPath;
+          name = "view";
+          filter = p: t: builtins.baseNameOf p == "big";
+        };
+        copies = builtins.genList
+          (i: builtins.path { path = view; name = "c${toString i}"; }) COUNT;
+      in { packages.x86_64-linux.default = builtins.deepSeq copies (derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/never";
+      }); }; }"#;
+    let big = "x".repeat(32 << 20);
+    let evaluate = |count: usize| {
+        let flake = flake.replace("COUNT", &count.to_string());
+        profiled(
+            &archive(&[("flake.nix", &flake), ("big", &big)]),
+            ClosureProfile::Standard,
+        )
+    };
+    evaluate(4).unwrap();
+    assert_eq!(evaluate(160).unwrap_err().root(), &Error::Limit);
+}
+
 // A module inside a filtered copy that interpolates its own root makes a
 // renamed copy of the filtered archive, which the closure exports.
 #[test]

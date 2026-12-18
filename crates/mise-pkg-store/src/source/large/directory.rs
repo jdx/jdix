@@ -35,8 +35,9 @@ impl<'a> LargeSource<'a> {
     /// below the root keep no NAR bytes, so their copies and archives fail
     /// instead of exposing entries the filter removed.
     ///
-    /// Charges as for [Self::copied_directory_metered]. A regular file or
-    /// final symlink at `path` is not a directory and returns `None`.
+    /// Charges as for [Self::copied_directory_metered]. A final symlink at
+    /// `path` is followed, and a path that resolves to anything other than
+    /// a directory returns `None`.
     pub fn filtered_directory_metered(
         &self,
         path: &str,
