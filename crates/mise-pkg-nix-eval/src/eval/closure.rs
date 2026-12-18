@@ -386,22 +386,38 @@ impl<'a> Eval<'a> {
             rebuilt.insert(Rc::as_ptr(&copy), path.clone());
             generated_sources.insert(path, nar);
         }
-        for (path, (tree, relative)) in std::mem::take(&mut self.identities.copied_subpaths) {
-            if !sources.contains(&path) || generated_sources.contains_key(&path) {
+        // A copy made only from locked inputs can also come from the signed
+        // cache, as it did before such copies were exported. Export the
+        // copies that need it first, so a locked copy that exhausts the
+        // budget is left to the cache instead of failing the closure.
+        let mut copies = std::mem::take(&mut self.identities.copied_subpaths)
+            .into_iter()
+            .filter(|(path, _)| sources.contains(path) && !generated_sources.contains_key(path))
+            .map(|(path, copy)| (!self.identities.checked_copies.contains(&path), path, copy))
+            .collect::<Vec<_>>();
+        copies.sort_by_key(|(locked, ..)| *locked);
+        let mut exhausted = false;
+        for (locked, path, (tree, relative)) in copies {
+            if locked && exhausted {
                 continue;
             }
-            let (archive, _) = self.archive(tree)?;
-            let nar = archive
-                .copied_nar_metered(&relative, |bytes| {
-                    self.charge(bytes + 32)
-                        .map_err(|_| std::io::ErrorKind::QuotaExceeded.into())
-                })
-                .map_err(|err| match err.kind() {
-                    std::io::ErrorKind::QuotaExceeded => Error::Limit,
-                    _ => Error::InvalidSourcePath,
-                })?;
+            let budget = self.budget;
+            let nar = match self.copied_nar(tree, &relative) {
+                Err(Error::Limit) if locked => {
+                    // Refund this attempt once and skip the other locked
+                    // copies, so the extra work stays within one budget.
+                    self.budget = budget;
+                    exhausted = true;
+                    continue;
+                }
+                nar => nar?,
+            };
+            // A locked copy whose links leave its root cannot be staged
+            // locally either. The cache may serve it verbatim.
             if let Some(nar) = nar {
-                generated_sources.insert(path, nar);
+                if !locked || mise_pkg_store::source::check_local_links(&nar).is_ok() {
+                    generated_sources.insert(path, nar);
+                }
             } else if !self.identities.persistent_copies.contains(&path)
                 && self
                     .imports
@@ -424,6 +440,20 @@ impl<'a> Eval<'a> {
             sources,
             generated_sources,
         })
+    }
+
+    // Serialize a copy of `relative` in `tree`, metered by the budget.
+    fn copied_nar(&mut self, tree: TreeId, relative: &str) -> Result<Option<Vec<u8>>> {
+        let (archive, _) = self.archive(tree)?;
+        archive
+            .copied_nar_metered(relative, |bytes| {
+                self.charge(bytes + 32)
+                    .map_err(|_| std::io::ErrorKind::QuotaExceeded.into())
+            })
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::QuotaExceeded => Error::Limit,
+                _ => Error::InvalidSourcePath,
+            })
     }
 }
 
