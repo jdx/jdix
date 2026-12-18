@@ -53,10 +53,15 @@ def verified_run(run_id):
 
 
 def recent_runs(now):
-    """Usable verification runs whose receipts may still be current, newest first."""
+    """Usable verification runs whose receipts may still be current, newest first.
+
+    Every check ends before its run does, so a run that finished more than a
+    receipt lifetime ago holds only expired receipts. A run that queued or ran
+    for long may have been created earlier; passes() still checks each expiry.
+    """
     runs = scheduled.api("workflows/nix-native.yml/runs?branch=main&status=success&per_page=100")
     return [run["id"] for run in runs["workflow_runs"] if usable(run)
-            and datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).timestamp() > now - RECEIPT_SECONDS]
+            and datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00")).timestamp() > now - RECEIPT_SECONDS]
 
 
 def fetch(run_id, destination, *, required=True):
@@ -180,7 +185,8 @@ def inventory(discovery):
     return {package["attr"]: package for package in packages}, result["source"]
 
 
-def propose(evidence, discovery, approved_path, output, now):
+def propose(evidence, discovery, approved_path, output, now, fetch_discovery=native_plan.fetch):
+    """Write the proposal. Fetches only the discovery checkpoints of added tools."""
     approved = json.loads(approved_path.read_bytes())
     found, origins = gather(evidence, now)
     added, skipped = select(found, approved)
@@ -191,6 +197,8 @@ def propose(evidence, discovery, approved_path, output, now):
         origin = origins[(pin["tool"], pin["system"])]
         if origin not in inventories:
             checkout = discovery / str(origin)
+            if not checkout.exists():
+                fetch_discovery(origin, checkout)
             require(decode((checkout / "origin.json").read_bytes())["run"] == origin, "discovery run mismatch")
             inventories[origin] = inventory(checkout)
         packages, source = inventories[origin]
@@ -285,16 +293,8 @@ if __name__ == "__main__":
                 fetch(run_id, destination / str(run_id), required=False)
         if not any(destination.iterdir()):
             destination.rmdir()
-    elif command == "discovery" and len(args) == 2:
-        # Each distinct discovery checkpoint the fetched workers verified.
-        destination = Path(args[1])
-        destination.mkdir(mode=0o700)
-        for directory in runs(Path(args[0])):
-            for worker in sorted(p for p in directory.iterdir() if p.is_dir() and WORKER.fullmatch(p.name)):
-                origin = int(decode(read(worker / "summary.json", MAX_ARTIFACT))["origin"]["run"])
-                if not (destination / str(origin)).exists():
-                    native_plan.fetch(origin, destination / str(origin))
     elif command == "propose" and len(args) == 4:
+        Path(args[1]).mkdir(mode=0o700, exist_ok=True)
         report = propose(Path(args[0]), Path(args[1]), Path(args[2]), Path(args[3]), int(time.time()))
         print(json.dumps(dict(added=[a["tool"] for a in report["added"]], skipped=report["skipped"]), sort_keys=True))
         if github := os.environ.get("GITHUB_OUTPUT"):
@@ -305,5 +305,5 @@ if __name__ == "__main__":
     elif command == "body" and len(args) == 3:
         sys.stdout.write(body(decode(Path(args[0]).read_bytes()), args[1], args[2]))
     else:
-        sys.exit("usage: propose_new fetch [RUN] DEST | discovery EVIDENCE DEST | "
+        sys.exit("usage: propose_new fetch [RUN] DEST | "
                  "propose EVIDENCE DISCOVERY APPROVED OUTPUT | budget PROPOSED | body REPORT BEFORE AFTER")

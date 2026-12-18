@@ -96,9 +96,11 @@ class Propose(unittest.TestCase):
         (self.root / "approved.json").write_text(json.dumps(approved))
         package = dict(attr="new", homepage="https://example.org/new", position="pkgs/by-name/ne/new/package.nix:3")
         source = dict(evaluation=5, revision="b" * 40)
+        fetched = []
         with patch.object(propose, "inventory", return_value=({"new": package}, source)):
             report = propose.propose(self.root / "evidence", discovery, self.root / "approved.json",
-                                     self.root / "out", NOW)
+                                     self.root / "out", NOW, fetch_discovery=lambda *a: fetched.append(a))
+        self.assertEqual(fetched, [])
         proposed = json.loads((self.root / "out" / "proposed.json").read_text())
         self.assertEqual(proposed[:2], approved)
         self.assertEqual(sorted(row["system"] for row in proposed[2:]), ["aarch64-darwin", "x86_64-linux"])
@@ -112,6 +114,25 @@ class Propose(unittest.TestCase):
         (discovery / "7" / "origin.json").write_text(json.dumps(dict(run=8)))
         with self.assertRaisesRegex(ValueError, "discovery run mismatch"):
             propose.propose(self.root / "evidence", discovery, self.root / "approved.json", self.root / "out2", NOW)
+
+    def test_only_checkpoints_of_added_tools_are_fetched(self):
+        # Run 40's checkpoint 6 only has a tool that is already approved.
+        self.verification(40, ("x86_64-linux", [("old", "1.0", True)], 6), ("aarch64-darwin", [("old", "1.0", True)], 6))
+        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7), ("aarch64-darwin", [("new", "1.0", True)], 7))
+        (self.root / "approved.json").write_text(json.dumps([pin("old", "x86_64-linux")]))
+        fetched = []
+
+        def fetch(origin, checkout):
+            fetched.append(origin)
+            checkout.mkdir()
+            (checkout / "origin.json").write_text(json.dumps(dict(run=origin)))
+
+        (self.root / "discovery").mkdir()
+        with patch.object(propose, "inventory", return_value=({}, {})):
+            report = propose.propose(self.root / "evidence", self.root / "discovery", self.root / "approved.json",
+                                     self.root / "out", NOW, fetch_discovery=fetch)
+        self.assertEqual(fetched, [7])
+        self.assertEqual([item["tool"] for item in report["added"]], ["new"])
 
     def test_newer_runs_win_and_older_runs_still_contribute(self):
         # The older run verified a full page from checkpoint 7; a newer retry
@@ -142,7 +163,7 @@ class Propose(unittest.TestCase):
         def run(number, age=3600, **changes):
             created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
             value = dict(id=number, path=propose.WORKFLOW, head_branch="main", event="workflow_run",
-                         run_attempt=1, conclusion="success", created_at=created,
+                         run_attempt=1, conclusion="success", created_at="2000-01-01T00:00:00Z", updated_at=created,
                          repository=dict(full_name="jdx/mise-pkg"), head_repository=dict(full_name="jdx/mise-pkg"))
             value.update(changes)
             return value

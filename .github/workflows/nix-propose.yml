@@ -55,7 +55,6 @@ jobs:
           echo "CATALOG_CLI=$cli" >>"$GITHUB_ENV"
           /usr/bin/python3 -B -m catalog.discovery.propose_new fetch "$NATIVE_RUN" "$RUNNER_TEMP/evidence"
           test -d "$RUNNER_TEMP/evidence" || { echo "No verification run with worker evidence in the last day."; exit 0; }
-          /usr/bin/python3 -B -m catalog.discovery.propose_new discovery "$RUNNER_TEMP/evidence" "$RUNNER_TEMP/discovery"
           python3 -B -m catalog.rows fetch "$cli" >"$RUNNER_TEMP/approved.json"
           /usr/bin/python3 -B -m catalog.discovery.propose_new propose \
             "$RUNNER_TEMP/evidence" "$RUNNER_TEMP/discovery" "$RUNNER_TEMP/approved.json" "$RUNNER_TEMP/proposal"

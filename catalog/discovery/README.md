@@ -394,7 +394,6 @@ wins for each tool and platform:
 
 ```sh
 python3 -B -m catalog.discovery.propose_new fetch "$RUN" "$evidence"  # empty RUN: every recent run
-python3 -B -m catalog.discovery.propose_new discovery "$evidence" "$discovery"
 python3 -B -m catalog.discovery.propose_new propose "$evidence" "$discovery" approved.json "$proposal"
 ```
 
