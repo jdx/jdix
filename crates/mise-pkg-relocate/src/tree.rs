@@ -4,7 +4,7 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 mod existing;
 pub(crate) use existing::Existing;
@@ -261,12 +261,8 @@ fn copy_node(
         } else {
             binary::rewrite(&mut data, paths, &mut state.report).and_then(|sign| {
                 if binary::checked_python_bytecode(&data)
-                    && let Some(source) = python_source(input, depth)?
-                    && binary::python_source_hash(
-                        &mut data,
-                        &read_file(&source, INPUT_LIMIT)?,
-                        paths,
-                    )?
+                    && let Some(py) = python_source(input, depth, source)?
+                    && binary::python_source_hash(&mut data, &read_file(&py, INPUT_LIMIT)?, paths)?
                 {
                     state.report.python_source_hashes_changed += 1;
                 }
@@ -280,37 +276,73 @@ fn copy_node(
     }
 }
 
-// PEP 3147: `dir/__pycache__/name.tag[.opt-N].pyc` caches `dir/name.py`
-// when that is a file. CPython reads a linked source through its links, so
-// it must resolve inside this store object rather than to a host path.
-fn python_source(pyc: &Path, depth: usize) -> io::Result<Option<PathBuf>> {
+// PEP 3147: `dir/__pycache__/stem.tag[.opt-N].pyc` caches `dir/stem.py`,
+// where the stem may contain dots and the tag does not.
+fn python_source(pyc: &Path, depth: usize, store: &str) -> io::Result<Option<PathBuf>> {
     let cache = pyc.parent().unwrap();
     let name = pyc.file_name().and_then(|name| name.to_str());
-    let Some(parts) = name.and_then(|name| name.strip_suffix(".pyc")) else {
+    let Some(name) = name
+        .and_then(|name| name.strip_suffix(".pyc"))
+        .filter(|_| depth >= 2 && cache.file_name() == Some("__pycache__".as_ref()))
+    else {
         return Ok(None);
     };
-    let parts: Vec<_> = parts.split('.').collect();
-    if depth < 2
-        || cache.file_name() != Some("__pycache__".as_ref())
-        || !(parts.len() == 2 || parts.len() == 3 && parts[2].starts_with("opt-"))
-    {
-        return Ok(None);
-    }
-    let source = cache.parent().unwrap().join(format!("{}.py", parts[0]));
-    let meta = match source.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        meta => meta?,
+    let name = match name.rsplit_once('.') {
+        Some((name, opt)) if opt.starts_with("opt-") => name,
+        _ => name,
     };
-    if !meta.is_symlink() {
-        return Ok(meta.is_file().then_some(source));
+    let Some((stem, _)) = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) else {
+        return Ok(None);
+    };
+    let root = pyc.ancestors().nth(depth).unwrap();
+    let dir = cache.parent().unwrap().strip_prefix(root).unwrap();
+    resolve_in_object(root, store, &dir.join(format!("{stem}.py")))
+}
+
+// Resolve `path` inside the object at `root`, whose store path is `store`,
+// as in its relocated tree: links to the object's own store path lead to its
+// root. CPython reads a linked source through its links, so refuse one that
+// leaves the object rather than reading a host path. A missing source is
+// None, since CPython then ignores the cache.
+fn resolve_in_object(root: &Path, store: &str, path: &Path) -> io::Result<Option<PathBuf>> {
+    let outside =
+        || unsupported("the source of checked CPython bytecode links outside its store object");
+    let owned = |path: &Path| -> Vec<PathBuf> {
+        let parts = path.components().rev();
+        parts.map(|part| PathBuf::from(part.as_os_str())).collect()
+    };
+    let mut pending = owned(path);
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    while let Some(next) = pending.pop() {
+        let name = match next.components().next() {
+            Some(Component::CurDir) => continue,
+            Some(Component::ParentDir) if resolved.pop() => continue,
+            Some(Component::Normal(name)) => name,
+            _ => return Err(outside()),
+        };
+        let meta = match root.join(&resolved).join(name).symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            meta => meta?,
+        };
+        if !meta.is_symlink() {
+            resolved.push(name);
+            continue;
+        }
+        links += 1;
+        if links > 40 {
+            return Err(outside());
+        }
+        let target = fs::read_link(root.join(&resolved).join(name))?;
+        if target.is_absolute() {
+            resolved.clear();
+            pending.extend(owned(target.strip_prefix(store).map_err(|_| outside())?));
+        } else {
+            pending.extend(owned(&target));
+        }
     }
-    let root = pyc.ancestors().nth(depth).unwrap().canonicalize()?;
-    match source.canonicalize() {
-        Ok(target) if target.starts_with(&root) && target.is_file() => Ok(Some(target)),
-        _ => Err(unsupported(
-            "the source of checked CPython bytecode links outside its store object",
-        )),
-    }
+    let path = root.join(resolved);
+    Ok(fs::symlink_metadata(&path)?.is_file().then_some(path))
 }
 
 pub(super) const INPUT_LIMIT: u64 = 256 << 20;

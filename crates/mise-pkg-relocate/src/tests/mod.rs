@@ -444,31 +444,45 @@ fn checked_cpython_bytecode_records_the_relocated_source_hash() {
         let lib = input(source.path(), jq).join("lib");
         fs::create_dir_all(lib.join("__pycache__")).unwrap();
         fs::write(lib.join("x.py"), &text).unwrap();
+        fs::write(lib.join("a.b.py"), &text).unwrap();
         symlink(linked, lib.join("y.py")).unwrap();
-        for name in ["x.cpython-312.pyc", "y.cpython-312.opt-1.pyc"] {
+        for name in [
+            "x.cpython-312.pyc",
+            "a.b.cpython-312.pyc",
+            "y.cpython-312.opt-1.pyc",
+        ] {
             fs::write(lib.join("__pycache__").join(name), pyc(cache)).unwrap();
         }
         source
     };
-    // A direct and a linked source: both caches record the relocated hash,
-    // so CPython neither recompiles nor writes into the tree.
-    let source = tree(text.as_bytes(), "x.py");
-    let output = private();
-    let report = relocate(source.path(), output.path(), private().path(), &objects).unwrap();
-    assert_eq!(report.python_source_hashes_changed, 2);
-    assert_eq!(report.python_bytecode_changed, 0);
-    let alias = report.objects[5].path.file_name().unwrap();
-    let lib = output.path().join(alias).join("lib");
-    let relocated = fs::read(lib.join("x.py")).unwrap();
-    assert_ne!(relocated, text.as_bytes());
-    for name in ["x.cpython-312.pyc", "y.cpython-312.opt-1.pyc"] {
-        let cache = fs::read(lib.join("__pycache__").join(name)).unwrap();
-        assert_eq!(cache, pyc(&relocated));
+    // A direct source, one whose stem has a dot, and one linked within its
+    // object, relatively or by its store path: each cache records the
+    // relocated hash, so CPython neither recompiles nor writes into the tree.
+    for linked in ["x.py".to_owned(), format!("{}/lib/x.py", jq.store_path)] {
+        let source = tree(text.as_bytes(), &linked);
+        let output = private();
+        let report = relocate(source.path(), output.path(), private().path(), &objects).unwrap();
+        assert_eq!(report.python_source_hashes_changed, 3);
+        assert_eq!(report.python_bytecode_changed, 0);
+        let alias = report.objects[5].path.file_name().unwrap();
+        let lib = output.path().join(alias).join("lib");
+        let relocated = fs::read(lib.join("x.py")).unwrap();
+        assert_ne!(relocated, text.as_bytes());
+        let target = fs::read_link(lib.join("y.py")).unwrap();
+        assert!(target.ends_with("x.py"), "{}", target.display());
+        for name in [
+            "x.cpython-312.pyc",
+            "a.b.cpython-312.pyc",
+            "y.cpython-312.opt-1.pyc",
+        ] {
+            let cache = fs::read(lib.join("__pycache__").join(name)).unwrap();
+            assert_eq!(cache, pyc(&relocated));
+        }
     }
-    // A stale cache, or a source linked outside its store object, is refused.
+    // A stale cache, or a source linked into another store object, is refused.
     for (cache, linked) in [
         (b"PATH = None\n".as_slice(), "x.py".to_owned()),
-        (text.as_bytes(), format!("{}/lib/x.py", jq.store_path)),
+        (text.as_bytes(), format!("{}/lib/x.py", libjq.store_path)),
     ] {
         let source = tree(cache, &linked);
         let error =
