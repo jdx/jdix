@@ -171,10 +171,19 @@ fn copied_paths_ignore_dot_components() {
     for path in [
         r#""${./sub}/./../plain.nix""#,
         r#""${./sub}/.//n""#,
-        r#""${./sub}/./""#,
         r#"builtins.unsafeDiscardStringContext "${./sub}/./n""#,
     ] {
         let flake = flake.replace(r#""${./sub}/./n""#, path);
         assert!(evaluate(&flake).is_err(), "{path}");
+    }
+    // An empty component never collapses to the copy root, even where a
+    // directory query on the root itself would succeed.
+    for path in [r#""${./sub}/./""#, r#""${./sub}/.//.""#, r#""${./sub}/.""#] {
+        let flake = flake.replace(r#""${./sub}/.""#, path);
+        assert_eq!(
+            evaluate(&flake).is_err(),
+            path != r#""${./sub}/.""#,
+            "{path}"
+        );
     }
 }

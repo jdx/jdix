@@ -146,12 +146,21 @@ impl<'a> Eval<'a> {
             rest
         };
         // Nix's canonPath drops `.` components, as in naersk's
-        // `readDir "${root}/."`. `..` and empty components stay invalid.
+        // `readDir "${root}/."`. `..` and empty components stay invalid,
+        // so `./` must not collapse to the root. The result is never
+        // longer than `rest`, whose size the archive check then bounds.
         if rest.split('/').any(|component| component == ".") {
-            let rest: Vec<_> = rest.split('/').filter(|c| *c != ".").collect();
-            return Ok(SourcePath::archive_entry(tree, &rest.join("/"))
-                .ok()
-                .map(Rc::new));
+            if rest.split('/').any(str::is_empty) {
+                return Ok(None);
+            }
+            let mut kept = String::with_capacity(rest.len());
+            for component in rest.split('/').filter(|c| *c != ".") {
+                if !kept.is_empty() {
+                    kept.push('/');
+                }
+                kept.push_str(component);
+            }
+            return Ok(SourcePath::archive_entry(tree, &kept).ok().map(Rc::new));
         }
         Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
     }
