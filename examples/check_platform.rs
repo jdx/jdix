@@ -146,18 +146,19 @@ mod native {
         }
     }
 
-    fn executable(system: &str, header: &[u8; 20]) -> bool {
-        match system {
-            "x86_64-linux" => {
-                header.starts_with(b"\x7fELF\x02\x01")
-                    && matches!(header[16..20], [2 | 3, 0, 62, 0]) // ET_EXEC or ET_DYN, EM_X86_64
+    fn executable(system: &str, header: &[u8]) -> bool {
+        header.len() >= 20
+            && match system {
+                "x86_64-linux" => {
+                    header.starts_with(b"\x7fELF\x02\x01")
+                        && matches!(header[16..20], [2 | 3, 0, 62, 0]) // ET_EXEC or ET_DYN, EM_X86_64
+                }
+                "aarch64-darwin" => {
+                    header.starts_with(b"\xcf\xfa\xed\xfe\x0c\0\0\x01")
+                        && header[12..16] == 2_u32.to_le_bytes() // MH_EXECUTE
+                }
+                _ => false,
             }
-            "aarch64-darwin" => {
-                header.starts_with(b"\xcf\xfa\xed\xfe\x0c\0\0\x01")
-                    && header[12..16] == 2_u32.to_le_bytes() // MH_EXECUTE
-            }
-            _ => false,
-        }
     }
 
     // Which paths an executable mentions: the relocated prefix, or any
@@ -239,8 +240,9 @@ mod native {
             return Err(format!("expected executable file at {}", bin.display()).into());
         }
         let mut file = File::open(&bin)?;
-        let mut header = [0; 20];
-        file.read_exact(&mut header)?;
+        // A short file is still classified, so a tiny script reads as one.
+        let mut header = Vec::with_capacity(20);
+        (&mut file).take(20).read_to_end(&mut header)?;
         if !executable(&row.system, &header) {
             let kind = if header.starts_with(b"#!") {
                 "script"
@@ -685,9 +687,6 @@ mod native {
                 row.tool = "demo".into();
                 check_bin(&row, &prefix.join("out"), &prefix)
             };
-            let mut header = vec![0; 20];
-            header[..6].copy_from_slice(b"\x7fELF\x02\x01");
-            header[16..20].copy_from_slice(&[2, 0, 62, 0]);
             let mut file = elf(false)?;
             let mut static_elf = Vec::new();
             io::Seek::rewind(&mut file)?;
@@ -731,6 +730,8 @@ mod native {
             let error = check(b"#!/nix/store/0000-bash/bin/bash\n")
                 .unwrap_err()
                 .to_string();
+            assert!(error.ends_with("found a script"), "{error}");
+            let error = check(b"#!/bin/sh\n").unwrap_err().to_string();
             assert!(error.ends_with("found a script"), "{error}");
             Ok(())
         }
