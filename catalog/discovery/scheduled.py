@@ -29,12 +29,17 @@ def api(path):
 
 def history(workflow_id):
     # Keep this query unfiltered to avoid the API's search-result cap.
+    # Dispatches in the same second can tie across page boundaries. Order the
+    # entire history by workflow run number before allowing any early return.
+    runs = {}
     page = 1
     while True:
-        runs = api(f"workflows/{workflow_id}/runs?per_page=100&page={page}")["workflow_runs"]
-        yield from runs
-        if len(runs) < 100:
-            return
+        response = api(f"workflows/{workflow_id}/runs?per_page=100&page={page}")
+        for run in response["workflow_runs"]:
+            runs[run["id"]] = run
+        if len(response["workflow_runs"]) < 100:
+            require(len(runs) == response["total_count"], "incomplete discovery history; dispatch a new run")
+            return sorted(runs.values(), key=lambda run: run["run_number"], reverse=True)
         page += 1
 
 
@@ -54,8 +59,8 @@ def previous(run_id, run_number, *, recover=None, restart=False):
         # A rerun changes the run-level conclusion. Only attempt one can upload.
         if run["run_attempt"] > 1:
             original = api(f"runs/{run['id']}/attempts/1")
-            require(original["id"] == run["id"] and original["run_attempt"] == 1,
-                    "unexpected original workflow attempt")
+            require(original["id"] == run["id"] and original["run_number"] == run["run_number"]
+                    and original["run_attempt"] == 1, "unexpected original workflow attempt")
             run = original
         if run["conclusion"] != "success":
             continue

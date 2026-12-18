@@ -23,7 +23,7 @@ class Checkpoints(unittest.TestCase):
         self.item = dict(id=4, name="discovery-11", expired=False, size_in_bytes=1, workflow_run=self.run)
 
     def responses(self):
-        return [self.current, dict(workflow_runs=[self.run]), dict(total_count=1, artifacts=[self.item])]
+        return [self.current, dict(total_count=1, workflow_runs=[self.run]), dict(total_count=1, artifacts=[self.item])]
 
     def test_identity(self):
         with patch.object(scheduled, "api", side_effect=self.responses()):
@@ -37,13 +37,13 @@ class Checkpoints(unittest.TestCase):
             with self.subTest(field=field), patch.dict(target, {field: value}):
                 with patch.object(scheduled, "api", side_effect=self.responses()), self.assertRaises(ValueError):
                     scheduled.previous(22, 2)
-        with patch.object(scheduled, "api", side_effect=[self.current, dict(workflow_runs=[])]):
+        with patch.object(scheduled, "api", side_effect=[self.current, dict(total_count=0, workflow_runs=[])]):
             with self.assertRaisesRegex(ValueError, "restart"):
                 scheduled.previous(22, 2)
 
     def test_all_modes_refuse_to_commit_behind_a_newer_success(self):
         newer = dict(self.run, id=33, run_number=3)
-        runs = dict(workflow_runs=[newer, self.run])
+        runs = dict(total_count=2, workflow_runs=[newer, self.run])
         for mode in ({}, dict(restart=True), dict(recover=11)):
             produced = dict(total_count=1, artifacts=[self.item])
             with patch.object(scheduled, "api", side_effect=[self.current, runs, produced]):
@@ -60,15 +60,34 @@ class Checkpoints(unittest.TestCase):
     def test_paginate_past_a_full_page_without_checkpoints(self):
         failed = [dict(self.run, id=i+100, run_number=i, conclusion="failure") for i in range(101, 1, -1)]
         for mode in ({}, dict(recover=11)):
-            replies = [dict(self.current, run_number=102), dict(workflow_runs=failed), *self.responses()[1:]]
+            replies = [dict(self.current, run_number=102), dict(total_count=101, workflow_runs=failed),
+                       dict(total_count=101, workflow_runs=[self.run]), self.responses()[-1]]
             with patch.object(scheduled, "api", side_effect=replies) as api:
                 self.assertEqual(scheduled.previous(300, 102, **mode), self.item)
                 self.assertIn("&page=2", api.call_args_list[2].args[0])
 
+    def test_same_second_reordered_across_pages_with_a_failed_rerun(self):
+        newer = dict(self.run, id=33, run_number=103, created_at="2026-12-17T01:23:45Z")
+        old = dict(self.run, run_number=101, created_at=newer["created_at"])
+        failed = [dict(self.run, id=i + 100, run_number=i, conclusion="failure") for i in range(1, 100)]
+        first = dict(total_count=101, workflow_runs=[old, *failed])
+        last = dict(total_count=101, workflow_runs=[dict(newer, run_attempt=2, conclusion="failure")])
+        current = dict(self.current, run_number=102)
+        for mode in ({}, dict(restart=True), dict(recover=11)):
+            replies = [current, first, last, newer, self.responses()[-1]]
+            with patch.object(scheduled, "api", side_effect=replies):
+                with self.assertRaisesRegex(ValueError, "newer"):
+                    scheduled.previous(22, 102, **mode)
+        # An overlapping insertion or deletion can repeat a page boundary.
+        last["workflow_runs"] = [old]
+        with patch.object(scheduled, "api", side_effect=[current, first, last]):
+            with self.assertRaisesRegex(ValueError, "incomplete discovery history"):
+                scheduled.previous(22, 102, restart=True)
+
     def test_reruns_cannot_hide_a_successful_restart_or_a_skipped_tick(self):
         current = dict(self.current, id=22, run_number=5)
         skipped = dict(self.run, id=12, run_number=2)
-        runs = dict(workflow_runs=[
+        runs = dict(total_count=5, workflow_runs=[
             current, dict(self.run, id=14, conclusion="failure"),
             dict(skipped, run_attempt=2), dict(self.run, run_attempt=2, conclusion="failure"),
             dict(self.run, id=10),
@@ -85,7 +104,7 @@ class Checkpoints(unittest.TestCase):
 
     def test_only_a_confirmed_skipped_scan_can_lack_an_artifact(self):
         current = dict(self.current, run_number=3)
-        runs = dict(workflow_runs=[dict(self.run, id=12, run_number=2), self.run])
+        runs = dict(total_count=2, workflow_runs=[dict(self.run, id=12, run_number=2), self.run])
         for conclusion in ("skipped", "success"):
             jobs = dict(total_count=1, jobs=[dict(name="scan", conclusion=conclusion)])
             replies = [current, runs, dict(total_count=0, artifacts=[]), jobs, self.responses()[-1]]
@@ -109,7 +128,7 @@ class Checkpoints(unittest.TestCase):
         with patch.object(scheduled, "api", side_effect=self.responses()):
             self.assertEqual(scheduled.previous(22, 2, recover=11), self.item)
         for overrides in [dict(head_branch="other"), dict(workflow_id=8), dict(conclusion="failure"), dict(id=9)]:
-            runs = dict(workflow_runs=[dict(self.run, **overrides)])
+            runs = dict(total_count=1, workflow_runs=[dict(self.run, **overrides)])
             with patch.object(scheduled, "api", side_effect=[self.current, runs]):
                 with self.assertRaises(ValueError):
                     scheduled.previous(22, 2, recover=11)
