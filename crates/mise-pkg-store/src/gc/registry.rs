@@ -452,7 +452,7 @@ fn encode(kind: RootKind, object: &Object) -> io::Result<(String, String)> {
     let hash = &object.nar_hash;
     let key = metadata::path_hash(path).ok_or_else(|| invalid("invalid root path"))?;
     if !hash.strip_prefix("sha256:").is_some_and(metadata::digest)
-        || !(1..=1 << 30).contains(&object.nar_size)
+        || !(1..=metadata::MAX_NAR_SIZE).contains(&object.nar_size)
         || object.references.windows(2).any(|pair| pair[0] >= pair[1])
     {
         return Err(invalid("invalid root metadata"));

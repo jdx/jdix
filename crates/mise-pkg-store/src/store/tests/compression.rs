@@ -104,3 +104,29 @@ fn xz_does_not_request_the_body_before_verifying_the_signature() {
     ));
     assert!(!store.exists());
 }
+
+#[test]
+fn truncated_large_nar_is_streamed_and_never_published() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("store");
+    let bytes = tree("bin", "bin");
+    let mut cache = Cache::new(&bytes, &bytes);
+    let hash = nix_hash(&Sha256::digest(&bytes).into());
+    let size = crate::metadata::MAX_NAR_SIZE;
+    let signature =
+        SigningKey::from_bytes(&[7; 32]).sign(format!("1;{ROOT};{hash};{size};").as_bytes());
+    let fields = cache.info.split_once("Sig:").unwrap().0.replace(
+        &format!("NarSize: {}", bytes.len()),
+        &format!("NarSize: {size}"),
+    );
+    cache.info = format!(
+        "{fields}Sig: test:{}\n",
+        BASE64_STANDARD.encode(signature.to_bytes())
+    );
+    // The tiny payload and both digests match. Only the signed length is wrong.
+    let Error::Store { source, .. } = cache.install(&store).unwrap_err() else {
+        panic!("expected a store error after verifying the metadata");
+    };
+    assert_eq!(source.to_string(), "size mismatch");
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+}

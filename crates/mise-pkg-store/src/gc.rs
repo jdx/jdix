@@ -129,7 +129,7 @@ fn validate<'a>(entries: &[Entry<'a>], now: u64) -> Result<Graph<'a>, Error> {
             .nar_hash
             .strip_prefix("sha256:")
             .is_some_and(metadata::digest)
-            || !(1..=1 << 30).contains(&object.nar_size)
+            || !(1..=metadata::MAX_NAR_SIZE).contains(&object.nar_size)
             || object.references.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(Error::Invalid(path.clone()));
