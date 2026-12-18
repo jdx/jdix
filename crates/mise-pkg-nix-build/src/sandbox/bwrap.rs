@@ -420,6 +420,7 @@ impl StorePlan {
         etc: &Path,
         checkout: Option<Workspace<'_>>,
         hook: Option<&str>,
+        libraries: Option<&crate::DevShellLibraries>,
     ) -> Result<(Command, Option<snapshot::Lower>), BuildError> {
         use command_fds::{CommandFdExt, FdMapping};
         let mut sandbox = sandbox_command();
@@ -427,7 +428,7 @@ impl StorePlan {
         self.mount_inputs(&mut sandbox);
         let mut mappings = Vec::new();
         if let Some(code) = hook {
-            // Descriptor 4 remains dedicated to the NUL-terminated hook.
+            // Hook and library mounts are mutually exclusive.
             mappings.push(dev_file(4, code.as_bytes(), true)?);
             sandbox.args(["--ro-bind-data", "4", "/mise-shell-hook"]);
         }
@@ -447,6 +448,13 @@ impl StorePlan {
                     child_fd: 3,
                 });
                 sandbox.args(["--ro-bind-fd", "3", "/workspace"]);
+                if let Some(group) = libraries {
+                    mappings.push(FdMapping {
+                        parent_fd: group.directory.try_clone()?.into(),
+                        child_fd: 4,
+                    });
+                    sandbox.args(["--ro-bind-fd", "4"]).arg(&group.prefix);
+                }
             }
             // Skip the root. Keep the descriptor path for small snapshots
             // even on systems without unprivileged OverlayFS.
@@ -585,7 +593,9 @@ mod tests {
     fn only_explicit_hook_calls_mount_code_and_keep_it_off_argv() {
         let plan = store_plan("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool");
         for hook in [None, Some("echo private-hook-marker")] {
-            let (command, _lower) = plan.dev_command(Path::new("/etc"), None, hook).unwrap();
+            let (command, _lower) = plan
+                .dev_command(Path::new("/etc"), None, hook, None)
+                .unwrap();
             assert_eq!(command.get_envs().count(), 0);
             assert!(
                 !command
