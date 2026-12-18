@@ -1,8 +1,12 @@
 use super::{Expr, Parser};
 use crate::{Error, Result};
+use std::rc::Rc;
 
-fn unescape(text: &str) -> Result<String> {
-    let mut result = String::new();
+fn unescape(text: &str) -> Result<Rc<str>> {
+    if !text.contains(['\\', '\r']) {
+        return Ok(text.into());
+    }
+    let mut result = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         result.push(if c == '\r' {
@@ -22,7 +26,7 @@ fn unescape(text: &str) -> Result<String> {
             c
         });
     }
-    Ok(result)
+    Ok(result.into())
 }
 
 // Measure indentation on source lines while decoding escapes. Each
@@ -189,18 +193,18 @@ impl Parser<'_> {
         let tail = indented_text(tail, pieces.is_empty(), true, &mut indent)?;
         let tail = dedent(tail, pieces.is_empty(), indent);
         if pieces.is_empty() {
-            return Ok(Expr::String(tail));
+            return Ok(Expr::String(tail.into()));
         }
         let mut parts = Vec::new();
         for (index, (text, value)) in pieces.into_iter().enumerate() {
             let literal = dedent(text, index == 0, indent);
             if !literal.is_empty() {
-                parts.push(Expr::String(literal));
+                parts.push(Expr::String(literal.into()));
             }
             parts.push(value);
         }
         if !tail.is_empty() {
-            parts.push(Expr::String(tail));
+            parts.push(Expr::String(tail.into()));
         }
         Ok(Expr::Interpolate(parts))
     }
