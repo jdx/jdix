@@ -1,0 +1,252 @@
+//! Native side of the real-flake comparison. See README.md.
+//!
+//! `fetch` is the only subcommand that uses the network. It downloads and
+//! verifies every locked input into a NAR cache. `eval` reads only that
+//! cache and fails closed on a miss. `realize` plans and realizes one
+//! package through `ClosurePlan` against a local binary cache mirror.
+use mise_pkg_nix_build::{
+    BuildError, ClosureProfile, Installable, LocalFlake, Request, SourceCache,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+mod realize;
+
+/// Verified input NARs, keyed by the SHA-256 of the SRI string.
+pub(crate) struct DirCache(PathBuf);
+
+impl DirCache {
+    fn path(&self, nar_hash: &str) -> PathBuf {
+        self.0
+            .join(format!("{}.nar", hex(&Sha256::digest(nar_hash.as_bytes()))))
+    }
+}
+
+impl SourceCache for DirCache {
+    fn open(&self, nar_hash: &str) -> io::Result<Option<Box<dyn Read + '_>>> {
+        match fs::File::open(self.path(nar_hash)) {
+            Ok(file) => Ok(Some(Box::new(io::BufReader::new(file)))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()> {
+        let path = self.path(nar_hash);
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&tmp, nar)?;
+        fs::rename(tmp, path)
+    }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// HTTPS only, no credentials, redirects only to HTTPS.
+fn curl(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "3",
+        "--max-time",
+        "600",
+        "--netrc-file",
+        "/dev/null",
+    ]);
+    for (name, value) in request.headers {
+        cmd.arg("-H").arg(format!("{name}: {value}"));
+    }
+    if request.body.is_some() {
+        cmd.args(["--data-binary", "@-"]);
+    }
+    cmd.arg("--").arg(request.url);
+    cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut stdin = child.stdin.take().expect("piped");
+    if let Some(body) = request.body {
+        stdin.write_all(body)?;
+    }
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "curl {} failed: {}",
+            request.url, out.status
+        )));
+    }
+    Ok(Cursor::new(out.stdout))
+}
+
+pub(crate) fn offline(request: &Request<'_>) -> io::Result<Cursor<Vec<u8>>> {
+    Err(io::Error::other(format!(
+        "offline: input missing from the cache: {}",
+        request.url
+    )))
+}
+
+/// Snapshot a clean shallow Git checkout as Nix's `git+file` fetcher sees it:
+/// tracked files only, gitlinks as empty directories, no `.git`. `tracked`
+/// is `git ls-files -s -z` output. A shallow clone has no `revCount`.
+fn snapshot(
+    project: &Path,
+    tracked: &Path,
+    rev: &str,
+    last_modified: &str,
+) -> Result<LocalFlake, BuildError> {
+    let listing = fs::read(tracked)?;
+    let mut include = BTreeSet::new();
+    let mut gitlinks = BTreeSet::new();
+    for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = std::str::from_utf8(entry).expect("UTF-8 path");
+        let (meta, path) = entry.split_once('\t').expect("ls-files -s");
+        let path = PathBuf::from(path);
+        if meta.starts_with("160000 ") {
+            gitlinks.insert(path.clone());
+        }
+        let mut parent = path.as_path();
+        while let Some(next) = parent.parent() {
+            if next.as_os_str().is_empty() {
+                break;
+            }
+            include.insert(next.to_path_buf());
+            parent = next;
+        }
+        include.insert(path);
+    }
+    let root =
+        LocalFlake::snapshot_at_with_gitlinks(project, "", |p| include.contains(p), &gitlinks)?;
+    let last_modified = last_modified.parse().expect("lastModified");
+    Ok(root
+        .with_git_revision(rev, last_modified, None)?
+        .with_closure_profile(ClosureProfile::Nixpkgs))
+}
+
+pub(crate) fn git_snapshot(args: &[String]) -> Result<LocalFlake, BuildError> {
+    let [project, tracked, rev, last_modified, ..] = args else {
+        panic!("expected <project> <tracked> <rev> <lastModified>")
+    };
+    snapshot(Path::new(project), Path::new(tracked), rev, last_modified)
+}
+
+pub(crate) fn installable<'a>(kind: &str, name: &'a str) -> Installable<'a> {
+    let name = (!name.is_empty()).then_some(name);
+    match kind {
+        "package" => Installable::Package(name.unwrap_or("")),
+        "app" => Installable::App(name),
+        "shell" => Installable::DevShell(name),
+        _ => panic!("unknown kind {kind}"),
+    }
+}
+
+pub(crate) fn error_json(stage: &str, err: &dyn std::fmt::Display) -> Value {
+    json!({"status": "error", "stage": stage, "error": err.to_string()})
+}
+
+fn eval(args: &[String]) -> Value {
+    let [cache, kind, name, out, git @ ..] = args else {
+        panic!(
+            "eval <cache> <package|app|shell> <name> <out.json> <project> <tracked> <rev> <lastModified>"
+        )
+    };
+    let cache = DirCache(cache.into());
+    let start = Instant::now();
+    let root = match git_snapshot(git) {
+        Ok(root) => root,
+        Err(err) => return error_json("snapshot", &err),
+    };
+    let snapshot_ms = start.elapsed().as_millis();
+    let inputs = match root.fetch_with(&cache, offline) {
+        Ok(inputs) => inputs,
+        Err(err) => return error_json("inputs", &err),
+    };
+    let inputs_ms = start.elapsed().as_millis() - snapshot_ms;
+    let eval_start = Instant::now();
+    let resolved = root.resolve_installable(&inputs, "x86_64-linux", installable(kind, name));
+    let eval_ms = eval_start.elapsed().as_millis();
+    let timing = json!({"snapshot_ms": snapshot_ms, "inputs_ms": inputs_ms, "eval_ms": eval_ms});
+    match resolved {
+        Ok(resolved) => {
+            let closure = &resolved.closure;
+            fs::write(out, serde_json::to_vec(&closure.to_json()).unwrap()).unwrap();
+            json!({
+                "status": "ok",
+                "root_nar_hash": root.nar_hash(),
+                "attribute": closure.attribute,
+                "drv_path": closure.drv_path,
+                "output_name": closure.output_name,
+                "outputs": closure.outputs(),
+                "derivations": closure.derivations.len(),
+                "sources": closure.sources.len(),
+                "program": resolved.program,
+                "ignored_nix_config": resolved.ignored_nix_config,
+                "timing": timing,
+            })
+        }
+        Err(err) => {
+            let mut value = error_json("eval", &err);
+            value["timing"] = timing;
+            value
+        }
+    }
+}
+
+fn fetch(args: &[String]) -> Value {
+    let [cache, git @ ..] = args else {
+        panic!("fetch <cache> <project> <tracked> <rev> <lastModified>")
+    };
+    let cache = DirCache(cache.into());
+    let root = match git_snapshot(git) {
+        Ok(root) => root,
+        Err(err) => return error_json("snapshot", &err),
+    };
+    match root.fetch_with(&cache, curl) {
+        Ok(inputs) => json!({
+            "status": "ok",
+            "root_nar_hash": root.nar_hash(),
+            "downloads": inputs.downloads(),
+            "inputs": inputs.archives().keys().collect::<Vec<_>>(),
+        }),
+        Err(err) => error_json("fetch", &err),
+    }
+}
+
+/// Write the root snapshot's NAR so official Nix can verify it sees the
+/// same bytes as the native side.
+fn root_nar(args: &[String]) -> Value {
+    let [out, git @ ..] = args else {
+        panic!("root-nar <out.nar> <project> <tracked> <rev> <lastModified>")
+    };
+    match git_snapshot(git) {
+        Ok(root) => {
+            fs::write(out, root.nar()).unwrap();
+            json!({"status": "ok", "root_nar_hash": root.nar_hash()})
+        }
+        Err(err) => error_json("snapshot", &err),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (command, rest) = args.split_first().expect("expected a subcommand");
+    let value = match command.as_str() {
+        "fetch" => fetch(rest),
+        "eval" => eval(rest),
+        "root-nar" => root_nar(rest),
+        "realize" => realize::realize(rest),
+        _ => panic!("unknown subcommand {command}"),
+    };
+    println!("{value}");
+}

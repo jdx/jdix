@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""Compare native evaluation of real locked flakes with official Nix 2.36.
+
+Local only. See README.md. Reads `cohort.tsv`, `projects/<id>/` and `nars/`
+from the data directory and writes `results/` there. Both evaluators run in
+Bubblewrap with no network, an empty home and no credentials. Nothing from
+a project is built or run here.
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SYSTEM = "x86_64-linux"
+NIX_ARCHIVE_SHA256 = "c4d1aed088f62aa729823cffa3269e880de6ce6102fecb8909f2821eedb2f2eb"
+NIX = "/nix/store/wmva6d5hsanyh2lbl08fcc5a3xhn1szq-nix-2.36.0/bin/nix"
+TIMEOUT = 900
+MEMORY = 24 << 30
+# The selection order of `nix build`, `nix develop` and `nix run`.
+CHAINS = {
+    "package": [("packages", "default"), ("defaultPackage", None)],
+    "shell": [
+        ("devShells", "default"),
+        ("devShell", None),
+        ("packages", "default"),
+        ("defaultPackage", None),
+    ],
+    "app": [
+        ("apps", "default"),
+        ("defaultApp", None),
+        ("packages", "default"),
+        ("defaultPackage", None),
+    ],
+}
+NIX_OPTIONS = [
+    "--extra-experimental-features", "nix-command flakes",
+    "--offline", "--no-accept-flake-config", "--no-eval-cache",
+    "--no-substitute", "--option", "substituters", "",
+    "--option", "builders", "", "--option", "max-jobs", "0",
+    "--option", "allow-import-from-derivation", "false",
+    "--option", "use-registries", "false",
+]
+CATEGORY = {"package": "packages", "shell": "devShells", "app": "apps"}
+FLAKE = "git+file:///project?shallow=1"
+# One evaluation per category, so a category that fails to evaluate (for
+# example a flake-parts partition that fetches a second lock) is unknown,
+# not absent, and does not hide the others.
+ENUMERATE = {
+    category: f"""
+let
+  o = (builtins.getFlake "{FLAKE}").outputs;
+  s = "{SYSTEM}";
+in
+  if o ? {category} && o.{category} ? ${{s}} then builtins.attrNames o.{category}.${{s}} else [ ]
+"""
+    for category in ("packages", "apps", "devShells")
+}
+ENUMERATE["legacy"] = f"""
+let
+  o = (builtins.getFlake "{FLAKE}").outputs;
+in
+  builtins.filter (a: o ? ${{a}} && o.${{a}} ? "{SYSTEM}") [ "defaultPackage" "defaultApp" "devShell" ]
+"""
+APP_PROGRAM = (
+    "a: { program = builtins.unsafeDiscardStringContext a.program; "
+    "drvs = builtins.attrNames (builtins.getContext a.program); }"
+)
+
+
+# GNU time runs inside each sandbox. Outside, Bubblewrap's PID namespace
+# hides the evaluator's resource usage, and a child forked directly from
+# Python would inherit this process's RSS high-water mark.
+TIME_MOUNTS = [
+    "--ro-bind", "/usr/bin/time", "/usr/bin/time",
+    "--ro-bind", "/usr/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "--ro-bind", "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2",
+]
+
+
+def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.DEVNULL, mounts=TIME_MOUNTS):
+    """Run inner inside sandbox and return (exit code, wall seconds, peak RSS in MiB).
+    `sandbox` is a Bubblewrap command line ending before `--`."""
+    with tempfile.TemporaryDirectory() as report:
+        cmd = ["timeout", "-k", "5", str(timeout), *prlimit(), *sandbox, *mounts,
+               "--bind", report, "/report", "--",
+               "/usr/bin/time", "-f", "%e %M", "-o", "/report/time", *inner]
+        rc = subprocess.run(cmd, stdout=stdout, stderr=stderr, stdin=stdin).returncode
+        try:
+            fields = Path(report, "time").read_text().split()
+            return rc, float(fields[-2]), round(int(fields[-1]) / 1024)
+        except (OSError, IndexError, ValueError):
+            return rc, None, None
+
+
+def prlimit():
+    return ["prlimit", f"--as={MEMORY}", "--core=0", "--"]
+
+
+class Nix:
+    """Official Nix in a network-less sandbox with a private chroot store."""
+
+    def __init__(self, data):
+        self.data = data
+        self.store = data / "nix" / "store"
+        if not (self.store / NIX[len("/nix/store/"):]).exists():
+            archive = data / "nix-2.36.0-x86_64-linux.tar.xz"
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            if digest != NIX_ARCHIVE_SHA256:
+                sys.exit(f"unexpected Nix archive digest {digest}")
+            (data / "nix").mkdir(exist_ok=True)
+            subprocess.run(
+                ["tar", "-xJf", archive, "-C", data / "nix", "--strip-components=1",
+                 "nix-2.36.0-x86_64-linux/store"],
+                check=True,
+            )
+
+    def command(self, work, project, args, extra_mounts=(), program=NIX):
+        mounts = []
+        for source, target in extra_mounts:
+            mounts += ["--ro-bind", str(source), target]
+        return [
+            "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+            "--clearenv", "--ro-bind", str(self.store), "/nix/store",
+            "--ro-bind", str(project), "/project", *mounts,
+            "--bind", str(work), "/work", "--chdir", "/work", "--proc", "/proc",
+            "--dev", "/dev", "--setenv", "HOME", "/work/home", "--setenv", "TMPDIR", "/work/tmp",
+            "--setenv", "NIX_REMOTE", "/work/root", "--setenv", "NIX_CONFIG", "",
+        ], [program, *(NIX_OPTIONS if program == NIX else []), *args]
+
+    def run(self, work, project, args, out, err, extra_mounts=(), program=NIX, stdin=None):
+        with open(out, "wb") as stdout, open(err, "wb") as stderr:
+            sandbox, inner = self.command(work, project, args, extra_mounts, program)
+            if stdin is None:
+                return measured(sandbox, inner, stdout, stderr)
+            with open(stdin, "rb") as source:
+                return measured(sandbox, inner, stdout, stderr, stdin=source)
+
+
+def lock_nar_hashes(project):
+    lock = json.loads((project / "flake.lock").read_text())
+    return sorted({
+        node["locked"]["narHash"]
+        for name, node in lock["nodes"].items()
+        if name != lock["root"] and "locked" in node and "narHash" in node["locked"]
+    })
+
+
+def seed(nix, data, pid, work):
+    """Restore each verified input NAR and add it to the private store under
+    the name every fetcher here uses, `source`."""
+    project = data / "git" / pid
+    log = work / "seed.log"
+    for sri in lock_nar_hashes(project):
+        key = hashlib.sha256(sri.encode()).hexdigest()
+        marker = work / "seeded" / key
+        if marker.exists():
+            continue
+        nar = data / "nars" / f"{key}.nar"
+        if not nar.exists():
+            return f"input {sri} is not in the verified cache"
+        dest = work / "tmp" / key
+        rc, *_ = nix.run(work, project, ["--restore", f"/work/tmp/{key}"], log, work / "seed.err",
+                         program=NIX.replace("/bin/nix", "/bin/nix-store"), stdin=nar)
+        if rc:
+            return f"unpacking {sri} failed: {(work / 'seed.err').read_text()[-500:]}"
+        rc, *_ = nix.run(work, project, ["store", "add", "--name", "source", "--hash-algo", "sha256",
+                                         f"/work/tmp/{key}"], work / "seed.out", work / "seed.err")
+        subprocess.run(["chmod", "-R", "u+w", dest], check=False)
+        shutil.rmtree(dest, ignore_errors=True)
+        if rc:
+            return f"adding {sri} failed: {(work / 'seed.err').read_text()[-500:]}"
+        marker.write_text(sri)
+    return None
+
+
+def nix_attribute(names, kind):
+    """The attribute the Nix CLI would select, or ("unknown", "") when a
+    category it would consult first could not be enumerated."""
+    for category, name in CHAINS[kind]:
+        legacy = category in ("defaultPackage", "defaultApp", "devShell")
+        known = names["legacy" if legacy else category]
+        if known is None:
+            return "unknown", ""
+        if legacy and category in known:
+            return f"{category}.{SYSTEM}", ""
+        if not legacy and name in known:
+            return f"{category}.{SYSTEM}.{name}", ""
+    explicit = names[CATEGORY[kind]]
+    if explicit:
+        return f"{CATEGORY[kind]}.{SYSTEM}.{explicit[0]}", explicit[0]
+    return None, ""
+
+
+def graph(document):
+    """Normalize a `nix derivation show --recursive` document and find its root."""
+    derivations = document.get("derivations", document)
+    referenced = set()
+    for drv in derivations.values():
+        inputs = drv.get("inputs", {}).get("drvs", drv.get("inputDrvs", {}))
+        referenced.update(inputs)
+    roots = sorted(set(derivations) - referenced)
+    return derivations, roots
+
+
+def strip(path):
+    return path.removeprefix("/nix/store/")
+
+
+def compare(native_doc, nix_doc, nix_root):
+    native, _ = graph(native_doc)
+    nix, _ = graph(nix_doc)
+    only_native = sorted(set(native) - set(nix))
+    only_nix = sorted(set(nix) - set(native))
+    differing = sorted(k for k in set(native) & set(nix) if native[k] != nix[k])
+    return {
+        "native_count": len(native),
+        "nix_count": len(nix),
+        "only_native": only_native[:20],
+        "only_nix": only_nix[:20],
+        "only_native_count": len(only_native),
+        "only_nix_count": len(only_nix),
+        "differing": differing[:20],
+        "differing_count": len(differing),
+        "root_in_native": nix_root in native,
+    }
+
+
+def native_command(data, binary, pid, kind, name, out):
+    project = data / "git" / pid
+    rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
+    return [
+        "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64",
+        "/lib64", "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev",
+        "--tmpfs", "/tmp", "--ro-bind", str(binary), "/real-flakes",
+        "--ro-bind", str(project), "/project", "--ro-bind", str(data / "nars"), "/nars",
+        "--ro-bind", str(data / "git" / f"{pid}.tracked"), "/tracked",
+        "--bind", str(out.parent), "/out", "--setenv", "HOME", "/tmp",
+    ], ["/real-flakes", "eval", "/nars", kind, name, f"/out/{out.name}",
+        "/project", "/tracked", rev, last_modified,
+    ]
+
+
+def run_project(data, binary, nix, pid, slug, kinds):
+    work = data / "work" / pid
+    out = data / "results" / pid
+    out.mkdir(parents=True, exist_ok=True)
+    for sub in ("home", "tmp", "seeded"):
+        (work / sub).mkdir(parents=True, exist_ok=True)
+    rows = []
+    error = seed(nix, data, pid, work)
+    if error:
+        return [{"project": slug, "id": pid, "kind": k, "error": f"setup: {error}"} for k in kinds]
+    project = data / "git" / pid
+    rc, *_ = nix.run(work, project, ["flake", "metadata", "--json", FLAKE], out / "metadata.json", out / "metadata.err")
+    try:
+        nix_root_hash = json.loads((out / "metadata.json").read_text())["locked"]["narHash"]
+    except (ValueError, KeyError):
+        nix_root_hash = None
+    names, enumerate_errors = {}, {}
+    for category, expr in ENUMERATE.items():
+        rc, *_ = nix.run(work, project, ["eval", "--impure", "--json", "--expr", expr],
+                         out / f"names.{category}.json", out / f"names.{category}.err")
+        if rc:
+            names[category] = None
+            enumerate_errors[category] = (out / f"names.{category}.err").read_text()[-2000:]
+        else:
+            names[category] = json.loads((out / f"names.{category}.json").read_text())
+    enumerate_error = enumerate_errors or None
+    for kind in kinds:
+        row = {"project": slug, "id": pid, "kind": kind, "names": names.get(CATEGORY[kind]),
+               "enumerate_error": enumerate_error}
+        attribute, name = nix_attribute(names, kind)
+        row["nix_attribute"] = attribute
+        row["name"] = name
+        # Native, with the same selection rule as the CLI.
+        native_out = out / f"{kind}.native.json"
+        with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
+            rc, secs, rss = measured(*native_command(data, binary, pid, kind, name, native_out), so, se, mounts=[])
+        try:
+            native = json.loads((out / f"{kind}.native.out").read_text().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            native = {"status": "error", "stage": "crash",
+                      "error": f"exit {rc}: {(out / f'{kind}.native.err').read_text()[-1500:]}"}
+        native.update({"exit": rc, "seconds": secs, "rss_mib": rss})
+        if nix_root_hash and native.get("root_nar_hash") and native["root_nar_hash"] != nix_root_hash:
+            native["root_hash_mismatch"] = nix_root_hash
+        row["native"] = native
+        # Official.
+        nix_row = {}
+        if attribute is None:
+            nix_row = {"status": "absent"}
+        elif attribute == "unknown":
+            nix_row = {"status": "error", "error": "enumerating outputs: " + " | ".join(
+                f"{k}: {v[-600:]}" for k, v in enumerate_errors.items())}
+        else:
+            target = attribute
+            seconds = 0.0
+            peak = 0
+            if attribute.startswith(("apps.", "defaultApp.")):
+                rc, secs, rss = nix.run(work, project, ["eval", "--json", f"{FLAKE}#{attribute}",
+                                                        "--apply", APP_PROGRAM],
+                                        out / f"{kind}.nix.app.json", out / f"{kind}.nix.err")
+                seconds += secs
+                peak = max(peak, rss)
+                if rc:
+                    nix_row = {"status": "error", "error": (out / f"{kind}.nix.err").read_text()[-3000:]}
+                else:
+                    app = json.loads((out / f"{kind}.nix.app.json").read_text())
+                    nix_row["program"] = app["program"]
+                    drvs = [d for d in app["drvs"] if d.endswith(".drv")]
+                    if len(drvs) != 1:
+                        nix_row = {"status": "error", "error": f"app context {app['drvs']}"}
+                    else:
+                        target = drvs[0] + "^*"
+            if not nix_row.get("status"):
+                installable = target if target.startswith("/nix/store/") else f"{FLAKE}#{target}"
+                rc, secs, rss = nix.run(work, project, ["derivation", "show", "--recursive", installable],
+                                        out / f"{kind}.nix.json", out / f"{kind}.nix.err")
+                seconds += secs
+                peak = max(peak, rss)
+                if rc:
+                    nix_row.update(status="error", error=(out / f"{kind}.nix.err").read_text()[-3000:])
+                else:
+                    document = json.loads((out / f"{kind}.nix.json").read_text())
+                    derivations, roots = graph(document)
+                    nix_row.update(status="ok", derivations=len(derivations), roots=roots)
+                    if len(roots) == 1:
+                        nix_row["drv_path"] = "/nix/store/" + roots[0]
+                        nix_row["outputs"] = {
+                            k: v.get("path") for k, v in derivations[roots[0]].get("outputs", {}).items()
+                        }
+            nix_row.update(seconds=round(seconds, 3), rss_mib=peak)
+        row["nix"] = nix_row
+        row["verdict"] = verdict(row, out, kind)
+        rows.append(row)
+    return rows
+
+
+def verdict(row, out, kind):
+    native, nix = row["native"], row["nix"]
+    if nix.get("status") == "absent":
+        return "both-absent" if native.get("status") != "ok" else "native-only"
+    if native.get("status") != "ok" and nix.get("status") != "ok":
+        return "both-error"
+    if native.get("status") != "ok":
+        return "native-error"
+    if nix.get("status") != "ok":
+        return "nix-error"
+    native_doc = json.loads((out / f"{kind}.native.json").read_text())
+    nix_doc = json.loads((out / f"{kind}.nix.json").read_text())
+    root = strip(nix.get("drv_path", ""))
+    diff = compare(native_doc, nix_doc, root)
+    row["diff"] = diff
+    same_root = strip(native["drv_path"]) == root
+    if nix.get("program") is not None and native.get("program") != nix["program"]:
+        row["program_mismatch"] = True
+        return "mismatch"
+    if same_root and not (diff["only_native_count"] or diff["only_nix_count"] or diff["differing_count"]):
+        return "match"
+    return "mismatch"
+
+
+REALIZE_TIMEOUT = 3600
+SHORT_ROOT = Path(os.environ.get("REAL_FLAKES_WORK", Path.home() / ".cache" / "rf"))
+
+
+def realize_project(data, binary, row):
+    """Realize the package selection through ClosurePlan. `online` fills the
+    mirror of cache.nixos.org and upstream fixed-output sources and may run
+    local builds. The cold and warm runs then use only the mirror: any key
+    it lacks fails closed without a network request."""
+    pid = row["id"]
+    project = data / "git" / pid
+    rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
+    out = data / "results" / pid
+    result = {"id": pid, "project": row["project"], "kind": row["kind"], "name": row["name"]}
+    for mode in ("online", "offline"):
+        # Relocation needs a private prefix shorter than every store path
+        # in the closure, so realize under a short root.
+        work = SHORT_ROOT / f"{pid}{mode[:2]}"
+        if work.exists():
+            subprocess.run(["chmod", "-R", "u+w", work], check=False)
+            shutil.rmtree(work)
+        SHORT_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(SHORT_ROOT, 0o700)
+        work.mkdir(mode=0o700)
+        cmd = [str(binary), "realize", str(data / "nars"), str(data / "mirror"), mode, str(work),
+               row["kind"], row["name"], str(project), str(data / "git" / f"{pid}.tracked"), rev,
+               last_modified]
+        start = time.monotonic()
+        with open(out / f"realize.{mode}.out", "wb") as so, open(out / f"realize.{mode}.err", "wb") as se:
+            try:
+                rc = subprocess.run(["timeout", "-k", "10", str(REALIZE_TIMEOUT), *cmd], stdout=so,
+                                    stderr=se, env={"PATH": "/usr/bin:/bin", "HOME": str(work)}).returncode
+            except OSError as error:
+                rc = str(error)
+        try:
+            value = json.loads((out / f"realize.{mode}.out").read_text().splitlines()[-1])
+        except (IndexError, ValueError):
+            value = {"status": "error", "error": f"exit {rc}: {(out / f'realize.{mode}.err').read_text()[-1500:]}"}
+        value["wall_seconds"] = round(time.monotonic() - start, 2)
+        result[mode] = value
+        if value.get("status") != "ok":
+            break
+    offline = result.get("offline", {})
+    if offline.get("status") == "ok":
+        result["smoke"] = smoke(offline, row)
+    return result
+
+
+def smoke(offline, row):
+    """Run the main program with --version: no network, empty home, read-only
+    prefix, no credentials, 30 seconds."""
+    runs = offline.get("runs", [])
+    package = Path(runs[-1]["package_path"]) if runs else None
+    program = offline.get("program") or row.get("program")
+    if program and package:
+        # The logical program path lives in the relocated package output.
+        store_path = runs[-1]["package_store_path"]
+        program = str(package) + program[len(store_path):] if program.startswith(store_path) else None
+    if not program and package and (package / "bin").is_dir():
+        programs = sorted(p for p in (package / "bin").iterdir() if os.access(p, os.X_OK))
+        name = row.get("mainProgram")
+        chosen = [p for p in programs if p.name == name] or (programs if len(programs) == 1 else [])
+        program = str(chosen[0]) if chosen else None
+    if not program:
+        return {"status": "no-program"}
+    prefix = package.parent
+    cmd = ["timeout", "-k", "5", "30", "/usr/bin/bwrap", "--unshare-all", "--die-with-parent",
+           "--new-session", "--clearenv", "--ro-bind", str(prefix), str(prefix), "--proc", "/proc",
+           "--dev", "/dev", "--tmpfs", "/tmp", "--setenv", "HOME", "/tmp", "--setenv", "PATH",
+           str(package / "bin"), "--", program, "--version"]
+    proc = subprocess.run(cmd, capture_output=True)
+    text = (proc.stdout + proc.stderr).decode(errors="replace").strip()
+    return {"status": "ok" if proc.returncode == 0 else "error", "exit": proc.returncode,
+            "program": program, "output": text[:300]}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("data", type=Path)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--only", nargs="*")
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--kinds", nargs="*", default=["package", "app", "shell"])
+    parser.add_argument("--realize", action="store_true",
+                        help="realize one matching package per project instead of comparing")
+    args = parser.parse_args()
+    data = args.data.resolve()
+    binary = data / "bin" / "real-flakes"
+    binary.parent.mkdir(exist_ok=True)
+    shutil.copy2(args.binary, binary)
+    nix = Nix(data)
+    cohort = [line.split("\t") for line in (data / "cohort.tsv").read_text().splitlines() if line]
+    if args.only:
+        cohort = [row for row in cohort if row[0] in args.only]
+    if args.realize:
+        compared = json.loads((data / "results" / "results.json").read_text())
+        chosen = {}
+        for row in compared:
+            if row["id"] in [c[0] for c in cohort] and row["verdict"] == "match" and row["id"] not in chosen:
+                if row["kind"] in ("package", "app"):
+                    chosen[row["id"]] = dict(row, kind="package") if row["kind"] == "app" else row
+                    if row["kind"] == "app":
+                        chosen[row["id"]]["program"] = row["nix"].get("program")
+        for row in compared:
+            if row["id"] in chosen and row["kind"] == "app" and row["verdict"] == "match":
+                chosen[row["id"]]["program"] = row["nix"].get("program")
+        realized_file = data / "results" / "realize.json"
+        realized = json.loads(realized_file.read_text()) if realized_file.exists() else {}
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+            for result in pool.map(lambda r: realize_project(data, binary, r), chosen.values()):
+                realized[result["id"]] = result
+                runs = result.get("offline", {}).get("runs", [])
+                print(result["id"], result["project"], result.get("online", {}).get("status"),
+                      result.get("offline", {}).get("status"), [r.get("seconds") for r in runs],
+                      result.get("smoke", {}).get("status"), file=sys.stderr, flush=True)
+                realized_file.write_text(json.dumps(realized, indent=1))
+        return
+    results_file = data / "results" / "results.json"
+    previous = {}
+    if results_file.exists():
+        for row in json.loads(results_file.read_text()):
+            previous[(row["id"], row["kind"])] = row
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        futures = {
+            pool.submit(run_project, data, binary, nix, row[0], row[1], args.kinds): row for row in cohort
+        }
+        for future in concurrent.futures.as_completed(futures):
+            for row in future.result():
+                previous[(row["id"], row["kind"])] = row
+                n, x = row.get("native", {}), row.get("nix", {})
+                print(f"{row['id']} {row['project']:36} {row['kind']:7} {row.get('verdict', 'setup')}"
+                      f" native={n.get('seconds')}s/{n.get('rss_mib')}MiB nix={x.get('seconds')}s/{x.get('rss_mib')}MiB",
+                      file=sys.stderr, flush=True)
+    rows = sorted(previous.values(), key=lambda r: (r["id"], ["package", "app", "shell"].index(r["kind"])))
+    results_file.parent.mkdir(exist_ok=True)
+    results_file.write_text(json.dumps(rows, indent=1))
+
+
+if __name__ == "__main__":
+    main()

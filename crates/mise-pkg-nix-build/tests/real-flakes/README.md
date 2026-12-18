@@ -1,0 +1,109 @@
+# Real flake comparison
+
+This local-only harness runs the native evaluator on 28 unchanged developer
+flakes and compares it with official Nix 2.36.0. Each flake uses the commit
+recorded in [cohort.tsv](cohort.tsv). The projects are the purposive sample
+frozen on 2026-12-17: libraries, language servers, editors and developer
+tools across Nix, Rust, Haskell, Go, Zig, C++ and Python. HEAD is never
+refreshed. The harness needs the network, official Nix and Bubblewrap, so
+CI never runs it. Like the parity probe in mise-pkg-nix-runtime, it builds as
+a scratch package and adds no edges to the workspace dependency graph. All
+bulk data lives in a data directory outside Git.
+
+## What it measures
+
+For each project and each of `nix build`, `nix run` and `nix develop` with no
+attribute, it compares the selection Nix 2.36 makes. That is the default
+package, app or dev shell, with the CLI's fallbacks. When a category has no
+default, it uses the category's first explicitly declared name.
+
+- **Native**: `LocalFlake::resolve_installable` on a snapshot of the tracked
+  files at that commit, with `with_git_revision` (a shallow clone has no
+  `revCount`) and `ClosureProfile::Nixpkgs`. Its inputs are
+  `FetchedSources` read from a verified NAR cache. A cache miss fails
+  instead of downloading.
+- **Official**: `nix derivation show --recursive` on
+  `git+file:///project?shallow=1#<attribute>`. Every locked input is first
+  unpacked from the same verified NARs and added to a private chroot store
+  as `source`, so Nix finds each one by its `narHash` without fetching.
+  Nix runs with `--offline`, no substituters, builders or registries, and
+  `allow-import-from-derivation = false`. For an app, `nix eval` reads
+  `program` and its context, and the derivation that context names is shown.
+
+Both run in Bubblewrap with every namespace unshared (no network), a cleared
+environment, an empty home on the work directory, and read-only project and
+input mounts. A selection **matches** when both pick the same root `.drv`,
+both closures have the same set of `.drv` paths, and every derivation's v4
+JSON is equal. For apps, the program strings must also be equal. Time and
+peak RSS come from GNU `time` inside each sandbox. Nix's figure is the sum
+over its calls. The native figure covers the snapshot, input verification and
+evaluation.
+
+`run.py --realize` then takes one matching package per project through
+`ClosurePlan`, using cache.nixos.org and local builds:
+
+1. **Prime (online)**: fills a local mirror of cache.nixos.org narinfos and
+   NARs, plus upstream fixed-output downloads, keyed by request. A 404 is
+   recorded as a definite miss. Local builds run in the library's
+   Bubblewrap sandbox.
+2. **Cold (offline)**: empty private store and build directories. Only the
+   mirror is consulted, and any key it lacks fails closed with no request.
+3. **Warm (offline)**: the same process, store, build directories and build
+   receipts, relocating into a second prefix.
+
+Relocation needs a private prefix shorter than every store path in the
+closure, so this step works under `~/.cache/rf` (override with
+`REAL_FLAKES_WORK`). Mirror downloads retry transport and server errors.
+A download counts only if curl exits successfully.
+
+If the package has a main program (the app's `program`, `meta.mainProgram`
+or a single executable in `bin`), the harness runs it once with `--version`.
+That run uses Bubblewrap with no network, an empty home, a read-only prefix
+and a 30-second limit.
+
+## Run it
+
+Use Linux x86-64 with working Bubblewrap user namespaces, Git, curl,
+Python 3, GNU time and `prlimit`. Get the official
+`nix-2.36.0-x86_64-linux.tar.xz`. Its digest is checked before anything runs.
+
+```sh
+data=~/.cache/mise-pkg-real-flakes
+tool=crates/mise-pkg-nix-build/tests/real-flakes
+export MISE_PKG_TEST_NIX_ARCHIVE=~/Downloads/nix-2.36.0-x86_64-linux.tar.xz
+bin=$(bash $tool/prepare.sh "$data")             # network: Git + locked inputs
+python3 -I $tool/run.py "$data" "$bin"           # compare, about 4 minutes
+python3 -I $tool/run.py "$data" "$bin" --realize # build and run packages
+python3 -I $tool/report.py "$data/results"       # Markdown tables
+```
+
+Files:
+
+- `tool.rs` and `realize.rs`: the native side, built by `build.sh` as the
+  `real-flakes` scratch binary. The entry point is not named `main.rs`, so
+  Cargo does not pick it up as an integration test of this crate.
+- `run.py`: the driver for both evaluators and for `--realize`.
+- `report.py`: renders the tables.
+- `prepare.sh`: fetches the projects and inputs.
+- `cohort.tsv`: the frozen project list and commits.
+
+`prepare.sh` writes `git/<id>` (a shallow clone of exactly the recorded
+commit, checked against it), `git/<id>.tracked` (`git ls-files -s -z`),
+`git/<id>.meta` (commit and committer time) and `nars/` (every locked
+input, verified against its `narHash`). It installs no Git hooks, sends no
+credentials and makes HTTPS requests only. `run.py --only 05 20` limits a run
+to some projects. `report.py RESULTS BASELINE` marks the rows whose verdict
+changed.
+
+## Interpreting results
+
+`absent` means Nix has no such output, so the native error is expected. `both
+fail` usually means the selection needs something neither side may do here:
+fetch a source outside the root lock during evaluation, import from a
+derivation, or read the working directory. The official side would fetch or
+build these with the network and its default settings. The native side
+offers explicit `FetchTree` grants, shallow Git demands and a trusted
+import-from-derivation callback for these cases. This harness does not
+enable them.
+
+The results from 2026-12-18 are in the pull request that added this harness.
