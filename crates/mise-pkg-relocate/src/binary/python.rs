@@ -36,6 +36,49 @@ pub(super) fn rewrite(
     Ok(walk.changed)
 }
 
+/// The source hash in a hash-based file: CPython's `_imp.source_hash`,
+/// SipHash-1-3 keyed with the header's first word and zero, in the byte
+/// order of a little-endian host.
+pub(crate) fn source_hash(magic: u32, source: &[u8]) -> [u8; 8] {
+    let (k0, k1) = (u64::from(magic), 0u64);
+    let mut v = [
+        k0 ^ 0x736f_6d65_7073_6575,
+        k1 ^ 0x646f_7261_6e64_6f6d,
+        k0 ^ 0x6c79_6765_6e65_7261,
+        k1 ^ 0x7465_6462_7974_6573,
+    ];
+    let round = |v: &mut [u64; 4]| {
+        v[0] = v[0].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(13) ^ v[0];
+        v[0] = v[0].rotate_left(32);
+        v[2] = v[2].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(16) ^ v[2];
+        v[0] = v[0].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(21) ^ v[0];
+        v[2] = v[2].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(17) ^ v[2];
+        v[2] = v[2].rotate_left(32);
+    };
+    let compress = |v: &mut [u64; 4], m: u64| {
+        v[3] ^= m;
+        round(v);
+        v[0] ^= m;
+    };
+    let (words, rest) = source.as_chunks::<8>();
+    for word in words {
+        compress(&mut v, u64::from_le_bytes(*word));
+    }
+    let mut last = [0; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    last[7] = source.len() as u8;
+    compress(&mut v, u64::from_le_bytes(last));
+    v[2] ^= 0xff;
+    for _ in 0..3 {
+        round(&mut v);
+    }
+    (v[0] ^ v[1] ^ v[2] ^ v[3]).to_le_bytes()
+}
+
 fn malformed() -> io::Error {
     unsupported("unsupported CPython bytecode")
 }
@@ -103,6 +146,8 @@ impl<F: FnMut(&mut [u8]) -> io::Result<bool>> Walk<'_, F> {
                     self.object(depth + 1, &mut pending)?;
                 }
                 Pending::Skip(len) => self.skip(len)?,
+                // CPython reads the NULL key as one more object.
+                Pending::Pairs(depth) if depth > MAX_DEPTH => return Err(malformed()),
                 Pending::Pairs(_) if self.bytes.get(self.at) == Some(&b'0') => self.at += 1,
                 Pending::Pairs(depth) => {
                     pending.extend([Pending::Pairs(depth), Pending::Objects(2, depth)]);
@@ -172,4 +217,31 @@ enum Pending {
     Objects(usize, usize),
     Skip(usize),
     Pairs(usize),
+}
+
+#[cfg(test)]
+mod tests {
+    // Values from CPython's `_imp.source_hash` with each header's magic word.
+    #[test]
+    fn source_hash_matches_cpython() {
+        let source = b"print(\"/nix/store/abc\")\n".as_slice();
+        for (magic, data, hash) in [
+            (3531, b"".as_slice(), "baf18eedc9387a25"),
+            (3531, b"x", "6aab892215f1cd94"),
+            (3531, b"1234567", "56964585ee43bbf1"),
+            (3531, b"12345678", "64efc1c8505ebb34"),
+            (3531, source, "9fac91a0afaf675f"),
+            (3627, source, "0fec80f4e1f14c97"),
+            (3666, b"", "4a3c34e72b7ffc07"),
+            (3666, b"12345678", "18e165041c1a67b0"),
+            (3666, source, "6b63bf4707732eff"),
+        ] {
+            let key = u32::from(magic as u16) | 0x0a0d << 16;
+            let hex: String = super::source_hash(key, data)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(hex, hash, "{magic} {data:?}");
+        }
+    }
 }

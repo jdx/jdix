@@ -1,5 +1,5 @@
 mod archive;
-mod python;
+pub(crate) mod python;
 
 use crate::{
     Report, invalid,
@@ -26,9 +26,8 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
         {
             return Ok(false);
         }
-        // The header keeps its flags. A checked file still matches a source
-        // without store paths, which keeps its hash, and CPython recompiles
-        // from any relocated or stale source rather than trusting the cache.
+        // The header keeps its flags. The tree records a relocated source's
+        // hash in checked files.
         report.python_bytecode_changed += 1;
         return Ok(false);
     }
@@ -54,20 +53,53 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
     Ok(false)
 }
 
-// CPython 3.11 to 3.15 bytecode (PEP 552; 3.16 starts at magic 3700): a 16-bit magic number and "\r\n", a
-// flags word using its two low bits, the source's mtime and size or its
-// hash, then a marshalled code object. Nothing covers the marshalled bytes,
-// and their strings carry their own lengths, so an equal-width rewrite of
-// complete strings keeps the file valid. nixpkgs installs checked
-// hash-based files.
+// CPython 3.11 to 3.15 bytecode (PEP 552): the 16-bit magic number of a
+// final release and "\r\n", a flags word using its two low bits, the
+// source's mtime and size or its hash, then a marshalled code object. Nothing
+// covers the marshalled bytes, and their strings carry their own lengths, so
+// an equal-width rewrite of complete strings keeps the file valid. nixpkgs
+// installs checked hash-based files.
 fn python_bytecode(bytes: &[u8]) -> bool {
-    let word =
-        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     bytes.len() > 16
-        && (3495..3700).contains(&u16::from_le_bytes([bytes[0], bytes[1]]))
+        && matches!(
+            u16::from_le_bytes([bytes[0], bytes[1]]),
+            3495 | 3531 | 3571 | 3627 | 3666
+        )
         && bytes[2..4] == *b"\r\n"
-        && word(4) <= 3
+        && word(bytes, 4) <= 3
         && bytes[16] & 0x7f == b'c'
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+/// Whether `bytes` is CPython bytecode that checks its source's hash.
+pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
+    python_bytecode(bytes) && word(bytes, 4) == 3
+}
+
+/// A checked hash-based file records its source's hash, and CPython
+/// recompiles and writes a new file into the tree when they differ. Refuse
+/// a cache that is already stale, and record the hash of the relocated
+/// `source`. Returns whether the hash changed.
+pub(crate) fn python_source_hash(
+    bytes: &mut [u8],
+    source: &[u8],
+    paths: &Paths,
+) -> io::Result<bool> {
+    let magic = word(bytes, 0);
+    if python::source_hash(magic, source) != bytes[8..16] {
+        return Err(unsupported(
+            "CPython bytecode does not match its source's hash",
+        ));
+    }
+    let mut relocated = source.to_vec();
+    if !paths.rewrite(&mut relocated)? {
+        return Ok(false);
+    }
+    bytes[8..16].copy_from_slice(&python::source_hash(magic, &relocated));
+    Ok(true)
 }
 
 // Validate the program headers used by the loader even in stripped ELFs

@@ -312,8 +312,9 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
         assert_eq!(report.python_bytecode_changed, 1);
         assert_eq!(data.len(), original.len());
-        let restored = String::from_utf8_lossy(&data).replace(&*local, path);
-        assert_eq!(restored, String::from_utf8_lossy(&original));
+        assert_eq!(data[..16], original[..16]);
+        let restored = String::from_utf8_lossy(&data[16..]).replace(&*local, path);
+        assert_eq!(restored, String::from_utf8_lossy(&original[16..]));
         let text = String::from_utf8_lossy(&data);
         assert_eq!(text.matches(&*local).count(), 4);
         assert!(!text.contains(path.as_str()));
@@ -327,6 +328,8 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     trailing.push(b'N');
     for mut data in [
         pyc(3439, 3, 0xe3),
+        pyc(3530, 3, 0xe3),
+        pyc(3532, 3, 0xe3),
         pyc(3700, 3, 0xe3),
         pyc(62211, 0, 0xe3),
         pyc(3627, 4, 0xe3),
@@ -397,6 +400,81 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     let mut data = nested(1997);
     let error = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
+    // CPython reads a dict's NULL key as one more object, so an empty dict
+    // fits at depth 1999 but not 2000, while an empty tuple fits at 2000.
+    // A sixth constant sits in the consts tuple at depth 3 and below.
+    let deep = |tuples: usize, object: &[u8]| {
+        let mut data = pyc(3531, 3, 0xe3);
+        data[43] = 6;
+        data.splice(44..44, [b")\x01".repeat(tuples), object.to_vec()].concat());
+        binary::rewrite(&mut data, &paths, &mut Report::default())
+    };
+    deep(1996, b"{0").unwrap();
+    assert_eq!(
+        deep(1997, b"{0").unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    deep(1997, b")\0").unwrap();
+}
+
+#[test]
+fn checked_cpython_bytecode_records_the_relocated_source_hash() {
+    let objects = jq();
+    let jq = &objects[5];
+    let libjq = &objects[0];
+    // A minimal 3.12 checked hash-based file with no store references.
+    let pyc = |source: &[u8]| {
+        let magic = 3531 | 0x0a0d << 16;
+        let mut data = u32::to_le_bytes(magic).to_vec();
+        data.extend([3, 0, 0, 0]);
+        data.extend(binary::python::source_hash(magic, source));
+        data.extend(b"\xe3");
+        data.extend([0; 20]);
+        data.extend(b"s\0\0\0\0)\0)\0)\0s\0\0\0\0z\x04x.pyz\x01xz\x01x");
+        data.extend([1, 0, 0, 0]);
+        data.extend(b"s\0\0\0\0s\0\0\0\0");
+        data
+    };
+    let text = format!("PATH = \"{}/lib\"\n", libjq.store_path);
+    let tree = |cache: &[u8], linked: &str| {
+        let source = private();
+        for object in &objects {
+            fs::create_dir(input(source.path(), object)).unwrap();
+        }
+        let lib = input(source.path(), jq).join("lib");
+        fs::create_dir_all(lib.join("__pycache__")).unwrap();
+        fs::write(lib.join("x.py"), &text).unwrap();
+        symlink(linked, lib.join("y.py")).unwrap();
+        for name in ["x.cpython-312.pyc", "y.cpython-312.opt-1.pyc"] {
+            fs::write(lib.join("__pycache__").join(name), pyc(cache)).unwrap();
+        }
+        source
+    };
+    // A direct and a linked source: both caches record the relocated hash,
+    // so CPython neither recompiles nor writes into the tree.
+    let source = tree(text.as_bytes(), "x.py");
+    let output = private();
+    let report = relocate(source.path(), output.path(), private().path(), &objects).unwrap();
+    assert_eq!(report.python_source_hashes_changed, 2);
+    assert_eq!(report.python_bytecode_changed, 0);
+    let alias = report.objects[5].path.file_name().unwrap();
+    let lib = output.path().join(alias).join("lib");
+    let relocated = fs::read(lib.join("x.py")).unwrap();
+    assert_ne!(relocated, text.as_bytes());
+    for name in ["x.cpython-312.pyc", "y.cpython-312.opt-1.pyc"] {
+        let cache = fs::read(lib.join("__pycache__").join(name)).unwrap();
+        assert_eq!(cache, pyc(&relocated));
+    }
+    // A stale cache, or a source linked outside its store object, is refused.
+    for (cache, linked) in [
+        (b"PATH = None\n".as_slice(), "x.py".to_owned()),
+        (text.as_bytes(), format!("{}/lib/x.py", jq.store_path)),
+    ] {
+        let source = tree(cache, &linked);
+        let error =
+            relocate(source.path(), private().path(), private().path(), &objects).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    }
 }
 
 #[test]

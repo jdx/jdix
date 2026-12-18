@@ -4,7 +4,7 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod existing;
 pub(crate) use existing::Existing;
@@ -259,12 +259,57 @@ fn copy_node(
                 false
             })
         } else {
-            binary::rewrite(&mut data, paths, &mut state.report)
+            binary::rewrite(&mut data, paths, &mut state.report).and_then(|sign| {
+                if binary::checked_python_bytecode(&data)
+                    && let Some(source) = python_source(input, depth)?
+                    && binary::python_source_hash(
+                        &mut data,
+                        &read_file(&source, INPUT_LIMIT)?,
+                        paths,
+                    )?
+                {
+                    state.report.python_source_hashes_changed += 1;
+                }
+                Ok(sign)
+            })
         }
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.finish_file(input, output, data, executable, sign)
     } else {
         Err(invalid("unexpected special file in extracted tree"))
+    }
+}
+
+// PEP 3147: `dir/__pycache__/name.tag[.opt-N].pyc` caches `dir/name.py`
+// when that is a file. CPython reads a linked source through its links, so
+// it must resolve inside this store object rather than to a host path.
+fn python_source(pyc: &Path, depth: usize) -> io::Result<Option<PathBuf>> {
+    let cache = pyc.parent().unwrap();
+    let name = pyc.file_name().and_then(|name| name.to_str());
+    let Some(parts) = name.and_then(|name| name.strip_suffix(".pyc")) else {
+        return Ok(None);
+    };
+    let parts: Vec<_> = parts.split('.').collect();
+    if depth < 2
+        || cache.file_name() != Some("__pycache__".as_ref())
+        || !(parts.len() == 2 || parts.len() == 3 && parts[2].starts_with("opt-"))
+    {
+        return Ok(None);
+    }
+    let source = cache.parent().unwrap().join(format!("{}.py", parts[0]));
+    let meta = match source.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        meta => meta?,
+    };
+    if !meta.is_symlink() {
+        return Ok(meta.is_file().then_some(source));
+    }
+    let root = pyc.ancestors().nth(depth).unwrap().canonicalize()?;
+    match source.canonicalize() {
+        Ok(target) if target.starts_with(&root) && target.is_file() => Ok(Some(target)),
+        _ => Err(unsupported(
+            "the source of checked CPython bytecode links outside its store object",
+        )),
     }
 }
 
