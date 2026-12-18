@@ -1,7 +1,10 @@
 use crate::{
     CacheSource, CachedObject, Client, Compression, Error, Object, require_root, resolve_caches,
 };
-use crate::{derivation::FixedHash, metadata::PREFIX};
+use crate::{
+    derivation::FixedHash,
+    metadata::{MAX_FILE_SIZE, PREFIX},
+};
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{HashMap, HashSet};
@@ -510,31 +513,29 @@ fn install_one<R: Read>(
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
     admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Publication> {
+    // FileHash and FileSize are outside the signature, and a cache may
+    // recompress an archive without updating them: cache.nixos.org serves
+    // glibc-2.42-67's .nar.zst with a different size and hash than its
+    // narinfo states. As in Nix, only the signed NarHash and NarSize
+    // authenticate the decoded archive. The transfer is still spooled,
+    // within the metadata bound, before anything decodes it.
     let open = || {
         let store = links.store;
-        let transfer = verified_file(
-            store,
-            fetch(&object.url)?,
-            object.file_size,
-            &object.file_hash,
-        )?;
+        let (size, hash) = (object.nar_size, &object.nar_hash);
         let archive = match object.compression {
             Compression::Zstd => {
+                let transfer = spooled_file(store, fetch(&object.url)?, MAX_FILE_SIZE)?;
                 let mut decoder = zstd::Decoder::new(transfer)?;
                 decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
-                verified_file(store, decoder, object.nar_size, &object.nar_hash)?
+                verified_file(store, decoder, size, hash)?
             }
             Compression::Xz => {
+                let transfer = spooled_file(store, fetch(&object.url)?, MAX_FILE_SIZE)?;
                 let decoder =
                     lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
-                verified_file(store, decoder, object.nar_size, &object.nar_hash)?
+                verified_file(store, decoder, size, hash)?
             }
-            Compression::None => {
-                if object.file_hash != object.nar_hash || object.file_size != object.nar_size {
-                    return Err(invalid("uncompressed NAR mismatch"));
-                }
-                transfer
-            }
+            Compression::None => verified_file(store, fetch(&object.url)?, size, hash)?,
         };
         Ok(BufReader::new(archive))
     };
@@ -633,8 +634,18 @@ fn verify_existing(
     hash.finish(nar_hash)
 }
 
-// Spool bounded inputs to anonymous files so neither compressed bytes nor a
-// partially authenticated NAR are interpreted as filesystem operations.
+// Spool a compressed transfer of at most `limit` bytes to an anonymous file.
+fn spooled_file(store: &Path, reader: impl Read, limit: u64) -> io::Result<File> {
+    let mut file = tempfile::tempfile_in(store)?;
+    if io::copy(&mut reader.take(limit + 1), &mut file)? > limit {
+        return Err(invalid("size exceeded"));
+    }
+    file.rewind()?;
+    Ok(file)
+}
+
+// Spool bounded inputs to anonymous files so a partially authenticated NAR
+// is never interpreted as filesystem operations.
 fn verified_file(store: &Path, reader: impl Read, size: u64, expected: &str) -> io::Result<File> {
     let mut file = tempfile::tempfile_in(store)?;
     let mut writer = CheckedWriter::new(&mut file, size);

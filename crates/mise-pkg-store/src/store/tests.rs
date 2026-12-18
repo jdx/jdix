@@ -380,26 +380,48 @@ fn transport_and_signed_bytes_are_both_checked_before_publication() {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("bin", "bin");
+    // A damaged transfer fails to decode, or decodes to unsigned bytes.
     let mut corrupt = Cache::new(&bytes, &bytes);
     corrupt.file[0] ^= 1;
-    let mut extra = Cache::new(&bytes, &bytes);
-    extra.file.push(0);
+    let mut damaged = Cache::new(&bytes, &bytes);
+    let middle = damaged.file.len() / 2;
+    damaged.file[middle] ^= 1;
     for (cache, reason) in [
-        (corrupt, "SHA-256 mismatch"),
-        (extra, "size exceeded"),
+        (corrupt, "private store"),
+        (damaged, "private store"),
         (Cache::new(&bytes, &tree("bad", "bad")), "SHA-256 mismatch"),
         (Cache::new(&bytes, &[0; 65536]), "size exceeded"),
         (Cache::new(&bytes, b"short"), "size mismatch"),
     ] {
-        assert!(
-            cache
-                .install(&store)
-                .unwrap_err()
-                .to_string()
-                .contains(reason)
-        );
+        let error = cache.install(&store).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
         assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn unsigned_transfer_fields_may_be_stale() {
+    // A cache recompressed the archive without updating FileHash and
+    // FileSize, which the signature does not cover.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let bytes = tree("bin", "bin");
+    let mut cache = Cache::new(&bytes, &bytes);
+    let recompressed = zstd::encode_all(&bytes[..], 19).unwrap();
+    cache.file = recompressed.clone();
+    cache.file.extend(zstd::encode_all(&[][..], 1).unwrap());
+    assert_ne!(cache.file.len(), recompressed.len());
+    let installed = cache.install(&store).unwrap();
+    assert_eq!(fs::read(installed[0].path.join("bin")).unwrap(), b"data");
+
+    // The signed NAR still decides: the same stale fields with other
+    // contents never publish.
+    let mut other = Cache::new(&bytes, &bytes);
+    other.file = zstd::encode_all(&tree("bad", "bad")[..], 19).unwrap();
+    let other_store = temp.path().join("other");
+    let error = other.install(&other_store).unwrap_err().to_string();
+    assert!(error.contains("SHA-256 mismatch"), "{error}");
+    assert_eq!(fs::read_dir(&other_store).unwrap().count(), 0);
 }
 
 #[test]

@@ -48,7 +48,7 @@ fn transfer_hash(value: &str) -> Result<String, &'static str> {
 
 // Transfers and decoded NARs are hashed into separate temporary files.
 // The larger bound applies only to the signed, uncompressed size.
-const MAX_FILE_SIZE: u64 = 1 << 30;
+pub(crate) const MAX_FILE_SIZE: u64 = 1 << 30;
 pub(crate) const MAX_NAR_SIZE: u64 = 4 << 30;
 
 impl Client {

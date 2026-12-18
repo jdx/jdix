@@ -65,6 +65,8 @@ pub enum Error {
 
 /// Upstream identity and transfer information. Only the path, NAR hash, NAR
 /// size and references are signed. Hashes use Nix base32 with a sha256: prefix.
+/// Installation authenticates the decoded NAR and, as Nix does, accepts a
+/// transfer that no longer matches the unsigned file hash and size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object {
     pub store_path: String,
