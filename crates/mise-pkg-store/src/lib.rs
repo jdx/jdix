@@ -121,8 +121,10 @@ impl Default for Client {
 impl Client {
     /// Verify every reachable narinfo once, returning the root first in breadth-first
     /// order. The graph may contain cycles. Limits are 4096 paths, 64 KiB per
-    /// narinfo and 16 MiB of metadata. Transfer and NAR sizes each have a
-    /// 1 GiB limit per object and a 16 GiB limit per closure.
+    /// narinfo and 16 MiB of metadata. Each object may transfer up to 1 GiB
+    /// and decode to a signed NAR of up to 4 GiB. Each total is limited
+    /// to 16 GiB per closure. Installation streams to temporary files in
+    /// the store. Allow space for both the NAR and its extracted tree.
     pub fn resolve<R: Read>(
         &self,
         root: &str,
