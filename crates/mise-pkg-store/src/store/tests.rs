@@ -425,6 +425,58 @@ fn unsigned_transfer_fields_may_be_stale() {
 }
 
 #[test]
+fn transferred_bytes_count_against_the_closure_budget() {
+    // FileSize no longer bounds a transfer, so the closure limit counts
+    // the bytes actually read, and an uncompressed NAR keeps the 1 GiB
+    // per-object transfer cap.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path();
+    let cache = Cache::new(&tree("bin", "bin"), &tree("bin", "bin"));
+    let object = cache
+        .client
+        .resolve(ROOT, |key| Ok(cache.fetch(key)))
+        .unwrap()[0]
+        .clone();
+    let path = store.join(&object.store_path[PREFIX.len()..]);
+    let links = nar::Links {
+        store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+    };
+    let size = cache.file.len() as u64;
+    let mut fetch = |key: &str| Ok(cache.fetch(key));
+    let mut budget = size - 1;
+    let error = install_one(&object, &path, &links, &mut fetch, &mut budget, || Ok(()))
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "closure transfer limit exceeded");
+    assert!(!path.exists());
+    let mut budget = size + 7;
+    install_one(&object, &path, &links, &mut fetch, &mut budget, || Ok(())).unwrap();
+    assert_eq!(budget, 7);
+
+    let uncompressed = Object {
+        compression: Compression::None,
+        nar_size: MAX_FILE_SIZE + 1,
+        ..object.clone()
+    };
+    let mut never = |_: &str| -> io::Result<&[u8]> { unreachable!("no transfer") };
+    let path = store.join("11111111111111111111111111111111-large");
+    let error = install_one(
+        &uncompressed,
+        &path,
+        &links,
+        &mut never,
+        &mut budget,
+        || Ok(()),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "size exceeded");
+    assert_eq!(budget, 7);
+}
+
+#[test]
 fn even_signed_malformed_archives_never_escape_or_publish() {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");

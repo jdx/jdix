@@ -3,7 +3,7 @@ use crate::{
 };
 use crate::{
     derivation::FixedHash,
-    metadata::{MAX_FILE_SIZE, PREFIX},
+    metadata::{MAX_CLOSURE_SIZE, MAX_FILE_SIZE, PREFIX},
 };
 use rustix::fs::{CWD, RenameFlags, fsync, renameat_with};
 use sha2::{Digest, Sha256, Sha512};
@@ -293,6 +293,7 @@ impl Client {
             .collect();
         let mut seen = HashSet::new();
         let mut verified = HashSet::new();
+        let mut transfer_budget = MAX_CLOSURE_SIZE;
         let mut pending: Vec<_> = objects.iter().rev().map(|record| (record, false)).collect();
         while let Some((record, expanded)) = pending.pop() {
             let object = &record.object;
@@ -326,6 +327,7 @@ impl Client {
                 &path,
                 &links,
                 &mut caches[record.cache_index].fetch,
+                &mut transfer_budget,
                 || check(InstallEvent::Publishing(object)),
             )
             .map_err(local)?;
@@ -511,6 +513,7 @@ fn install_one<R: Read>(
     path: &Path,
     links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
+    budget: &mut u64,
     admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Publication> {
     // FileHash and FileSize are outside the signature, and a cache may
@@ -518,24 +521,32 @@ fn install_one<R: Read>(
     // glibc-2.42-67's .nar.zst with a different size and hash than its
     // narinfo states. As in Nix, only the signed NarHash and NarSize
     // authenticate the decoded archive. The transfer is still spooled,
-    // within the metadata bound, before anything decodes it.
+    // within the per-object bound, before anything decodes it, and its
+    // actual bytes count against the closure's transfer budget.
     let open = || {
         let store = links.store;
         let (size, hash) = (object.nar_size, &object.nar_hash);
+        if object.compression == Compression::None && size > MAX_FILE_SIZE {
+            return Err(invalid("size exceeded"));
+        }
+        let transfer = Metered {
+            inner: fetch(&object.url)?,
+            budget,
+        };
         let archive = match object.compression {
             Compression::Zstd => {
-                let transfer = spooled_file(store, fetch(&object.url)?, MAX_FILE_SIZE)?;
+                let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
                 let mut decoder = zstd::Decoder::new(transfer)?;
                 decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
                 verified_file(store, decoder, size, hash)?
             }
             Compression::Xz => {
-                let transfer = spooled_file(store, fetch(&object.url)?, MAX_FILE_SIZE)?;
+                let transfer = spooled_file(store, transfer, MAX_FILE_SIZE)?;
                 let decoder =
                     lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
                 verified_file(store, decoder, size, hash)?
             }
-            Compression::None => verified_file(store, fetch(&object.url)?, size, hash)?,
+            Compression::None => verified_file(store, transfer, size, hash)?,
         };
         Ok(BufReader::new(archive))
     };
@@ -632,6 +643,23 @@ fn verify_existing(
     let mut hash = CheckedWriter::new(io::sink(), nar_size);
     nar::encode(path, &mut hash, links)?;
     hash.finish(nar_hash)
+}
+
+// Counts the bytes actually read from one closure's archive transfers.
+struct Metered<'a, R> {
+    inner: R,
+    budget: &'a mut u64,
+}
+
+impl<R: Read> Read for Metered<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        *self.budget = self
+            .budget
+            .checked_sub(read as u64)
+            .ok_or_else(|| invalid("closure transfer limit exceeded"))?;
+        Ok(read)
+    }
 }
 
 // Spool a compressed transfer of at most `limit` bytes to an anonymous file.
