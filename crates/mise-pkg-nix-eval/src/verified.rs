@@ -180,7 +180,7 @@ impl FlakeClosure {
     /// closure, including fixed-output and structured-attribute
     /// derivations that a local build graph may not accept.
     pub fn to_json(&self) -> serde_json::Value {
-        let derivations: serde_json::Map<String, serde_json::Value> = self
+        let derivations = self
             .derivations
             .iter()
             .map(|(path, drv)| {
@@ -188,7 +188,10 @@ impl FlakeClosure {
                 (name.to_owned(), drv.json.clone())
             })
             .collect();
-        serde_json::json!({ "version": 4, "derivations": derivations })
+        // Passing the map to json! would serialize every cloned derivation again.
+        let mut graph = serde_json::json!({ "version": 4 });
+        graph["derivations"] = serde_json::Value::Object(derivations);
+        graph
     }
 }
 
