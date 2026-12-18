@@ -421,7 +421,7 @@ REALIZE_TIMEOUT = 3600
 SHORT_ROOT = Path(os.environ.get("REAL_FLAKES_WORK", Path.home() / ".cache" / "rf"))
 
 
-def realize_project(data, binary, row):
+def realize_project(data, binary, row, command="realize"):
     """Realize the package selection through ClosurePlan. `online` fills the
     mirror of cache.nixos.org and upstream fixed-output sources and may run
     local builds. The cold and warm runs then use only the mirror: any key
@@ -440,33 +440,33 @@ def realize_project(data, binary, row):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return dict(result, online={"status": "error", "error": "another invocation is realizing it"})
-        return realize_locked(data, binary, row, project, rev, last_modified, out, result)
+        return realize_locked(data, binary, row, project, rev, last_modified, out, result, command)
 
 
-def realize_locked(data, binary, row, project, rev, last_modified, out, result):
+def realize_locked(data, binary, row, project, rev, last_modified, out, result, command):
     pid = row["id"]
     for mode in ("online", "offline"):
         # Relocation needs a private prefix shorter than every store path
         # in the closure, so realize under a short root.
-        work = SHORT_ROOT / f"{pid}{mode[:2]}"
+        work = SHORT_ROOT / (f"{pid}{mode[:2]}" if command == "realize" else f"{pid}d{mode[0]}")
         if work.exists():
             subprocess.run(["chmod", "-R", "u+w", work], check=False)
             shutil.rmtree(work)
         work.mkdir(mode=0o700)
-        cmd = [str(binary), "realize", str(data / "nars"), str(data / "mirror"), mode, str(work),
+        cmd = [str(binary), command, str(data / "nars"), str(data / "mirror"), mode, str(work),
                row["kind"], row["name"], str(project), str(data / "git" / f"{pid}.tracked"), rev,
                last_modified]
         start = time.monotonic()
-        with open(out / f"realize.{mode}.out", "wb") as so, open(out / f"realize.{mode}.err", "wb") as se:
+        with open(out / f"{command}.{mode}.out", "wb") as so, open(out / f"{command}.{mode}.err", "wb") as se:
             try:
                 rc = subprocess.run(["timeout", "-k", "10", str(REALIZE_TIMEOUT), *cmd], stdout=so,
                                     stderr=se, env={"PATH": "/usr/bin:/bin", "HOME": str(work)}).returncode
             except OSError as error:
                 rc = str(error)
         try:
-            value = json.loads((out / f"realize.{mode}.out").read_text().splitlines()[-1])
+            value = json.loads((out / f"{command}.{mode}.out").read_text().splitlines()[-1])
         except (IndexError, ValueError):
-            value = {"status": "error", "error": f"exit {rc}: {(out / f'realize.{mode}.err').read_text()[-1500:]}"}
+            value = {"status": "error", "error": f"exit {rc}: {(out / f'{command}.{mode}.err').read_text()[-1500:]}"}
         value["wall_seconds"] = round(time.monotonic() - start, 2)
         # Build only what the comparison qualified.
         matched = row["native"].get("drv_path")
@@ -476,7 +476,7 @@ def realize_locked(data, binary, row, project, rev, last_modified, out, result):
         if value.get("status") != "ok":
             break
     offline = result.get("offline", {})
-    if offline.get("status") == "ok":
+    if command == "realize" and offline.get("status") == "ok":
         result["smoke"] = smoke(offline, row)
     return result
 
@@ -518,6 +518,9 @@ def main():
     parser.add_argument("--kinds", nargs="*", default=["package", "app", "shell"])
     parser.add_argument("--realize", action="store_true",
                         help="realize one matching package per project instead of comparing")
+    parser.add_argument("--develop", action="store_true",
+                        help="realize the inputs of each matching dev shell, with local builds, "
+                             "and run a command in it")
     parser.add_argument("--fetch", action="store_true",
                         help="compare with the network, so both sides can fetch and cache "
                              "sources that evaluation locks itself")
@@ -530,6 +533,24 @@ def main():
     cohort = [line.split("\t") for line in (data / "cohort.tsv").read_text().splitlines() if line]
     if args.only:
         cohort = [row for row in cohort if row[0] in args.only]
+    if args.develop:
+        compared = json.loads((data / "results" / "results.json").read_text())
+        ids = {c[0] for c in cohort}
+        chosen = [row for row in compared if row["id"] in ids and row["kind"] == "shell"
+                  and row.get("verdict") == "match"]
+        developed_file = data / "results" / "develop.json"
+        developed = json.loads(developed_file.read_text()) if developed_file.exists() else {}
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+            for result in pool.map(lambda r: realize_project(data, binary, r, "develop"), chosen):
+                developed[result["id"]] = result
+                last = result.get("offline") or result.get("online", {})
+                print(result["id"], result["project"], result.get("online", {}).get("status"),
+                      result.get("offline", {}).get("status"), last.get("before", {}).get("status"),
+                      last.get("plan", {}).get("builds"), last.get("seconds"),
+                      last.get("warm", {}).get("seconds"), last.get("error", "")[:200],
+                      file=sys.stderr, flush=True)
+                developed_file.write_text(json.dumps(developed, indent=1))
+        return
     if args.realize:
         compared = json.loads((data / "results" / "results.json").read_text())
         # A matching package, else a matching app, realized as compared:

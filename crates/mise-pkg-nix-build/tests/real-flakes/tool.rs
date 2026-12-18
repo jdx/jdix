@@ -365,6 +365,7 @@ fn main() {
         "eval" => eval(rest),
         "root-nar" => root_nar(rest),
         "realize" => realize::realize(rest),
+        "develop" => realize::develop(rest),
         _ => panic!("unknown subcommand {command}"),
     };
     println!("{value}");

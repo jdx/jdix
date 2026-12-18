@@ -61,6 +61,16 @@ or a single executable in `bin`), the harness runs it once with `--version`.
 That run uses Bubblewrap with no network, an empty home, a read-only prefix
 and a 30-second limit.
 
+`run.py --develop` takes each matching dev shell through the same online
+and offline mirror runs. `before` stages its inputs from the cache alone with
+`LocalFlake::dev_shell_recorded`, as `mise flake develop` did. `cold` plans
+them with `LocalFlake::plan_dev_shell_recorded`, which builds what the cache
+lacks in the sandbox, into empty directories. It then runs
+`bash -c 'echo dev-shell-ok'` in the shell (stdenv setup, no hook or
+project files). `warm` restores the inputs offline from the receipt with
+`LocalBuildReceipt::restore_dev_shell` and runs the command again. Results go
+to `results/develop.json`.
+
 ## Run it
 
 Use Linux x86-64 with working Bubblewrap user namespaces, Rust and Cargo,
@@ -76,6 +86,7 @@ bin=$(bash $tool/prepare.sh "$data")             # network: Git + locked inputs
 python3 -I $tool/run.py "$data" "$bin"           # compare, about 4 minutes
 python3 -I $tool/run.py "$data" "$bin" --fetch   # compare, fetching during evaluation
 python3 -I $tool/run.py "$data" "$bin" --realize # build and run packages
+python3 -I $tool/run.py "$data" "$bin" --develop # realize dev shells, run a command
 python3 -I $tool/report.py "$data/results"       # Markdown tables
 ```
 
