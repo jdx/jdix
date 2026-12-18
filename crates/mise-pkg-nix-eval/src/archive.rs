@@ -13,6 +13,8 @@ pub enum ArchiveProfile {
     Nixpkgs,
 }
 
+pub(crate) const MAX_MANIFEST: usize = 8 << 20;
+
 pub(crate) struct Limits {
     pub(crate) large_set: bool,
     pub(crate) toml_bytes: usize,

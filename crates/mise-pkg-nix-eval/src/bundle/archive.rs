@@ -1,6 +1,7 @@
 mod copies;
 
 use super::{Bundle, MAX_PATH, Origin, Source, TreeId};
+use crate::archive::MAX_MANIFEST;
 use crate::{Error, Result, parse};
 use mise_pkg_store::source::{Entry, LargeSource};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -190,13 +191,24 @@ impl<'a> Archives<'a> {
             .ok_or(Error::InvalidSourcePath)
     }
 
+    pub(super) fn read(
+        &self,
+        tree: TreeId,
+        path: &str,
+        index_catalog: impl FnOnce(&'a str) -> bool,
+    ) -> Result<&str> {
+        self.lookup(tree, path, false, index_catalog)?
+            .map(|(_, source)| source.text)
+            .ok_or_else(|| Error::MissingSource(path.into()))
+    }
+
     pub(super) fn get(
         &self,
         tree: TreeId,
         path: &str,
         import: bool,
     ) -> Result<(&str, &Source<'a>)> {
-        match self.lookup(tree, path, import)? {
+        match self.lookup(tree, path, import, |_| false)? {
             Some(slot) => Ok(slot),
             None if import => {
                 let default = if path.is_empty() {
@@ -204,7 +216,7 @@ impl<'a> Archives<'a> {
                 } else {
                     format!("{path}/default.nix")
                 };
-                self.lookup(tree, &default, true)?
+                self.lookup(tree, &default, true, |_| false)?
                     .ok_or(Error::MissingSource(default))
             }
             None => Err(Error::MissingSource(path.into())),
@@ -225,6 +237,7 @@ impl<'a> Archives<'a> {
         tree: TreeId,
         path: &str,
         import: bool,
+        index_catalog: impl FnOnce(&'a str) -> bool,
     ) -> Result<Option<(&str, &Source<'a>)>> {
         if path.len() > MAX_PATH {
             return Err(Error::InvalidSourcePath);
@@ -246,7 +259,7 @@ impl<'a> Archives<'a> {
                 let index = match entry {
                     Entry::Directory => None,
                     Entry::Regular { contents, .. } => {
-                        Some(self.admit(tree, name, contents, import)?)
+                        Some(self.admit(tree, name, contents, import, index_catalog)?)
                     }
                     Entry::Symlink { .. } => return Err(Error::InvalidSourcePath),
                 };
@@ -285,7 +298,14 @@ impl<'a> Archives<'a> {
         Ok(Some((name.as_ref(), file)))
     }
 
-    fn admit(&self, tree: TreeId, name: String, contents: &'a [u8], import: bool) -> Result<usize> {
+    fn admit(
+        &self,
+        tree: TreeId,
+        name: String,
+        contents: &'a [u8],
+        import: bool,
+        index_catalog: impl FnOnce(&'a str) -> bool,
+    ) -> Result<usize> {
         // resolve() confines the canonical path to this archive. A symlink
         // can name entries that cannot be spelled as a Nix path literal.
         if name.len() > MAX_PATH {
@@ -311,10 +331,18 @@ impl<'a> Archives<'a> {
         } else {
             contents.len()
         };
-        let left = self.bytes.get().checked_sub(debit).ok_or(Error::Limit)?;
+        let candidate = !import && self.large.is_some() && contents.len() <= MAX_MANIFEST;
+        if debit > self.bytes.get() && !candidate {
+            return Err(Error::Limit);
+        }
         let text =
             std::str::from_utf8(contents).map_err(|_| Error::Unsupported("non-UTF-8 source"))?;
-        self.bytes.set(left);
+        // A catalog still spends a path and a file slot. If the data
+        // doesn't qualify, readFile retains its ordinary byte limit.
+        if !candidate || !index_catalog(text) {
+            self.bytes
+                .set(self.bytes.get().checked_sub(debit).ok_or(Error::Limit)?);
+        }
         if let Some(large) = overflow {
             large.slot.set(i).map_err(|_| Error::Limit)?;
         }
@@ -379,14 +407,17 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
         assert_eq!(slots.trees.len(), files.min(1024));
         for i in 1..files {
             slots
-                .admit(TreeId(i % 2), i.to_string(), b"1", true)
+                .admit(TreeId(i % 2), i.to_string(), b"1", true, |_| false)
                 .unwrap();
         }
         // A canonical hit remains valid when the last slot is full.
         // The same path in another tree needs a fresh slot.
-        assert_eq!(slots.admit(TreeId(1), "1".into(), b"1", true), Ok(0));
         assert_eq!(
-            slots.admit(TreeId(0), "1".into(), b"1", true),
+            slots.admit(TreeId(1), "1".into(), b"1", true, |_| false),
+            Ok(0)
+        );
+        assert_eq!(
+            slots.admit(TreeId(0), "1".into(), b"1", true, |_| false),
             Err(Error::Limit)
         );
 
@@ -398,11 +429,12 @@ fn only_verified_closures_get_the_larger_file_and_source_budgets() {
                     i.to_string(),
                     &chunk[usize::from(i == 0)..],
                     true,
+                    |_| false,
                 )
                 .unwrap();
         }
         assert_eq!(
-            bytes.admit(TreeId(0), "extra".into(), b"1", true),
+            bytes.admit(TreeId(0), "extra".into(), b"1", true, |_| false),
             Err(Error::Limit)
         );
     }

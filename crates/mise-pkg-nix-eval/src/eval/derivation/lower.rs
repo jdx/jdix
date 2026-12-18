@@ -55,22 +55,6 @@ fn bare(path: &str) -> &str {
     path.strip_prefix("/nix/store/").unwrap_or(path)
 }
 
-// In structured mode user-defined keys starting with "__" are ordinary
-// JSON data. The builder checks separately which attributes it can honor.
-// Keep unsupported sandbox and coercion controls out of both modes.
-fn supports_metadata(key: &str, structured: bool) -> bool {
-    match key {
-        "__noChroot" | "__functor" | "__toString" => false,
-        "__structuredAttrs"
-        | "__darwinAllowLocalNetworking"
-        | "__impureHostDeps"
-        | "__propagatedImpureHostDeps"
-        | "__propagatedSandboxProfile"
-        | "__sandboxProfile" => true,
-        _ => structured,
-    }
-}
-
 impl Recorded {
     pub(in crate::eval) fn finish(
         self,
@@ -234,7 +218,9 @@ impl<'a> Eval<'a> {
             if key == "__ignoreNulls" || (structured && key == "__structuredAttrs") {
                 continue;
             }
-            if key.starts_with("__") && !supports_metadata(key, structured) {
+            // Other double-underscore names are ordinary environment data.
+            // The builder applies its own restrictions at execution time.
+            if matches!(key, "__noChroot" | "__functor" | "__toString") {
                 return Err(Error::Unsupported("special derivation attributes"));
             }
             let value = self.force(*id, depth)?;
@@ -242,8 +228,8 @@ impl<'a> Eval<'a> {
                 continue;
             }
             // These experimental flags are consumed by Nix itself. Even
-            // when false, they must not enter the serialized JSON.
-            if structured && matches!(key, "__contentAddressed" | "__impure") {
+            // when false, they must not enter the derivation record.
+            if matches!(key, "__contentAddressed" | "__impure") {
                 if matches!(value, Head::Bool(false)) {
                     continue;
                 }

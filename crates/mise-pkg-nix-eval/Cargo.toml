@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Independent evaluator for a pure subset of the Nix language"
 
 [features]
-verified-sources = ["dep:mise-pkg-store"]
+verified-sources = ["dep:mise-pkg-store", "serde_json/raw_value"]
 
 [dependencies]
 mise-pkg-store = { version = "=0.0.2", path = "../mise-pkg-store", optional = true }

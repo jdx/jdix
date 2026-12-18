@@ -827,3 +827,40 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
     );
     assert!(run(root, &missing).is_err());
 }
+
+#[test]
+fn identical_catalogs_in_different_trees_share_the_verified_allowance() {
+    let catalog = format!(
+        r#"{{"entries":{{"x":{{"name":"ok"}}}}}}{}"#,
+        " ".repeat(3 << 20)
+    );
+    let left = archive(&[("data.json", &catalog), ("pad", &" ".repeat(9 << 20))]);
+    let right = archive(&[("copy.json", &catalog)]);
+    let mut nodes = json!({"left":github("left",&left.hash),"right":github("right",&right.hash)});
+    nodes["left"]["flake"] = json!(false);
+    nodes["right"]["flake"] = json!(false);
+    let lock = lock(nodes, json!({"left":"left","right":"right"}));
+    let flake = r#"{
+      inputs.left = { url = "github:example/left"; flake = false; };
+      inputs.right = { url = "github:example/right"; flake = false; };
+      outputs = { self, left, right }: {
+        packages.x86_64-linux.default = derivation {
+          name = "duplicate"; system = "x86_64-linux"; builder = "/ignore";
+          result = let read = p: (builtins.fromJSON (builtins.readFile p)).entries.x.name;
+            in builtins.seq (builtins.readFile (left + "/pad"))
+               (read (left + "/data.json") + read (right + "/copy.json"));
+        };
+      };
+    }"#;
+    let graph = closure(
+        flake,
+        &lock,
+        &[("left", &left), ("right", &right)],
+        "default",
+    )
+    .unwrap();
+    assert_eq!(
+        graph.derivations[&graph.drv_path].json["env"]["result"],
+        "okok"
+    );
+}

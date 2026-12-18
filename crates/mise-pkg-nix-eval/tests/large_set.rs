@@ -1,5 +1,8 @@
 #![cfg(feature = "verified-sources")]
 
+#[path = "large_set/manifest.rs"]
+mod manifest;
+
 use mise_pkg_nix_eval::{
     ArchiveProfile, CompatibilityTarget::Nix2_36, Error, verified::flake_closure,
 };
