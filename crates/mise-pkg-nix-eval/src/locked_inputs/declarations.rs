@@ -148,7 +148,7 @@ pub(super) fn check_inputs(
 ) -> Result<CheckedInputs, Error> {
     let edges = &node.inputs;
     let mut children = BTreeMap::new();
-    let empty = BTreeMap::new();
+    let empty = Fields::default();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, edges, ignored)?.unwrap_or(&empty);
     let submodules = if prefix.is_empty() || node.ancestor().is_some() {
@@ -400,7 +400,7 @@ fn unsupported(feature: &'static str) -> Error {
     Error::Flake(crate::Error::Unsupported(feature))
 }
 
-type Fields = BTreeMap<String, (Binding, Option<parse::Position>)>;
+type Fields = parse::Named;
 
 fn nested_fields(expr: &Expr) -> Result<&Fields, Error> {
     if matches!(

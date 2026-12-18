@@ -172,7 +172,17 @@ fn strict_cycles_fail_and_long_alias_chains_are_bounded() {
         ));
     }
     chain.push_str("; packages.x86_64-linux.p150 = self.packages.x86_64-linux.tool");
-    assert_eq!(plan(&alias("{ self }", &chain)), Err(Error::Limit));
+    // Unoptimized frames need about 2 MiB to reach the depth cap. The
+    // planner runs on its own stack, so a small caller stack still gets a
+    // limit error instead of an overflow.
+    let source = alias("{ self }", &chain);
+    let result = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || plan(&source))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(result, Err(Error::Limit));
 }
 
 #[test]
