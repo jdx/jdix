@@ -1,5 +1,5 @@
 use crate::BuildError;
-use mise_pkg_store::source::{PinnedArchive, TarballLimits};
+use mise_pkg_store::source::{PinnedArchive, ReadNarError, TarballLimits};
 use std::io::{self, Read};
 
 /// Optional storage for immutable, uncompressed flake input NARs. Keys are
@@ -32,18 +32,12 @@ pub(super) fn verify(
     limits: TarballLimits,
     label: &str,
 ) -> Result<(PinnedArchive, usize), BuildError> {
-    let invalid =
-        |message: &str| BuildError::Invalid(format!("cached source node {label:?}: {message}"));
-    let mut nar = Vec::new();
-    reader
-        .take(limits.nar_bytes as u64 + 1)
-        .read_to_end(&mut nar)?;
-    if nar.len() > limits.nar_bytes {
-        return Err(invalid("exceeds the remaining byte budget"));
-    }
-    let archive = limits
-        .verify_nar(nar, hash)
-        .map_err(|err| invalid(&err.to_string()))?;
+    let archive = limits.read_nar(reader, hash).map_err(|err| match err {
+        ReadNarError::Read(err) => BuildError::Io(err),
+        ReadNarError::Invalid(err) => {
+            BuildError::Invalid(format!("cached source node {label:?}: {err}"))
+        }
+    })?;
     let count = archive.entries();
     Ok((archive, count))
 }

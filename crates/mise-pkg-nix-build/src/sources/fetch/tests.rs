@@ -504,6 +504,37 @@ fn verified_nars_replay_offline_across_projects_by_hash() {
 }
 
 #[test]
+fn large_cache_hits_recheck_late_file_bytes_without_download_fallback() {
+    let cache = MemoryCache::default();
+    let payload = vec![0x55; 2 << 20];
+    let nar = mise_pkg_store::source::nar_from_files([
+        ("flake.nix", FLAKE, false),
+        ("payload", payload.as_slice(), false),
+    ])
+    .unwrap();
+    let hash = sri(&nar);
+    let lock = lock(&hash);
+    cache.0.borrow_mut().insert(hash.clone(), nar);
+    let offline = || {
+        FetchedSources::fetch_cached::<&[u8]>(&lock, digest(&lock), &cache, |_| {
+            panic!("unexpected network")
+        })
+    };
+    let inputs = offline().unwrap();
+    assert_eq!(inputs.downloads(), 0);
+    assert_eq!(
+        inputs.source("lib").unwrap().file("payload").unwrap(),
+        payload
+    );
+    // Change only file data, leaving a structurally valid NAR under the old key.
+    cache.0.borrow_mut().get_mut(&hash).unwrap()[2 << 20] ^= 1;
+    assert!(matches!(
+        offline(),
+        Err(BuildError::Invalid(msg)) if msg.contains("cached source") && msg.contains("SHA-256 mismatch")
+    ));
+}
+
+#[test]
 fn failed_verification_never_populates_the_cache() {
     let cache = MemoryCache::default();
     let lock = lock(&sri(&expected_nar()));

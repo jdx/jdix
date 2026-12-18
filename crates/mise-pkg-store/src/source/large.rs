@@ -17,7 +17,7 @@ pub(super) const MAX_LINK_BYTES: usize = 8 << 20;
 pub struct LargeSource<'a>(VerifiedSource<'a>);
 
 mod pinned;
-pub use pinned::PinnedArchive;
+pub use pinned::{PinnedArchive, ReadNarError};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
