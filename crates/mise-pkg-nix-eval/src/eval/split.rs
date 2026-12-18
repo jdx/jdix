@@ -17,6 +17,9 @@ enum Delimiter {
         atom: char,
         separator: char,
     },
+    // One ASCII byte from a class that excludes every byte above 127, so
+    // a match never splits a UTF-8 sequence.
+    Byte(Class),
     Run {
         first: Class,
         rest: Option<Class>,
@@ -47,6 +50,7 @@ impl Delimiter {
             }
             Self::Literal(literal) => (text.find(literal)?, literal.len()),
             Self::Either(a, b) => (text.find([*a, *b])?, 1),
+            Self::Byte(class) => (text.bytes().position(|b| class.contains(b))?, 1),
             Self::Edge { start, atom } => {
                 let length = atom.matched_len(text, *start)?;
                 (if *start { 0 } else { text.len() - length }, length)
@@ -138,6 +142,18 @@ fn run(body: &str) -> Option<Delimiter> {
         rest,
         single,
     })
+}
+
+// A single bracket expression such as [A-Z]. Nix matches bytes, so a
+// negated class would split multibyte characters. Refuse those.
+fn byte(body: &str) -> Option<Delimiter> {
+    if !body.is_ascii() || body.contains('\0') {
+        return None;
+    }
+    let mut bytes = body.bytes().peekable();
+    bytes.next_if_eq(&b'[')?;
+    let class = Class::parse(&mut bytes)?;
+    (bytes.next().is_none() && !class.contains(128)).then_some(Delimiter::Byte(class))
 }
 
 fn literal(chars: &mut std::str::Chars<'_>) -> Option<char> {
@@ -257,7 +273,7 @@ fn delimiter(pattern: &str) -> Result<(Delimiter, bool)> {
     if let Some(result) = edge(body, group.is_some()) {
         return Ok(result);
     }
-    if let Some(run) = run(body).or_else(|| either(body)) {
+    if let Some(run) = run(body).or_else(|| byte(body)).or_else(|| either(body)) {
         return Ok((run, group.is_some()));
     }
     let padded = body.strip_prefix(" *").and_then(|s| s.strip_suffix(" *"));
