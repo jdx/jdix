@@ -386,6 +386,50 @@ fn rebuilt_filtered_nars_repeat_every_decision() {
     );
 }
 
+// A plain copy of a filtered copy, or of a file inside it, still exports
+// its own archive.
+#[test]
+fn plain_copies_of_filtered_copies_are_exported() {
+    let flake = r#"{
+      outputs = { self }: let
+        tree = builtins.path {
+          path = self.outPath;
+          name = "tree";
+          filter = p: t: builtins.baseNameOf p != "drop" && builtins.baseNameOf p != "flake.nix";
+        };
+        renamed = builtins.path { path = tree; name = "renamed"; };
+        file = builtins.path { path = "${tree}/lib/keep"; name = "file"; };
+      in { packages.x86_64-linux.default = derivation {
+        name = "fixture";
+        system = "x86_64-linux";
+        builder = "/ignore";
+        srcs = [ renamed file ];
+      }; };
+    }"#;
+    let lock = lock(json!({}), json!({}));
+    let root = archive(&[
+        ("flake.nix", flake),
+        ("drop", "zero"),
+        ("lib/keep", "one"),
+        ("lib/drop", "two"),
+    ]);
+    let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
+    let result = flake_closure(&lock, &verified, &BTreeMap::new(), SYSTEM, "default").unwrap();
+    let tree = archive(&[("lib/keep", "one")]);
+    let renamed = LargeSource::verify(&tree.nar, &tree.hash)
+        .unwrap()
+        .named_path_metered("", "renamed", |_| Ok(()))
+        .unwrap();
+    let (file_path, file) = LargeSource::verify(&tree.nar, &tree.hash)
+        .unwrap()
+        .filtered_path("lib/keep", "file", |_, _, _| Ok(false))
+        .unwrap();
+    assert_eq!(
+        result.generated_sources,
+        [(renamed, tree.nar), (file_path, file)].into()
+    );
+}
+
 const ROOT: &str = include_str!("fixtures/flake-closure/app/flake.nix");
 
 fn root_lock(pkgs: &Archive) -> String {

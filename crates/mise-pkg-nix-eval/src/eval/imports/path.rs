@@ -189,7 +189,55 @@ impl<'a> Eval<'a> {
             let copied = source
                 .named_path_metered(&path, name, charge)
                 .map_err(source_error)?;
-            if self.identities.records.is_some()
+            let view = self
+                .imports
+                .as_ref()
+                .and_then(|i| i.bundle.filtered_copy(tree));
+            if let Some(view) = view {
+                // A plain copy of a filtered copy has the same contents, so
+                // the same decisions rebuild it. Only its root and its
+                // regular files can be copied; its subdirectories keep no
+                // archive bytes.
+                let (resolved, entry) = source
+                    .resolve_metered(&path, true, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })
+                    .map_err(source_error)?;
+                if resolved.is_empty() {
+                    if self.identities.records.is_some() {
+                        self.identities
+                            .filtered_copies
+                            .entry(copied.clone())
+                            .or_insert_with(|| (view.clone(), name.to_owned()));
+                    }
+                    filtered = Some(view);
+                } else if self.identities.records.is_some() {
+                    if let Entry::Regular { contents, .. } = entry {
+                        self.charge(2 * contents.len())?;
+                    }
+                    let full = match view.path.as_str() {
+                        "" => resolved,
+                        dir => format!("{dir}/{resolved}"),
+                    };
+                    let (original, _) = self.archive(view.tree)?;
+                    // A regular root needs no decisions.
+                    let (_, digest, nar_size) = original
+                        .filtered_digest(&full, name, |_, _, _| Ok(false))
+                        .map_err(source_error)?;
+                    let copy = Rc::new(FilteredCopy {
+                        tree: view.tree,
+                        path: full,
+                        digest,
+                        nar_size,
+                        kept: BTreeSet::new(),
+                    });
+                    self.identities
+                        .filtered_copies
+                        .entry(copied.clone())
+                        .or_insert_with(|| (copy, name.to_owned()));
+                }
+            } else if self.identities.records.is_some()
                 && self
                     .imports
                     .as_ref()

@@ -158,3 +158,33 @@ fn filtered_views_match_the_filtered_copy_and_refuse_directory_copies() {
             .is_none()
     );
 }
+
+#[test]
+fn filtered_views_charge_for_entries_they_skip() {
+    let nar = mise_pkg_store::source::nar_from_files([
+        ("keep", b"1".as_slice(), false),
+        ("skip/a", b"2".as_slice(), false),
+        ("skip/bb", b"3".as_slice(), false),
+    ])
+    .unwrap();
+    let original = LargeSource::verify(&nar, &pin(&nar)).unwrap();
+    let keep = |path: &[u8]| path == b"keep";
+    let (_, filtered) = original
+        .filtered_path("", "filtered", |path, _, _| Ok(keep(path)))
+        .unwrap();
+    let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&filtered).into();
+    let mut charges = Vec::new();
+    let mut remaining = 4096;
+    original
+        .filtered_directory_metered("", digest, filtered.len(), keep, &mut remaining, |bytes| {
+            charges.push(bytes);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    // The pruned directory and both of its entries are still scanned.
+    assert_eq!(
+        charges[charges.len() - 3..],
+        [32 + "skip".len(), 32 + "skip/a".len(), 32 + "skip/bb".len()]
+    );
+}
