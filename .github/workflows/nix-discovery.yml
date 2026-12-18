@@ -43,6 +43,7 @@ jobs:
       - name: Verify the baseline and collect public metadata
         env:
           RECOVER_RUN: ${{ inputs.recover_run }}
+          NIX_REGISTRY_ORDER: "true"
           NIX_NATIVE_VERIFY_ENABLED: ${{ vars.NIX_NATIVE_VERIFY_ENABLED }}
         run: |
           /usr/bin/python3 -B -m unittest discover -s catalog/discovery

@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from catalog import rows
-from catalog.discovery import candidates, plan_jobs, release_locations
+from catalog.discovery import candidates, plan_jobs, release_locations, schedule
 from catalog.discovery.capture import decode, digest, read
 from catalog.discovery.collect import (
     MAX_JOBS, MAX_NARINFO, collect, initialize, private_capture, replace_bytes, sync_directory,
@@ -186,7 +186,7 @@ def native_orders(tree, sha256, approval, approval_sha256, checks, receipts, out
         document(output / f"native-{system}.json", plan)
 
 
-def scheduling_boundary(previous, identity):
+def scheduling_boundary(previous, identity, anchors=None):
     # The prior approval cannot supply observations, retries or completion.
     # Only carry over how far the scheduler got in the pinned release.
     path, approval = previous
@@ -205,21 +205,27 @@ def scheduling_boundary(previous, identity):
     if state["pending"] and state["pending"].get("visited"):
         visited = state["pending"]["visited"]
         key = plan_jobs.order_key(visited, identity["shard"])
-        require(not boundary or key > plan_jobs.order_key(boundary, identity["shard"]),
+        require(not boundary or schedule.rank(anchors, key) > schedule.rank(
+                    anchors, plan_jobs.order_key(boundary, identity["shard"])),
                 "pending job precedes scheduling boundary")
         return visited
     return boundary
 
 
 def advance(capture, progress, output, approval, approval_sha256, *, source, shard, jobs, narinfos, checks, receipts,
-            previous=None):
+            previous=None, ordering=None):
     require(0 < jobs <= MAX_JOBS, f"expected between 1 and {MAX_JOBS} jobs")
     require(0 <= narinfos <= MAX_NARINFO, f"narinfo budget must be at most {MAX_NARINFO}")
     identity = dict(format=FORMAT, source=source, approval_sha256=approval_sha256, shard=shard)
+    anchors = None
+    if ordering is not None:
+        raw, expected = ordering
+        anchors = schedule.restore(raw, expected, source)
+        identity["format"] += "/" + schedule.FORMAT + "/" + expected
     journal = progress / "state.json"
     if previous is not None:
         state = dict(identity, after=None, pending=None, held={}, complete=False,
-                     start_after=scheduling_boundary(previous, identity))
+                     start_after=scheduling_boundary(previous, identity, anchors))
     elif journal.exists():
         state = decode(read(journal, STATE_LIMIT))
         require(all(state[key] == value for key, value in identity.items()), "discovery checkpoint binding changed")
@@ -237,7 +243,7 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
             sha256 = snapshot(capture, initial, approval, approval_sha256)
             plan = plan_jobs.plan(initial, sha256, approval, approval_sha256, shard=shard,
                                  after=state["after"], limit=jobs,
-                                 start_after=state.get("start_after") if state["after"] is None else None)
+                                 start_after=state.get("start_after") if state["after"] is None else None, anchors=anchors)
             pending = dict(jobs=plan["jobs"], next_cursor=plan["next_cursor"], retries=[])
             if pending["jobs"]:
                 state["pending"] = pending
@@ -259,7 +265,9 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
             if result is None or result.startswith("request_budget_"):
                 remaining.append(job)
                 continue
-            transient = result.startswith(RETRYABLE) or result in {"http_403", "http_429", "unsuccessful_build"}
+            transient = result.startswith(RETRYABLE) or result in {
+                "http_403", "http_429", "unsuccessful_build", "finished_build_failure",
+            }
             if job not in retries and transient:
                 remaining.append(job)
                 retries.add(job)
@@ -275,7 +283,8 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
                     break
                 attr, system = job.rsplit(".", 1)
                 key = plan_jobs.bucket_for(attr), attr, system
-                if visited is None or key > plan_jobs.order_key(visited, shard):
+                if visited is None or schedule.rank(anchors, key) > schedule.rank(
+                        anchors, plan_jobs.order_key(visited, shard)):
                     visited = "/".join(key)
             state["pending"] = dict(
                 visited=visited, jobs=remaining, next_cursor=pending["next_cursor"],
@@ -318,7 +327,9 @@ def advance(capture, progress, output, approval, approval_sha256, *, source, sha
     return summary
 
 
-def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, receipts, defer_new=False, follow_pin=False):
+def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, receipts, defer_new=False, follow_pin=False,
+        prioritize=False):
+    require(not prioritize or follow_pin, "registry ordering requires a scheduled sweep")
     require(release == "current" or RELEASE.fullmatch(release), "expected current or an immutable nixpkgs release name")
     require(shard is None or plan_jobs.BUCKET.fullmatch(shard), "expected a two-digit hexadecimal shard")
     require(0 < jobs <= MAX_JOBS and 0 <= narinfos <= MAX_NARINFO, "discovery budgets are outside limits")
@@ -353,7 +364,8 @@ def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, recei
         with private_capture(release_root):
             capture = release_root / "capture"
             with private_capture(capture):
-                if not (capture / "inputs" / "sources.jsonl").exists():
+                fresh = not (capture / "inputs" / "sources.jsonl").exists()
+                if fresh:
                     require(saved is None, "missing pinned release capture")
                     with redirect_stdout(sys.stderr):
                         initialize(capture, release)
@@ -362,8 +374,25 @@ def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, recei
                 generation = capture_generation(capture)
                 if automatic:
                     require(source["revision"] == revision, "channel revision differs from captured release")
+                ordering = None
+                if follow_pin:
+                    ordering = schedule.load(release_root, saved, source)
+                    if fresh and prioritize:
+                        require(ordering is None, "stale discovery order")
+                        with TemporaryDirectory(dir=release_root) as temp:
+                            tree = Path(temp) / "seed"
+                            manifest = snapshot(capture, tree, approval, approval_sha256)
+                            raw = plan_jobs.seed(tree, manifest, approval, approval_sha256, source)
+                        checksum = digest(raw)
+                        schedule.restore(raw, checksum, source)
+                        replace_bytes(release_root / f"order-{checksum}.json", raw)
+                        sync_directory(release_root)
+                        ordering = raw, checksum
+                if automatic:
                     selection = dict(release=release, source=source, generation=generation, inputs_sha256=ledger,
                                      approval_sha256=approval_sha256, shard=shard)
+                    if ordering:
+                        selection["order_sha256"] = ordering[1]
                     if saved is None:
                         # A sweep begins here. Earlier capture failures can retry channel resolution.
                         document(pin, selection)
@@ -383,7 +412,7 @@ def run(release, workspace, output, cli, *, shard, jobs, narinfos, checks, recei
                     result = advance(
                         capture, progress, output, approval, approval_sha256,
                         source=source, shard=shard, jobs=jobs, narinfos=narinfos, checks=checks, receipts=receipts,
-                        previous=previous,
+                        previous=previous, ordering=ordering,
                     )
                 if previous is not None and not result["complete"]:
                     document(pin, selection)

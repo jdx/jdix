@@ -7,11 +7,12 @@ import json
 from pathlib import Path
 import re
 
+from catalog.discovery import registry_hints, schedule
 from catalog.discovery.candidates import approved_rows
-from catalog.discovery.capture import digest
 from catalog.discovery.collect import MAX_JOBS
 from catalog.discovery.discover import SYSTEMS, require
 from catalog.discovery.release import BASE, RELEASE, TOKEN
+from catalog.discovery.schedule import bucket_for
 from tools.native_batches import CHECKER_PROGRAMS, checked
 
 
@@ -19,10 +20,6 @@ REVISION = re.compile(r"[a-f0-9]{40}")
 BUCKET = re.compile(r"[a-f0-9]{2}")
 SHARD = re.compile(r"shards/([^/]+)/([a-f0-9]{2})\.json")
 PENDING = {"uncaptured", "http_404"}
-
-
-def bucket_for(attr):
-    return digest(attr.encode())[:2]
 
 
 def cursor(value, context, shard):
@@ -78,8 +75,19 @@ def pending(tree, files, approved, occupied, after, shard):
         yield from sorted(queued)
 
 
+def seed(tree, manifest_sha256, approvals, approved_sha256, source):
+    manifest = checked(tree / "manifest.json", manifest_sha256, limit=16 << 20)
+    require(manifest["source"] == source and manifest["inputs"]["approved_sha256"] == approved_sha256
+            and manifest["approved"] is False, "unexpected discovery seed")
+    files = manifest["files"]
+    inventory = checked(tree / "inventory.json", files["inventory.json"], limit=32 << 20)
+    preferred = registry_hints.matches(registry_hints.optional_registry(), {row["attr"]: row for row in inventory})
+    approved, occupied = approved_rows(approvals, approved_sha256)
+    return schedule.freeze(source, pending(tree, files, approved, occupied, None, None), preferred)
+
+
 def plan(tree, manifest_sha256, approvals, approved_sha256, *, shard=None, after=None, limit=MAX_JOBS,
-         start_after=None):
+         start_after=None, anchors=None):
     require(0 < limit <= MAX_JOBS, f"job limit must be between 1 and {MAX_JOBS}")
     require(shard is None or BUCKET.fullmatch(shard), "expected a two-digit hexadecimal shard")
     manifest = checked(tree / "manifest.json", manifest_sha256, limit=16 << 20)
@@ -104,9 +112,17 @@ def plan(tree, manifest_sha256, approvals, approved_sha256, *, shard=None, after
         require(position is None, "cannot combine a scheduling boundary with a job cursor")
         position = order_key(start_after, shard)
     approved, occupied = approved_rows(approvals, approved_sha256)
-    page = list(islice(pending(tree, manifest["files"], approved, occupied, position, shard), limit + 1))
-    batch = page[:limit]
-    next_cursor = f"{context}:{shard or 'all'}:{'/'.join(batch[-1])}" if len(page) > limit else None
+    if anchors is None:
+        page = list(islice(pending(tree, manifest["files"], approved, occupied, position, shard), limit + 1))
+        batch = page[:limit]
+        more = len(page) > limit
+    else:
+        require(shard is None and limit == 20, "only scheduled whole-queue pages support preferred order")
+        stream = pending(tree, manifest["files"], approved, occupied, None, None)
+        ordered = schedule.ordered(stream, anchors, position)
+        batch = next(schedule.pages(ordered, anchors, limit), [])
+        more = len(ordered) > len(batch)
+    next_cursor = f"{context}:{shard or 'all'}:{'/'.join(batch[-1])}" if more else None
     return dict(
         approved=False, source=source, candidate_manifest_sha256=manifest_sha256,
         baseline_sha256=approved_sha256, jobs=[f"{attr}.{system}" for _, attr, system in batch],

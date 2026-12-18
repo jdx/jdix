@@ -445,6 +445,14 @@ impl<'a> Eval<'a> {
                 ("__getContext", Primitive::GetContext),
                 ("__hasContext", Primitive::HasContext),
                 ("__appendContext", Primitive::AppendContext(None)),
+                (
+                    "__addDrvOutputDependencies",
+                    Primitive::AddDrvOutputDependencies,
+                ),
+                (
+                    "__unsafeDiscardOutputDependency",
+                    Primitive::DiscardOutputDependency,
+                ),
             ] {
                 globals.insert(name, Thunk::Done(Head::Primitive(op)));
             }
