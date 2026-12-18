@@ -75,8 +75,9 @@ struct Budget {
 /// HTTP requests of [crate::FetchedSources::fetch_with], a GET of
 /// `info/refs` and a POST to `git-upload-pack`. Send each request's headers
 /// and body unchanged, decode any `Content-Encoding` and fail on a
-/// non-success status. Send no credentials, set timeouts and restrict
-/// redirects to HTTPS. Return an error from it to stay offline: cached
+/// non-success status. Send no credentials, set timeouts, restrict
+/// redirects to HTTPS and refuse destinations the evaluated code must not
+/// reach, such as private network services. Return an error from it to stay offline: cached
 /// fetches still work.
 pub struct LockedFetches<'a, F> {
     cache: &'a (dyn SourceCache + Sync),
