@@ -46,6 +46,11 @@ if [[ $1 == pr && $2 == create ]]; then
   git show-ref --verify --quiet "refs/heads/$2"
   if [[ $body == - ]]; then cat > "$RUNNER_TEMP/body"; else cp "$body" "$RUNNER_TEMP/body"; fi
   printf '%s\n' "$2" > "$RUNNER_TEMP/open-pr"
+  echo https://github.com/jdx/mise-pkg/pull/2
+  exit 0
+fi
+if [[ $1 == pr && $2 == close ]]; then
+  printf '%s\n' "$3" > "$RUNNER_TEMP/closed"
   exit 0
 fi
 
@@ -60,7 +65,11 @@ endpoint=${1#repos/jdx/mise-pkg/}
 shift
 case "$method $endpoint" in
   'GET pulls')
-    [[ ! -f "$RUNNER_TEMP/open-pr" ]] || echo 1
+    # A racing proposal from the other workflow appears after this one is created.
+    if [[ -f "$RUNNER_TEMP/open-pr" ]]; then
+      [[ ! -f "$RUNNER_TEMP/racer" ]] || cat "$RUNNER_TEMP/racer"
+      echo 2
+    fi
     ;;
   'GET git/ref/heads/main') git rev-parse refs/heads/main ;;
   'POST git/trees')
@@ -112,10 +121,24 @@ proposal_ref() {
   [ "$(cat "$RUNNER_TEMP/commits")" = commit ]
 
   run -0 "${propose[@]}"
-  [ "$output" = 'A catalog proposal is already open: #1' ]
+  [ "$output" = 'A catalog proposal is already open: #2' ]
 
   run -0 "${propose[@]}" --open
-  [ "$output" = 1 ]
+  [ "$output" = 2 ]
+  [ ! -f "$RUNNER_TEMP/closed" ]
+}
+
+@test "a proposal that lost a race with the other workflow closes itself" {
+  echo 1 > "$RUNNER_TEMP/racer"
+  run -0 "${propose[@]}"
+  [ "$(cat "$RUNNER_TEMP/closed")" = 2 ]
+  [[ $output == *'Closed #2 in favor of #1.'* ]]
+
+  rm "$RUNNER_TEMP/closed" "$RUNNER_TEMP/open-pr"
+  echo 3 > "$RUNNER_TEMP/racer"
+  printf '{"sha256":"3333333333333333333333333333333333333333333333333333333333333333"}\n' > "$RUNNER_TEMP/candidate/review.json"
+  run -0 "${propose[@]}"
+  [ ! -f "$RUNNER_TEMP/closed" ]
 }
 
 @test "a new-tool proposal uses its own prefix, title and body" {

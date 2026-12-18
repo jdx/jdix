@@ -7,8 +7,11 @@
 set -euo pipefail
 repository=jdx/mise-pkg
 repo="repos/$repository"
-open=$(gh api --method GET "$repo/pulls" --paginate -f state=open -f base=main -f per_page=100 \
-  --jq ".[] | select(.head.repo.full_name == \"$repository\" and (.head.ref | test(\"^codex/nix-(index-rows|catalog-new)-[0-9a-f]{40}-[0-9a-f]{40}$\"))) | .number")
+proposals() {
+  gh api --method GET "$repo/pulls" --paginate -f state=open -f base=main -f per_page=100 \
+    --jq ".[] | select(.head.repo.full_name == \"$repository\" and (.head.ref | test(\"^codex/nix-(index-rows|catalog-new)-[0-9a-f]{40}-[0-9a-f]{40}$\"))) | .number"
+}
+open=$(proposals)
 if [[ ${1-} == --open ]]; then
   echo "$open"
   exit 0
@@ -56,11 +59,24 @@ elif [[ $(gh api "$repo/git/commits/$head" --jq '[.tree.sha, .parents[].sha] | @
 fi
 
 if [[ -n ${PROPOSAL_BODY:-} ]]; then
-  gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file "$PROPOSAL_BODY"
-  exit 0
-fi
-gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file - <<BODY
+  url=$(gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file "$PROPOSAL_BODY")
+else
+  url=$(gh pr create --repo "$repository" --head "$branch" --base main --title "$title" --body-file - <<BODY
 Review the [current rows](https://nix.jdx.dev/rows/$before.json) and [proposed rows](https://nix.jdx.dev/rows/$after.json) in the [discovery diff](https://github.com/$repository/actions/runs/$GITHUB_RUN_ID). Both native Buildkite jobs must verify and install the proposed outputs before approval. The daily publisher uses only the reviewed digest on main.
 
 *AI-assisted — Tool: Codex; model: OpenAI/GPT-6; version: unavailable.*
 BODY
+)
+fi
+echo "$url"
+
+# Release updates and new tools run in separate workflows and can both pass
+# the check above. Whichever PR GitHub numbered first stays open; a later one
+# closes itself, so reviewers only ever see one proposal.
+number=${url##*/}
+[[ $number =~ ^[0-9]+$ ]]
+first=$(proposals | sort -n | head -n 1)
+if [[ -n $first && $first != "$number" ]]; then
+  gh pr close "$number" --repo "$repository" --comment "Closed: catalog proposal #$first opened first. The next run proposes again against the updated catalog."
+  echo "Closed #$number in favor of #$first."
+fi

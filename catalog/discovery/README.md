@@ -389,8 +389,8 @@ Never feed them directly to publishing or a reviewed export.
 six hours while the `NIX_PROPOSE_ENABLED` repository variable is `true`, or
 when dispatched, it reads every successful first-attempt verification run on
 main from the last day that started workers (or only the dispatched
-`native_run`). Each run is checked on its own, and the newest current pass
-wins for each tool and platform:
+`native_run`). Each run is checked on its own, and the most recent current
+pass wins for each tool and platform:
 
 ```sh
 python3 -B -m catalog.discovery.propose_new fetch "$RUN" "$evidence"  # empty RUN: every recent run

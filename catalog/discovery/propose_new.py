@@ -131,21 +131,27 @@ def passes(evidence, now):
             require(pin["system"] == summary["system"], "job for another system")
             if receipt["passed"] is True and receipt["status"] == 0 and receipt["expires_at"] > now:
                 require((pin["tool"], pin["system"]) not in found, "duplicate pass")
-                found[(pin["tool"], pin["system"])] = job
+                found[(pin["tool"], pin["system"])] = dict(job, checked_until=receipt["expires_at"])
     # Within a run, never combine passes from different discovery checkpoints.
     require(len(origins) == 1, "workers verified different discovery checkpoints")
     return found, origins.pop()
 
 
 def gather(evidence, now):
-    """Current passes across runs, the newest per tool and platform, with their origin run."""
+    """Current passes across runs, the most recently checked per tool and platform, with their origin run.
+
+    Every receipt expires a fixed time after its check, so the latest expiry
+    is the latest check, whatever order the runs were numbered or finished in.
+    """
     found, origins = {}, {}
     for directory in runs(evidence):
         require(decode((directory / "run.json").read_bytes())["run"] == int(directory.name), "run directory mismatch")
         jobs, (origin, _) = passes(directory, now)
         for key, job in jobs.items():
-            if key not in found:
+            if key not in found or job["checked_until"] > found[key]["checked_until"]:
                 found[key], origins[key] = job, origin
+    for key, job in found.items():
+        found[key] = {k: v for k, v in job.items() if k != "checked_until"}
     return found, origins
 
 

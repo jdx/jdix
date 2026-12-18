@@ -19,7 +19,7 @@ def pin(tool, system, version="1.0"):
                 store_path=f"/nix/store/{'0' * 32}-{tool}-{system}")
 
 
-def worker(root, system, results, *, origin=7):
+def worker(root, system, results, *, origin=7, expires=NOW + 10):
     policy = dict(system=system, timeout=60)
     policy_sha = native.sha(json.dumps(policy, sort_keys=True).encode())
     records = [dict(resolution=pin(tool, system, version), program=tool, closure={}) for tool, version, _ in results]
@@ -27,7 +27,7 @@ def worker(root, system, results, *, origin=7):
     jobs = [job for batch in plan["batches"] for job in batch]
     outcome = {tool: ok for tool, _, ok in results}
     receipts = [dict(test_sha256=job["test_sha256"], passed=outcome[job["resolution"]["tool"]],
-                     status=0 if outcome[job["resolution"]["tool"]] else 1, expires_at=NOW + 10) for job in jobs]
+                     status=0 if outcome[job["resolution"]["tool"]] else 1, expires_at=expires) for job in jobs]
     directory = root / f"native-{system}-0-1"
     directory.mkdir()
     summary = dict(system=system, origin=dict(run=origin), manifest="m" * 64)
@@ -114,6 +114,24 @@ class Propose(unittest.TestCase):
         (discovery / "7" / "origin.json").write_text(json.dumps(dict(run=8)))
         with self.assertRaisesRegex(ValueError, "discovery run mismatch"):
             propose.propose(self.root / "evidence", discovery, self.root / "approved.json", self.root / "out2", NOW)
+
+    def test_the_latest_check_wins_whatever_the_run_numbers(self):
+        # Run 41 finished last and checked b 2.0 on both platforms after run
+        # 43 checked b 1.0 on Linux.
+        directory = self.root / "evidence" / "41"
+        directory.mkdir(parents=True)
+        (directory / "run.json").write_text(json.dumps(dict(run=41)))
+        for system in ("x86_64-linux", "aarch64-darwin"):
+            worker(directory, system, [("b", "2.0", True)], expires=NOW + 50)
+        directory = self.root / "evidence" / "43"
+        directory.mkdir()
+        (directory / "run.json").write_text(json.dumps(dict(run=43)))
+        worker(directory, "x86_64-linux", [("b", "1.0", True)], origin=8, expires=NOW + 20)
+        found, origins = propose.gather(self.root / "evidence", NOW)
+        self.assertEqual({key: job["resolution"]["version"] for key, job in found.items()},
+                         {("b", "x86_64-linux"): "2.0", ("b", "aarch64-darwin"): "2.0"})
+        self.assertNotIn("checked_until", found[("b", "x86_64-linux")])
+        self.assertEqual([jobs[0]["resolution"]["tool"] for jobs in propose.select(found, [])[0]], ["b"])
 
     def test_only_checkpoints_of_added_tools_are_fetched(self):
         # Run 40's checkpoint 6 only has a tool that is already approved.
