@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 #[cfg(not(target_os = "macos"))]
 mod bwrap;
+pub(crate) mod snapshot_links;
 #[cfg(not(target_os = "macos"))]
 use bwrap as backend;
 #[cfg(target_os = "macos")]

@@ -1,7 +1,7 @@
 //! A bounded-descriptor lower tree for large development snapshots.
 //! Only Bubblewrap's private tmpfs upper layer receives command writes.
 
-mod links;
+use crate::sandbox::snapshot_links as links;
 
 use super::{BuildError, Command, Entry, LargeSource};
 use rustix::fs::{

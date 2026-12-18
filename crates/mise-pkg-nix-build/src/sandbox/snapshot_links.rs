@@ -1,10 +1,10 @@
-//! Resolve raw Linux link names against the archive only. Never ask the host
+//! Resolve raw Unix link names against the archive only. Never ask the host
 //! kernel to follow a checkout link, even in the private staging directory.
-use super::{Entry, LargeSource};
+use mise_pkg_store::source::{Entry, LargeSource};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 
-pub(super) fn check(source: &LargeSource<'_>) -> io::Result<()> {
+pub(crate) fn check(source: &LargeSource<'_>) -> io::Result<()> {
     let index: BTreeMap<_, _> = source.entries().collect();
     let mut budget = 64usize << 20;
     for (&name, node) in &index {
@@ -85,15 +85,19 @@ fn charge(budget: &mut usize, amount: usize) -> io::Result<()> {
 mod tests {
     use super::*;
     use mise_pkg_store::source::DirectorySnapshot;
+    #[cfg(target_os = "linux")]
     use std::ffi::OsStr;
     use std::fs;
-    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
 
     fn check_tree(path: &std::path::Path) -> io::Result<()> {
         let captured = DirectorySnapshot::capture(path, |_| true, &Default::default())?;
         check(&captured.index()?)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn raw_names_and_directory_slashes_are_valid() {
         let root = tempfile::tempdir().unwrap();
