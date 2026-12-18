@@ -24,7 +24,9 @@ system. An update retains the previous pin and marks the new pin preferred.
 If a project's release metadata is unavailable, its pins stay unchanged.
 The other projects can still receive proposals. Discovery requires one
 Hydra evaluation and checks the upstream stable release, publication date,
-nixpkgs ancestry and cache signatures. Additional tools, outputs and historical
+nixpkgs ancestry and cache signatures. The discovery walk checks the proposed
+active selections within a shared budget of 256 objects. Publication checks
+the full catalog, including history. Additional tools, outputs and historical
 pins stay in the proposed array for review. A new build of the same version
 needs manual review. [The review descriptor](review.json) pins the exact canonical
 array of approved rows by SHA-256 and count. A fetch reads that immutable

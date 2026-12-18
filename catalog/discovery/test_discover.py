@@ -251,6 +251,20 @@ class Discovery(unittest.TestCase):
             d.discover([self.old, row])
         self.fetch.assert_not_called()
 
+    def test_new_preference_gets_the_full_cache_budget(self):
+        # The new closure fits exactly. Walking the newly historical pin
+        # as well would cross the 256-object limit.
+        paths = [f"/nix/store/{i:032d}-dep" for i in range(16, 271)]
+        for path in paths:
+            self.cache(path)
+        self.cache(self.new, paths)
+        proposed = d.discover([self.old])
+        self.assertEqual(proposed[0], self.old)
+        self.assertEqual(proposed[1]["preferred"]["store_path"], self.new)
+        self.cache(self.new, paths + [self.dep])
+        with self.assertRaisesRegex(ValueError, "metadata budget"):
+            d.discover([self.old])
+
     def test_checks_signed_dependencies_and_retained_roots(self):
         key = self.cache(self.dep)
         self.responses[key] = self.responses[key].replace("NarSize: 12", "NarSize: 13")

@@ -295,7 +295,6 @@ def discover(rows):
     builds = [latest(row) for _, row, _ in batch]
     revision = snapshot(builds)
     proposed, checked = rows.copy(), set()
-    paths = {row["store_path"] for _, row, _ in batch}
     for (index, row, versions), build in zip(batch, builds):
         prefix = row["attr"] + "-"
         require(build["nixname"].startswith(prefix), "unexpected derivation name")
@@ -332,8 +331,9 @@ def discover(rows):
         )
         proposed[index] = row
         proposed.append(dict(preferred=candidate))
-        paths.add(path)
-    verify_cache(paths)
+    # Spend discovery's bounded walk on the proposed active selections.
+    # Historical pins stay in the review and the full publication checks.
+    verify_cache(row["store_path"] for _, row, _ in managed_batch(proposed))
     return proposed
 
 
