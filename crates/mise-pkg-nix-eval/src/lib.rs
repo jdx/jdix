@@ -271,6 +271,9 @@ pub enum Error {
     MissingShallowGit(Box<ShallowGitRequest>),
     InvalidSourcePath,
     MissingSource(String),
+    /// A verified source file could not be read again, for example because
+    /// its cache file changed after verification.
+    SourceRead(String),
     InvalidPackage(&'static str),
     Overflow,
     DivisionByZero,
@@ -326,6 +329,7 @@ impl fmt::Display for Error {
             ),
             Self::InvalidSourcePath => f.write_str("invalid virtual source path"),
             Self::MissingSource(path) => write!(f, "missing source file {path:?}"),
+            Self::SourceRead(reason) => write!(f, "reading a verified source: {reason}"),
             Self::Inputs(error) => write!(f, "checking flake inputs: {error}"),
             Self::InvalidLock => {
                 f.write_str("expected a version 7 flake lock with only the root node")

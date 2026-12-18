@@ -64,8 +64,14 @@ impl FetchedSources {
             let mut files = BTreeMap::new();
             if raw {
                 // Keep the existing non-executable regular-root check and 64 MiB cap.
-                let (archive, count) = super::cache::verify(reader, hash, limits, id, true)?;
-                remaining.nar_bytes -= archive.nar().len() * copies;
+                let (archive, count) = super::cache::verify(
+                    super::cache::Cached::Reader(reader),
+                    hash,
+                    limits,
+                    id,
+                    true,
+                )?;
+                remaining.nar_bytes -= archive.nar_size() * copies;
                 remaining.entries -= count * copies;
             } else {
                 let name =

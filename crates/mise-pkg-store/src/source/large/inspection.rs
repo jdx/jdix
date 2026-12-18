@@ -230,7 +230,7 @@ impl<R: Read> Sink<R> for Scan<'_> {
     fn directory(&mut self, path: &[u8]) -> io::Result<()> {
         self.insert(path, Metadata::Directory)
     }
-    fn symlink(&mut self, path: &[u8], target: Vec<u8>, _: usize) -> io::Result<()> {
+    fn symlink(&mut self, path: &[u8], target: Vec<u8>, _: usize, _: &R) -> io::Result<()> {
         self.links = self
             .links
             .checked_sub(target.len())

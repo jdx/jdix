@@ -87,7 +87,12 @@ fn real_github_inputs_match_published_nar_hashes() {
     let lock_sha256 = Sha256::digest(LOCK).into();
     let fetched = FetchedSources::fetch(LOCK, lock_sha256, curl).unwrap();
     assert_eq!(fetched.downloads(), 2);
-    let sources = FlakeSources::verify(LOCK, lock_sha256, &fetched.archives()).unwrap();
+    let archives = fetched.archives().unwrap();
+    let archives = archives
+        .iter()
+        .map(|(label, nar)| (label.clone(), nar.as_ref()))
+        .collect();
+    let sources = FlakeSources::verify(LOCK, lock_sha256, &archives).unwrap();
     let utils = sources.source("flake-utils").unwrap();
     assert!(utils.flake_nix().unwrap().contains("systems"));
     assert!(
@@ -206,6 +211,7 @@ fn real_git_inputs_match_published_nar_hashes() {
     assert!(
         fetched
             .nar("systems")
+            .unwrap()
             .unwrap()
             .windows(11)
             .any(|w| w == b"default.nix")

@@ -125,10 +125,10 @@ read -r line < "$tool/data"
 test "$line" = tool
 read -r line < "$NIX_BUILD_TOP/.attr-$ATTR"
 test "$line" = "$out"
-! (printf x > "$tool/data") 2>/dev/null
-! (printf x > "$tool/new") 2>/dev/null
-! (printf x > "$NIX_STORE/escape") 2>/dev/null
-! (read -r line < /etc/hosts) 2>/dev/null
+! (printf x > "$tool/data") 2>/dev/null || exit 1
+! (printf x > "$tool/new") 2>/dev/null || exit 1
+! (printf x > "$NIX_STORE/escape") 2>/dev/null || exit 1
+! (read -r line < /etc/hosts) 2>/dev/null || exit 1
 /bin/sh -c 'exit 0'
 printf scratch > scratch
 test "$("$probe/bin/probe")" = "$tool/data"
@@ -271,6 +271,35 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
     let text = fs::read_to_string(&attrs.path).unwrap();
     assert!(text.contains(&format!("\"multi\":\"{OUT}\"")), "{text}");
     assert!(attrs.references.contains(OUT));
+}
+
+/// Planning binds a reference by its longest prefix that names an input, as
+/// Nix scans references, so text made of name bytes can follow an input's
+/// path. The builder sees it after the private store directory, like the
+/// input itself.
+#[test]
+fn references_continued_by_name_bytes_bind_to_their_input() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let tmp = tempfile::tempdir().unwrap();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let mut doc = document(&format!("{TOOL}.d"));
+    doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+    // An output naming `{TOOL}.d` would fail the reference audit.
+    doc["derivations"][MULTI]["args"][2] = json!(MULTI_SCRIPT.replace(
+        "\"$EXTRA\"",
+        "\"$(test \"$EXTRA\" = \"$tool.d\" && echo bound)\""
+    ));
+    let json = serde_json::to_vec(&doc).unwrap();
+    let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+    let nodes = graph
+        .execute_each_trusted(&mut BuildCache::default(), None)
+        .unwrap();
+    let [(_, multi, _)] = &nodes[..] else {
+        panic!("expected one node")
+    };
+    let text = fs::read_to_string(&multi["out"].object.path).unwrap();
+    assert_eq!(text.lines().nth(3), Some("bound"));
 }
 
 #[test]

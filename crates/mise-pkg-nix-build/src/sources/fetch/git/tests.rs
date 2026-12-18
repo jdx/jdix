@@ -494,7 +494,7 @@ fn fetches_a_shallow_git_input() {
     let lock = lock(shallow(&fixture));
     let server = Server::new(fixture.repo);
     let fetched = fetch(&server, &lock).unwrap();
-    assert_eq!(fetched.nar("src").unwrap(), expected_nar());
+    assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
     assert_eq!(fetched.downloads(), 1);
     assert_eq!(
         *server.log.borrow(),
@@ -523,7 +523,7 @@ fn checks_rev_count_against_history() {
     let mut server = Server::new(fixture.repo);
     server.deltas = true;
     let fetched = fetch(&server, &lock(locked.clone())).unwrap();
-    assert_eq!(fetched.nar("src").unwrap(), expected_nar());
+    assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
     assert_eq!(fetched.git_source_info("src").unwrap().rev_count, Some(4));
     assert_eq!(
         server.log.borrow()[2],
@@ -543,7 +543,7 @@ fn checks_rev_count_against_history() {
     server.mode = Mode::Plain;
     server.log.borrow_mut().clear();
     let fetched = fetch(&server, &lock(locked.clone())).unwrap();
-    assert_eq!(fetched.nar("src").unwrap(), expected_nar());
+    assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
     assert_eq!(
         *server.log.borrow(),
         [
@@ -575,7 +575,7 @@ fn keeps_the_whole_tree_for_dir() {
     let server = Server::new(fixture.repo);
     let fetched = fetch(&server, &lock).unwrap();
     // narHash covers the entire repository, as in Nix.
-    assert_eq!(fetched.nar("src").unwrap(), expected_nar());
+    assert_eq!(fetched.nar("src").unwrap().unwrap(), expected_nar());
 }
 
 #[test]
@@ -895,12 +895,13 @@ fn snapshots_an_unpinned_commit_for_a_locked_fetch() {
     let limits = mise_pkg_store::source::TarballLimits::default();
     let (archive, hash, modified) =
         super::snapshot(&mut send, URL, &rev, None, limits, "fetchTree").unwrap();
-    assert_eq!(archive.nar(), expected_nar());
+    assert_eq!(archive.nar().unwrap(), expected_nar());
     assert_eq!(hash, sri(&expected_nar()));
     assert_eq!(modified, time);
     let (pinned, same, _) =
         super::snapshot(&mut send, URL, &rev, Some(&hash), limits, "fetchTree").unwrap();
-    assert_eq!((pinned, same), (archive, hash));
+    assert_eq!(pinned.nar().unwrap(), archive.nar().unwrap());
+    assert_eq!(same, hash);
     let wrong = sri(b"other");
     assert!(super::snapshot(&mut send, URL, &rev, Some(&wrong), limits, "fetchTree").is_err());
     assert!(super::snapshot(&mut send, URL, "abc", None, limits, "fetchTree").is_err());

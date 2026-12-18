@@ -1,5 +1,5 @@
-use super::{Entry, Indexed, LargeSource, VerifiedSource, io};
-use base64::prelude::*;
+use super::{Entry, LargeSource, Raw, RawKind, VerifiedSource, io};
+use std::borrow::Cow;
 
 impl<'a> LargeSource<'a> {
     /// Re-root an interpolated directory copy at its own NAR boundary.
@@ -67,20 +67,13 @@ impl<'a> LargeSource<'a> {
             index_budget,
             charge,
         )?;
-        Ok(Some(Self(VerifiedSource {
-            entries: view
-                .0
-                .entries
-                .into_iter()
-                .map(|(key, mut indexed)| {
-                    if matches!(indexed.entry, Entry::Directory) {
-                        indexed.node = &[];
-                    }
-                    (key, indexed)
-                })
-                .collect(),
-            ..view.0
-        })))
+        let mut view = view.0;
+        for (_, raw) in view.entries.to_mut() {
+            if matches!(raw.kind, RawKind::Directory) {
+                raw.len = 0;
+            }
+        }
+        Ok(Some(Self(view)))
     }
 
     // Index the subtree at a resolved directory as its own archive, keeping
@@ -98,11 +91,11 @@ impl<'a> LargeSource<'a> {
         // the order of all remaining entries.
         let mut entries = Vec::new();
         let mut insert = |suffix: &[u8],
-                          indexed: &Indexed<'a>,
+                          raw: &Raw,
                           charge: &mut dyn FnMut(usize) -> io::Result<()>|
          -> io::Result<()> {
-            let link_bytes = match &indexed.entry {
-                Entry::Symlink { target } => target.len(),
+            let link_bytes = match raw.kind {
+                RawKind::Symlink { len, .. } => len as usize,
                 _ => 0,
             };
             let bytes = 192 + suffix.len() + link_bytes;
@@ -110,26 +103,7 @@ impl<'a> LargeSource<'a> {
                 .checked_sub(bytes)
                 .ok_or(io::ErrorKind::QuotaExceeded)?;
             charge(bytes)?;
-            let entry = match &indexed.entry {
-                Entry::Directory => Entry::Directory,
-                Entry::Regular {
-                    contents,
-                    executable,
-                } => Entry::Regular {
-                    contents,
-                    executable: *executable,
-                },
-                Entry::Symlink { target } => Entry::Symlink {
-                    target: target.clone(),
-                },
-            };
-            entries.push((
-                Box::<[u8]>::from(suffix),
-                Indexed {
-                    entry,
-                    node: indexed.node,
-                },
-            ));
+            entries.push((Box::<[u8]>::from(suffix), *raw));
             Ok(())
         };
         insert(b"", self.indexed(resolved)?, &mut charge)?;
@@ -137,7 +111,7 @@ impl<'a> LargeSource<'a> {
             "" => Vec::new(),
             dir => format!("{dir}/").into_bytes(),
         };
-        for (key, indexed) in self.0.entries_from(&prefix) {
+        for (key, raw) in self.0.entries_from(&prefix) {
             let Some(suffix) = key.strip_prefix(prefix.as_slice()) else {
                 break;
             };
@@ -146,17 +120,17 @@ impl<'a> LargeSource<'a> {
                 continue;
             }
             if include(suffix) {
-                insert(suffix, indexed, &mut charge)?;
+                insert(suffix, raw, &mut charge)?;
             } else {
                 // A filtered view still scans what the filter removed.
                 charge(32 + suffix.len())?;
             }
         }
-        Ok(Self(VerifiedSource {
-            nar_hash: format!("sha256-{}", BASE64_STANDARD.encode(digest)),
+        Ok(Self(VerifiedSource::from_parts(
             digest,
             nar_size,
-            entries,
-        }))
+            Cow::Owned(entries),
+            self.0.backing,
+        )))
     }
 }

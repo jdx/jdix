@@ -116,10 +116,15 @@ impl FetchedSources {
 }
 
 fn sources(snapshots: &[(FetchPin, PinnedArchive)]) -> Result<ShallowGitSources<'_>, BuildError> {
+    // Snapshots built from fetched Git objects are always resident.
     let pairs = snapshots
         .iter()
-        .map(|(pin, a)| (pin, a.nar()))
-        .collect::<Vec<_>>();
+        .map(|(pin, a)| {
+            a.resident_nar()
+                .map(|nar| (pin, nar))
+                .ok_or_else(|| BuildError::Invalid("shallow Git snapshot is not resident".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     ShallowGitSources::from_trusted_pins(&pairs)
 }
 
@@ -318,7 +323,7 @@ fn load<R: Read>(
         *limits,
         LABEL,
     )?;
-    limits.nar_bytes -= archive.nar().len();
+    limits.nar_bytes -= archive.nar_size();
     limits.entries -= count;
     if downloaded {
         cache.store(pin, &bytes)?;
