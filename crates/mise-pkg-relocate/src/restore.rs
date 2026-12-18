@@ -151,7 +151,8 @@ fn restore_node(
             Ok(())
         }
         FileType::RegularFile => {
-            let executable = meta.st_mode & 0o111 != 0;
+            // As in a NAR, only the owner's execute bit counts.
+            let executable = meta.st_mode & 0o100 != 0;
             // Non-blocking, so that a FIFO swapped in cannot stall the open.
             let mut reader = File::from(input.open(OFlags::RDONLY | OFlags::NONBLOCK, &meta)?);
             let (changed, image) = {

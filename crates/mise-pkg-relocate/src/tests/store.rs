@@ -235,3 +235,27 @@ fn restore_never_follows_entries_swapped_for_links() {
     // The walk raced the swaps rather than only ever failing early.
     assert!(restored > 0);
 }
+
+/// As in a NAR, a restored file is executable when its owner may execute
+/// it, whatever the other bits say.
+#[test]
+fn restore_takes_the_owner_execute_bit() {
+    let store = store_dir();
+    let built = store.path().join(&OUT[11..]);
+    fs::create_dir(&built).unwrap();
+    for (name, mode) in [("group", 0o641), ("owner", 0o744)] {
+        fs::write(built.join(name), "x").unwrap();
+        fs::set_permissions(built.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let targets = tempfile::tempdir().unwrap();
+    let target = targets.path().join("out");
+    restore_store(&built, &target, store.path()).unwrap();
+    let mode = |name: &str| {
+        fs::metadata(target.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!((mode("group"), mode("owner")), (0o644, 0o755));
+}

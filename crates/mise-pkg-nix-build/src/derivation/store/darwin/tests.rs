@@ -224,6 +224,7 @@ fn signed(path: &Path) -> bool {
 #[test]
 fn builds_in_a_relocated_store_and_restores_original_paths() {
     let _serial = serial();
+    let _placed = Placed::claim();
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let json = serde_json::to_vec(&document("plain")).unwrap();
@@ -275,6 +276,7 @@ fn builds_in_a_relocated_store_and_restores_original_paths() {
 #[test]
 fn outputs_naming_the_canonical_store_directory_fail() {
     let _serial = serial();
+    let _placed = Placed::claim();
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     // The builder can spell the private directory through /private.
@@ -298,6 +300,7 @@ fn outputs_naming_the_canonical_store_directory_fail() {
 #[test]
 fn failed_builders_report_their_status() {
     let _serial = serial();
+    let _placed = Placed::claim();
     let tmp = tempfile::tempdir().unwrap();
     let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let mut doc = document("");
@@ -327,9 +330,10 @@ fn build_name() -> String {
     format!(".build-{}", hex::encode(&digest[..16]))
 }
 
-/// Removes whatever a test placed at [MULTI_STORE], even on a panic. Only
-/// [Placed::claim] makes one, after taking a lock file no other test run
-/// holds and finding nothing at the path.
+/// Removes whatever a test placed at [MULTI_STORE], even on a panic. Every
+/// test that builds [MULTI] holds one. Only [Placed::claim] makes one,
+/// after taking a lock file no other test run holds and finding nothing at
+/// the path.
 struct Placed(PathBuf);
 
 impl Placed {

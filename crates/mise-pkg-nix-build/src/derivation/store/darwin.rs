@@ -108,14 +108,22 @@ impl StorePlan {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 found => found?,
             };
-            let marked = rustix::fs::lgetxattr_query(&store, MARKER).is_ok();
+            // The build holding the directory may remove it at any point.
+            let marked = match rustix::fs::lgetxattr_query(&store, MARKER) {
+                Ok(_) => true,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(_) => false,
+            };
             if !found.is_dir() || found.uid() != uid || found.mode() & 0o7777 != 0o700 || !marked {
                 return Err(Invalid(format!(
                     "{} is not a private store directory of this user",
                     store.display()
                 )));
             }
-            let other = fs::File::open(&store)?;
+            let other = match fs::File::open(&store) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
             other.lock()?;
             match store.symlink_metadata() {
                 Ok(now) if (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
@@ -218,6 +226,9 @@ impl StorePlan {
         drop(sandboxed);
         let (finished, logged) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        // Stop the reader on every return, also an early error while a
+        // process that left the group holds the log open.
+        let _stop = StopOnDrop(stop.clone());
         let reader = thread::spawn({
             let stop = stop.clone();
             move || {
@@ -304,6 +315,15 @@ impl StorePlan {
         }
         result.push_str(&value[copied..]);
         Ok(result)
+    }
+}
+
+/// Sets its flag when dropped.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
