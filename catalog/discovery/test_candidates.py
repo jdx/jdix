@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import acquire_updates, candidates, collect, discover
+from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, plan_jobs
 from catalog.discovery.capture import digest
 from tools import native_batches
 
@@ -221,6 +222,190 @@ class Replay(unittest.TestCase):
         acquire_updates.acquire(path, digest(raw), self.capture, self.root / "upstream",
                                 jobs_limit=jobs_limit, job_offset=job_offset, narinfos=0,
                                 github_requests=github_requests)
+
+    def advance_daily(self, name, *, jobs=2, receipts=None):
+        source, _, _, _ = collect.release_inputs(self.capture / "inputs")
+        progress = self.root / "daily-progress"
+        progress.mkdir(mode=0o700, exist_ok=True)
+        return daily_scan.advance(
+            self.capture, progress, self.root / name, self.approved, self.approved_hash,
+            source=source, shard=plan_jobs.bucket_for("new"), jobs=jobs, narinfos=0,
+            checks=[(self.system, "a" * 64, "b" * 64)], receipts=receipts or {},
+        )
+
+    def test_daily_checkpoint_resumes_exact_jobs_after_interruption(self):
+        self.narinfo(self.new, [])
+        with patch.object(daily_scan, "collect", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.advance_daily("attempt")
+        journal = self.root / "daily-progress" / "state.json"
+        checkpoint = candidates.decode(journal.read_bytes())
+        self.assertEqual(checkpoint["pending"]["jobs"], ["new.aarch64-darwin"])
+        self.assertEqual(checkpoint["pending"]["retries"], [])
+
+        with patch.object(collect.Transport, "get", side_effect=candidates.Missing("http_404")) as fetch:
+            summary = self.advance_daily("retry")
+        fetch.assert_called_once()
+        self.assertEqual(summary["attempted"], {"new.aarch64-darwin": "http_404"})
+        self.assertTrue(summary["complete"])
+        self.assertFalse(summary["approved"])
+        native_name = "native-x86_64-linux.json"
+        plan = candidates.decode((self.root / "retry" / native_name).read_bytes())
+        job = plan["batches"][0][0]
+        self.assertEqual(job["resolution"]["tool"], "new")
+        self.assertEqual(plan["remaining_jobs"], 0)
+        obj, = job["closure"].values()
+        self.assertEqual(plan["closure"], dict(objects=1, archive_bytes=obj["file_bytes"], nar_bytes=obj["nar_bytes"]))
+        failing = self.root / "failure.json"
+        passing = self.root / "success.json"
+        expired = self.root / "expired.json"
+        for path, passed, expiry in ((failing, False, 4_000_000_000), (passing, True, 4_000_000_000), (expired, False, 1)):
+            path.write_bytes(encode([dict(test_sha256=job["test_sha256"], expires_at=expiry, passed=passed)]))
+        sources = [(path, digest(path.read_bytes())) for path in (passing, failing, expired)]
+        with patch.object(collect.Transport, "get") as fetch:
+            summary = self.advance_daily("finished", receipts={self.system: sources})
+        fetch.assert_not_called()
+        self.assertFalse(summary["attempted"])
+        plan = candidates.decode((self.root / "finished" / native_name).read_bytes())
+        self.assertEqual(plan["batches"], [])
+        self.assertEqual(plan["held_receipts"], 1)
+        self.assertEqual(plan["reused_passing_receipts"], 0)
+        self.advance_daily("reuse", receipts={self.system: [sources[0], sources[2]]})
+        plan = candidates.decode((self.root / "reuse" / native_name).read_bytes())
+        self.assertEqual(plan["batches"], [])
+        self.assertEqual(plan["held_receipts"], 0)
+        self.assertEqual(plan["reused_passing_receipts"], 1)
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.advance_daily("unverified", receipts={self.system: [(passing, "0" * 64)]})
+
+    def test_daily_retry_budget_preserves_unattempted_jobs(self):
+        darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"
+        budget = "request_budget_cache.nixos.org"
+        outcomes = [
+            {darwin: "http_503", linux: budget},
+            {darwin: budget, linux: budget},
+            {darwin: "http_503", linux: "http_503"},
+            {linux: "signed_closure"},
+        ]
+        with patch.object(daily_scan, "collect", side_effect=outcomes) as collect_batch:
+            for step in ("first", "second"):
+                summary = self.advance_daily(step)
+                self.assertEqual(summary["pending_jobs"], [darwin, linux])
+                self.assertEqual(summary["retry_jobs"], [darwin])
+                self.assertEqual(summary["held"], 0)
+                self.assertFalse(summary["complete"])
+            third = self.advance_daily("third")
+            self.assertEqual(third["pending_jobs"], [linux])
+            self.assertEqual(third["retry_jobs"], [linux])
+            self.assertEqual(third["held"], 1)
+            self.assertFalse(third["complete"])
+            fourth = self.advance_daily("fourth")
+        self.assertEqual([call.args[1] for call in collect_batch.call_args_list], [[darwin, linux]] * 3 + [[linux]])
+        self.assertTrue(fourth["complete"])
+        self.assertEqual(fourth["held"], 1)
+
+    def test_daily_scan_clears_holds_when_later_observations_repair_a_closure(self):
+        darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"
+        with patch.object(daily_scan, "collect", return_value={darwin: "http_404", linux: "http_404"}):
+            self.assertEqual(self.advance_daily("held")["held"], 2)
+        self.narinfo(self.new, [self.dependency])
+        with patch.object(daily_scan, "collect") as collect_batch:
+            with patch.object(daily_scan, "sync_snapshot", side_effect=OSError("sync failed")):
+                with self.assertRaisesRegex(OSError, "sync failed"):
+                    self.advance_daily("interrupted-repair")
+            state = candidates.decode((self.root / "daily-progress" / "state.json").read_bytes())
+            self.assertEqual(len(state["held"]), 2)
+            result = self.advance_daily("repaired")
+        collect_batch.assert_not_called()
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["held"], 1)
+        state = candidates.decode((self.root / "daily-progress" / "state.json").read_bytes())
+        self.assertEqual(state["held"], {darwin: "http_404"})
+
+    def test_daily_scan_replays_recorded_retry_if_output_ancestry_sync_fails(self):
+        sync = daily_scan.sync_directory
+        ancestor = self.root / "new-parent"
+        (ancestor / "output").mkdir(parents=True)
+
+        def unavailable(path):
+            if path == ancestor:
+                raise OSError("output ancestry sync failed")
+            sync(path)
+
+        outcomes = {"new.aarch64-darwin": "http_503", "new.x86_64-linux": "http_503"}
+        with patch.object(daily_scan, "collect", return_value=outcomes) as collect_batch:
+            self.assertEqual(self.advance_daily("first-attempt")["retry_jobs"], list(outcomes))
+            with patch.object(daily_scan, "sync_directory", side_effect=unavailable):
+                with self.assertRaisesRegex(OSError, "output ancestry sync failed"):
+                    self.advance_daily("new-parent/output/interrupted-sync")
+            state = candidates.decode((self.root / "daily-progress" / "state.json").read_bytes())
+            self.assertFalse(state["complete"])
+            self.assertEqual(state["pending"]["attempted"], outcomes)
+            result = self.advance_daily("new-parent/output/finished-sync", jobs=1)
+        self.assertEqual(collect_batch.call_count, 2)
+        self.assertEqual(result["attempted"], outcomes)
+        self.assertEqual(result["held"], 2)
+        self.assertTrue(result["complete"])
+
+    def test_daily_scan_retains_complete_output_when_an_ancestor_denies_sync(self):
+        self.check_retained_output(shared=True)
+
+    def test_daily_scan_retains_complete_output_without_hard_links(self):
+        with patch.object(daily_scan.os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+            self.check_retained_output(shared=False)
+
+    def check_retained_output(self, shared):
+        ancestor = self.root / "traverse-only"
+        ancestor.mkdir(mode=0o300)
+        self.addCleanup(ancestor.chmod, 0o700)
+        sync = daily_scan.sync_directory
+        document = daily_scan.document
+
+        def denied(path):
+            if path == ancestor:
+                raise PermissionError("ancestor is traverse-only")
+            sync(path)
+
+        def interrupted(path, value):
+            if path.name == "state.json" and value["complete"]:
+                raise OSError("checkpoint commit interrupted")
+            document(path, value)
+
+        outcomes = [{"new.aarch64-darwin": "http_404"}, {"new.x86_64-linux": "http_404"}]
+        with patch.object(daily_scan, "sync_directory", side_effect=denied), patch.object(
+            daily_scan, "collect", side_effect=outcomes,
+        ) as collect_batch:
+            first = self.advance_daily("traverse-only/first", jobs=1)
+            with patch.object(daily_scan, "document", side_effect=interrupted):
+                with self.assertRaisesRegex(OSError, "checkpoint commit interrupted"):
+                    self.advance_daily("traverse-only/interrupted")
+            saved = candidates.decode((ancestor / "interrupted" / "result.json").read_bytes())
+            result = self.advance_daily("traverse-only/report")
+            completed = self.advance_daily("traverse-only/completed")
+        self.assertEqual(collect_batch.call_count, 2)
+        self.assertTrue(result["complete"])
+        self.assertEqual(saved, result)
+        self.assertNotIn("retained_output", completed)
+        public = ancestor / "report"
+        retained = Path(result["retained_output"])
+        earlier = Path(first["retained_output"])
+        self.assertNotEqual(retained, earlier)
+        self.assertEqual((retained / "candidates/inventory.json").samefile(earlier / "candidates/inventory.json"), shared)
+        self.assertEqual(set(retained.parent.glob("output-*")), {earlier, retained})
+        self.assertEqual(retained.parent, self.root / "daily-progress")
+        files = {path.relative_to(public): path.read_bytes() for path in public.rglob("*") if path.is_file()}
+        retained_files = {path.relative_to(retained): path.read_bytes() for path in retained.rglob("*") if path.is_file()}
+        self.assertEqual(files, retained_files)
+        self.assertIn(Path("native-x86_64-linux.json"), files)
+        self.assertIn(Path("candidates/manifest.json"), files)
+        self.assertEqual(candidates.decode(files[Path("result.json")]), result)
+
+    def test_recreated_capture_gets_its_own_daily_progress(self):
+        generation = daily_scan.capture_generation(self.capture)
+        self.assertEqual(daily_scan.capture_generation(self.capture), generation)
+        fresh = self.root / "recreated"
+        fresh.mkdir(mode=0o700)
+        self.assertNotEqual(daily_scan.capture_generation(fresh), generation)
 
     def test_acquires_update_evidence_with_a_resumable_budget(self):
         old = "0" * 40
