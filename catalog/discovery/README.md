@@ -205,7 +205,9 @@ signing or native execution steps.
 Each run restores the latest successful main run of this workflow, checks
 the artifact digest and the inventory of workspace files, then advances up
 to six pages of 20 jobs and 128 cache requests each. Throttling and pending
-retries stop the run early. The runner carries only the active release into
+retries stop the run early. No new page starts after the first 20 minutes
+of the 45-minute job, leaving time for the final page and artifact upload.
+The runner carries only the active release into
 the next artifact. A new approval digest starts a new sweep. A completed
 sweep allows a fresh channel lookup on the next run.
 
@@ -216,7 +218,8 @@ review. All evidence comes from public sources. Treat artifacts as public,
 unapproved data. Never add secrets or private receipts to this workspace.
 
 Artifacts expire after three days. Use a new dispatch to retry a failed
-run. If the last successful artifact has expired or is missing, recovery
+run. Disabled schedule ticks with a confirmed skipped job are ignored.
+If the last successful artifact has expired or is missing, recovery
 stops. Dispatch with `restart` only to abandon that progress and begin
 again. The workflow limits the uncompressed upload to 1 GiB.
 

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryFile
+import time
 from zipfile import ZipFile
 
 from catalog.discovery import daily_scan
@@ -29,17 +30,26 @@ def api(path):
 def previous(run_id, run_number):
     current = api(f"runs/{run_id}")
     require(current["path"] == WORKFLOW and current["run_number"] == run_number, "wrong discovery workflow")
-    runs = api(f"workflows/{current['workflow_id']}/runs?branch=main&status=success&per_page=1")
-    require(runs["workflow_runs"], "no successful checkpoint; dispatch with restart to initialize")
-    run = runs["workflow_runs"][0]
-    require(
-        run["workflow_id"] == current["workflow_id"] and run["path"] == WORKFLOW
-        and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
-        and run["head_branch"] == "main" and run["event"] in {"schedule", "workflow_dispatch"}
-        and run["run_number"] < run_number and run["run_attempt"] == 1 and run["conclusion"] == "success",
-        "untrusted or newer discovery run",
-    )
-    items = api(f"runs/{run['id']}/artifacts")
+    # Three days of retention span at most twelve six-hour schedule ticks.
+    runs = api(f"workflows/{current['workflow_id']}/runs?branch=main&status=success&per_page=20")
+    for run in runs["workflow_runs"]:
+        require(
+            run["workflow_id"] == current["workflow_id"] and run["path"] == WORKFLOW
+            and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
+            and run["head_branch"] == "main" and run["event"] in {"schedule", "workflow_dispatch"}
+            and run["run_number"] < run_number and run["run_attempt"] == 1 and run["conclusion"] == "success",
+            "untrusted or newer discovery run",
+        )
+        items = api(f"runs/{run['id']}/artifacts")
+        if run["event"] == "schedule" and items["total_count"] == 0 and not items["artifacts"]:
+            jobs = api(f"runs/{run['id']}/jobs")
+            if jobs["total_count"] == len(jobs["jobs"]) == 1:
+                job = jobs["jobs"][0]
+                if job["name"] == "scan" and job["conclusion"] == "skipped":
+                    continue
+        break
+    else:
+        raise ValueError("no successful checkpoint; dispatch with restart to initialize")
     require(items["total_count"] == len(items["artifacts"]) == 1, "expected one checkpoint artifact")
     item = items["artifacts"][0]
     require(
@@ -96,10 +106,17 @@ def restore(root):
         unpack(archive, root)
 
 
-def scan(root, cli):
+def scan(root, cli, *, started=None):
     workspace = root / "workspace"
     report = root / "report"
+    # A final page can spend ten minutes collecting. Leave fifteen more
+    # minutes of the 45-minute job for replay, checkpointing and upload.
+    if started is None:
+        started = time.time()
     for page in range(PAGES):
+        if time.time() >= started + 20 * 60:
+            require(page > 0, "insufficient time to start a discovery page")
+            break
         if page:
             shutil.rmtree(report)
         result = daily_scan.run("current", workspace, report, cli, shard=None, jobs=20, narinfos=128,
@@ -128,6 +145,6 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "restore":
         restore(Path(sys.argv[2]))
     elif len(sys.argv) == 4 and sys.argv[1] == "scan":
-        scan(Path(sys.argv[2]), Path(sys.argv[3]))
+        scan(Path(sys.argv[2]), Path(sys.argv[3]), started=float(os.environ.get("DISCOVERY_STARTED", time.time())))
     else:
         sys.exit("usage: scheduled restore ROOT | scheduled scan ROOT CLI")

@@ -41,6 +41,19 @@ class Checkpoints(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "restart"):
                 scheduled.previous(22, 2)
 
+    def test_only_a_confirmed_skipped_scan_can_lack_an_artifact(self):
+        current = dict(self.current, run_number=3)
+        runs = dict(workflow_runs=[dict(self.run, id=12, run_number=2), self.run])
+        for conclusion in ("skipped", "success"):
+            jobs = dict(total_count=1, jobs=[dict(name="scan", conclusion=conclusion)])
+            replies = [current, runs, dict(total_count=0, artifacts=[]), jobs, self.responses()[-1]]
+            with patch.object(scheduled, "api", side_effect=replies):
+                if conclusion == "skipped":
+                    self.assertEqual(scheduled.previous(22, 3), self.item)
+                else:
+                    with self.assertRaisesRegex(ValueError, "expected one checkpoint"):
+                        scheduled.previous(22, 3)
+
     def archive(self, path, *, data=b"seed"):
         buf = BytesIO()
         with ZipFile(buf, "w") as bundle:
@@ -91,3 +104,16 @@ class Checkpoints(unittest.TestCase):
                 scheduled.scan(root, None)
                 self.assertEqual(scan.call_count, calls)
                 self.assertTrue((root / "checkpoint.json").exists())
+
+        root = self.root / "slow"
+        root.mkdir()
+        with (
+            patch.object(scheduled.daily_scan, "run", side_effect=page) as scan,
+            patch.object(scheduled, "time") as clock,
+        ):
+            complete, outcome = False, "signed_closure"
+            clock.time.side_effect = [900, 1200]
+            scheduled.scan(root, None, started=0)
+            self.assertEqual(scan.call_count, 1)
+            self.assertTrue((root / "report").is_dir())
+            self.assertTrue((root / "checkpoint.json").exists())
