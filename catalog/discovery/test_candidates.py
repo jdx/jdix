@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import lzma
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -232,6 +233,53 @@ class Replay(unittest.TestCase):
             source=source, shard=plan_jobs.bucket_for("new"), jobs=jobs, narinfos=0,
             checks=[(self.system, "a" * 64, "b" * 64)], receipts=receipts or {},
         )
+
+    def test_current_release_follows_channel_only_between_verified_sweeps(self):
+        workspace = self.root / "worker"
+        release = workspace / self.release
+        workspace.mkdir(mode=0o700)
+        release.mkdir(mode=0o700)
+        self.capture.rename(release / "capture")
+        self.stack.enter_context(patch.object(daily_scan, "reviewed_baseline",
+                                             return_value=(self.approved, self.approved_hash)))
+        channel = self.stack.enter_context(patch.object(daily_scan.release_locations, "current_release",
+                                                       return_value=self.release))
+        revision = self.stack.enter_context(patch.object(daily_scan.release_locations, "revision_at",
+                                                        return_value="0" * 40))
+
+        def scan(name):
+            return daily_scan.run("current", workspace, self.root / name, None, shard=plan_jobs.bucket_for("new"),
+                                  jobs=2, narinfos=0, checks=[], receipts={})
+
+        with self.assertRaisesRegex(ValueError, "channel revision differs"):
+            scan("wrong")
+        self.assertFalse(list(workspace.glob("current-*.json")))
+        revision.return_value = self.revision
+        with patch.object(daily_scan, "collect", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                scan("first")
+        workspace = shutil.copytree(workspace, self.root / "restored")
+        channel.reset_mock()
+        channel.side_effect = OSError("channel unavailable")
+        marker = workspace / self.release / "capture" / ".generation"
+        generation = marker.read_bytes()
+        marker.write_bytes(b"0" * 32)
+        with self.assertRaisesRegex(ValueError, "pinned sweep identity changed"):
+            scan("changed")
+        marker.write_bytes(generation)
+        ledger = marker.parent / "inputs" / "sources.jsonl"
+        original = ledger.read_bytes()
+        ledger.write_bytes(original.replace(b"{", b"{ ", 1))
+        with self.assertRaisesRegex(ValueError, "pinned sweep identity changed"):
+            scan("changed-inputs")
+        ledger.write_bytes(original)
+        outcomes = {"new.aarch64-darwin": "http_404", "new.x86_64-linux": "http_404"}
+        with patch.object(daily_scan, "collect", return_value=outcomes):
+            self.assertTrue(scan("resumed")["complete"])
+        channel.assert_not_called()
+        with self.assertRaisesRegex(OSError, "channel unavailable"):
+            scan("next")
+        channel.assert_called_once_with()
 
     def test_daily_checkpoint_resumes_exact_jobs_after_interruption(self):
         self.narinfo(self.new, [])
