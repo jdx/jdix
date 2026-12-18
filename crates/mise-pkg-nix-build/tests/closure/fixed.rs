@@ -512,11 +512,10 @@ fn a_usable_sibling_fetches_a_shared_fixed_output() {
 }
 
 #[test]
-fn a_source_for_another_build_does_not_change_the_chosen_sibling() {
-    // The package also reads a local source, and the first sibling names that
-    // same source as its mirrors list. Planning skipped that sibling, as the
-    // list is not in the cache, so the graph must not fetch through it, even
-    // though the bound list would make it usable.
+fn a_local_mirrors_list_is_staged_with_the_sources() {
+    // The first sibling's mirrors list is not in the cache, but it is a local
+    // source, as a copy from a flake input is. Planning reads it from its NAR
+    // and chooses that sibling, and the graph fetches through the same list.
     let text = b"declare -a _mirror_demo=(https://mirror.invalid/pub/)\n";
     let mut nar = Vec::new();
     token(&mut nar, b"nix-archive-1");
@@ -528,25 +527,28 @@ fn a_source_for_another_build_does_not_change_the_chosen_sibling() {
     first["inputs"]["srcs"] = json!([base(&list)]);
     first["structuredAttrs"]["urls"] = json!(["mirror://demo/src.txt"]);
     first["structuredAttrs"]["mirrorsListFile"] = json!(list);
-    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
-    root["inputs"]["srcs"] = json!([base(BUILDER), base(&list)]);
     closure.sources.insert(list.clone());
 
     let mut cache = FakeCache::new();
     populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    let plan_with = |nar: &[u8], dirs: &Dirs| {
+        ClosurePlan::with_sources(
+            &closure,
+            Some("out"),
+            &cache.client(),
+            &dirs.store,
+            &dirs.builds,
+            &BTreeMap::from([(list.clone(), nar)]),
+            |key| cache.fetch(key),
+        )
+    };
     let dirs = Dirs::new();
-    let plan = ClosurePlan::with_sources(
-        &closure,
-        Some("out"),
-        &cache.client(),
-        &dirs.store,
-        &dirs.builds,
-        &BTreeMap::from([(list.clone(), nar.as_slice())]),
-        |key| cache.fetch(key),
-    )
-    .unwrap();
-    assert_eq!(plan.fetches(), [SRC2_DRV]);
-    let upstream = Upstream::new(SRC2_URL, b"tampered source\n");
+    let plan = plan_with(&nar, &dirs).unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+    assert!(!cache.requested(&list));
+    assert!(plan.objects().any(|o| o.store_path == list));
+    let mirrored = "https://mirror.invalid/pub/src.txt";
+    let upstream = Upstream::new(mirrored, b"tampered source\n");
     let error = plan
         .execute_trusted(
             &mut BuildCache::default(),
@@ -556,10 +558,67 @@ fn a_source_for_another_build_does_not_change_the_chosen_sibling() {
         )
         .err()
         .unwrap();
-    // The chosen sibling's URL was fetched and hash-checked, not the list.
+    // The chosen sibling's mirror URL was fetched and hash-checked.
     assert!(
-        matches!(&error, BuildError::Fixed { drv, .. } if drv == base(SRC2_DRV)),
+        matches!(&error, BuildError::Fixed { drv, .. } if drv == base(SRC_DRV)),
         "{error}"
     );
-    assert_eq!(upstream.requested(), [SRC2_URL]);
+    assert_eq!(upstream.requested(), [mirrored]);
+
+    // A local list whose bytes do not match its store path fails closed.
+    let mut other = Vec::new();
+    token(&mut other, b"nix-archive-1");
+    encode(
+        &mut other,
+        &Node::File(
+            b"declare -a _mirror_demo=(https://evil.invalid/)\n".to_vec(),
+            false,
+        ),
+    );
+    let error = plan_with(&other, &Dirs::new()).err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m.contains(&list)),
+        "{error}"
+    );
+
+    // An executable list is read like the cached one would be.
+    let mut executable = Vec::new();
+    token(&mut executable, b"nix-archive-1");
+    encode(&mut executable, &Node::File(text.to_vec(), true));
+    let list_x =
+        mise_pkg_store::identity::nar("mirrors-list", Sha256::digest(&executable).into(), &[])
+            .unwrap();
+    let mut closure_x = closure.clone();
+    let first = &mut closure_x.derivations.get_mut(SRC_DRV).unwrap().json;
+    first["inputs"]["srcs"] = json!([base(&list_x)]);
+    first["structuredAttrs"]["mirrorsListFile"] = json!(list_x);
+    closure_x.sources.insert(list_x.clone());
+    let dirs = Dirs::new();
+    let plan = ClosurePlan::with_sources(
+        &closure_x,
+        Some("out"),
+        &cache.client(),
+        &dirs.store,
+        &dirs.builds,
+        &BTreeMap::from([(list_x.clone(), executable.as_slice())]),
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    assert_eq!(plan.fetches(), [SRC_DRV]);
+
+    // A local list that is not a single file leaves the choice to the
+    // sibling, whose URL needs no list.
+    let mut directory = Vec::new();
+    token(&mut directory, b"nix-archive-1");
+    encode(&mut directory, &Node::Dir(Vec::new()));
+    let dirs = Dirs::new();
+    let plan = plan_with(&directory, &dirs).unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
+    // So does a list larger than a cached one may be.
+    let mut large = Vec::new();
+    token(&mut large, b"nix-archive-1");
+    encode(&mut large, &Node::File(vec![b'#'; (1 << 20) + 1], false));
+    let dirs = Dirs::new();
+    let plan = plan_with(&large, &dirs).unwrap();
+    assert_eq!(plan.fetches(), [SRC2_DRV]);
 }

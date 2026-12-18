@@ -315,7 +315,14 @@ fn load<R: Read>(
         .checked_sub(consumed)
         .ok_or_else(|| BuildError::Invalid("shallow Git pack exceeds remaining budget".into()))?;
     let objects = pack::parse(&bytes, fetch.limits).map_err(fail)?;
-    let (archive, count) = verify_tree(&objects, rev, Some(time), &pin.nar_hash, *limits, LABEL)?;
+    let (archive, count, _) = verify_tree(
+        &objects,
+        rev,
+        Some(time),
+        Some(&pin.nar_hash),
+        *limits,
+        LABEL,
+    )?;
     limits.nar_bytes -= archive.nar_size();
     limits.entries -= count;
     if downloaded {

@@ -16,11 +16,13 @@ mod cache;
 mod declarations;
 mod eval;
 mod git;
+mod locked;
 pub use cache::SourceCache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use git::demand::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
+pub use locked::{LockedFetchPolicy, LockedFetches};
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,
 /// downloaded through a caller-supplied transport and checked against each

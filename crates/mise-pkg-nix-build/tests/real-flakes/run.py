@@ -106,10 +106,18 @@ def prlimit():
     return ["prlimit", f"--as={MEMORY}", "--core=0", "--"]
 
 
-class Nix:
-    """Official Nix in a network-less sandbox with a private chroot store."""
+# DNS and CA certificates for `--fetch`, which shares the host network.
+CERTS = "/etc/ssl/certs/ca-certificates.crt"
+ONLINE_MOUNTS = ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
+                 "--ro-bind", "/etc/ssl", "/etc/ssl"]
 
-    def __init__(self, data):
+
+class Nix:
+    """Official Nix in a network-less sandbox with a private chroot store.
+    With `online`, the sandbox shares the network so Nix can fill its own
+    fetcher cache for sources that evaluation fetches."""
+
+    def _unpack(self, data):
         self.data = data
         self.store = data / "nix" / "store"
         if not (self.store / NIX[len("/nix/store/"):]).exists():
@@ -124,18 +132,34 @@ class Nix:
                 check=True,
             )
 
+    def __init__(self, data, online=False):
+        self.online = online
+        self._unpack(data)
+
     def command(self, work, project, args, extra_mounts=(), program=NIX):
         mounts = []
         for source, target in extra_mounts:
             mounts += ["--ro-bind", str(source), target]
+        options = NIX_OPTIONS if program == NIX else []
+        network = []
+        if self.online and program == NIX:
+            # Only to fill Nix's own fetcher cache in the work directory.
+            # Its shallow Git fetches run the host's `git`.
+            options = [o for o in options if o != "--offline"]
+            network = ONLINE_MOUNTS + [
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+                "--setenv", "PATH", "/usr/bin", "--setenv", "NIX_SSL_CERT_FILE", CERTS,
+            ]
         return [
-            "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+            "/usr/bin/bwrap", "--unshare-all", *(["--share-net"] if network else []),
+            "--die-with-parent", "--new-session",
             "--clearenv", "--ro-bind", str(self.store), "/nix/store",
-            "--ro-bind", str(project), "/project", *mounts,
+            "--ro-bind", str(project), "/project", *mounts, *network,
             "--bind", str(work), "/work", "--chdir", "/work", "--proc", "/proc",
             "--dev", "/dev", "--setenv", "HOME", "/work/home", "--setenv", "TMPDIR", "/work/tmp",
             "--setenv", "NIX_REMOTE", "/work/root", "--setenv", "NIX_CONFIG", "",
-        ], [program, *(NIX_OPTIONS if program == NIX else []), *args]
+        ], [program, *options, *args]
 
     def run(self, work, project, args, out, err, extra_mounts=(), program=NIX, stdin=None):
         with open(out, "wb") as stdout, open(err, "wb") as stderr:
@@ -207,12 +231,17 @@ def nix_attribute(names, kind):
 
 
 def graph(document):
-    """Normalize a `nix derivation show --recursive` document and find its root."""
+    """Normalize a `nix derivation show --recursive` document and find its root.
+
+    A derivation that names another one only as a source, as
+    `unsafeDiscardOutputDependency` makes it, still references it."""
     derivations = document.get("derivations", document)
     referenced = set()
     for drv in derivations.values():
         inputs = drv.get("inputs", {}).get("drvs", drv.get("inputDrvs", {}))
         referenced.update(inputs)
+        sources = drv.get("inputs", {}).get("srcs", drv.get("inputSrcs", []))
+        referenced.update(strip(s) for s in sources if s.endswith(".drv"))
     roots = sorted(set(derivations) - referenced)
     return derivations, roots
 
@@ -240,15 +269,20 @@ def compare(native_doc, nix_doc, nix_root):
     }
 
 
-def native_command(data, binary, pid, kind, name, out):
+def native_command(data, binary, pid, kind, name, out, online=False):
+    """With `online`, the tool may download sources that evaluation locks
+    itself into the NAR cache. Otherwise it has no network and reads the
+    cache only."""
     project = data / "git" / pid
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
+    network = ["--share-net", *ONLINE_MOUNTS, "--setenv", "REAL_FLAKES_FETCH", "1"] if online else []
     return [
-        "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+        "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", *network,
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64",
         "/lib64", "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev",
         "--tmpfs", "/tmp", "--ro-bind", str(binary), "/real-flakes",
-        "--ro-bind", str(project), "/project", "--ro-bind", str(data / "nars"), "/nars",
+        "--ro-bind", str(project), "/project",
+        "--bind" if online else "--ro-bind", str(data / "nars"), "/nars",
         "--ro-bind", str(data / "git" / f"{pid}.tracked"), "/tracked",
         "--bind", str(out.parent), "/out", "--setenv", "HOME", "/tmp",
     ], ["/real-flakes", "eval", "/nars", kind, name, f"/out/{out.name}",
@@ -293,7 +327,8 @@ def run_project(data, binary, nix, pid, slug, kinds):
         # Native, with the same selection rule as the CLI.
         native_out = out / f"{kind}.native.json"
         with open(out / f"{kind}.native.out", "wb") as so, open(out / f"{kind}.native.err", "wb") as se:
-            rc, secs, rss = measured(*native_command(data, binary, pid, kind, name, native_out), so, se, mounts=[])
+            rc, secs, rss = measured(*native_command(data, binary, pid, kind, name, native_out, nix.online),
+                                     so, se, mounts=[])
         try:
             native = json.loads((out / f"{kind}.native.out").read_text().splitlines()[-1])
         except (IndexError, json.JSONDecodeError):
@@ -483,12 +518,15 @@ def main():
     parser.add_argument("--kinds", nargs="*", default=["package", "app", "shell"])
     parser.add_argument("--realize", action="store_true",
                         help="realize one matching package per project instead of comparing")
+    parser.add_argument("--fetch", action="store_true",
+                        help="compare with the network, so both sides can fetch and cache "
+                             "sources that evaluation locks itself")
     args = parser.parse_args()
     data = args.data.resolve()
     binary = data / "bin" / "real-flakes"
     binary.parent.mkdir(exist_ok=True)
     shutil.copy2(args.binary, binary)
-    nix = Nix(data)
+    nix = Nix(data, online=args.fetch)
     cohort = [line.split("\t") for line in (data / "cohort.tsv").read_text().splitlines() if line]
     if args.only:
         cohort = [row for row in cohort if row[0] in args.only]

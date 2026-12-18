@@ -105,8 +105,14 @@ pub(super) fn download<R: Read>(
         limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
     );
     let objects = upload(tree_fetch)?.map_err(fail)?;
-    let (archive, entries) =
-        verify_tree(&objects, rev, pin.last_modified, nar_hash, limits, label)?;
+    let (archive, entries, _) = verify_tree(
+        &objects,
+        rev,
+        pin.last_modified,
+        Some(nar_hash),
+        limits,
+        label,
+    )?;
     // Without shallow support, the tree fetch already holds the history.
     let counted = (pin.rev_count.is_some() && !tree_fetch.deepen)
         .then(|| rev_count(&objects, rev))
@@ -211,14 +217,51 @@ impl<'a> Remote<'a> {
     }
 }
 
+/// Fetch one shallow snapshot of `rev`, as Nix's git fetcher does for
+/// `fetchTree { type = "git"; shallow = true; }`. The commit ID authenticates
+/// the tree. Without `nar_hash`, return the hash computed from that tree.
+/// Also returns the commit's committer time.
+pub(super) fn snapshot<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    rev: &str,
+    nar_hash: Option<&str>,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<(PinnedArchive, String, u64), BuildError> {
+    let rev = tree::hex_id(rev.as_bytes())
+        .ok_or_else(|| BuildError::Invalid(format!("{label}: invalid git rev")))?;
+    let remote = Remote::connect(send, url, label)?;
+    if !remote.caps.shallow {
+        return Err(BuildError::Unsupported(
+            "Git server does not support shallow fetch".into(),
+        ));
+    }
+    let fetch = Fetch::snapshot(
+        true,
+        limits,
+        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20),
+    );
+    let response = remote.upload(send, rev, fetch)?;
+    let objects = packfile(&response)
+        .and_then(|pack| pack::parse(&pack, fetch.limits))
+        .map_err(|e| failure(label, e))?;
+    let (archive, _, time) = verify_tree(&objects, rev, None, nar_hash, limits, label)?;
+    let hash = match nar_hash {
+        Some(hash) => hash.to_owned(),
+        None => mise_pkg_store::source::nar_hash(&archive.nar()?),
+    };
+    Ok((archive, hash, time))
+}
+
 fn verify_tree(
     objects: &Objects,
     rev: Oid,
     last_modified: Option<u64>,
-    nar_hash: &str,
+    nar_hash: Option<&str>,
     limits: TarballLimits,
     label: &str,
-) -> Result<(PinnedArchive, usize), BuildError> {
+) -> Result<(PinnedArchive, usize, u64), BuildError> {
     let fail = |e| failure(label, e);
     let commit = match objects.get(&rev) {
         Some((Kind::Commit, data)) => tree::commit(data).map_err(fail)?,
@@ -241,11 +284,20 @@ fn verify_tree(
         },
     )
     .map_err(fail)?;
+    // Git object IDs already authenticate an unpinned tree.
+    let computed;
+    let nar_hash = match nar_hash {
+        Some(hash) => hash,
+        None => {
+            computed = mise_pkg_store::source::nar_hash(&nar);
+            &computed
+        }
+    };
     let archive = limits.verify_nar(nar, nar_hash).map_err(|err| {
         BuildError::Invalid(format!("source node {label:?} locked to {nar_hash}: {err}"))
     })?;
     let entries = archive.entries().max(entries);
-    Ok((archive, entries))
+    Ok((archive, entries, commit.time))
 }
 
 // Read one response with a byte limit.

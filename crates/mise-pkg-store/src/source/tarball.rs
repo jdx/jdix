@@ -40,6 +40,9 @@ pub struct TarballNar {
     /// Entries at the top level of the archive, before a lone directory is
     /// stripped. fetchzip with `stripRoot` requires exactly one.
     pub top_level: usize,
+    /// The newest modification time of any entry, in whole Unix seconds,
+    /// or 0 if none is later. Nix reports it as a tarball's `lastModified`.
+    pub last_modified: u64,
 }
 
 /// Unpack a gzip, xz or uncompressed tar archive and serialize it as a NAR
@@ -64,6 +67,35 @@ pub fn nar_from_tarball(
     nar_hash: &str,
     limits: TarballLimits,
 ) -> io::Result<TarballNar> {
+    let (nar, top_level, last_modified) = unpack(archive, limits)?;
+    // Authenticate the exact bytes and re-check them with the shared decoder.
+    Ok(TarballNar {
+        archive: limits.verify_nar(nar, nar_hash)?,
+        top_level,
+        last_modified,
+    })
+}
+
+/// Like [nar_from_tarball] for an archive with no pinned hash, such as a
+/// GitHub commit fetched by its revision alone. Returns the NAR and its
+/// SHA-256 SRI. The result is only as trustworthy as the transport.
+pub fn nar_from_unpinned_tarball(
+    archive: &[u8],
+    limits: TarballLimits,
+) -> io::Result<(TarballNar, String)> {
+    let (nar, top_level, last_modified) = unpack(archive, limits)?;
+    let hash = super::nar_hash(&nar);
+    Ok((
+        TarballNar {
+            archive: limits.verify_nar(nar, &hash)?,
+            top_level,
+            last_modified,
+        },
+        hash,
+    ))
+}
+
+fn unpack(archive: &[u8], limits: TarballLimits) -> io::Result<(Vec<u8>, usize, u64)> {
     let limits = TarballLimits {
         nar_bytes: limits.nar_bytes.min(super::LargeSource::MAX_NAR),
         entries: limits.entries.min(nar::MAX_NODES),
@@ -85,6 +117,7 @@ pub fn nar_from_tarball(
         data: Vec::new(),
         top: None,
         limits,
+        last_modified: 0,
     };
     let mut tar = tar::Archive::new(decoded);
     // Raw iteration keeps the tar crate from buffering GNU long names and
@@ -122,12 +155,7 @@ pub fn nar_from_tarball(
     write_string(&mut out, MAGIC)?;
     encode(&mut out, &Node::Directory(root), &tree.data)?;
     drop(tree.data);
-    let nar = out.bytes;
-    // Authenticate the exact bytes and re-check them with the shared decoder.
-    Ok(TarballNar {
-        archive: limits.verify_nar(nar, nar_hash)?,
-        top_level,
-    })
+    Ok((out.bytes, top_level, tree.last_modified))
 }
 
 /// Serialize regular files as the canonical NAR of a source directory, as
@@ -399,6 +427,8 @@ struct Tree {
     // The first top-level name's length until a second one charges it.
     top: Option<usize>,
     limits: TarballLimits,
+    // The newest entry, as libarchive reports it to Nix.
+    last_modified: u64,
 }
 
 impl Tree {
@@ -411,6 +441,16 @@ impl Tree {
         {
             return Err(invalid("unsupported source archive PAX size"));
         }
+        // A PAX mtime can have a fraction. Nix keeps whole seconds.
+        let mtime = match ext.pax(b"mtime")? {
+            Some(value) => std::str::from_utf8(value)
+                .ok()
+                .and_then(|value| value.split('.').next()?.parse::<i64>().ok())
+                .ok_or_else(|| invalid("invalid source archive PAX mtime"))?
+                .max(0) as u64,
+            None => entry.header().mtime().unwrap_or(0),
+        };
+        self.last_modified = self.last_modified.max(mtime);
         let header_path = entry.header().path_bytes();
         let path = Extensions::name(&ext.path, ext.pax(b"path")?)
             .unwrap_or(&header_path)

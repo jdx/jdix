@@ -1,0 +1,97 @@
+//! Fetches that an evaluated expression locks itself, as Nix permits in
+//! pure evaluation mode. Nothing is fetched unless the caller supplies a
+//! [LockedFetcher], and then only when evaluation forces the call.
+
+use std::fmt;
+
+/// A request that pure Nix would fetch. Each one names an immutable source:
+/// a full GitHub commit, or an HTTPS tarball with a pinned NAR hash.
+///
+/// Every field comes from evaluated code. Treat the request as untrusted
+/// input to a transport: check the URL, send no credentials and bound the
+/// transfer. The evaluator checks the returned NAR against any hash the
+/// expression gave before it reads a single file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum LockedFetch {
+    /// `builtins.fetchTree { type = "github"; owner; repo; rev; }`, fetched
+    /// from github.com as `https://github.com/<owner>/<repo>/archive/<rev>.tar.gz`.
+    /// `rev` is a full lowercase SHA-1 commit. Without `nar_hash` the
+    /// commit is the only lock, as in Nix: only HTTPS to github.com
+    /// authenticates the archive.
+    GitHub {
+        owner: String,
+        repo: String,
+        rev: String,
+        nar_hash: Option<String>,
+    },
+    /// `builtins.fetchTarball { url; sha256; }` or
+    /// `builtins.fetchTree { type = "tarball"; url; narHash; }`. The URL is
+    /// HTTPS and the hash a SHA-256 SRI of the unpacked tree's NAR.
+    Tarball { url: String, nar_hash: String },
+    /// `builtins.fetchTree { type = "git"; url; rev; ref = "HEAD"; shallow = true; }`
+    /// for an HTTPS repository on GitLab.com, Codeberg.org or git.sr.ht.
+    /// Fetch only `rev`, without submodules or LFS. Its commit ID
+    /// authenticates the tree. `last_modified` is the committer time.
+    Git {
+        url: String,
+        rev: String,
+        nar_hash: Option<String>,
+    },
+}
+
+impl LockedFetch {
+    /// The SHA-256 SRI the expression pinned, if any.
+    pub fn nar_hash(&self) -> Option<&str> {
+        match self {
+            Self::GitHub { nar_hash, .. } | Self::Git { nar_hash, .. } => nar_hash.as_deref(),
+            Self::Tarball { nar_hash, .. } => Some(nar_hash),
+        }
+    }
+
+    /// The HTTPS URL Nix 2.36 downloads for this request, or the
+    /// repository for Git.
+    pub fn url(&self) -> String {
+        match self {
+            Self::GitHub {
+                owner, repo, rev, ..
+            } => format!("https://github.com/{owner}/{repo}/archive/{rev}.tar.gz"),
+            Self::Tarball { url, .. } | Self::Git { url, .. } => url.clone(),
+        }
+    }
+}
+
+impl fmt::Display for LockedFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GitHub {
+                owner, repo, rev, ..
+            } => write!(f, "github:{owner}/{repo}/{rev}"),
+            Self::Tarball { url, .. } => f.write_str(url),
+            Self::Git { url, rev, .. } => write!(f, "git+{url}?rev={rev}"),
+        }
+    }
+}
+
+/// The unpacked tree for one [LockedFetch].
+pub struct FetchedArchive<'a> {
+    /// The complete uncompressed NAR of the unpacked tree.
+    pub nar: &'a [u8],
+    /// The SHA-256 SRI of `nar`. The evaluator recomputes it.
+    pub nar_hash: &'a str,
+    /// The newest modification time of any archive entry, in Unix seconds.
+    /// Nix reports it as `lastModified` unless a tarball request names one.
+    /// For Git, the commit's committer time.
+    pub last_modified: u64,
+}
+
+/// Caller-supplied access to locked sources during evaluation.
+///
+/// Called at most once per distinct request in an evaluation, only when the
+/// call is forced. Return an error to refuse a request or to stay offline.
+/// Errors are final: evaluation stops and `builtins.tryEval` cannot catch
+/// them. A fetcher must return the same bytes for the same request, and
+/// those bytes must stay borrowed for the evaluation's lifetime.
+pub trait LockedFetcher: Sync {
+    fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String>;
+}

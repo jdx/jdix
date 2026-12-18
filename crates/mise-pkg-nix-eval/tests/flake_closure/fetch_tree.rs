@@ -1,6 +1,8 @@
-//! No fetcher is involved. Every fixture supplies the entire pinned tree.
+//! Every fixture supplies the entire pinned tree. Only `locked` uses a fetcher.
 #[path = "fetch_tree/external.rs"]
 mod external;
+#[path = "fetch_tree/locked.rs"]
+mod locked;
 #[path = "fetch_tree/shallow.rs"]
 mod shallow;
 

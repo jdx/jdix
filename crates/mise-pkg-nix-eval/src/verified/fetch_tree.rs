@@ -108,6 +108,11 @@ pub struct SourceOptions<'a> {
     pub fetch_trees: &'a [FetchTree<'a>],
     /// Directory outputs that may be read through exact derivation references.
     pub imports: &'a [super::ImportedOutput<'a>],
+    /// Fetch requests the evaluated code locks itself, as pure Nix does:
+    /// GitHub commits and HTTPS tarballs with a NAR hash. Only called when
+    /// no verified tree matches and evaluation forces the call. `None`
+    /// refuses every such fetch.
+    pub fetcher: Option<&'a dyn super::LockedFetcher>,
 }
 
 impl SourceOptions<'_> {

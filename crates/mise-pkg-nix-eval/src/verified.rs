@@ -10,10 +10,12 @@
 //! paths, with the file and text limits of [crate::plan_locked_package_bundle].
 
 mod fetch_tree;
+mod fetcher;
 mod import;
 mod plan;
 pub(crate) use fetch_tree::TreePin;
 pub use fetch_tree::{FetchTree, SourceOptions};
+pub use fetcher::{FetchedArchive, LockedFetch, LockedFetcher};
 pub use import::{ImportRequest, ImportedOutput};
 pub use plan::{EvaluationStep, plan_installable_at};
 
@@ -303,6 +305,9 @@ impl FlakeClosure {
 /// `repo` and full `rev` with `type = "github"`. An optional `narHash` must
 /// match. The locked archive must have a timestamp and no revision count.
 /// Missing or conflicting inputs and other fetch options fail without I/O.
+/// Unlocked `fetchTree` and `fetchTarball` calls fail with Nix's pure
+/// evaluation error. [resolve_installable_at_with_sources] can supply a
+/// [LockedFetcher] for the locked ones.
 ///
 /// Evaluation uses the [Nixpkgs](crate::ArchiveProfile::Nixpkgs) limits
 /// with larger shared budgets of 2,048 files, 3,072 lookup paths, 12 MiB
@@ -423,6 +428,14 @@ pub fn resolve_installable_at_with_git(
 /// If the returned graph also needs an output read during evaluation,
 /// evaluation fails before a builder can select different bytes for it.
 ///
+/// With [SourceOptions::fetcher], a forced `fetchTree` of a full GitHub
+/// commit or of an HTTPS tarball with a `narHash`, or a `fetchTarball`
+/// with a `sha256`, that no verified tree matches goes to the fetcher. The
+/// evaluator requires the fetcher to report any requested hash, checks the
+/// NAR bytes against the reported hash, and mounts the tree as `source`. Up to
+/// 512 trees can be fetched. Like extra trees, they are reachable only
+/// through the values that the fetch returned.
+///
 /// Set [SourceOptions::profile] to [ClosureProfile::Nixpkgs] only if the
 /// caller has budgeted for a larger evaluation. The evaluator never retries
 /// with higher limits or selects a profile based on flake contents.
@@ -529,6 +542,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
             options.fetch_trees.iter().map(|tree| tree.archive),
             options.imports,
             &limits,
+            options.fetcher.is_some(),
         )?;
         bundle.ancestor_alias = alias;
         let ignored = locked_inputs::check_archives(lock, &bundle, &trees, expanded.is_some())
@@ -570,6 +584,7 @@ fn evaluate_at<const PLAN_IMPORTS: bool>(
                 nodes: &nodes,
                 root: &graph.root,
                 extras: options.fetch_trees,
+                fetcher: options.fetcher,
             },
             system,
             installable,
@@ -626,7 +641,7 @@ pub(crate) fn source_info(pin: &locked_inputs::Source) -> Vec<(&'static str, Met
     info
 }
 
-fn revision_fields(rev: &str, hash: &str) -> Vec<(&'static str, Meta)> {
+pub(crate) fn revision_fields(rev: &str, hash: &str) -> Vec<(&'static str, Meta)> {
     vec![
         ("narHash", Meta::Text(hash.to_owned())),
         ("rev", Meta::Text(rev.to_owned())),
@@ -634,7 +649,7 @@ fn revision_fields(rev: &str, hash: &str) -> Vec<(&'static str, Meta)> {
     ]
 }
 
-fn modified_fields(time: u64) -> [(&'static str, Meta); 2] {
+pub(crate) fn modified_fields(time: u64) -> [(&'static str, Meta); 2] {
     [
         (
             "lastModified",
