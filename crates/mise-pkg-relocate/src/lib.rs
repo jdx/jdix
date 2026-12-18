@@ -163,7 +163,9 @@ impl Report {
 /// any reference in [relocate_store] still fail.
 ///
 /// Reserve a separate prefix for each complete closure. Every store path must
-/// leave room for a slash and at least one alias byte after the prefix. When
+/// leave room for a slash and at least one alias byte after the prefix,
+/// including dangling ones that are not in the closure. The shortest store
+/// path has 45 bytes, so a prefix of at most 43 bytes always fits. When
 /// fewer than 26 bytes remain for the alias, paths of that width are numbered
 /// in store path order using base32 (up to 32 objects for one byte). These
 /// names can change with closure membership. Use the full source identities

@@ -219,9 +219,15 @@ impl Paths {
         if dangling.hashes.contains(hash) {
             return Err(unmapped());
         }
+        // Without room for an alias, no path of the same length is sure
+        // not to resolve: dropping the slash makes it relative, and a
+        // shorter prefix can name an existing ancestor. Fail closed.
         let len = key.len().saturating_sub(dangling.prefix.len() + 1);
         if len == 0 {
-            return Err(unsupported(format!("prefix cannot fit {key}")));
+            return Err(unsupported(format!(
+                "prefix cannot fit dangling store reference {key} (maximum {} bytes)",
+                key.len() - 2
+            )));
         }
         let mut found = dangling.found.lock().unwrap_or_else(|e| e.into_inner());
         if !found.contains(key) {

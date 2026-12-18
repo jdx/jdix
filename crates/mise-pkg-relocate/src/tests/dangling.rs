@@ -83,6 +83,13 @@ fn only_references_to_no_object_of_the_closure_dangle() {
         paths.rewrite(&mut renamed).unwrap_err().kind(),
         ErrorKind::InvalidData
     );
+    // A dangling path needs room for an alias like any object. Without it,
+    // relocation fails instead of writing a path that could resolve.
+    let long = format!("/{}", "x".repeat(SOURCE.len() - 2));
+    let short = Paths::new(Path::new(&long), &objects).unwrap();
+    let error = short.rewrite(&mut SOURCE.as_bytes().to_vec()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("maximum 48 bytes"), "{error}");
     // A store directory keeps every name, so nothing can dangle there.
     let store = Paths::store(Path::new("/tmp/abcde"), &objects).unwrap();
     assert!(store.rewrite(&mut HELLO.as_bytes().to_vec()).is_err());
