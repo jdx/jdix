@@ -20,7 +20,7 @@ mod program;
 mod receipt;
 #[cfg(target_os = "linux")]
 mod replay;
-pub use develop::dev_shell_inputs;
+pub use develop::{DevShellInputs, dev_shell_inputs};
 #[cfg(target_os = "linux")]
 pub(crate) use program::GoVendorEnv;
 #[cfg(target_os = "linux")]
@@ -59,6 +59,18 @@ pub struct ClosurePlan {
     builds: Vec<String>,
     graph: Option<BuildGraph>,
     public_go_proxy: Option<PublicGoProxy>,
+    /// For a development shell, the store paths it uses directly: the
+    /// outputs of its input derivations, its sources and the stdenv shell.
+    /// `None` for a package.
+    shell_inputs: Option<BTreeSet<String>>,
+}
+
+/// What a plan realizes: one package output, or a development shell's inputs.
+#[derive(Clone, Copy)]
+pub(crate) enum Goal<'a> {
+    /// The named output, or the closure's [FlakeClosure::output_name].
+    Package(Option<&'a str>),
+    DevShell,
 }
 
 /// Uncompressed NARs supplied for recursive fixed-output derivations.
@@ -323,6 +335,24 @@ impl ClosurePlan {
         inputs: LocalInputs<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
+        Self::for_goal(
+            closure,
+            Goal::Package(output),
+            client,
+            directories,
+            inputs,
+            fetch,
+        )
+    }
+
+    fn for_goal<R: Read>(
+        closure: &FlakeClosure,
+        goal: Goal<'_>,
+        client: &Client,
+        directories: (&Path, &Path),
+        inputs: LocalInputs<'_>,
+        fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
         let LocalInputs {
             mut sources,
             git,
@@ -337,11 +367,17 @@ impl ClosurePlan {
         let (store, builds) = directories;
         private_dir(store)?;
         private_dir(builds)?;
-        let Some(output) = output.or(closure.output_name.as_deref()) else {
-            return Err(Unsupported(format!(
-                "{}: outputName is not a string, so name the output to relocate",
-                closure.attribute
-            )));
+        let output = match goal {
+            Goal::Package(output) => {
+                let Some(output) = output.or(closure.output_name.as_deref()) else {
+                    return Err(Unsupported(format!(
+                        "{}: outputName is not a string, so name the output to relocate",
+                        closure.attribute
+                    )));
+                };
+                Some(output)
+            }
+            Goal::DevShell => None,
         };
         let root = closure.drv_path.as_str();
         let derivations = Derivations::new(closure)?;
@@ -362,8 +398,24 @@ impl ClosurePlan {
         };
 
         // Parents come first, so every consumer has added the outputs it
-        // needs before a derivation is decided.
-        let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::from([(root, [output].into())]);
+        // needs before a derivation is decided. A development shell is never
+        // built, so its inputs are the roots.
+        let mut wanted: BTreeMap<&str, BTreeSet<&str>> = match output {
+            Some(output) => BTreeMap::from([(root, [output].into())]),
+            None => {
+                let edges = &derivations.edges[root];
+                if let Some(input) = &edges.dynamic {
+                    return Err(Unsupported(format!(
+                        "development shell {root} requires dynamic outputs of {input}"
+                    )));
+                }
+                edges
+                    .drvs
+                    .iter()
+                    .map(|(drv, names)| (drv.as_str(), names.iter().map(String::as_str).collect()))
+                    .collect()
+            }
+        };
         let mut cached = Vec::new();
         let mut local: Vec<&str> = Vec::new();
         // Uncached fixed outputs, with the mirrors list each one reads, or
@@ -448,12 +500,46 @@ impl ClosurePlan {
             local.push(drv);
         }
 
-        let store_path = derivations.output(root, output)?.to_owned();
+        let store_path = match output {
+            Some(output) => derivations.output(root, output)?.to_owned(),
+            None => String::new(),
+        };
+        let mut required_sources = BTreeSet::new();
+        // A development shell also mounts its own sources and runs stdenv's
+        // shell, even when nothing is built.
+        let shell_inputs = match output {
+            Some(_) => None,
+            None => {
+                let edges = &derivations.edges[root];
+                let mut paths = BTreeSet::new();
+                for (drv, names) in &edges.drvs {
+                    for name in names {
+                        paths.insert(derivations.output(drv, name)?.to_owned());
+                    }
+                }
+                for src in &edges.srcs {
+                    let path = format!("{STORE}{src}");
+                    if !closure.sources.contains(&path) {
+                        return Err(Invalid(format!("undeclared shell source {path}")));
+                    }
+                    cache.source(&path, root, &sources, &mut required_sources)?;
+                    paths.insert(path);
+                }
+                let shell = derivations.shell(root)?;
+                paths.insert(format!("{STORE}{}", object_name(&shell)?));
+                Some(paths)
+            }
+        };
         let Some(&first) = local.first() else {
-            let mut local_sources = BTreeSet::new();
+            let shell = match output {
+                Some(_) => None,
+                None => Some(derivations.shell(root)?),
+            };
+            let mut local_sources =
+                cache.finish_inputs(shell.as_deref(), required_sources, &sources)?;
             cache.install_fixed_nars(supplied, &mut local_sources)?;
             return Ok(Self {
-                output: output.to_owned(),
+                output: output.unwrap_or_default().to_owned(),
                 store_path,
                 objects: cache.objects,
                 local_sources,
@@ -462,11 +548,11 @@ impl ClosurePlan {
                 builds: Vec::new(),
                 graph: None,
                 public_go_proxy: None,
+                shell_inputs,
             });
         };
-        debug_assert_eq!(first, root);
+        debug_assert!(output.is_none() || first == root);
         let building: BTreeSet<&str> = local.iter().copied().collect();
-        let mut required_sources = BTreeSet::new();
         let mut bindings = BTreeMap::new();
         let mut document = serde_json::Map::new();
         // Derivations with the same fixed output path are fetched once. Pick
@@ -602,8 +688,8 @@ impl ClosurePlan {
                 }
             }
         }
-        // Only a sandboxed build needs a shell.
-        let shell = match local.iter().any(|drv| !fixed.contains_key(drv)) {
+        // Only a sandboxed build or a development shell needs a shell.
+        let shell = match output.is_none() || local.iter().any(|drv| !fixed.contains_key(drv)) {
             true => Some(derivations.shell(root)?),
             false => None,
         };
@@ -645,14 +731,23 @@ impl ClosurePlan {
             "version": 4,
             "derivations": document,
         }))?;
-        let graph =
-            BuildGraph::from_json_preferring(&json, base(root), builds, &inputs, &preferred)?;
+        // A development shell's uncached inputs are the graph's roots.
+        let roots: Vec<&str> = match output {
+            Some(_) => vec![base(root)],
+            None => derivations.edges[root]
+                .drvs
+                .keys()
+                .filter(|drv| building.contains(drv.as_str()))
+                .map(|drv| base(drv))
+                .collect(),
+        };
+        let graph = BuildGraph::from_json_roots(&json, &roots, builds, &inputs, &preferred)?;
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))
             .partition(|drv| fixed.contains_key(drv.as_str()));
         Ok(Self {
-            output: output.to_owned(),
+            output: output.unwrap_or_default().to_owned(),
             store_path,
             objects: cache.objects,
             local_sources,
@@ -661,6 +756,7 @@ impl ClosurePlan {
             builds,
             graph: Some(graph),
             public_go_proxy: public_go_proxy.cloned(),
+            shell_inputs,
         })
     }
 

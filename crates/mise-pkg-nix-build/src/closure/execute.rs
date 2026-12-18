@@ -1,8 +1,9 @@
 //! Realize a plan once, then either relocate or capture a generated source.
 use super::{CachedOutput, ClosurePlan, ClosureReport, FetchedOutput, LocalBuild, STORE};
 use crate::derivation::{FixedSource, store::nix32};
-use crate::{BuildCache, BuildError, Fetcher, LocalObject};
+use crate::{BuildCache, BuildError, Fetcher, LocalObject, StoreOutput};
 use mise_pkg_store::source::SourceSnapshot;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -32,6 +33,7 @@ impl ClosurePlan {
         output: &Path,
         prefix: &Path,
     ) -> Result<ClosureReport, BuildError> {
+        self.require_package()?;
         let result = self.realize(cache, upstream)?;
         self.relocate(
             &result.closure,
@@ -63,8 +65,52 @@ impl ClosurePlan {
         cache: &mut BuildCache,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<SourceSnapshot, BuildError> {
+        self.require_package()?;
         let result = self.realize(cache, upstream)?;
         self.capture_source(&result.closure)
+    }
+
+    fn require_package(&self) -> Result<(), BuildError> {
+        match self.shell_inputs {
+            Some(_) => Err(BuildError::Invalid(
+                "a development shell plan has no package output".into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The objects a development shell uses: every input it names and the
+    /// runtime closure of each, from the plan's installed objects and the
+    /// outputs this execution realized.
+    pub(super) fn shell_closure<'a>(
+        &self,
+        roots: &BTreeSet<String>,
+        realized: impl IntoIterator<Item = &'a StoreOutput>,
+    ) -> Result<Vec<LocalObject>, BuildError> {
+        let mut available: BTreeMap<&str, &LocalObject> = self
+            .objects
+            .iter()
+            .map(|(path, object)| (path.as_str(), object))
+            .collect();
+        for output in realized {
+            for object in std::iter::once(&output.object).chain(&output.runtime_closure) {
+                available.entry(&object.store_path).or_insert(object);
+            }
+        }
+        let mut pending: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let mut seen = BTreeSet::new();
+        let mut closure = Vec::new();
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path) {
+                continue;
+            }
+            let object = available.get(path).copied().ok_or_else(|| {
+                BuildError::Invalid(format!("missing development shell object {path}"))
+            })?;
+            pending.extend(object.references.iter().map(String::as_str));
+            closure.push(object.clone());
+        }
+        Ok(closure)
     }
 
     pub(super) fn capture_source(
@@ -140,14 +186,24 @@ impl ClosurePlan {
                         });
                     }
                 }
-                let (_, mut root, _) = nodes.pop().expect("a graph contains its root");
-                match root.remove(&self.output) {
-                    Some(output) => output.runtime_closure,
-                    // Only an output the cache had is missing.
-                    None => self.runtime_closure()?,
+                if let Some(roots) = &self.shell_inputs {
+                    self.shell_closure(
+                        roots,
+                        nodes.iter().flat_map(|(_, outputs, _)| outputs.values()),
+                    )?
+                } else {
+                    let (_, mut root, _) = nodes.pop().expect("a graph contains its root");
+                    match root.remove(&self.output) {
+                        Some(output) => output.runtime_closure,
+                        // Only an output the cache had is missing.
+                        None => self.runtime_closure()?,
+                    }
                 }
             }
-            None => self.runtime_closure()?,
+            None => match &self.shell_inputs {
+                Some(roots) => self.shell_closure(roots, [])?,
+                None => self.runtime_closure()?,
+            },
         };
         Ok(Realization {
             closure,

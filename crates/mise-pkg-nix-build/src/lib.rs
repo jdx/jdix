@@ -85,7 +85,7 @@ pub use closure::{
     CachedProgram, CachedProgramReceipt, GoVendorLimits, GoVendorOutput, SandboxedProgram,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use closure::{DevShellReceipt, dev_shell_inputs};
+pub use closure::{DevShellInputs, DevShellReceipt, dev_shell_inputs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::AppProgram;
 #[cfg(target_os = "linux")]
