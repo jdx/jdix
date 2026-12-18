@@ -76,6 +76,43 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
         assert!(matches!(check(&parent, consumer), Err(Error::Inputs(_))));
         assert!(matches!(check(&parent, implicit), Err(Error::Inputs(_))));
     }
+    // Nix 2.36.0 never locks the replaced input, so it ignores the child's
+    // own overrides of that input's dependencies. Real flakes such as
+    // devenv and xdg-desktop-portal-hyprland declare them.
+    let nested = [
+        r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs";"#,
+        r#"inputs.dep.inputs = { nixpkgs.follows = ""; lib.follows = "a/b-c.d_e"; };"#,
+        r#"inputs.dep = { inputs.nixpkgs.follows = "nixpkgs"; flake = false; };"#,
+    ];
+    for overrides in nested {
+        let child = consumer.replace("outputs =", &format!("{overrides} outputs ="));
+        assert_eq!(
+            check(&helpers, &child).unwrap(),
+            check(&helpers, consumer).unwrap(),
+            "{child}"
+        );
+        // Without the parent's replacement the child's overrides need lock edges.
+        let parent = helpers.replace("inputs.consumer.inputs.dep.follows = \"copy\";", "");
+        assert!(matches!(check(&parent, &child), Err(Error::Inputs(_))));
+    }
+    for overrides in [
+        r#"inputs.dep.inputs = { };"#,
+        r#"inputs.dep.inputs.nixpkgs.url = "github:sample/nixpkgs";"#,
+        r#"inputs.dep.inputs.nixpkgs = { follows = "nixpkgs"; flake = false; };"#,
+        r#"inputs.dep.inputs.nixpkgs.inputs.lib.follows = "lib";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "../nixpkgs";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "a//b";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs/";"#,
+        r#"inputs.dep.inputs."1x".follows = "nixpkgs";"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = (throw "computed");"#,
+        r#"inputs.dep.inputs.nixpkgs.follows = "nixpkgs"; inputs.dep.flake = 0;"#,
+    ] {
+        let child = consumer.replace("outputs =", &format!("{overrides} outputs ="));
+        assert!(
+            matches!(check(&helpers, &child), Err(Error::Inputs(_))),
+            "{child}"
+        );
+    }
     // Nix 2.36.0 uses the replacement's flake status, even when the
     // child requested a non-flake. The selected flake exports value.
     for flag in ["false", "true"] {

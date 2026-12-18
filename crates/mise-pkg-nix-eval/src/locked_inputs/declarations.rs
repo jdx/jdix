@@ -54,6 +54,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// input. [super::reconcile_all] still checks every child declaration.
 /// [super::reconcile_all] also checks the replaced literal forge URL in the
 /// child, including an optional revision, supported GitHub ref or subdirectory.
+/// As in Nix, the child's literal follows overrides of that replaced input's
+/// own dependencies are inert.
 /// A checked parent override may supply a required child output parameter
 /// with no input declaration.
 /// A required `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs argument can omit its
@@ -245,12 +247,21 @@ fn follows(declaration: &Fields, prefix: &[&str], path: &[String]) -> Result<boo
 fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
     // A follows edge takes its flake status from the replacement. Still
     // validate the original flag without evaluating a child expression.
-    let original_flag = declaration.len() == 2
-        && matches!(
-            declaration.get("flake").map(value).transpose()?,
-            Some(Expr::Var(flag, _)) if flag == "true" || flag == "false"
-        );
-    if declaration.len() != 1 && !original_flag {
+    let original_flag = match declaration.get("flake").map(value).transpose()? {
+        None => false,
+        Some(Expr::Var(flag, _)) if flag == "true" || flag == "false" => true,
+        Some(_) => return Ok(false),
+    };
+    // Nix 2.36 never locks the original input, so it also drops the
+    // child's own overrides of that input's dependencies, such as
+    // `inputs.dep.inputs.nixpkgs.follows = "nixpkgs"`. Accept only literal
+    // follows paths there. They name nothing in this lock.
+    let overrides = match declaration.get("inputs").map(value).transpose()? {
+        None => false,
+        Some(inputs) if replaced_overrides(inputs)? => true,
+        Some(_) => return Ok(false),
+    };
+    if declaration.len() != 1 + usize::from(original_flag) + usize::from(overrides) {
         return Ok(false);
     }
     let url = literal(declaration, "url")?;
@@ -287,6 +298,33 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         && components.next().is_none_or(|reference| {
             revision(reference) || (forge == "github" && github_archive_ref(reference, None))
         }))
+}
+
+// The overrides of a replaced input: a non-empty set of
+// `NAME = { follows = "PATH"; }` where PATH is empty or slash-separated
+// input names.
+fn replaced_overrides(inputs: &Expr) -> Result<bool, Error> {
+    let overrides = nested_fields(inputs)?;
+    if overrides.is_empty() {
+        return Ok(false);
+    }
+    for (name, binding) in overrides {
+        let fields = nested_fields(value(binding)?)?;
+        if !input_name(name) || fields.len() != 1 || !fields.contains_key("follows") {
+            return Ok(false);
+        }
+        let path = literal(fields, "follows")?;
+        if !path.is_empty() && !path.split('/').all(input_name) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn input_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 fn archive_locator(locator: &str) -> bool {
