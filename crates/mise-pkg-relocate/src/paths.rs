@@ -2,18 +2,38 @@ use crate::{StoreObject, invalid, unsupported};
 use data_encoding::BASE32_NOPAD;
 use memchr::memmem;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 const STORE: &str = "/nix/store/";
 const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
+/// [next_reference] decides a reference within its first bytes: the store
+/// directory, a 32-character hash part, a dash and one name byte.
+pub(super) const SHORTEST_REFERENCE: usize = STORE.len() + 34;
+
 // Keep existing hash aliases stable across the introduction of compact names.
 const HASH_ALIAS_VERSION: u32 = 1;
 const MIN_HASH_LEN: usize = 26;
+/// Every dangling alias, and nothing relocation creates, starts with this
+/// byte. Object aliases start with an uppercase base32 digit.
+const RESERVED: u8 = b'_';
+/// Distinct dangling references one relocation may rewrite.
+pub(crate) const MAX_DANGLING: usize = 4096;
+/// Longest base name of a dangling reference. The output audit refuses
+/// longer ones too, so both list the same paths.
+const MAX_DANGLING_NAME: usize = 4096;
+
+/// Whether a name under the prefix belongs to the dangling namespace, which
+/// relocation never creates.
+pub(crate) fn is_reserved(name: &[u8]) -> bool {
+    name.first() == Some(&RESERVED)
+}
 
 /// Shared boundaries for validating a container before rewriting its bytes.
 pub(super) fn next_reference(bytes: &[u8], mut offset: usize) -> Option<std::ops::Range<usize>> {
@@ -42,6 +62,23 @@ fn hash_alias(path: &str, nar_hash: &str, len: usize) -> String {
         .chain_update(nar_hash)
         .finalize();
     let mut alias = BASE32_NOPAD.encode(&digest);
+    alias.truncate(len);
+    if len > alias.len() {
+        alias.extend(std::iter::repeat_n('_', len - alias.len()));
+    }
+    alias
+}
+
+// A store path that names no object of the closure: the reserved byte and
+// lowercase base32 of a digest of the path alone, padded like hash aliases.
+// The same reference gets the same alias in every relocation and replay.
+fn dangling_alias(path: &str, len: usize) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"mise-pkg-dangling-v1\0")
+        .chain_update(path)
+        .finalize();
+    let mut alias = String::from(RESERVED as char);
+    alias.push_str(&BASE32_NOPAD.encode(&digest).to_ascii_lowercase());
     alias.truncate(len);
     if len > alias.len() {
         alias.extend(std::iter::repeat_n('_', len - alias.len()));
@@ -116,6 +153,18 @@ fn sources<'a>(
 
 pub(crate) struct Paths {
     pub by_source: BTreeMap<String, PathBuf>,
+    /// The directory of [Self::store], which renames the store directory
+    /// only, so it maps every store path, not just the closure's.
+    store: Option<PathBuf>,
+    /// The prefix and the hash parts of the closure's objects when dangling
+    /// references may be rewritten, and the ones rewritten so far.
+    dangling: Option<Dangling>,
+}
+
+struct Dangling {
+    prefix: Vec<u8>,
+    hashes: BTreeSet<Vec<u8>>,
+    found: Mutex<BTreeSet<String>>,
 }
 
 impl Paths {
@@ -143,29 +192,174 @@ impl Paths {
             } else {
                 hash_alias(path, nar_hash, len)
             };
-            if !names.insert(alias.clone()) {
+            if is_reserved(alias.as_bytes()) || !names.insert(alias.clone()) {
                 return Err(invalid(format!("alias collision for {path}")));
             }
             paths.insert(path.clone(), prefix.join(alias));
         }
-        Ok(Self { by_source: paths })
+        let hashes = paths
+            .keys()
+            .map(|path| path.as_bytes()[STORE.len()..STORE.len() + 32].to_vec())
+            .collect();
+        Ok(Self {
+            by_source: paths,
+            store: None,
+            dangling: Some(Dangling {
+                prefix: root.to_vec(),
+                hashes,
+                found: Mutex::default(),
+            }),
+        })
+    }
+
+    /// The dangling references rewritten so far, in store path order.
+    pub fn dangling(&self) -> BTreeSet<String> {
+        self.dangling
+            .as_ref()
+            .map(|d| d.found.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default()
+    }
+
+    /// Where a reference to no object of the closure points instead: a path
+    /// of the same length in the reserved namespace, which never exists.
+    /// A path that shares an object's hash part names that object to Nix,
+    /// so it stays unmapped, as does every reference in a store directory.
+    fn dangling_target(&self, key: &str) -> io::Result<Vec<u8>> {
+        let unmapped = || invalid(format!("unmapped store reference {key}"));
+        let dangling = self.dangling.as_ref().ok_or_else(unmapped)?;
+        let hash = &key.as_bytes()[STORE.len()..STORE.len() + 32];
+        if dangling.hashes.contains(hash) {
+            return Err(unmapped());
+        }
+        if key.len() - STORE.len() > MAX_DANGLING_NAME {
+            return Err(unsupported(format!(
+                "dangling store reference {}... has a name longer than {MAX_DANGLING_NAME} bytes",
+                &key[..STORE.len() + 32]
+            )));
+        }
+        // Without room for an alias, no path of the same length is sure
+        // not to resolve: dropping the slash makes it relative, and a
+        // shorter prefix can name an existing ancestor. Fail closed.
+        let len = key.len().saturating_sub(dangling.prefix.len() + 1);
+        if len == 0 {
+            return Err(unsupported(format!(
+                "prefix cannot fit dangling store reference {key} (maximum {} bytes)",
+                key.len() - 2
+            )));
+        }
+        let mut found = dangling.found.lock().unwrap_or_else(|e| e.into_inner());
+        if !found.contains(key) {
+            if found.len() == MAX_DANGLING {
+                return Err(unsupported(format!(
+                    "more than {MAX_DANGLING} dangling store references"
+                )));
+            }
+            found.insert(key.to_owned());
+        }
+        let mut target = dangling.prefix.clone();
+        target.push(b'/');
+        target.extend_from_slice(dangling_alias(key, len).as_bytes());
+        Ok(target)
     }
 
     /// Keep every object's own base name under a store directory exactly as
     /// long as `/nix/store`, so hash parts and names stay byte-identical.
+    ///
+    /// A mention of a store path outside the closure, such as a `.drv` path
+    /// or a build-time tool named in a text file, moves with the directory
+    /// too. Like a path absent from Nix's sandbox, it does not resolve, and
+    /// restoring an output maps it back.
     pub fn store(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
         if prefix.as_os_str().len() != STORE.len() - 1 {
             return Err(invalid("expected a store directory as long as /nix/store"));
+        }
+        // Spelled plainly, as a join spells it, so every replacement keeps
+        // the length of the reference it replaces.
+        let plain: PathBuf = prefix.components().collect();
+        if !prefix.is_absolute()
+            || plain.as_os_str() != prefix.as_os_str()
+            || prefix.components().any(|c| c == Component::ParentDir)
+        {
+            return Err(invalid("expected a plain absolute store directory"));
+        }
+        // Like `/nix/store`, so ASCII-only strings and text stay valid.
+        if !prefix.as_os_str().is_ascii() {
+            return Err(invalid("expected an ASCII store directory"));
         }
         let by_source = sources(prefix, closure)?
             .into_keys()
             .map(|path| (path.clone(), prefix.join(&path[STORE.len()..])))
             .collect();
-        Ok(Self { by_source })
+        Ok(Self {
+            by_source,
+            store: Some(prefix.to_owned()),
+            dangling: None,
+        })
+    }
+
+    /// Whether this only renames the store directory ([Self::store]), which
+    /// keeps every byte offset and length.
+    pub fn renames_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// The local path of a complete, validated `/nix/store/<hash>-<name>`.
+    fn target(&self, source: &str) -> Option<Cow<'_, Path>> {
+        if let Some(path) = self.by_source.get(source) {
+            return Some(Cow::Borrowed(path));
+        }
+        let store = self.store.as_ref()?;
+        let base = source.strip_prefix(STORE)?.as_bytes();
+        let valid = base.len() > 33
+            && base[32] == b'-'
+            && base[..32].iter().all(|b| NIX32.contains(b))
+            && base[33..].iter().all(|&b| name_byte(b));
+        if !valid || self.case_alias(source) {
+            return None;
+        }
+        Some(Cow::Owned(store.join(&source[STORE.len()..])))
+    }
+
+    /// How much of `bytes`, a part of a longer stream, [Self::rewrite] can
+    /// rename now. A reference that reaches the end of `bytes` may continue
+    /// past it, and while it is no longer than the longest closure path, its
+    /// full name decides whether it is a case alias of one. Leave it out.
+    pub(super) fn settled(&self, bytes: &[u8]) -> usize {
+        let run = bytes.iter().rev().take_while(|&&b| name_byte(b)).count();
+        let longest = self.by_source.keys().map(String::len).max().unwrap_or(0);
+        match (bytes.len() - run).checked_sub(STORE.len()) {
+            Some(start)
+                if bytes[start..].starts_with(STORE.as_bytes()) && STORE.len() + run <= longest =>
+            {
+                start
+            }
+            _ => bytes.len(),
+        }
+    }
+
+    /// Whether `source`, a valid store path outside the closure, starts
+    /// with a closure object's path in another case. macOS volumes usually
+    /// ignore case, so it would reach that object, unlike in Nix's store.
+    /// A prefix counts too: the scan joins name bytes that follow a path,
+    /// such as a marshal tag, to its name.
+    fn case_alias(&self, source: &str) -> bool {
+        use std::ops::Bound;
+        let object = &source[..STORE.len() + 33];
+        self.by_source
+            .range::<str, _>((Bound::Included(object), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(object))
+            .any(|(path, _)| {
+                source
+                    .get(..path.len())
+                    .is_some_and(|head| head != path.as_str() && head.eq_ignore_ascii_case(path))
+            })
     }
 
     /// Replace complete references at exactly the same byte offsets, including
     /// strings used outside loader metadata, e.g. glibc's compiled-in paths.
+    /// Like Nix, treat a path whose hash part names no object of the closure
+    /// as text. It points into the reserved namespace instead, so it can
+    /// never resolve to an object or to a host store path.
     pub fn rewrite(&self, bytes: &mut [u8]) -> io::Result<bool> {
         let mut changed = false;
         let mut offset = 0;
@@ -173,11 +367,16 @@ impl Paths {
             let start = range.start;
             offset = range.end;
             let key = std::str::from_utf8(&bytes[start..offset]).unwrap();
-            let target = self
-                .by_source
-                .get(key)
-                .ok_or_else(|| invalid(format!("unmapped store reference {key}")))?;
-            bytes[start..offset].copy_from_slice(target.as_os_str().as_bytes());
+            let target = match self.target(key) {
+                Some(target) => target.as_os_str().as_bytes().to_vec(),
+                // A store rename maps every valid path it accepts, so this
+                // is unmapped there, as it has no dangling namespace.
+                None => self.dangling_target(key)?,
+            };
+            if target.len() != offset - start {
+                return Err(invalid(format!("{key} maps to a path of another length")));
+            }
+            bytes[start..offset].copy_from_slice(&target);
             changed = true;
         }
         Ok(changed)
@@ -221,8 +420,7 @@ impl Paths {
                 .ok_or_else(|| invalid("invalid store symlink"))?;
             let source = format!("{STORE}{name}");
             let path = self
-                .by_source
-                .get(&source)
+                .target(&source)
                 .ok_or_else(|| invalid(format!("unmapped store symlink to {source}")))?;
             // A validated object name cannot occur within 'nix', 'store' or '.'.
             let raw = target.as_os_str().as_bytes();
@@ -247,5 +445,33 @@ impl Paths {
             return Err(unsupported("relative symlink at object root"));
         }
         Ok(target.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_aliases_never_enter_the_dangling_namespace() {
+        for len in 1..MIN_HASH_LEN {
+            for rank in [0, 1, 31, 32, 1023] {
+                if let Ok(alias) = compact_alias(len, rank) {
+                    assert!(!is_reserved(alias.as_bytes()), "{alias}");
+                }
+            }
+        }
+        let path = "/nix/store/00000000000000000000000000000000-x";
+        let nar = format!("sha256:{}", "0".repeat(52));
+        for len in MIN_HASH_LEN..=255 {
+            assert!(!is_reserved(hash_alias(path, &nar, len).as_bytes()));
+        }
+        for len in 1..=255 {
+            let alias = dangling_alias(path, len);
+            assert!(is_reserved(alias.as_bytes()));
+            assert_eq!(alias.len(), len);
+            assert!(alias.bytes().all(name_byte) && alias != "." && alias != "..");
+            assert_eq!(alias, dangling_alias(path, len));
+        }
     }
 }

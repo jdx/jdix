@@ -25,7 +25,7 @@ use crate::bundle::{Bundle, TreeId};
 use crate::eval::closure::{self, LockedNode, Meta};
 use crate::locked_inputs::{self, FlakeInput, Prepared};
 use crate::{Error, Result};
-use mise_pkg_store::source::{Entry, LargeSource, VerifiedSource};
+use mise_pkg_store::source::{Contents, Entry, LargeSource, VerifiedSource};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Files = BTreeMap<String, String>;
@@ -233,7 +233,10 @@ pub struct FlakeClosure {
     /// copied files, `builtins.toFile` text and whole flake inputs.
     pub sources: BTreeSet<String>,
     /// Canonical NARs from filtered sources, root flake subpaths and copies
-    /// of imported outputs, keyed by their referenced store paths. An imported
+    /// of locked inputs or imported outputs, keyed by their referenced store
+    /// paths. A copy of a whole input has the input's archive. A copy of a
+    /// locked input whose links leave its root cannot be staged, so it is
+    /// left to the binary cache like any other source. An imported
     /// symlink cannot be used as a standalone source. Use `builtins.path`
     /// to copy its target inside the verified output.
     pub generated_sources: BTreeMap<String, Vec<u8>>,
@@ -751,14 +754,17 @@ struct Budget {
 impl Budget {
     fn charge_text<'a>(
         &mut self,
-        contents: &'a [u8],
+        contents: Contents<'a>,
     ) -> std::result::Result<&'a str, &'static str> {
         if self.files == 0 || contents.len() > self.bytes {
             return Err("combined source trees exceed evaluator limits");
         }
         self.files -= 1;
         self.bytes -= contents.len();
-        std::str::from_utf8(contents).map_err(|_| "non-UTF-8 flake source")
+        let bytes = contents
+            .bytes()
+            .map_err(|_| "unreadable verified flake source")?;
+        std::str::from_utf8(bytes).map_err(|_| "non-UTF-8 flake source")
     }
 
     fn collect(

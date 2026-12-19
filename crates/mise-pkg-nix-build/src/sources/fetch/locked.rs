@@ -1,5 +1,6 @@
 //! Downloads for fetches an evaluated expression locks itself, as pure Nix
-//! allows: GitHub commits and HTTPS tarballs with a NAR hash.
+//! allows: GitHub and Git commits, and HTTPS tarballs and files with a NAR
+//! hash.
 use super::{Request, SourceCache, cache};
 use crate::derivation::store::store_name;
 use crate::{BuildError, FlakeClosure};
@@ -53,6 +54,15 @@ struct Fetched {
     last_modified: u64,
 }
 
+impl Fetched {
+    // Downloads and cache streams are read into memory, never reopened.
+    fn nar(&self) -> &[u8] {
+        self.archive
+            .resident_nar()
+            .expect("locked fetches stay resident")
+    }
+}
+
 struct Budget {
     fetches: usize,
     nar_bytes: usize,
@@ -68,11 +78,12 @@ struct Budget {
 /// Each request is fetched at most once and kept for later evaluations and
 /// for [Self::plan_sources]. A failed attempt is not kept but spends one of
 /// the policy's fetches. A tarball must match the request's `narHash`
-/// before it is cached or returned, and the evaluator checks it again. Any
+/// before it is cached or returned, as must a file stored as a single-file
+/// NAR, and the evaluator checks it again. Any
 /// transport, unpacking, hash or cache error fails the evaluation.
 ///
 /// The transport gets HTTPS requests with URLs the evaluated code chose:
-/// one GET per GitHub or tarball download, and for a Git commit the smart
+/// one GET per GitHub, tarball or file download, and for a Git commit the smart
 /// HTTP requests of [crate::FetchedSources::fetch_with], a GET of
 /// `info/refs` and a POST to `git-upload-pack`. Send each request's headers
 /// and body unchanged, decode any `Content-Encoding` and fail on a
@@ -119,7 +130,7 @@ where
         self.slots
             .iter()
             .map_while(OnceLock::get)
-            .map(|fetched| (&fetched.request, fetched.archive.nar()))
+            .map(|fetched| (&fetched.request, fetched.nar()))
     }
 
     /// The NARs of fetched trees that `closure` uses as sources, keyed by
@@ -136,7 +147,7 @@ where
             .iter()
             .map_while(OnceLock::get)
             .map(|fetched| {
-                let nar = fetched.archive.nar();
+                let nar = fetched.nar();
                 (Sha256::digest(nar).into(), nar)
             })
             .collect();
@@ -201,7 +212,7 @@ where
             Some(fetched) => fetched,
             None => {
                 let mut fetched = download(&mut *send, request, limits)?;
-                self.cache.store(&fetched.nar_hash, fetched.archive.nar())?;
+                self.cache.store(&fetched.nar_hash, fetched.nar())?;
                 let record = serde_json::json!({
                     "narHash": fetched.nar_hash,
                     "lastModified": fetched.last_modified,
@@ -225,7 +236,7 @@ where
         };
         let exceeded = || BuildError::Unsupported("locked fetches exceed their budget".into());
         budget.nar_bytes = (budget.nar_bytes)
-            .checked_sub(fetched.archive.nar().len())
+            .checked_sub(fetched.archive.nar_size())
             .ok_or_else(exceeded)?;
         budget.entries = (budget.entries)
             .checked_sub(fetched.archive.entries())
@@ -249,7 +260,13 @@ where
         let Some(reader) = self.cache.open(&nar_hash)? else {
             return Ok(None);
         };
-        let (archive, _) = cache::verify(reader, &nar_hash, limits, &request.to_string(), false)?;
+        let (archive, _) = cache::verify(
+            cache::Cached::Reader(reader),
+            &nar_hash,
+            limits,
+            &request.to_string(),
+            matches!(request, LockedFetch::File { .. }),
+        )?;
         Ok(Some(Fetched {
             request: request.clone(),
             archive,
@@ -286,7 +303,7 @@ where
     fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
         let fetched = self.get(request).map_err(|err| err.to_string())?;
         Ok(FetchedArchive {
-            nar: fetched.archive.nar(),
+            nar: fetched.nar(),
             nar_hash: &fetched.nar_hash,
             last_modified: fetched.last_modified,
         })
@@ -328,17 +345,29 @@ fn download<R: Read>(
             "{request}: download exceeds the remaining budget"
         )));
     }
-    let unpacked = match request.nar_hash() {
-        Some(hash) => nar_from_tarball(&bytes, hash, limits).map(|nar| (nar, hash.to_owned())),
-        None => nar_from_unpinned_tarball(&bytes, limits),
-    };
-    let (nar, nar_hash) = unpacked.map_err(|err| {
+    let failed = |err: io::Error| {
         let message = format!("{request}: {err}");
         match err.kind() {
             io::ErrorKind::Unsupported => BuildError::Unsupported(message),
             _ => BuildError::Invalid(message),
         }
-    })?;
+    };
+    // Nix stores a downloaded file as it is, non-executable, and reports
+    // no time of its own.
+    if let LockedFetch::File { nar_hash, .. } = request {
+        let archive = limits.pin_file(&bytes, nar_hash).map_err(failed)?;
+        return Ok(Fetched {
+            request: request.clone(),
+            archive,
+            nar_hash: nar_hash.clone(),
+            last_modified: 0,
+        });
+    }
+    let unpacked = match request.nar_hash() {
+        Some(hash) => nar_from_tarball(&bytes, hash, limits).map(|nar| (nar, hash.to_owned())),
+        None => nar_from_unpinned_tarball(&bytes, limits),
+    };
+    let (nar, nar_hash) = unpacked.map_err(failed)?;
     Ok(Fetched {
         request: request.clone(),
         archive: nar.archive,
@@ -372,8 +401,13 @@ mod tests {
         };
         let tarball = LockedFetch::Tarball {
             url: url.into(),
+            nar_hash: hash.clone(),
+        };
+        let file = LockedFetch::File {
+            url: url.into(),
             nar_hash: hash,
         };
         assert_ne!(key(&git), key(&tarball));
+        assert_ne!(key(&file), key(&tarball));
     }
 }

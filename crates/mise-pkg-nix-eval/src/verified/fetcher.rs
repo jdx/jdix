@@ -5,7 +5,8 @@
 use std::fmt;
 
 /// A request that pure Nix would fetch. Each one names an immutable source:
-/// a full GitHub commit, or an HTTPS tarball with a pinned NAR hash.
+/// a full GitHub or Git commit, or an HTTPS tarball or file with a pinned
+/// NAR hash.
 ///
 /// Every field comes from evaluated code. Treat the request as untrusted
 /// input to a transport: check the URL, send no credentials and bound the
@@ -29,6 +30,10 @@ pub enum LockedFetch {
     /// `builtins.fetchTree { type = "tarball"; url; narHash; }`. The URL is
     /// HTTPS and the hash a SHA-256 SRI of the unpacked tree's NAR.
     Tarball { url: String, nar_hash: String },
+    /// `builtins.fetchTree { type = "file"; url; narHash; }`. The URL is
+    /// HTTPS and the hash a SHA-256 SRI of a NAR holding the downloaded
+    /// bytes as one non-executable regular file, never unpacked.
+    File { url: String, nar_hash: String },
     /// `builtins.fetchTree { type = "git"; url; rev; ref = "HEAD"; shallow = true; }`
     /// for an HTTPS repository on GitLab.com, Codeberg.org or git.sr.ht.
     /// Fetch only `rev`, without submodules or LFS. Its commit ID
@@ -45,7 +50,7 @@ impl LockedFetch {
     pub fn nar_hash(&self) -> Option<&str> {
         match self {
             Self::GitHub { nar_hash, .. } | Self::Git { nar_hash, .. } => nar_hash.as_deref(),
-            Self::Tarball { nar_hash, .. } => Some(nar_hash),
+            Self::Tarball { nar_hash, .. } | Self::File { nar_hash, .. } => Some(nar_hash),
         }
     }
 
@@ -56,7 +61,9 @@ impl LockedFetch {
             Self::GitHub {
                 owner, repo, rev, ..
             } => format!("https://github.com/{owner}/{repo}/archive/{rev}.tar.gz"),
-            Self::Tarball { url, .. } | Self::Git { url, .. } => url.clone(),
+            Self::Tarball { url, .. } | Self::File { url, .. } | Self::Git { url, .. } => {
+                url.clone()
+            }
         }
     }
 }
@@ -68,6 +75,7 @@ impl fmt::Display for LockedFetch {
                 owner, repo, rev, ..
             } => write!(f, "github:{owner}/{repo}/{rev}"),
             Self::Tarball { url, .. } => f.write_str(url),
+            Self::File { url, .. } => write!(f, "file+{url}"),
             Self::Git { url, rev, .. } => write!(f, "git+{url}?rev={rev}"),
         }
     }
@@ -75,13 +83,14 @@ impl fmt::Display for LockedFetch {
 
 /// The unpacked tree for one [LockedFetch].
 pub struct FetchedArchive<'a> {
-    /// The complete uncompressed NAR of the unpacked tree.
+    /// The complete uncompressed NAR of the unpacked tree. For
+    /// [LockedFetch::File], a NAR of one non-executable regular file.
     pub nar: &'a [u8],
     /// The SHA-256 SRI of `nar`. The evaluator recomputes it.
     pub nar_hash: &'a str,
     /// The newest modification time of any archive entry, in Unix seconds.
     /// Nix reports it as `lastModified` unless a tarball request names one.
-    /// For Git, the commit's committer time.
+    /// For Git, the commit's committer time. Ignored for a file.
     pub last_modified: u64,
 }
 

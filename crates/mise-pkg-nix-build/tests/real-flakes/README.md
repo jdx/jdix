@@ -59,12 +59,18 @@ A download counts only if curl exits successfully.
 If the package has a main program (the app's `program`, `meta.mainProgram`
 or a single executable in `bin`), the harness runs it once with `--version`.
 That run uses Bubblewrap with no network, an empty home, a read-only prefix
-and a 30-second limit.
+and a 30-second limit. Each run also records the tool's peak RSS (including
+the builders it waited for) and the disk use of its store and prefixes.
+
+`run.py --develop` takes each matching dev shell, stages its inputs from
+the same mirror (`LocalFlake::dev_shell_recorded`, no local builds) and runs
+`uname -m` in it, as `nix develop --command` would. The shell hook never
+runs and no project files are exposed. It writes `develop.json`.
 
 ## Run it
 
 Use Linux x86-64 with working Bubblewrap user namespaces, Rust and Cargo,
-Git, curl, Python 3, GNU time and `prlimit`. The tool builds offline, so
+Git, curl, Python 3, GNU time, `prlimit` and `ps`. The tool builds offline, so
 run `cargo fetch --locked` in the repository first. Get the official
 `nix-2.36.0-x86_64-linux.tar.xz`. Its digest is checked before anything runs.
 
@@ -81,7 +87,7 @@ python3 -I $tool/report.py "$data/results"       # Markdown tables
 
 Files:
 
-- `tool.rs` and `realize.rs`: the native side, built by `build.sh` as the
+- `tool.rs`, `realize.rs` and `develop.rs`: the native side, built by `build.sh` as the
   `real-flakes` scratch binary. The entry point is not named `main.rs`, so
   Cargo does not pick it up as an integration test of this crate.
 - `run.py`: the driver for both evaluators and for `--realize`.
@@ -97,6 +103,37 @@ credentials and makes HTTPS requests only. `run.py --only 05 20` limits a run
 to some projects. `report.py RESULTS BASELINE` marks the rows whose verdict
 changed.
 
+## Other systems and macOS
+
+`--system aarch64-darwin` selects and evaluates that system's outputs, and
+`--results results-aarch64-darwin` keeps its rows apart. Official Nix needs
+`/nix` on macOS, which a rootless account cannot create, so the comparison
+runs on Linux: Nix evaluates the Darwin attributes there (with
+`--option system aarch64-darwin`), building nothing.
+
+On a Mac, copy `cohort.tsv`, `git/` (keeping its symbolic links), `nars/`
+and that results directory, then use `--recorded-nix`. It reruns only the
+native evaluator, under Seatbelt with no network, and compares it with the
+recorded official derivations. `--realize` and `--develop` then run there:
+builds use the library's Seatbelt sandbox, and the smoke test uses a
+deny-by-default Seatbelt profile with only dyld, the read-only prefix and
+an empty home under `/tmp`. macOS needs Python 3.9 or later, curl and Rust,
+plus its own `/usr/bin/time`, `/usr/bin/sandbox-exec` and `ps`. The driver
+enforces time limits itself. It stops each command's whole process group and
+the groups its builders start, which it finds with `ps`.
+The runs here used macOS 27.2.1.
+
+```sh
+# Linux
+python3 -I $tool/run.py "$data" "$bin" --system aarch64-darwin --results results-aarch64-darwin
+# macOS, with a private REAL_FLAKES_WORK such as ~/rf
+bin=$(bash $tool/build.sh)
+python3 -I $tool/run.py "$data" "$bin" --system aarch64-darwin --results results-aarch64-darwin --recorded-nix
+python3 -I $tool/run.py "$data" "$bin" --system aarch64-darwin --results results-aarch64-darwin --realize
+python3 -I $tool/run.py "$data" "$bin" --system aarch64-darwin --results results-aarch64-darwin --develop
+python3 -I $tool/report.py "$data/results-aarch64-darwin"
+```
+
 ## Interpreting results
 
 `absent` means Nix has no such output, so the native error is expected. `both
@@ -106,8 +143,9 @@ derivation, or read the working directory. The official side would fetch or
 build these with the network and its default settings.
 
 Some flakes fetch during evaluation sources that the root lock does not
-list: `fetchTree` of a GitHub commit or of a tarball with a `narHash`, or
-`fetchTarball` with a `sha256`. Pure Nix allows these. `--fetch` runs the
+list: `fetchTree` of a GitHub commit or of a tarball or file with a
+`narHash`, or `fetchTarball` with a `sha256`. Pure Nix allows these, and
+refuses the same calls without a commit or hash. `--fetch` runs the
 comparison with the network shared into both sandboxes. The native side
 uses `LockedFetches`, which downloads each forced request over HTTPS and
 writes the verified NAR and a small record (its hash and `lastModified`)

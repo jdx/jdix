@@ -183,7 +183,7 @@ fn raw_file_pin_requires_a_non_executable_file_nar() {
     .unwrap();
     fs::write(dir.path().join("flake.lock"), lock.to_string()).unwrap();
     let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
-    root.check_cached_declarations(&Cache(Some(file.nar())))
+    root.check_cached_declarations(&Cache(Some(&file.nar().unwrap())))
         .unwrap();
     assert!(root.check_cached_declarations(&Cache(Some(b"{}"))).is_err());
 }

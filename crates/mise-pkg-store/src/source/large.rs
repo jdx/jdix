@@ -2,7 +2,10 @@ mod directory;
 mod inspection;
 pub use inspection::SourceIndex;
 
-use super::{Entry, Indexed, Limited, MAX_PATH, VerifiedSource, invalid, io, validate_path};
+use super::{
+    Entry, HEADER, Limited, MAX_PATH, Raw, RawKind, VerifiedSource, Window, invalid, io,
+    validate_path,
+};
 use crate::nar;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -11,7 +14,8 @@ use std::io::Write;
 pub(super) const MAX_LINK_BYTES: usize = 8 << 20;
 
 /// Opt-in reader for large pinned source trees such as nixpkgs. The whole NAR
-/// is verified and indexed up front. File bodies stay in the caller's buffer.
+/// is verified and indexed up front. File bodies stay in the caller's buffer,
+/// or in a cache file read on demand (see [PinnedArchive]).
 /// Lookups never consult a host path or follow a link outside this archive.
 ///
 /// This is a separate type so a large source cannot bypass the ordinary
@@ -19,6 +23,8 @@ pub(super) const MAX_LINK_BYTES: usize = 8 << 20;
 pub struct LargeSource<'a>(VerifiedSource<'a>);
 
 mod pinned;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use pinned::{Ahead, FileNar};
 pub use pinned::{PinnedArchive, ReadNarError};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -37,6 +43,12 @@ impl<'a> LargeSource<'a> {
         VerifiedSource::verify_bounded(nar, nar_hash, Self::MAX_NAR, MAX_LINK_BYTES).map(Self)
     }
 
+    /// Verify a NAR whose root is one non-executable regular file, as
+    /// [`VerifiedSource::verify_file`] does. Read it with `file("")`.
+    pub fn verify_file(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
+        VerifiedSource::verify_file(nar, nar_hash).map(Self)
+    }
+
     /// Canonical SHA-256 SRI of the complete NAR, before any link resolution.
     pub fn nar_hash(&self) -> &str {
         self.0.nar_hash()
@@ -45,7 +57,13 @@ impl<'a> LargeSource<'a> {
     /// Logical path of the complete archive with Nix's default fetchTree name.
     /// This computes an identity without writing to the host store.
     pub fn source_path(&self) -> Result<String, crate::Error> {
-        crate::identity::nar("source", self.0.digest, &[])
+        self.named_source_path("source")
+    }
+
+    /// Logical path of the complete archive under another store name, as
+    /// `builtins.fetchTarball { name; }` adds it. The name must be valid.
+    pub fn named_source_path(&self, name: &str) -> Result<String, crate::Error> {
+        crate::identity::nar(name, self.0.digest, &[])
     }
 
     /// Logical store path from copying a node by its basename. Resolve
@@ -86,11 +104,11 @@ impl<'a> LargeSource<'a> {
             return Ok(None);
         }
         let node = self.node(&resolved)?;
-        let len = 8 + nar::MAGIC.len() + nar::padding(nar::MAGIC.len() as u64).len() + node.len();
+        let len = HEADER as usize + node.len as usize;
         charge(len)?;
         let mut bytes = Vec::with_capacity(len);
         nar::write_string(&mut bytes, nar::MAGIC)?;
-        bytes.extend_from_slice(node);
+        self.write_node(&node, &mut bytes)?;
         Ok(Some(bytes))
     }
 
@@ -158,11 +176,19 @@ impl<'a> LargeSource<'a> {
     ) -> io::Result<()> {
         let (resolved, entry) = self.resolve(path)?;
         nar::write_string(out, nar::MAGIC)?;
-        if matches!(entry, Entry::Directory) {
-            self.write_filtered_dir(resolved.as_bytes(), out, include)
-        } else {
-            out.write_all(self.indexed(&resolved)?.node)
+        let node = self.indexed(&resolved)?;
+        if !matches!(entry, Entry::Directory) {
+            return self.write_node(node, out);
         }
+        // Children follow their directory in archive order. Read ahead to
+        // the end of its node, or as far as needed when a filtered view
+        // kept no node for it.
+        let limit = match node.len {
+            0 => u32::MAX,
+            len => node.start + len,
+        };
+        let mut window = Window::new(self.0.backing, limit);
+        self.write_filtered_dir(resolved.as_bytes(), out, include, &mut window)
     }
 
     fn write_filtered_dir(
@@ -170,6 +196,7 @@ impl<'a> LargeSource<'a> {
         dir: &[u8],
         out: &mut impl Write,
         include: &mut impl FnMut(&[u8], &Entry<'a>, usize) -> io::Result<bool>,
+        window: &mut Window<'a>,
     ) -> io::Result<()> {
         for token in [b"(".as_slice(), b"type", b"directory"] {
             nar::write_string(out, token)?;
@@ -182,18 +209,18 @@ impl<'a> LargeSource<'a> {
         for (name, child) in self.children(dir) {
             child_path.truncate(prefix);
             child_path.extend_from_slice(name);
-            let is_dir = matches!(child.entry, Entry::Directory);
-            let leaf_bytes = if is_dir { 0 } else { child.node.len() };
-            if !include(&child_path, &child.entry, leaf_bytes)? {
+            let is_dir = matches!(child.kind, RawKind::Directory);
+            let leaf_bytes = if is_dir { 0 } else { child.len as usize };
+            if !include(&child_path, &child.entry(self.0.backing), leaf_bytes)? {
                 continue;
             }
             for token in [b"entry".as_slice(), b"(", b"name", name, b"node"] {
                 nar::write_string(out, token)?;
             }
             if is_dir {
-                self.write_filtered_dir(&child_path, out, include)?;
+                self.write_filtered_dir(&child_path, out, include, window)?;
             } else {
-                out.write_all(child.node)?;
+                window.each(child.start, child.len, |bytes| out.write_all(bytes))?;
             }
             nar::write_string(out, b")")?;
         }
@@ -223,16 +250,18 @@ impl<'a> LargeSource<'a> {
             return Ok((self.0.digest, self.0.nar_size));
         }
         let node = self.node(resolved)?;
-        let len = nar::MAGIC.len() as u64;
-        let padding = nar::padding(len);
-        let size = 8 + nar::MAGIC.len() + padding.len() + node.len();
+        let size = HEADER as usize + node.len as usize;
+        // Charge even when the digest is already known.
         charge(size)?;
-        let digest = Sha256::new_with_prefix(len.to_le_bytes())
-            .chain_update(nar::MAGIC)
-            .chain_update(padding)
-            .chain_update(node)
-            .finalize();
-        Ok((digest.into(), size))
+        let digest = self.0.backing.node_digest(node.start, node.len)?;
+        Ok((digest, size))
+    }
+
+    // Copy the verified bytes of a node, which must have some.
+    fn write_node(&self, node: &Raw, out: &mut impl Write) -> io::Result<()> {
+        self.0
+            .backing
+            .each(node.start, node.len, |bytes| out.write_all(bytes))
     }
 
     /// Uncompressed bytes charged to a caller's aggregate archive budget.
@@ -243,7 +272,7 @@ impl<'a> LargeSource<'a> {
     /// Every node in byte order of its raw path, the root first at `b""`.
     /// A directory precedes its children. Names can be non-UTF-8 and must
     /// not be joined to a host path without care.
-    pub fn entries(&self) -> impl Iterator<Item = (&[u8], &Entry<'a>)> {
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], Entry<'a>)> {
         self.0.entries()
     }
 
@@ -251,7 +280,7 @@ impl<'a> LargeSource<'a> {
     /// Return its canonical archive path and node. Only link targets may use
     /// `.` or `..`. They must be relative UTF-8 paths. Follow at most 40 links
     /// and limit each expanded path to 4096 bytes.
-    pub fn resolve(&self, path: &str) -> io::Result<(String, &Entry<'a>)> {
+    pub fn resolve(&self, path: &str) -> io::Result<(String, Entry<'a>)> {
         self.resolve_metered(path, true, |_| Ok(()))
     }
 
@@ -265,7 +294,7 @@ impl<'a> LargeSource<'a> {
         path: &str,
         follow_final: bool,
         charge: impl FnMut(usize) -> io::Result<()>,
-    ) -> io::Result<(String, &Entry<'a>)> {
+    ) -> io::Result<(String, Entry<'a>)> {
         let current = resolve_path(path, follow_final, charge, |name| {
             Ok(match self.lookup(name)? {
                 Entry::Directory => Kind::Directory,
@@ -277,19 +306,19 @@ impl<'a> LargeSource<'a> {
         Ok((current, entry))
     }
 
-    fn lookup(&self, path: &str) -> io::Result<&Entry<'a>> {
-        Ok(&self.indexed(path)?.entry)
+    fn lookup(&self, path: &str) -> io::Result<Entry<'a>> {
+        Ok(self.indexed(path)?.entry(self.0.backing))
     }
 
     // A filtered view keeps no bytes for its directories.
-    fn node(&self, path: &str) -> io::Result<&'a [u8]> {
-        match self.indexed(path)?.node {
-            [] => Err(invalid("cannot copy a directory of a filtered source")),
+    fn node(&self, path: &str) -> io::Result<Raw> {
+        match *self.indexed(path)? {
+            Raw { len: 0, .. } => Err(invalid("cannot copy a directory of a filtered source")),
             node => Ok(node),
         }
     }
 
-    fn indexed(&self, path: &str) -> io::Result<&Indexed<'a>> {
+    fn indexed(&self, path: &str) -> io::Result<&Raw> {
         self.0
             .get(path.as_bytes())
             .ok_or_else(|| io::ErrorKind::NotFound.into())
@@ -299,24 +328,25 @@ impl<'a> LargeSource<'a> {
     /// should budget the bytes they parse or copy across multiple lookups.
     pub fn file(&self, path: &str) -> io::Result<&'a [u8]> {
         match self.resolve(path)?.1 {
-            Entry::Regular { contents, .. } => Ok(contents),
+            Entry::Regular { contents, .. } => contents.bytes(),
             _ => Err(invalid("expected a regular source file")),
         }
     }
 
     /// List immediate children in byte order. Resolve the directory itself
     /// but leave child links as data. Names are raw bytes, never host paths.
-    pub fn read_dir(&self, path: &str) -> io::Result<impl Iterator<Item = (&[u8], &Entry<'a>)>> {
+    pub fn read_dir(&self, path: &str) -> io::Result<impl Iterator<Item = (&[u8], Entry<'a>)>> {
         let (dir, entry) = self.resolve(path)?;
         if !matches!(entry, Entry::Directory) {
             return Err(invalid("expected a source directory"));
         }
+        let backing = self.0.backing;
         Ok(self
             .children(dir.as_bytes())
-            .map(|(name, node)| (name, &node.entry)))
+            .map(move |(name, node)| (name, node.entry(backing))))
     }
 
-    fn children(&self, dir: &[u8]) -> impl Iterator<Item = (&[u8], &Indexed<'a>)> + use<'_, 'a> {
+    fn children(&self, dir: &[u8]) -> impl Iterator<Item = (&[u8], &Raw)> + use<'_, 'a> {
         let mut prefix = dir.to_vec();
         if !dir.is_empty() {
             prefix.push(b'/');

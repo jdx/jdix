@@ -123,7 +123,7 @@ fn check_accepted(source: &VerifiedSource<'_>) {
             && !path.is_empty()
         {
             match source.file(path) {
-                Ok(found) => assert_eq!(found, *contents),
+                Ok(found) => assert_eq!(found, contents.bytes().unwrap()),
                 Err(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{path:?}"),
             }
         }

@@ -12,13 +12,18 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
 
+mod imports;
 mod persistence;
 mod shallow;
+pub use imports::DerivationImports;
 
 #[derive(Clone, Copy)]
 enum Extra<'a> {
     Go(&'a PublicGoProxy),
     Git(&'a crate::ShallowGitSources<'a>),
+    // Trees fetched during evaluation, as [crate::LockedFetches::plan_sources]
+    // selects them for this closure. The planner verifies each store identity.
+    Sources(&'a BTreeMap<String, &'a [u8]>),
 }
 
 // Bound the complete wire format, including JSON escaping and local records.
@@ -268,6 +273,21 @@ impl RecordedPlan {
                     fetch,
                 )?
             }
+            Some(Extra::Sources(fetched)) => {
+                let mut sources = root.plan_sources(closure)?;
+                for (path, nar) in fetched {
+                    sources.entry(path.clone()).or_insert(nar);
+                }
+                ClosurePlan::with_sources(
+                    closure,
+                    Some(output),
+                    client,
+                    directories.0,
+                    directories.1,
+                    &sources,
+                    fetch,
+                )?
+            }
             Some(Extra::Go(proxy)) => root.plan_with_public_go_proxy(
                 closure,
                 Some(output),
@@ -441,13 +461,33 @@ impl RecordedPlan {
         self,
         upstream: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
+        self.execute_source_with_cache(&mut BuildCache::recording(), upstream)
+    }
+
+    // As above, reusing the builds of earlier recorded runs in `cache`.
+    // The receipt still lists every build in this plan's graph.
+    fn execute_source_with_cache<R: Read>(
+        self,
+        cache: &mut BuildCache,
+        upstream: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
         if !matches!(self.inputs.target, Target::Source(_)) {
             return Err(Invalid("expected an evaluation source plan".into()));
         }
-        let mut cache = BuildCache::recording();
-        let result = self.plan.realize(&mut cache, upstream)?;
+        cache.recording = Some(Vec::new());
+        let result = self.plan.realize(cache, upstream);
+        let built = cache.recording.take().expect("recorded execution");
+        let result = result?;
         let snapshot = self.plan.capture_source(&result.closure)?;
-        Ok((snapshot, Self::receipt(self.inputs, cache, result.fetched)))
+        Ok((
+            snapshot,
+            LocalBuildReceipt(Record {
+                version: VERSION,
+                inputs: self.inputs,
+                built,
+                fetched: result.fetched,
+            }),
+        ))
     }
 
     fn receipt(
@@ -472,6 +512,27 @@ impl LocalBuildReceipt {
     /// Original, logical store path of the exact selected output.
     pub fn store_path(&self) -> &str {
         &self.0.inputs.store_path
+    }
+
+    /// The `.drv` path of the selected package or evaluation source.
+    pub fn drv_path(&self) -> &str {
+        &self.0.inputs.drv
+    }
+
+    /// The selected output name.
+    pub fn output(&self) -> &str {
+        self.0.inputs.target.output()
+    }
+
+    /// Every output the recorded run built locally. Empty when signed cache
+    /// objects supplied the whole closure.
+    pub fn built(&self) -> &[LocalBuild] {
+        &self.0.built
+    }
+
+    /// Every fixed output the recorded run downloaded.
+    pub fn fetched(&self) -> &[FetchedOutput] {
+        &self.0.fetched
     }
 
     /// Re-plan offline with the independently authenticated snapshot,

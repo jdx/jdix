@@ -4,7 +4,7 @@
 //! keeping each object's `<hash>-<name>`, run the builder there and copy its
 //! outputs back with only the store directory changed in their bytes.
 
-use super::{Built, STORE, StorePlan, references, relocation_trees, remove_tree};
+use super::{Built, STORE, StorePlan, bound_name, references, relocation_trees, remove_tree};
 use crate::BuildError::{self, Invalid, Unsupported};
 use crate::{SandboxError, output, sandbox};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -299,12 +299,17 @@ impl StorePlan {
 
     /// Point complete store references at the private store directory. The
     /// plan already checked that each one names an object in the closure or
-    /// an output.
+    /// an output, or starts with one and continues with name bytes, as in
+    /// `<path>.` ending a sentence. Only the directory changes, so that text
+    /// stays as it is.
     fn local(&self, value: &str, store: &str) -> Result<String, BuildError> {
+        let known = |name: &str| {
+            self.closure.contains_key(name) || self.outputs.values().any(|o| o == name)
+        };
         let mut result = String::with_capacity(value.len());
         let mut copied = 0;
         for (start, name) in references(value)? {
-            if !(self.closure.contains_key(name) || self.outputs.values().any(|o| o == name)) {
+            if bound_name(name, known).is_none() {
                 return Err(Invalid(format!("unbound {STORE}{name}")));
             }
             result.push_str(&value[copied..start]);

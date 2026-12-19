@@ -214,6 +214,7 @@ impl crate::LocalFlake {
         if contents.len() > MAX_SUM_BYTES {
             return Err(BuildError::Invalid("go.sum exceeds size limit".into()));
         }
+        let contents = contents.bytes()?;
         if Sha256::digest(contents)[..] != expected {
             return Err(BuildError::Invalid(
                 "root go.sum does not match the reviewed SHA-256".into(),

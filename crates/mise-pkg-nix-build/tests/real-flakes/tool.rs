@@ -5,7 +5,9 @@
 //! `REAL_FLAKES_FETCH=1` lets it download the sources evaluation locks
 //! itself (`fetchTree`, `fetchTarball`) into the same cache. `realize`
 //! plans and realizes one package through `ClosurePlan` against a local
-//! binary cache mirror.
+//! binary cache mirror, and `develop` stages a dev shell from that mirror
+//! and runs one command in it. Each takes the system to evaluate for, such
+//! as `aarch64-darwin`.
 use mise_pkg_nix_build::{
     BuildError, ClosureProfile, Installable, LocalFlake, LockedFetchPolicy, LockedFetches,
     Request, SourceCache,
@@ -19,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
+mod develop;
 mod realize;
 
 /// Verified input NARs, keyed by the SHA-256 of the SRI string.
@@ -42,6 +45,15 @@ impl SourceCache for DirCache {
 
     fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()> {
         write_atomic(&self.path(nar_hash), nar)
+    }
+
+    // Entries are replaced only by rename, never written in place.
+    fn open_file(&self, nar_hash: &str) -> io::Result<Option<fs::File>> {
+        match fs::File::open(self.path(nar_hash)) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     fn open_record(&self, key: &str) -> io::Result<Option<String>> {
@@ -250,9 +262,9 @@ pub(crate) fn error_json(stage: &str, err: &dyn std::fmt::Display) -> Value {
 }
 
 fn eval(args: &[String]) -> Value {
-    let [cache, kind, name, out, git @ ..] = args else {
+    let [cache, system, kind, name, out, git @ ..] = args else {
         panic!(
-            "eval <cache> <package|app|shell> <name> <out.json> <project> <tracked> <rev> <lastModified>"
+            "eval <cache> <system> <package|app|shell> <name> <out.json> <project> <tracked> <rev> <lastModified>"
         )
     };
     let cache = DirCache(cache.into());
@@ -275,7 +287,7 @@ fn eval(args: &[String]) -> Value {
     let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
     let resolved = root.resolve_installable_with_fetches(
         &inputs,
-        "x86_64-linux",
+        system,
         installable(kind, name),
         &fetches,
     );
@@ -327,7 +339,7 @@ fn fetch(args: &[String]) -> Value {
             "status": "ok",
             "root_nar_hash": root.nar_hash(),
             "downloads": inputs.downloads(),
-            "inputs": inputs.archives().keys().collect::<Vec<_>>(),
+            "inputs": inputs.labels().collect::<Vec<_>>(),
         }),
         Err(err) => error_json("fetch", &err),
     }
@@ -356,6 +368,7 @@ fn main() {
         "eval" => eval(rest),
         "root-nar" => root_nar(rest),
         "realize" => realize::realize(rest),
+        "develop" => develop::develop(rest),
         _ => panic!("unknown subcommand {command}"),
     };
     println!("{value}");

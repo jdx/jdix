@@ -14,6 +14,9 @@ use std::path::Path;
 
 /// Returns true when the changed file must be signed before publication.
 pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
+    if paths.renames_store() {
+        return rename_store(bytes, paths, report);
+    }
     if bytes.starts_with(b"!<arch>\n") || bytes.starts_with(b"!<thin>\n") {
         if archive::rewrite(bytes, paths)? {
             report.archives_changed += 1;
@@ -44,10 +47,7 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
     if bytes.starts_with(b"\x7fELF") {
         check_elf(bytes)?;
         report.elf_files_changed += 1;
-    } else if matches!(
-        magic(bytes),
-        Some(macho::MH_CIGAM_64 | macho::FAT_MAGIC | macho::FAT_MAGIC_64)
-    ) {
+    } else if is_macho(bytes) {
         check_macho(bytes)?;
         return Ok(true);
     } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
@@ -60,13 +60,199 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
     Ok(false)
 }
 
+/// The kind of archive whose checksums cover bytes a rename could change,
+/// read with `read_at` from the `len` bytes of the original file: a rename
+/// could itself write a tar magic number. A ZIP carries each entry's CRC-32.
+/// It starts with a local header or, after a prefix such as a
+/// self-extracting stub, ends with an end record whose central directory
+/// is in place, or, in ZIP64, whose ZIP64 locator precedes it. A digital
+/// signature record may end the central directory, counted in its size or
+/// not. A tar's first header checks its own sum, `ustar` or not.
+pub(crate) fn checksummed_archive(
+    len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<Option<&'static str>> {
+    let mut head = [0; 512];
+    let read = len.min(512) as usize;
+    read_at(0, &mut head[..read])?;
+    if head.starts_with(b"PK\x03\x04") {
+        return Ok(Some("ZIP"));
+    }
+    if read == 512 && tar_header(&head) {
+        return Ok(Some("tar"));
+    }
+    // The end record is 22 bytes, then a comment of at most 65535. A ZIP64
+    // locator or a signature record, 6 bytes and at most 65535 of data, may
+    // precede it, so one read covers both.
+    const END: u64 = 22 + 0xffff;
+    let window = len.min(END + 6 + 0xffff);
+    let base = len - window;
+    let mut tail = vec![0; window as usize];
+    read_at(base, &mut tail)?;
+    // Signature records, by the offset where each ends.
+    let mut signatures = std::collections::HashMap::<usize, Vec<usize>>::new();
+    for at in memchr::memmem::find_iter(&tail, b"PK\x05\x05") {
+        if let Some(&[low, high]) = tail.get(at + 4..at + 6) {
+            let end = at + 6 + usize::from(u16::from_le_bytes([low, high]));
+            signatures.entry(end).or_default().push(at);
+        }
+    }
+    let first = window.saturating_sub(END) as usize;
+    for at in memchr::memmem::rfind_iter(&tail[first..], b"PK\x05\x06") {
+        let at = first + at;
+        let Some(record) = tail.get(at..at + 22) else {
+            continue;
+        };
+        // The ZIP64 end record and its locator sit between the central
+        // directory and this record, which may hold no real size.
+        if at >= 20 && tail[at - 20..].starts_with(b"PK\x06\x07") {
+            return Ok(Some("ZIP"));
+        }
+        let size = u64::from(u32::from_le_bytes(record[12..16].try_into().unwrap()));
+        if size < 4 {
+            continue;
+        }
+        let ends = std::iter::once(at).chain(signatures.get(&at).into_iter().flatten().copied());
+        for end in ends {
+            let Some(start) = (base + end as u64).checked_sub(size) else {
+                continue;
+            };
+            let mut entry = [0; 4];
+            match start.checked_sub(base) {
+                Some(offset) => entry.copy_from_slice(&tail[offset as usize..][..4]),
+                None => read_at(start, &mut entry)?,
+            }
+            if entry == *b"PK\x01\x02" {
+                return Ok(Some("ZIP"));
+            }
+        }
+    }
+    Ok(None)
+}
+
+// The checksum field holds the octal sum of the header's bytes, counting
+// the field itself as eight spaces. Some writers sum them as signed bytes.
+fn tar_header(header: &[u8; 512]) -> bool {
+    let field = &header[148..156];
+    let start = field.iter().take_while(|&&b| b == b' ').count();
+    let digits = field[start..]
+        .iter()
+        .take_while(|b| (b'0'..=b'7').contains(b))
+        .count();
+    if digits == 0 || !matches!(field.get(start + digits), None | Some(0 | b' ')) {
+        return false;
+    }
+    let recorded = field[start..start + digits]
+        .iter()
+        .fold(0u64, |sum, &b| sum * 8 + u64::from(b - b'0'));
+    // The field's own bytes are ASCII, so it sums the same either way.
+    let field_sum: i64 = field.iter().map(|&b| i64::from(b)).sum();
+    let unsigned: i64 = header.iter().map(|&b| i64::from(b)).sum();
+    let signed: i64 = header.iter().map(|&b| i64::from(b as i8)).sum();
+    [unsigned, signed]
+        .iter()
+        .any(|sum| u64::try_from(sum - field_sum + 8 * i64::from(b' ')) == Ok(recorded))
+}
+
+/// A store directory as long as `/nix/store` changes only those bytes, so
+/// every offset, length and string width stays valid in any format, as
+/// with Nix's own hash rewriting. Mach-O signatures and the checksums of
+/// ZIP and tar archives cover the bytes.
+fn rename_store(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
+    let archive = archive_in(bytes)?;
+    // Strings the marshal walk renamed before the stream failed to parse.
+    let mut walked = false;
+    if python_bytecode(bytes) {
+        // A marshal tag such as `N` can follow a string's last byte, and a
+        // scan of the whole file would read it as part of the name. Check
+        // whole strings when the stream parses, else rename the file whole.
+        // The store directory is ASCII, so no ASCII string is refused.
+        let mut refused = false;
+        let rename = |string: &mut [u8]| {
+            let renamed = paths.rewrite(string);
+            refused |= renamed.is_err();
+            walked |= matches!(renamed, Ok(true));
+            renamed
+        };
+        match python::rewrite(bytes, rename) {
+            Ok(changed) => {
+                report.python_bytecode_changed += usize::from(changed);
+                return Ok(false);
+            }
+            Err(error) if refused => return Err(error),
+            Err(_) => {}
+        }
+    }
+    if !paths.rewrite(bytes)? && !walked {
+        return Ok(false);
+    }
+    if let Some(kind) = archive {
+        return Err(stale_archive(kind));
+    }
+    if is_macho(bytes) {
+        check_macho(bytes)?;
+        return Ok(true);
+    }
+    count_renamed(
+        bytes,
+        || !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+        report,
+    )?;
+    Ok(false)
+}
+
+/// [checksummed_archive] of a file read whole.
+pub(crate) fn archive_in(bytes: &[u8]) -> io::Result<Option<&'static str>> {
+    checksummed_archive(bytes.len() as u64, |at, buffer| {
+        let at = at as usize;
+        buffer.copy_from_slice(&bytes[at..at + buffer.len()]);
+        Ok(())
+    })
+}
+
+pub(crate) fn stale_archive(kind: &str) -> io::Error {
+    unsupported(format!(
+        "store reference in a {kind} archive, whose checksums a rename leaves stale"
+    ))
+}
+
+/// Count a file other than a Mach-O image that renaming the store directory
+/// changed, by its first bytes, or as text when `text` finds it all NUL-free
+/// UTF-8. Any other format is accepted uncounted, except a Mach-O image
+/// [is_macho] doesn't check: 32-bit or big-endian, whose signature the
+/// rename could leave stale.
+pub(crate) fn count_renamed(
+    head: &[u8],
+    text: impl FnOnce() -> bool,
+    report: &mut Report,
+) -> io::Result<()> {
+    if matches!(
+        magic(head),
+        Some(macho::MH_MAGIC | macho::MH_CIGAM | macho::MH_MAGIC_64)
+    ) {
+        return Err(unsupported(
+            "store reference in a 32-bit or big-endian Mach-O image",
+        ));
+    }
+    if head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n") {
+        report.archives_changed += 1;
+    } else if python_bytecode(head) {
+        report.python_bytecode_changed += 1;
+    } else if head.starts_with(b"\x7fELF") {
+        report.elf_files_changed += 1;
+    } else if text() {
+        report.text_files_changed += 1;
+    }
+    Ok(())
+}
+
 // CPython 3.11 to 3.15 bytecode (PEP 552): the 16-bit magic number of a
 // final release and "\r\n", a flags word using its two low bits, the
 // source's mtime and size or its hash, then a marshalled code object. Nothing
 // covers the marshalled bytes, and their strings carry their own lengths, so
 // an equal-width rewrite of complete strings keeps the file valid. nixpkgs
 // installs checked hash-based files.
-fn python_bytecode(bytes: &[u8]) -> bool {
+pub(crate) fn python_bytecode(bytes: &[u8]) -> bool {
     bytes.len() > 16
         && matches!(
             u16::from_le_bytes([bytes[0], bytes[1]]),
@@ -90,6 +276,11 @@ pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
 /// recompiles and writes a new file into the tree when they differ. Refuse
 /// a cache that is already stale, and record the hash of the relocated
 /// `source`. Returns whether the hash changed.
+///
+/// A renamed store keeps a stale cache stale instead: nixpkgs patches some
+/// sources after compiling them, such as their shebangs, so cached objects
+/// hold such caches. CPython ignores them, and as in Nix's store it cannot
+/// write over them in the sealed objects.
 pub(crate) fn python_source_hash(
     bytes: &mut [u8],
     source: &[u8],
@@ -97,6 +288,9 @@ pub(crate) fn python_source_hash(
 ) -> io::Result<bool> {
     let magic = word(bytes, 0);
     if python::source_hash(magic, source) != bytes[8..16] {
+        if paths.renames_store() {
+            return Ok(false);
+        }
         return Err(unsupported(
             "CPython bytecode does not match its source's hash",
         ));
@@ -181,6 +375,19 @@ struct Slice<'a> {
 
 fn magic(bytes: &[u8]) -> Option<u32> {
     bytes.first_chunk().copied().map(u32::from_be_bytes)
+}
+
+/// Whether a file starts like a Mach-O image, which is checked and signed
+/// again when relocation changes it. A Java class starts with FAT_MAGIC too,
+/// then its version, which is at least 45 (JDK 1.0); a universal file has
+/// its slice count there. As with file(1), a smaller number is a universal
+/// file, so unsupported slice counts still fail its checks.
+pub(crate) fn is_macho(bytes: &[u8]) -> bool {
+    match magic(bytes) {
+        Some(macho::MH_CIGAM_64 | macho::FAT_MAGIC_64) => true,
+        Some(macho::FAT_MAGIC) => magic(&bytes[4..]).is_none_or(|count| count < 45),
+        _ => false,
+    }
 }
 
 fn check_macho(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
