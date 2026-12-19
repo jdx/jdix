@@ -110,6 +110,55 @@ fn an_unchanged_object_is_hashed_once() {
     assert_eq!(fixture.reuse().unwrap(), 0);
 }
 
+// A failed full hash while the fingerprint directory is unusable still
+// removes the record, so that restoring the directory can't revive it.
+#[test]
+fn a_failed_hash_discards_the_record_while_state_is_unusable() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let directory = manifests::directory(&fixture.store).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
+    Fixture::settle();
+    fixture.edit(b"DATA");
+    assert!(fixture.install().is_err());
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!fixture.manifest().exists());
+}
+
+// A symlink at the state directory is never followed to create anything.
+#[test]
+fn a_symlinked_state_directory_is_not_followed() {
+    let fixture = Fixture::new();
+    let directory = manifests::directory(&fixture.store).unwrap();
+    let state = directory.parent().unwrap();
+    assert!(!state.exists());
+    let elsewhere = fixture.store.with_file_name("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, state).unwrap();
+    for _ in 0..2 {
+        assert_eq!(fixture.reuse().unwrap(), 1);
+    }
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+// Resetting a path that is a FIFO fails at once, instead of waiting for a
+// writer to open it.
+#[test]
+fn forgetting_a_fifo_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let fifo = temp.path().join("store");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    assert!(forget_verbatim_fingerprints(&fifo).is_err());
+}
+
 #[test]
 fn an_edit_that_keeps_size_and_mtime_still_fails() {
     let fixture = Fixture::new();
