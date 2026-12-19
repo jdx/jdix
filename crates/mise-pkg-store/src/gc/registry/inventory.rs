@@ -138,13 +138,14 @@ impl Observation<'_> {
             if name == super::DIRECTORY {
                 continue;
             }
+            let name = name.to_str().ok_or_else(|| invalid("invalid store name"))?;
+            // A build writing this name in place has no proof to load yet,
+            // and may have left anything there so far.
+            claimed.refuse(&self.registry.store, name)?;
             let kind = entry.file_type()?;
             if !kind.is_dir() && !kind.is_file() {
                 return Err(invalid("unexpected store object type"));
             }
-            let name = name.to_str().ok_or_else(|| invalid("invalid store name"))?;
-            // A build writing this name in place has no proof to load yet.
-            claimed.refuse(&self.registry.store, name)?;
             if objects.is_empty() {
                 store::open_private(&directory)?;
             }
