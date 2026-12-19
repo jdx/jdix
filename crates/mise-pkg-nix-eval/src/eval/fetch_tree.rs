@@ -14,6 +14,8 @@ use crate::{Error, Result};
 use mise_pkg_store::source::LargeSource;
 use std::rc::Rc;
 
+mod git;
+
 const REQUEST: Error =
     Error::Unsupported("builtins.fetchTree expects a pinned GitHub or shallow Git request");
 const TARBALL: Error = Error::Unsupported("builtins.fetchTarball expects an HTTPS URL");
@@ -27,6 +29,8 @@ pub(super) struct GitTree {
     url: String,
     rev: String,
     hash: String,
+    tree: TreeId,
+    modified: u64,
     info: Id,
 }
 
@@ -57,7 +61,12 @@ enum UrlKind {
 }
 
 impl<'a> Eval<'a> {
-    pub(super) fn register_tree(&mut self, pin: TreePin<'_>, source_info: Id) -> Result<()> {
+    pub(super) fn register_tree(
+        &mut self,
+        pin: TreePin<'_>,
+        tree: TreeId,
+        source_info: Id,
+    ) -> Result<()> {
         match pin {
             TreePin::GitHub(pin) => {
                 self.charge(
@@ -67,12 +76,19 @@ impl<'a> Eval<'a> {
                 )?;
                 self.github_trees.push((pin.clone(), source_info));
             }
-            TreePin::ShallowGit { url, rev, hash, .. } => {
+            TreePin::ShallowGit {
+                url,
+                rev,
+                hash,
+                modified,
+            } => {
                 self.charge(512 + url.len())?;
                 self.git_trees.push(GitTree {
                     url: url.into(),
                     rev: rev.into(),
                     hash: hash.into(),
+                    tree,
+                    modified,
                     info: source_info,
                 });
             }

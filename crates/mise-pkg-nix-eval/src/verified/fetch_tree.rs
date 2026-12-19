@@ -66,8 +66,8 @@ impl<'a> FetchTree<'a> {
 
     /// Bind a caller-authenticated shallow Git snapshot for an explicit
     /// `ref = "HEAD"` request with a full revision. HEAD is never resolved.
-    /// Accepts literal HTTPS URLs of owner/repo on GitLab.com, Codeberg.org
-    /// and ~owner/repo on git.sr.ht, without submodules, LFS or filtering.
+    /// Accepts literal HTTPS URLs of owner/repo on GitHub.com, GitLab.com,
+    /// Codeberg.org and ~owner/repo on git.sr.ht, without submodules, LFS or filtering.
     ///
     /// Independently authenticate the exact URL, commit, committer time
     /// and NAR hash together before calling. Neither the expression nor a

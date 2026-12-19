@@ -12,6 +12,9 @@ use mise_pkg_nix_eval::verified::{
 use mise_pkg_store::source::TarballLimits;
 use std::sync::Mutex;
 
+#[path = "git.rs"]
+mod git;
+
 const URL: &str = "https://example.com/grammars.tar.gz";
 const FILE_URL: &str = "https://example.com/tree-sitter.json";
 const MODIFIED: u64 = 1_700_000_000;

@@ -219,7 +219,7 @@ impl<'a> Eval<'a> {
         let source_info: Fields<'a> = info.clone().into_iter().collect();
         let source_info = self.push(Thunk::Done(Head::Set(Rc::new(source_info))));
         if let Some(pin) = pin {
-            self.register_tree(pin, source_info)?;
+            self.register_tree(pin, tree, source_info)?;
         }
         let mut overlay = info;
         overlay.insert(FieldName::from("outPath"), out_path);
