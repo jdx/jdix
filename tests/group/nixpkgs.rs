@@ -188,7 +188,10 @@ fn discovers_selected_outputs_without_activating_transitive_dependencies() {
     let out = &selected[1].record().store_path;
     let headers = directory(&[
         ("include/demo.h", ""),
-        ("lib/pkgconfig/demo.pc", &format!("libdir={out}/lib\n")),
+        (
+            "lib/pkgconfig/demo.pc",
+            &format!("libdir={out}/lib\nLibs: -L${{libdir}} -ldemo\n"),
+        ),
         ("nix-support/setup-hook", "exit 1"),
         ("share/cmake/demo/config.cmake", ""),
     ]);
@@ -214,10 +217,25 @@ fn discovers_selected_outputs_without_activating_transitive_dependencies() {
     assert!(headers.starts_with(root.join("0")));
     assert!(libs.starts_with(root.join("1")));
     let pc = headers.join("lib/pkgconfig");
+    let relocated = reports[0].objects[1].path.join("lib");
     assert_eq!(
         fs::read_to_string(pc.join("demo.pc")).unwrap(),
-        format!("libdir={}/lib\n", reports[0].objects[1].path.display())
+        format!(
+            "libdir={}\nLibs: -L${{libdir}} -ldemo\n",
+            relocated.display()
+        )
     );
+    // The group's pkg-config directory adds runtime paths and leaves the
+    // relocated outputs as installed.
+    let overlay = root.join(mise_pkg::group::NIX_PKG_CONFIG_DIR);
+    assert_eq!(
+        fs::read_to_string(overlay.join("demo.pc")).unwrap(),
+        format!(
+            "libdir={0}\nLibs: -L${{libdir}} -ldemo -Wl,-rpath,{0}\n",
+            relocated.display()
+        )
+    );
+    assert_eq!(fs::read_to_string(overlay.join("lib.pc")).unwrap(), "");
     let package = installed.environment;
     assert_eq!(package.include_dirs, [headers.join("include")]);
     assert_eq!(
@@ -228,10 +246,8 @@ fn discovers_selected_outputs_without_activating_transitive_dependencies() {
     assert_eq!(
         env,
         BTreeMap::from([
-            (
-                "PKG_CONFIG_PATH".into(),
-                std::env::join_paths([pc, libs.join("share/pkgconfig")]).unwrap()
-            ),
+            ("PKG_CONFIG_PATH".into(), overlay.clone().into()),
+            ("PKG_CONFIG_LIBDIR".into(), overlay.into()),
             ("CMAKE_PREFIX_PATH".into(), headers.as_os_str().to_owned()),
         ])
     );
