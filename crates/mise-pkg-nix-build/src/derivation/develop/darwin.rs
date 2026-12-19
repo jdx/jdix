@@ -15,7 +15,6 @@ use mise_pkg_store::source::LargeSource;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -123,8 +122,11 @@ impl DevShellPlan {
             let report = mise_pkg_relocate::verify_relocated_trees_with(&trees, inputs, check)?;
             return Ok(report.objects);
         }
-        // A fingerprint of an earlier relocation never vouches for this one.
-        forget_fingerprint(inputs)?;
+        // Tidiness only: a fingerprint of an earlier relocation can never
+        // vouch for this one, whose entries all have new inodes or change
+        // times. So a manifest that cannot be removed, as in a parent
+        // another user can write to, does not stop the relocation.
+        forget_fingerprint(inputs);
         match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
             Ok(report) => {
                 record_fingerprint(inputs, &report);
@@ -297,11 +299,11 @@ fn record_fingerprint(prefix: &Path, report: &mise_pkg_relocate::Report) {
     }
 }
 
-/// Remove the fingerprint of `prefix`, which is being emptied or replaced.
-fn forget_fingerprint(prefix: &Path) -> io::Result<()> {
-    match fingerprint(prefix).map(fs::remove_file) {
-        Some(Err(err)) if err.kind() != io::ErrorKind::NotFound => Err(err),
-        _ => Ok(()),
+/// Remove the fingerprint of `prefix`, which is being emptied or replaced,
+/// if it can.
+fn forget_fingerprint(prefix: &Path) {
+    if let Some(manifest) = fingerprint(prefix) {
+        let _ = fs::remove_file(manifest);
     }
 }
 
