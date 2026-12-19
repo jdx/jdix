@@ -506,8 +506,11 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         },
         Verb::Trust(cmd) => super::trust::trust(&ctx, cmd),
         Verb::Doctor(_) => super::doctor::doctor(&ctx),
-        // Dispatch hands `jdix nix ...` to the shim before parsing.
-        Verb::Nix(_) => unreachable!("jdix nix is dispatched before parsing"),
+        // Dispatch hands `jdix [flags] nix ...` to the shim before parsing,
+        // so only an unusual spelling reaches here.
+        Verb::Nix(_) => Err(Error::Usage(
+            "put only --offline, --system, -v or --no-warn-dirty before 'nix'".into(),
+        )),
     }
 }
 

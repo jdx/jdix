@@ -34,7 +34,8 @@ pub struct Split {
     pub globals: Globals,
     /// Words for usage-rs.
     pub words: Vec<OsString>,
-    /// Everything after `-c`/`--command` (shell, develop) or `--` (run).
+    /// Everything after `-c`/`--command` (shell, develop), or the program's
+    /// arguments after `--` (run).
     pub trailing: Option<Vec<OsString>>,
 }
 
@@ -106,7 +107,19 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
             Some("shell" | "develop")
         );
         if s == "--" {
-            out.trailing = Some(argv[i + 1..].to_vec());
+            let mut rest = argv[i + 1..].iter().cloned();
+            // Every later word is an argument. For `run`, the first names
+            // the installable unless one came before, and the rest go to
+            // the program.
+            out.words.push(word.clone());
+            if command.first().map(String::as_str) == Some("run") {
+                if command.len() < 2 {
+                    out.words.extend(rest.next());
+                }
+                out.trailing = Some(rest.collect());
+            } else {
+                out.words.extend(rest);
+            }
             break;
         }
         if takes_command && (s == "-c" || s == "--command") {
@@ -472,6 +485,31 @@ mod tests {
         assert!(split.globals.offline);
         assert_eq!(split.words, words(&["shell", ".#hello"]));
         assert_eq!(split.trailing, Some(words(&["hello", "--offline"])));
+    }
+
+    #[test]
+    fn double_dash_ends_the_flags() {
+        let parts = split(&words(&["build", "--", ".#hello", "-o"])).unwrap();
+        assert_eq!(parts.words, words(&["build", "--", ".#hello", "-o"]));
+        assert_eq!(parts.trailing, None);
+        let Command::Build(build) = super::super::parse(&parts.words).unwrap().command else {
+            panic!("expected build");
+        };
+        assert_eq!(build.installables, [".#hello", "-o"]);
+
+        let parts = split(&words(&["run", ".#hello", "--", "-v", "x"])).unwrap();
+        assert!(parts.globals.verbosity == 0);
+        assert_eq!(parts.words, words(&["run", ".#hello", "--"]));
+        assert_eq!(parts.trailing, Some(words(&["-v", "x"])));
+
+        let parts = split(&words(&["run", "--", ".#hello", "x"])).unwrap();
+        assert_eq!(parts.words, words(&["run", "--", ".#hello"]));
+        assert_eq!(parts.trailing, Some(words(&["x"])));
+        let Command::Run(run) = super::super::parse(&parts.words).unwrap().command else {
+            panic!("expected run");
+        };
+        assert_eq!(run.installable.as_deref(), Some(".#hello"));
+        assert!(run.args.is_empty());
     }
 
     #[test]

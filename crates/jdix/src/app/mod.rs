@@ -229,14 +229,17 @@ pub fn main() -> ExitCode {
     };
     // One binary, two faces: `nix` (or `jdix nix ...`) is the shim, and
     // `jdix` is the native CLI.
-    let (program, result) = match (program, argv.get(1).and_then(|a| a.to_str())) {
-        (Program::Nix, _) => (Program::Nix, run(Program::Nix, &argv[1..])),
-        (Program::Jdix, Some("nix")) => (Program::Nix, run(Program::Nix, &argv[2..])),
-        (Program::Jdix, Some("--version" | "-V")) if argv.len() == 2 => {
+    let shim = match program {
+        Program::Nix => Some(argv[1..].to_vec()),
+        Program::Jdix => shim_argv(&argv[1..]),
+    };
+    let (program, result) = match shim {
+        Some(shim) => (Program::Nix, run(Program::Nix, &shim)),
+        None if argv.len() == 2 && matches!(argv[1].to_str(), Some("--version" | "-V")) => {
             println!("{}", version_line(Program::Jdix));
             (Program::Jdix, Ok(()))
         }
-        (Program::Jdix, _) => (Program::Jdix, native::run(&argv[1..])),
+        None => (Program::Jdix, native::run(&argv[1..])),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -249,6 +252,39 @@ pub fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// For `jdix [flags] nix ARGS`, the shim's argv: jdix's global flags as
+/// the shim spells them, then ARGS. None when the first word after those
+/// flags is not `nix`.
+fn shim_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
+    let mut shim = Vec::new();
+    let mut words = argv.iter();
+    loop {
+        let word = words.next()?;
+        match word.to_str()? {
+            "nix" => break,
+            "--offline" | "--no-warn-dirty" | "--verbose" => shim.push(word.clone()),
+            "--system" => {
+                shim.push(word.clone());
+                shim.push(words.next()?.clone());
+            }
+            flag if flag.starts_with("--system=") => {
+                shim.push("--system".into());
+                shim.push(flag["--system=".len()..].into());
+            }
+            // `-vv` counts twice; the shim takes `-v` once per word.
+            flag if flag.len() > 1
+                && flag.starts_with('-')
+                && flag[1..].bytes().all(|b| b == b'v') =>
+            {
+                shim.extend((1..flag.len()).map(|_| OsString::from("-v")));
+            }
+            _ => return None,
+        }
+    }
+    shim.extend(words.cloned());
+    Some(shim)
 }
 
 /// Print `error: ...`, with continuation lines under the message as upstream does.
@@ -414,6 +450,44 @@ fn proxy(var: impl Fn(&str) -> Option<String>) -> Option<mise_pkg_flake::http::P
 #[cfg(test)]
 mod tests {
     use super::proxy;
+
+    #[test]
+    fn jdix_flags_before_nix_go_to_the_shim() {
+        let words = |s: &[&str]| s.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let shim = |s: &[&str]| super::shim_argv(&words(s));
+        assert_eq!(shim(&["nix", "build", "."]), Some(words(&["build", "."])));
+        assert_eq!(
+            shim(&[
+                "--offline",
+                "-vv",
+                "--system",
+                "nix",
+                "nix",
+                "build",
+                "--",
+                "x"
+            ]),
+            Some(words(&[
+                "--offline",
+                "-v",
+                "-v",
+                "--system",
+                "nix",
+                "build",
+                "--",
+                "x"
+            ]))
+        );
+        assert_eq!(
+            shim(&["--system=aarch64-linux", "--verbose", "nix", "eval"]),
+            Some(words(&["--system", "aarch64-linux", "--verbose", "eval"]))
+        );
+        assert_eq!(shim(&["build", "nix"]), None);
+        assert_eq!(shim(&["--offline", "build"]), None);
+        assert_eq!(shim(&["--bogus", "nix"]), None);
+        assert_eq!(shim(&["-vx", "nix"]), None);
+        assert_eq!(shim(&["--system"]), None);
+    }
 
     #[test]
     fn proxy_variables_follow_curl() {
