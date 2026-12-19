@@ -593,15 +593,25 @@ fn create_private(parent: &Path, name: &str, uid: u32) -> Result<(), BuildError>
         }
         Err(e) => return Err(io::Error::from(e).into()),
     }
-    let created = openat(&dir, name, DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
-    let stat = fstat(&created).map_err(io::Error::from)?;
-    if stat.st_uid != uid || stat.st_mode as u32 & 0o077 != 0 {
-        return Err(Invalid(format!(
-            "{} is not a private directory of this user",
-            path.display()
-        )));
+    let checked = openat(&dir, name, DIRECTORY, Mode::empty())
+        .and_then(|created| fstat(&created))
+        .map_err(|e| BuildError::from(io::Error::from(e)))
+        .and_then(|stat| {
+            if stat.st_uid != uid || stat.st_mode as u32 & 0o077 != 0 {
+                return Err(Invalid(format!(
+                    "{} is not a private directory of this user",
+                    path.display()
+                )));
+            }
+            Ok(())
+        });
+    if checked.is_err() {
+        // Remove what this call made, so that it does not block the next
+        // build. Only an empty directory goes, and in a sticky parent only
+        // this user's.
+        let _ = rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR);
     }
-    Ok(())
+    checked
 }
 
 /// Sets its flag when dropped.

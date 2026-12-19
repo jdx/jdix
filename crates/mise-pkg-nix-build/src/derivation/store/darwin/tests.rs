@@ -604,6 +604,15 @@ fn build_directories_are_created_privately_or_refused() {
     );
     fs::remove_file(&path).unwrap();
     assert_eq!(target.path().read_dir().unwrap().count(), 0);
+    // A directory this call made but whose checks fail is removed again,
+    // so the next build can create it: here it is not the given user's.
+    invalid(
+        super::create_private(&tmp, &name, uid + 1),
+        "not a private directory of this user",
+    );
+    assert!(fs::symlink_metadata(&path).is_err());
+    super::create_private(&tmp, &name, uid).unwrap();
+    fs::remove_dir(&path).unwrap();
     // So is another user's directory: root's /usr.
     invalid(
         super::create_private(Path::new("/"), "usr", uid),
