@@ -1035,8 +1035,9 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                         .push("The empty /nix mount point disappears at the next reboot.".into());
                 } else {
                     plan.notes.push(format!(
-                        "{SYNTHETIC} named nix before setup added its fstab entry, so its nix \
-                         line stays. Remove it yourself if nothing else needs /nix."
+                        "Nothing records that setup added the nix line in {SYNTHETIC} (it \
+                         was there before, or an older mise-pkg added it), so it stays. \
+                         Remove it yourself if nothing else needs /nix."
                     ));
                 }
             }

@@ -1233,9 +1233,10 @@ fn an_earlier_step_undone_during_the_run_stops_it() {
         undo: &undo,
     };
     let error = plan.run_with(&mut runner, || Ok(host.clone())).unwrap_err();
-    assert_eq!(error.number, 5);
     assert!(error.reason.contains("make /nix read-only"), "{error}");
-    assert!(!runner.inner.ran.iter().any(|c| c.contains("0644")));
+    // Nothing ran after the step that undid it. Which step stops depends on
+    // the umask, which can leave the marker's mode right already.
+    assert!(runner.inner.ran.last().unwrap().starts_with("/usr/bin/tee"));
 }
 
 #[test]
