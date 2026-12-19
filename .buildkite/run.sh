@@ -56,6 +56,20 @@ export CI_RUSTC_COMMIT
 echo "--- Restore build cache for rustc $CI_RUSTC_COMMIT"
 restore mbx
 
+# Fetch the pull request's base branch. Git has no connect timeout, and a
+# stalled TLS handshake to GitHub once held a job for five minutes, so stop
+# waiting after a minute. Callers treat a failure as "check everything".
+fetch_base() {
+  git fetch --quiet --no-tags origin "+refs/heads/$1:refs/remotes/origin/$1" &
+  local fetch=$! watchdog status=0
+  (sleep 60 && kill "$fetch" 2>/dev/null) &
+  watchdog=$!
+  wait "$fetch" || status=$?
+  kill "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
+  return "$status"
+}
+
 # RustSec changes without any commit here, so pull requests check advisories
 # only when they touch dependencies. Branch builds always check them.
 advisories_needed() {
@@ -63,7 +77,7 @@ advisories_needed() {
   local base=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}
   # The checkout may not have the base branch. If it cannot be fetched or
   # compared, check advisories anyway.
-  git fetch --quiet --no-tags origin "+refs/heads/${base}:refs/remotes/origin/${base}" || return 0
+  fetch_base "$base" || return 0
   ! git diff --quiet "origin/$base...HEAD" -- ':(glob)**/Cargo.lock' ':(glob)**/Cargo.toml' deny.toml
 }
 
@@ -74,7 +88,7 @@ advisories_needed() {
 catalog_check_since() {
   [[ ${BUILDKITE_PULL_REQUEST:-false} == false ]] && return 1
   local branch=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main} base
-  git fetch --quiet --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 1
+  fetch_base "$branch" || return 1
   base=$(git merge-base "origin/$branch" HEAD) || return 1
   # Code that fetches, verifies, relocates or selects rows, and this CI.
   git diff --quiet "$base" HEAD -- .buildkite Cargo.lock Cargo.toml mise.toml mise.lock src \
