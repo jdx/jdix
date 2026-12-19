@@ -1358,7 +1358,8 @@ def main_program(store_nix, out_paths, row):
         programs = sorted(n for n in names if store_executable(store_nix, f"{out_path}/bin/{n}"))
         if name:
             # Any path under bin, as `nix run` takes it, not only an entry.
-            if store_executable(store_nix, f"{out_path}/bin/{name}"):
+            # A declaration that is not a path names no program.
+            if isinstance(name, str) and store_executable(store_nix, f"{out_path}/bin/{name}"):
                 return f"{out_path}/bin/{name}"
         elif len(programs) == 1:
             return f"{out_path}/bin/{programs[0]}"
