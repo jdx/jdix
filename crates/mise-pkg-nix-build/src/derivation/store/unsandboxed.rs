@@ -254,8 +254,7 @@ impl StorePlan {
             let moved = if store.entry(&name).is_none() {
                 Err(BuildError::Output(claim.path()))
             } else {
-                take_output(store, &name, &mut claim, &self.directory.join(&name))
-                    .map_err(BuildError::from)
+                take_output(&mut claim, &self.directory.join(&name)).map_err(BuildError::from)
             };
             // Release before anything slower, so a kill from here on leaves no
             // claim that a later sweep could take for this build's. After a
@@ -321,56 +320,45 @@ impl StorePlan {
     }
 }
 
-/// Release every claim, removing what the build left at each path.
-/// Move the output `name` to `target` through its claim, which first checks
-/// that the claim still covers the name, so only this build's output is
-/// ever taken. Across file systems the output is copied out under the
-/// claim, whose release then removes it from the store.
-fn take_output(store: &HeldStore, name: &str, claim: &mut Claim, target: &Path) -> io::Result<()> {
-    match claim.move_out(target) {
-        // The move seals a sealed directory again where it lands. Open it
-        // up: canonicalization must list it, and resets every mode anyway.
-        Ok(()) => {
-            let (Some(parent), Some(base)) = (target.parent(), target.file_name()) else {
-                return Ok(());
-            };
-            let parent = fs::File::open(parent)?;
-            match sealed(&parent, base) {
-                Some(mode) => open_up(&parent, base, mode),
-                None => Ok(()),
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-            copy_tree(&store.path(name), target, 0)
-        }
-        Err(error) => Err(error),
+/// Move the output to `target` through its claim, which first checks that
+/// the claim still covers the name, so only this build's output is ever
+/// taken. Across file systems the claim copies it instead, with the same
+/// checks, under the store lock, and then removes it from the store.
+fn take_output(claim: &mut Claim, target: &Path) -> io::Result<()> {
+    claim.move_out(target)?;
+    // A move and a copy both keep the modes the builder left, such as a directory or file
+    // its owner can't read. Canonicalization lists every directory and the
+    // audit reads every file, so open them up; canonicalization resets the
+    // file modes anyway.
+    open_up_tree(target, 0)
+}
+
+/// Give this user access to everything in the tree at `path`: search, read
+/// and write on directories, read on files. Links are never followed. The
+/// tree is in the private build directory, its claim finished and its
+/// builder gone, so nothing else changes it meanwhile.
+fn open_up_tree(path: &Path, depth: usize) -> io::Result<()> {
+    if depth > 256 {
+        return Err(io::Error::other("output nested too deeply to open up"));
     }
+    let meta = path.symlink_metadata()?;
+    let mode = meta.permissions().mode();
+    if meta.is_dir() {
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o700) & 0o7777))?;
+        }
+        // Close each listing before descending, so a deep tree doesn't hold
+        // a descriptor per level.
+        for name in names(path)? {
+            open_up_tree(&path.join(name), depth + 1)?;
+        }
+    } else if meta.is_file() && mode & 0o400 == 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o400) & 0o7777))?;
+    }
+    Ok(())
 }
 
-/// Give the directory at `name` in `dir` owner access, without following a
-/// link put there since: opened with O_PATH and O_NOFOLLOW, which needs no
-/// access to it, and changed through that descriptor.
-fn open_up(dir: impl AsFd, name: impl rustix::path::Arg, mode: u32) -> io::Result<()> {
-    use rustix::fs::{Mode, OFlags};
-    let dir = rustix::fs::openat(
-        dir,
-        name,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let path = format!("/proc/self/fd/{}", dir.as_raw_fd());
-    fs::set_permissions(path, fs::Permissions::from_mode((mode | 0o700) & 0o7777))
-}
-
-/// The mode of `name` in `dir` if it is a directory its owner can't fully
-/// use.
-fn sealed(dir: impl AsFd, name: impl rustix::path::Arg) -> Option<u32> {
-    let stat = rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()?;
-    let directory =
-        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory;
-    (directory && stat.st_mode & 0o700 != 0o700).then_some(stat.st_mode)
-}
-
+/// Release every claim, removing what the build left at each path.
 fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
     claims
         .into_iter()
@@ -521,8 +509,8 @@ fn names(dir: &Path) -> io::Result<Vec<std::ffi::OsString>> {
         .collect()
 }
 
-/// Copy a private store object, keeping each entry's mode. Unlike
-/// [copy_tree], it never changes the source: an entry it can't read fails.
+/// Copy a private store object, keeping each entry's mode. It never
+/// changes the source: an entry it can't read fails.
 fn copy_input(source: &Path, target: &Path, depth: usize) -> io::Result<()> {
     if depth > 256 {
         return Err(io::Error::other("input nested too deeply to copy"));
@@ -1159,43 +1147,6 @@ impl HeldStore {
     /// Whether anything is at `name` in the held directory.
     fn entry(&self, name: &str) -> Option<rustix::fs::Stat> {
         rustix::fs::statat(&self.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()
-    }
-}
-
-fn copy_tree(source: &Path, target: &Path, depth: usize) -> io::Result<()> {
-    if depth > 256 {
-        return Err(io::Error::other("output nested too deeply to copy"));
-    }
-    let meta = source.symlink_metadata()?;
-    // The builder may have left files or directories this user can't read,
-    // such as mode 0111. Canonicalization resets every mode afterwards, so
-    // grant the owner access first.
-    let owner = |access: u32| {
-        let mode = meta.permissions().mode();
-        match mode & access == access {
-            true => Ok(()),
-            false => fs::set_permissions(source, fs::Permissions::from_mode(mode | access)),
-        }
-    };
-    if meta.is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(source)?, target)
-    } else if meta.is_dir() {
-        owner(0o700)?;
-        fs::DirBuilder::new().mode(0o700).create(target)?;
-        // Close each listing before descending, so a deep tree doesn't hold
-        // a descriptor per level.
-        for name in names(source)? {
-            copy_tree(&source.join(&name), &target.join(&name), depth + 1)?;
-        }
-        Ok(())
-    } else if meta.is_file() {
-        owner(0o400)?;
-        fs::copy(source, target).map(drop)
-    } else {
-        Err(io::Error::other(format!(
-            "unsupported file type in output: {}",
-            source.display()
-        )))
     }
 }
 

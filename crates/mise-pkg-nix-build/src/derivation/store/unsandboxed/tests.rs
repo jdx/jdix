@@ -10,6 +10,7 @@ const OTHER: &str = "dddddddddddddddddddddddddddddddd-other";
 /// `mise-pkg store system setup` lays it out, and a builds directory.
 struct Fixture {
     _dir: Option<tempfile::TempDir>,
+    _builds: Option<tempfile::TempDir>,
     root: PathBuf,
     builds: PathBuf,
     store: PathBuf,
@@ -39,10 +40,25 @@ impl Fixture {
         fixture
     }
 
+    /// A fixture whose builds directory is on another file system than its
+    /// store, if `/dev/shm` is one.
+    fn across_devices() -> Option<Self> {
+        let mut fixture = Self::new();
+        let builds = tempfile::tempdir_in("/dev/shm").ok()?;
+        let device = |path: &Path| fs::metadata(path).unwrap().dev();
+        if device(builds.path()) == device(&fixture.store) {
+            return None;
+        }
+        fixture.builds = builds.path().to_owned();
+        fixture._builds = Some(builds);
+        Some(fixture)
+    }
+
     /// The fixture another process set up at `root`.
     fn reopen(root: &Path) -> Self {
         Self {
             _dir: None,
+            _builds: None,
             root: root.to_owned(),
             builds: root.join("builds"),
             store: root.join("nix/store"),
@@ -335,40 +351,43 @@ fn a_killed_build_keeps_its_claim_while_the_builder_runs() {
 
 #[test]
 fn outputs_move_across_file_systems_by_copy() {
-    let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source");
-    fs::create_dir_all(source.join("bin")).unwrap();
-    fs::write(source.join("bin/tool"), "#!/bin/sh\n").unwrap();
-    fs::set_permissions(source.join("bin/tool"), fs::Permissions::from_mode(0o755)).unwrap();
-    std::os::unix::fs::symlink("/nix/store/x-dep/lib", source.join("lib")).unwrap();
-    // Files and directories the builder left unreadable to their owner.
-    fs::create_dir(source.join("hidden")).unwrap();
-    fs::write(source.join("hidden/data"), "data").unwrap();
-    fs::write(source.join("bin/exec-only"), "#!/bin/sh\n").unwrap();
-    for (path, mode) in [
-        ("bin/exec-only", 0o111),
-        ("hidden/data", 0o000),
-        ("hidden", 0o111),
-    ] {
-        fs::set_permissions(source.join(path), fs::Permissions::from_mode(mode)).unwrap();
-    }
-    let target = root.path().join("target");
-    copy_tree(&source, &target, 0).unwrap();
-    assert_eq!(fs::read(target.join("hidden/data")).unwrap(), b"data");
+    let Some(fixture) = Fixture::across_devices() else {
+        eprintln!("skipping: /dev/shm is not another file system");
+        return;
+    };
+    // Files and directories the builder left unreadable to their owner,
+    // and a link, which stays a link.
+    let script = r#"mkdir -p "$out/bin" "$out/hidden"
+printf '#!/bin/sh\n' > "$out/bin/tool" && chmod 755 "$out/bin/tool"
+printf '#!/bin/sh\n' > "$out/bin/exec-only" && chmod 111 "$out/bin/exec-only"
+echo data > "$out/hidden/data" && chmod 000 "$out/hidden/data" && chmod 111 "$out/hidden"
+ln -s bin/tool "$out/lib"
+chmod 555 "$out""#;
+    let built = fixture.build(script).unwrap();
+    let target = &built.outputs["out"].object.path;
+    assert_eq!(fs::read(target.join("hidden/data")).unwrap(), b"data\n");
     assert_eq!(
         fs::read(target.join("bin/exec-only")).unwrap(),
         b"#!/bin/sh\n"
     );
     assert_eq!(
         fs::read_link(target.join("lib")).unwrap(),
-        Path::new("/nix/store/x-dep/lib")
+        Path::new("bin/tool")
     );
     let mode = fs::metadata(target.join("bin/tool"))
         .unwrap()
         .permissions()
         .mode();
     assert_eq!(mode & 0o111, 0o111);
-    assert_eq!(fs::read(target.join("bin/tool")).unwrap(), b"#!/bin/sh\n");
+    // Copied out under the claim, which then removed it from the store.
+    assert!(fixture.store.join(OUT).symlink_metadata().is_err());
+    assert_eq!(fixture.claims(), 0);
+    let staged: Vec<_> = fs::read_dir(fixture.builds.join("fixture"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().contains(".mise-pkg-copy-"))
+        .collect();
+    assert!(staged.is_empty(), "{staged:?}");
 }
 
 /// Whether `pid` is gone or a zombie, which can't write.
@@ -634,7 +653,7 @@ fn a_build_directory_in_use_is_left_alone() {
 }
 
 #[test]
-fn deep_outputs_copy_with_few_descriptors() {
+fn deep_inputs_copy_with_few_descriptors() {
     if !crate::test_support::with_descriptor_limit(64) {
         return;
     }
@@ -645,7 +664,6 @@ fn deep_outputs_copy_with_few_descriptors() {
     }
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("f"), "x").unwrap();
-    copy_tree(&tmp.path().join("out"), &tmp.path().join("copy"), 0).unwrap();
     copy_input(&tmp.path().join("out"), &tmp.path().join("input"), 0).unwrap();
 }
 
