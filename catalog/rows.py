@@ -107,22 +107,23 @@ def diff(base: Path, bundle: Path, store: Path) -> list[tuple[str, list[tuple[st
     """Each bucket of the bundle that differs from the base review, with the
     tools whose objects it adds, changes or removes.
 
-    The base is read through digests from its review descriptor. If it is
-    unreadable, for example in an older schema, every bucket counts as
-    changed and every tool as added.
+    The base is read through digests from its review descriptor. If its
+    root or any bucket this bundle changes is unreadable, for example in an
+    older schema, every bucket counts as changed and every tool as added.
+    The bundle's own objects must be intact.
     """
     root = r2.review_digest(bundle / "review.json")
     new = _children("roots", _required(bundle, "roots", root))
     try:
-        old = _children("roots", _object(store, "roots", r2.review_digest(base)))
+        old = _base(base, new, store)
     except (HTTPException, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
         print(f"Treating every tool as new: cannot read the base rows ({error})", file=sys.stderr)
         old = [None] * len(new)
     changed = []
     for before, after in zip(old, new):
-        if before == after:
+        if before is not None and before[0] == after:
             continue
-        old_tools = {} if before is None else _tools(_object(store, "buckets", before))
+        old_tools = {} if before is None else before[1]
         new_tools = _tools(_required(bundle, "buckets", after))
         tools = [
             (tool, old_tools.get(tool), new_tools.get(tool))
@@ -131,6 +132,18 @@ def diff(base: Path, bundle: Path, store: Path) -> list[tuple[str, list[tuple[st
         ]
         changed.append((after, tools))
     return changed
+
+
+def _base(base: Path, new: list[str], store: Path) -> list[tuple[str, dict[str, str] | None]]:
+    """Each base bucket's digest, with its tools wherever the bundle's
+    bucket differs. Raises if any of those reads fails."""
+    old = _children("roots", _object(store, "roots", r2.review_digest(base)))
+    if len(old) != len(new):
+        raise ValueError("base root lists a different number of buckets")
+    return [
+        (before, None if before == after else _tools(_object(store, "buckets", before)))
+        for before, after in zip(old, new)
+    ]
 
 
 def _required(bundle: Path, kind: str, digest: str) -> bytes:
