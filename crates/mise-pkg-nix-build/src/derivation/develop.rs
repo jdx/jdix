@@ -17,6 +17,8 @@ use std::{
 };
 
 mod capture;
+mod host;
+pub use host::{DevShellLaunch, DevShellProgram, HookExports};
 #[cfg(target_os = "macos")]
 mod darwin;
 mod reuse;

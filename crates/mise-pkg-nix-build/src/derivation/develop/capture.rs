@@ -7,13 +7,13 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::process::Output;
 
-/// Run after setup instead of a command. Lists every exported scalar
-/// variable and then the shell functions on stdout, NUL-separated, using only
-/// Bash builtins. Bash values cannot contain NUL. Names start with a letter
-/// or underscore, so these 53 prefixes enumerate them all without `eval`.
-pub(super) const CAPTURE: &str = r#"
-trap - EXIT
-set +eu
+/// List every exported scalar variable on stdout as `E<name>\0<value>\0`
+/// records, using only Bash builtins. Bash values cannot contain NUL. Names
+/// start with a letter or underscore, so these 53 prefixes enumerate them
+/// all without `eval`.
+macro_rules! list_exports {
+    () => {
+        r#"
 for mise_dev_name in \
     "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" "${!H@}" \
     "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" "${!O@}" "${!P@}" \
@@ -23,7 +23,7 @@ for mise_dev_name in \
     "${!o@}" "${!p@}" "${!q@}" "${!r@}" "${!s@}" "${!t@}" "${!u@}" "${!v@}" \
     "${!w@}" "${!x@}" "${!y@}" "${!z@}" "${!_@}"; do
     # Bash 4.4 reports attributes directly. Older Bash, such as macOS's
-    # /bin/bash in tests, needs one declare per variable.
+    # /bin/bash, needs one declare per variable.
     if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
         mise_dev_attrs=${!mise_dev_name@a}
     else
@@ -34,15 +34,28 @@ for mise_dev_name in \
     [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aA]* ]] || continue
     builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || exit 125
 done
+unset mise_dev_name mise_dev_attrs
+"#
+    };
+}
+pub(super) use list_exports;
+
+/// Run after setup instead of a command: list the exported variables, then
+/// the shell functions after an `F`, NUL-terminated.
+pub(super) const CAPTURE: &str = concat!(
+    "\ntrap - EXIT\nset +eu\n",
+    list_exports!(),
+    r#"
 builtin printf 'F' || exit 125
 builtin declare -f || exit 125
 builtin printf '\0' || exit 125
 exit 0
-"#;
+"#
+);
 
 /// Host identity, the sandbox's private directories and setup's own
 /// control variables. None of them describes the shell's inputs.
-const SANDBOX_ONLY: [&str; 21] = [
+pub(super) const SANDBOX_ONLY: [&str; 21] = [
     "HOME",
     "USER",
     "LOGNAME",
@@ -145,11 +158,26 @@ impl DevShellEnv {
 }
 
 fn split(stdout: &[u8]) -> Result<(Vec<(String, String)>, String), BuildError> {
-    let malformed = || BuildError::Invalid("malformed development shell capture".into());
-    let text = |bytes: &[u8]| {
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| BuildError::Unsupported("non-UTF-8 development shell environment".into()))
-    };
+    match records(stdout)? {
+        (records, Some(functions)) => Ok((records, functions)),
+        (_, None) => Err(malformed()),
+    }
+}
+
+fn malformed() -> BuildError {
+    BuildError::Invalid("malformed development shell capture".into())
+}
+
+fn text(bytes: &[u8]) -> Result<String, BuildError> {
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| BuildError::Unsupported("non-UTF-8 development shell environment".into()))
+}
+
+/// Parse `E` records up to the end, or up to an `F` and its
+/// NUL-terminated functions.
+pub(super) fn records(
+    stdout: &[u8],
+) -> Result<(Vec<(String, String)>, Option<String>), BuildError> {
     let mut records = Vec::new();
     let mut rest = stdout;
     loop {
@@ -166,8 +194,9 @@ fn split(stdout: &[u8]) -> Result<(Vec<(String, String)>, String), BuildError> {
                 if functions.contains(&0) {
                     return Err(malformed());
                 }
-                return Ok((records, text(functions)?));
+                return Ok((records, Some(text(functions)?)));
             }
+            None => return Ok((records, None)),
             _ => return Err(malformed()),
         }
     }
