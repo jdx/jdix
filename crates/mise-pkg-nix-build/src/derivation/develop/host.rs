@@ -148,8 +148,12 @@ pub struct HookExports {
     /// replay removes them only from the shell's own entries: numtide's
     /// devshell, for example, removes stdenv's `/path-not-set`.
     pub path_remove: Option<String>,
-    /// Variables the hook changed in ways that cannot be replayed: it
-    /// removed them, or reordered or appended to `PATH`.
+    /// Variables the hook unset. A replay leaves out the shell's value for
+    /// them; it does not unset a value the shell inherited.
+    pub removed: Vec<String>,
+    /// Variables the hook changed in ways that cannot be replayed: host
+    /// identity and private directories, and a `PATH` it removed,
+    /// reordered or appended to.
     pub dropped: Vec<String>,
 }
 
@@ -349,7 +353,11 @@ fn diff(before: &BTreeMap<OsString, OsString>, after: Vec<(String, String)>) -> 
             && !BASH_MANAGED.contains(&name)
             && !name.starts_with(RESERVED)
         {
-            exports.dropped.push(name.to_owned());
+            if name == "PATH" || SANDBOX_ONLY.contains(&name) {
+                exports.dropped.push(name.to_owned());
+            } else {
+                exports.removed.push(name.to_owned());
+            }
         }
     }
     exports
@@ -533,7 +541,8 @@ set -- replaced
         );
         assert_eq!(data.dropped, ["PROMPT_COMMAND"]);
         assert_eq!(exports.path_prepend.as_deref(), Some("/hook/bin"));
-        assert_eq!(exports.dropped, ["GONE"]);
+        assert_eq!(exports.removed, ["GONE"]);
+        assert!(exports.dropped.is_empty(), "{exports:?}");
         // Files stay private to the launcher, and are never reused.
         let mode = fs::metadata(fixture.runtime.join("hook"))
             .unwrap()
@@ -764,6 +773,7 @@ set -- replaced
         fixture.env.insert("A-B".into(), "1".into());
         let exports = run_recorded(&fixture, "export HOME=/elsewhere; unset TMPDIR");
         assert!(exports.variables.is_empty(), "{exports:?}");
+        assert!(exports.removed.is_empty(), "{exports:?}");
         let mut dropped = exports.dropped.clone();
         dropped.sort();
         assert_eq!(dropped, ["HOME", "TMPDIR"].map(String::from));
@@ -772,6 +782,10 @@ set -- replaced
         // An empty PATH entry means the working directory: not replayed.
         let exports = run_recorded(&self::fixture(), "PATH=:$PATH");
         assert_eq!(exports.dropped, ["PATH"]);
+        // Unsetting PATH cannot be replayed as a removal either.
+        let exports = run_recorded(&self::fixture(), "unset PATH");
+        assert_eq!(exports.dropped, ["PATH"]);
+        assert!(exports.removed.is_empty(), "{exports:?}");
     }
 
     #[test]

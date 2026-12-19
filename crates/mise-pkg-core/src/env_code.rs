@@ -11,8 +11,9 @@
 //! name such code, or a directory whose files a program reads at startup and
 //! obeys as commands. `PYTHONPATH` is one of them: CPython imports
 //! `sitecustomize` from it whenever any Python starts. So are the module
-//! paths of Perl and Ruby, which every script loads `strict` or `rubygems`
-//! from.
+//! paths of Perl and Ruby: nearly every Perl program, host tools included,
+//! loads `strict` and `warnings` from `PERL5LIB` first, and Ruby loads
+//! `rubygems` from `RUBYLIB` at every start.
 //!
 //! The list is best-effort: programs keep adding variables like these, and
 //! no list names all of them. Data-only consumers that must not miss one use
@@ -111,7 +112,12 @@ pub const CODE_BEARING: &[&str] = &[
     "_JAVA_OPTIONS",
     "JDK_JAVA_OPTIONS",
     "DOTNET_STARTUP_HOOKS",
+    // Turns on loading the profiler that an inherited `CORECLR_PROFILER_PATH`
+    // or `DOTNET_PROFILER_PATH` names.
+    "DOTNET_ENABLE_PROFILING",
     "DOTNET_ROOT",
+    // `DOTNET_ROOT(x86)`, the 32-bit runtime root on 64-bit Windows.
+    "DOTNET_ROOT(X86)",
     "LUA_INIT",
     "R_ENVIRON",
     "R_ENVIRON_USER",
@@ -167,7 +173,8 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
     "BASH_FUNC_",
     // `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`,
     // `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set any Git config,
-    // including commands Git runs. See [DATA_EXCEPTIONS].
+    // including commands Git runs. `GIT_CONFIG_NOSYSTEM` drops the system
+    // config with its administrator's controls.
     "GIT_CONFIG_",
     // .NET profilers loaded into every runtime.
     "CORECLR_",
@@ -186,10 +193,11 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
 ];
 
 /// Names a prefix in [CODE_BEARING_PREFIXES] matches that are data:
-/// `GIT_CONFIG_NOSYSTEM` only tells Git to skip the system config, and
 /// `LD_DYLD_PATH` is a setting of Nix's macOS linker wrapper, read only by
 /// the linker, like `NIX_LDFLAGS`. Neither dynamic loader reads it.
-pub const DATA_EXCEPTIONS: &[&str] = &["GIT_CONFIG_NOSYSTEM", "LD_DYLD_PATH"];
+/// `GIT_CONFIG_NOSYSTEM` is not one: it turns off the system Git config and
+/// the controls an administrator keeps there.
+pub const DATA_EXCEPTIONS: &[&str] = &["LD_DYLD_PATH"];
 
 /// Whether setting `name` makes a shell or an unrelated program run code
 /// the value chooses. See the module documentation.
@@ -239,6 +247,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_lists_are_uppercase() {
+        for name in CODE_BEARING
+            .iter()
+            .chain(CODE_BEARING_PREFIXES)
+            .chain(DATA_EXCEPTIONS)
+        {
+            assert_eq!(*name, name.to_ascii_uppercase());
+        }
+    }
+
+    #[test]
     fn startup_code_loaders_and_commands_are_code() {
         for name in [
             "BASH_ENV",
@@ -268,6 +287,7 @@ mod tests {
             "QT_PLUGIN_PATH",
             "DOTNET_ROOT",
             "DOTNET_ROOT_X64",
+            "DOTNET_ROOT(x86)",
             "GIO_EXTRA_MODULES",
             "HGRCPATH",
             "RIPGREP_CONFIG_PATH",
@@ -290,6 +310,7 @@ mod tests {
             "GIT_CONFIG_COUNT",
             "GIT_CONFIG_KEY_0",
             "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_NOSYSTEM",
             "PYTHONPATH",
             "PYTHONSTARTUP",
             "PERL5OPT",
@@ -299,6 +320,7 @@ mod tests {
             "JAVA_TOOL_OPTIONS",
             "DOTNET_PROFILER_PATH",
             "DOTNET_PROFILER_PATH_64",
+            "DOTNET_ENABLE_PROFILING",
             "CORECLR_PROFILER",
             "LUA_INIT",
             "LUA_INIT_5_4",
@@ -343,7 +365,6 @@ mod tests {
             "SOURCE_DATE_EPOCH",
             "LDFLAGS",
             "GIT_AUTHOR_NAME",
-            "GIT_CONFIG_NOSYSTEM",
             "LD_DYLD_PATH",
         ] {
             assert!(!is_code_bearing(name), "{name}");
@@ -356,7 +377,7 @@ mod tests {
         for name in ["bash_env", "Ld_Preload", "dyld_insert_libraries", "home"] {
             assert!(is_code_bearing(name), "{name}");
         }
-        assert!(!is_code_bearing("git_config_nosystem"));
+        assert!(!is_code_bearing("ld_dyld_path"));
         assert!(EnvPolicy::Allowlist(&["GOROOT"]).allows("goroot"));
     }
 
