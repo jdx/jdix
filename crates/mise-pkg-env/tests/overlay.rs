@@ -71,7 +71,7 @@ fn first_file_of_each_name_wins_in_search_order() {
 }
 
 #[test]
-fn a_group_without_pc_files_has_no_pkg_config_directory() {
+fn a_group_without_pc_files_keeps_its_directories() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     fs::create_dir_all(root.join("out/lib/pkgconfig")).unwrap();
@@ -80,9 +80,65 @@ fn a_group_without_pc_files_has_no_pkg_config_directory() {
         ..Default::default()
     };
     let overlay = pkg_config_overlay(&env, &root.join("overlay")).unwrap();
-    assert!(overlay.pkg_config_dirs.is_empty());
-    // Its absence tells a later reader that the group adds no directory.
+    assert_eq!(overlay, env);
+    // Its absence tells a later reader to use the outputs' own directories.
     assert!(!root.join("overlay").exists());
+}
+
+#[test]
+fn files_that_cant_be_copied_faithfully_keep_the_original_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    // No pkg-config implementation reads a `$` in ${pcfiledir} back the same.
+    let pinned = root.join("o$ut/lib/pkgconfig");
+    write(&root.join("a/lib/pkgconfig/a.pc"), "Libs: -L/a -la\n");
+    write(
+        &pinned.join("p.pc"),
+        "prefix=${pcfiledir}/../..\nLibs: -lp\n",
+    );
+    let env = PackageEnvironment {
+        pkg_config_dirs: vec![root.join("a/lib/pkgconfig"), pinned.clone()],
+        ..Default::default()
+    };
+    let dest = root.join("overlay");
+    assert_eq!(pkg_config_overlay(&env, &dest).unwrap(), env);
+    assert!(!dest.exists());
+    // Without a reference the same directory is fine.
+    write(&pinned.join("p.pc"), "Libs: -lp\n");
+    assert_ne!(pkg_config_overlay(&env, &dest).unwrap(), env);
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let big = root.join("big/lib/pkgconfig");
+    write(&big.join("big.pc"), &"#".repeat((1 << 20) + 1));
+    let env = PackageEnvironment {
+        pkg_config_dirs: vec![root.join("a/lib/pkgconfig"), big],
+        ..Default::default()
+    };
+    let dest = root.join("overlay2");
+    assert_eq!(pkg_config_overlay(&env, &dest).unwrap(), env);
+    assert!(!dest.exists());
+}
+
+#[test]
+fn shadowed_files_are_never_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first = root.join("a/lib/pkgconfig");
+    let second = root.join("b/lib/pkgconfig");
+    write(&first.join("x.pc"), "Libs: -lx\n");
+    write(&second.join("x.pc"), &"#".repeat((1 << 20) + 1));
+    let env = PackageEnvironment {
+        pkg_config_dirs: vec![first, second],
+        ..Default::default()
+    };
+    let dest = root.join("overlay");
+    let overlay = pkg_config_overlay(&env, &dest).unwrap();
+    assert_eq!(overlay.pkg_config_dirs, std::slice::from_ref(&dest));
+    assert_eq!(
+        fs::read_to_string(dest.join("x.pc")).unwrap(),
+        "Libs: -lx\n"
+    );
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]

@@ -10,7 +10,6 @@
 
 use mise_pkg_core::PackageEnvironment;
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -47,12 +46,17 @@ const MAX_VARS: usize = 1 << 20;
 /// directory and rewrite variables that started with the old value. In the
 /// overlay that location is no installation prefix at all.
 ///
-/// `dest` must not exist and its parent must. It is created only if the
-/// group has `.pc` files, so its presence means the group contributes a
-/// pkg-config directory. On success the directory and its files are
-/// read-only. Returns `env` with `dest` as its only pkg-config directory, or
-/// with none. A symbolic link to a `.pc` file must resolve into one of
-/// `env.pkg_config_dirs`. On error `dest` is removed.
+/// `dest` must not exist and its parent must. It is created only if every
+/// `.pc` file found can be copied faithfully, so its presence means it
+/// replaces the group's pkg-config directories. On success the directory
+/// and its files are read-only, and the result has `dest` as its only
+/// pkg-config directory. Otherwise `env` is returned unchanged and builds
+/// see the original files without runtime paths: when there is no `.pc`
+/// file, one is larger than 1 MiB, or `${pcfiledir}` is used in a directory
+/// whose path contains `$`, a backslash or a control character, which no
+/// pkg-config implementation reads back the same. A symbolic link to a
+/// `.pc` file must resolve into one of `env.pkg_config_dirs`, or this
+/// fails. On error `dest` is removed.
 pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<PackageEnvironment> {
     let dirs = crate::directories(std::slice::from_ref(env), |p| &p.pkg_config_dirs)?;
     if !dest.is_absolute() {
@@ -65,68 +69,90 @@ pub fn pkg_config_overlay(env: &PackageEnvironment, dest: &Path) -> io::Result<P
         .iter()
         .map(|dir| dir.canonicalize())
         .collect::<io::Result<Vec<_>>>()?;
-    let mut files: Vec<(OsString, Vec<u8>)> = Vec::new();
-    for dir in &dirs {
+    let mut created = false;
+    let written = write_overlay(&dirs, &allowed, dest, &mut created);
+    match written {
+        Ok(true) => Ok(PackageEnvironment {
+            pkg_config_dirs: vec![dest.to_owned()],
+            ..env.clone()
+        }),
+        Ok(false) | Err(_) => {
+            if created {
+                // The directory is still writable, so its files can be removed.
+                let _ = fs::remove_dir_all(dest);
+            }
+            written.map(|_| env.clone())
+        }
+    }
+}
+
+/// Copy the first `.pc` file of each name in search order into `dest`,
+/// creating it on the first file. Returns whether every file was copied.
+fn write_overlay(
+    dirs: &[&Path],
+    allowed: &[PathBuf],
+    dest: &Path,
+    created: &mut bool,
+) -> io::Result<bool> {
+    for dir in dirs {
         let mut entries = fs::read_dir(dir)?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<io::Result<Vec<_>>>()?;
         entries.sort();
         for name in entries {
             let bytes = name.as_bytes();
-            if bytes.len() <= 3 || !bytes.ends_with(b".pc") || files.iter().any(|f| f.0 == name) {
+            if bytes.len() <= 3 || !bytes.ends_with(b".pc") {
                 continue;
             }
-            if let Some(contents) = read_pc(&allowed, &dir.join(&name))? {
-                let rewritten = rewrite(&contents, dir)?;
-                files.push((name, rewritten));
+            // An existing name is an earlier file of the same name, or one
+            // that differs only by case or normalization on this volume.
+            // pkg-config would find the earlier one here, so a shadowed file
+            // is never read.
+            let target = dest.join(&name);
+            if *created && fs::symlink_metadata(&target).is_ok() {
+                continue;
             }
+            let contents = match read_pc(allowed, &dir.join(&name))? {
+                Contents::File(contents) => contents,
+                Contents::NotAFile => continue,
+                Contents::TooLarge => return Ok(false),
+            };
+            let Some(contents) = rewrite(&contents, dir) else {
+                return Ok(false);
+            };
+            if !*created {
+                fs::DirBuilder::new().mode(0o700).create(dest)?;
+                *created = true;
+            }
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o444)
+                .open(&target)?;
+            file.write_all(&contents)?;
+            file.sync_all()?;
         }
     }
-    if files.is_empty() {
-        return Ok(PackageEnvironment {
-            pkg_config_dirs: Vec::new(),
-            ..env.clone()
-        });
+    if !*created {
+        return Ok(false);
     }
-    fs::DirBuilder::new().mode(0o700).create(dest)?;
-    if let Err(err) = write_files(dest, &files) {
-        // The directory is still writable, so its files can be removed.
-        let _ = fs::remove_dir_all(dest);
-        return Err(err);
-    }
-    Ok(PackageEnvironment {
-        pkg_config_dirs: vec![dest.to_owned()],
-        ..env.clone()
-    })
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o555))?;
+    Ok(true)
 }
 
-fn write_files(dest: &Path, files: &[(OsString, Vec<u8>)]) -> io::Result<()> {
-    for (name, contents) in files {
-        // dest starts empty, so an existing name is a case or normalization
-        // collision on this volume. Keep the first in search order, which is
-        // the file pkg-config would find here.
-        let mut file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o444)
-            .open(dest.join(name))
-        {
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            result => result?,
-        };
-        file.write_all(contents)?;
-        file.sync_all()?;
-    }
-    fs::set_permissions(dest, fs::Permissions::from_mode(0o555))
+enum Contents {
+    File(Vec<u8>),
+    NotAFile,
+    TooLarge,
 }
 
 /// Read a `.pc` file, following a link only into the group's pkg-config
-/// directories. Returns `None` for entries pkg-config could not read as a file.
-fn read_pc(allowed: &[PathBuf], path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// directories.
+fn read_pc(allowed: &[PathBuf], path: &Path) -> io::Result<Contents> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.is_symlink() {
         let target = match path.canonicalize() {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Contents::NotAFile),
             result => result?,
         };
         if !allowed.iter().any(|dir| target.starts_with(dir)) {
@@ -136,26 +162,27 @@ fn read_pc(allowed: &[PathBuf], path: &Path) -> io::Result<Option<Vec<u8>>> {
             ));
         }
         if !fs::metadata(&target)?.is_file() {
-            return Ok(None);
+            return Ok(Contents::NotAFile);
         }
     } else if !metadata.is_file() {
-        return Ok(None);
+        return Ok(Contents::NotAFile);
     }
     let file = fs::File::open(path)?;
     if file.metadata()?.len() > MAX_PC_FILE {
-        return Err(invalid(path, "pkg-config file too large"));
+        return Ok(Contents::TooLarge);
     }
     let mut contents = Vec::new();
     io::Read::read_to_end(&mut io::Read::take(file, MAX_PC_FILE + 1), &mut contents)?;
     if contents.len() as u64 > MAX_PC_FILE {
-        return Err(invalid(path, "pkg-config file too large"));
+        return Ok(Contents::TooLarge);
     }
-    Ok(Some(contents))
+    Ok(Contents::File(contents))
 }
 
 /// Pin `${pcfiledir}` and add runtime paths to `Libs`. Lines that change
 /// are written back as one physical line; others are copied byte for byte.
-pub(crate) fn rewrite(contents: &[u8], pcfiledir: &Path) -> io::Result<Vec<u8>> {
+/// Returns `None` if `${pcfiledir}` is used but can't be written.
+pub(crate) fn rewrite(contents: &[u8], pcfiledir: &Path) -> Option<Vec<u8>> {
     let mut dir = None;
     let mut vars: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     let mut kept = 0;
@@ -165,7 +192,7 @@ pub(crate) fn rewrite(contents: &[u8], pcfiledir: &Path) -> io::Result<Vec<u8>> 
             if dir.is_none() {
                 dir = Some(pcfiledir_value(pcfiledir)?);
             }
-            Ok(dir.clone().unwrap_or_default())
+            dir.clone()
         })?;
         let mut dirs = Vec::new();
         match field(&text) {
@@ -209,7 +236,7 @@ pub(crate) fn rewrite(contents: &[u8], pcfiledir: &Path) -> io::Result<Vec<u8>> 
         }
         out.push(b'\n');
     }
-    Ok(out)
+    Some(out)
 }
 
 /// The text that stands for `${pcfiledir}` in a parsed line. pkgconf
@@ -217,29 +244,25 @@ pub(crate) fn rewrite(contents: &[u8], pcfiledir: &Path) -> io::Result<Vec<u8>> 
 /// No spelling of `$` reads back the same in pkg-config and pkgconf, and a
 /// backslash before `#` can't be written at all, so those are refused, as
 /// are control characters.
-fn pcfiledir_value(dir: &Path) -> io::Result<Vec<u8>> {
+fn pcfiledir_value(dir: &Path) -> Option<Vec<u8>> {
     let mut value = Vec::new();
     for &byte in dir.as_os_str().as_bytes() {
         match byte {
             b' ' | b'\t' => value.extend_from_slice(&[b'\\', byte]),
-            b'$' | b'\\' => {
-                return Err(invalid(dir, "pkg-config directory can't be pinned"));
-            }
-            _ if byte.is_ascii_control() => {
-                return Err(invalid(dir, "pkg-config directory can't be pinned"));
-            }
+            b'$' | b'\\' => return None,
+            _ if byte.is_ascii_control() => return None,
             _ => value.push(byte),
         }
     }
-    Ok(value)
+    Some(value)
 }
 
 /// Replace `${pcfiledir}` in a parsed line, keeping `$$` escapes. The
 /// directory's text is computed only when a line refers to it.
 fn pin_pcfiledir(
     text: &[u8],
-    mut value: impl FnMut() -> io::Result<Vec<u8>>,
-) -> io::Result<(Vec<u8>, bool)> {
+    mut value: impl FnMut() -> Option<Vec<u8>>,
+) -> Option<(Vec<u8>, bool)> {
     const NAME: &[u8] = b"${pcfiledir}";
     let mut out = Vec::with_capacity(text.len());
     let mut pinned = false;
@@ -257,7 +280,7 @@ fn pin_pcfiledir(
             i += 1;
         }
     }
-    Ok((out, pinned))
+    Some((out, pinned))
 }
 
 /// Whether bytes can appear unquoted in a field and as one linker argument.
@@ -371,7 +394,7 @@ fn expand(value: &[u8], vars: &HashMap<Vec<u8>, Vec<u8>>) -> Option<Vec<u8>> {
 }
 
 /// Runtime path arguments for the absolute `-L` directories of a `Libs`
-/// value, in order and without duplicates. A directory written in the
+/// value, in order and without duplicate text. An argument written in the
 /// value keeps its unexpanded text, e.g. `${libdir}`, so a variable
 /// override at build time moves the runtime path with the `-L` argument.
 /// One that comes from a flag-valued variable is written expanded.
@@ -385,40 +408,45 @@ fn runtime_dirs(value: &[u8], vars: &HashMap<Vec<u8>, Vec<u8>>) -> Vec<Vec<u8>> 
     if expanded.iter().any(|b| matches!(b, b'\'' | b'"' | b'\\')) {
         return Vec::new();
     }
-    let mut seen: Vec<Vec<u8>> = Vec::new();
-    let mut dirs = Vec::new();
-    let mut add = |dir: Vec<u8>, text: &[u8]| {
-        if literal(&dir) && !seen.contains(&dir) {
-            seen.push(dir);
+    let mut dirs: Vec<Vec<u8>> = Vec::new();
+    let mut add = |dir: &[u8], text: &[u8]| {
+        if literal(dir) && !dirs.iter().any(|d| d == text) {
             dirs.push(text.to_vec());
         }
     };
-    let mut tokens = words(value);
-    while let Some(token) = tokens.next() {
-        if let Some(dir) = token.strip_prefix(b"-L") {
-            let Some(dir) = (if dir.is_empty() {
-                tokens.next()
-            } else {
-                Some(dir)
-            }) else {
-                break;
-            };
-            if let Some(expanded) = expand(dir, vars) {
-                add(expanded, dir);
+    // Whether the last argument was a bare `-L`, so the next is its directory.
+    let mut pending = false;
+    for token in words(value) {
+        let Some(expanded) = expand(token, vars) else {
+            pending = false;
+            continue;
+        };
+        let args: Vec<&[u8]> = words(&expanded).collect();
+        if let [arg] = args[..] {
+            if pending {
+                pending = false;
+                add(arg, token);
+            } else if arg == b"-L" {
+                pending = true;
+            } else if let Some(dir) = arg.strip_prefix(b"-L") {
+                add(dir, token.strip_prefix(b"-L").unwrap_or(dir));
             }
-        } else if let Some(expanded) = expand(token, vars) {
-            let mut inner = words(&expanded);
-            while let Some(token) = inner.next() {
-                if let Some(dir) = token.strip_prefix(b"-L") {
-                    let Some(dir) = (if dir.is_empty() {
-                        inner.next()
-                    } else {
-                        Some(dir)
-                    }) else {
-                        break;
-                    };
-                    add(dir.to_vec(), dir);
-                }
+            continue;
+        }
+        // A directory written in the value must stay one argument: if it
+        // splits, the file's author meant a path this can't name.
+        if pending || token.starts_with(b"-L") {
+            pending = false;
+            continue;
+        }
+        for arg in args {
+            if pending {
+                pending = false;
+                add(arg, arg);
+            } else if arg == b"-L" {
+                pending = true;
+            } else if let Some(dir) = arg.strip_prefix(b"-L") {
+                add(dir, dir);
             }
         }
     }
@@ -498,6 +526,7 @@ mod tests {
             "Libs: -Lrelative -lx\n",
             "dir=/a,b\nLibs: -L${dir}\n",
             "dir=/a b\nLibs: -L${dir}\n",
+            "d=/l -lx\nLibs: -L ${d}\n",
             "Libs: -L$ORIGIN/lib\n",
             "Libs: -L/a \\",
             "# Libs: -L/a\n",
@@ -519,6 +548,20 @@ mod tests {
         check(
             "libdir=/l\nLibs: -L${libdir} -lx\n",
             "libdir=/l\nLibs: -L${libdir} -lx -Wl,-rpath,${libdir}\n",
+        );
+        // Same value, different text: an override moves only one of them.
+        check(
+            "libdir=/a\nLibs: -L/a -L${libdir}\n",
+            "libdir=/a\nLibs: -L/a -L${libdir} -Wl,-rpath,/a -Wl,-rpath,${libdir}\n",
+        );
+        // A bare -L takes the next argument across variable boundaries.
+        check(
+            "flag=-L\nLibs: ${flag} /opt/lib -lx\n",
+            "flag=-L\nLibs: ${flag} /opt/lib -lx -Wl,-rpath,/opt/lib\n",
+        );
+        check(
+            "f=-lx -L\nlibdir=/l\nLibs: ${f} ${libdir}\n",
+            "f=-lx -L\nlibdir=/l\nLibs: ${f} ${libdir} -Wl,-rpath,${libdir}\n",
         );
     }
 
@@ -568,7 +611,7 @@ mod tests {
         // No spelling of these reads back the same everywhere.
         for dir in ["/a$b", "/a\\#b", "/a\nb"] {
             assert!(
-                rewrite(b"prefix=${pcfiledir}\n", Path::new(dir)).is_err(),
+                rewrite(b"prefix=${pcfiledir}\n", Path::new(dir)).is_none(),
                 "{dir}"
             );
             // A file that never refers to the directory is still copied.

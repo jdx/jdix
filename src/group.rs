@@ -319,11 +319,11 @@ pub fn install(
 /// The directory of a Nix group root that holds the group's `.pc` files,
 /// with runtime library paths. See [`mise_pkg_env::pkg_config_overlay`],
 /// which explains why it isn't named `pkgconfig`.
-/// It exists only if the group has `.pc` files, and then
-/// [Installed::environment] names it as the group's only pkg-config
-/// directory. A caller that rediscovers an installed group uses it, when
-/// present, in place of the outputs' own pkg-config directories, and
-/// otherwise adds no pkg-config directory.
+/// It exists only if the group has `.pc` files that could all be copied,
+/// and then [Installed::environment] names it as the group's only
+/// pkg-config directory. A caller that rediscovers an installed group uses
+/// it, when present, in place of the outputs' own pkg-config directories,
+/// and otherwise uses those directories.
 pub const NIX_PKG_CONFIG_DIR: &str = "pc";
 
 // Both catalog pins and evaluated outputs install one verified closure per
