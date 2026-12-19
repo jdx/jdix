@@ -515,6 +515,8 @@ fn sealed_mode(executable: bool) -> u32 {
 /// it. Links are never followed. A directory is changed after its entries.
 pub(crate) fn seal(path: &Path) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
+    #[cfg(target_os = "macos")]
+    clear_acl(path)?;
     let mode = if meta.is_dir() {
         for entry in path.read_dir()? {
             seal(&entry?.path())?;
@@ -531,6 +533,28 @@ pub(crate) fn seal(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     fs::set_permissions(path, Permissions::from_mode(mode))
+}
+
+/// Remove any extended ACL from `path`, a link itself rather than its
+/// target. A directory with an inheritable ACL passes its entries on to
+/// every directory, file and clone created in it, and changing modes leaves
+/// them. Relocation sets no ACL, and reuse refuses any, so a tree relocated
+/// under such a directory could never be reused. A filesystem without ACLs
+/// has none to remove.
+#[cfg(target_os = "macos")]
+pub(crate) fn clear_acl(path: &Path) -> io::Result<()> {
+    use exacl::AclOption;
+
+    let unsupported = |e: &io::Error| {
+        e.kind() == ErrorKind::Unsupported
+            || e.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error())
+    };
+    match exacl::getfacl(path, AclOption::SYMLINK_ACL) {
+        Ok(acl) if acl.is_empty() => Ok(()),
+        Ok(_) => exacl::setfacl(&[path], &[], Some(AclOption::SYMLINK_ACL)),
+        Err(e) if unsupported(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Remove a file, link or directory tree, restoring the owner's access to
