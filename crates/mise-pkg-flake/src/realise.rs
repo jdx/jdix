@@ -135,7 +135,8 @@ impl Session {
     }
 
     /// Fetch a key from the configured substituters, in order. Only a
-    /// narinfo that every substituter reports missing is a miss.
+    /// narinfo that every substituter reports missing is a miss. Offline,
+    /// a network substituter has nothing, so only local caches can hit.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
         let mut last = None;
         for base in self.substituters.borrow().iter() {
@@ -143,6 +144,8 @@ impl Session {
             let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://")
             {
                 local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
+            } else if self.http.offline {
+                Err(io::ErrorKind::NotFound.into())
             } else {
                 self.http
                     .get(&format!("{base}/{key}"))
@@ -362,7 +365,9 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    /// Create a prefix, held by this process as [crate::store::hold] says.
     pub fn new(root: &Path) -> Result<Self> {
+        let store = crate::store::store_lock(root, rustix::fs::FlockOperation::LockShared)?;
         let dir = tempfile::Builder::new()
             .prefix("")
             .rand_bytes(ID_LEN)
@@ -370,15 +375,19 @@ impl Prefix {
             .tempdir_in(root)?
             .keep();
         let prefix = Self { dir, keep: false };
+        crate::store::hold(&prefix.dir)?;
+        drop(store);
         crate::fs::private_dir(&prefix.path())?;
         Ok(prefix)
     }
 
+    /// A kept prefix, now held by this process, if it is still there.
     pub fn existing(root: &Path, id: &str) -> Option<Self> {
         if id.len() != ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
         let dir = root.join(id);
+        crate::store::hold(&dir).ok()?;
         dir.join("r").is_dir().then_some(Self { dir, keep: true })
     }
 
@@ -503,21 +512,29 @@ impl Session {
         }
 
         let mut dir = Prefix::new(&self.root)?;
-        let prefix = dir.path();
-        let substituted = match saved {
-            Some(saved) => Some((
-                saved.receipt.replay(
-                    closure,
-                    name,
-                    &self.client.borrow(),
-                    &runtime.store,
-                    &prefix,
-                    &prefix,
-                )?,
-                saved.receipt,
-                false,
-            )),
-            None => ClosurePlan::substitute_recorded(
+        let mut prefix = dir.path();
+        let mut substituted = None;
+        if let Some(saved) = saved {
+            match saved.receipt.replay(
+                closure,
+                name,
+                &self.client.borrow(),
+                &runtime.store,
+                &prefix,
+                &prefix,
+            ) {
+                Ok(report) => substituted = Some((report, saved.receipt, false)),
+                // A stale or unverifiable receipt vouches for nothing.
+                // Substitute afresh, or build, in a new prefix.
+                Err(err) => {
+                    self.report.debug(&format!("replaying {logical}: {err}"));
+                    dir = Prefix::new(&self.root)?;
+                    prefix = dir.path();
+                }
+            }
+        }
+        if substituted.is_none() {
+            substituted = ClosurePlan::substitute_recorded(
                 closure,
                 name,
                 &self.client.borrow(),
@@ -526,8 +543,8 @@ impl Session {
                 &prefix,
                 |key| self.substitute(key),
             )?
-            .map(|(report, receipt)| (report, receipt, true)),
-        };
+            .map(|(report, receipt)| (report, receipt, true));
+        }
         if let Some((report, receipt, fresh)) = substituted {
             let path = match purpose {
                 Purpose::Run(app) => app.path(&report, &prefix)?,

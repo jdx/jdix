@@ -286,6 +286,51 @@ fn gc_keeps_linked_outputs_and_deletes_the_rest() {
     // The saved receipt replays into a fresh prefix.
     let path = build_path(&fx, ".#hello");
     assert_eq!(run_hello(&path, &[]), format!("{HELLO}\n"));
+
+    // A receipt that no longer replays is set aside, and the output is
+    // substituted afresh.
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert!(fx.prefixes().is_empty());
+    let runtime = fx.root.join("runtime");
+    fs::rename(runtime.join("store"), fx.base.join("old-runtime-store")).unwrap();
+    let path = build_path(&fx, ".#hello");
+    assert_eq!(run_hello(&path, &[]), format!("{HELLO}\n"));
+}
+
+#[test]
+fn gc_leaves_prefixes_in_use() {
+    let fx = Fixture::cached();
+    build_path(&fx, ".#hello");
+    let prefixes = fx.prefixes();
+    assert_eq!(prefixes.len(), 1);
+
+    // A process that uses the prefix, such as a program jdix ran, holds a
+    // shared lock on it.
+    let held = fs::File::open(&prefixes[0]).unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockShared).unwrap();
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "0 store paths deleted, 0.0 KiB freed\n");
+    assert_eq!(fx.prefixes(), prefixes);
+
+    drop(held);
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    assert!(stdout(&out).starts_with("1 store paths deleted, "));
+    assert!(fx.prefixes().is_empty());
+
+    // A program jdix starts keeps the prefixes it uses until it exits.
+    build_path(&fx, ".#hello");
+    let out = fx
+        .shim()
+        .args(["shell", ".#hello", "-c", "sh", "-c", "\"$0\" nix store gc"])
+        .arg(env!("CARGO_BIN_EXE_jdix"))
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "0 store paths deleted, 0.0 KiB freed\n");
+    assert_eq!(fx.prefixes().len(), 1);
 }
 
 #[test]
@@ -329,6 +374,19 @@ fn offline_cache_miss_fails_closed() {
     let out = fx
         .shim()
         .args(["build", ".#hello", "--offline", "--no-link"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!("error: cannot build '{drv}' in offline mode\n"),
+    );
+
+    // Offline, a network substituter is a miss rather than a failed download.
+    let out = fx
+        .shim()
+        .args(["build", ".#hello", "--offline", "--no-link"])
+        .args(["--option", "substituters", "https://cache.invalid"])
         .output()
         .unwrap();
     assert_failure(
@@ -420,6 +478,34 @@ fn dry_run_reports_what_would_be_built() {
     assert_eq!((stderr(&out).as_str(), stdout(&out)), ("", json));
     // A dry run realises nothing.
     assert!(fx.prefixes().is_empty());
+
+    // A store path is checked as a build would check it.
+    let out = fx
+        .shim()
+        .args(["build", &logical, "--dry-run"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        &format!(
+            "error: path '{logical}' is not valid in jdix's store; build it from its flake first\n"
+        ),
+    );
+    let path = build_path(&fx, ".#hello");
+    let out = fx
+        .shim()
+        .args(["build", &logical, "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "[{{\"drvPath\":\"\",\"outputs\":{{\"out\":\"{}\"}}}}]\n",
+            path.display()
+        )
+    );
 }
 
 /// A flake's cache settings apply only after an explicit trust decision.

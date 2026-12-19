@@ -6,12 +6,53 @@
 //! live link points into and removes the rest.
 use crate::realise::{self, MARKER, Marker, Realised};
 use crate::{Error, Result};
+use rustix::fs::FlockOperation;
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+/// Shared locks on the prefixes this process uses, held until it exits.
+/// `store gc` deletes only a prefix it can lock exclusively.
+static HELD: Mutex<Vec<File>> = Mutex::new(Vec::new());
+
+/// Hold a shared lock on prefix `dir` for the rest of this process. This
+/// waits while `store gc` deletes it, so check the prefix again after.
+pub(crate) fn hold(dir: &Path) -> io::Result<()> {
+    let file = File::open(dir)?;
+    rustix::fs::flock(&file, FlockOperation::LockShared)?;
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(file);
+    Ok(())
+}
+
+/// Pass this process's prefix locks to the program it is about to exec, so
+/// `store gc` leaves the prefixes it runs from until it exits.
+pub fn hold_prefixes_across_exec() -> io::Result<()> {
+    for file in HELD.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+        rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())?;
+    }
+    Ok(())
+}
+
+/// The store-wide lock: shared while a prefix is created, exclusive while
+/// `store gc` picks what to delete.
+pub(crate) fn store_lock(root: &Path, operation: FlockOperation) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(root.join("gc.lock"))?;
+    rustix::fs::flock(&file, operation)?;
+    Ok(file)
+}
 
 fn roots_dir(root: &Path) -> Result<PathBuf> {
     let dir = root.join("roots");
@@ -112,6 +153,7 @@ pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
         if let Some(marker) = marker
             && marker.logical == logical
             && marker.path.starts_with(&dir)
+            && hold(&dir).is_ok()
             && marker.path.symlink_metadata().is_ok()
         {
             return Ok(Some(Realised { path: marker.path }));
@@ -187,25 +229,41 @@ pub fn human(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-/// A kept prefix no live root points into.
+/// A kept prefix no live root points into, locked so that nothing starts
+/// using it until it is deleted or dropped.
 #[derive(Debug)]
 pub struct Garbage {
     pub dir: PathBuf,
     /// The logical store path it held, if its marker is readable.
     pub logical: Option<String>,
+    _lock: File,
 }
 
-/// Every prefix no live root points into, in order.
+/// Every prefix no live root points into and no process uses, in order.
+/// A prefix still being written, or that a running program uses, is
+/// skipped.
 pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
+    // No prefix is created while this one looks.
+    let _store = store_lock(root, FlockOperation::LockExclusive)?;
     let live = live_prefixes(root)?;
-    Ok(prefixes(root)?
-        .into_iter()
-        .filter(|(dir, _)| !live.contains(dir))
-        .map(|(dir, marker)| Garbage {
+    let mut garbage = Vec::new();
+    for (dir, marker) in prefixes(root)? {
+        if live.contains(&dir) {
+            continue;
+        }
+        let lock = File::open(&dir)?;
+        match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => continue,
+            Err(err) => return Err(io::Error::from(err).into()),
+        }
+        garbage.push(Garbage {
             dir,
             logical: marker.map(|m| m.logical),
-        })
-        .collect())
+            _lock: lock,
+        });
+    }
+    Ok(garbage)
 }
 
 /// Delete one prefix and return the bytes it held. Already gone is 0.

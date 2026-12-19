@@ -127,17 +127,21 @@ fn built_store_path(session: &Session, path: &str) -> Result<Built> {
     })
 }
 
-fn dry_run(session: &Session, texts: &[String], json: bool) -> Result<()> {
+fn dry_run(session: &Session, texts: &[String], as_json: bool) -> Result<()> {
     let mut entries = Vec::new();
     let mut to_build = Vec::new();
     for text in texts {
-        let Installable::Flake {
-            flake,
-            attr,
-            outputs,
-        } = session.installable(text)?
-        else {
-            continue;
+        let (flake, attr, outputs) = match session.installable(text)? {
+            Installable::Flake {
+                flake,
+                attr,
+                outputs,
+            } => (flake, attr, outputs),
+            // Nothing to build: report it as a build would, or fail as one.
+            Installable::StorePath(path) => {
+                entries.push(json(&built_store_path(session, &path)?));
+                continue;
+            }
         };
         let (flake, inputs) = session.open(&flake)?;
         let fetches = session.fetches();
@@ -172,7 +176,7 @@ fn dry_run(session: &Session, texts: &[String], json: bool) -> Result<()> {
             eprintln!("  {drv}");
         }
     }
-    if json {
+    if as_json {
         println!("{}", serde_json::to_string(&entries)?);
     }
     Ok(())
