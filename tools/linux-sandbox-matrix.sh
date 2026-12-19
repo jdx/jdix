@@ -22,7 +22,9 @@
 #   podman      rootless Podman, default profile, --userns=keep-id
 # Container images come from MATRIX_IMAGE (default ubuntu:26.04, whose glibc
 # runs a mise built on Ubuntu 26.04) with bubblewrap, git and CA
-# certificates added.
+# certificates added, and MISE_BIN copied in. Container rows mount no host
+# directory: each keeps its state in a named volume, removed at the end
+# with this run's image.
 #
 # The probe section runs the exact namespace request a build makes with
 # /usr/bin/bwrap and with a copy of it at another path. On Ubuntu that copy
@@ -115,29 +117,42 @@ lockfile = true
 TOML
 }
 
-container_image() {
-	local tag
-	tag=mise-pkg-matrix:$(echo "$image" | tr ':/' '--')
-	if ! "$1" image inspect "$tag" >/dev/null 2>&1; then
-		printf 'FROM %s\nRUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*\n' "$image" |
-			"$1" build -q -t "$tag" - >/dev/null || return 1
-	fi
-	echo "$tag"
+image_tag=mise-pkg-matrix-run:$(echo "$image" | tr ':/' '--')
+built_images=""
+
+# build_image ENGINE: build this run's matrix image once: MATRIX_IMAGE with
+# bubblewrap, git and CA certificates, and the mise binary copied in. The
+# build context is the only way the binary reaches a container. Call it in
+# the main shell, which records what to remove at the end.
+build_image() {
+	[[ " $built_images " == *" $1 "* ]] && return
+	local context=$work/image
+	rm -rf "$context"
+	mkdir -p "$context"
+	cp "$mise_bin" "$context/mise"
+	printf 'FROM %s\nRUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*\nCOPY mise /opt/mise-bin/mise\n' \
+		"$image" >"$context/Dockerfile"
+	"$1" build -q -t "$image_tag" "$context" >/dev/null || return 1
+	rm -rf "$context"
+	built_images+=" $1"
 }
+
+# Container rows keep their homes, stores and fixture in a named volume at
+# /lsm, owned by the container's user. No host directory is mounted.
+volume() { echo "mise-pkg-matrix-$1"; }
 
 # in_env ENV DIR HOME CWD LOG COMMAND...: run COMMAND in ENV with a clean
 # environment. stdout and stderr go to LOG.out and LOG.err.
 in_env() {
 	local env=$1 dir=$2 home=$3 cwd=$4 log=$5 nix_root=$2/root
 	shift 5
-	# mise refuses a store whose parents another user owns, so root keeps
-	# its home and store in a root-owned volume.
-	if [[ $env == docker-root ]]; then
-		home=/lsm/home nix_root=/lsm/root
+	# Containers see the env's volume at /lsm and the binary in the image.
+	local bin_dir
+	bin_dir=$(dirname "$mise_bin")
+	if [[ $env != host && $env != userns-off ]]; then
+		cwd=/lsm${cwd#"$dir"} dir=/lsm home=/lsm/home nix_root=/lsm/root
+		bin_dir=/opt/mise-bin
 	fi
-	# Containers see the binary's directory at /opt/mise-bin.
-	local bin_dir=/opt/mise-bin
-	[[ $env == host || $env == userns-off ]] && bin_dir=$(dirname "$mise_bin")
 	local -a vars=(
 		"HOME=$home" "PATH=$bin_dir:/usr/bin:/bin" "LANG=C.UTF-8" "TERM=dumb"
 		"MISE_EXPERIMENTAL=1" "MISE_YES=1" "MISE_TRUSTED_CONFIG_PATHS=$dir"
@@ -164,15 +179,12 @@ in_env() {
 		local -a extra=()
 		case $env in
 		docker-user) extra=(--user "$(id -u):$(id -g)") ;;
-		docker-root) extra=(-v "$root_volume:/lsm") ;;
 		podman) engine=podman extra=(--userns=keep-id) ;;
 		esac
-		local tag e args=()
-		tag=$(container_image "$engine") || return 125
+		local e args=()
 		for e in "${vars[@]}"; do args+=(-e "$e"); done
-		"$engine" run --rm "${extra[@]}" -v "$dir:$dir" \
-			-v "$(dirname "$mise_bin"):/opt/mise-bin:ro" -w "$cwd" "${args[@]}" \
-			"$tag" "$@" ;;
+		"$engine" run --rm "${extra[@]}" -v "$(volume "$env"):/lsm" -w "$cwd" \
+			"${args[@]}" "$image_tag" "$@" ;;
 	esac >"$log.out" 2>"$log.err"
 }
 
@@ -221,30 +233,41 @@ op() {
 	printf '%s\t%s\t%s\t%s\n' "$env" "$name" "$result" "$detail" | tee -a "$results"
 }
 
-root_volume=mise-pkg-matrix-root
+engine_of() { [[ $1 == podman ]] && echo podman || echo docker; }
 
-# as_root ARGS...: run a command as root in the matrix image, with WORK and
-# root's volume mounted. The docker-root row's files belong to root.
-as_root() {
-	docker run --rm -v "$work:$work" -v "$root_volume:/lsm" "$(container_image docker)" "$@"
+# fill_volume ENV DIR: a fresh volume for ENV holding DIR's fixture, home and
+# store directories. A Docker root row gets them owned by root, as Git
+# refuses a repository another user owns; the others keep this user.
+fill_volume() {
+	local env=$1 dir=$2 engine vol cid d
+	engine=$(engine_of "$env")
+	build_image "$engine" || return 1
+	vol=$(volume "$env")
+	"$engine" volume rm -f "$vol" >/dev/null 2>&1
+	"$engine" volume create "$vol" >/dev/null
+	cid=$("$engine" create -v "$vol:/lsm" "$image_tag" true)
+	for d in flake pkgs empty home root; do
+		"$engine" cp -a "$dir/$d" "$cid:/lsm/$d" >/dev/null
+	done
+	"$engine" rm "$cid" >/dev/null
+	if [[ $env == docker-root ]]; then
+		docker run --rm -v "$vol:/lsm" "$image_tag" chown -R 0:0 /lsm
+	fi
 }
 
 run_env() {
 	local env=$1 dir=$work/$1
-	if [[ $env == docker-root ]]; then
-		[[ ! -d $dir ]] || as_root rm -rf "$dir"
-		docker volume rm -f "$root_volume" >/dev/null
-	fi
 	[[ ! -d $dir ]] || chmod -R u+w "$dir"
 	rm -rf "$dir"
 	mkdir -p "$dir/logs" "$dir/home" "$dir/root"
 	chmod 700 "$dir/home" "$dir/root"
 	fixture "$dir"
-	# The fixture belongs to root too, as Git refuses a repository another
-	# user owns. The logs stay with the user running the matrix.
-	if [[ $env == docker-root ]]; then
-		as_root sh -c 'mkdir -m 700 /lsm/home /lsm/root && chown -R 0:0 "$@"' sh \
-			"$dir/flake" "$dir/pkgs" "$dir/empty"
+	if [[ $env != host && $env != userns-off ]]; then
+		fill_volume "$env" "$dir" || {
+			printf '%s\t%s\t%s\t%s\n' "$env" setup fail "could not prepare the volume" |
+				tee -a "$results"
+			return
+		}
 	fi
 	local flake=$dir/flake pkgs=$dir/pkgs
 	op "$env" "$dir" a1-install-tool "$dir/empty" "jq-1.8" \
@@ -299,7 +322,11 @@ done
 	tail -n +2 "$results" | awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, ($4 == "" ? "" : "`" $4 "`") }'
 } >"$work/results.md"
 echo "wrote $work/results.md"
-if [[ " $envs " == *" docker-root "* ]]; then
-	as_root rm -rf "$work/docker-root/flake" "$work/docker-root/pkgs" "$work/docker-root/empty"
-	docker volume rm -f "$root_volume" >/dev/null
-fi
+# Remove this run's volumes and images. The base image stays.
+for env in $envs; do
+	[[ $env == host || $env == userns-off ]] && continue
+	"$(engine_of "$env")" volume rm -f "$(volume "$env")" >/dev/null
+done
+for engine in $built_images; do
+	"$engine" rmi -f "$image_tag" >/dev/null
+done
