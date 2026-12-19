@@ -379,7 +379,7 @@ fn the_configd_profile_grants_only_that_service() {
     let tmp = tempfile::tempdir().unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
     let configd = "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n";
-    let build = |profile: Option<&str>| {
+    let build_as = |profile: Option<&str>, as_file: bool| {
         let mut doc = document("");
         doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
         let drv = &mut doc["derivations"][MULTI];
@@ -387,13 +387,19 @@ fn the_configd_profile_grants_only_that_service() {
         if let Some(profile) = profile {
             drv["env"]["__sandboxProfile"] = json!(profile);
         }
+        if as_file {
+            drv["env"]["passAsFile"] = json!("selfPath __sandboxProfile");
+        }
         let json = serde_json::to_vec(&doc).unwrap();
         let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs)?;
         let outputs = graph.execute_trusted(&mut BuildCache::default())?;
         Ok::<_, BuildError>(fs::read_to_string(&outputs["out"].object.path).unwrap())
     };
+    let build = |profile| build_as(profile, false);
     assert_eq!(build(None).unwrap(), "denied\n");
     assert_eq!(build(Some(configd)).unwrap(), "granted\n");
+    // `passAsFile` moves the value out of the builder's environment.
+    assert_eq!(build_as(Some(configd), true).unwrap(), "granted\n");
     for other in [
         "(allow network*)",
         "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n(allow network*)",

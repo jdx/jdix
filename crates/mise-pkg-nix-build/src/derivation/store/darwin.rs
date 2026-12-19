@@ -357,10 +357,7 @@ impl StorePlan {
             .collect();
         let grants = sandbox::StoreGrants {
             host_shell,
-            configd: self
-                .env
-                .get("__sandboxProfile")
-                .is_some_and(|profile| crate::derivation::configd_profile(profile)),
+            configd: self.configd,
         };
         let mut sandboxed =
             sandbox::isolate_store_command(&read, &write, store, build, grants, &command)?;
