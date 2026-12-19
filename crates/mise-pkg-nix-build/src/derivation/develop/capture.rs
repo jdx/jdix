@@ -76,10 +76,20 @@ fi || {
 # checks: opened once, whatever `noclobber`, the umask or the descriptors
 # setup left, and any message from Bash there fails the capture.
 # `builtin exec` would undo its redirection afterwards; `command exec` keeps
-# it, once no function of that name stands in the way.
+# it, once no function of that name stands in the way. Setup's own
+# `command` function is put back afterwards, so it is still captured.
 if [[ -n ${NIX_BUILD_TOP-} ]]; then
-    builtin unset -f command || builtin exit 125
+    mise_dev_value=
+    if builtin declare -F command > /dev/null; then
+        mise_dev_value=$(builtin declare -f command) || builtin exit 125
+        [[ -n $mise_dev_value ]] || builtin exit 125
+        builtin unset -f command || builtin exit 125
+    fi
     command exec 2>| "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
+    if [[ -n $mise_dev_value ]]; then
+        builtin eval "$mise_dev_value" || builtin exit 125
+    fi
+    mise_dev_value=
 fi
 "#
     };
@@ -167,7 +177,12 @@ pub(super) use list_exports;
 /// Run after setup instead of a command: list the exported variables, then
 /// the shell functions after an `F`, NUL-terminated.
 pub(super) const CAPTURE: &str = concat!(
-    "\ntrap - EXIT\nset +eux\n",
+    r#"
+# Nothing setup left may write to stderr from here on: traps, tracing and
+# verbose mode only describe how setup ran, never what it left behind.
+builtin trap - EXIT DEBUG RETURN ERR
+builtin set +euvx
+"#,
     list_exports!(pass_as_file),
     r#"
 builtin printf 'F' || exit 125
@@ -661,6 +676,22 @@ mod tests {
         assert_eq!(env.variables["arr"], "three");
         assert_eq!(env.variables["bare"], "four");
         assert_eq!(env.variables["ref"], "five");
+    }
+
+    #[test]
+    fn pass_as_file_reads_keep_setups_command_function_and_ignore_its_traces() {
+        let top = tempfile::tempdir().unwrap();
+        let top_str = top.path().to_str().unwrap();
+        std::fs::write(top.path().join(".attr-0"), "text").unwrap();
+        let setup = format!(
+            "export NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\n\
+             command() {{ builtin command \"$@\"; }}\n\
+             trap 'echo debug >&2' DEBUG\nset -v\n{CAPTURE}"
+        );
+        let output = run_capture(&setup, top_str);
+        let env = DevShellEnv::parse(output, None, top_str).unwrap();
+        assert_eq!(env.variables["text"], "text");
+        assert!(env.functions.contains("command ()"), "{}", env.functions);
     }
 
     fn run_capture(setup: &str, top: &str) -> std::process::Output {
