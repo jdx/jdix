@@ -33,14 +33,22 @@ fn main() {
     let s = mk("s");
     let t = Instant::now();
     let scratch = mise_pkg_relocate::relocate_scratch(&objects, &s).unwrap();
-    eprintln!("scratch relocate {:?} ({} objects)", t.elapsed(), scratch.len());
+    eprintln!(
+        "scratch relocate {:?} ({} objects)",
+        t.elapsed(),
+        scratch.len()
+    );
     let t = Instant::now();
     mise_pkg_relocate::remove_tree(&s).unwrap();
     eprintln!("remove {:?}", t.elapsed());
     let d = mk("d");
     let t = Instant::now();
     let report = relocate_trees(&objects, &d, &d).unwrap();
-    eprintln!("durable relocate {:?}, {} signed", t.elapsed(), report.macho_files_signed);
+    eprintln!(
+        "durable relocate {:?}, {} signed",
+        t.elapsed(),
+        report.macho_files_signed
+    );
     for _ in 0..2 {
         let t = Instant::now();
         let verified = verify_relocated_trees(&objects, &d).unwrap();

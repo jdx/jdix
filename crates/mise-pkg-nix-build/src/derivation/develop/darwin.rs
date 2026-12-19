@@ -10,6 +10,7 @@ use crate::derivation::store::{
 };
 use crate::derivation::{STORE, physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
+use mise_pkg_relocate::RelocatedObject;
 use mise_pkg_store::source::LargeSource;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -37,7 +38,7 @@ impl DevShellPlan {
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
     ) -> Result<Output, BuildError> {
-        self.invoke_relocated(scratch, argv, None)
+        self.invoke_relocated(scratch, argv, None, None)
     }
 
     /// Like [Self::run_relocated_trusted], with a disposable writable copy
@@ -60,7 +61,68 @@ impl DevShellPlan {
         snapshot: &LargeSource<'_>,
         cwd: &Path,
     ) -> Result<Output, BuildError> {
-        self.invoke_relocated(scratch, argv, Some(Snapshot::new(snapshot, cwd)?))
+        self.invoke_relocated(scratch, argv, Some(Snapshot::new(snapshot, cwd)?), None)
+    }
+
+    /// Like [Self::run_relocated_trusted], keeping the relocated inputs in
+    /// `inputs` for later runs instead of copying them for each command.
+    /// An empty `inputs` receives a durable, read-only relocation. A
+    /// populated one is verified against the inputs as
+    /// [mise_pkg_relocate::verify_relocated_trees] does, reading every byte
+    /// and trusting no earlier result, and is never changed. Only the
+    /// command's build directory is created under `scratch` and removed.
+    ///
+    /// Supply a canonical, private (0700), user-owned directory dedicated
+    /// to this exact input closure, outside `scratch` and the inputs, and
+    /// short enough to relocate into, as for `scratch`. Hold exclusive
+    /// access while it may be empty, and keep it unchanged while any run
+    /// uses it; runs that verify it only read it and can share it. A failed
+    /// relocation empties it again. A mismatch, such as an interrupted
+    /// relocation or another closure, is an error, and the directory is
+    /// left as found: remove it (for example with
+    /// [mise_pkg_relocate::remove_tree]) under exclusive access to start
+    /// over.
+    pub fn run_reused_trusted(
+        &self,
+        inputs: &Path,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+    ) -> Result<Output, BuildError> {
+        self.invoke_relocated(scratch, argv, None, Some(inputs))
+    }
+
+    /// Like [Self::run_reused_trusted], with a disposable writable copy of
+    /// the selected project as in [Self::run_relocated_trusted_in_snapshot].
+    pub fn run_reused_trusted_in_snapshot(
+        &self,
+        inputs: &Path,
+        scratch: &Path,
+        argv: &[impl AsRef<OsStr>],
+        snapshot: &LargeSource<'_>,
+        cwd: &Path,
+    ) -> Result<Output, BuildError> {
+        let snapshot = Some(Snapshot::new(snapshot, cwd)?);
+        self.invoke_relocated(scratch, argv, snapshot, Some(inputs))
+    }
+
+    // Relocate the inputs durably into an empty directory, or verify an
+    // earlier relocation there.
+    fn reused_inputs(&self, inputs: &Path) -> Result<Vec<RelocatedObject>, BuildError> {
+        let trees = relocation_trees(self.plan.closure.values());
+        if inputs.read_dir()?.next().is_some() {
+            return Ok(mise_pkg_relocate::verify_relocated_trees(&trees, inputs)?.objects);
+        }
+        match mise_pkg_relocate::relocate_trees(&trees, inputs, inputs) {
+            Ok(report) => Ok(report.objects),
+            Err(err) => {
+                // Keep the relocation error. A remaining entry only makes
+                // the next run fail verification.
+                for entry in inputs.read_dir()?.flatten() {
+                    let _ = mise_pkg_relocate::remove_tree(&entry.path());
+                }
+                Err(err.into())
+            }
+        }
     }
 
     fn invoke_relocated(
@@ -68,6 +130,7 @@ impl DevShellPlan {
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
         snapshot: Option<Snapshot<'_>>,
+        reuse: Option<&Path>,
     ) -> Result<Output, BuildError> {
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();
@@ -76,12 +139,17 @@ impl DevShellPlan {
             return Err(Invalid("expected a development command name".into()));
         }
         private_dir(scratch)?;
+        if let Some(inputs) = reuse {
+            private_dir(inputs)?;
+            if inputs.starts_with(scratch) || scratch.starts_with(inputs) {
+                return Err(Invalid("scratch overlaps the reused inputs".into()));
+            }
+        }
         let plan = &self.plan;
-        if plan
-            .closure
-            .values()
-            .any(|object| scratch.starts_with(&object.path))
-        {
+        if plan.closure.values().any(|object| {
+            scratch.starts_with(&object.path)
+                || reuse.is_some_and(|inputs| inputs.starts_with(&object.path))
+        }) {
             return Err(Invalid("scratch overlaps a shell input".into()));
         }
         check_sandbox()?;
@@ -90,10 +158,15 @@ impl DevShellPlan {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(scratch)?;
         let temp = Scratch(Some(temp.keep()));
-        let prefix = temp.path().join("s");
+        let prefix = match reuse {
+            Some(inputs) => inputs.to_owned(),
+            None => temp.path().join("s"),
+        };
         let build = temp.path().join("b");
         let work = build.join("work");
-        fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+        if reuse.is_none() {
+            fs::DirBuilder::new().mode(0o700).create(&prefix)?;
+        }
         fs::create_dir(&build)?;
         fs::create_dir(&work)?;
 
@@ -103,8 +176,13 @@ impl DevShellPlan {
             None => work.clone(),
         };
 
-        let trees = relocation_trees(plan.closure.values());
-        let objects = mise_pkg_relocate::relocate_scratch(&trees, &prefix)?;
+        let objects = match reuse {
+            Some(inputs) => self.reused_inputs(inputs)?,
+            None => {
+                let trees = relocation_trees(plan.closure.values());
+                mise_pkg_relocate::relocate_scratch(&trees, &prefix)?
+            }
+        };
         let mut names = BTreeMap::new();
         let mut inputs = Vec::new();
         for object in &objects {
