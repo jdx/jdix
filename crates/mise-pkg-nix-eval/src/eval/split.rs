@@ -12,10 +12,11 @@ impl<'a> Eval<'a> {
             return Err(Error::Type("string pattern for split"));
         };
         self.charge(pattern.len())?;
-        // A literal delimiter needs no search table or pattern limit: its
-        // leftmost match is its first occurrence.
-        let literal = literal(&pattern);
-        let pattern = match literal {
+        // A literal delimiter or a run of one ASCII byte, optionally in one
+        // capture group, needs no search table or pattern limit: its
+        // leftmost match starts at its first occurrence.
+        let fast = Fast::parse(&pattern);
+        let pattern = match fast {
             Some(_) => None,
             None => Some(self.regex(&pattern, true)?),
         };
@@ -32,17 +33,8 @@ impl<'a> Eval<'a> {
                 None
             }
         };
-        let search = |from: usize| match (&literal, &pattern, &ends) {
-            // Linear in the text. A UTF-8 literal only matches whole
-            // characters, so each search starts on a boundary.
-            (Some(literal), _, _) => {
-                let at = text.get(from..)?.find(literal.as_str())?;
-                Some(super::matching::Found {
-                    range: from + at..from + at + literal.len(),
-                    captures: Vec::new(),
-                    steps: 0,
-                })
-            }
+        let search = |from: usize| match (&fast, &pattern, &ends) {
+            (Some(fast), _, _) => fast.search(text, from),
             (None, Some(pattern), Some(ends)) => pattern.search(ends, text.as_bytes(), from),
             _ => None,
         };
@@ -80,9 +72,81 @@ impl<'a> Eval<'a> {
     }
 }
 
+const META: &[u8] = br"\[{()^$?*+|.";
+
+// A delimiter matched by direct search, linear in the text.
+struct Fast {
+    delimiter: Delimiter,
+    captured: bool,
+}
+
+enum Delimiter {
+    Literal(String),
+    // One ASCII byte repeated: the greedy match is the whole run.
+    Run(u8),
+}
+
+impl Fast {
+    fn parse(pattern: &str) -> Option<Self> {
+        let (body, captured) = match pattern.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
+            Some(body) => (body, true),
+            None => (pattern, false),
+        };
+        let delimiter = match body.strip_suffix('+').map(atom) {
+            Some(Some(byte)) => Delimiter::Run(byte),
+            _ => Delimiter::Literal(literal(body)?),
+        };
+        Some(Self {
+            delimiter,
+            captured,
+        })
+    }
+
+    // A UTF-8 literal only matches whole characters and a run only ASCII
+    // bytes, so each search starts on a boundary.
+    fn search(&self, text: &str, from: usize) -> Option<super::matching::Found> {
+        let rest = text.get(from..)?;
+        let range = match &self.delimiter {
+            Delimiter::Literal(literal) => {
+                let at = from + rest.find(literal.as_str())?;
+                at..at + literal.len()
+            }
+            Delimiter::Run(byte) => {
+                let at = from + rest.bytes().position(|b| b == *byte)?;
+                let len = text.as_bytes()[at..]
+                    .iter()
+                    .take_while(|b| *b == byte)
+                    .count();
+                at..at + len
+            }
+        };
+        Some(super::matching::Found {
+            captures: if self.captured {
+                vec![Some(range.clone())]
+            } else {
+                Vec::new()
+            },
+            range,
+            steps: 0,
+        })
+    }
+}
+
+// One ordinary ASCII byte or escaped metacharacter.
+fn atom(body: &str) -> Option<u8> {
+    match body.as_bytes() {
+        [b'\\', byte] if META.contains(byte) => Some(*byte),
+        [byte]
+            if byte.is_ascii() && *byte != 0 && !META.contains(byte) && !b"]}".contains(byte) =>
+        {
+            Some(*byte)
+        }
+        _ => None,
+    }
+}
+
 // A nonempty pattern of ordinary bytes and escaped metacharacters.
 fn literal(pattern: &str) -> Option<String> {
-    const META: &[u8] = br"\[{()^$?*+|.";
     let mut bytes = pattern.bytes();
     let mut literal = Vec::with_capacity(pattern.len());
     while let Some(byte) = bytes.next() {

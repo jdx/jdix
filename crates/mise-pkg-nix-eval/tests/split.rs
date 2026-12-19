@@ -69,6 +69,28 @@ fn literal_delimiters_need_no_pattern_limit_or_search_table() {
         )),
         Ok(Value::Int(1))
     );
+    // A captured literal and a run of one byte are searched directly too.
+    assert_eq!(
+        evaluate(&format!(
+            r#"builtins.split "({long})" "x{long}y" == ["x" ["{long}"] "y"]"#
+        )),
+        Ok(Value::Bool(true))
+    );
+    for delimiter in ["-+", "(-+)", "\\\\.+"] {
+        assert_eq!(
+            evaluate(&format!(
+                r#"builtins.length (builtins.split "{delimiter}" "{subject}")"#
+            )),
+            Ok(Value::Int(1)),
+            "{delimiter}"
+        );
+    }
+    for source in [
+        r#"builtins.split "(-+)" "a--b-" == ["a" ["--"] "b" ["-"] ""]"#,
+        r#"builtins.split "x+" "axxxbx" == ["a" [] "b" [] ""]"#,
+    ] {
+        assert_eq!(evaluate(source), Ok(Value::Bool(true)), "{source}");
+    }
     // Every match is still charged.
     assert_eq!(
         evaluate(&format!(
