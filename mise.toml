@@ -4,7 +4,8 @@ min_version = "2026.12.0"
 bats = "1.14.0"
 # arbitre lints workflow scripts with the shellcheck on PATH. Pinned here so
 # CI and local runs use this one, not the host's or an unconfigured shim.
-shellcheck = "0.11.0"
+# Lazy, so tasks that never lint, such as the docs build, don't install it.
+shellcheck = { version = "0.11.0", lazy = true }
 cargo-deny = { version = "latest", lazy = true }
 # Built from crates.io: the GitHub releases have no arm64 builds.
 "cargo:cargo-fuzz" = { version = "0.13.2", lazy = true, lazy_bins = ["cargo-fuzz"] }
