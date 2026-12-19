@@ -900,7 +900,12 @@ Single-user note: upstream ignores substituters that are not in `trusted-substit
 for a client that is not a trusted user of a multi-user daemon. jdix has no daemon. The
 store is the user's own, so the user's configuration is applied as written. With the
 shared real `/nix/store` (jdx/jdix#463), only the system `nix.conf` is read for substituters
-and keys, because a shared store needs the trust of every user of it.
+and keys, because a shared store needs the trust of every user of it. There, "system"
+means a fixed path whose contents the caller cannot choose: `/etc/nix/nix.conf` itself,
+never `$NIX_CONF_DIR`, `$NIX_CONFIG`, `--option` or a user file. It and every file it
+includes must be owned by root and writable by no one else, along with each directory
+above them. Otherwise jdix substitutes nothing into the shared store and says which
+file failed the check.
 
 Gaps:
 
