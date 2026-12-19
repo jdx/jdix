@@ -910,8 +910,13 @@ and keys, because a shared store needs the trust of every user of it. There, "sy
 means a fixed path whose contents the caller cannot choose: `/etc/nix/nix.conf` itself,
 never `$NIX_CONF_DIR`, `$NIX_CONFIG`, `--option` or a user file. It and every file it
 includes must be owned by root and writable by no one else, along with each directory
-above them. Otherwise jdix substitutes nothing into the shared store and says which
-file failed the check.
+above them. A symlink anywhere on those paths (NixOS links `/etc/nix/nix.conf` into
+`/etc/static`) is followed and checked the same way: the link, its target, and every
+directory above the target. jdix walks each path one component at a time with
+`openat(O_NOFOLLOW)`, checks every directory and link it reaches, and reads the file
+from the descriptor it checked, so nothing can be swapped between the check and the
+read. Otherwise jdix substitutes nothing into the shared store and says which file
+failed the check.
 
 Gaps:
 
