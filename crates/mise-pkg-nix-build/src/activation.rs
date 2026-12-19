@@ -238,7 +238,11 @@ impl ActivationCache {
                 "activation cache must belong to the current user and be writable by no one else",
             ));
         }
-        Ok(Self { dir, fd, limits })
+        let cache = Self { dir, fd, limits };
+        // Reclaim what interrupted writers left and apply the limits now,
+        // rather than only after the next store.
+        cache.collect(None);
+        Ok(cache)
     }
 
     /// Return a saved evaluation if nothing it depends on changed. This
@@ -316,7 +320,9 @@ impl ActivationCache {
         if flake.git().is_some_and(LocalGitRevision::has_submodules) {
             return Ok(Err(Skipped::Submodules));
         }
-        if self.dir.starts_with(key.root) {
+        // Compare resolved paths: a root reached through a link or given
+        // relative would not lexically contain the canonical cache path.
+        if self.dir.starts_with(key.root.canonicalize()?) {
             return Ok(Err(Skipped::Key));
         }
         let Some(evaluator) = evaluator_identity() else {
@@ -405,7 +411,7 @@ impl ActivationCache {
             let _ = rustix::fs::unlinkat(&self.fd, tmp.as_str(), AtFlags::empty());
         }
         if result? {
-            self.collect(&name);
+            self.collect(Some(&name));
             return Ok(true);
         }
         Ok(false)
@@ -449,7 +455,7 @@ impl ActivationCache {
 
     // Remove the least recently used entries beyond the limits. Errors are
     // ignored: another process may be collecting at the same time.
-    fn collect(&self, keep: &str) {
+    fn collect(&self, keep: Option<&str>) {
         let Ok(fd) = rustix::fs::openat(
             &self.fd,
             ".",
@@ -485,7 +491,7 @@ impl ActivationCache {
             {
                 continue;
             }
-            if name == keep {
+            if Some(name) == keep {
                 kept = unsigned(stat.st_size);
             } else {
                 entries.push((used, unsigned(stat.st_size), name.to_owned()));
@@ -494,7 +500,7 @@ impl ActivationCache {
         // The new entry is kept whatever the clock says, so reserve its
         // slot and bytes before keeping older entries by last use.
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        let mut count = 1;
+        let mut count = usize::from(keep.is_some());
         let mut bytes = kept;
         for (_, len, name) in entries {
             count += 1;

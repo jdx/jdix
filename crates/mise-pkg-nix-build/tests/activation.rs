@@ -466,6 +466,16 @@ fn store_refuses_results_and_keys_for_other_snapshots() {
             .unwrap(),
         Err(Skipped::Key)
     );
+    // Even when the root is spelled so it does not lexically contain it.
+    fs::create_dir(project.root.join("sub")).unwrap();
+    let spelled = project.root.join("sub/..");
+    let mut key = project.key(DEFAULT, SYSTEM);
+    key.root = &spelled;
+    assert_eq!(
+        inside.store(&key, &traced, &resolved, b"").unwrap(),
+        Err(Skipped::Key)
+    );
+    fs::remove_dir(project.root.join("sub")).unwrap();
     // A file edited after the snapshot cannot be bound to it.
     project.write("data.txt", "edited");
     assert_eq!(
@@ -970,4 +980,26 @@ fn wide_trees_are_checked_without_keeping_every_directory_open() {
     assert_eq!(project.hit(DEFAULT), resolved);
     project.write("wide/d150/f", "edited");
     assert_eq!(project.miss(DEFAULT), changed("wide/d150/f"));
+}
+
+#[test]
+fn opening_the_cache_reclaims_what_interrupted_writers_left() {
+    let project = Project::new();
+    let dir = project.cache_dir.path().join("activation");
+    ActivationCache::open(&dir).unwrap();
+    let stale = dir.join(".tmp-1-dead");
+    let fresh = dir.join(".tmp-2-writing");
+    fs::write(&stale, "partial").unwrap();
+    fs::write(&fresh, "partial").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    ActivationCache::open(&dir).unwrap();
+    assert!(!stale.exists());
+    // A writer may still be working on a recent one.
+    assert!(fresh.exists());
 }
