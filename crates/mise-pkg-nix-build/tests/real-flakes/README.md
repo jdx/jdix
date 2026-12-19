@@ -217,6 +217,8 @@ another directory, so `--realize`, which evaluates without import from
 derivation, never selects its rows. It runs on Linux only and refuses
 `--fetch`, so an unsandboxed build never shares the host network, and
 `--realize`, `--develop` and `--recorded-nix`. Its rows are marked `ifd`,
-and `--realize` and `--develop` never select one, whatever `--results` says.
+and `--realize`, `--develop` and `--recorded-nix` never select one,
+whatever `--results` says. Each invocation merges its rows into the
+results file as it stands when it finishes.
 
 The results from 2026-12-18 are in the pull request that added this harness.

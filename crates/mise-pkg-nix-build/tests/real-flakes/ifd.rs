@@ -12,8 +12,17 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// The store and build directories under `work`. Failing here is a setup
+/// error: evaluation has not started.
+pub(crate) fn prepare(work: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    Ok((
+        realize::private_dir(&work.join("s"))?,
+        realize::private_dir(&work.join("b"))?,
+    ))
+}
 
 pub(crate) fn resolve<F, R>(
     root: &LocalFlake,
@@ -21,7 +30,8 @@ pub(crate) fn resolve<F, R>(
     system: &str,
     selected: Installable<'_>,
     fetches: &LockedFetches<'_, F>,
-    (work, online): (&Path, bool),
+    (store, builds): (&Path, &Path),
+    online: bool,
     report: &mut Value,
 ) -> Result<ResolvedInstallable, BuildError>
 where
@@ -36,9 +46,7 @@ where
         downloads: 0,
     });
     let client = Client::default();
-    let store = realize::private_dir(&work.join("s"))?;
-    let builds = realize::private_dir(&work.join("b"))?;
-    let directories = (store.as_path(), builds.as_path());
+    let directories = (store, builds);
     let start = Instant::now();
     let mut imports = DerivationImports::realize(
         &client,

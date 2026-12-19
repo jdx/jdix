@@ -119,10 +119,14 @@ def measured(sandbox, inner, stdout, stderr, timeout=TIMEOUT, stdin=subprocess.D
     """Run inner inside sandbox and return (exit code, wall seconds, peak RSS in MiB).
     `sandbox` is a Bubblewrap command line ending before `--`."""
     with tempfile.TemporaryDirectory() as report:
-        cmd = [*prlimit(), *sandbox, *mounts, "--bind", report, "/report", "--",
+        # Only the file is writable inside: with `--ifd`, Nix's builds run
+        # in this sandbox, and a tree they left here would have to be removed.
+        time_file = Path(report, "time")
+        time_file.touch()
+        cmd = [*prlimit(), *sandbox, *mounts, "--bind", str(time_file), "/report/time", "--",
                "/usr/bin/time", "-f", "%e %M", "-o", "/report/time", *inner]
         rc = run_limited(cmd, timeout, 5, stdout=stdout, stderr=stderr, stdin=stdin)
-        return rc, *read_time(Path(report, "time"))
+        return rc, *read_time(time_file)
 
 
 def prlimit():
@@ -1272,13 +1276,16 @@ def main():
     if results_file.exists():
         for row in json.loads(results_file.read_text()):
             previous[(row["id"], row["kind"])] = row
+    produced = {}
     with interruptible(args.jobs) as pool:
         if args.recorded_nix:
             if not previous:
                 sys.exit(f"{results_file} has no recorded official rows")
             by_project = {}
             for (pid, kind), row in sorted(previous.items()):
-                if pid in ids and kind in args.kinds:
+                # An IFD row's official side imported from derivations, and
+                # the native side here does not.
+                if pid in ids and kind in args.kinds and not row.get("ifd"):
                     by_project.setdefault(pid, []).append(row)
             futures = [pool.submit(recorded_project, data, results, binary, rows, args.system)
                        for rows in by_project.values()]
@@ -1291,14 +1298,31 @@ def main():
         for future in concurrent.futures.as_completed(futures):
             for row in future.result():
                 if not row.get("busy"):
-                    previous[(row["id"], row["kind"])] = row
+                    produced[(row["id"], row["kind"])] = row
                 n, x = row.get("native", {}), row.get("nix", {})
                 print(f"{row['id']} {row['project']:36} {row['kind']:7} {row['verdict']}"
                       f" native={n.get('seconds')}s/{n.get('rss_mib')}MiB nix={x.get('seconds')}s/{x.get('rss_mib')}MiB",
                       file=sys.stderr, flush=True)
-    rows = sorted(previous.values(), key=lambda r: (r["id"], ["package", "app", "shell"].index(r["kind"])))
+    if produced:
+        publish_rows(results_file, produced)
+
+
+def publish_rows(results_file, produced):
+    """Merge this invocation's rows into the results file as it is now, not
+    as it was at startup, so rows another invocation published meanwhile
+    stay."""
     results_file.parent.mkdir(exist_ok=True)
-    results_file.write_text(json.dumps(rows, indent=1))
+    with open(results_file.with_name(results_file.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = {}
+        if results_file.exists():
+            for row in json.loads(results_file.read_text()):
+                current[(row["id"], row["kind"])] = row
+        current.update(produced)
+        rows = sorted(current.values(), key=lambda r: (r["id"], ["package", "app", "shell"].index(r["kind"])))
+        staged = results_file.with_name(f".{results_file.name}.{os.getpid()}")
+        staged.write_text(json.dumps(rows, indent=1))
+        os.replace(staged, results_file)
 
 
 if __name__ == "__main__":

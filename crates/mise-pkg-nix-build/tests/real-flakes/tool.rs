@@ -303,15 +303,23 @@ fn eval(args: &[String]) -> Value {
     let mut imports = Value::Null;
     let resolved = match std::env::var_os("REAL_FLAKES_IFD") {
         #[cfg(target_os = "linux")]
-        Some(work) => ifd::resolve(
-            &root,
-            &inputs,
-            system,
-            installable(kind, name),
-            &fetches,
-            (Path::new(&work), online),
-            &mut imports,
-        ),
+        Some(work) => match ifd::prepare(Path::new(&work)) {
+            Ok((store, builds)) => ifd::resolve(
+                &root,
+                &inputs,
+                system,
+                installable(kind, name),
+                &fetches,
+                (&store, &builds),
+                online,
+                &mut imports,
+            ),
+            Err(err) => {
+                let mut value = error_json("setup", &err);
+                value["setup_error"] = json!(format!("preparing the IFD directories: {err}"));
+                return value;
+            }
+        },
         // `DerivationImports` builds in Bubblewrap, on Linux only.
         #[cfg(not(target_os = "linux"))]
         Some(_) => return error_json("eval", &"import from derivation needs Linux"),
