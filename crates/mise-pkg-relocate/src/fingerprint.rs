@@ -14,6 +14,16 @@
 //! bound to something else, falls back to the full byte check, which writes
 //! the manifest again when it passes. Only the full check fails a reuse.
 //!
+//! A change time only shows a later change once the filesystem's clock
+//! has moved past it: a kernel with a coarse clock can give two changes in
+//! one tick the same ctime. So a manifest is written only after a probe
+//! file beside it, on the same filesystem, has a later ctime than any
+//! recorded entry ([settle]).
+//!
+//! A sealed prefix is recorded only after the host checks of the full
+//! check pass, so a host label that makes the full check return
+//! `Unsupported` is never recorded as reusable.
+//!
 //! Silent corruption of the device, and tampering by root or through raw
 //! disk writes that keep ctime, go unnoticed. Root is outside the
 //! single-user trust model, and Nix doesn't check store contents on use
@@ -71,9 +81,12 @@ pub(crate) fn reuse(
     {
         return Ok(report);
     }
-    let Ok(before) = snapshot(prefix) else {
+    let Ok(before) = walk(prefix, false) else {
         return full();
     };
+    // Settle before the full check reads anything, so that every later
+    // change has a newer ctime than this snapshot records.
+    let settled = private_parent(manifest).and_then(|parent| settle(&parent, &before));
     let report = full().inspect_err(|_| {
         // Nothing vouches for a prefix that failed.
         if private_parent(manifest).is_ok() {
@@ -81,8 +94,8 @@ pub(crate) fn reuse(
         }
     })?;
     // Record only what was there throughout the check.
-    if snapshot(prefix).is_ok_and(|after| after == before) {
-        let _ = write(manifest, &binding, &report, &before);
+    if settled.is_ok() && snapshot(prefix).is_ok_and(|after| after == before.bytes) {
+        let _ = write(manifest, &binding, &report, &before.bytes);
     }
     Ok(report)
 }
@@ -101,12 +114,12 @@ pub(crate) fn sealed(prefix: &Path, manifest: &Path, report: &Report) -> io::Res
     }
     crate::tree::check_prefix(prefix)?;
     let closure: Vec<StoreObject> = report.objects.iter().map(|o| o.source.clone()).collect();
-    write(
-        manifest,
-        &binding(prefix, &closure),
-        report,
-        &snapshot(prefix)?,
-    )
+    let walked = walk(prefix, true)?;
+    // What the full check requires besides the bytes: a label it would
+    // refuse as Unsupported is not recorded as reusable.
+    crate::tree::check_host(prefix, &walked.paths)?;
+    settle(&private_parent(manifest)?, &walked)?;
+    write(manifest, &binding(prefix, &closure), report, &walked.bytes)
 }
 
 /// What a manifest is bound to.
@@ -127,16 +140,44 @@ fn binding(prefix: &Path, closure: &[StoreObject]) -> Vec<u8> {
 /// The metadata of every entry under `prefix`, the prefix included, in
 /// walk order, without following links.
 pub(crate) fn snapshot(prefix: &Path) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    entry(prefix, &mut Vec::new(), 0, &mut out)?;
-    Ok(out)
+    Ok(walk(prefix, false)?.bytes)
 }
 
-fn entry(path: &Path, relative: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>) -> io::Result<()> {
+/// A walk of a prefix: its [snapshot], and what [settle] and the host
+/// checks need.
+struct Walk {
+    bytes: Vec<u8>,
+    /// Every entry's path, when asked for.
+    paths: Vec<PathBuf>,
+    /// The prefix's device.
+    dev: u64,
+    /// The newest change time of any entry, in seconds and nanoseconds.
+    newest: (i64, i64),
+    with_paths: bool,
+}
+
+fn walk(prefix: &Path, with_paths: bool) -> io::Result<Walk> {
+    let mut walk = Walk {
+        bytes: Vec::new(),
+        paths: Vec::new(),
+        dev: prefix.symlink_metadata()?.dev(),
+        newest: (i64::MIN, 0),
+        with_paths,
+    };
+    entry(prefix, &mut Vec::new(), 0, &mut walk)?;
+    Ok(walk)
+}
+
+fn entry(path: &Path, relative: &mut Vec<u8>, depth: usize, walk: &mut Walk) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(unsupported("tree is too deep"));
     }
-    if describe(path, relative, out)? {
+    let meta = describe(path, relative, &mut walk.bytes)?;
+    walk.newest = walk.newest.max((meta.ctime(), meta.ctime_nsec()));
+    if walk.with_paths {
+        walk.paths.push(path.to_owned());
+    }
+    if meta.is_dir() {
         let mut names = fs::read_dir(path)?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<io::Result<Vec<OsString>>>()?;
@@ -145,7 +186,7 @@ fn entry(path: &Path, relative: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>) -
             let len = relative.len();
             relative.push(b'/');
             relative.extend_from_slice(name.as_bytes());
-            entry(&path.join(&name), relative, depth + 1, out)?;
+            entry(&path.join(&name), relative, depth + 1, walk)?;
             relative.truncate(len);
         }
     }
@@ -153,8 +194,8 @@ fn entry(path: &Path, relative: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>) -
 }
 
 /// Append the metadata of the entry at `path` alone, recorded as
-/// `relative`. Returns whether it is a directory.
-fn describe(path: &Path, relative: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
+/// `relative`, and return it.
+fn describe(path: &Path, relative: &[u8], out: &mut Vec<u8>) -> io::Result<fs::Metadata> {
     let meta = path.symlink_metadata()?;
     let kind = meta.file_type();
     put_bytes(out, relative);
@@ -186,7 +227,7 @@ fn describe(path: &Path, relative: &[u8], out: &mut Vec<u8>) -> io::Result<bool>
     if kind.is_symlink() {
         put_bytes(out, fs::read_link(path)?.as_os_str().as_bytes());
     }
-    Ok(kind.is_dir())
+    Ok(meta)
 }
 
 /// Whether every entry recorded in `entries` still has the recorded
@@ -274,6 +315,44 @@ pub(crate) fn recorded(entries: &[u8]) -> Option<Vec<Recorded<'_>>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Longest wait for a filesystem's clock to pass a recorded change time.
+#[cfg(not(test))]
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Wait until a change made now in `dir` gets a later ctime than any entry
+/// of `walk`, so that every later change to an entry shows. A coarse
+/// clock can give changes within one tick the same ctime. `dir` must be on
+/// the prefix's filesystem, which sets the timestamps' granularity.
+fn settle(dir: &Path, walk: &Walk) -> io::Result<()> {
+    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let probe = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = dir.join(format!(".settle.{}.{probe}.tmp", std::process::id()));
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let _ = fs::remove_file(&name);
+    let mut probe = File::from(rustix::fs::open(&name, flags, Mode::from_raw_mode(0o600))?);
+    fs::remove_file(&name)?;
+    let start = std::time::Instant::now();
+    loop {
+        // A write sets the ctime from the filesystem's clock.
+        probe.write_all(b"\0")?;
+        let meta = probe.metadata()?;
+        if meta.dev() != walk.dev {
+            return Err(unsupported("fingerprint manifest on another filesystem"));
+        }
+        if (meta.ctime(), meta.ctime_nsec()) > walk.newest {
+            return Ok(());
+        }
+        if start.elapsed() > SETTLE_LIMIT {
+            return Err(unsupported(
+                "filesystem clock did not pass the recorded change times",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// The report and entries a manifest at `path` recorded, if it is ours and
 /// bound to `binding`.
 fn read(path: &Path, binding: &[u8]) -> Option<(Report, Vec<u8>)> {
@@ -286,6 +365,7 @@ fn read(path: &Path, binding: &[u8]) -> Option<(Report, Vec<u8>)> {
         || meta.mode() & 0o077 != 0
         || meta.nlink() != 1
         || meta.len() > MANIFEST_LIMIT
+        || has_acl(path)
     {
         return None;
     }
@@ -340,6 +420,7 @@ fn private_parent(path: &Path) -> io::Result<PathBuf> {
     if !meta.is_dir()
         || meta.uid() != rustix::process::geteuid().as_raw()
         || meta.mode() & 0o022 != 0
+        || has_acl(parent)
     {
         return Err(invalid(format!(
             "insecure manifest directory {}",
@@ -347,6 +428,24 @@ fn private_parent(path: &Path) -> io::Result<PathBuf> {
         )));
     }
     Ok(parent.to_owned())
+}
+
+/// Whether `path` has an access control list, or one cannot be read. On
+/// macOS an entry, possibly inherited from a parent, can grant another
+/// user access that the mode bits do not show. On Linux a POSIX ACL's
+/// mask is the group bits, so no group or other bits means no one else
+/// has access.
+fn has_acl(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return !matches!(
+        exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL),
+        Ok(acl) if acl.is_empty()
+    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn put_u32(out: &mut Vec<u8>, value: u32) {
@@ -470,4 +569,43 @@ fn report(input: &mut Input<'_>) -> Option<Report> {
     }
     report.dangling = paths;
     Some(report)
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::{Walk, settle, walk};
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn settle_waits_for_the_clock_to_pass_every_change() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"").unwrap();
+        let walked = walk(dir.path(), false).unwrap();
+        settle(dir.path(), &walked).unwrap();
+        // Nothing is left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // A change after settling has a newer ctime than any recorded.
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        let meta = dir.path().join("file").metadata().unwrap();
+        assert!((meta.ctime(), meta.ctime_nsec()) > walked.newest);
+    }
+
+    #[test]
+    fn settle_refuses_a_clock_that_never_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut walked: Walk = walk(dir.path(), false).unwrap();
+        walked.newest = (i64::MAX, 0);
+        let start = std::time::Instant::now();
+        assert!(settle(dir.path(), &walked).is_err());
+        assert!(start.elapsed() >= super::SETTLE_LIMIT);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn settle_refuses_another_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut walked = walk(dir.path(), false).unwrap();
+        walked.dev = walked.dev.wrapping_add(1);
+        assert!(settle(dir.path(), &walked).is_err());
+    }
 }

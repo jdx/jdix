@@ -129,6 +129,25 @@ impl Existing {
     }
 }
 
+/// The checks of [Existing] that do not depend on the expected bytes, for
+/// every one of `paths` in `prefix`: each is this user's, on the prefix's
+/// mount, without file flags, unexpected extended attributes or ACLs. A
+/// host label returns `Unsupported`, as [Existing::finish] does.
+pub(crate) fn check_host(prefix: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    let labels = Labels::new();
+    let mount = checked_mount(prefix, &labels)?;
+    let uid = rustix::process::geteuid().as_raw();
+    for path in paths {
+        if path.symlink_metadata()?.uid() != uid || checked_mount(path, &labels)? != mount {
+            return Err(mismatch(path));
+        }
+    }
+    match labels.get() {
+        Some(label) => Err(unsupported(*label)),
+        None => Ok(()),
+    }
+}
+
 /// Byte-for-byte comparisons of existing files with their expected bytes,
 /// run on a bounded set of threads while the walk goes on. Comparisons are
 /// numbered in walk order, and [Checks::finish] reports the failure that
@@ -303,6 +322,24 @@ impl Checks {
         Ok(())
     }
 
+    /// Take the next number in walk order for a comparison made elsewhere,
+    /// whose failure is passed to [Self::fail].
+    // Only staged Mach-O images, on macOS, compare outside the queue.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn reserve(&mut self) -> usize {
+        self.next += 1;
+        self.next - 1
+    }
+
+    /// Record the failure of the comparison numbered `at` by [Self::reserve].
+    /// [Self::finish] reports it if nothing earlier in walk order failed.
+    // Only staged Mach-O images, on macOS, compare outside the queue.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn fail(&self, at: usize, error: io::Error) -> io::Error {
+        self.shared.fail(at, error);
+        io::Error::other("an existing file did not match")
+    }
+
     /// Wait for every queued comparison, and report the first failure in
     /// walk order.
     pub(crate) fn finish(mut self) -> io::Result<()> {
@@ -387,6 +424,54 @@ fn check_attributes(names: rustix::io::Result<&[u8]>) -> io::Result<Option<&'sta
         Ok(_) | Err(Errno::RANGE) => Err(invalid("unexpected relocated extended attributes")),
         Err(e) => Err(e.into()),
     }
+}
+
+// A comparison made outside the queue, such as a staged Mach-O image's
+// after its group is signed, is reported in its place in walk order.
+#[cfg(test)]
+#[test]
+fn reserved_comparisons_keep_their_place_in_walk_order() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let labels = Arc::new(Labels::new());
+    let existing = Existing {
+        mount: checked_mount(dir.path(), &labels).unwrap(),
+        labels,
+    };
+    let queued = dir.path().join("queued");
+    fs::write(&queued, b"on disk").unwrap();
+    fs::set_permissions(&queued, fs::Permissions::from_mode(0o444)).unwrap();
+    let reserved = || io::Error::other("reserved");
+    // Reserved first, queued second: the reserved failure is first.
+    let mut checks = Checks::new();
+    let at = checks.reserve();
+    checks
+        .file(
+            existing.clone(),
+            &queued,
+            &queued,
+            0o444,
+            b"expected".to_vec(),
+        )
+        .unwrap();
+    let _ = checks.fail(at, reserved());
+    assert_eq!(checks.finish().unwrap_err().to_string(), "reserved");
+    // Queued first, reserved second: the queued mismatch is first.
+    let mut checks = Checks::new();
+    checks
+        .file(
+            existing.clone(),
+            &queued,
+            &queued,
+            0o444,
+            b"expected".to_vec(),
+        )
+        .unwrap();
+    let at = checks.reserve();
+    let _ = checks.fail(at, reserved());
+    let error = checks.finish().unwrap_err();
+    assert_ne!(error.to_string(), "reserved");
+    assert!(error.to_string().contains("queued"), "{error}");
 }
 
 // The slowest comparison comes first, and every later one fails at once.

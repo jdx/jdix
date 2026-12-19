@@ -349,3 +349,49 @@ fn recorded_paths_stay_inside_the_prefix() {
         );
     }
 }
+
+// A label the full check refuses as Unsupported is never recorded as
+// reusable when a relocation is sealed.
+#[test]
+fn a_labeled_prefix_is_not_recorded_when_sealed() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let other = fixture.manifest.with_file_name("other");
+    crate::tree::LABELED.set(true);
+    let recorded = record_fingerprint(fixture.prefix.path(), &fixture.report, &other);
+    crate::tree::LABELED.set(false);
+    assert_eq!(
+        recorded.unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert!(!other.exists());
+    // Without the label it records, and nothing is left beside it.
+    record_fingerprint(fixture.prefix.path(), &fixture.report, &other).unwrap();
+    let names: Vec<_> = fs::read_dir(other.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+}
+
+// On macOS an ACL entry, possibly inherited, can let another user write a
+// manifest or its directory whatever the mode bits say.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_manifest_with_an_acl_is_not_trusted() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let entry = exacl::AclEntry::allow_user("nobody", exacl::Perm::WRITE, None);
+    exacl::setfacl(&[&fixture.manifest], std::slice::from_ref(&entry), None).unwrap();
+    // The full check runs and writes a manifest without the ACL.
+    fixture.full_then_fast();
+    // On the directory, nothing is trusted or written there.
+    exacl::setfacl(&[fixture.manifest.parent().unwrap()], &[entry], None).unwrap();
+    for _ in 0..2 {
+        let (reused, full) = fixture.reuse();
+        assert_eq!(reused.unwrap(), fixture.report);
+        assert!(full);
+    }
+}
