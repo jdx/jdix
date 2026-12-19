@@ -3,14 +3,18 @@
 //! `fetch` downloads and verifies every locked input into a NAR cache.
 //! `eval` reads only that cache and fails closed on a miss, unless
 //! `REAL_FLAKES_FETCH=1` lets it download the sources evaluation locks
-//! itself (`fetchTree`, `fetchTarball`) into the same cache. `realize`
+//! itself (`fetchTree`, `fetchTarball`) into the same cache. With
+//! `REAL_FLAKES_IFD=<dir>`, `eval` realizes the outputs evaluation reads
+//! (import from derivation) in private directories under `<dir>`, from
+//! the cache.nixos.org mirror at `REAL_FLAKES_MIRROR` and local builds,
+//! then replays the evaluation offline from the receipts. `realize`
 //! plans and realizes one package through `ClosurePlan` against a local
 //! binary cache mirror, and `develop` stages a dev shell from that mirror
 //! and runs one command in it. Each takes the system to evaluate for, such
 //! as `aarch64-darwin`.
 use mise_pkg_nix_build::{
-    BuildError, ClosureProfile, Installable, LocalFlake, LockedFetchPolicy, LockedFetches,
-    Request, SourceCache,
+    BuildError, ClosureProfile, Installable, LocalFlake, LockedFetchPolicy, LockedFetcher,
+    LockedFetches, Request, SourceCache,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,6 +26,8 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
 mod develop;
+#[cfg(target_os = "linux")]
+mod ifd;
 mod realize;
 
 /// Verified input NARs, keyed by the SHA-256 of the SRI string.
@@ -86,7 +92,11 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         .map_or(0, |d| d.subsec_nanos());
     for attempt in 0..64u32 {
         let tmp = path.with_extension(format!("tmp{}-{nanos}-{attempt}", std::process::id()));
-        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -282,21 +292,56 @@ fn eval(args: &[String]) -> Value {
     let eval_start = Instant::now();
     let online = std::env::var("REAL_FLAKES_FETCH").as_deref() == Ok("1");
     let transport = move |request: &Request<'_>| {
-        if online { curl(request) } else { offline(request) }
+        if online {
+            curl(request)
+        } else {
+            offline(request)
+        }
     };
     let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
-    let resolved = root.resolve_installable_with_fetches(
-        &inputs,
-        system,
-        installable(kind, name),
-        &fetches,
-    );
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut imports = Value::Null;
+    let resolved = match std::env::var_os("REAL_FLAKES_IFD") {
+        #[cfg(target_os = "linux")]
+        Some(work) => match ifd::prepare(Path::new(&work)) {
+            Ok((store, builds)) => ifd::resolve(
+                &root,
+                &inputs,
+                system,
+                installable(kind, name),
+                &fetches,
+                (&store, &builds),
+                online,
+                &mut imports,
+            ),
+            Err(err) => {
+                let mut value = error_json("setup", &err);
+                value["setup_error"] = json!(format!("preparing the IFD directories: {err}"));
+                return value;
+            }
+        },
+        // `DerivationImports` builds in Bubblewrap, on Linux only.
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => return error_json("eval", &"import from derivation needs Linux"),
+        None => root.resolve_installable_with_fetches(
+            &inputs,
+            system,
+            installable(kind, name),
+            &fetches,
+        ),
+    };
     let eval_ms = eval_start.elapsed().as_millis();
     let timing = json!({
+        "imports": imports,
         "snapshot_ms": snapshot_ms,
         "inputs_ms": inputs_ms,
         "eval_ms": eval_ms,
         "locked_fetches": fetches.fetched().count(),
+        // For `run.py --ifd`, which adds these trees to Nix's store.
+        "fetched_nar_hashes": fetches
+            .fetched()
+            .filter_map(|(request, _)| Some(fetches.fetch(request).ok()?.nar_hash.to_owned()))
+            .collect::<Vec<_>>(),
         "locked_downloads": fetches.downloads(),
     });
     match resolved {
@@ -325,6 +370,8 @@ fn eval(args: &[String]) -> Value {
     }
 }
 
+/// Resolve with import from derivation, as Nix does by default, then
+/// resolve again offline from the receipts in the same directories.
 fn fetch(args: &[String]) -> Value {
     let [cache, git @ ..] = args else {
         panic!("fetch <cache> <project> <tracked> <rev> <lastModified>")

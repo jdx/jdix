@@ -29,6 +29,15 @@ pub(crate) struct Limits {
     pub(crate) work: usize,
 }
 
+// The depth limit is what keeps a runaway recursion from overflowing the
+// worker's 64 MiB stack. Measured on x86_64 Linux, one depth unit takes at
+// most about 16 KiB of stack in a debug build and 1.3 KiB in a release
+// build, so 2,048 units leave half the stack free even in tests. nixpkgs
+// needs the depth: pub2nix builds each Flutter app's dependency list as a
+// chain of `previous ++ [ name ]` thunks, two units per package, and
+// ente-auth has 391 of them in one list.
+const NIXPKGS_DEPTH: usize = 2048;
+
 impl Limits {
     pub(crate) fn verified_closure() -> Self {
         // Ghostty's Linux devShell at 6f8ac8af needs 1,574 files, 2,164
@@ -48,6 +57,7 @@ impl Limits {
             bytes: 12 << 20,
             tokens: 1 << 20,
             json_bytes: 3 << 20,
+            depth: 512,
             ..ArchiveProfile::Nixpkgs.limits()
         }
     }
@@ -62,7 +72,7 @@ pub enum ClosureProfile {
     #[default]
     Standard,
     /// For large nixpkgs workloads, allow 4,096 files, 4,608 lookup paths,
-    /// 40 MiB of ordinary source, 3,670,016 tokens, depth 640, 3.5 MiB per
+    /// 40 MiB of ordinary source, 3,670,016 tokens, depth 2,048, 3.5 MiB per
     /// ordinary JSON document and 1,536 times the basic work budget (capped
     /// at `usize::MAX`). The scoped worker still has a 64 MiB stack. Large
     /// evaluations can use over 2 GiB of memory. Bound concurrent evaluations
@@ -82,7 +92,7 @@ impl ClosureProfile {
             // 3,948 paths, 21,698,577 source bytes, 2,114,314 tokens, depth 549 and
             // 11.48 billion work units. Wine alone needs 6.66 billion.
             Self::Nixpkgs => Limits {
-                depth: 640,
+                depth: NIXPKGS_DEPTH,
                 // MELPA recipes at the same pin use a 3,419,431-byte
                 // JSON array, outside the separate catalog table format.
                 json_bytes: 7 << 19,
@@ -105,7 +115,7 @@ impl ClosureProfile {
 impl CompatibilityTarget {
     /// Evaluate as in [Self::evaluate_archive] with an explicit resource profile.
     /// [ArchiveProfile::Nixpkgs] reserves a 64 MiB worker stack per call and
-    /// allows depth 512, 6 MiB of aggregate input, 589,824 tokens and 144 times
+    /// allows depth 2,048, 6 MiB of aggregate input, 589,824 tokens and 144 times
     /// the usual work budget. The expression is limited to 1 MiB and each
     /// imported module to 2 MiB. Up to 512 files (including the expression) and
     /// 1,024 lookup paths can be cached. Bound concurrent
@@ -148,7 +158,7 @@ impl ArchiveProfile {
                 toml_bytes: 512 * 1024,
                 json_bytes: parse::MAX_SOURCE,
                 stack_bytes: 64 << 20,
-                depth: 512,
+                depth: NIXPKGS_DEPTH,
                 files: 4 * bundle::MAX_FILES,
                 paths: 8 * bundle::MAX_FILES,
                 bytes: 6 * parse::MAX_SOURCE,

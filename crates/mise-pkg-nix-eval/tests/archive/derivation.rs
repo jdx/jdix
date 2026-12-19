@@ -530,3 +530,43 @@ fn hash_string_drops_input_context_and_rejects_context_on_the_algorithm() {
         Err(Error::Type(_))
     ));
 }
+
+#[test]
+fn disabled_no_chroot_is_ordinary_data_as_in_nix_2_36() {
+    // nixpkgs github-runner sets __noChroot = stdenv.hostPlatform.isDarwin.
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let expr = r#"
+        let mk = attrs: derivation ({name="x"; system="x86_64-linux"; builder="/b"; __noChroot=false;} // attrs);
+            plain = mk {};
+            structured = mk {__structuredAttrs=true;};
+        in [plain.drvPath plain.outPath structured.drvPath structured.outPath]
+    "#;
+    // Nix 2.36.0 stores ("__noChroot","") in the environment and false in
+    // the structured JSON.
+    let expected = [
+        "8cb7xjpdj086qajqas4iqiiky08kwq8y-x.drv",
+        "91y36aj8snxg1c20432b1ic9kmvl4fhj-x",
+        "4jq3r052daqawpw4vbr0rhm3c3d40rzs-x.drv",
+        "gbyzx59p55jk69dzl94cr1spgir201ny-x",
+    ];
+    assert_eq!(
+        Nix2_36.evaluate_archive(expr, &source),
+        Ok(Value::List(
+            expected
+                .into_iter()
+                .map(|s| Value::String(format!("/nix/store/{s}")))
+                .collect()
+        ))
+    );
+    for value in ["true", "null", "\"\"", "0"] {
+        let enabled = format!(
+            r#"(derivation {{name="x"; system="x86_64-linux"; builder="/b"; __noChroot={value};}}).drvPath"#
+        );
+        assert_eq!(
+            Nix2_36.evaluate_archive(&enabled, &source),
+            Err(Error::Unsupported("special derivation attributes")),
+            "{value}"
+        );
+    }
+}

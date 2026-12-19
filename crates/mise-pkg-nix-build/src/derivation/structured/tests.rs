@@ -127,6 +127,7 @@ fn validation_rejects_attributes_with_unsupported_effects() {
     let check = |attrs: Value| validate(&map(attrs), &env(), FIELDS, &outs());
     for falsy in [
         json!({"requiredSystemFeatures": [], "passAsFile": null, "__darwinAllowLocalNetworking": false}),
+        json!({"__noChroot": false}),
         json!({"exportReferencesGraph": {}, "unsafeDiscardReferences": {}, "impureEnvVars": []}),
         json!({"name": "out", "system": "x86_64-linux", "outputs": ["out"]}),
         // Without effect under structured attributes, as in Nix.
