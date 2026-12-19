@@ -271,6 +271,8 @@ already in `nars/`. Everything after it is offline. Rows are appended to
 resumes. A results directory belongs to the binary and sample that started
 it and to one run at a time: `run` refuses another binary or sample, so
 after a rebuild pass a new `--results` name and compare with `--baseline`.
+It evaluates a copy of the binary staged in the results directory, so a
+rebuild during a run does not mix binaries.
 On resume, rows from an older verdict rule and mismatches without a
 closure diff are evaluated again. Only failures keep their logs, under
 `nixpkgs/<results>/<system>/<attr>/`. With 32 jobs on a 32-core machine the

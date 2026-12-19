@@ -123,8 +123,11 @@ def prepare(data, binary):
 def nix_setup(data, system):
     nix = run.Nix(data, system)
     dirs = run.Dirs(data, PID, nix.ifd)
-    dirs.make()
-    error = run.seed(nix, data, PID, dirs)
+    # Sweeps with different results names share this store. Seed one at a time.
+    with open(data / "work" / f"{PID}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        dirs.make()
+        error = run.seed(nix, data, PID, dirs)
     if error:
         sys.exit(error)
     return nix, dirs
@@ -310,24 +313,38 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def publish(path, data):
+    """Write `path` whole or not at all."""
+    staged = path.with_name(f".{path.name}.{os.getpid()}")
+    staged.write_bytes(data)
+    os.replace(staged, path)
+
+
 def claim(results, binary, sample):
     """Take the results directory for this run. Fails if another run holds
     it, or if its rows came from a different binary or sample: resuming
-    would then keep verdicts this binary never produced. The returned lock
-    lasts as long as the file stays open."""
+    would then keep verdicts this binary never produced. Returns the lock,
+    held while the file stays open, the binary staged in the directory and
+    the sample's text: the run evaluates exactly what it hashed, even if
+    either is rebuilt meanwhile."""
     lock = open(results / "lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(f"{results} is in use by another run")
-    inputs = {"binary": sha256_file(binary), "sample": sample.name, "sample_sha256": sha256_file(sample)}
+    staged = results / "real-flakes"
+    publish(staged, binary.read_bytes())
+    staged.chmod(0o555)
+    text = sample.read_bytes()
+    inputs = {"binary": sha256_file(staged), "sample": sample.name,
+              "sample_sha256": hashlib.sha256(text).hexdigest()}
     meta = results / "inputs.json"
     if meta.exists():
         if json.loads(meta.read_text()) != inputs:
             sys.exit(f"{results} holds rows from another binary or sample; pass a new --results name")
     else:
-        meta.write_text(json.dumps(inputs, indent=2) + "\n")
-    return lock
+        publish(meta, (json.dumps(inputs, indent=2) + "\n").encode())
+    return lock, staged, text.decode()
 
 
 def settled(row):
@@ -338,15 +355,13 @@ def settled(row):
 def run_sweep(data, binary, args):
     results = data / PID / args.results
     results.mkdir(parents=True, exist_ok=True)
-    sample = data / PID / args.sample
-    lock = claim(results, binary, sample)  # noqa: F841 (held until return)
+    lock, binary, sample = claim(results, binary, data / PID / args.sample)  # noqa: F841 (lock held until return)
     rows_file = results / "rows.jsonl"
-    done = set()
-    for row in read_rows(rows_file, repair=True):
-        if settled(row):
-            done.add((row["system"], row["attr"]))
+    # As in load_rows, the last row for a key is the one that counts.
+    latest = {(row["system"], row["attr"]): row for row in read_rows(rows_file, repair=True)}
+    done = {key for key, row in latest.items() if settled(row)}
     todo = []
-    for line in sample.read_text().splitlines():
+    for line in sample.splitlines():
         system, kind, attr = line.split("\t")
         if (system, attr) in done or (args.only_set and kind not in args.only_set):
             continue
@@ -359,9 +374,14 @@ def run_sweep(data, binary, args):
         futures = [pool.submit(evaluate, data, binary, nixes, results, *t) for t in todo]
         for i, future in enumerate(concurrent.futures.as_completed(futures), 1):
             row = future.result()
-            sink.write(json.dumps(row) + "\n")
-            sink.flush()
             counts[row["verdict"]] += 1
+            prior = latest.get((row["system"], row["attr"]), {})
+            # A retried mismatch whose diff failed keeps its row if Nix now
+            # fails: the binary is the same, so that error is transient.
+            if not (prior.get("rule") == RULE and prior.get("verdict") == "mismatch"
+                    and row["verdict"] in ("nix-error", "both-error")):
+                sink.write(json.dumps(row) + "\n")
+                sink.flush()
             n, x = row["native"], row["nix"]
             print(f"[{i}/{len(todo)}] {row['system']} {row['attr']:40} {row['verdict']:12}"
                   f" native={n.get('seconds')}s/{n.get('rss_mib')}MiB nix={x.get('seconds')}s/{x.get('rss_mib')}MiB",
