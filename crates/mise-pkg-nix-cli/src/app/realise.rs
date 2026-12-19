@@ -114,6 +114,20 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Say a missing attribute as upstream does, naming the flake.
+    pub fn flake_error(&self, flake: &Flake, err: mise_pkg_nix_build::BuildError) -> Error {
+        match err {
+            mise_pkg_nix_build::BuildError::Eval(err) => {
+                if matches!(err, mise_pkg_nix_eval::Error::MissingAttribute(_)) {
+                    Error::msg(format!("flake '{}' {err}", flake.url()))
+                } else {
+                    Error::msg(err.to_string())
+                }
+            }
+            other => other.into(),
+        }
+    }
+
     pub fn resolve(
         &self,
         flake: &Flake,
@@ -121,12 +135,10 @@ impl<'a> Session<'a> {
         installable: Installable<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<ResolvedInstallable> {
-        let resolved = flake.snapshot.resolve_installable_with_fetches(
-            inputs,
-            &self.system(),
-            installable,
-            fetches,
-        )?;
+        let resolved = flake
+            .snapshot
+            .resolve_installable_with_fetches(inputs, &self.system(), installable, fetches)
+            .map_err(|err| self.flake_error(flake, err))?;
         if !resolved.ignored_nix_config.is_empty() {
             super::flake::warn_nix_config(self.ctx, &resolved.ignored_nix_config)?;
         }

@@ -337,6 +337,29 @@ impl LocalFlake {
         )
     }
 
+    /// Evaluate and print an attribute of this snapshot, as `nix eval`
+    /// does, fetching sources the evaluated code locks itself through
+    /// `fetcher`. Nothing is built or run.
+    pub fn evaluate_attribute(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        request: mise_pkg_nix_eval::verified::AttributeRequest<'_>,
+        fetcher: Option<&dyn crate::LockedFetcher>,
+    ) -> Result<mise_pkg_nix_eval::verified::EvaluatedAttribute, BuildError> {
+        let root = self.bound_source(inputs)?;
+        inputs.evaluate_attribute_at(
+            &root,
+            &self.flake_dir,
+            system,
+            request,
+            SourceOptions {
+                fetcher,
+                ..self.source_options()
+            },
+        )
+    }
+
     fn bound_source(&self, inputs: &FetchedSources) -> Result<LargeSource<'_>, BuildError> {
         if self.lock != inputs.lock() {
             return Err(BuildError::Invalid(

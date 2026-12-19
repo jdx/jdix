@@ -194,6 +194,10 @@ pub enum BuildError {
     },
     #[error("unsupported derivation: {0}")]
     Unsupported(String),
+    /// Evaluation failed. The evaluator's error is kept as it is, so a
+    /// caller can match [mise_pkg_nix_eval::Error::MissingAttribute].
+    #[error(transparent)]
+    Eval(mise_pkg_nix_eval::Error),
     #[error("invalid build input: {0}")]
     Invalid(String),
     #[error("private build directory already exists: {0}")]

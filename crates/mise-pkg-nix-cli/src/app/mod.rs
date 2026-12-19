@@ -164,7 +164,26 @@ pub fn main() -> ExitCode {
 
 /// Print `error: ...`, with continuation lines under the message as upstream does.
 pub fn print_error(err: &Error) {
-    eprintln!("{}", format!("error: {err}").replace('\n', "\n       "));
+    eprintln!("{}", error_text(&err.to_string()));
+}
+
+/// `error: <message>`, continuation lines indented under the message and
+/// blank lines left empty. A message that starts with a newline leaves
+/// `error:` alone on its line.
+fn error_text(message: &str) -> String {
+    let mut out = String::from("error:");
+    for (i, line) in message.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+            if !line.is_empty() {
+                out.push_str("       ");
+            }
+        } else if !line.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 fn run(program: Program, argv: &[OsString]) -> Result<()> {
@@ -265,5 +284,18 @@ fn usage_error(err: &usage_rs::Error<'_, '_>, words: &[&std::ffi::OsStr]) -> Err
             let first = rendered.lines().next().unwrap_or_default();
             Error::Usage(first.trim_start_matches("error: ").to_owned())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn error_layout() {
+        assert_eq!(super::error_text("boom"), "error: boom");
+        assert_eq!(super::error_text("a\nb"), "error: a\n       b");
+        assert_eq!(
+            super::error_text("\n… while x\n\nerror: y"),
+            "error:\n       … while x\n\n       error: y"
+        );
     }
 }
