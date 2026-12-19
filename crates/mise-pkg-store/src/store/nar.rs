@@ -215,7 +215,7 @@ impl<R: Read> Sink<R> for Extraction<'_> {
         let mode = if executable { 0o555 } else { 0o444 };
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         normalize_mtime(&path)?;
-        file.sync_all()
+        sync_file(&file)
     }
 
     fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize, _: &R) -> io::Result<()> {
@@ -246,6 +246,19 @@ pub(super) fn foreign(path: &Path) -> io::Error {
             path.display()
         ),
     )
+}
+
+// On macOS sync_all requests F_FULLFSYNC, a flush of the whole device
+// cache for every file. Hand the file to the device and let the publisher
+// flush the cache once for the object.
+#[cfg(target_os = "macos")]
+fn sync_file(file: &File) -> io::Result<()> {
+    Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
 }
 
 // Check only the root node as [encode] would: owner, sealed mode, store
