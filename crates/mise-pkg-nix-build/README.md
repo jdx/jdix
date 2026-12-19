@@ -267,7 +267,7 @@ Claims only protect a path from writers that check them. Before building without
 
 After the builder succeeds, each output moves to the private build directory (copied if that is on another file system), and its claim is released at once. The audit then runs as for a sandboxed build, and realization imports the output into the store by its NAR hash. So the store path never holds an output that was not audited and imported. A failed build removes what it wrote to the store.
 
-Inputs that are local outputs not yet in the store are imported first, by their NAR hashes. A derivation with an output that is already valid is unsupported, as the builder would overwrite it. An unsandboxed build has its own recipe ID and build directory, so neither a `BuildCache` entry nor a receipt from one is reused by a sandboxed plan. Development shells, sandboxed apps and Go vendoring still need the sandbox.
+An input already in the store is checked by its NAR hash and used in place. Any other, such as a local output, is copied to its store path under a claim for that build alone, checked by its NAR hash, and removed when the build ends, or by the next claim if this process is killed, so a build leaves no input in the store that reclaim cannot account for. An input another build holds fails the build; retry once that build finishes. A derivation with an output that is already valid is unsupported, as the builder would overwrite it. An unsandboxed build has its own recipe ID and build directory, so neither a `BuildCache` entry nor a receipt from one is reused by a sandboxed plan. Development shells, sandboxed apps and Go vendoring still need the sandbox.
 
 ## Check the sandbox
 

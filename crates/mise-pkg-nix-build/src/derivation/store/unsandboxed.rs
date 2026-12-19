@@ -28,10 +28,12 @@ impl StorePlan {
     /// environment is the derivation's alone, with `/build` replaced by a
     /// fresh private build directory, as Nix does with `sandbox = false`.
     ///
-    /// Every input is published in the system store first. Each output is
-    /// then claimed through [SystemStore::claim]: its store path must be
-    /// empty, and until the claim is released, every installation and import
-    /// refuses that path. The builder holds duplicates of the claims' locks
+    /// Each input the store lacks is claimed through [SystemStore::claim] and
+    /// copied from its private path for the build alone, so the build leaves
+    /// no input behind in the store; see [claim_inputs]. Each output is
+    /// then claimed: its store path must be empty, and until the claim is
+    /// released, every installation and import refuses that path. The
+    /// builder holds duplicates of the claims' locks
     /// from descriptor 3 on, so if this process dies, the claims stay live
     /// while any process that kept that descriptor runs, and only then does
     /// the next claim's sweep remove what it wrote. When the builder exits,
@@ -60,9 +62,6 @@ impl StorePlan {
             ));
         }
         warn(&self);
-        let closure: Vec<LocalObject> = self.closure.values().cloned().collect();
-        // Publishing waits on the store lock, so it finishes before any claim.
-        crate::closure::publish_in_system_store(closure, &system)?;
         // The build directory comes first: another build of this plan in the
         // same builds directory stops here, before it can claim anything.
         match fs::create_dir(&self.directory) {
@@ -71,12 +70,20 @@ impl StorePlan {
             }
             result => result?,
         }
-        let result = self
-            .outputs
-            .values()
-            .map(|name| Ok((name.clone(), system.claim(&format!("{STORE}{name}"))?)))
-            .collect::<Result<Vec<_>, BuildError>>()
-            .and_then(|claims| self.run_unsandboxed(claims, open));
+        let result = claim_inputs(&system, self.closure.values()).and_then(|inputs| {
+            let outputs = self
+                .outputs
+                .values()
+                .map(|name| Ok((name.clone(), system.claim(&format!("{STORE}{name}"))?)))
+                .collect::<Result<Vec<_>, BuildError>>();
+            match outputs {
+                Ok(outputs) => self.run_unsandboxed(outputs, inputs, open),
+                Err(error) => {
+                    release_inputs(inputs)?;
+                    Err(error)
+                }
+            }
+        });
         if result.is_err() {
             let _ = remove_tree(&self.directory);
         }
@@ -86,6 +93,7 @@ impl StorePlan {
     fn run_unsandboxed(
         &self,
         claims: Vec<(String, Claim)>,
+        inputs: Vec<Claim>,
         open: &dyn Fn() -> io::Result<SystemStore>,
     ) -> Result<Built, BuildError> {
         let build = self.directory.join("build");
@@ -95,14 +103,19 @@ impl StorePlan {
             fs::write(&path, text)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         }
-        let markers = claims
+        let locks: Vec<&Claim> = claims
             .iter()
-            .map(|(_, claim)| {
+            .map(|(_, claim)| claim)
+            .chain(&inputs)
+            .collect();
+        let markers = locks
+            .iter()
+            .map(|claim| {
                 let stat = rustix::fs::fstat(claim)?;
                 Ok((stat.st_dev as u64, stat.st_ino as u64))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let mut command = self.host_command(&build, &claims)?;
+        let mut command = self.host_command(&build, &locks)?;
         let spawned = command.spawn().map_err(SandboxError::Launch)?;
         let mut child = Reap {
             group: Pid::from_child(&spawned),
@@ -117,12 +130,20 @@ impl StorePlan {
         // process exits; the sweep after that one exits removes the output.
         if let Err(error) = child.settle() {
             std::mem::forget(claims);
+            std::mem::forget(inputs);
             return Err(error.into());
         }
+        // Nothing reads the inputs any more: they leave the store.
+        let inputs = release_inputs(inputs);
         let status = status?;
         if !status.success() {
             release(claims)?;
+            inputs?;
             return Err(BuildError::Failed(status));
+        }
+        if let Err(error) = inputs {
+            release(claims)?;
+            return Err(error);
         }
         // The store must still be this user's system store before its
         // contents are trusted as this build's outputs.
@@ -155,12 +176,9 @@ impl StorePlan {
 
     /// The builder with the derivation's environment only, in its own
     /// process group, reading nothing and writing to the caller's stderr.
-    /// It receives the claims' locks from [CLAIM_FDS] on and nothing else.
-    fn host_command(
-        &self,
-        build: &Path,
-        claims: &[(String, Claim)],
-    ) -> Result<Command, BuildError> {
+    /// It receives the claims' locks, outputs' then inputs', from
+    /// [CLAIM_FDS] on and nothing else.
+    fn host_command(&self, build: &Path, claims: &[&Claim]) -> Result<Command, BuildError> {
         let top = build
             .to_str()
             .ok_or_else(|| Invalid("non-UTF-8 build directory".into()))?;
@@ -183,7 +201,7 @@ impl StorePlan {
         let mappings = claims
             .iter()
             .zip(CLAIM_FDS..)
-            .map(|((_, claim), child_fd)| {
+            .map(|(claim, child_fd)| {
                 Ok(FdMapping {
                     parent_fd: claim.as_fd().try_clone_to_owned()?,
                     child_fd,
@@ -200,6 +218,113 @@ fn release(claims: Vec<(String, Claim)>) -> io::Result<()> {
     claims
         .into_iter()
         .try_for_each(|(_, claim)| claim.release())
+}
+
+/// Put each input the builder reads at its store path. One already in the
+/// store, such as a cached output, is used in place after its NAR hash is
+/// checked. Any other, such as a local output in a private build store, is
+/// copied there under a [Claim] and checked. The claim keeps the copy
+/// unregistered: until it is released, nothing installs, imports or
+/// collects that path, and GC refuses to plan. Releasing it, or the sweep
+/// after this process dies, removes the copy, so an unsandboxed build adds
+/// no object to the store that reclaim can't account for. An input another
+/// build has claimed fails this one.
+fn claim_inputs<'a>(
+    system: &SystemStore,
+    closure: impl IntoIterator<Item = &'a LocalObject>,
+) -> Result<Vec<Claim>, BuildError> {
+    let mut claims = Vec::new();
+    for object in closure {
+        if object.path.as_os_str() == object.store_path.as_str() {
+            continue;
+        }
+        match claim_input(system, object) {
+            Ok(Some(claim)) => claims.push(claim),
+            Ok(None) => {}
+            Err(error) => {
+                release_inputs(claims)?;
+                return Err(error);
+            }
+        }
+    }
+    Ok(claims)
+}
+
+fn claim_input(system: &SystemStore, object: &LocalObject) -> Result<Option<Claim>, BuildError> {
+    let claim = match system.claim(&object.store_path) {
+        Ok(claim) => claim,
+        // In the store already: the import checks it has this NAR hash and
+        // leaves it in place.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            crate::closure::publish_in_system_store(vec![object.clone()], system)?;
+            return Ok(None);
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "input {} is claimed by another build; retry once it finishes",
+                    object.store_path
+                ),
+            )
+            .into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let path = claim.path();
+    let copied = copy_input(&object.path, &path, 0)
+        .map_err(BuildError::from)
+        .and_then(|()| {
+            let digest = crate::output::nar_digest::<sha2::Sha256>(&path)?;
+            match super::nix32(&digest.into()) == object.nar_hash {
+                true => Ok(()),
+                false => Err(BuildError::Output(object.path.clone())),
+            }
+        });
+    match copied {
+        Ok(()) => Ok(Some(claim)),
+        Err(error) => {
+            claim.release()?;
+            Err(error)
+        }
+    }
+}
+
+/// Release the inputs' claims, removing their copies, and try every one.
+fn release_inputs(claims: Vec<Claim>) -> Result<(), BuildError> {
+    let mut result = Ok(());
+    for claim in claims {
+        if let Err(error) = claim.release() {
+            result = result.and(Err(error.into()));
+        }
+    }
+    result
+}
+
+/// Copy a private store object, keeping each entry's mode. Unlike
+/// [copy_tree], it never changes the source: an entry it can't read fails.
+fn copy_input(source: &Path, target: &Path, depth: usize) -> io::Result<()> {
+    if depth > 256 {
+        return Err(io::Error::other("input nested too deeply to copy"));
+    }
+    let meta = source.symlink_metadata()?;
+    if meta.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(source)?, target)
+    } else if meta.is_dir() {
+        fs::DirBuilder::new().mode(0o700).create(target)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_input(&entry.path(), &target.join(entry.file_name()), depth + 1)?;
+        }
+        fs::set_permissions(target, meta.permissions())
+    } else if meta.is_file() {
+        fs::copy(source, target).map(drop)
+    } else {
+        Err(io::Error::other(format!(
+            "unsupported file type in input: {}",
+            source.display()
+        )))
+    }
 }
 
 /// Say on every unsandboxed build what it gives up. A caller asked for it

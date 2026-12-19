@@ -859,6 +859,9 @@ impl ClosurePlan {
     /// and realization imports it by its NAR hash, the output is held in the
     /// build directory, never at its store path. A failed build removes what
     /// it wrote there, and the next claim removes what a killed one left.
+    /// An input the store lacks, such as a local output, is likewise copied
+    /// to its store path under a claim for that build alone and removed
+    /// when it ends, so no input stays in the store.
     /// Unsandboxed builds have their own recipe IDs, so a sandboxed plan
     /// never reuses their outputs.
     /// Development shells, sandboxed apps and Go vendoring still need the

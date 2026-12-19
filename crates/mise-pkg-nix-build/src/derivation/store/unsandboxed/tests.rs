@@ -407,3 +407,105 @@ mkdir -p "$out" && echo done > "$out/x""#;
     }
     assert_eq!(fixture.claims(), 0);
 }
+
+const INPUT: &str = "ffffffffffffffffffffffffffffffff-input";
+
+/// A local input in a private store beside the fixture's system store.
+fn private_input(fixture: &Fixture) -> LocalObject {
+    let path = fixture.root.join("private").join(INPUT);
+    fs::create_dir_all(path.join("bin")).unwrap();
+    fs::write(path.join("bin/tool"), "#!/bin/sh\necho from-input\n").unwrap();
+    fs::set_permissions(path.join("bin/tool"), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::write(path.join("data"), "data").unwrap();
+    fs::set_permissions(path.join("data"), fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink("data", path.join("link")).unwrap();
+    let digest = crate::output::nar_digest::<sha2::Sha256>(&path).unwrap();
+    LocalObject {
+        store_path: format!("{STORE}{INPUT}"),
+        nar_hash: crate::derivation::store::nix32(&digest.into()),
+        path,
+        references: BTreeSet::new(),
+    }
+}
+
+impl Fixture {
+    fn build_with(&self, script: &str, input: &LocalObject) -> Result<Built, BuildError> {
+        let mut plan = self.plan(script);
+        plan.env
+            .insert("input".into(), self.store.join(INPUT).display().to_string());
+        plan.closure.insert(input.store_path.clone(), input.clone());
+        plan.execute_unsandboxed_in(&|| self.open())
+    }
+}
+
+#[test]
+fn inputs_are_in_the_store_only_while_the_build_runs() {
+    let fixture = Fixture::new();
+    let input = private_input(&fixture);
+    let built = fixture
+        .build_with(
+            r#"mkdir -p "$out" && "$input/bin/tool" > "$out/ran" && cat "$input/link" > "$out/data""#,
+            &input,
+        )
+        .unwrap();
+    let path = &built.outputs["out"].object.path;
+    assert_eq!(
+        fs::read_to_string(path.join("ran")).unwrap(),
+        "from-input\n"
+    );
+    assert_eq!(fs::read_to_string(path.join("data")).unwrap(), "data");
+    // The copy and its claim are gone; the private object is untouched.
+    assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+    assert_eq!(fixture.claims(), 0);
+    let digest = crate::output::nar_digest::<sha2::Sha256>(&input.path).unwrap();
+    assert_eq!(
+        crate::derivation::store::nix32(&digest.into()),
+        input.nar_hash
+    );
+
+    // A failed build removes it as well.
+    remove_tree(&fixture.builds.join("fixture")).unwrap();
+    let error = fixture
+        .build_with(r#"test -x "$input/bin/tool" && exit 3"#, &input)
+        .unwrap_err();
+    assert!(matches!(error, BuildError::Failed(_)), "{error}");
+    assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+    assert_eq!(fixture.claims(), 0);
+}
+
+#[test]
+fn inputs_that_differ_or_are_claimed_fail_the_build() {
+    let fixture = Fixture::new();
+    let mut input = private_input(&fixture);
+    // Another build holds the input's path.
+    let held = fixture.claim(INPUT).unwrap();
+    let error = fixture.build_with(r#"mkdir "$out""#, &input).unwrap_err();
+    assert!(
+        error.to_string().contains("claimed by another build"),
+        "{error}"
+    );
+    assert!(!fixture.builds.join("fixture").exists());
+    held.release().unwrap();
+    // A private object that no longer matches its hash isn't used.
+    input.nar_hash = crate::derivation::store::nix32(&[0; 32]);
+    let error = fixture.build_with(r#"mkdir "$out""#, &input).unwrap_err();
+    assert!(matches!(error, BuildError::Output(_)), "{error}");
+    assert!(fixture.store.join(INPUT).symlink_metadata().is_err());
+    assert!(fixture.store.join(OUT).symlink_metadata().is_err());
+    assert_eq!(fixture.claims(), 0);
+}
+
+#[test]
+fn an_input_already_in_the_store_stays() {
+    let fixture = Fixture::new();
+    let input = private_input(&fixture);
+    crate::closure::publish_in_system_store(vec![input.clone()], &fixture.open().unwrap()).unwrap();
+    fixture
+        .build_with(
+            r#"mkdir -p "$out" && "$input/bin/tool" > "$out/ran""#,
+            &input,
+        )
+        .unwrap();
+    assert!(fixture.store.join(INPUT).join("bin/tool").exists());
+    assert_eq!(fixture.claims(), 0);
+}
