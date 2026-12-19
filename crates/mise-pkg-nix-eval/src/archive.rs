@@ -71,7 +71,7 @@ pub enum ClosureProfile {
     /// The default limits documented on [crate::verified::flake_closure].
     #[default]
     Standard,
-    /// For large nixpkgs workloads, allow 4,096 files, 6,144 lookup paths,
+    /// For large nixpkgs workloads, allow 6,144 files, 7,168 lookup paths,
     /// 40 MiB of ordinary source, 3,670,016 tokens, depth 2,048, 3.5 MiB per
     /// ordinary JSON document and 3,072 times the basic work budget (capped
     /// at `usize::MAX`). The scoped worker still has a 64 MiB stack. Large
@@ -96,12 +96,12 @@ impl ClosureProfile {
                 // MELPA recipes at the same pin use a 3,419,431-byte
                 // JSON array, outside the separate catalog table format.
                 json_bytes: 7 << 19,
-                files: 4096,
                 // Proxmox opens 3,835 distinct files and 463 directories.
-                // Keep both probes bounded without increasing file capacity.
-                // Ghostty's wayland-cinnamon app at 6f8ac8af looks up 5,437
-                // paths.
-                paths: 6144,
+                // Ghostty's wayland-cinnamon app at 6f8ac8af opens over
+                // 4,096 files and looks up 5,437 paths. The byte limit below
+                // still bounds what the files hold.
+                files: 6144,
+                paths: 7168,
                 // rust-overlay at d7247da5 forces all 960 release manifests
                 // (26.6 MB) for its package set: 32,621,991 source bytes and
                 // 2,942,802 tokens with nixpkgs. Official Nix reads them too.
