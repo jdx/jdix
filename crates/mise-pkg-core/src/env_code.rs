@@ -170,7 +170,8 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
     "BASH_FUNC_",
     // `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`,
     // `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set any Git config,
-    // including commands Git runs. See [DATA_EXCEPTIONS].
+    // including commands Git runs. `GIT_CONFIG_NOSYSTEM` drops the system
+    // config with its administrator's controls.
     "GIT_CONFIG_",
     // .NET profilers loaded into every runtime.
     "CORECLR_",
@@ -189,10 +190,11 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
 ];
 
 /// Names a prefix in [CODE_BEARING_PREFIXES] matches that are data:
-/// `GIT_CONFIG_NOSYSTEM` only tells Git to skip the system config, and
 /// `LD_DYLD_PATH` is a setting of Nix's macOS linker wrapper, read only by
 /// the linker, like `NIX_LDFLAGS`. Neither dynamic loader reads it.
-pub const DATA_EXCEPTIONS: &[&str] = &["GIT_CONFIG_NOSYSTEM", "LD_DYLD_PATH"];
+/// `GIT_CONFIG_NOSYSTEM` is not one: it turns off the system Git config and
+/// the controls an administrator keeps there.
+pub const DATA_EXCEPTIONS: &[&str] = &["LD_DYLD_PATH"];
 
 /// Whether setting `name` makes a shell or an unrelated program run code
 /// the value chooses. See the module documentation.
@@ -305,6 +307,7 @@ mod tests {
             "GIT_CONFIG_COUNT",
             "GIT_CONFIG_KEY_0",
             "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_NOSYSTEM",
             "PYTHONPATH",
             "PYTHONSTARTUP",
             "PERL5OPT",
@@ -358,7 +361,6 @@ mod tests {
             "SOURCE_DATE_EPOCH",
             "LDFLAGS",
             "GIT_AUTHOR_NAME",
-            "GIT_CONFIG_NOSYSTEM",
             "LD_DYLD_PATH",
         ] {
             assert!(!is_code_bearing(name), "{name}");
@@ -371,7 +373,7 @@ mod tests {
         for name in ["bash_env", "Ld_Preload", "dyld_insert_libraries", "home"] {
             assert!(is_code_bearing(name), "{name}");
         }
-        assert!(!is_code_bearing("git_config_nosystem"));
+        assert!(!is_code_bearing("ld_dyld_path"));
         assert!(EnvPolicy::Allowlist(&["GOROOT"]).allows("goroot"));
     }
 
