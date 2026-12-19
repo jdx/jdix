@@ -12,7 +12,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # The system's roots. webpki-roots carries CDLA-licensed data.
 rustls-native-certs = "0.8"
 # No default features: no gzip, no aws-lc-rs, no bundled webpki roots.
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "socks-proxy"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

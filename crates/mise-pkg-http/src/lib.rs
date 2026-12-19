@@ -9,14 +9,13 @@
 //! [MAX_REDIRECTS] redirects are followed. Nothing is read from the user's
 //! environment beyond those root certificates: no credentials, no netrc, no
 //! cookies and no proxy variables. A caller that honors a proxy passes it as
-//! [Proxy]. Bodies are returned as sent, without content decoding. Callers
+//! [Proxy], whose credentials go only to the proxy. Bodies are returned as sent, without content decoding. Callers
 //! verify what they download against a signature or a pinned hash.
 use std::fmt;
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use ureq::ProxyProtocol;
 use ureq::config::{AutoHeaderValue, RedirectAuthHeaders};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, BodyReader};
@@ -45,9 +44,10 @@ pub struct Http {
     pub proxy: Option<Proxy>,
 }
 
-/// An `http://host:port` proxy that HTTPS requests tunnel through with
-/// `CONNECT`. The proxy resolves the target's name. A URL with credentials
-/// is refused.
+/// A proxy that requests go through, as upstream's downloads accept it:
+/// `http://` and `https://` proxies tunnel with `CONNECT`, and `socks4://`,
+/// `socks4a://`, `socks5://` and `socks5h://` are SOCKS proxies. Credentials
+/// in the URL go only to the proxy and never appear in an error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proxy {
     pub url: String,
@@ -56,26 +56,50 @@ pub struct Proxy {
     pub no_proxy: Vec<String>,
 }
 
+const PROXY_SCHEMES: [&str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
 impl Proxy {
-    fn agent_proxy(&self) -> io::Result<ureq::Proxy> {
-        let invalid = |why: &str| io::Error::other(format!("proxy '{}': {why}", self.url));
-        let rest = self
-            .url
-            .strip_prefix("http://")
-            .ok_or_else(|| invalid("only http:// proxies are supported"))?;
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if authority.contains('@') {
-            return Err(invalid("proxy credentials are not supported"));
+    /// The URL with any credentials replaced, for messages.
+    pub fn redacted(&self) -> String {
+        match self.url.split_once("://") {
+            Some((scheme, rest)) => {
+                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                match rest[..end].rfind('@') {
+                    Some(at) => format!("{scheme}://***@{}", &rest[at + 1..]),
+                    None => self.url.clone(),
+                }
+            }
+            None => self.url.clone(),
         }
-        let parsed = ureq::Proxy::new(&self.url).map_err(|err| invalid(&err.to_string()))?;
-        let mut builder = ureq::Proxy::builder(ProxyProtocol::Http)
+    }
+
+    fn agent_proxy(&self) -> io::Result<ureq::Proxy> {
+        let url = self.redacted();
+        let invalid = |why: &str| io::Error::other(format!("proxy '{url}': {why}"));
+        let scheme = self.url.split_once("://").map(|(scheme, _)| scheme);
+        if !scheme.is_some_and(|scheme| PROXY_SCHEMES.contains(&scheme)) {
+            return Err(invalid(
+                "unsupported scheme; use http, https, socks4, socks4a, socks5 or socks5h",
+            ));
+        }
+        // ureq's own errors can quote the URL, credentials included.
+        let parsed = ureq::Proxy::new(&self.url).map_err(|_| invalid("not a valid proxy URL"))?;
+        let mut builder = ureq::Proxy::builder(parsed.protocol())
             .host(parsed.host())
             .port(parsed.port())
-            .resolve_target(false);
+            .resolve_target(parsed.resolve_target());
+        if let Some(user) = parsed.username() {
+            builder = builder.username(user);
+        }
+        if let Some(password) = parsed.password() {
+            builder = builder.password(password);
+        }
         for host in &self.no_proxy {
             builder = builder.no_proxy(host);
         }
-        builder.build().map_err(|err| invalid(&err.to_string()))
+        builder
+            .build()
+            .map_err(|_| invalid("not a valid proxy URL"))
     }
 }
 
@@ -591,6 +615,12 @@ mod tests {
                         if header == "\r\n" || header.is_empty() {
                             break;
                         }
+                        if header
+                            .to_ascii_lowercase()
+                            .starts_with("proxy-authorization:")
+                        {
+                            log.lock().unwrap().push(header.trim_end().to_owned());
+                        }
                     }
                     log.lock().unwrap().push(line.trim_end().to_owned());
                     let target = line.split(' ').nth(1).unwrap().to_owned();
@@ -627,6 +657,23 @@ mod tests {
             [format!("CONNECT 127.0.0.1:{} HTTP/1.1", server.port)]
         );
 
+        // Credentials go to the proxy as Basic authentication.
+        let authenticated = Proxy {
+            url: format!("http://user:secret@127.0.0.1:{port}"),
+            no_proxy: Vec::new(),
+        };
+        let agent = new_agent(5, server.roots(), Some(&authenticated)).unwrap();
+        let body = request(&agent, &server.url("/"), &[], None).unwrap();
+        assert_eq!(read_limited(body, 100).unwrap(), b"through");
+        assert_eq!(
+            seen.lock().unwrap()[1..],
+            [
+                "Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=".to_owned(),
+                format!("CONNECT 127.0.0.1:{} HTTP/1.1", server.port)
+            ]
+        );
+        seen.lock().unwrap().clear();
+
         let direct = Proxy {
             no_proxy: vec!["127.0.0.1".into()],
             ..proxy
@@ -634,26 +681,37 @@ mod tests {
         let agent = new_agent(5, server.roots(), Some(&direct)).unwrap();
         let body = request(&agent, &server.url("/"), &[], None).unwrap();
         assert_eq!(read_limited(body, 100).unwrap(), b"through");
-        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn refuses_proxy_credentials_and_other_schemes() {
-        for (url, why) in [
-            (
-                "http://user:pw@proxy:3128",
-                "proxy credentials are not supported",
-            ),
-            ("socks5://proxy:1080", "only http:// proxies are supported"),
-            ("https://proxy:443", "only http:// proxies are supported"),
+    fn proxies_accept_upstreams_schemes_and_hide_credentials() {
+        for url in [
+            "http://p:3128",
+            "https://p:443",
+            "socks5h://p:1080",
+            "socks4a://p:1080",
+            "http://user:secret@p:3128",
         ] {
             let proxy = Proxy {
                 url: url.into(),
                 no_proxy: Vec::new(),
             };
-            let err = new_agent(5, RootCerts::WebPki, Some(&proxy)).unwrap_err();
-            assert_eq!(err.to_string(), format!("proxy '{url}': {why}"));
+            assert!(
+                new_agent(5, RootCerts::WebPki, Some(&proxy)).is_ok(),
+                "{url}"
+            );
         }
+        let proxy = Proxy {
+            url: "ftp://user:secret@p:21".into(),
+            no_proxy: Vec::new(),
+        };
+        let err = new_agent(5, RootCerts::WebPki, Some(&proxy)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "proxy 'ftp://***@p:21': unsupported scheme; use http, https, socks4, socks4a, socks5 or socks5h"
+        );
+        assert!(!err.to_string().contains("secret"));
     }
 
     #[test]
