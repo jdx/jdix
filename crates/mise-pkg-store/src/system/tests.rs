@@ -1251,7 +1251,7 @@ fn teardown_removes_a_marker_whose_mode_setup_did_not_fix_yet() {
 }
 
 #[test]
-fn a_volume_left_behind_is_a_partial_setup() {
+fn a_volume_setup_cannot_attribute_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let host = mac(
         root.path(),
@@ -1263,7 +1263,13 @@ fn a_volume_left_behind_is_a_partial_setup() {
             ..clean_mac()
         },
     );
-    assert!(matches!(status_for(&host), Status::Partial { .. }));
+    assert!(plan_for(Action::Setup, &host).is_err());
+    // Status names it, rather than reporting nothing set up.
+    let Status::Refused(refusal) = status_for(&host) else {
+        panic!("{:?}", status_for(&host));
+    };
+    assert!(refusal.to_string().contains(VOLUME), "{refusal}");
+    assert!(plan_for(Action::Teardown, &host).is_err());
 }
 
 #[test]
@@ -1296,4 +1302,31 @@ fn setup_refuses_a_store_it_cannot_inspect() {
     let error = plan_for(Action::Setup, &linux(root.path())).unwrap_err();
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(error, Refusal::NotOurs { .. }), "{error:?}");
+}
+
+#[test]
+fn an_import_never_recreates_a_store_removed_since_it_was_opened() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    // As teardown would, between opening the store and importing.
+    fs::remove_dir(store.path()).unwrap();
+    fs::remove_file(root.path().join("nix/.mise-pkg-store")).unwrap();
+    let archive = output_nar("#!/bin/sh\n");
+    let size = archive.len() as u64;
+    assert!(
+        store
+            .import_nar(BUILT, size, &hash(&archive), &archive[..])
+            .is_err()
+    );
+    assert!(!store.path().exists());
+    // Nor imports into a store whose marker is gone, though it still exists.
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    fs::remove_file(root.path().join("nix/.mise-pkg-store")).unwrap();
+    assert!(
+        store
+            .import_nar(BUILT, size, &hash(&archive), &archive[..])
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);
 }

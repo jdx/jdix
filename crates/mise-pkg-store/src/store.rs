@@ -129,15 +129,24 @@ fn install_recursive_nar(
 /// `<store>/<name>` from its uncompressed NAR, which must hash to
 /// `(nar_size, nar_hash)`. An existing object must match the same hash.
 /// Links are kept as they are. References are the caller's to check.
+/// Import into an existing store, which it never creates, after `check`
+/// approves it. The check runs while this holds the store directory open
+/// and locked, and the path must still name that directory afterwards.
 pub(crate) fn import_verbatim<R: Read>(
     store: &Path,
+    check: impl FnOnce() -> io::Result<()>,
     store_path: &str,
     expected: (u64, &str),
     nar: R,
 ) -> io::Result<PathBuf> {
     crate::metadata::path_hash(store_path).ok_or_else(|| invalid("invalid store path"))?;
     let basename = &store_path[PREFIX.len()..];
-    let _activity = private_dir(store)?;
+    let _activity = locked_private(store, open_private(store)?)?;
+    check()?;
+    let (held, now) = (_activity.0.metadata()?, store.symlink_metadata()?);
+    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+        return Err(invalid("the store was replaced while importing"));
+    }
     let path = store.join(basename);
     let links = nar::Links {
         store,
@@ -148,11 +157,9 @@ pub(crate) fn import_verbatim<R: Read>(
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), open)?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
-        // An earlier publication may have left this rename to a later sync.
-        let dir = File::open(store)?;
-        if batched_sync(&dir)? {
-            sync_store(&dir)?;
-        }
+        // An earlier or concurrent publication may not have synced its
+        // rename yet, or that sync failed: sync before reporting success.
+        sync_store(&File::open(store)?)?;
     }
     Ok(path)
 }
@@ -539,7 +546,12 @@ pub(crate) fn is_stage_name(name: &std::ffi::OsStr) -> bool {
 }
 
 fn private_dir(path: &Path) -> io::Result<StoreLock> {
-    let activity = StoreLock::shared(create_private(path)?)?;
+    locked_private(path, create_private(path)?)
+}
+
+/// Lock an opened private store and clear abandoned stages in it.
+fn locked_private(path: &Path, dir: File) -> io::Result<StoreLock> {
+    let activity = StoreLock::shared(dir)?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         if is_stage_name(&entry.file_name())

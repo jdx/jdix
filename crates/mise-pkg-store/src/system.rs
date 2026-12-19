@@ -182,9 +182,14 @@ impl SystemStore {
         nar_hash: &str,
         nar: impl io::Read,
     ) -> io::Result<PathBuf> {
-        // The store may have changed since it was opened.
-        Self::open_for(&self.root, self.user)?;
-        crate::store::import_verbatim(&self.path(), store_path, (nar_size, nar_hash), nar)
+        // The store may have changed since it was opened. Check it again
+        // while the import holds it; the import never creates it.
+        let check = || {
+            Self::open_for(&self.root, self.user)
+                .map(drop)
+                .map_err(io::Error::from)
+        };
+        crate::store::import_verbatim(&self.path(), check, store_path, (nar_size, nar_hash), nar)
     }
 }
 

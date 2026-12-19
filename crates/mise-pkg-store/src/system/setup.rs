@@ -561,11 +561,14 @@ impl MacHost {
             .stderr(Stdio::null())
             .output()
             .ok()
-            .and_then(|output| match output.stdout.trim_ascii() {
-                b"true" => Some(true),
-                b"false" => Some(false),
-                _ => None,
-            });
+            // `man fdesetup`: true with status 0, false with status 1.
+            .and_then(
+                |output| match (output.stdout.trim_ascii(), output.status.code()) {
+                    (b"true", Some(0)) => Some(true),
+                    (b"false", Some(1)) => Some(false),
+                    _ => None,
+                },
+            );
         Ok(Self {
             container,
             filevault,
@@ -686,10 +689,7 @@ pub fn status_for(host: &Host) -> Status {
             Err(refusal) => Status::Broken(refusal),
         };
     }
-    // A volume left behind, as by an interrupted teardown, is part of a
-    // setup even when nothing else is.
-    let volume = host.macos.as_ref().is_some_and(|mac| mac.volume.is_some());
-    if done == 0 && !volume {
+    if done == 0 {
         return Status::Absent;
     }
     let reboot = host
@@ -719,7 +719,8 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
         }
     }
     // Never adopt someone else's marker or store.
-    if !own_marker(host)? {
+    let marked = own_marker(host)?;
+    if !marked {
         match fs::read_dir(host.at(STORE)) {
             Ok(mut entries) => {
                 if entries.next().is_some() {
@@ -745,7 +746,7 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
         notes: Vec::new(),
     };
     match &host.macos {
-        Some(mac) => mac_setup(&mut plan, mac)?,
+        Some(mac) => mac_setup(&mut plan, mac, marked)?,
         None => {
             if host.exists("/nix") && !host.exists(MARKER) {
                 let unexpected = fs::read_dir(host.at("/nix")).map_or(true, |entries| {
@@ -818,7 +819,20 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
     Ok(plan)
 }
 
-fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
+fn mac_setup(plan: &mut Plan, mac: &MacHost, marked: bool) -> Result<(), Refusal> {
+    // Setup writes its fstab entry before it creates the volume, and the
+    // marker once it is mounted. A volume with neither is not one setup
+    // made, and adopting it would let teardown delete it later.
+    if mac.volume.is_some() && !marked && !mac.fstab.as_deref().is_some_and(has_fstab_line) {
+        return Err(Refusal::NotOurs {
+            path: "/nix".into(),
+            reason: format!(
+                "a volume named {VOLUME} exists, but neither the fstab entry nor the \
+                 marker that setup writes says setup created it. If it is not in use, \
+                 delete it with `diskutil apfs deleteVolume {VOLUME}`"
+            ),
+        });
+    }
     // Only creating a volume needs FileVault to be off. A volume that
     // exists already is repaired.
     if mac.volume.is_none() {

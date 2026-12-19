@@ -132,8 +132,9 @@ stays. The empty `/nix` mount point disappears at the next reboot.
 With FileVault on, or when `fdesetup isactive` gives no answer, setup will
 not create the volume: an unencrypted volume would sit outside FileVault's
 protection, and an encrypted one needs an unlock at every boot that
-mise-pkg does not install yet. A volume that exists already is still
-checked and repaired.
+mise-pkg does not install yet. A volume that setup created is still checked
+and repaired. Setup refuses a `mise-pkg-nix` volume that neither its fstab
+entry nor its marker attributes to it, rather than adopting it.
 
 Before each step, running a plan inspects the host and plans again. It stops
 without running anything more if an earlier step was undone or the step's
