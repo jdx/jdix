@@ -8,11 +8,13 @@
 use crate::flakeref::Installable;
 use crate::realise::{Prefix, Runtime, Session};
 use crate::{Error, Result, store};
-use mise_pkg_nix_build::{
-    DevShellPlan, DevShellReceipt, Installable as Select, ShellVariable, check_sandbox,
-};
+#[cfg(target_os = "linux")]
+use mise_pkg_nix_build::ShellVariable;
+use mise_pkg_nix_build::{DevShellPlan, DevShellReceipt, Installable as Select, check_sandbox};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
+#[cfg(target_os = "linux")]
+use serde_json::{Map, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -180,6 +182,7 @@ pub fn quote(text: &str) -> String {
 }
 
 /// Upstream keeps a function's body between its braces.
+#[cfg(any(target_os = "linux", test))]
 fn function_body(declared: &str) -> String {
     let body = declared.strip_prefix('{').unwrap_or(declared);
     let body = body.strip_suffix('\n').unwrap_or(body);
@@ -455,6 +458,7 @@ pub fn generations(parent: &Path, name: &str) -> Result<Vec<(u64, String)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn captured() -> Captured {
         Captured {
