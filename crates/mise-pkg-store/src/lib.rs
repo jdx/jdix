@@ -26,6 +26,8 @@
 //! ```
 
 pub mod derivation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod dirs;
 pub mod gc;
 pub mod identity;
 mod metadata;
