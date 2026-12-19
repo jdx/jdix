@@ -22,6 +22,9 @@ impl<'a> Eval<'a> {
             Head::String(piece) => {
                 self.charge(piece.len())?;
                 let mut text = format!("/{}", &*piece);
+                if text.len() > crate::bundle::MAX_PATH {
+                    return Err(Error::InvalidSourcePath);
+                }
                 for part in rest {
                     let Head::String(piece) = self.evaluate(part, env, depth)? else {
                         return Err(Error::InvalidSourcePath);

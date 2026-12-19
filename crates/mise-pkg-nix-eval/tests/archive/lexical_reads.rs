@@ -321,6 +321,9 @@ fn interpolated_absolute_paths_extend_a_source_path() {
         r#"builtins.readDir /${"sub"}"#,
         r#"builtins.readDir /${builtins.unsafeDiscardStringContext (toString ./.)}"#,
         r#"builtins.readFile (./. + /${"outside"})"#,
+        // The length limit applies whether or not another fragment follows.
+        r#"toString /${builtins.concatStringsSep "" (builtins.genList (_: "x") 4096)}"#,
+        r#"toString /${builtins.concatStringsSep "" (builtins.genList (_: "x") 4096)}${""}"#,
     ] {
         let broken = flake.replace(r#"(toString /${"sub"})"#, &format!("({expr})"));
         assert!(evaluate(&broken).is_err(), "{expr}");
