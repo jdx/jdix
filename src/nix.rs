@@ -126,7 +126,7 @@ pub fn install<R: Read>(
 /// dependencies, each at its original store path.
 ///
 /// Call this only when the user opted in to the system store, which
-/// [system::setup] creates. It fails before fetching anything unless
+/// a [system::plan] sets up. It fails before fetching anything unless
 /// [system::SystemStore::open] accepts `/nix/store`, so it never writes into
 /// a store that Nix manages. The caller authenticates `root` and the cache
 /// as for [install]. Objects already in the store are verified again

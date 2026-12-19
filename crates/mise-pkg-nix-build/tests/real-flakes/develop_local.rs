@@ -36,7 +36,7 @@ fn run(plan: &DevShellPlan, work: &Path) -> Result<std::process::Output, BuildEr
 }
 
 /// With `REAL_FLAKES_SYSTEM_STORE` set, the store is the user's
-/// `/nix/store` (`mise-pkg system-store setup`) instead of a private
+/// `/nix/store` (`mise-pkg store system setup`) instead of a private
 /// directory under the work directory, and nothing is relocated. Empty it
 /// before a cold run.
 fn system_store() -> bool {

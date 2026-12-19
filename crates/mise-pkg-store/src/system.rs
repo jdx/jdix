@@ -5,8 +5,8 @@
 //! speed can instead dedicate `/nix/store` to mise-pkg: objects are then
 //! installed at their original paths and used there, with no relocation,
 //! no rewritten bytes and no Mach-O re-signing. It is single-user and has no
-//! daemon. Setting it up needs root once, through [setup] after the user
-//! has explicitly agreed. Nothing here selects this mode on its own: a
+//! daemon. Setting it up needs root once, through a [plan] that the user
+//! has explicitly agreed to. Nothing here selects this mode on its own: a
 //! caller opts in by passing [STORE] as the store directory.
 //!
 //! [SystemStore::open] refuses any `/nix/store` that mise-pkg did not set
@@ -22,7 +22,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub mod setup;
-pub use setup::{Plan, Step, setup, teardown};
+pub use setup::{
+    Action, Plan, RootCommand, Runner, Status, Step, StepFailed, Sudo, VOLUME, plan, status,
+};
 
 /// The only store directory under `/nix` that mise-pkg accepts.
 pub const STORE: &str = "/nix/store";

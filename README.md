@@ -74,29 +74,44 @@ of a Nix installation, such as `/nix/var/nix/db`, a daemon socket or a
 and mise-pkg-nix-build runs this check before writing to a store under
 `/nix`, so mise-pkg never writes into or takes over a store that Nix manages.
 
-Setup needs root once. `mise_pkg_store::system::setup` and `teardown` only
-inspect the host and return a plan of root commands, each a program with
-literal arguments and optional standard input. Show the plan, ask the user,
-and run it only after they agree. The internal CLI does exactly that:
+Setup needs root once. `mise_pkg_store::system::plan(Action::Setup)` and
+`plan(Action::Teardown)` only inspect the host and return an ordered list of
+steps. Each step is one root command, a program with literal arguments and
+optional standard input and no shell, plus a check of whether it is already
+done. Show the plan, ask the user, and only after they agree run it with
+`Plan::run(&mut Sudo)`. That runs each pending step as one `sudo`
+invocation, checks its result, and stops at the first failure. Running a
+plan again skips what is done, so an interrupted setup or teardown just
+needs another run. `system::status()` reports whether the store is healthy,
+absent, partly set up (after an interruption, before a needed reboot, or
+after a macOS update reset part of it), broken, or refused because `/nix`
+belongs to Nix or to someone else. The internal CLI does exactly that:
 
 ```sh
-mise-pkg system-store setup      # prints the commands, asks, then runs them with sudo
-mise-pkg system-store status
-mise-pkg system-store teardown   # deletes the store and reverses each step
+mise-pkg store system setup --dry-run   # prints the plan and changes nothing
+mise-pkg store system setup             # prints the plan, asks, then runs it with sudo
+mise-pkg store system status
+mise-pkg store system teardown          # deletes the store and reverses each step
 ```
 
+Without a terminal to ask on, setup and teardown refuse unless given
+`--yes`.
+
 On Linux, setup creates `/nix` owned by root, the marker, and `/nix/store`
-owned by the user. macOS keeps `/` read-only, so setup:
+owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
 
 1. adds `nix` to `/etc/synthetic.conf` (see `man synthetic.conf`) and runs
-   `apfs.util -t` to create the `/nix` mount point without a reboot;
+   `apfs.util -t` to create the `/nix` mount point. If macOS cannot create it
+   without a reboot, setup stops there and asks for one, and running it
+   again afterwards finishes;
 2. adds `LABEL=mise-pkg-nix /nix apfs rw,nobrowse` to `/etc/fstab`, so the
    volume mounts at `/nix` at boot and stays hidden from the Finder;
 3. adds the APFS volume `mise-pkg-nix` to the boot volume's container,
-   mounted at `/nix`, and enables ownership on it;
+   mounts it at `/nix`, and enables ownership on it;
 4. turns off Spotlight indexing with `mdutil -i off` and
    `/nix/.metadata_never_index`;
-5. writes the marker and creates `/nix/store` for the user.
+5. makes `/nix` root's, writes the marker and creates `/nix/store` for the
+   user.
 
 Teardown deletes the `mise-pkg-nix` volume, removes the fstab entry and the
 `nix` line from `/etc/synthetic.conf` and leaves other entries alone. The
