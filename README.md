@@ -138,9 +138,11 @@ inside FileVault's protection:
   commands through standard input. No plan, command line or message shows it.
 - It creates the volume with that passphrase, then installs the LaunchDaemon
   `dev.jdx.mise-pkg.nix-volume` (root:wheel, 0644). At boot, before login,
-  the daemon runs one fixed command that pipes the passphrase from the
-  keychain to `diskutil apfs unlockVolume <uuid> -stdinpassphrase`. Only
-  the volume's validated UUID varies.
+  the daemon runs one fixed command: if `diskutil info` reports the volume
+  locked, it pipes the passphrase from the keychain to
+  `diskutil apfs unlockVolume <uuid> -stdinpassphrase`, which also mounts
+  it at `/nix`. Otherwise it does nothing. Only the volume's validated UUID
+  varies.
 - Status reports a locked volume, and reports the store broken when the plist
   or anything the daemon runs or reads could be changed by someone but root.
   Teardown removes the daemon, then the volume, then the keychain item.
