@@ -7,6 +7,11 @@
 # mise-pkg-catalog) cannot resolve it from crates.io. Exclude those members, as
 # the publish itself does.
 #
+# Verification builds each crate against a temporary registry of the packaged
+# members, but only for versions not already on crates.io. Before release-plz
+# raises the versions, pass --no-verify: Cargo would otherwise build against
+# the published members and reject new API that one member uses from another.
+#
 # Keep this compatible with macOS's Bash 3.2.
 set -euo pipefail
 

@@ -74,7 +74,10 @@ run = [
   "arbitre",
   # Catch release packaging failures on PRs rather than mid-release. Local
   # runs may have uncommitted changes; the release itself stays strict.
-  "bash scripts/package-publishable.sh --allow-dirty",
+  # Skip the build: until release-plz raises the versions, Cargo builds each
+  # crate against the already published members of the same version, so any
+  # PR using new API from another member would fail.
+  "bash scripts/package-publishable.sh --allow-dirty --no-verify",
 ]
 
 [tasks.lint-fix]
