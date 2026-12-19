@@ -233,7 +233,11 @@ fn check_owner(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     if meta.uid() == rustix::process::geteuid().as_raw() {
         return Ok(());
     }
-    Err(io::Error::new(
+    Err(foreign(path))
+}
+
+pub(super) fn foreign(path: &Path) -> io::Error {
+    io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
             "{} is owned by another user, who could change it after it is verified. \
@@ -241,7 +245,7 @@ fn check_owner(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
              object and install it again",
             path.display()
         ),
-    ))
+    )
 }
 
 // Check only the root node as [encode] would: owner, sealed mode, store

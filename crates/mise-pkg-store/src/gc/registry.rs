@@ -471,9 +471,19 @@ impl Observation<'_> {
         // removing it would free nothing. Only objects nothing else retains
         // are walked, by metadata alone. An unrecorded extra link fails
         // closed wherever a tree is checked.
+        // Likewise a candidate with any node another user owns is kept and
+        // reported rather than failing the pass when it is hashed.
         let provisional = decide(graph.clone(), &roots, now, 0).map_err(invalid)?;
         for decision in provisional.objects.iter().filter(|d| d.is_candidate()) {
             let object = decision.object;
+            if links::has_foreign_node(&self.registry.store, object)? {
+                roots.push(Root {
+                    kind: RootKind::Foreign,
+                    store_path: &object.store_path,
+                    nar_hash: &object.nar_hash,
+                });
+                continue;
+            }
             if links::recorded(&self.registry.store, object)?
                 && links::has_extra_links(&self.registry.store, object)?
             {

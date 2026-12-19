@@ -675,6 +675,11 @@ fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
     )
 }
 
+// The refusal for an installed tree with a node another user owns.
+pub(crate) fn foreign_tree(store: &Path, object: &Object) -> io::Error {
+    nar::foreign(&store.join(&object.store_path[PREFIX.len()..]))
+}
+
 // Whether another user owns this installed object's root. GC keeps such an
 // object and its closure without checking it further, and reports it.
 pub(crate) fn foreign_root(store: &Path, object: &Object) -> io::Result<bool> {

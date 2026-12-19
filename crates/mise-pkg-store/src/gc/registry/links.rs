@@ -86,6 +86,29 @@ fn mount(fd: impl AsFd) -> io::Result<(bool, u64)> {
 /// Whether any regular file in this installed tree has another link. Walks
 /// without following links, crossing mounts or reading contents.
 pub(crate) fn has_extra_links(store: &Path, object: &Object) -> io::Result<bool> {
+    walk(store, object, true, |stat| {
+        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_nlink != 1
+    })
+}
+
+/// Whether another user owns any node of this installed tree, by metadata
+/// alone. Such a tree is never trusted, hashed or removed, whatever else is
+/// wrong with it. A directory that cannot be opened is not descended: the
+/// checks that read it refuse its mode as damage.
+pub(crate) fn has_foreign_node(store: &Path, object: &Object) -> io::Result<bool> {
+    let euid = rustix::process::geteuid().as_raw();
+    walk(store, object, false, |stat| stat.st_uid != euid)
+}
+
+// Walk an installed tree by metadata until `found` matches a node. Never
+// follows links or reads contents. `strict` refuses mounts and unreadable
+// directories instead of skipping them.
+fn walk(
+    store: &Path,
+    object: &Object,
+    strict: bool,
+    found: impl Fn(&rustix::fs::Stat) -> bool,
+) -> io::Result<bool> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let root = Arc::new(store::open_private(store)?);
     let mut pending = vec![(mount(&*root)?, root, OsString::from(name(object)?))];
@@ -93,26 +116,30 @@ pub(crate) fn has_extra_links(store: &Path, object: &Object) -> io::Result<bool>
     while let Some((on, parent, entry)) = pending.pop() {
         remaining = remaining
             .checked_sub(1)
-            .ok_or_else(|| invalid("linked tree exceeds limits"))?;
+            .ok_or_else(|| invalid("stored tree exceeds limits"))?;
         let stat = statat(&*parent, &entry, AtFlags::SYMLINK_NOFOLLOW)?;
-        match FileType::from_raw_mode(stat.st_mode) {
-            FileType::RegularFile if stat.st_nlink != 1 => return Ok(true),
-            FileType::Directory => {
-                let child = Arc::new(File::from(openat(&*parent, &entry, flags, Mode::empty())?));
-                let mount = mount(&*child)?;
-                if mount != on {
-                    return Err(invalid("mount inside a linked tree"));
-                }
-                for name in Dir::read_from(&*child)? {
-                    let name = name?;
-                    let name = name.file_name().to_bytes();
-                    if !matches!(name, b"." | b"..") {
-                        let name = OsStr::from_bytes(name).to_owned();
-                        pending.push((mount, child.clone(), name));
-                    }
-                }
+        if found(&stat) {
+            return Ok(true);
+        }
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            continue;
+        }
+        let child = match openat(&*parent, &entry, flags, Mode::empty()) {
+            Ok(child) => Arc::new(File::from(child)),
+            Err(Errno::ACCESS) if !strict => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let mount = mount(&*child)?;
+        if strict && mount != on {
+            return Err(invalid("mount inside a linked tree"));
+        }
+        for name in Dir::read_from(&*child)? {
+            let name = name?;
+            let name = name.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                let name = OsStr::from_bytes(name).to_owned();
+                pending.push((mount, child.clone(), name));
             }
-            _ => {}
         }
     }
     Ok(false)
@@ -274,6 +301,11 @@ impl Observation<'_> {
         let name = name(object)?;
         // A bad record is not damage to the tree, so it is reported first.
         let shared = recorded(store, object)?;
+        // Another user's tree is refused, never moved, wherever in it the
+        // foreign node is and whatever damage comes before it.
+        if has_foreign_node(store, object)? {
+            return Err(store::foreign_tree(store, object));
+        }
         match store::verify_inventory_tree(store, object, shared) {
             Ok(()) => return Ok(false),
             // Only a tree that no longer matches is moved. A name missing
