@@ -43,10 +43,11 @@ impl Fixture {
         let state = private();
         let manifest = state.path().join("manifest");
         let report = relocate_trees(&trees, prefix.path(), prefix.path()).unwrap();
-        record_fingerprint(prefix.path(), &report, &manifest).unwrap();
+        // A host that labels prefixes refuses to record them.
         if !supports_reuse(prefix.path()) {
             return None;
         }
+        record_fingerprint(prefix.path(), &report, &manifest).unwrap();
         // ctime has the resolution of the kernel's clock tick. Tests change
         // the prefix later than that.
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -270,6 +271,22 @@ fn a_failed_check_discards_the_manifest() {
     };
     fixture.in_directory("share/doc", |dir| fs::write(dir.join("extra"), "").unwrap());
     fixture.fails();
+    assert!(!fixture.manifest.exists());
+}
+
+// A prefix that cannot even be walked goes to the full check, and when that
+// fails too the manifest goes with it.
+#[test]
+fn an_unwalkable_prefix_that_fails_discards_the_manifest() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let doc = fixture.file("share/doc");
+    fs::set_permissions(&doc, fs::Permissions::from_mode(0o000)).unwrap();
+    let (reused, full) = fixture.reuse();
+    fs::set_permissions(&doc, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(reused.is_err());
+    assert!(full);
     assert!(!fixture.manifest.exists());
 }
 

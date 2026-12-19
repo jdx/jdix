@@ -1,0 +1,454 @@
+//! Reuse of an unchanged verbatim object without hashing its contents again.
+//!
+//! After an existing object's full NAR hash matches, its metadata is
+//! recorded in a manifest in the store's private state. The next reuse
+//! checks each recorded path with lstat alone, without listing directories,
+//! on several threads for a large object. If every entry still has the same path,
+//! type, device, inode, size, mode, owner, group, link count, modification
+//! and change times (nanoseconds), and symlink target, the object is reused
+//! without reading its files. Anything else, including a missing or
+//! unreadable manifest, falls back to the full hash, so the fingerprint can
+//! only skip work, never fail an object.
+//!
+//! The change time is what makes this sound. No call available to a user
+//! sets it: writing, truncating, chmod, chown, renaming, replacing, linking,
+//! and setting an extended attribute, ACL or file flag all update it, and so
+//! does restoring the modification time. A copy, a restore from backup or a
+//! move to another volume changes the device or inode. What it cannot see is
+//! bit rot on the device, and a change by root or by raw writes to the disk
+//! that keeps or resets the change time.
+//!
+//! Manifests live outside the store, in the store's private state
+//! directory beside it ([directory]), one per object under its store name.
+//! Nothing is added to the store itself, which may be `/nix/store`.
+//! Anything that removes an object should remove its manifest too, though a
+//! manifest left behind can never vouch for a later object at the same name:
+//! it binds the signed NAR hash and size, and a new tree has new inodes and
+//! change times.
+use super::invalid;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+/// The private state of the store `<parent>/<name>` lives in
+/// `<parent>/.mise-pkg-state-<name>`.
+const STATE_PREFIX: &str = ".mise-pkg-state-";
+/// Object fingerprints, in the state directory.
+const DIRECTORY: &str = "fingerprints-v1";
+const MAGIC: &[u8] = b"mise-pkg store fingerprint\0";
+const FORMAT: u8 = 1;
+// 100,000 nodes with long names stay well below this.
+const LIMIT: u64 = 64 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Full hashes of existing objects on this thread.
+    pub(crate) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Verify the existing object at `path` in `store`, which `full` hashes in
+/// full. Skip `full` if the object is unchanged since a full hash recorded
+/// its fingerprint. Record one after `full` succeeds, if the object did not
+/// change while it ran. Discard it when `full` fails.
+pub(super) fn verify(
+    store: &Path,
+    path: &Path,
+    (nar_size, nar_hash): (u64, &str),
+    full: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("invalid store name"))?;
+    let full = || {
+        #[cfg(test)]
+        FULL.with(|n| n.set(n.get() + 1));
+        full()
+    };
+    // A store named `..` or `/` has no state directory: hash in full.
+    let Ok(directory) = directory(store) else {
+        return full();
+    };
+    let manifest = directory.join(name);
+    let binding = binding(name, nar_size, nar_hash);
+    if let Ok(recorded) = read(&directory, &manifest)
+        && let Some(entries) = recorded.strip_prefix(binding.as_slice())
+        && unchanged(path, entries)
+    {
+        return Ok(());
+    }
+    let header = binding.len();
+    let mut before = binding;
+    let before = snapshot(path, &mut before).map(|()| before);
+    // Before the full hash reads anything, so that every later change has a
+    // newer change time than the snapshot records.
+    let settled = match &before {
+        Ok(before) => super::create_private(&directory)
+            .and_then(|_| open(&directory))
+            .and_then(|_| settle(&directory, &before[header..])),
+        Err(_) => Err(invalid("no snapshot")),
+    };
+    if let Err(error) = full() {
+        // Only an unchanged tree can match a manifest, so a stale one could
+        // only cost a walk. Remove it anyway.
+        let _ = forget(&directory, &manifest);
+        return Err(error);
+    }
+    // A manifest is a cache. Failing to write one leaves the next reuse
+    // to hash in full, so it never fails an object.
+    if let (Ok(before), Ok(())) = (before, settled) {
+        let mut after = before[..header].to_vec();
+        if snapshot(path, &mut after).is_ok() && after == before {
+            let _ = write(&directory, name, &before);
+        }
+    }
+    Ok(())
+}
+
+/// Remove every fingerprint in `store`, so that the next reuse of each
+/// verbatim object hashes it in full.
+pub(crate) fn forget_all(store: &Path) -> io::Result<()> {
+    // As the installs do: absolute, without trailing slashes or `/.`.
+    let store = std::path::absolute(store.components().as_path())?;
+    // A store without a state directory records nothing.
+    let Ok(directory) = directory(&store) else {
+        return Ok(());
+    };
+    match open(&directory) {
+        Ok(_) => fs::remove_dir_all(directory),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The directory of fingerprints for the objects in `store`. It may not
+/// exist, or this user may not be able to create it, as for `/nix/store`
+/// under a `/nix` that only root can change. Then nothing is recorded and
+/// every reuse hashes in full.
+pub(super) fn directory(store: &Path) -> io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (store.parent(), store.file_name()) else {
+        return Err(invalid("expected a named store directory"));
+    };
+    let mut state = OsString::from(STATE_PREFIX);
+    state.push(name);
+    Ok(parent.join(state).join(DIRECTORY))
+}
+
+/// Open the fingerprint `directory` if it and its state directory are
+/// private and this user's.
+fn open(directory: &Path) -> io::Result<File> {
+    if has_acl(directory.parent().unwrap()) || has_acl(directory) {
+        return Err(invalid(
+            "store fingerprint directory has an access control list",
+        ));
+    }
+    super::open_private(directory.parent().unwrap())?;
+    super::open_private(directory)
+}
+
+fn forget(directory: &Path, manifest: &Path) -> io::Result<()> {
+    open(directory)?;
+    match fs::remove_file(manifest) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn binding(name: &OsStr, nar_size: u64, nar_hash: &str) -> Vec<u8> {
+    let mut bytes = MAGIC.to_vec();
+    bytes.push(FORMAT);
+    bytes_field(&mut bytes, name.as_bytes());
+    bytes.extend(nar_size.to_le_bytes());
+    bytes_field(&mut bytes, nar_hash.as_bytes());
+    bytes
+}
+
+fn bytes_field(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend((bytes.len() as u64).to_le_bytes());
+    out.extend(bytes);
+}
+
+/// Append the metadata of every entry under `root`, root first, in sorted
+/// order, without following links. Bounded like an object.
+pub(super) fn snapshot(root: &Path, out: &mut Vec<u8>) -> io::Result<()> {
+    let mut remaining = crate::nar::MAX_NODES;
+    entry(root, &mut Vec::new(), out, 0, &mut remaining)
+}
+
+fn entry(
+    path: &Path,
+    relative: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    depth: usize,
+    remaining: &mut usize,
+) -> io::Result<()> {
+    if depth > crate::nar::MAX_DEPTH {
+        return Err(invalid("stored tree exceeds depth limit"));
+    }
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or_else(|| invalid("too many entries"))?;
+    if describe(path, relative, out)? {
+        let mut names = fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort_unstable();
+        for name in names {
+            let len = relative.len();
+            if len > 0 {
+                relative.push(b'/');
+            }
+            relative.extend(name.as_bytes());
+            entry(&path.join(&name), relative, out, depth + 1, remaining)?;
+            relative.truncate(len);
+        }
+    }
+    Ok(())
+}
+
+/// Append the metadata of the entry at `path` alone. Returns whether it is
+/// a directory.
+fn describe(path: &Path, relative: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
+    let meta = path.symlink_metadata()?;
+    let kind = meta.file_type();
+    bytes_field(out, relative);
+    out.push(if kind.is_dir() {
+        b'd'
+    } else if kind.is_file() {
+        b'f'
+    } else if kind.is_symlink() {
+        b'l'
+    } else if kind.is_fifo() || kind.is_socket() || kind.is_block_device() || kind.is_char_device()
+    {
+        b'o'
+    } else {
+        b'?'
+    });
+    for field in [
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        u64::from(meta.mode()),
+        u64::from(meta.uid()),
+        u64::from(meta.gid()),
+        meta.nlink(),
+        meta.mtime() as u64,
+        meta.mtime_nsec() as u64,
+        meta.ctime() as u64,
+        meta.ctime_nsec() as u64,
+    ] {
+        out.extend(field.to_le_bytes());
+    }
+    if kind.is_symlink() {
+        bytes_field(out, fs::read_link(path)?.as_os_str().as_bytes());
+    }
+    Ok(kind.is_dir())
+}
+
+/// Whether every entry recorded in `entries` still has the recorded
+/// metadata, checking each recorded path with lstat alone.
+///
+/// The directories are not listed. Adding, removing or renaming an entry
+/// changes its directory's change time, so a directory whose metadata
+/// matches holds the same names. Every entry must match, so the order of
+/// the checks does not matter, and a large object is checked on several
+/// threads.
+fn unchanged(root: &Path, entries: &[u8]) -> bool {
+    let Some(entries) = recorded(entries) else {
+        return false;
+    };
+    let check = |entries: &[Recorded<'_>]| {
+        let mut out = Vec::new();
+        entries.iter().all(|entry| {
+            out.clear();
+            let path = match entry.relative {
+                [] => root.to_path_buf(),
+                relative => root.join(OsStr::from_bytes(relative)),
+            };
+            describe(&path, entry.relative, &mut out).is_ok() && out == entry.bytes
+        })
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(CHECK_THREADS);
+    if threads < 2 || entries.len() < PARALLEL_ENTRIES {
+        return check(&entries);
+    }
+    let chunk = entries.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let checks: Vec<_> = entries
+            .chunks(chunk)
+            .map(|entries| scope.spawn(move || check(entries)))
+            .collect();
+        checks
+            .into_iter()
+            .all(|check| check.join().unwrap_or(false))
+    })
+}
+
+/// Objects with at least this many entries are checked on several threads.
+const PARALLEL_ENTRIES: usize = 4096;
+const CHECK_THREADS: usize = 8;
+
+/// One entry of a manifest: its relative path and all of its bytes.
+pub(super) struct Recorded<'a> {
+    relative: &'a [u8],
+    bytes: &'a [u8],
+}
+
+/// Split the entries of a manifest, root first. None if they do not parse
+/// or name a path outside the object.
+pub(super) fn recorded(mut rest: &[u8]) -> Option<Vec<Recorded<'_>>> {
+    fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (len, tail) = rest.split_first_chunk::<8>()?;
+        let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+        let (field, tail) = tail.split_at_checked(len)?;
+        *rest = tail;
+        Some(field)
+    }
+    let mut entries = Vec::new();
+    while !rest.is_empty() {
+        let start = rest;
+        let relative = field(&mut rest)?;
+        let (&kind, tail) = rest.split_first()?;
+        rest = tail.get(11 * 8..)?;
+        if kind == b'l' {
+            field(&mut rest)?;
+        }
+        let root = entries.is_empty();
+        let confined = relative
+            .split(|&byte| byte == b'/')
+            .all(|name| !matches!(name, b"" | b"." | b".."));
+        if root != relative.is_empty() || !root && !confined {
+            return None;
+        }
+        entries.push(Recorded {
+            relative,
+            bytes: &start[..start.len() - rest.len()],
+        });
+        if entries.len() > crate::nar::MAX_NODES {
+            return None;
+        }
+    }
+    (!entries.is_empty()).then_some(entries)
+}
+
+/// Longest wait for a filesystem's clock to pass a recorded change time.
+#[cfg(not(test))]
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Wait until a change made now in `directory` gets a later change time
+/// than any of `entries`, so that every later change to an entry shows. A
+/// coarse clock can give changes within one tick the same change time.
+/// `directory` must be on the object's filesystem, which sets the
+/// timestamps' granularity.
+pub(super) fn settle(directory: &Path, entries: &[u8]) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let entries = recorded(entries).ok_or_else(|| invalid("unreadable snapshot"))?;
+    // Fields after the path and type: dev, ino, size, mode, uid, gid,
+    // nlink, mtime, mtime_nsec, ctime, ctime_nsec.
+    let field = |entry: &Recorded<'_>, index: usize| {
+        let at = 8 + entry.relative.len() + 1 + index * 8;
+        i64::from_le_bytes(entry.bytes[at..at + 8].try_into().unwrap())
+    };
+    let dev = field(&entries[0], 0) as u64;
+    let newest = entries
+        .iter()
+        .map(|entry| (field(entry, 9), field(entry, 10)))
+        .max()
+        .unwrap_or_default();
+    static PROBES: AtomicUsize = AtomicUsize::new(0);
+    let probe = PROBES.fetch_add(1, Ordering::Relaxed);
+    let name = directory.join(format!(".settle-{}-{probe}", std::process::id()));
+    let _ = fs::remove_dir(&name);
+    // A directory, like the object's root: overlayfs over layers on
+    // different filesystems gives files their layer's device but
+    // directories its own.
+    fs::DirBuilder::new().mode(0o700).create(&name)?;
+    let settled = (|| {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let probe = File::from(rustix::fs::open(&name, flags, Mode::empty())?);
+        let start = std::time::Instant::now();
+        for mode in [0o500, 0o700].into_iter().cycle() {
+            // A change of mode sets the change time from the filesystem's clock.
+            rustix::fs::fchmod(&probe, Mode::from_raw_mode(mode))?;
+            let meta = probe.metadata()?;
+            if meta.dev() != dev {
+                return Err(invalid("store fingerprints on another filesystem"));
+            }
+            if (meta.ctime(), meta.ctime_nsec()) > newest {
+                return Ok(());
+            }
+            if start.elapsed() > SETTLE_LIMIT {
+                return Err(invalid(
+                    "filesystem clock did not pass the recorded change times",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        unreachable!("an endless cycle")
+    })();
+    let _ = fs::remove_dir(&name);
+    settled
+}
+
+/// Whether `path` has an access control list, or one cannot be read. On
+/// macOS an entry, possibly inherited from a parent, can grant another
+/// user access that the mode bits do not show. On Linux a POSIX ACL's
+/// mask is the group bits, so no group or other bits means no one else
+/// has access.
+fn has_acl(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return !matches!(
+        exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL),
+        Ok(acl) if acl.is_empty()
+    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+// Only a private manifest in a private directory, both owned by this user,
+// can vouch for an object.
+fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags};
+
+    open(directory)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(rustix::fs::open(manifest, flags, Mode::empty())?);
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+        || meta.len() > LIMIT
+        || has_acl(manifest)
+    {
+        return Err(invalid("untrusted store fingerprint"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+// Neither the file nor the rename is synced: a manifest lost or cut short
+// in a crash only fails to match, which costs one full hash.
+fn write(directory: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    // Creates the state directory too, both 0700.
+    super::create_private(directory)?;
+    open(directory)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".tmp-")
+        .tempfile_in(directory)?;
+    temp.write_all(bytes)?;
+    temp.persist(directory.join(name))?;
+    Ok(())
+}

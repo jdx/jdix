@@ -8,6 +8,7 @@ use std::os::unix::fs::symlink;
 use std::sync::Barrier;
 
 mod compression;
+mod fingerprint;
 
 const NAME: &str = "00000000000000000000000000000000-example";
 const ROOT: &str = "/nix/store/00000000000000000000000000000000-example";
