@@ -32,24 +32,44 @@ Out of scope: the rest of `nix profile`, `nix-env`, the daemon protocol, remote 
 
 ## Crate layout
 
-- `crates/mise-pkg-nix-cli` is a new crate with `publish = false`. Its binary is `jdix`.
-  It parses arguments with `usage-rs`, like `crates/mise-pkg-cli`, and owns everything that
-  is CLI-only: argument handling, output formatting, `nix.conf`, the trust prompt and the
-  `result` links.
-- Library crates take no CLI dependencies. New library behavior this doc asks for
-  (dev-shell environment capture, evaluating an attribute path, lock resolution) goes
-  into the crates that own the subsystem: `mise-pkg-nix-eval`, `mise-pkg-nix-build` and
-  `mise-pkg-store`.
-- The flake orchestration that mise already has (snapshotting a Git worktree, the input
-  transport, the source cache, substitution then local build, GC roots) lives in mise's
-  `src/backend/nix_backend/flake`. It runs to about 5,000 lines without tests, and much
-  of it depends on mise's settings, tokio and reqwest. jdix needs the same pipeline.
-  Phase 1 writes a jdix-local orchestration module in the CLI crate, organised so it can
-  later move into a library crate (`mise-pkg-flake`) that both mise and jdix use. Moving
-  it is a shared-interface change for the integration lead, so it is not part of phase 1.
+jdx decided the crate layout on 2026-12-19. The crate names are reserved on crates.io.
 
-"Thin binary" is therefore true of the evaluator, builder and store. It is not true of
-the orchestration, and the gap table below lists what has to be written.
+- `crates/jdix`, package `jdix`, publishable, so `cargo install jdix` works once it is
+  released. Its binary is `jdix`. It stays thin: argument parsing with `usage-rs`, like
+  `crates/mise-pkg-cli`, output formatting, `nix.conf`, the trust prompt and the
+  `result` links. Nothing else.
+- `mise-pkg-flake` holds the flake orchestration from the start: opening a local or
+  remote flake (snapshot plus Git metadata), fetching its inputs into the source cache,
+  resolving installables, substitute-then-build, relocation into private prefixes, GC
+  roots and collection, dev-shell environments, and lock resolution's orchestration.
+  `build`, `run`, `shell`, `develop` and `print-dev-env` are thin formatting over it.
+- `mise-pkg-http` is the HTTPS client: rustls with the `ring` provider and the system's
+  root certificates, blocking, HTTPS only, no credentials. It is a library crate so mise
+  can share it later.
+- Library crates take no CLI dependencies. New subsystem behavior goes into the crates
+  that own the subsystem: dev-shell capture and lock resolution in `mise-pkg-nix-build`,
+  attribute evaluation in `mise-pkg-nix-eval`, trust anchors in `mise-pkg-store`.
+
+### `mise-pkg-flake` for mise
+
+mise's own flake pipeline (`src/backend/nix_backend/flake`, about 5,000 lines, built on
+mise's settings, tokio and reqwest) moves onto `mise-pkg-flake` later. The API is shaped
+for that move:
+
+- Settings arrive as a plain struct: store root, cache directory, substituters, trusted
+  keys, offline, system. The crate never reads `nix.conf`, environment variables or
+  mise's settings; each caller maps its own configuration into the struct.
+- Network access goes through a caller-supplied transport (the same
+  `FnMut(&Request) -> io::Result<R>` shape `mise-pkg-nix-build` uses), with
+  `mise-pkg-http` as the default. mise can pass its own client instead.
+- Calls are blocking and synchronous. mise calls them from `spawn_blocking`.
+- Results are data: realised paths with their logical identities, dev-shell
+  environments as values, lock changes as a list. No printing; warnings return as values
+  for the caller to show.
+- Trust decisions (a flake's `nixConfig`) are made by the caller and passed in as
+  applied settings. The crate never prompts.
+
+"Thin binary" is true of all of jdix. The gap table below lists what had to be written.
 
 ## Invocation
 
@@ -214,12 +234,13 @@ something that has to be written before the command works end to end.
 
 ### `--version`
 
-- `jdix --version` prints `jdix <version> (compatible with Nix 2.36.1)` and exits 0.
+- `jdix --version` prints `jdix <version> (Nix 2.36 compatible)` and exits 0
+  (jdx, 2026-12-19).
 - Invoked as `nix`, `--version` prints exactly `nix (Nix) 2.36.1` and exits 0. Tools
   match that line with a regular expression or compare the third field as a version, so
   a suffix such as `+jdix` would break some of them. The number is the upstream release
   whose behavior jdix's tests pin, not jdix's own version. It changes only when the
-  differential suite moves to a new release.
+  differential suite moves to a new release. Both lines come from one constant.
 
 ### `build`
 
@@ -252,7 +273,7 @@ jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-path
   `will be fetched` blocks.
 - Exit: 0, or 1 on any failure.
 
-Mapping:
+Mapping, all inside `mise-pkg-flake` (jdix only formats the result):
 
 1. Flake reference → snapshot: `LocalFlake::snapshot_at_with_gitlinks`, then
    `with_git_revision` or `with_dirty_git_revision`, with revision metadata read through
@@ -822,7 +843,8 @@ global flag before the subcommand, `print-dev-env --profile`, and
 ## How the contract was recorded
 
 Every output above came from upstream Nix 2.36.1 in the `nixos/nix` container on bamboo,
-as the `jdx` user, with no credentials:
+as the `jdx` user, with no credentials. That was before jdx's rule for third-party code
+(see [Testing](#testing)); new recordings follow the rule:
 
 - offline (`--network none`): a fixture flake with a `git+file` input, packages
   (including multi-output, failing and exit-3 programs), apps, a dev shell and `lib`
@@ -835,7 +857,7 @@ as the `jdx` user, with no credentials:
   eval printing edge cases and path-info sizes.
 
 PR 2 checks in the recording script and the fixtures under
-`crates/mise-pkg-nix-cli/tests/differential/`. It runs the same cases against upstream
+`crates/jdix/tests/differential/`. It runs the same cases against upstream
 and jdix and compares stdout, stderr and exit status after normalising store hashes,
 dates, temp paths and the rootless prefix. Each mismatch becomes a regression case or a
 documented unsupported case.
@@ -850,7 +872,13 @@ documented unsupported case.
   check that a bad signature, a tampered NAR and an offline cache miss fail closed. Dev
   shells need a real stdenv, so CI covers them only through unit tests; the differential
   suite and the direnv demo cover them end to end.
-- **Differential (bamboo, not CI).** `crates/mise-pkg-nix-cli/tests/differential/run.sh`
+- **Third-party code.** Upstream Nix, real projects' flakes, their dev-shell hooks and
+  their tests run only on `elm-e2e` (x86_64 Linux) or `dogwood-e2e` (aarch64 Linux),
+  which are rented, off the home network and hold no credentials, or on macOS in a
+  throwaway tart VM on jdx-mini-m4 that is deleted after the run. Never on cedar, bamboo
+  or a Mac host. Only results come back, as text or JSON. jdix's own tests and synthetic
+  fixtures run anywhere. jdx/ci-fleet's README has the full policy.
+- **Differential (`elm-e2e`/`dogwood-e2e`, not CI).** `crates/jdix/tests/differential/run.sh`
   runs one case list twice, in two containers over identical `/work` fixtures: upstream
   in `nixos/nix:2.36.1`, and jdix as `nix` in plain Ubuntu with no Nix. The upstream side
   first publishes the synthetic packages to a signed `file://` cache that the jdix side
@@ -888,8 +916,8 @@ Measured with the differential suite and the recorded cases. Each one is listed 
 
 | # | Gap | Where | Needed by |
 |---|---|---|---|
-| 1 | Orchestration (snapshot plus Git metadata, input transport, source cache, substitute-then-build, relocation, roots) exists only in mise | new jdix module; later `mise-pkg-flake` | all |
-| 2 | HTTP transport for a standalone binary | jdix | all network |
+| 1 | Orchestration (snapshot plus Git metadata, input transport, source cache, substitute-then-build, relocation, roots) exists only in mise | `mise-pkg-flake` | all |
+| 2 | HTTP transport for a standalone binary | `mise-pkg-http` | all network |
 | 3 | Several substituters and trusted keys, `file://` caches | `mise-pkg-store::Client` | build, run, shell, develop |
 | 4 | Dev-shell environment capture | `mise-pkg-nix-build::DevShellPlan` | print-dev-env, develop |
 | 5 | Host relocation of the dev-shell closure and the path map | `mise-pkg-nix-build`, `mise-pkg-relocate` | print-dev-env, develop |
@@ -902,19 +930,15 @@ Measured with the differential suite and the recorded cases. Each one is listed 
 | 12 | Upstream's flake fingerprint | none | flake metadata (unsupported) |
 | 13 | Global flake registry | none, by design | registry refs other than `nixpkgs` |
 
-## Open questions for jdx
+## Decisions
 
-1. **TLS for the HTTP client.** rustls needs `ring` or `aws-lc-rs`, and both carry ISC
-   (and OpenSSL for aws-lc) licenses, which `deny.toml` does not allow. CLAUDE.md
-   forbids loosening the license checks for a dependency. Phase 1 therefore uses the
-   system `curl` through `std::process::Command`, with argv only and no shell. Every
-   download is checked afterwards against a narinfo signature or a `narHash`, except
-   lock-time ref resolution, which upstream also trusts on first use. The alternative is
-   `native-tls` (OpenSSL on Linux, Security.framework on macOS), which needs OpenSSL
-   headers on the Linux CI agents. Is curl acceptable for phase 1, and is ISC acceptable
-   later?
-2. **Extracting the orchestration.** Should the shared pipeline become `mise-pkg-flake`
-   now, with mise switching to it, or after jdix's version settles? This doc assumes after.
-3. **`nix --version`.** Printing exactly `nix (Nix) 2.36.1` maximises compatibility but
-   hides that jdix is running. `jdix --version` and `readlink $(command -v nix)` still
-   identify it. Is that acceptable?
+jdx answered the design's open questions on 2026-12-19:
+
+1. **TLS.** ISC is allowed, for rustls in jdix. `deny.toml` lists it with that note, and
+   `mise-pkg-http` uses rustls with the `ring` provider. jdix does not shell out to
+   `curl`. Every download is still checked against a narinfo signature or a `narHash`,
+   except lock-time ref resolution, which upstream also trusts on first use.
+2. **Orchestration.** It lives in `mise-pkg-flake` from the start, not in the CLI crate,
+   and mise moves onto it later (see [Crate layout](#crate-layout)).
+3. **`--version`.** As `nix`, exactly `nix (Nix) 2.36.1`. As `jdix`,
+   `jdix <version> (Nix 2.36 compatible)`. The compatible version is one constant.
