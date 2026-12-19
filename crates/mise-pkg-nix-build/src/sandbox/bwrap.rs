@@ -160,16 +160,32 @@ fn launcher_output(arg: &'static str, cell: &'static Cached) -> Option<String> {
 }
 
 /// The standard output of `command` if it exits successfully before
-/// `limit`; otherwise it is killed and this is None. The output is small
-/// help or version text, well within a pipe's buffer.
+/// `limit`; otherwise it is killed and this is None. A thread reads the
+/// output while the command runs, so help text longer than a pipe's buffer
+/// never blocks it. At most 1 MiB is kept.
 fn bounded_output(mut command: Command, limit: Duration) -> Option<String> {
     use std::io::Read;
     let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
     let deadline = Instant::now() + limit;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // If a process the command started keeps the pipe open past the
+    // deadline, this thread stays blocked until it closes; nothing waits
+    // for it.
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let read = (&mut stdout).take(1 << 20).read_to_end(&mut text);
+        // Drain the rest so the writer never blocks on a full pipe.
+        let _ = io::copy(&mut stdout, &mut io::sink());
+        let _ = sender.send(read.map(|_| text));
+    });
+    let text = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(Some(status)) if text.is_ok() => break status,
+            Ok(None) if text.is_ok() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -177,8 +193,7 @@ fn bounded_output(mut command: Command, limit: Duration) -> Option<String> {
             }
         }
     };
-    let mut text = String::new();
-    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    let text = String::from_utf8(text.ok()?.ok()?).ok()?;
     status.success().then(|| text.trim().to_owned())
 }
 
@@ -918,6 +933,11 @@ mod tests {
         let mut fail = Command::new("/bin/sh");
         fail.args(["-c", "echo text; exit 1"]);
         assert_eq!(bounded_output(fail, Duration::from_secs(5)), None);
+        // Output far beyond a pipe's buffer is read while the command runs.
+        let mut long = Command::new("/bin/sh");
+        long.args(["-c", "head -c 300000 /dev/zero | tr '\\0' a"]);
+        let text = bounded_output(long, Duration::from_secs(5)).unwrap();
+        assert_eq!(text.len(), 300_000);
     }
 
     #[test]
