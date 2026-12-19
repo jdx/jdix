@@ -99,28 +99,66 @@ fn install_recursive_nar(
     {
         return Err(invalid("source NAR does not match its store path"));
     }
-    if store.starts_with("/nix") || store.canonicalize()?.as_os_str() != store.as_os_str() {
-        return Err(invalid("expected a canonical private store outside /nix"));
+    // The system store keeps links verbatim, as at their original paths.
+    let verbatim = crate::system::guard(store)?;
+    if store.canonicalize()?.as_os_str() != store.as_os_str() {
+        return Err(invalid("expected a canonical store directory"));
     }
-    let _activity = private_dir(store)?;
+    let _activity = install_lock(store, verbatim)?;
     let path = store.join(basename);
     let nar_hash = nix_hash(&digest);
     let links = nar::Links {
         store,
         dependencies: HashSet::new(),
-        verbatim: false,
+        verbatim,
     };
     let expected = (nar.len() as u64, nar_hash.as_str());
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
         // A batched installation may have left this rename to a later sync.
+        // In the system store, whose writers may have been interrupted
+        // before their sync, always sync before reporting success.
         let dir = File::open(store)?;
-        if batched_sync(&dir)? {
+        if verbatim || batched_sync(&dir)? {
             sync_store(&dir)?;
         }
     }
     Ok(InstalledSource { path, nar_hash })
+}
+
+/// Publish a local object, such as a build output, verbatim at
+/// `<store>/<name>` from its uncompressed NAR, which must hash to
+/// `(nar_size, nar_hash)`. An existing object must match the same hash.
+/// Links are kept as they are. References are the caller's to check.
+/// Import into an existing store, which it never creates, after `check`
+/// approves it. The check runs while this holds the store directory open
+/// and locked, and the path must still name that directory afterwards.
+pub(crate) fn import_verbatim<R: Read>(
+    store: &Path,
+    check: impl FnOnce() -> io::Result<()>,
+    store_path: &str,
+    expected: (u64, &str),
+    nar: R,
+) -> io::Result<PathBuf> {
+    crate::metadata::path_hash(store_path).ok_or_else(|| invalid("invalid store path"))?;
+    let basename = &store_path[PREFIX.len()..];
+    let _activity = locked_existing(store, check)?;
+    let path = store.join(basename);
+    let links = nar::Links {
+        store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+    };
+    let open = || Ok(BufReader::new(nar));
+    let publication = install_archive(&path, &links, expected, false, None, || Ok(()), open)?;
+    if let Publication::Reused = publication {
+        crate::gc::check_reuse(store, basename)?;
+        // An earlier or concurrent publication may not have synced its
+        // rename yet, or that sync failed: sync before reporting success.
+        sync_store(&File::open(store)?)?;
+    }
+    Ok(path)
 }
 
 pub(crate) enum InstallEvent<'a> {
@@ -267,13 +305,28 @@ impl Client {
                 path: store.display().to_string(),
                 source,
             })?;
+        // A store under /nix must be the user's own system store, never one
+        // that Nix manages. Its objects sit at their original paths, where
+        // absolute links between them resolve, so it takes only the verbatim
+        // layout.
+        let system = crate::system::guard(&store).map_err(|source| Error::Store {
+            path: store.display().to_string(),
+            source,
+        })?;
+        if system && !verbatim {
+            return Err(Error::Store {
+                path: store.display().to_string(),
+                source: invalid("the system store holds objects verbatim only"),
+            }
+            .into());
+        }
         let Some(objects) = resolve_caches(roots, caches)? else {
             return Ok(None);
         };
         validate(&objects)?;
         // Cover stage cleanup, publication and warm verification. Concurrent
         // installers share this lock. Only a GC snapshot needs exclusivity.
-        let _activity = private_dir(&store).map_err(|source| Error::Store {
+        let _activity = install_lock(&store, system).map_err(|source| Error::Store {
             path: store.display().to_string(),
             source,
         })?;
@@ -370,7 +423,9 @@ impl Client {
                         // alone cannot distinguish a case-folded path alias.
                         crate::gc::check_reuse(&store, name).map_err(local)?;
                     }
-                    (None, batched || !unsynced.is_empty(), Vec::new())
+                    // The system store syncs every reuse: its earlier writer
+                    // may have stopped before syncing its rename.
+                    (None, batched || system || !unsynced.is_empty(), Vec::new())
                 }
                 // Publishing synced the filesystem before its rename, or the
                 // store directory after it. Either covers every earlier rename
@@ -491,6 +546,40 @@ pub(crate) fn is_stage_name(name: &std::ffi::OsStr) -> bool {
 
 fn private_dir(path: &Path) -> io::Result<StoreLock> {
     let activity = StoreLock::shared(create_private(path)?)?;
+    clear_stages(path)?;
+    Ok(activity)
+}
+
+/// Lock an existing store, which this never creates, and approve it with
+/// `check` while the lock is held. The path must still name the locked
+/// directory afterwards. Only then are abandoned stages cleared, so that a
+/// store `check` refuses is never changed.
+pub(crate) fn locked_existing(
+    path: &Path,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<StoreLock> {
+    let activity = StoreLock::shared(open_private(path)?)?;
+    check()?;
+    let (held, now) = (activity.0.metadata()?, path.symlink_metadata()?);
+    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+        return Err(invalid("the store was replaced while importing"));
+    }
+    clear_stages(path)?;
+    Ok(activity)
+}
+
+/// The lock for an installation into `store`. The system store must exist
+/// and pass its checks under the lock; a private store is created if needed.
+fn install_lock(store: &Path, system: bool) -> io::Result<StoreLock> {
+    if system {
+        locked_existing(store, || crate::system::guard(store).map(drop))
+    } else {
+        private_dir(store)
+    }
+}
+
+/// Remove abandoned stages from a locked store.
+fn clear_stages(path: &Path) -> io::Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         if is_stage_name(&entry.file_name())
@@ -501,7 +590,7 @@ fn private_dir(path: &Path) -> io::Result<StoreLock> {
             fs::remove_dir_all(stage)?;
         }
     }
-    Ok(activity)
+    Ok(())
 }
 
 fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
@@ -839,7 +928,8 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
             .iter()
             .map(|p| &p[PREFIX.len()..])
             .collect(),
-        verbatim: false,
+        // The system store keeps every link as signed.
+        verbatim: crate::system::is_system_store(store),
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
     verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)

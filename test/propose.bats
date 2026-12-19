@@ -112,10 +112,12 @@ proposal_ref() {
   [ "$(git diff-tree --no-commit-id --name-only -r "$head")" = catalog/review.json ]
   git show "$head:catalog/review.json" | cmp "$RUNNER_TEMP/candidate/review.json" -
 
+  printf '| jq | — | [rows](https://nix.jdx.dev/rows/tools/x.json) |\n' >"$RUNNER_TEMP/changes.md"
   run -0 "${propose[@]}"
   [ "$(cat "$RUNNER_TEMP/open-pr")" = "${ref#refs/heads/}" ]
-  grep -Fq "https://nix.jdx.dev/rows/$(jq -r .sha256 catalog/review.json).json" "$RUNNER_TEMP/body"
-  grep -Fq "https://nix.jdx.dev/rows/$(jq -r .sha256 "$RUNNER_TEMP/candidate/review.json").json" "$RUNNER_TEMP/body"
+  grep -Fxq '| jq | — | [rows](https://nix.jdx.dev/rows/tools/x.json) |' "$RUNNER_TEMP/body"
+  grep -Fq "https://nix.jdx.dev/rows/roots/$(jq -r .sha256 catalog/review.json).json" "$RUNNER_TEMP/body"
+  grep -Fq "https://nix.jdx.dev/rows/roots/$(jq -r .sha256 "$RUNNER_TEMP/candidate/review.json").json" "$RUNNER_TEMP/body"
   grep -Fq "actions/runs/$GITHUB_RUN_ID" "$RUNNER_TEMP/body"
   [ "$(git rev-parse "$ref")" = "$head" ]
   [ "$(cat "$RUNNER_TEMP/commits")" = commit ]

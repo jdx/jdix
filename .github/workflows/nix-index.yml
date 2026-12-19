@@ -43,6 +43,27 @@ jobs:
       - run: |
           cli=$(python3 -B -m catalog.build)
           echo "CATALOG_CLI=$cli" >>"$GITHUB_ENV"
+      # Stage the reviewed row tree if main's review names a root R2 does
+      # not serve yet, as after a manual approval. Trusted code on main
+      # rebuilds it from published rows and must reproduce the review
+      # exactly. Uploading authorizes nothing; signing stays in publish.
+      - name: Check whether the reviewed rows are staged
+        id: rows
+        run: |
+          staged=$(python3 -B -m catalog.rows staged)
+          echo "staged=$staged" >>"$GITHUB_OUTPUT"
+      - name: Require green main before staging the reviewed rows
+        if: steps.rows.outputs.staged == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B -c 'from catalog.refresh import check_build; check_build()'
+      - name: Stage the reviewed rows
+        if: steps.rows.outputs.staged == 'false'
+        env:
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python3 -B -m catalog.rows ensure "$CATALOG_CLI"
       - name: Check for newer upstream releases of the approved packages
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,9 +73,9 @@ jobs:
           python3 -B -m catalog.rows fetch "$CATALOG_CLI" >"$RUNNER_TEMP/approved.json"
           "$CATALOG_CLI" catalog discover --approved "$RUNNER_TEMP/approved.json" --output "$RUNNER_TEMP/proposed.json"
           "$CATALOG_CLI" catalog bundle-rows "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/proposed.json"
-          jq -S . "$RUNNER_TEMP/approved.json" >"$RUNNER_TEMP/before"
-          jq -S . "$RUNNER_TEMP/proposed.json" >"$RUNNER_TEMP/after"
-          diff -u "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" || test "$?" = 1
+          # Only changed tools: their objects, buckets and the root differ.
+          python3 -B -m catalog.rows changes "$RUNNER_TEMP/candidate" >"$RUNNER_TEMP/changes.md"
+          cat "$RUNNER_TEMP/changes.md" >>"$GITHUB_STEP_SUMMARY"
       - name: Require green main before exposing the bucket credential
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
         env:
@@ -78,7 +99,12 @@ jobs:
         run: bash catalog/propose.sh
 
   rehearse:
-    if: github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main'
+    # A manual dispatch can rehearse any branch. This job holds no secrets,
+    # signs with a disposable key and writes nothing durable. Discovery and
+    # publication stay on main, where the nix-index environment allows them.
+    if: >-
+      github.repository == 'jdx/mise-pkg' &&
+      (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

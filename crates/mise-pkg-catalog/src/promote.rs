@@ -77,17 +77,17 @@ pub(super) fn publish(
         false
     };
 
-    let shards = feed.join("shards");
-    directory(&shards)?;
-    for (hash, bytes) in bundle.shards {
-        immutable(&shards, &hash, &bytes)?;
+    // Children before parents: shards, buckets, the root, then the snapshot.
+    for (kind, objects) in [("shards", bundle.shards), ("buckets", bundle.buckets)] {
+        let dir = feed.join(kind);
+        directory(&dir)?;
+        for (hash, bytes) in objects {
+            immutable(&dir, &hash, &bytes)?;
+        }
     }
-    let manifests = feed.join("manifests");
-    directory(&manifests)?;
-    let manifest = manifests.join(verified.snapshot.manifest_sha256());
-    directory(&manifest)?;
-    immutable(&manifest, "manifest.json", &bundle.manifest)?;
-    immutable(&manifest, "manifest.sig", &verified.manifest_signature)?;
+    let roots = feed.join("roots");
+    directory(&roots)?;
+    immutable(&roots, verified.snapshot.root_sha256(), &bundle.root)?;
 
     let snapshots = feed.join("snapshots");
     directory(&snapshots)?;
@@ -116,7 +116,7 @@ mod tests {
         let dest = root.path().join("mirror");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/jq-1.8.2");
         let bundle = build(
-            Some(&fixture.join("cache")),
+            &fixture.join("cache"),
             None,
             &[fixture.join("resolution.json")],
         )
@@ -124,7 +124,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[7; 32]);
         let public = key.verifying_key().to_bytes();
         let previous = format!("1:{}", digest(b"remote snapshot"));
-        let snapshot_bytes = encode_snapshot(2, 100, 200, &bundle.manifest).unwrap();
+        let snapshot_bytes = encode_snapshot(2, 100, 200, &bundle.root).unwrap();
         let snapshot_signature = key.sign(&snapshot_bytes).to_bytes();
         let verified = Verified {
             snapshot: Snapshot::verify(
@@ -137,11 +137,11 @@ mod tests {
             .unwrap(),
             snapshot_bytes,
             snapshot_signature,
-            manifest_signature: key.sign(&bundle.manifest).to_bytes(),
         };
         // Fail the object write after the shard with a hexadecimal name.
         let mut broken = Bundle {
-            manifest: bundle.manifest.clone(),
+            root: bundle.root.clone(),
+            buckets: bundle.buckets.clone(),
             shards: bundle.shards.clone(),
         };
         broken.shards.insert("missing/child".into(), Vec::new());

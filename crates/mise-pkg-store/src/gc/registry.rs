@@ -183,6 +183,8 @@ impl Registry {
     /// unknown entries and ambiguous cache keys before enabling the registry.
     pub fn initialize(store: &Path) -> io::Result<Self> {
         let store = std::path::absolute(store.components().as_path())?;
+        // Never create, or take over, a store under /nix.
+        crate::system::guard(&store)?;
         let parent = store
             .parent()
             .ok_or_else(|| invalid("missing store parent"))?;
@@ -235,6 +237,7 @@ impl Registry {
     /// Open an existing registry without creating or cleaning anything.
     pub fn open(store: &Path) -> io::Result<Self> {
         let store = std::path::absolute(store.components().as_path())?;
+        crate::system::guard(&store)?;
         store::open_private(&store)?;
         store::open_private(&store.join(DIRECTORY))?;
         Ok(Self { store })
@@ -302,6 +305,10 @@ impl Registry {
 
     fn register(&self, object: &Object, kind: RootKind) -> io::Result<StoreLock> {
         let activity = StoreLock::shared(store::open_private(&self.store)?)?;
+        // The store may have become one that a fresh open refuses, as when
+        // a Nix installation appeared beside the system store. Its records
+        // follow the same admission decision.
+        crate::system::guard(&self.store)?;
         let directory = self.store.join(DIRECTORY);
         let dir = store::open_private(&directory)?;
         let (name, record) = encode(kind, object)?;
