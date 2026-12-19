@@ -234,10 +234,16 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
 fn version_line(program: Program) -> String {
     match program {
         Program::Nix => format!("nix (Nix) {NIX_COMPAT_VERSION}"),
-        Program::Jdix => format!(
-            "jdix {} (compatible with Nix {NIX_COMPAT_VERSION})",
-            env!("CARGO_PKG_VERSION")
-        ),
+        Program::Jdix => {
+            // The release series: "2.36" of "2.36.1".
+            let series = NIX_COMPAT_VERSION
+                .rsplit_once('.')
+                .map_or(NIX_COMPAT_VERSION, |(series, _)| series);
+            format!(
+                "jdix {} (Nix {series} compatible)",
+                env!("CARGO_PKG_VERSION")
+            )
+        }
     }
 }
 

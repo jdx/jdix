@@ -1,11 +1,10 @@
 [package]
-name = "mise-pkg-nix-cli"
+name = "jdix"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "jdix, a Nix-compatible command for flakes built on mise-pkg"
-publish = false
 
 [[bin]]
 name = "jdix"

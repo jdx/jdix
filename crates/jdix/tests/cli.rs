@@ -43,10 +43,7 @@ fn version_names_the_program() {
     assert_success(&out);
     assert_eq!(
         stdout(&out),
-        format!(
-            "jdix {} (compatible with Nix 2.36.1)\n",
-            env!("CARGO_PKG_VERSION")
-        )
+        format!("jdix {} (Nix 2.36 compatible)\n", env!("CARGO_PKG_VERSION"))
     );
     let out = fx.nix().arg("--version").output().unwrap();
     assert_success(&out);

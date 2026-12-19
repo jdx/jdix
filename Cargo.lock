@@ -1850,6 +1850,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jdix"
+version = "0.0.3"
+dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "gix",
+ "hex",
+ "jiff 0.2.46",
+ "mise-pkg-nix-build",
+ "mise-pkg-nix-eval",
+ "mise-pkg-relocate",
+ "mise-pkg-store",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "usage-rs",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2251,27 +2272,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "zip",
-]
-
-[[package]]
-name = "mise-pkg-nix-cli"
-version = "0.0.3"
-dependencies = [
- "base64",
- "ed25519-dalek",
- "gix",
- "hex",
- "jiff 0.2.46",
- "mise-pkg-nix-build",
- "mise-pkg-nix-eval",
- "mise-pkg-relocate",
- "mise-pkg-store",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "usage-rs",
 ]
 
 [[package]]
