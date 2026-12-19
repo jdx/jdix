@@ -39,8 +39,13 @@ fn check_directory(directory: &File, path: &Path) -> io::Result<()> {
 
 impl Registry {
     /// Reclaim at most `limit` objects from one dedicated regular signed store.
-    /// Zero only finishes interrupted cleanup and observes grace. Like
-    /// [Self::with_candidates], authenticates everything again under one lock.
+    /// Zero only finishes interrupted cleanup and observes grace. Under one
+    /// lock it authenticates the journal of any interrupted cleanup, then
+    /// rechecks the signed metadata, reference graph and root metadata of
+    /// every installed tree, as [Self::observe] does. It hashes the full
+    /// contents of only the batch it selects, before saving grace history
+    /// or removing anything. Success is no integrity check of retained
+    /// trees: see [Self::objects].
     /// No saved plan or caller-selected paths are accepted. Multi-object cycles
     /// and their dependencies are deferred. Signed proofs survive reclamation.
     ///
@@ -55,7 +60,8 @@ impl Registry {
     /// the registry from the callback. A grace interval cannot replace a lease.
     ///
     /// On Linux this requires openat2 with RESOLVE_NO_XDEV. The lock spans
-    /// whole-store verification and cleanup. Bound the batch for busy stores.
+    /// the inventory checks, hashing of the batch and cleanup. Bound the
+    /// batch for busy stores.
     /// Returns WouldBlock if the store is busy. Errors may follow a committed
     /// prefix. Retry with fresh roots, even after a crash. An interrupted
     /// cleanup may block ordinary observations until recovered. Never remove
@@ -87,8 +93,9 @@ impl Registry {
     ///    then the store directory before releasing the lock.
     /// 3. With users still stopped, run this method with limit zero and
     ///    accurate roots. It authenticates the journal, confirms the detached
-    ///    name is absent and retires the journal. Verify inventory before
-    ///    resuming use. Keep the preserved tree for independent inspection
+    ///    name is absent and retires the journal. Verify the contents of the
+    ///    inventory before resuming use, for example with a warm
+    ///    [Self::install] of each root. Keep the preserved tree for independent inspection
     ///    and leave reclamation disabled on this filesystem.
     pub fn reclaim<'a>(
         &self,
