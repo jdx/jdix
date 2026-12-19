@@ -1,5 +1,6 @@
 use super::setup::{
-    ADD_NIX, FSTAB_LINE, FSTAB_NOTE, Host, MacHost, RootCommand, Volume, plan_for, status_for,
+    ADD_NIX, FSTAB_LINE, FSTAB_NOTE, Host, MacHost, RootCommand, VOLUME_RECORD, Volume, add_volume,
+    plan_for, status_for,
 };
 use super::*;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -431,7 +432,7 @@ fn plans_a_macos_setup_on_its_own_volume() {
             "/usr/bin/tee -a /etc/fstab <<< 'LABEL=mise-pkg-nix /nix apfs rw,nobrowse'",
             &add_nix(),
             "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util -t",
-            "/usr/sbin/diskutil apfs addVolume disk3 'Case-sensitive APFS' mise-pkg-nix -mountpoint /nix",
+            &RootCommand::new("/bin/sh", &["-c", &add_volume("disk3")]).to_string(),
             "/usr/sbin/diskutil mount -mountPoint /nix mise-pkg-nix",
             "/usr/sbin/diskutil enableOwnership /nix",
             "/usr/bin/mdutil -i off -d /nix",
@@ -457,7 +458,7 @@ fn macos_setup_asks_for_a_reboot_when_it_cannot_create_nix() {
         root.path(),
         MacHost {
             synthetic: Some("nix\n".into()),
-            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
+            fstab: Some(recorded_fstab()),
             ..clean_mac()
         },
     );
@@ -482,6 +483,7 @@ fn macos_status_after_an_update_reset_the_mount_point() {
     let root = store_root();
     let volume = Volume {
         device: "disk3s7".into(),
+        uuid: VOLUME_UUID.into(),
         mount_point: Some("/nix".into()),
         ownership: true,
         indexing_off: true,
@@ -493,7 +495,7 @@ fn macos_status_after_an_update_reset_the_mount_point() {
         20,
         Some(MacHost {
             synthetic: Some("nix\n".into()),
-            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
+            fstab: Some(recorded_fstab()),
             volume: Some(volume),
             at_nix: Some(VOLUME.into()),
             ..clean_mac()
@@ -556,7 +558,13 @@ fn setup_refuses_what_it_did_not_create() {
     ] {
         let error = plan_for(Action::Setup, &host).unwrap_err().to_string();
         assert!(error.contains(expected), "{error}");
-        assert!(matches!(status_for(&host), Status::Refused(_)));
+        // With FileVault on, nothing is set up yet: only creating is refused.
+        let status = status_for(&host);
+        if expected == "FileVault" {
+            assert!(matches!(status, Status::Absent), "{status}");
+        } else {
+            assert!(matches!(status, Status::Refused(_)), "{status}");
+        }
     }
     // Root, whom only the real host's entry point refuses, so that these
     // tests do not depend on who runs them.
@@ -625,6 +633,7 @@ fn plans_a_macos_teardown_that_keeps_other_entries() {
     let root = store_root();
     let volume = Volume {
         device: "disk3s7".into(),
+        uuid: VOLUME_UUID.into(),
         mount_point: Some("/nix".into()),
         ownership: true,
         indexing_off: true,
@@ -642,7 +651,8 @@ fn plans_a_macos_teardown_that_keeps_other_entries() {
     );
     let plan = plan_for(Action::Teardown, &host).unwrap();
     let fstab = "/usr/bin/sed -i '' -e '/^LABEL=mise-pkg-nix \\/nix apfs rw,nobrowse$/d' \
-                 -e '/^# mise-pkg added nix to \\/etc\\/synthetic\\.conf$/d' /etc/fstab";
+                 -e '/^# mise-pkg added nix to \\/etc\\/synthetic\\.conf$/d' \
+                 -e '/^# mise-pkg volume [0-9A-Fa-f-]*$/d' /etc/fstab";
     assert_eq!(
         pending(&plan),
         [
@@ -883,25 +893,17 @@ impl Runner for FakeMac<'_> {
                     return Err(io::Error::other("exit status: 253"));
                 }
             }
-            (
-                "/usr/sbin/diskutil",
-                [
-                    "apfs",
-                    "addVolume",
-                    "disk3",
-                    "Case-sensitive APFS",
-                    name,
-                    "-mountpoint",
-                    "/nix",
-                ],
-            ) => {
-                assert_eq!(*name, VOLUME);
+            ("/bin/sh", ["-c", script]) if *script == add_volume("disk3") => {
                 mac.volume = Some(Volume {
                     device: "disk3s7".into(),
+                    uuid: VOLUME_UUID.into(),
                     mount_point: Some("/nix".into()),
                     ..Volume::default()
                 });
                 mac.at_nix = Some(VOLUME.into());
+                mac.fstab
+                    .get_or_insert_default()
+                    .push_str(&format!("{VOLUME_RECORD}{VOLUME_UUID}\n"));
             }
             ("/usr/sbin/diskutil", ["mount", "-mountPoint", "/nix", VOLUME]) => {
                 mac.volume.as_mut().unwrap().mount_point = Some("/nix".into());
@@ -939,11 +941,12 @@ impl Runner for FakeMac<'_> {
                         .collect(),
                 );
             }
-            ("/usr/bin/sed", ["-i", "", "-e", _, "-e", _, "/etc/fstab"]) => {
+            ("/usr/bin/sed", ["-i", "", "-e", _, "-e", _, "-e", _, "/etc/fstab"]) => {
                 let text = mac.fstab.take().unwrap_or_default();
                 mac.fstab = Some(
                     text.lines()
                         .filter(|line| *line != FSTAB_LINE && *line != FSTAB_NOTE)
+                        .filter(|line| !line.starts_with(VOLUME_RECORD))
                         .map(|line| format!("{line}\n"))
                         .collect(),
                 );
@@ -1064,8 +1067,11 @@ fn an_unmounted_volume_is_checked_once_mounted() {
         uid(),
         MacHost {
             synthetic: Some("nix\n".into()),
-            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
-            volume: Some(Volume::default()),
+            fstab: Some(recorded_fstab()),
+            volume: Some(Volume {
+                uuid: VOLUME_UUID.into(),
+                ..Volume::default()
+            }),
             ..clean_mac()
         },
     ));
@@ -1083,7 +1089,10 @@ fn an_unmounted_volume_is_checked_once_mounted() {
         // The volume is still there.
         assert!(host.borrow().macos.as_ref().unwrap().volume.is_some());
         let mut host = host.borrow_mut();
-        host.macos.as_mut().unwrap().volume = Some(Volume::default());
+        host.macos.as_mut().unwrap().volume = Some(Volume {
+            uuid: VOLUME_UUID.into(),
+            ..Volume::default()
+        });
         fs::remove_file(root.path().join("nix/.mise-pkg-store")).unwrap();
     }
 }
@@ -1127,9 +1136,10 @@ fn filevault_only_blocks_creating_a_volume() {
         MacHost {
             filevault: Some(true),
             synthetic: Some("nix\n".into()),
-            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
+            fstab: Some(recorded_fstab()),
             volume: Some(Volume {
                 device: "disk3s7".into(),
+                uuid: VOLUME_UUID.into(),
                 mount_point: Some("/nix".into()),
                 ownership: true,
                 indexing_off: true,
@@ -1147,7 +1157,10 @@ fn filevault_only_blocks_creating_a_volume() {
             ..clean_mac()
         },
     );
-    assert!(matches!(status_for(&fresh), Status::Refused(_)));
+    // Nothing is set up there, and setup refuses to create the volume.
+    assert!(matches!(status_for(&fresh), Status::Absent));
+    let error = plan_for(Action::Setup, &fresh).unwrap_err().to_string();
+    assert!(error.contains("FileVault"), "{error}");
 }
 
 #[test]
@@ -1175,8 +1188,11 @@ fn steps_after_a_pending_mount_are_pending() {
         uid(),
         MacHost {
             synthetic: Some("nix\n".into()),
-            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
-            volume: Some(Volume::default()),
+            fstab: Some(recorded_fstab()),
+            volume: Some(Volume {
+                uuid: VOLUME_UUID.into(),
+                ..Volume::default()
+            }),
             ..clean_mac()
         },
     );
@@ -1269,6 +1285,7 @@ fn a_volume_setup_cannot_attribute_is_refused() {
         MacHost {
             volume: Some(Volume {
                 device: "disk3s7".into(),
+                uuid: VOLUME_UUID.into(),
                 ..Volume::default()
             }),
             ..clean_mac()
@@ -1293,9 +1310,10 @@ fn an_unknown_filevault_state_blocks_only_creating_a_volume() {
     let error = plan_for(Action::Setup, &mac(root.path(), unknown.clone())).unwrap_err();
     assert!(error.to_string().contains("cannot tell"), "{error}");
     let existing = MacHost {
-        fstab: Some(format!("{FSTAB_LINE}\n")),
+        fstab: Some(recorded_fstab()),
         volume: Some(Volume {
             device: "disk3s7".into(),
+            uuid: VOLUME_UUID.into(),
             ..Volume::default()
         }),
         ..unknown
@@ -1342,6 +1360,13 @@ fn an_import_never_recreates_a_store_removed_since_it_was_opened() {
     assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);
 }
 
+const VOLUME_UUID: &str = "47C57E14-2692-4D8F-9A8D-B8D0D5EE8B0B";
+
+/// fstab as setup leaves it once it has made the volume.
+fn recorded_fstab() -> String {
+    format!("{FSTAB_LINE}\n{VOLUME_RECORD}{VOLUME_UUID}\n")
+}
+
 fn add_nix() -> String {
     RootCommand::new("/bin/sh", &["-c", ADD_NIX]).to_string()
 }
@@ -1359,11 +1384,12 @@ fn adding_nix_records_only_an_edit_it_made() {
         let (syn, tab) = (syn.display(), tab.display());
         let mut script = ADD_NIX.to_owned();
         for (from, to) in [
-            ("' /etc/synthetic.conf", format!("' {syn}")),
-            ("nl /etc/synthetic.conf", format!("nl {syn}")),
-            (">> /etc/synthetic.conf", format!(">> {syn}")),
-            ("nl /etc/fstab", format!("nl {tab}")),
-            (">> /etc/fstab", format!(">> {tab}")),
+            // Quoted, so that a temporary path with spaces stays one word.
+            ("' /etc/synthetic.conf", format!("' '{syn}'")),
+            ("nl /etc/synthetic.conf", format!("nl '{syn}'")),
+            (">> /etc/synthetic.conf", format!(">> '{syn}'")),
+            ("nl /etc/fstab", format!("nl '{tab}'")),
+            (">> /etc/fstab", format!(">> '{tab}'")),
         ] {
             assert!(script.contains(from), "{from}");
             script = script.replace(from, &to);
@@ -1415,4 +1441,64 @@ fn an_empty_mount_point_left_by_teardown_is_nothing_set_up() {
         .unwrap();
     let host = mac(root.path(), clean_mac());
     assert!(matches!(status_for(&host), Status::Absent));
+}
+
+#[test]
+fn a_same_named_volume_without_setup_record_is_never_adopted() {
+    let root = tempfile::tempdir().unwrap();
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(root.path().join("nix"))
+        .unwrap();
+    // Setup wrote its fstab entry, then someone else's volume appeared under
+    // the same name before setup created one.
+    let foreign = Volume {
+        device: "disk3s9".into(),
+        uuid: "11111111-2222-3333-4444-555555555555".into(),
+        ..Volume::default()
+    };
+    let host = mac(
+        root.path(),
+        MacHost {
+            synthetic: Some("nix\n".into()),
+            fstab: Some(recorded_fstab()),
+            volume: Some(foreign.clone()),
+            ..clean_mac()
+        },
+    );
+    for action in [Action::Setup, Action::Teardown] {
+        let error = plan_for(action, &host).unwrap_err();
+        assert!(matches!(error, Refusal::NotOurs { .. }), "{error:?}");
+    }
+    assert!(matches!(status_for(&host), Status::Refused(_)));
+    // The same with only the fstab entry and no record at all.
+    let host = mac(
+        root.path(),
+        MacHost {
+            synthetic: Some("nix\n".into()),
+            fstab: Some(format!("{FSTAB_LINE}\n")),
+            volume: Some(foreign),
+            ..clean_mac()
+        },
+    );
+    assert!(plan_for(Action::Teardown, &host).is_err());
+}
+
+#[test]
+fn an_empty_mount_point_with_filevault_on_is_nothing_set_up() {
+    let root = tempfile::tempdir().unwrap();
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(root.path().join("nix"))
+        .unwrap();
+    for filevault in [Some(true), None] {
+        let host = mac(
+            root.path(),
+            MacHost {
+                filevault,
+                ..clean_mac()
+            },
+        );
+        assert!(matches!(status_for(&host), Status::Absent));
+    }
 }
