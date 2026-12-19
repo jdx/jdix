@@ -136,8 +136,10 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
 ];
 
 /// Names a prefix in [CODE_BEARING_PREFIXES] matches that are data:
-/// `GIT_CONFIG_NOSYSTEM` only tells Git to skip the system config.
-pub const DATA_EXCEPTIONS: &[&str] = &["GIT_CONFIG_NOSYSTEM"];
+/// `GIT_CONFIG_NOSYSTEM` only tells Git to skip the system config, and
+/// `LD_DYLD_PATH` is a setting of Nix's macOS linker wrapper, read only by
+/// the linker, like `NIX_LDFLAGS`. Neither dynamic loader reads it.
+pub const DATA_EXCEPTIONS: &[&str] = &["GIT_CONFIG_NOSYSTEM", "LD_DYLD_PATH"];
 
 /// Whether setting `name` makes a shell or an unrelated program run code
 /// the value chooses. See the module documentation.
@@ -267,6 +269,7 @@ mod tests {
             "LDFLAGS",
             "GIT_AUTHOR_NAME",
             "GIT_CONFIG_NOSYSTEM",
+            "LD_DYLD_PATH",
         ] {
             assert!(!is_code_bearing(name), "{name}");
             assert!(EnvPolicy::Denylist.allows(name), "{name}");
