@@ -85,13 +85,17 @@ impl Copy<'_> {
         names: &mut Vec<(Range<usize>, usize)>,
         tables: &mut Vec<Range<usize>>,
     ) -> io::Result<()> {
-        let version = &self.bytes[8..PRELUDE * 4];
+        let version = self.bytes.get(8..PRELUDE * 4).ok_or_else(malformed)?;
         let end = version.iter().position(|&b| b == 0).ok_or_else(malformed)?;
         if end == 0 || !version[..end].iter().all(u8::is_ascii_graphic) {
             return Err(malformed());
         }
         let headers = self.word(PRELUDE)?;
-        if headers < PRELUDE + HEADER + 1 || headers * 4 > self.bytes.len() {
+        if headers < PRELUDE + HEADER + 1
+            || headers
+                .checked_mul(4)
+                .is_none_or(|end| end > self.bytes.len())
+        {
             return Err(malformed());
         }
         let mut at = PRELUDE;
@@ -137,7 +141,7 @@ fn copies(bytes: &[u8]) -> io::Result<Vec<Copy<'_>>> {
         let copy = bytes.get(at..).filter(|b| b.len() >= (PRELUDE + 1) * 4);
         copy.and_then(|b| Some((b, endian(&b[..4])?, b[4], b[5..8].to_vec())))
     };
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(malformed());
     }
     let (_, first, flags, other) = prelude(0).ok_or_else(malformed)?;
@@ -152,8 +156,19 @@ fn copies(bytes: &[u8]) -> io::Result<Vec<Copy<'_>>> {
             endian: first,
         }]);
     }
+    // The first copy ends where the other starts, so it must hold its own
+    // prelude and every header its first header word counts.
+    let headers = Copy {
+        bytes,
+        base: 0,
+        endian: first,
+    }
+    .word(PRELUDE)?;
+    if headers < PRELUDE + HEADER + 1 || headers.checked_mul(4).is_none_or(|end| end > other) {
+        return Err(malformed());
+    }
     let (_, second, flags, _) = prelude(other).ok_or_else(malformed)?;
-    if other % 4 != 0
+    if !other.is_multiple_of(4)
         || flags & OTHER == 0
         || matches!(
             (first, second),
@@ -176,6 +191,22 @@ fn copies(bytes: &[u8]) -> io::Result<Vec<Copy<'_>>> {
     ])
 }
 
+/// The end of a store reference whose store directory ends at `at`: past
+/// the slash and the object name that follow, read detokenized.
+fn reference_end(bytes: &[u8], mut at: usize) -> usize {
+    if bytes.get(at) != Some(&b'/') {
+        return at;
+    }
+    at += 1;
+    while bytes.get(at).is_some_and(|&b| {
+        let b = detokenize(b);
+        b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
+    }) {
+        at += 1;
+    }
+    at
+}
+
 fn detokenize(b: u8) -> u8 {
     match b {
         DASH => b'-',
@@ -189,7 +220,7 @@ fn detokenize(b: u8) -> u8 {
 /// and returns whether any changed. A replacement must be printable ASCII,
 /// which needs no metafication and reads literally. A function name must
 /// stay as it was.
-pub(super) fn rewrite(
+pub(crate) fn rewrite(
     bytes: &mut [u8],
     mut rewrite: impl FnMut(&mut [u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
@@ -209,8 +240,11 @@ pub(super) fn rewrite(
             .chain(&tables)
             .any(|r| r.start <= range.start && range.end <= r.end)
     };
+    // The whole reference, through its object name, must lie in one name or
+    // string table. Otherwise the rewrite would see only part of it and
+    // leave the rest pointing at the store.
     for at in memchr::memmem::find_iter(bytes, store.as_bytes()) {
-        if !inside(&(at..at + store.len())) {
+        if !inside(&(at..reference_end(bytes, at + store.len()))) {
             return Err(unsupported("store reference outside zsh wordcode strings"));
         }
     }

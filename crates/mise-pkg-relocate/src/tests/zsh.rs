@@ -209,7 +209,31 @@ fn zsh_wordcode_refuses_references_it_cannot_place() {
     let mut swapped = good.clone();
     swapped[4] = 3;
     cases.push(swapped);
+    // Two preludes in opposite byte orders, the other copy starting inside
+    // the first one's prelude, so the first copy is shorter than its own
+    // prelude and headers. The first is from review.
+    for (other, flags) in [(8, [1, 3]), (12, [0, 2])] {
+        let mut overlapping = vec![0; 64];
+        overlapping[..4].copy_from_slice(&0x0405_0607_u32.to_le_bytes());
+        overlapping[4] = flags[0];
+        overlapping[5] = other;
+        let other = usize::from(other);
+        overlapping[other..other + 4].copy_from_slice(&0x0405_0607_u32.to_be_bytes());
+        overlapping[other + 4] = flags[1];
+        overlapping[other + 8..other + 18].copy_from_slice(b"/nix/store");
+        cases.push(overlapping);
+    }
     for mut data in cases {
         check(&mut data, ErrorKind::InvalidData);
     }
+    // A string table that ends inside its last store path: the rewrite would
+    // see only part of the reference and leave the rest in place.
+    let mut split = good.clone();
+    let word = |at: usize| u32::from_le_bytes(good[at * 4..at * 4 + 4].try_into().unwrap());
+    let (code, len, strs) = (word(12) as usize * 4, word(13) as usize, word(15) as usize);
+    let table = code + strs..code + len;
+    let last = table.start + memchr::memmem::rfind(&good[table], b"/nix/store").unwrap();
+    let cut = u32::try_from(last + 20 - code).unwrap();
+    split[52..56].copy_from_slice(&cut.to_le_bytes());
+    check(&mut split, ErrorKind::Unsupported);
 }

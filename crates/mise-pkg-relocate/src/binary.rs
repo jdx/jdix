@@ -1,6 +1,6 @@
 mod archive;
 pub(crate) mod python;
-mod zsh;
+pub(crate) mod zsh;
 
 use crate::{
     Report, invalid,

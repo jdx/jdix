@@ -50,6 +50,18 @@ pub mod fuzzing {
         let paths = Paths::new(prefix, closure)?;
         binary::rewrite(bytes, &paths, &mut Report::default())
     }
+
+    /// Rewrite store references in a zsh wordcode dump (`.zwc`) in place,
+    /// whatever its leading bytes, as relocation does once it recognizes
+    /// one. Returns whether any changed.
+    pub fn zsh_wordcode(
+        prefix: &Path,
+        closure: &[StoreObject],
+        bytes: &mut [u8],
+    ) -> io::Result<bool> {
+        let paths = Paths::new(prefix, closure)?;
+        binary::zsh::rewrite(bytes, |text| paths.rewrite(text))
+    }
 }
 
 /// Change when the naming scheme or transformation changes.
