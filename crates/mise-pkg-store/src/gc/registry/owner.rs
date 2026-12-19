@@ -188,7 +188,7 @@ impl Registry {
             if active.try_exists()? {
                 return Err(invalid("owner already in use").into());
             }
-            let archive = ensure_archive(&directory, &dir.0)?;
+            let archive = ensure_archive(&directory, dir.file())?;
             renameat_with(
                 CWD,
                 pending.path(),
@@ -199,7 +199,7 @@ impl Registry {
             .map_err(io::Error::from)?;
             pending.disable_cleanup(true);
             sync_directory(&archive)?;
-            sync_directory(&dir.0)?;
+            sync_directory(dir.file())?;
             save(&owner.id)?;
             renameat_with(
                 &archive,
@@ -216,7 +216,7 @@ impl Registry {
             pending.disable_cleanup(true);
             None
         };
-        if let Err(source) = sync(&dir.0).and_then(|()| {
+        if let Err(source) = sync(dir.file()).and_then(|()| {
             if let Some(archive) = archive {
                 sync_directory(&archive)?;
             }
@@ -248,7 +248,7 @@ impl Registry {
         let active = directory.join(owner.active());
         match read_record(&active) {
             Ok((_, record)) if record == owner.record => {
-                let archive = ensure_archive(&directory, &dir.0)?;
+                let archive = ensure_archive(&directory, dir.file())?;
                 renameat_with(
                     CWD,
                     active,
@@ -269,7 +269,7 @@ impl Registry {
             }
             Err(e) => return Err(e),
         }
-        sync_directory(&dir.0)
+        sync_directory(dir.file())
     }
 }
 

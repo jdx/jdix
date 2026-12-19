@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Signed, content-addressed package resolution indexes for mise"
 
 [dependencies]
+mise-pkg-core.workspace = true
 ed25519-dalek = { version = "3", default-features = false }
 hex = "0.4"
 serde.workspace = true

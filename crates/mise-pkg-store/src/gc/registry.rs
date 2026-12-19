@@ -233,7 +233,7 @@ impl Registry {
                 .mode(0o700)
                 .create(store.join(DIRECTORY))?;
         }
-        sync_directory(&dir.0)?;
+        sync_directory(dir.file())?;
         Ok(Self { store })
     }
 
@@ -287,7 +287,7 @@ impl Registry {
         store::verify_inventory_object(&self.store, object)?;
         // A concurrent installer can have renamed the tree but not yet
         // flushed the store. Persist its name before the record.
-        sync_directory(&activity.0)?;
+        sync_directory(activity.file())?;
         for kind in [RootKind::Receipt, RootKind::Pin] {
             let (name, expected) = encode(kind, object)?;
             match read_record(&directory.join(name)) {
@@ -352,7 +352,7 @@ impl Registry {
             Err(e) => return Err(e.into()),
         };
         let guard = StoreLock::shared(file)?;
-        sync_directory(&dir.0)?;
+        sync_directory(dir.file())?;
         Ok(guard)
     }
 

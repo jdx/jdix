@@ -135,7 +135,7 @@ impl Registry {
         external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
     ) -> io::Result<Reclaimed> {
         let observation = self.observation()?;
-        let store = &observation.activity.0;
+        let store = observation.activity.file();
         check_directory(store, &self.store)?;
         let registry = self.store.join(super::DIRECTORY);
         let parent = store::open_private(&registry)?;

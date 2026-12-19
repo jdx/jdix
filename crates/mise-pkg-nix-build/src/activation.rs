@@ -18,10 +18,10 @@
 //! Evaluations that read derivation outputs (import from derivation) or
 //! fetched sources at evaluation time are not cached. Any mismatch, unreadable entry or error is a miss, so the
 //! caller evaluates again; a lookup never returns a stale result.
-use crate::flock::Held;
 use crate::{
     BuildError, ClosureProfile, Installable, LocalFlake, ResolvedInstallable, TracedResolution,
 };
+use mise_pkg_core::FileLock;
 use mise_pkg_nix_eval::verified::{ClosureDerivation, FlakeClosure, LocalGitRevision};
 use mise_pkg_store::source::{Entry, LargeSource, SourceReads};
 use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
@@ -419,7 +419,7 @@ impl ActivationCache {
 
     // The directory's lock, which publication and collection hold. Without
     // `wait`, try briefly and return None if another process holds it.
-    fn lock(&self, wait: bool) -> io::Result<Option<Held<OwnedFd>>> {
+    fn lock(&self, wait: bool) -> io::Result<Option<FileLock>> {
         let lock = rustix::fs::openat(
             &self.fd,
             ".lock",
@@ -428,11 +428,11 @@ impl ActivationCache {
         )?;
         if wait {
             rustix::fs::flock(&lock, FlockOperation::LockExclusive)?;
-            return Ok(Some(Held::new(lock)));
+            return Ok(Some(FileLock::held(File::from(lock))));
         }
         for _ in 0..5 {
             match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(Some(Held::new(lock))),
+                Ok(()) => return Ok(Some(FileLock::held(File::from(lock)))),
                 Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
                     std::thread::sleep(Duration::from_millis(2));
                 }
