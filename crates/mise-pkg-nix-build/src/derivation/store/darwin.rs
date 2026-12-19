@@ -43,8 +43,9 @@ const BUILD: &str = "mise-pkg-build-";
 const FALLBACKS: usize = 64;
 
 /// The characters of a fallback private store directory's five, see
-/// [StorePlan::reserve]: 36^5, about 60 million names. Only lowercase, as
-/// the file system usually ignores case.
+/// [StorePlan::reserve]. Only lowercase, as the file system usually ignores
+/// case. At least one is a letter Nix's base-32 hashes never use, see
+/// [fallback_store_name].
 const STORE_CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 #[cfg(test)]
@@ -179,8 +180,9 @@ impl StorePlan {
     /// then uses `/tmp/` and five random characters instead, which no other
     /// user can predict, and a random build directory name, as the lock no
     /// longer covers the derivation's own: see [fallback_build_name]. Its
-    /// outputs then differ from other builds only where they record those
-    /// paths, which keep their lengths. A fallback name is only ever used
+    /// paths keep their lengths, but outputs can differ from other builds
+    /// wherever they record those paths or bytes derived from them, such as
+    /// a hash. A fallback name is only ever used
     /// fresh. Returns the store directory, its lock and the name of the
     /// build directory to create, which it records.
     fn reserve(&self) -> Result<(PathBuf, fs::File, String), BuildError> {
@@ -259,7 +261,7 @@ impl StorePlan {
                         own.display()
                     )));
                 }
-                store = Path::new("/tmp").join(random_name(STORE_CHARS, 5)?);
+                store = Path::new("/tmp").join(fallback_store_name()?);
                 build = fallback_build_name()?;
                 continue;
             }
@@ -981,6 +983,20 @@ fn random_name(chars: &[u8], len: usize) -> io::Result<String> {
         }
     }
     Ok(name)
+}
+
+/// Five characters of [STORE_CHARS] no other user can predict, with at
+/// least one of `e`, `o`, `t` and `u`, which Nix's base-32 hashes never
+/// contain. A fallback name is then never another derivation's own, so one
+/// that a build that did not finish leaves cannot block a derivation whose
+/// own name is free: 36^5 - 32^5, about 27 million names.
+fn fallback_store_name() -> io::Result<String> {
+    loop {
+        let name = random_name(STORE_CHARS, 5)?;
+        if name.bytes().any(|b| !super::NIX32.contains(&b)) {
+            return Ok(name);
+        }
+    }
 }
 
 /// A build directory name no other user can predict, as long as the

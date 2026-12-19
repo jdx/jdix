@@ -551,13 +551,16 @@ fn build_recording() -> (String, String) {
     (store.to_owned(), top.to_owned())
 }
 
-/// A fallback store directory: five random characters, not [MULTI]'s own.
+/// A fallback store directory: five random characters, never a hash
+/// prefix and so never [MULTI]'s or another derivation's own.
 fn fallback_store(name: &str) {
     assert_eq!(name.len(), 5, "{name}");
     assert!(
         name.bytes().all(|b| super::STORE_CHARS.contains(&b)),
         "{name}"
     );
+    // Never a derivation's own name.
+    assert!(name.bytes().any(|b| b"eotu".contains(&b)), "{name}");
     assert_ne!(format!("/tmp/{name}"), MULTI_STORE);
 }
 
