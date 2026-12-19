@@ -58,7 +58,7 @@ impl DevShellPlan {
             scratch,
             &[] as &[&OsStr],
             None,
-            Some(inputs),
+            Inputs::Reused(inputs),
         )?;
         let private = physical(scratch)?;
         super::DevShellEnv::parse(output, self.hook.as_deref(), private)
@@ -207,17 +207,13 @@ impl DevShellPlan {
         snapshot: Option<Snapshot<'_>>,
         source: Inputs<'_>,
     ) -> Result<Output, BuildError> {
-        let reuse = match source {
-            Inputs::Reused(inputs) => Some(inputs),
-            Inputs::Scratch | Inputs::System => None,
-        };
         if argv.first().is_none_or(|arg| {
             let program = arg.as_ref().as_encoded_bytes();
             program.is_empty() || program.starts_with(b"-") || program.contains(&b'/')
         }) {
             return Err(Invalid("expected a development command name".into()));
         }
-        self.launch_relocated(super::EXEC, scratch, argv, snapshot, reuse)
+        self.launch_relocated(super::EXEC, scratch, argv, snapshot, source)
     }
 
     /// Run setup, then the fixed `tail` script, over relocated inputs.
@@ -227,8 +223,12 @@ impl DevShellPlan {
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
         snapshot: Option<Snapshot<'_>>,
-        reuse: Option<&Path>,
+        source: Inputs<'_>,
     ) -> Result<Output, BuildError> {
+        let reuse = match source {
+            Inputs::Reused(inputs) => Some(inputs),
+            Inputs::Scratch | Inputs::System => None,
+        };
         private_dir(scratch)?;
         if let Some(inputs) = reuse {
             private_dir(inputs)?;
