@@ -47,6 +47,8 @@ NIX_ARCHIVE = f"nix-2.36.0-{HOST_SYSTEM}"
 NIX_ARCHIVE_SHA256, _NIX_EXECUTABLE = NIX_RELEASES.get(ARCH, NIX_RELEASES["x86_64"])
 NIX = f"/nix/store/{_NIX_EXECUTABLE}"
 TIMEOUT = 900
+# The limit of a package's smoke run.
+SMOKE_TIMEOUT = 30
 MEMORY = 24 << 30
 # The selection order of `nix build`, `nix develop` and `nix run`.
 CHAINS = {
@@ -1277,7 +1279,7 @@ def smoke(offline, row, args=("--version",)):
             # An absolute launcher: the environment's PATH is the package's.
             cmd = ["/usr/bin/sandbox-exec", "-p", profile, "--", program, *args]
             try:
-                rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, cwd=home, stdin=subprocess.DEVNULL,
+                rc = run_limited(cmd, SMOKE_TIMEOUT, 5, stdout=output, stderr=output, cwd=home, stdin=subprocess.DEVNULL,
                                  env={"HOME": str(home), "PATH": str(package / "bin"), "TMPDIR": str(home)})
             except OSError as error:
                 return {"status": "error", "program": program, "output": f"launch: {error}"}
@@ -1288,7 +1290,7 @@ def smoke(offline, row, args=("--version",)):
            "--ro-bind", str(prefix), str(prefix), "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
            "--setenv", "HOME", "/tmp", "--setenv", "PATH", str(package / "bin"), "--", program, *args]
     with tempfile.TemporaryFile() as output:
-        rc = run_limited(cmd, 30, 5, stdout=output, stderr=output, stdin=subprocess.DEVNULL)
+        rc = run_limited(cmd, SMOKE_TIMEOUT, 5, stdout=output, stderr=output, stdin=subprocess.DEVNULL)
         output.seek(0)
         text = output.read().decode(errors="replace").strip()
     return {"status": "ok" if rc == 0 else "error", "exit": rc, "program": program, "output": text[:300]}
