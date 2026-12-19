@@ -1,28 +1,106 @@
-01	numtide/flake-utils	cd489559845d81f673a12885576016c65cbe9363
-02	nix-community/nix-direnv	f60cfa9cb98ec7bb49b09e622c8b9df750627491
-03	oxalica/nil	205c8ba65a7f956d7837a710794001b3515c65ff
-04	zigtools/zls	ceb8d3f6a070cfd7b596406f799fbb693c3c92ff
-05	cachix/cachix	0e5079f8c5d18e8e3ec15c8dc88dbcc6da2341f2
-06	numtide/treefmt-nix	a6b1779a5e91ce6f4533c1dba3317c5f2d71510a
-07	helix-editor/helix	ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4
-08	pyproject-nix/uv2nix	c361746c7d630d98b972378290547c8d35542a7a
-09	nix-community/gomod2nix	6df2d275f3b204b528f41ae9679b30e08e183a70
-10	hercules-ci/flake-parts	63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc
-11	nix-community/nixd	5ce3654fb131be2bed7bf95e98a771127ab0fec6
-12	ghostty-org/ghostty	6f8ac8af1aa3eae3a4f97a46c2817161d74cf3a3
-13	ipetkov/crane	d998cece3aa3e1b6bbb405f361af53b7e3682406
-14	cachix/git-hooks.nix	98ad280009bf252197b1ea9f47830b1792c48659
-15	nix-community/poetry2nix	ce2369db77f45688172384bbeb962bc6c2ea6f94
-16	jj-vcs/jj	fcc66730f63476d316c3251766cd1c1730e33e53
-17	maralorn/nix-output-monitor	432a33fc9ec3b2b4a295e0f7b3a5fddbc061c0c7
-18	Mic92/sops-nix	c60841d57ffe90c58b845298e873b63cca15afdd
-19	numtide/devshell	9e29c63dde99a2d80c94b3d024c9768c01544558
-20	hyprwm/Hyprland	67d56b3587535fb5b83f1c72a9c5652b314954bf
-21	NixOS/nixfmt	e246543f35c47898390522b86fc125670ae8dc55
-22	cachix/devenv	e3f2634a300e0a638d8968863d83aa17b8b0d97a
-23	nix-community/nixvim	7a670a66c735f4d27b61975625582d535ae85644
-24	oxalica/rust-overlay	d7247da512f137bc56f529511a0fea50ec0b37b3
-25	haskell/haskell-language-server	1b9202cf26dd7a06d35807857cb569aa07acfb1d
-26	nix-community/disko	a4a30114d91417e1cb2e211418eb8a952cbfd760
-27	nix-community/naersk	16019d3366f609c2fe854f37c7adc62b35090ff2
-28	nix-community/fenix	921b377ea827e224bf2b590aabcd2c13fca0e744
+01	numtide/flake-utils	cd489559845d81f673a12885576016c65cbe9363	nix	plain	Flake helper library everyone imports; simplest real flake
+02	nix-community/nix-direnv	f60cfa9cb98ec7bb49b09e622c8b9df750627491	nix	flake-parts	direnv integration; flake-parts with treefmt and a shell
+03	oxalica/nil	205c8ba65a7f956d7837a710794001b3515c65ff	rust	plain	Nix language server; plain nixpkgs rustPlatform
+04	zigtools/zls	ceb8d3f6a070cfd7b596406f799fbb693c3c92ff	zig	plain	Zig language server; zig flake input for the toolchain
+05	cachix/cachix	0e5079f8c5d18e8e3ec15c8dc88dbcc6da2341f2	haskell	devenv	Binary cache client; flake-parts with devenv, crate2nix and git-hooks
+06	numtide/treefmt-nix	a6b1779a5e91ce6f4533c1dba3317c5f2d71510a	nix	plain	Formatter configuration library; flake checks only
+07	helix-editor/helix	ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4	rust	rust-overlay	Editor; rust-overlay toolchain with nixpkgs buildRustPackage
+08	pyproject-nix/uv2nix	c361746c7d630d98b972378290547c8d35542a7a	python	pyproject-nix	uv2nix itself; library flake with templates and checks
+09	nix-community/gomod2nix	6df2d275f3b204b528f41ae9679b30e08e183a70	go	flake-utils	gomod2nix itself; Go tool built with its own builder
+10	hercules-ci/flake-parts	63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc	nix	plain	flake-parts itself; module system for flakes
+11	nix-community/nixd	5ce3654fb131be2bed7bf95e98a771127ab0fec6	cpp	flake-parts	Nix language server; C++ against nix with flake-parts
+12	ghostty-org/ghostty	6f8ac8af1aa3eae3a4f97a46c2817161d74cf3a3	zig	zig-overlay,zon2nix	Terminal emulator; zig build with zon2nix
+13	ipetkov/crane	d998cece3aa3e1b6bbb405f361af53b7e3682406	rust	crane	crane itself; Rust builder library with checks
+14	cachix/git-hooks.nix	98ad280009bf252197b1ea9f47830b1792c48659	nix	plain	Pre-commit hooks framework; checks and a dev shell
+15	nix-community/poetry2nix	ce2369db77f45688172384bbeb962bc6c2ea6f94	python	flake-utils	poetry2nix itself; Python builder library with an app
+16	jj-vcs/jj	fcc66730f63476d316c3251766cd1c1730e33e53	rust	rust-overlay,flake-utils	Version control system; rust-overlay with crane-free rustPlatform
+17	maralorn/nix-output-monitor	432a33fc9ec3b2b4a295e0f7b3a5fddbc061c0c7	haskell	flake-utils	Build log viewer; nixpkgs haskellPackages
+18	Mic92/sops-nix	c60841d57ffe90c58b845298e873b63cca15afdd	nix	plain	Secrets management; NixOS modules plus Go tools
+19	numtide/devshell	9e29c63dde99a2d80c94b3d024c9768c01544558	nix	plain	numtide/devshell itself; dev shell framework
+20	hyprwm/Hyprland	67d56b3587535fb5b83f1c72a9c5652b314954bf	cpp	plain	Wayland compositor; cmake C++ with many hyprwm inputs
+21	NixOS/nixfmt	e246543f35c47898390522b86fc125670ae8dc55	haskell	plain	Official Nix formatter; nixpkgs haskellPackages
+22	cachix/devenv	e3f2634a300e0a638d8968863d83aa17b8b0d97a	nix	rust-overlay,flake-parts,crate2nix	devenv itself; Rust CLI with many inputs
+23	nix-community/nixvim	7a670a66c735f4d27b61975625582d535ae85644	nix	flake-parts	Neovim configured in Nix; large module evaluation
+24	oxalica/rust-overlay	d7247da512f137bc56f529511a0fea50ec0b37b3	rust	plain	Rust toolchain overlay; packages per toolchain
+25	haskell/haskell-language-server	1b9202cf26dd7a06d35807857cb569aa07acfb1d	haskell	flake-utils	Haskell language server; many GHC versions in dev shells
+26	nix-community/disko	a4a30114d91417e1cb2e211418eb8a952cbfd760	nix	plain	Disk partitioning tool; NixOS-adjacent shell script package
+27	nix-community/naersk	16019d3366f609c2fe854f37c7adc62b35090ff2	rust	fenix	naersk itself; Rust builder library
+28	nix-community/fenix	921b377ea827e224bf2b590aabcd2c13fca0e744	rust	plain	fenix itself; Rust toolchains from rust-lang manifests
+29	zed-industries/zed	cb38974d3f5cce7decb41cb55cef34ee4ffad113	rust	crane,rust-overlay,flake-parts	Large GUI editor; crane with flake-parts; heavy native deps (Vulkan, X11, Wayland)
+30	sxyazi/yazi	2e93ed7c780a6dbb134077b75c4e710161e8fbd6	rust	rust-overlay,flake-utils	Popular terminal file manager; rust-overlay toolchain with flake-utils
+31	eza-community/eza	471bfbc7b03cbac8c738e8d9050edb06ee79132a	rust	naersk,rust-overlay,flake-utils	ls replacement; naersk with fenix and many dev-tool inputs
+32	atuinsh/atuin	718cfb6fcddef3610fa24981468ac5b78a8f08ac	rust	crane,fenix,flake-parts	Shell history tool; crane with fenix inside flake-parts
+33	nushell/nushell	c1634abbd0d5100c5669e6042cd40f2242ea5002	rust	rust-overlay	Shell; rust-overlay toolchain in a plain mkShell
+34	DioxusLabs/dioxus	2f6dc6f6e2e9f166b36948c461da6a5ae1c7a21a	rust	crane,rust-overlay,flake-parts	App framework; crane with rust-overlay in flake-parts
+35	lldap/lldap	92e8ae2c949ba68b8008c4783128557f6e5d0a59	rust	crane,rust-overlay,flake-utils	LDAP server with a WASM frontend; crane with rust-overlay
+36	nickel-lang/nickel	ad5669bf135725665e611402359c33aea5621d0a	rust	crane,rust-overlay,flake-utils	Configuration language; crane, rust-overlay and pre-commit hooks
+37	topiary/topiary	26025af5115b272c355e6d117d498cf04069dee9	rust	crane,rust-overlay	Tree-sitter formatter; crane with rust-overlay and advisory-db
+38	orhun/git-cliff	39ddd9234954db36a1eedcba2233392c1d07b619	rust	rust-overlay,flake-utils	Changelog generator; rust-overlay and nixpkgs buildRustPackage
+39	casey/just	856a2d59d7994413b01884f0b40f606b3034b4c8	rust	flake-utils	Command runner; nixpkgs rustPlatform with flake-utils
+40	niri-wm/niri	042784b74fa9bcdb94818cd16d65a983981694e9	rust	plain	Wayland compositor; plain nixpkgs only, system libraries
+41	nix-community/comma	9b3a71ab510bf7ef4add3e0579f57331e0869ef0	rust	naersk,flake-utils	Nix CLI tool; naersk with fenix
+42	flox/flox	bf16f1b8179faf7ff4d157aef1b1bebcfb36cb69	rust	crane,fenix	Developer environment tool; crane with fenix and a large workspace
+43	DeterminateSystems/flake-checker	0d447e6737200f70e5a4f3ea138cddca7d3c8ab9	rust	crane,fenix	Small CLI; crane with fenix, two locked toolchains
+44	NixOS/nix-index	51eb1326291787e6adb60853ea84838a2f5d7986	rust	plain	File search for nixpkgs; nixpkgs rustPlatform, flake-compat
+45	nix-community/nh	83dd54a7ca29ee8f3fe3076fe76fd3cb061bdcdf	rust	plain	Nix helper CLI; nixpkgs only with a rust dev shell
+46	nix-community/nurl	26a08a548f78e97e1867a07871c9a5c7995e1d22	rust	plain	URL to fetcher CLI; nixpkgs rustPlatform
+47	serokell/deploy-rs	0dda8bf218e333833cb7490fab343f86c5e26237	rust	flake-utils	Deployment tool; nixpkgs rustPlatform with flake-utils
+48	tailscale/tailscale	7e37d3214635a18d15cc7ed2fcd7eed393509e54	go	plain	VPN client; buildGoModule with a vendor hash
+49	direnv/direnv	3d0b4ae1ed83064a10ada052949596e7463a8768	go	gomod2nix	Environment switcher; gomod2nix with flake-utils
+50	jesseduffield/lazygit	17c8c61c33ba6f58cf6370e1e80a0dd0048c3691	go	flake-parts	Git TUI; buildGoModule inside flake-parts with treefmt
+51	charmbracelet/gum	b4a8eceee6552a61d683934ff736b998e3d4c80b	go	flake-utils	Shell script UI tool; buildGoModule with flake-utils
+52	jetify-com/devbox	aba0eea09e1ce24be4fa16216a950361dd16b2c2	go	flake-utils	Nix-based dev environments; buildGoModule with flake-utils
+53	numtide/treefmt	c97ebc5065895c7fbd1b020ebff2cbc738635fbc	go	blueprint	Formatter multiplexer; buildGoModule in a blueprint flake
+54	peterldowns/nix-search-cli	ab0d5156c1e3b383c250ff273639cd3dea6de2d9	go	flake-utils	Search CLI; buildGoModule with nix-filter
+55	elves/elvish	26a8bd5c4ee1eb5c0a2d53578d0368de2b8b3274	go	gomod2nix	Shell; gomod2nix with flake-utils
+56	yorukot/superfile	2b56203e672cf29c08133e3d6216e49c42c0ab77	go	gomod2nix,flake-utils	File manager TUI; gomod2nix with flake-compat
+57	a-h/templ	9a0eb3c1ff5183003340005fd4d78fb34d465bfe	go	plain	Go HTML templating; buildGoModule with a version input
+58	Mic92/nixpkgs-review	331f59bce5e6b0db21847809191c1d4795f84192	python	flake-parts	Review tool; buildPythonApplication in flake-parts
+59	Mic92/nix-fast-build	3a7c919a5b51a119f00d0daea08468803e2a6526	python	flake-parts	Parallel build tool; buildPythonApplication in flake-parts
+60	nix-community/vulnix	df6fe51915a87956663c18e5a5b0443b8b39d652	python	flake-parts	Vulnerability scanner; python package with flake-parts and treefmt
+61	element-hq/synapse	2c2045facfb70de89bbaf98ab8d7f46bd4e6151a	python	rust-overlay,devenv	Matrix server; devenv shell with poetry, rust-overlay and services
+62	amperser/proselint	dbed789caae662d06c7c8a5a13dd31f1acd36f5c	python	uv2nix,pyproject-nix	Prose linter; uv2nix with pyproject build systems
+63	sshuttle/sshuttle	0e5edc83982339e95adae305c76b3e978cd8bb46	python	uv2nix,flake-utils,pyproject-nix	VPN over SSH; uv2nix with flake-utils
+64	kainctl/isd	da51e79f0efd9ccb23307862820aa880064d810b	python	uv2nix,pyproject-nix	systemd TUI; uv2nix packaging of a textual app
+65	laixintao/flameshow	ed06067c09aedf5d5ef839f61d1db279d162b32e	python	poetry2nix,flake-utils	Flamegraph TUI; poetry2nix with flake-utils
+66	sdaqo/anipy-cli	6d590c4b23e04dec1765481ccbf80ebc54267530	python	poetry2nix	CLI app; poetry2nix with treefmt
+67	pyproject-nix/build-system-pkgs	bdbc5f8dd2ad6136bb2ccecb14f6ec343965b194	python	uv2nix,pyproject-nix	uv2nix build-system overlay; flake checks and dev shell
+68	Effect-TS/effect	cbdb3bababf358b15b54ad912b5e7e8dc6b64ea6	node	plain	TypeScript monorepo; plain mkShell with node and pnpm
+69	oven-sh/bun	086e1593d2c1cc6bea017bb3a8760fe3983dbea3	node	flake-utils	JavaScript runtime; dev shell with zig, LLVM and cmake
+70	nix-community/cache-nix-action	28a439d9b579d91f6c9d691af790d2dbae328886	node	devshell,flake-parts	GitHub Action in TypeScript; numtide/devshell in flake-parts
+71	numtide/llm-agents.nix	b7486517f6ef1b14625c1a2aca64c7a4b7af5898	node	flake-parts,bun2nix	Packages many AI CLIs; bun2nix in flake-parts
+72	gitbutlerapp/gitbutler	20d584a375dc97930c6ff77865fdfcd479109ec6	node	rust-overlay,flake-utils	Tauri desktop app; rust-overlay plus node and playwright shells
+73	tree-sitter/tree-sitter	dd909459af39a0dabdbbf3762626f5bbd10bd7bb	c	plain	Parser generator; C library, Rust CLI and wasm in plain nixpkgs
+74	NixOS/nixos-homepage	ebcc9d3b087891233fb5f67e88c71e0a2a5f06fb	node	flake-parts	nixos.org website; multiple flake-parts partitions and node build
+75	jgm/pandoc	e16ddc4e79efd312cef68ad5a5c51d1e8a353c64	haskell	haskell-flake,flake-parts	Document converter; haskell-flake inside flake-parts
+76	PostgREST/postgrest	ea5de768009d0abea00517949899068378be4fdb	haskell	plain	REST server; haskellPackages with treefmt, postgres test shells
+77	hercules-ci/arion	6f44c47a397384daaf7e4ac072d371e1f11b2f72	haskell	haskell-flake,flake-parts	docker-compose in Nix; haskell-flake inside flake-parts
+78	srid/emanote	9d0103737216e5f36f3642eadb31e39dcb9c95f1	haskell	haskell-flake,flake-parts	Static site generator; haskell-flake with many source inputs
+79	srid/haskell-template	3269f92309a12a770a117375c7e5fe611ae37b5f	haskell	haskell-flake,flake-parts	Haskell project template; haskell-flake with fourmolu and git-hooks
+80	tweag/ormolu	f61653e76a1948e2f62791f44055136b10d2b397	haskell	haskell.nix,flake-utils	Haskell formatter; haskell.nix with import from derivation
+81	simplex-chat/simplex-chat	78a1f894d1ee3ad74c536f0a00958c52ab515495	haskell	haskell.nix,flake-utils	Messenger; haskell.nix with a large hackage index
+82	nmattia/niv	d02984a8b7543b1691e12f4ab2c117bd8648991f	haskell	flake-utils	Nix dependency tool; nixpkgs haskellPackages with flake-utils
+83	mitchellh/libxev	451a2bc03644c2b70fb28a808313d12989bfa8e3	zig	flake-utils,zig-overlay	Event loop library; zig-overlay toolchain with flake-utils
+84	mitchellh/zig-overlay	040be05efa74c910a69f1a0a48b647c98a48e5fa	zig	plain	Zig toolchain overlay; packages per Zig release
+85	rockorager/libvaxis	f1fed1a204f6f649cfca331728661f669532521d	zig	plain	TUI library; plain nixpkgs zig dev shell
+86	natecraddock/zf	e00f9e978b6a7126d1b35fa8ffd49b62042ad6f3	zig	plain	Fuzzy finder; nixpkgs zig hook build
+87	Cloudef/zig2nix	e56b4907c1a81838c64f5fc3bb1289c30edc4f16	zig	flake-utils	Zig packaging framework; flake-utils with zig toolchains
+88	NixOS/nix	2e17c04e91db2f2510f3409062781a30abc428cc	cpp	flake-parts	Nix itself; meson C++ build in flake-parts with many outputs
+89	NixOS/patchelf	2b4b49d36b62690860414dd127f567be4f1f3208	cpp	flake-parts	ELF patcher; autotools C++ in flake-parts
+90	Alexays/Waybar	5be86bc23f09cb9ae8d73cff5c56aa50c669e1cc	cpp	plain	Wayland bar; meson C++ with flake-compat
+91	hyprwm/hyprlock	b9567ea9b9928a1ead6d8b4f5e26d8018f583563	cpp	plain	Lock screen; cmake C++ with hyprwm library inputs
+92	hyprwm/hyprpaper	a37c13c44ce0be06dcb7c0e3d5c4ac334a5f8520	cpp	plain	Wallpaper daemon; cmake C++ with many hyprwm inputs
+93	NixOS/nix-eval-jobs	f0ca8d0e720cfda6960d4b7ea9d369a8be5cbb73	cpp	plain	Parallel evaluator; C++ linking against the nix input
+94	nix-community/nixGL	4306ae1d15adf3d386f1462b330d4f2648404711	cpp	flake-utils	OpenGL wrapper; nixpkgs with flake-utils and impure helpers
+95	ocaml/dune	8b0ca7f674e56472da927a32f9f81df9a62ef540	ocaml	plain	OCaml build system; nixpkgs ocamlPackages with an ocaml-trunk input
+96	ocaml/ocaml-lsp	1e344cdede9435f6477aabd2a1a9e0dbf2881e6c	ocaml	flake-utils	OCaml language server; ocaml-overlays with flake-utils
+97	leanprover/lean4	d633083e56e123dccdbeb6ca4e392fa47ad54e5a	lean	plain	Lean prover; cmake C++ shell with pinned older nixpkgs inputs
+98	jlesquembre/clj-nix	eeae5dabead4008fad393e02f7b9f5bcd9a763a2	clojure	devshell	Clojure packaging; numtide/devshell with fetcher data
+99	typelevel/typelevel-nix	1f2561b7cf5350c8324846015b33b085fbe21026	scala	devshell,flake-utils	Scala dev shells; numtide/devshell with JDK selection
+100	tadfisher/android-nixpkgs	8a59ee45de081b702b74fe11b86b4db26c08239a	android	devshell,flake-utils	Android SDK packages; numtide/devshell with flake-utils
+101	mrcjkb/rustaceanvim	ddc8048a1384e6d24095f70a6045fd0657772c2a	lua	flake-parts	Neovim plugin; flake-parts with neovim-nightly and git-hooks
+102	lumen-oss/lux	d037231baa3f73c8d0f85d0a45afb3bc5d84fffb	lua	crane,flake-parts	Lua package manager in Rust; crane in flake-parts
+103	nix-community/dream2nix	dd8a3ebbbfcfafc139dba1323a6c443ec034c9f5	nix	pyproject-nix	Packaging framework; flake-compat with pyproject-nix
+104	numtide/blueprint	2bf123541bd5024046f32299c9f8a6cc6bdd8a9f	nix	plain	Flake structure library; blueprint folder conventions
+105	nix-community/nix-unit	b3d16367c54621fd073aa8c1dd510042f771f624	nix	plain	Nix unit testing; C++ against nix with treefmt
+106	NixOS/nixos-search	0169479485c8d3beecda6c67160c3ff8b0cc3fd4	nix	flake-parts	search.nixos.org; Elm, Rust and Python in flake-parts
