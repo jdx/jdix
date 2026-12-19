@@ -1,4 +1,6 @@
 mod catalog;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod system_store;
 
 use mise_pkg_index::Manifest;
 use std::error::Error;
@@ -48,6 +50,8 @@ enum Command {
         release: String,
     },
     Catalog(catalog::Catalog),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    SystemStore(system_store::SystemStoreCommand),
     /// Generate a shell completion script
     #[usage(effect = "read")]
     Completion {
@@ -117,6 +121,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("{}", row.store_path);
         }
         Command::Catalog(catalog) => catalog.run()?,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::SystemStore(command) => command.run()?,
         Command::Completion { shell } => {
             let shell = Shell::from_name(&shell).ok_or("unsupported shell")?;
             print!("{}", Cli::completion_script(shell));

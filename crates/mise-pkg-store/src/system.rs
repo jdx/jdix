@@ -1,0 +1,315 @@
+//! An opt-in store at `/nix/store` itself, owned by the current user.
+//!
+//! By default mise-pkg keeps verbatim objects in a private store and
+//! publishes relocated copies, so nothing needs root. A user who prefers
+//! speed can instead dedicate `/nix/store` to mise-pkg: objects are then
+//! installed at their original paths and used there, with no relocation,
+//! no rewritten bytes and no Mach-O re-signing. It is single-user and has no
+//! daemon. Setting it up needs root once, through [setup] after the user
+//! has explicitly agreed. Nothing here selects this mode on its own: a
+//! caller opts in by passing [STORE] as the store directory.
+//!
+//! [SystemStore::open] refuses any `/nix/store` that mise-pkg did not set
+//! up for this user, and any sign of a Nix installation, so mise-pkg never
+//! writes into or takes over a store that Nix manages. Every installer in
+//! this crate that is handed a store under `/nix` runs the same check
+//! first.
+
+use rustix::process::geteuid;
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub mod setup;
+pub use setup::{Plan, Step, setup, teardown};
+
+/// The only store directory under `/nix` that mise-pkg accepts.
+pub const STORE: &str = "/nix/store";
+
+/// Written by [setup] as root. It names the user the store belongs to, so
+/// mise-pkg can tell its own store from one another tool created.
+pub const MARKER: &str = "/nix/.mise-pkg-store";
+
+const MARKER_VERSION: &str = "mise-pkg-store v1";
+
+/// Paths that only a Nix installation creates, relative to `/`. Any of them
+/// means `/nix` belongs to Nix, whatever its owner, so mise-pkg leaves it
+/// alone. The daemon's service definitions count even without a store: a
+/// daemon could start and adopt one.
+pub(crate) const NIX_EVIDENCE: &[&str] = &[
+    "nix/var/nix/db",
+    "nix/var/nix/daemon-socket",
+    "nix/var/nix/profiles",
+    "nix/var/nix/gcroots",
+    "nix/receipt.json",
+    "nix/nix-installer",
+    "Library/LaunchDaemons/org.nixos.nix-daemon.plist",
+    "Library/LaunchDaemons/systems.determinate.nix-daemon.plist",
+    "etc/systemd/system/nix-daemon.service",
+    "etc/systemd/system/nix-daemon.socket",
+    "usr/lib/systemd/system/nix-daemon.service",
+    "lib/systemd/system/nix-daemon.service",
+];
+
+/// Why `/nix/store` cannot be used as a mise-pkg system store.
+#[derive(Debug, thiserror::Error)]
+pub enum Refusal {
+    #[error(
+        "{} belongs to a Nix installation, so mise-pkg will not use /nix/store. \
+         mise-pkg never writes into a store that Nix manages",
+        evidence.display()
+    )]
+    NixInstallation { evidence: PathBuf },
+    #[error("{} does not exist. Set up the mise-pkg system store first", path.display())]
+    Missing { path: PathBuf },
+    #[error(
+        "{} was not set up by mise-pkg ({reason}). mise-pkg only uses a /nix/store it set up",
+        path.display()
+    )]
+    NotOurs { path: PathBuf, reason: String },
+    #[error(
+        "{} belongs to uid {owner}, not to the current user (uid {user})",
+        path.display()
+    )]
+    Foreign {
+        path: PathBuf,
+        owner: u32,
+        user: u32,
+    },
+    #[error("{} is unsafe: {reason}", path.display())]
+    Unsafe { path: PathBuf, reason: String },
+    #[error("cannot inspect {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl From<Refusal> for io::Error {
+    fn from(refusal: Refusal) -> Self {
+        let kind = match &refusal {
+            Refusal::Missing { .. } => io::ErrorKind::NotFound,
+            Refusal::Io { source, .. } => source.kind(),
+            _ => io::ErrorKind::PermissionDenied,
+        };
+        io::Error::new(kind, refusal)
+    }
+}
+
+/// A `/nix/store` that mise-pkg set up for the current user, checked when
+/// opened. Keep the check fresh: open it again for each operation.
+#[derive(Debug, Clone)]
+pub struct SystemStore {
+    root: PathBuf,
+}
+
+impl SystemStore {
+    /// Check `/nix/store`. It must be a real directory owned by the current
+    /// user with no access for anyone else, under a `/nix` that only root or
+    /// this user can change, next to the [MARKER] that [setup] wrote for this
+    /// user. Nothing may show a Nix installation (see [Refusal::NixInstallation]).
+    /// Nothing is created or changed.
+    pub fn open() -> Result<Self, Refusal> {
+        Self::open_in(Path::new("/"))
+    }
+
+    /// [Self::open] with every absolute path taken relative to `root`, for
+    /// tests. Only `/` gives a store usable at original store paths.
+    #[doc(hidden)]
+    pub fn open_in(root: &Path) -> Result<Self, Refusal> {
+        Self::open_for(root, geteuid().as_raw())
+    }
+
+    /// [Self::open_in] for the user `user`.
+    pub(crate) fn open_for(root: &Path, user: u32) -> Result<Self, Refusal> {
+        let at = |path: &str| root.join(path.trim_start_matches('/'));
+        if let Some(evidence) = nix_installation(root)? {
+            return Err(Refusal::NixInstallation { evidence });
+        }
+        let nix = at("/nix");
+        let meta = metadata(&nix)?;
+        trusted_directory(&nix, &meta, user)?;
+        check_marker(&at(MARKER), user)?;
+        let store = at(STORE);
+        let meta = metadata(&store)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(Refusal::Unsafe {
+                path: store,
+                reason: "expected a directory, not a link or file".into(),
+            });
+        }
+        if meta.uid() != user {
+            return Err(Refusal::Foreign {
+                path: store,
+                owner: meta.uid(),
+                user,
+            });
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(Refusal::Unsafe {
+                path: store,
+                reason: format!(
+                    "mode {:o} grants access to other users",
+                    meta.mode() & 0o777
+                ),
+            });
+        }
+        Ok(Self {
+            root: root.to_owned(),
+        })
+    }
+
+    /// The store directory, [STORE] for [Self::open].
+    pub fn path(&self) -> PathBuf {
+        self.root.join(STORE.trim_start_matches('/'))
+    }
+
+    /// Publish a local object that has no signed narinfo, such as a build
+    /// output, at its original path from its uncompressed NAR. The archive
+    /// must hash to `nar_size` and `nar_hash` (`sha256:<nix32>`), checked on
+    /// the extracted tree before publication. An object already at that path
+    /// must have the same hash, or this fails and leaves it alone. Links are
+    /// kept verbatim. The caller authenticates the object and its references.
+    /// Returns the object's path.
+    pub fn import_nar(
+        &self,
+        store_path: &str,
+        nar_size: u64,
+        nar_hash: &str,
+        nar: impl io::Read,
+    ) -> io::Result<PathBuf> {
+        crate::store::import_verbatim(&self.path(), store_path, (nar_size, nar_hash), nar)
+    }
+}
+
+/// Whether `path` spells the system store, [STORE]. It says nothing about
+/// whether that store may be used: see [SystemStore::open].
+pub fn is_system_store(path: &Path) -> bool {
+    path.as_os_str() == STORE
+}
+
+/// For an installer handed `store`: refuse every path under `/nix` except a
+/// valid [SystemStore], and say whether `store` is that store. A store
+/// outside `/nix` passes untouched, as before.
+pub(crate) fn guard(store: &Path) -> io::Result<bool> {
+    if !store.starts_with("/nix") {
+        return Ok(false);
+    }
+    if !is_system_store(store) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is under /nix. The only store there mise-pkg uses is {STORE}",
+                store.display()
+            ),
+        ));
+    }
+    SystemStore::open()?;
+    Ok(true)
+}
+
+/// The first path that shows a Nix installation under `root`, if any.
+pub fn nix_installation(root: &Path) -> Result<Option<PathBuf>, Refusal> {
+    for path in NIX_EVIDENCE {
+        let path = root.join(path);
+        match path.symlink_metadata() {
+            Ok(_) => return Ok(Some(path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // A directory we cannot search can hide the evidence.
+            Err(source) => return Err(Refusal::Io { path, source }),
+        }
+    }
+    Ok(None)
+}
+
+fn metadata(path: &Path) -> Result<fs::Metadata, Refusal> {
+    path.symlink_metadata().map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            Refusal::Missing {
+                path: path.to_owned(),
+            }
+        } else {
+            Refusal::Io {
+                path: path.to_owned(),
+                source,
+            }
+        }
+    })
+}
+
+/// A directory only root or `user` can change.
+fn trusted_directory(path: &Path, meta: &fs::Metadata, user: u32) -> Result<(), Refusal> {
+    let reason = if meta.file_type().is_symlink() || !meta.is_dir() {
+        "expected a directory, not a link or file".to_owned()
+    } else if meta.uid() != 0 && meta.uid() != user {
+        format!(
+            "owned by uid {}, neither root nor the current user",
+            meta.uid()
+        )
+    } else if meta.mode() & 0o022 != 0 {
+        format!("mode {:o} lets other users write", meta.mode() & 0o777)
+    } else {
+        return Ok(());
+    };
+    Err(Refusal::Unsafe {
+        path: path.to_owned(),
+        reason,
+    })
+}
+
+/// The marker's contents for `uid`.
+pub(crate) fn marker_text(uid: u32) -> String {
+    format!("{MARKER_VERSION}\nuid {uid}\n")
+}
+
+fn check_marker(path: &Path, user: u32) -> Result<(), Refusal> {
+    let not_ours = |reason: &str| Refusal::NotOurs {
+        path: path.to_owned(),
+        reason: reason.to_owned(),
+    };
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(not_ours("no marker file"));
+        }
+        Err(source) => {
+            return Err(Refusal::Io {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    };
+    if !meta.is_file()
+        || (meta.uid() != 0 && meta.uid() != user)
+        || meta.mode() & 0o022 != 0
+        || meta.len() > 64
+    {
+        return Err(Refusal::Unsafe {
+            path: path.to_owned(),
+            reason: "expected a small regular file that only root or this user can change".into(),
+        });
+    }
+    let text = fs::read_to_string(path).map_err(|source| Refusal::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    let owner = text
+        .strip_prefix(MARKER_VERSION)
+        .and_then(|rest| rest.strip_prefix("\nuid "))
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .and_then(|uid| uid.parse::<u32>().ok())
+        .ok_or_else(|| not_ours("unrecognized marker"))?;
+    if owner != user {
+        return Err(Refusal::Foreign {
+            path: path.to_owned(),
+            owner,
+            user,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

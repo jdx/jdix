@@ -22,11 +22,25 @@ fn run(plan: &DevShellPlan, _work: &Path) -> Result<std::process::Output, BuildE
 }
 
 /// macOS runs a command name from the shell's PATH in a relocated copy of
-/// the inputs. `sh` is stdenv's Bash, on PATH in every stdenv shell.
+/// the inputs, or in place in the system store. `sh` is stdenv's Bash, on
+/// PATH in every stdenv shell.
 #[cfg(target_os = "macos")]
 fn run(plan: &DevShellPlan, work: &Path) -> Result<std::process::Output, BuildError> {
     let scratch = private_dir(&work.join("x"))?;
-    plan.run_relocated_trusted(&scratch, &smoke_command("sh", &["sh", "-c", "echo dev-shell-ok"]))
+    let argv = smoke_command("sh", &["sh", "-c", "echo dev-shell-ok"]);
+    if system_store() {
+        plan.run_in_system_store_trusted(&scratch, &argv)
+    } else {
+        plan.run_relocated_trusted(&scratch, &argv)
+    }
+}
+
+/// With `REAL_FLAKES_SYSTEM_STORE` set, the store is the user's
+/// `/nix/store` (`mise-pkg system-store setup`) instead of a private
+/// directory under the work directory, and nothing is relocated. Empty it
+/// before a cold run.
+fn system_store() -> bool {
+    std::env::var_os("REAL_FLAKES_SYSTEM_STORE").is_some_and(|s| !s.is_empty())
 }
 
 /// The smoke result, with its `seconds`: `nix develop --command` times the
@@ -104,7 +118,9 @@ pub fn develop(args: &[String]) -> Value {
     let dir = |name: &str| private_dir(&work.join(name));
 
     let start = Instant::now();
-    let before = match dir("s0").map_err(BuildError::from).and_then(|store| {
+    let before = if system_store() {
+        json!({"status": "skipped"})
+    } else { match dir("s0").map_err(BuildError::from).and_then(|store| {
         root.dev_shell_recorded(&closure, &client, &store, |key| {
             mirror.get("cache", key, &format!("{CACHE}{key}"))
         })
@@ -115,9 +131,14 @@ pub fn develop(args: &[String]) -> Value {
             "error": err.to_string(),
             "seconds": start.elapsed().as_secs_f64(),
         }),
-    };
+    } };
 
-    let (store, builds) = match (dir("s"), dir("b")) {
+    let store = if system_store() {
+        Ok(std::path::PathBuf::from("/nix/store"))
+    } else {
+        dir("s")
+    };
+    let (store, builds) = match (store, dir("b")) {
         (Ok(store), Ok(builds)) => (store, builds),
         (Err(err), _) | (_, Err(err)) => return super::error_json("directories", &err),
     };
@@ -177,6 +198,7 @@ pub fn develop(args: &[String]) -> Value {
         // The shell hook never runs here; this only records that one exists.
         "hook": shell.shell_hook().is_some(),
         "warm": warm,
+        "system_store": system_store(),
         "mirror_requests": mirror.requests,
         "mirror_downloads": mirror.downloads,
     })

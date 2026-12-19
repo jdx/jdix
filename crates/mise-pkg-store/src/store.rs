@@ -99,8 +99,9 @@ fn install_recursive_nar(
     {
         return Err(invalid("source NAR does not match its store path"));
     }
-    if store.starts_with("/nix") || store.canonicalize()?.as_os_str() != store.as_os_str() {
-        return Err(invalid("expected a canonical private store outside /nix"));
+    crate::system::guard(store)?;
+    if store.canonicalize()?.as_os_str() != store.as_os_str() {
+        return Err(invalid("expected a canonical private store"));
     }
     let _activity = private_dir(store)?;
     let path = store.join(basename);
@@ -121,6 +122,33 @@ fn install_recursive_nar(
         }
     }
     Ok(InstalledSource { path, nar_hash })
+}
+
+/// Publish a local object, such as a build output, verbatim at
+/// `<store>/<name>` from its uncompressed NAR, which must hash to
+/// `(nar_size, nar_hash)`. An existing object must match the same hash.
+/// Links are kept as they are. References are the caller's to check.
+pub(crate) fn import_verbatim<R: Read>(
+    store: &Path,
+    store_path: &str,
+    expected: (u64, &str),
+    nar: R,
+) -> io::Result<PathBuf> {
+    crate::metadata::path_hash(store_path).ok_or_else(|| invalid("invalid store path"))?;
+    let basename = &store_path[PREFIX.len()..];
+    let _activity = private_dir(store)?;
+    let path = store.join(basename);
+    let links = nar::Links {
+        store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+    };
+    let open = || Ok(BufReader::new(nar));
+    let publication = install_archive(&path, &links, expected, false, None, || Ok(()), open)?;
+    if let Publication::Reused = publication {
+        crate::gc::check_reuse(store, basename)?;
+    }
+    Ok(path)
 }
 
 pub(crate) enum InstallEvent<'a> {
@@ -267,6 +295,21 @@ impl Client {
                 path: store.display().to_string(),
                 source,
             })?;
+        // A store under /nix must be the user's own system store, never one
+        // that Nix manages. Its objects sit at their original paths, where
+        // absolute links between them resolve, so it takes only the verbatim
+        // layout.
+        let system = crate::system::guard(&store).map_err(|source| Error::Store {
+            path: store.display().to_string(),
+            source,
+        })?;
+        if system && !verbatim {
+            return Err(Error::Store {
+                path: store.display().to_string(),
+                source: invalid("the system store holds objects verbatim only"),
+            }
+            .into());
+        }
         let Some(objects) = resolve_caches(roots, caches)? else {
             return Ok(None);
         };
@@ -839,7 +882,8 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
             .iter()
             .map(|p| &p[PREFIX.len()..])
             .collect(),
-        verbatim: false,
+        // The system store keeps every link as signed.
+        verbatim: crate::system::is_system_store(store),
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
     verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)

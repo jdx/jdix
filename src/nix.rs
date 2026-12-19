@@ -15,7 +15,7 @@ mod tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use {
     mise_pkg_relocate::{Report, has_safe_prefix_chars},
-    mise_pkg_store::{CacheSource, CachedObject, Client, Object, gc},
+    mise_pkg_store::{CacheSource, CachedObject, Client, Installed, Object, gc, system},
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
@@ -117,6 +117,28 @@ pub fn install<R: Read>(
     let report = relocate(store, &stage.tree, prefix, &closure)?;
     verify_and_publish(store, prefix, &reservation, stage, &report)?;
     Ok(report)
+}
+
+/// Verify and install the closure of `root` verbatim into the user's
+/// [system] store, `/nix/store` itself, where it is used in place: nothing
+/// is relocated, rewritten or signed again, so there is no prefix and no
+/// publication step. Returns the requested output first, then its
+/// dependencies, each at its original store path.
+///
+/// Call this only when the user opted in to the system store, which
+/// [system::setup] creates. It fails before fetching anything unless
+/// [system::SystemStore::open] accepts `/nix/store`, so it never writes into
+/// a store that Nix manages. The caller authenticates `root` and the cache
+/// as for [install]. Objects already in the store are verified again
+/// against their signed NAR hashes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn install_in_system_store<R: Read>(
+    client: &Client,
+    root: &str,
+    fetch: impl FnMut(&str) -> io::Result<R>,
+) -> Result<Vec<Installed>, InstallError> {
+    let store = system::SystemStore::open().map_err(io::Error::from)?;
+    Ok(client.install_verbatim(root, &store.path(), fetch)?)
 }
 
 // With the closure leased until the published prefix links it, record the

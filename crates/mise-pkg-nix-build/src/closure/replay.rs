@@ -120,6 +120,13 @@ impl LocalPackage {
         }
     }
 
+    /// The package at its original paths, for a plan whose store is the
+    /// user's system store, as [ClosurePlan::execute_in_system_store_trusted]
+    /// reports it. Nothing is relocated.
+    pub fn in_system_store(self) -> Result<super::SystemReport, BuildError> {
+        self.plan.system_report(self.result)
+    }
+
     /// Relocate the package as in [ClosurePlan::execute_trusted].
     pub fn relocate(self, output: &Path, prefix: &Path) -> Result<ClosureReport, BuildError> {
         let result = self.result;

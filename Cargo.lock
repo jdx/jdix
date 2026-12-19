@@ -1296,6 +1296,7 @@ dependencies = [
  "ed25519-dalek",
  "mise-pkg-catalog",
  "mise-pkg-index",
+ "mise-pkg-store",
  "serde_json",
  "tempfile",
  "usage-rs",
