@@ -37,6 +37,10 @@ class _AwsError(RuntimeError):
         super().__init__(f"AWS {operation} failed for {key}: {code}")
 
 
+class Missing(RuntimeError):
+    """The public origin has no object at this key (HTTP 404)."""
+
+
 class _R2:
     def __init__(self):
         account = os.environ.get("R2_ACCOUNT_ID", "")
@@ -241,7 +245,8 @@ def _public(key: str, limit: int) -> bytes:
         )
         with connection.getresponse() as response:
             if response.status != 200:
-                raise RuntimeError(f"public read of {key} returned HTTP {response.status}")
+                error = Missing if response.status == 404 else RuntimeError
+                raise error(f"public read of {key} returned HTTP {response.status}")
             data = response.read(limit + 1)
             if len(data) > limit:
                 raise RuntimeError(f"public bytes differ for {key}: oversized object")
@@ -294,6 +299,15 @@ def fetch_review_object(kind: str, digest: str, limit: int) -> bytes:
     data = _public(_review_key(kind, digest), limit)
     if sha256(data).hexdigest() != digest:
         raise ValueError(f"review object {kind}/{digest} does not match its digest")
+    return data
+
+
+def fetch_rows_array(digest: str) -> bytes:
+    """The published canonical array of approved rows with this digest. Only
+    rows approved before the per-tool tree have one."""
+    data = _public(f"rows/{_hex(digest)}.json", LIMIT)
+    if sha256(data).hexdigest() != digest:
+        raise ValueError("published rows do not match the reviewed array digest")
     return data
 
 

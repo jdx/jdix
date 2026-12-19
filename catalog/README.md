@@ -47,6 +47,18 @@ object by the digest its parent names and checks it before reading further.
 The Rust verifier then checks the whole tree, schema, count and contents
 before returning any rows. Fetches can share an object store, so a second
 review downloads only the objects it changes.
+
+If R2 does not serve the root a review names (HTTP 404), and only then, a
+fetch rebuilds the tree from the published canonical array at
+`rows/<rows_sha256>.json`. It checks that array's digest, bundles it with the
+Rust CLI and requires the rebuilt `review.json` to match the reviewed one
+byte for byte before verifying. Approvals from before the per-tool tree have
+such an array, so pull requests and main verify them without credentials.
+A missing or damaged object below a served root still fails closed. Each
+`nix-index` run on main checks whether the reviewed root is served. If not,
+after main passes Buildkite, it rebuilds the tree the same way and stages
+it, root last (`python3 -B -m catalog.rows ensure "$cli"`). A manual
+dispatch without `publish` does the same.
 For a tool and system with several approved resolutions, wrap exactly one
 as `{"preferred": <resolution>}`. The publisher signs the reviewed choice as
 the default while exact historical versions stay available. Native checks
@@ -70,6 +82,8 @@ discovery leaves those approvals in place and does not prevent renewal.
 
 ## Stage a manual pin change
 
+The daily workflow stages the trees it proposes. A change made by hand has
+no published array to rebuild from, so its tree must be staged before review.
 For a same-version rebuild, prepare the full proposed array, bundle it and
 list its changes as above. A maintainer with bucket write access checks
 the proposed revision and output, then stages the bytes from a trusted main
@@ -86,7 +100,8 @@ Staging verifies the whole bundle, then uploads only the tool objects and
 buckets that differ from the root in `catalog/review.json`, and the root
 last. If it cannot read that root it uploads every object. Each upload is
 confirmed through the public origin. Then copy `$work/bundle/review.json` to
-`catalog/review.json` for review, and include the `changes` output in the PR. Buildkite fetches the proposed object without credentials. Only
+`catalog/review.json` for review, and include the `changes` output in the PR.
+Buildkite fetches the proposed tree without credentials. Only
 the publisher on green main can turn reviewed pins into a signed snapshot.
 
 ## Publish or pause

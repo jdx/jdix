@@ -98,9 +98,65 @@ def approved(executable: Path, review: Path | None = None, store: Path | None = 
     review = REVIEW if review is None else review
     digest = r2.review_digest(review)
     with TemporaryDirectory() as tmp:
-        store = Path(tmp) if store is None else store
+        try:
+            _object(store or Path(tmp, "store"), "roots", digest)
+        except r2.Missing:
+            # Only an absent root, never a missing or damaged child, takes
+            # this path. The rebuilt tree must reproduce the review exactly.
+            print("The reviewed root is not staged: rebuilding it from the published rows",
+                  file=sys.stderr)
+            return verify(executable, review, rebuild(executable, review, Path(tmp, "rebuilt")))
+        store = Path(tmp, "store") if store is None else store
         fetch(digest, store)
         return verify(executable, review, store)
+
+
+def bundle(executable: Path, dest: Path, rows: Path) -> None:
+    subprocess.check_call(
+        [executable, "catalog", "bundle-rows", dest, rows],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env={}, timeout=300,
+    )
+
+
+def rebuild(executable: Path, review: Path, dest: Path) -> Path:
+    """Rebuild the tree a review names from the published canonical array
+    with its `rows_sha256`, and require the identical review descriptor.
+
+    This bridges approvals made before the per-tool tree, whose array is
+    published but whose tree may not be staged yet.
+    """
+    data = r2.fetch_rows_array(r2.approval_digest(review))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    rows = dest.parent / f"{dest.name}-rows.json"
+    rows.write_bytes(data)
+    bundle(executable, dest, rows)
+    if r2._read(dest / "review.json", 4096) != r2._read(review, 4096):
+        raise ValueError("the published rows do not rebuild the reviewed tree")
+    return dest
+
+
+def staged(review: Path | None = None) -> bool:
+    """Whether the public origin serves the root a review names. Staging
+    uploads the root last, so every object below it is already there."""
+    try:
+        r2.fetch_review_object("roots", r2.review_digest(REVIEW if review is None else review), r2.ROOT_LIMIT)
+    except r2.Missing:
+        return False
+    return True
+
+
+def ensure(executable: Path, review: Path | None = None) -> None:
+    """Stage the reviewed tree if its root is absent. Idempotent: objects
+    are immutable and content-addressed, and the root goes last."""
+    review = REVIEW if review is None else review
+    if staged(review):
+        print("The reviewed rows are already staged", file=sys.stderr)
+        return
+    with TemporaryDirectory() as tmp:
+        tree = rebuild(executable, review, Path(tmp, "bundle"))
+        stage(executable, tree, review)
+    if not staged(review):
+        raise RuntimeError("the reviewed root is still not served after staging")
 
 
 def diff(base: Path, bundle: Path, store: Path) -> list[tuple[str, list[tuple[str, str | None, str | None]]]]:
@@ -209,10 +265,14 @@ def describe(changed) -> str:
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "fetch":
         sys.stdout.buffer.write(approved(Path(sys.argv[2]).resolve()))
+    elif len(sys.argv) == 2 and sys.argv[1] == "staged":
+        print("true" if staged() else "false")
+    elif len(sys.argv) == 3 and sys.argv[1] == "ensure":
+        ensure(Path(sys.argv[2]).resolve())
     elif len(sys.argv) == 4 and sys.argv[1] == "stage":
         stage(Path(sys.argv[2]).resolve(), Path(sys.argv[3]))
     elif len(sys.argv) == 3 and sys.argv[1] == "changes":
         with TemporaryDirectory() as tmp:
             sys.stdout.write(describe(diff(REVIEW, Path(sys.argv[2]), Path(tmp))))
     else:
-        sys.exit("usage: python3 -m catalog.rows fetch CLI | stage CLI BUNDLE | changes BUNDLE")
+        sys.exit("usage: python3 -m catalog.rows fetch CLI | staged | ensure CLI | stage CLI BUNDLE | changes BUNDLE")

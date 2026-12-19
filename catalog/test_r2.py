@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from threading import Barrier
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from catalog import build, r2, rows
 
@@ -589,6 +589,119 @@ class RowsTest(unittest.TestCase):
         with patch.object(rows, "LISTED", 1):
             self.assertIn("…and 3 more", rows.describe(rows.diff(self.base, bundle, self.dir / "store")))
         self.assertEqual(rows.describe([]), "No tools changed.\n")
+
+    def unstaged(self):
+        """A review whose root R2 lacks, with its rows published as one array."""
+        array = compact([{"tool": t} for t in sorted(self.tools)])
+        digest = hashlib.sha256(array).hexdigest()
+        review = json.loads(self.base.read_bytes())
+        review["rows_sha256"] = digest
+        self.base.write_bytes(compact(review))
+        tree = dict(self.objects)
+        self.served = {f"rows/{digest}.json": array}
+
+        def rebuild(cli, dest, rows_path):
+            self.assertEqual((cli, rows_path.read_bytes()), (self.cli, array))
+            for key, data in tree.items():
+                (dest / key).parent.mkdir(parents=True, exist_ok=True)
+                (dest / key).write_bytes(data)
+            (dest / "review.json").write_bytes(self.base.read_bytes())
+        return rebuild, tree
+
+    def public_404(self, key, limit):
+        self.fetched.append(key)
+        if key not in self.served:
+            raise r2.Missing(f"public read of {key} returned HTTP 404")
+        return self.served[key][:limit + 1]
+
+    def test_an_unstaged_root_is_rebuilt_from_the_published_rows(self):
+        rebuild, _ = self.unstaged()
+
+        def check(cli, review, tree):
+            self.assertEqual((cli, review), (self.cli, self.base))
+            self.assertEqual((tree / "review.json").read_bytes(), self.base.read_bytes())
+            return b"verified"
+
+        with patch.object(r2, "_public", side_effect=self.public_404), \
+                patch.object(rows, "verify", side_effect=check) as verify, \
+                patch.object(rows, "bundle", side_effect=rebuild) as build, \
+                contextlib.redirect_stderr(io.StringIO()) as messages:
+            self.assertEqual(rows.approved(self.cli, self.base), b"verified")
+        self.assertIn("not staged", messages.getvalue())
+        build.assert_called_once()
+        verify.assert_called_once()
+
+    def test_a_rebuilt_tree_must_reproduce_the_review_exactly(self):
+        rebuild, _ = self.unstaged()
+
+        def different(cli, dest, rows_path):
+            rebuild(cli, dest, rows_path)
+            (dest / "review.json").write_bytes(self.base.read_bytes() + b"\n")
+
+        with patch.object(r2, "_public", side_effect=self.public_404), patch.object(rows, "verify") as verify, \
+                patch.object(rows, "bundle", side_effect=different), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "do not rebuild the reviewed tree"):
+                rows.approved(self.cli, self.base)
+        verify.assert_not_called()
+
+    def test_published_rows_must_match_the_reviewed_array_digest(self):
+        rebuild, _ = self.unstaged()
+        key = next(iter(self.served))
+        self.served[key] = b"[]"
+        with patch.object(r2, "_public", side_effect=self.public_404), patch.object(rows, "verify") as verify, \
+                patch.object(rows, "bundle", side_effect=rebuild) as build, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "reviewed array digest"):
+                rows.approved(self.cli, self.base)
+        build.assert_not_called()
+        verify.assert_not_called()
+
+    def test_only_an_absent_root_rebuilds_the_tree(self):
+        # A served root with a missing child, or a root that fails for any
+        # other reason, fails closed.
+        bucket = next(k for k in self.served if k.startswith("rows/buckets/"))
+        del self.served[bucket]
+        with patch.object(r2, "_public", side_effect=self.public_404), patch.object(rows, "verify") as verify, \
+                patch.object(rows, "bundle") as build:
+            with self.assertRaises(r2.Missing):
+                rows.approved(self.cli, self.base)
+            for failure in (RuntimeError("HTTP 500"), TimeoutError("timed out")):
+                with patch.object(r2, "_public", side_effect=failure), self.assertRaises(type(failure)):
+                    rows.approved(self.cli, self.base)
+        build.assert_not_called()
+        verify.assert_not_called()
+
+    def test_ensure_stages_an_absent_root_once_and_root_last(self):
+        rebuild, tree = self.unstaged()
+        uploads = []
+
+        def upload(kind, data):
+            uploads.append(kind)
+            self.served[f"rows/{kind}/{hashlib.sha256(data).hexdigest()}.json"] = data
+
+        with patch.object(r2, "_public", side_effect=self.public_404), patch.object(rows, "verify"), \
+                patch.object(rows, "bundle", side_effect=rebuild), \
+                patch.object(r2, "upload_review_object", side_effect=upload), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(rows.staged(self.base))
+            rows.ensure(self.cli, self.base)
+            self.assertTrue(rows.staged(self.base))
+            self.assertEqual(len(uploads), len({k for k in tree if not k.startswith("rows/buckets/")}) +
+                             len({k for k in tree if k.startswith("rows/buckets/")}))
+            self.assertEqual(uploads[-1], "roots")
+            uploads.clear()
+            rows.ensure(self.cli, self.base)
+        self.assertEqual(uploads, [])
+        with patch.object(r2, "_public", side_effect=RuntimeError("HTTP 500")), self.assertRaises(RuntimeError):
+            rows.staged(self.base)
+
+    def test_only_http_404_means_an_object_is_missing(self):
+        for status in (404, 403, 500):
+            connection = MagicMock()
+            connection.getresponse.return_value.__enter__.return_value.status = status
+            with self.subTest(status=status), patch.object(r2, "HTTPSConnection", return_value=connection), \
+                    self.assertRaises(RuntimeError) as raised:
+                r2._public("rows/roots/x.json", 1)
+            self.assertEqual(isinstance(raised.exception, r2.Missing), status == 404)
 
     def test_review_uploads_are_immutable_and_confirmed(self):
         data = b"[]"
