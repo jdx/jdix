@@ -107,6 +107,9 @@ fn apply(action: Action, dry_run: bool, yes: bool) -> Result<()> {
             Action::Setup => finish(action),
             Action::Teardown => {
                 println!("Nothing to remove");
+                for note in &plan.notes {
+                    println!("Note: {note}");
+                }
                 Ok(())
             }
         };

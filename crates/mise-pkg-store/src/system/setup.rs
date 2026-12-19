@@ -1374,7 +1374,17 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                         reason: "no marker shows that mise-pkg set it up".into(),
                     });
                 }
-                // Nothing here is attributable to mise-pkg.
+                // Nothing here is attributable to mise-pkg. An empty /nix,
+                // as setup leaves before it writes the marker or teardown
+                // after it removes it, may still be someone's mount point.
+                if fs::read_dir(host.at("/nix")).is_ok_and(|mut entries| entries.next().is_none()) {
+                    plan.notes.push(
+                        "An empty /nix remains, and nothing records that setup created it \
+                         (setup or teardown may have stopped part way), so it stays. If nothing \
+                         needs it, remove it with `sudo rmdir /nix`."
+                            .into(),
+                    );
+                }
                 return Ok(plan);
             }
             plan.steps.extend([Step::new(

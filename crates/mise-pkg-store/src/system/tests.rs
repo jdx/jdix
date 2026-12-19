@@ -612,11 +612,24 @@ fn linux_teardown_keeps_what_it_cannot_attribute() {
     fs::remove_file(root.path().join("nix/.mise-pkg-store")).unwrap();
     assert!(plan_for(Action::Teardown, &linux(root.path())).is_err());
     let clean = tempfile::tempdir().unwrap();
+    let plan = plan_for(Action::Teardown, &linux(clean.path())).unwrap();
+    assert!(plan.is_done() && plan.notes.is_empty());
+    // An empty /nix, as left when setup stopped before the marker or
+    // teardown stopped after removing it, stays, with a note that says so.
+    fs::create_dir(clean.path().join("nix")).unwrap();
+    let plan = plan_for(Action::Teardown, &linux(clean.path())).unwrap();
+    assert!(plan.is_done());
     assert!(
-        plan_for(Action::Teardown, &linux(clean.path()))
-            .unwrap()
-            .is_done()
+        plan.notes
+            .iter()
+            .any(|note| note.contains("sudo rmdir /nix")),
+        "{:?}",
+        plan.notes
     );
+    // A /nix holding anything else gets no such note.
+    fs::write(clean.path().join("nix/other"), "").unwrap();
+    let plan = plan_for(Action::Teardown, &linux(clean.path())).unwrap();
+    assert!(plan.is_done() && plan.notes.is_empty());
 }
 
 #[test]
