@@ -41,10 +41,19 @@ for mise_dev_name in \
     builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || exit 125
     if [[ $mise_dev_name == ?*Path && -n ${NIX_BUILD_TOP-} &&
         ${!mise_dev_name} == "$NIX_BUILD_TOP"/.attr-* && -f ${!mise_dev_name} ]]; then
-        mise_dev_attrs=${mise_dev_name%Path}
-        [[ -z ${!mise_dev_attrs+set} ]] || continue
+        # Setup's own export of the attribute wins; an unexported shell
+        # variable of that name does not reach the environment.
+        mise_dev_base=${mise_dev_name%Path}
+        if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
+            mise_dev_attrs=${!mise_dev_base@a}
+        else
+            mise_dev_attrs=$(builtin declare -p "$mise_dev_base" 2>/dev/null)
+            mise_dev_attrs=${mise_dev_attrs#declare -}
+            mise_dev_attrs=${mise_dev_attrs%% *}
+        fi
+        [[ $mise_dev_attrs != *x* ]] || continue
         IFS= builtin read -r -d '' mise_dev_value < "${!mise_dev_name}"
-        builtin printf 'E%s\0%s\0' "$mise_dev_attrs" "$mise_dev_value" || exit 125
+        builtin printf 'E%s\0%s\0' "$mise_dev_base" "$mise_dev_value" || exit 125
     fi
 done
 builtin printf 'F' || exit 125
@@ -348,10 +357,12 @@ mod tests {
         let top_str = top.path().to_str().unwrap();
         std::fs::write(top.path().join(".attr-0"), "a b\nc\n").unwrap();
         std::fs::write(top.path().join(".attr-1"), "unused").unwrap();
+        std::fs::write(top.path().join(".attr-2"), "from file").unwrap();
         let setup = format!(
             "export NIX_BUILD_TOP={top_str} textPath={top_str}/.attr-0 \
              keptPath={top_str}/.attr-1 kept=own mise_dev_name=theirs \
-             mise_dev_attrs=theirs PLAIN=1\n{CAPTURE}"
+             mise_dev_attrs=theirs PLAIN=1 localPath={top_str}/.attr-2\n\
+             local=unexported\n{CAPTURE}"
         );
         let output = std::process::Command::new("/bin/bash")
             .args(["--noprofile", "--norc", "-c", &setup])
@@ -362,6 +373,7 @@ mod tests {
         assert_eq!(env.variables["text"], "a b\nc\n");
         assert_eq!(env.variables["kept"], "own");
         assert_eq!(env.variables["PLAIN"], "1");
+        assert_eq!(env.variables["local"], "from file");
         for name in ["textPath", "keptPath", "mise_dev_name", "mise_dev_attrs"] {
             assert!(env.dropped.contains(&name.to_owned()), "{name}");
             assert!(!env.variables.contains_key(name), "{name}");
