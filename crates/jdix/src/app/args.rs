@@ -15,15 +15,15 @@ pub struct Globals {
     pub verbosity: i32,
     pub print_build_logs: bool,
     pub offline: bool,
-    pub refresh: bool,
     pub impure: bool,
     pub system: Option<String>,
     pub no_warn_dirty: bool,
     /// `--override-input input ref`, in order.
     pub overrides: Vec<(String, String)>,
     pub keep_going: bool,
-    pub max_jobs: Option<String>,
-    pub cores: Option<String>,
+    /// `--cores`, or `--option cores`. Builders see `NIX_BUILD_CORES=1`
+    /// whatever it says, so only a warning uses it.
+    pub cores: Option<u32>,
     pub help: bool,
     pub version: bool,
 }
@@ -52,7 +52,15 @@ const VALUE_FLAGS: &[&str] = &[
     "--max",
     "--flake",
     "--keep",
-    "-k",
+];
+
+// Globals that take one value, also written `--name=value`.
+const INLINE: &[&str] = &[
+    "--extra-experimental-features",
+    "--experimental-features",
+    "--system",
+    "--max-jobs",
+    "--cores",
 ];
 
 // Refused everywhere, with the reason the error gives.
@@ -135,14 +143,26 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
         }) {
             return Err(Error::Unsupported(format!("'{s}': {reason}")));
         }
+        let (s, mut inline) = match s.split_once('=') {
+            Some((flag, value)) if INLINE.contains(&flag) => (flag, Some(value.to_owned())),
+            _ => (s, None),
+        };
+        let mut value = |i: &mut usize| match inline.take() {
+            Some(value) => Ok(value),
+            None => next(i, s),
+        };
         match s {
             "--extra-experimental-features" | "--experimental-features" => {
-                next(&mut i, s)?;
+                value(&mut i)?;
             }
             "--option" => {
                 let name = next(&mut i, s)?;
                 let value = next(&mut i, s)?;
-                g.options.push((name, value));
+                match name.as_str() {
+                    "max-jobs" => max_jobs(&value)?,
+                    "cores" => g.cores = Some(cores(&value)?),
+                    _ => g.options.push((name, value)),
+                }
             }
             "--override-input" => {
                 let input = next(&mut i, s)?;
@@ -156,19 +176,28 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
             "--debug" => g.verbosity = g.verbosity.max(3),
             "-L" | "--print-build-logs" => g.print_build_logs = true,
             "--offline" => g.offline = true,
-            "--refresh" => g.refresh = true,
+            // jdix keeps no resolution of an unlocked reference: it resolves
+            // one again on every command, and caches only locked sources,
+            // verified by their hashes. There is nothing to refresh.
+            "--refresh" => {}
             "--impure" => g.impure = true,
             "--no-warn-dirty" => g.no_warn_dirty = true,
-            "--keep-going" => g.keep_going = true,
-            "--system" => g.system = Some(next(&mut i, s)?),
-            "-j" | "--max-jobs" => g.max_jobs = Some(next(&mut i, s)?),
-            "--cores" => g.cores = Some(next(&mut i, s)?),
+            // `develop -k <name>` is `--keep`; everywhere else `-k` is
+            // `--keep-going`.
+            "-k" if command.first().map(String::as_str) == Some("develop") => {
+                out.words.push("--keep".into());
+                out.words.push(next(&mut i, s)?.into());
+            }
+            "-k" | "--keep-going" => g.keep_going = true,
+            "--system" => g.system = Some(value(&mut i)?),
+            "-j" | "--max-jobs" => max_jobs(&value(&mut i)?)?,
+            "--cores" => g.cores = Some(cores(&value(&mut i)?)?),
             "--help" => g.help = true,
             "--version" => g.version = true,
             // `-h` is help everywhere except path-info, where it means
             // human-readable sizes.
             "-h" if command.first().map(String::as_str) != Some("path-info") => g.help = true,
-            _ if VALUE_FLAGS.contains(&s) && !(s == "-k" && command.is_empty()) => {
+            _ if VALUE_FLAGS.contains(&s) => {
                 out.words.push(word.clone());
                 if let Some(value) = argv.get(i + 1) {
                     out.words.push(value.clone());
@@ -198,6 +227,28 @@ pub fn split(argv: &[OsString]) -> Result<Split, Error> {
         i += 1;
     }
     Ok(out)
+}
+
+/// Check a `max-jobs` value. jdix builds one derivation at a time, which
+/// any limit of one or more allows. 0 would forbid local builds, and jdix
+/// has no remote builders to take them.
+fn max_jobs(value: &str) -> Result<(), Error> {
+    match value.parse::<u32>() {
+        Ok(0) => Err(Error::Unsupported(
+            "'max-jobs = 0': it forbids local builds, and jdix has no remote builders".into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(_) if value == "auto" => Ok(()),
+        Err(_) => Err(Error::Usage(format!(
+            "invalid value '{value}' for 'max-jobs'"
+        ))),
+    }
+}
+
+fn cores(value: &str) -> Result<u32, Error> {
+    value
+        .parse()
+        .map_err(|_| Error::Usage(format!("invalid value '{value}' for 'cores'")))
 }
 
 /// A Nix-compatible command for flakes
@@ -536,6 +587,81 @@ mod tests {
     fn refused_flags() {
         assert!(matches!(
             split(&words(&["build", "--store", "ssh://x"])),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn max_jobs_must_allow_a_local_build() {
+        for argv in [
+            &["build", "-j", "0", "."][..],
+            &["--max-jobs", "0", "build"],
+            &["build", "--option", "max-jobs", "0"],
+        ] {
+            assert!(
+                matches!(split(&words(argv)), Err(Error::Unsupported(_))),
+                "{argv:?}"
+            );
+        }
+        assert!(matches!(
+            split(&words(&["build", "-j", "many"])),
+            Err(Error::Usage(_))
+        ));
+        for value in ["1", "8", "auto"] {
+            let parts = split(&words(&["build", "--max-jobs", value, "."])).unwrap();
+            assert_eq!(parts.words, words(&["build", "."]));
+            assert!(parts.globals.options.is_empty());
+        }
+    }
+
+    #[test]
+    fn cores_are_numbers() {
+        let parts = split(&words(&["build", "--cores", "8"])).unwrap();
+        assert_eq!(parts.globals.cores, Some(8));
+        let parts = split(&words(&["--option", "cores", "0", "build"])).unwrap();
+        assert_eq!(parts.globals.cores, Some(0));
+        assert!(parts.globals.options.is_empty());
+        assert!(matches!(
+            split(&words(&["build", "--cores", "all"])),
+            Err(Error::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn k_is_keep_going_except_in_develop() {
+        let parts = split(&words(&["build", "-k", "-L", "."])).unwrap();
+        assert!(parts.globals.keep_going && parts.globals.print_build_logs);
+        assert_eq!(parts.words, words(&["build", "."]));
+        let parts = split(&words(&["-k", "build"])).unwrap();
+        assert!(parts.globals.keep_going);
+        let parts = split(&words(&["develop", "-i", "-k", "HOME", "."])).unwrap();
+        assert!(!parts.globals.keep_going);
+        assert_eq!(
+            parts.words,
+            words(&["develop", "-i", "--keep", "HOME", "."])
+        );
+        let Command::Develop(develop) = super::super::parse(&parts.words).unwrap().command else {
+            panic!("expected develop");
+        };
+        assert_eq!(develop.keep, ["HOME"]);
+    }
+
+    #[test]
+    fn globals_take_inline_values() {
+        let parts = split(&words(&[
+            "build",
+            "--system=aarch64-linux",
+            "--max-jobs=2",
+            "--cores=4",
+            "--extra-experimental-features=nix-command flakes",
+            ".",
+        ]))
+        .unwrap();
+        assert_eq!(parts.globals.system.as_deref(), Some("aarch64-linux"));
+        assert_eq!(parts.globals.cores, Some(4));
+        assert_eq!(parts.words, words(&["build", "."]));
+        assert!(matches!(
+            split(&words(&["build", "--max-jobs=0"])),
             Err(Error::Unsupported(_))
         ));
     }

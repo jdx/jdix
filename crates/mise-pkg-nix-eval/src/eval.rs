@@ -205,6 +205,9 @@ struct Eval<'a> {
     fetched: fetch_tree::Fetched<'a>,
     #[cfg(feature = "verified-sources")]
     builtin_fields: Option<Rc<Fields<'a>>>,
+    // `builtins` is the whole pure set without recording derivations.
+    #[cfg(feature = "verified-sources")]
+    namespace: bool,
     derivations: bool,
     target: Option<crate::CompatibilityTarget>,
     // Variables `builtins.getEnv` may read. Only an impure caller supplies
@@ -276,6 +279,7 @@ pub(crate) fn print<'a>(
 ) -> Result<crate::Printed> {
     let (mut eval, _) = Eval::new_archive(root, bundle, target, limits)?;
     eval.environment = request.environment;
+    eval.namespace = true;
     let result = (|| {
         let id = eval.extra_expression(request.expression)?;
         let mut head = eval.force(id, 0)?;
@@ -367,6 +371,8 @@ impl<'a> Eval<'a> {
             fetched: Default::default(),
             #[cfg(feature = "verified-sources")]
             builtin_fields: None,
+            #[cfg(feature = "verified-sources")]
+            namespace: false,
             derivations,
             target: None,
             environment: None,

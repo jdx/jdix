@@ -80,11 +80,12 @@ impl Config {
         if let Some(accept) = globals.accept_flake_config {
             config.accept_flake_config = accept;
         }
-        config.refuse_flake_config = globals.accept_flake_config == Some(false)
-            || globals
-                .options
-                .iter()
-                .any(|(name, value)| name == "accept-flake-config" && value == "false");
+        config.refuse_flake_config = refused(globals);
+        if let Some(cores) = globals.cores.filter(|&n| n != 1) {
+            super::warn(&format!(
+                "jdix ignores 'cores = {cores}': builders always see NIX_BUILD_CORES=1"
+            ));
+        }
         if globals.no_warn_dirty {
             config.warn_dirty = false;
         }
@@ -244,6 +245,23 @@ impl Config {
     }
 }
 
+/// Whether this command line refuses flake settings: its last word on
+/// `accept-flake-config`, where the dedicated flags win over `--option`.
+fn refused(globals: &Globals) -> bool {
+    let option = || {
+        globals
+            .options
+            .iter()
+            .rev()
+            .find(|(name, _)| name.strip_prefix("extra-").unwrap_or(name) == "accept-flake-config")
+            .map(|(_, value)| value == "false")
+    };
+    match globals.accept_flake_config {
+        Some(accept) => !accept,
+        None => option().unwrap_or(false),
+    }
+}
+
 fn files() -> Vec<PathBuf> {
     let env = |name| std::env::var_os(name).filter(|v| !v.is_empty());
     let mut files = vec![
@@ -357,6 +375,26 @@ mod tests {
         c.read_text("max-jobs = 4\nsandbox = true\n", Path::new("/"), 0)
             .unwrap();
         assert!(c.ignored.contains("sandbox"));
+    }
+
+    #[test]
+    fn the_last_command_line_answer_decides_a_refusal() {
+        let options = |values: &[&str]| {
+            values
+                .iter()
+                .map(|v| ("accept-flake-config".to_owned(), v.to_string()))
+                .collect()
+        };
+        let globals = |accept, values: &[&str]| Globals {
+            accept_flake_config: accept,
+            options: options(values),
+            ..Globals::default()
+        };
+        assert!(!refused(&globals(None, &[])));
+        assert!(refused(&globals(None, &["true", "false"])));
+        assert!(!refused(&globals(None, &["false", "true"])));
+        assert!(refused(&globals(Some(false), &["true"])));
+        assert!(!refused(&globals(Some(true), &["false"])));
     }
 
     #[test]

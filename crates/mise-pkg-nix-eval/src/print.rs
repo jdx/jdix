@@ -125,14 +125,28 @@ impl Printed {
     /// `cannot coerce an integer to a string: 42`. A path fails because
     /// Nix would copy it to the store.
     pub fn to_raw(&self) -> Result<String, RenderError> {
+        self.raw(&self.containers(), &mut Vec::new())
+    }
+
+    fn raw<'p>(
+        &'p self,
+        containers: &[&'p Self],
+        open: &mut Vec<*const Self>,
+    ) -> Result<String, RenderError> {
         match self {
             Self::String(text) => Ok(text.clone()),
             Self::Derivation {
                 out_path: Some(path),
                 ..
             } => Ok(path.clone()),
+            Self::Repeated(index) => Self::target(*index, containers, open)?.raw(containers, open),
             Self::Attrs(attrs) if attrs.contains_key("__toString") => Err(unsupported_hook()),
-            Self::Attrs(attrs) if attrs.contains_key("outPath") => attrs["outPath"].to_raw(),
+            Self::Attrs(attrs) if attrs.contains_key("outPath") => {
+                open.push(self);
+                let raw = attrs["outPath"].raw(containers, open);
+                open.pop();
+                raw
+            }
             Self::Path(_) => Err(RenderError(
                 "printing a path as raw output would copy it to the store, which is unsupported"
                     .into(),
@@ -180,6 +194,22 @@ impl Printed {
         out
     }
 
+    // The container a Repeated marker names. A cycle back to an enclosing
+    // value has no finite conversion.
+    fn target<'p>(
+        index: usize,
+        containers: &[&'p Self],
+        open: &[*const Self],
+    ) -> Result<&'p Self, RenderError> {
+        let target = *containers
+            .get(index)
+            .ok_or_else(|| RenderError("invalid repeated value".into()))?;
+        if open.contains(&std::ptr::from_ref(target)) {
+            return Err(RenderError("infinite recursion encountered".into()));
+        }
+        Ok(target)
+    }
+
     fn json<'p>(
         &'p self,
         containers: &[&'p Self],
@@ -209,14 +239,7 @@ impl Printed {
                 return Err(RenderError("cannot convert a function to JSON".into()));
             }
             Self::Repeated(index) => {
-                let target = *containers
-                    .get(*index)
-                    .ok_or_else(|| RenderError("invalid repeated value".into()))?;
-                // A cycle back to an enclosing value has no finite JSON.
-                if open.contains(&std::ptr::from_ref(target)) {
-                    return Err(RenderError("infinite recursion encountered".into()));
-                }
-                return target.json(containers, open, out);
+                return Self::target(*index, containers, open)?.json(containers, open, out);
             }
             Self::Attrs(attrs) => {
                 if attrs.contains_key("__toString") {
