@@ -20,10 +20,12 @@ fn store_root() -> tempfile::TempDir {
         fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(nix.join("store"))
-        .unwrap();
+    for dir in ["store", ".mise-pkg-state-store"] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(nix.join(dir))
+            .unwrap();
+    }
     root
 }
 
@@ -260,7 +262,7 @@ impl Runner for NoEffect {
     }
 }
 
-const LINUX_SETUP: [&str; 8] = [
+const LINUX_SETUP: [&str; 11] = [
     "/bin/mkdir -p /nix",
     "/bin/chown 0:0 /nix",
     "/bin/chmod 0755 /nix",
@@ -269,6 +271,9 @@ const LINUX_SETUP: [&str; 8] = [
     "/bin/mkdir -p /nix/store",
     "/bin/chown 1000:100 /nix/store",
     "/bin/chmod 0700 /nix/store",
+    "/bin/mkdir -p /nix/.mise-pkg-state-store",
+    "/bin/chown 1000:100 /nix/.mise-pkg-state-store",
+    "/bin/chmod 0700 /nix/.mise-pkg-state-store",
 ];
 
 #[test]
@@ -305,12 +310,15 @@ fn setup_runs_only_what_is_left_and_then_nothing() {
             "/bin/mkdir -p /nix/store",
             &format!("/bin/chown {}:100 /nix/store", uid()),
             "/bin/chmod 0700 /nix/store",
+            "/bin/mkdir -p /nix/.mise-pkg-state-store",
+            &format!("/bin/chown {}:100 /nix/.mise-pkg-state-store", uid()),
+            "/bin/chmod 0700 /nix/.mise-pkg-state-store",
         ]
     );
     let Status::Partial { pending, reboot } = status_for(&host) else {
         panic!("{:?}", status_for(&host));
     };
-    assert_eq!(pending.len(), 4);
+    assert_eq!(pending.len(), 7);
     assert!(!reboot);
 
     let mut runner = FakeRoot::new(root.path());
@@ -322,6 +330,8 @@ fn setup_runs_only_what_is_left_and_then_nothing() {
             "/bin/chmod 0644 /nix/.mise-pkg-store",
             "/bin/mkdir -p /nix/store",
             "/bin/chmod 0700 /nix/store",
+            "/bin/mkdir -p /nix/.mise-pkg-state-store",
+            "/bin/chmod 0700 /nix/.mise-pkg-state-store",
         ]
     );
     assert!(status_for(&host).is_healthy());
@@ -351,6 +361,7 @@ fn teardown_reverses_setup() {
         pending(&teardown),
         [
             "/bin/rm -rf --one-file-system /nix/store",
+            "/bin/rm -rf --one-file-system /nix/.mise-pkg-state-store",
             "/bin/rm -f -d /nix/.mise-pkg-store /nix",
         ]
     );
@@ -444,6 +455,9 @@ fn plans_a_macos_setup_on_its_own_volume() {
             "/bin/mkdir -p /nix/store",
             "/usr/sbin/chown 501:20 /nix/store",
             "/bin/chmod 0700 /nix/store",
+            "/bin/mkdir -p /nix/.mise-pkg-state-store",
+            "/usr/sbin/chown 501:20 /nix/.mise-pkg-state-store",
+            "/bin/chmod 0700 /nix/.mise-pkg-state-store",
         ]
     );
     assert_eq!(pending(&plan).len(), plan.steps.len());
@@ -1562,4 +1576,65 @@ fn the_volume_record_goes_on_its_own_line() {
         fs::read_to_string(&fstab).unwrap(),
         format!("{FSTAB_LINE}\nUUID=1 /other apfs rw\n{VOLUME_RECORD}{VOLUME_UUID}\n")
     );
+}
+
+#[test]
+fn a_store_set_up_before_its_state_directory_needs_only_that() {
+    let root = store_root();
+    let state = root.path().join("nix/.mise-pkg-state-store");
+    fs::remove_dir(&state).unwrap();
+    let host = linux(root.path());
+    // The store is still usable: without fingerprints every reuse hashes
+    // in full.
+    assert!(SystemStore::open_in(root.path()).is_ok());
+    let Status::Partial { pending, .. } = status_for(&host) else {
+        panic!("{}", status_for(&host));
+    };
+    assert_eq!(pending.len(), 3, "{pending:?}");
+    let plan = plan_for(Action::Setup, &host).unwrap();
+    let mut runner = FakeRoot::new(root.path());
+    plan.run_with(&mut runner, || Ok(host.clone())).unwrap();
+    assert_eq!(
+        runner.ran,
+        [
+            "/bin/mkdir -p /nix/.mise-pkg-state-store",
+            "/bin/chmod 0700 /nix/.mise-pkg-state-store",
+        ]
+    );
+    assert!(status_for(&host).is_healthy());
+
+    // One that others can read is not set up.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(status_for(&host), Status::Partial { .. }));
+}
+
+#[test]
+fn setup_never_follows_a_linked_state_directory() {
+    let root = tempfile::tempdir().unwrap();
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(root.path().join("nix"))
+        .unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path(),
+        root.path().join("nix/.mise-pkg-state-store"),
+    )
+    .unwrap();
+    let error = plan_for(Action::Setup, &linux(root.path())).unwrap_err();
+    assert!(matches!(error, Refusal::Unsafe { .. }), "{error:?}");
+}
+
+#[test]
+fn an_unmarked_nix_with_only_a_store_and_its_state_is_set_up() {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["nix", "nix/store", "nix/.mise-pkg-state-store"] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.path().join(dir))
+            .unwrap();
+    }
+    assert!(plan_for(Action::Setup, &linux(root.path())).is_ok());
+    fs::write(root.path().join("nix/other"), "").unwrap();
+    assert!(plan_for(Action::Setup, &linux(root.path())).is_err());
 }

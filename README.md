@@ -105,7 +105,9 @@ Without a terminal to ask on, setup and teardown refuse unless given
 `--yes`.
 
 On Linux, setup creates `/nix` owned by root, the marker, and `/nix/store`
-owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
+and its state directory `/nix/.mise-pkg-state-store` owned by the user with
+mode 0700. The state directory holds fingerprints that let a reuse skip
+hashing an unchanged object again; without it every reuse hashes in full. macOS keeps `/` read-only, so setup:
 
 1. adds `LABEL=mise-pkg-nix /nix apfs rw,nobrowse` to `/etc/fstab`, so the
    volume mounts at `/nix` at boot and stays hidden from the Finder. This
@@ -119,8 +121,8 @@ owned by the user with mode 0700. macOS keeps `/` read-only, so setup:
    container, mounts it at `/nix`, and enables ownership on it;
 4. turns off Spotlight indexing with `mdutil -i off` and
    `/nix/.metadata_never_index`;
-5. makes `/nix` root's, writes the marker and creates `/nix/store` for the
-   user.
+5. makes `/nix` root's, writes the marker and creates `/nix/store` and
+   `/nix/.mise-pkg-state-store` for the user.
 
 Teardown deletes only what that entry or the marker attributes to mise-pkg:
 the `mise-pkg-nix` volume, the `nix` line in `/etc/synthetic.conf` and then
