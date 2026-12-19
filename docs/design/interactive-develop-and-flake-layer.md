@@ -1056,7 +1056,7 @@ Five approval mechanisms become one store with five grant kinds:
 |---|---|
 | mise directory trust (`trusted-configs`) and jdix's project trust | `project` |
 | hook approvals (`$MISE_STATE_DIR/flake-hooks`, nix/17) | `hook` |
-| `--accept-flake-config`, jdix's `trusted-settings.json` | `nix-config` |
+| jdix's `trusted-settings.json` for caches and keys | `nix-config`. `--accept-flake-config` stays a one-shot flag for prompts that run code, never recorded |
 | `--public-go-module`, `--public-go-sum` | `go-proxy` |
 | `flake.env_accept_code` | `env:<VAR>` |
 
@@ -1126,7 +1126,7 @@ projects never touch the same file, and `--untrust` deletes one file.
 |---|---|---|
 | `project` | none | evaluation, realizing inputs, sandboxed setup capture, mise's tasks and `_.source` |
 | `hook` | the flake directory relative to the root, the attribute, and the hook text's SHA-256 | running that exact hook of that flake's attribute on the host. Two flakes in one project never share a grant. A new approval for the flake and attribute replaces the old pin, so going back to an old hook asks again |
-| `nix-config` | the exact substituter URLs and public keys | a flake's `nixConfig` when every substituter and key it asks for is in the grant. A new one asks for the flake's current set, and `y` replaces the grant with it. Other `nixConfig` settings follow #499's rules |
+| `nix-config` | the exact substituter URLs and public keys | a flake's `nixConfig` when every substituter and key it asks for is in the grant. A new one asks for the flake's current set, and `y` replaces the grant with it. It pins nothing else. A `bash-prompt*` value applies without asking only when it is inert. One that contains `$` or a backquote, or an escape that decodes to either (`\044`, `\140`), runs code in the user's shell: it applies only for one run with `--accept-flake-config`, and is never recorded. A project's `jdix.toml` adds substituters only through this grant, like a flake's `nixConfig`. Other `nixConfig` settings follow #499's rules |
 | `go-proxy` | a `go.sum` SHA-256, or a module pattern | a proxy fetch whose `go.sum` digest is granted, or whose every module path matches a granted pattern. mise-pkg still checks each `module@version` against the list before fetching |
 | `env:<VAR>` | the name, compared without ASCII case | this project's flake layer setting that variable on data-only paths |
 
