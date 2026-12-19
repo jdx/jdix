@@ -369,10 +369,6 @@ impl DevShellPlan {
         names.insert(plan.outputs["out"].as_str(), physical(&out)?);
         let relocated = Relocated {
             out: physical(&out)?.to_owned(),
-            hook: match &self.command_hook {
-                Some(hook) => Some(environment_value(hook, &names)?),
-                None => None,
-            },
         };
         let mut command = Command::new(shell);
         command
@@ -386,9 +382,11 @@ impl DevShellPlan {
         for (key, value) in &plan.env {
             command.env(key, environment_value(value, &names)?);
         }
-        // A capture shows setup the hook, as `nix print-dev-env` does.
-        if inherit_stderr && let Some(hook) = &relocated.hook {
-            command.env("shellHook", hook);
+        // A capture shows setup the hook, as `nix print-dev-env` does. Only
+        // a capture rewrites it, so a hook that cannot be relocated never
+        // stops a command.
+        if inherit_stderr && let Some(hook) = &self.command_hook {
+            command.env("shellHook", environment_value(hook, &names)?);
         }
         command.env("NIX_STORE", &prefix);
         for name in ["PWD", "NIX_BUILD_TOP", "TMP", "TEMP", "TMPDIR", "TEMPDIR"] {
@@ -410,8 +408,6 @@ impl DevShellPlan {
 struct Relocated {
     /// The shell's output in the build directory.
     out: String,
-    /// The shell hook with relocated paths.
-    hook: Option<String>,
 }
 
 /// Where a command's inputs come from.
