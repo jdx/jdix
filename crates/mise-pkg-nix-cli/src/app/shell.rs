@@ -114,6 +114,7 @@ pub fn develop(ctx: &Context, cmd: Develop, trailing: Option<Vec<OsString>>) -> 
         "export NIX_GCROOT={}\n",
         devenv::quote(&captured.dir(&session.root).display().to_string())
     );
+    script += &prompt(ctx, &session.applied.borrow());
     let mut rcfile = tempfile::Builder::new()
         .prefix("jdix-develop-")
         .suffix(".sh")
@@ -159,4 +160,22 @@ pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
         writeln!(out, "{}", captured.script(&cwd))?;
     }
     Ok(())
+}
+
+/// `bash-prompt` replaces PS1; the prefix and suffix wrap it. A flake's
+/// setting wins over nix.conf.
+fn prompt(ctx: &Context, applied: &super::nix_config::Applied) -> String {
+    let pick =
+        |flake: &Option<String>, conf: &Option<String>| flake.clone().or_else(|| conf.clone());
+    let mut out = String::new();
+    if let Some(ps1) = pick(&applied.bash_prompt, &ctx.config.bash_prompt) {
+        out += &format!("PS1={}\n", devenv::quote(&ps1));
+    }
+    if let Some(prefix) = pick(&applied.bash_prompt_prefix, &ctx.config.bash_prompt_prefix) {
+        out += &format!("PS1={}\"$PS1\"\n", devenv::quote(&prefix));
+    }
+    if let Some(suffix) = pick(&applied.bash_prompt_suffix, &ctx.config.bash_prompt_suffix) {
+        out += &format!("PS1=\"$PS1\"{}\n", devenv::quote(&suffix));
+    }
+    out
 }

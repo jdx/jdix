@@ -395,3 +395,169 @@ fn dry_run_reports_what_would_be_built() {
     // A dry run realises nothing.
     assert!(fx.prefixes().is_empty());
 }
+
+/// A flake's cache settings apply only after an explicit trust decision.
+#[test]
+fn flake_cache_settings_need_trust() {
+    let fx = Fixture::new();
+    let other = fx.base.join("other-cache");
+    fs::create_dir(&other).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+    fx.publish_to(&other, "hello", &hello_tree(), &key, "other-1");
+    let public = support::base64(key.verifying_key().as_bytes());
+    let flake = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&flake).unwrap().replacen(
+        '{',
+        &format!(
+            "{{\n  nixConfig = {{\n    extra-substituters = [ \"file://{}\" ];\n    \
+             extra-trusted-public-keys = [ \"other-1:{public}\" ];\n    \
+             bash-prompt = \"x> \";\n    commit-lock-file-summary = \"s\";\n  }};",
+            other.display()
+        ),
+        1,
+    );
+    fs::write(&flake, text).unwrap();
+
+    let out = fx
+        .jdix()
+        .args(["build", ".#hello", "--no-link", "--offline"])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.starts_with(
+            "warning: jdix ignores the flake configuration setting 'commit-lock-file-summary'\n\
+             warning: ignoring untrusted flake configuration setting 'extra-substituters'.\n\
+             Pass '--accept-flake-config' to trust it\n\
+             warning: ignoring untrusted flake configuration setting 'extra-trusted-public-keys'.\n\
+             Pass '--accept-flake-config' to trust it\n"
+        ),
+        "{err}"
+    );
+    assert!(fx.prefixes().is_empty());
+
+    let out = fx
+        .jdix()
+        .args([
+            "build",
+            ".#hello",
+            "--no-link",
+            "--print-out-paths",
+            "--accept-flake-config",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert_eq!(
+        stderr(&out),
+        "warning: jdix ignores the flake configuration setting 'commit-lock-file-summary'\n"
+    );
+    let path = PathBuf::from(stdout(&out).trim_end());
+    assert_eq!(run_hello(&path, &[]), format!("{HELLO}\n"));
+}
+
+#[test]
+fn flake_metadata_and_show() {
+    let fx = Fixture::new();
+    let out = fx
+        .jdix()
+        .args(["flake", "metadata", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let meta: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(meta["originalUrl"], fx.flake_url());
+    assert_eq!(meta["locked"]["type"], "path");
+    assert!(
+        meta["path"].as_str().unwrap().starts_with("/nix/store/")
+            && meta["path"].as_str().unwrap().ends_with("-source")
+    );
+    assert_eq!(meta["locks"]["root"], "root");
+
+    let out = fx.jdix().args(["flake", "metadata"]).output().unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(&format!("Resolved URL:  {}\n", fx.flake_url())),
+        "{text}"
+    );
+    assert!(text.contains("\nPath:          /nix/store/"), "{text}");
+
+    let sys = system();
+    let out = fx
+        .jdix()
+        .args(["flake", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let show: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(show["packages"][&sys]["hello"]["type"], "derivation");
+    assert_eq!(
+        show["apps"][&sys]["hello"],
+        serde_json::json!({"type": "app"})
+    );
+    assert_eq!(show["number"], serde_json::json!({"type": "unknown"}));
+
+    let out = fx.jdix().args(["flake", "show"]).output().unwrap();
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("├───apps\n│   └───"), "{text}");
+    assert!(text.contains("app: no description\n"), "{text}");
+}
+
+#[test]
+fn path_info_reports_verified_metadata() {
+    let fx = Fixture::cached();
+    let logical = fx.out_path("hello");
+    // Not realised yet: the plain form still names the output path.
+    let out = fx.jdix().args(["path-info", ".#hello"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), format!("{logical}\n"));
+    let out = fx.jdix().args(["path-info", &logical]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "don't know how to build these paths:\n  {logical}\nerror: path '{logical}' is not valid\n"
+        )
+    );
+
+    build_path(&fx, ".#hello");
+    let out = fx
+        .jdix()
+        .args(["path-info", "--json", "--json-format", "2", ".#hello"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let info: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let base = &logical["/nix/store/".len()..];
+    let entry = &info["info"][base];
+    assert_eq!(info["version"], 2);
+    assert_eq!(entry["ultimate"], false);
+    assert!(entry["narHash"].as_str().unwrap().starts_with("sha256-"));
+    assert_eq!(entry["references"], serde_json::json!([]));
+    assert!(
+        entry["signatures"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("test-1:")
+    );
+
+    let out = fx
+        .jdix()
+        .args(["path-info", "-rsS", &logical])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let size = entry["narSize"].as_u64().unwrap();
+    assert_eq!(stdout(&out), format!("{logical}\t{size:>11}\t{size:>11}\n"));
+
+    let out = fx
+        .jdix()
+        .args(["path-info", "--json", ".#hello"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(stderr(&out).starts_with("warning: '--json' without '--json-format' is deprecated"));
+}

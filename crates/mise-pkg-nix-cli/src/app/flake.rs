@@ -11,16 +11,6 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write;
 
-/// A flake asked for settings in `nixConfig`. jdix applies none of them yet.
-pub fn warn_nix_config(ctx: &Context, names: &[&str]) -> Result<()> {
-    for name in names {
-        ctx.warn(&format!(
-            "ignoring untrusted flake configuration setting '{name}'"
-        ));
-    }
-    Ok(())
-}
-
 fn open_local(ctx: &Context, text: Option<&str>) -> Result<Flake> {
     let flake = flakeref::parse_flake(text.unwrap_or("."))?;
     source::open(ctx, &flake)

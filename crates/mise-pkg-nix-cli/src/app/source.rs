@@ -24,8 +24,6 @@ pub struct GitInfo {
 /// A local flake, snapshotted.
 pub struct Flake {
     pub snapshot: LocalFlake,
-    /// The directory holding flake.nix.
-    pub dir: PathBuf,
     /// The snapshot root: the Git worktree or the flake directory.
     pub root: PathBuf,
     /// `dir` relative to `root`, slash-separated, or empty.
@@ -214,8 +212,7 @@ pub fn open(ctx: &Context, flake: &FlakeRef) -> Result<Flake> {
         let last_modified = newest_mtime(&dir);
         Ok(Flake {
             snapshot,
-            root: dir.clone(),
-            dir,
+            root: dir,
             flake_dir: String::new(),
             git: None,
             last_modified,
@@ -333,7 +330,6 @@ fn open_git(ctx: &Context, root: &Path, dir: &Path) -> Result<Flake> {
         }
         return Ok(Flake {
             snapshot,
-            dir: dir.to_owned(),
             root: root.to_owned(),
             flake_dir: flake_dir_text,
             git: None,
@@ -396,7 +392,6 @@ fn open_git(ctx: &Context, root: &Path, dir: &Path) -> Result<Flake> {
     };
     Ok(Flake {
         snapshot,
-        dir: dir.to_owned(),
         root: root.to_owned(),
         flake_dir: flake_dir_text,
         git: Some(git),

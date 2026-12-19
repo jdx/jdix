@@ -199,11 +199,14 @@ fn dev_shell_plan(
     }
     let identity = format!("devshell:{}", closure.drv_path);
     if let Some(saved) = runtime.read_for::<Saved>(&identity)? {
-        return Ok(saved
-            .receipt
-            .replay(snapshot, closure, &session.client, &runtime.store)?);
+        return Ok(saved.receipt.replay(
+            snapshot,
+            closure,
+            &session.client.borrow(),
+            &runtime.store,
+        )?);
     }
-    match snapshot.dev_shell_recorded(closure, &session.client, &runtime.store, |key| {
+    match snapshot.dev_shell_recorded(closure, &session.client.borrow(), &runtime.store, |key| {
         session.substitute(key)
     }) {
         Ok((plan, receipt)) => {
@@ -245,7 +248,7 @@ fn local_plan(
     super::dirs::private_dir(&builds)?;
     let recorded = snapshot.plan_dev_shell_recorded_with_fetches(
         closure,
-        &session.client,
+        &session.client.borrow(),
         (&store, &builds),
         fetches,
         |key: &str| session.substitute(key),

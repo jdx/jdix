@@ -96,11 +96,7 @@ pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
             && marker.path.starts_with(&dir)
             && marker.path.symlink_metadata().is_ok()
         {
-            return Ok(Some(Realised {
-                logical: marker.logical,
-                path: marker.path,
-                prefix: dir.join("r"),
-            }));
+            return Ok(Some(Realised { path: marker.path }));
         }
     }
     Ok(None)

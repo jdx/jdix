@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// The key the cache signs with and jdix trusts.
@@ -177,6 +177,18 @@ impl Fixture {
 
     /// Put package `name`'s output in the cache as `tree`, signed by `key`.
     pub fn publish(&self, name: &str, tree: &Node, key: &SigningKey) {
+        self.publish_to(&self.cache, name, tree, key, KEY_NAME);
+    }
+
+    /// Like [Self::publish], into another cache under another key name.
+    pub fn publish_to(
+        &self,
+        cache: &Path,
+        name: &str,
+        tree: &Node,
+        key: &SigningKey,
+        key_name: &str,
+    ) {
         let store_path = self.out_path(name);
         let mut nar = Vec::new();
         string(&mut nar, b"nix-archive-1");
@@ -188,13 +200,13 @@ impl Fixture {
         let narinfo = format!(
             "StorePath: {store_path}\nURL: {url}\nCompression: none\n\
              FileHash: {nar_hash}\nFileSize: {size}\nNarHash: {nar_hash}\n\
-             NarSize: {size}\nReferences: \nSig: {KEY_NAME}:{signature}\n",
+             NarSize: {size}\nReferences: \nSig: {key_name}:{signature}\n",
             size = nar.len(),
         );
         let hash = &store_path["/nix/store/".len().."/nix/store/".len() + 32];
-        fs::create_dir_all(self.cache.join("nar")).unwrap();
-        fs::write(self.cache.join(url), nar).unwrap();
-        fs::write(self.cache.join(format!("{hash}.narinfo")), narinfo).unwrap();
+        fs::create_dir_all(cache.join("nar")).unwrap();
+        fs::write(cache.join(url), nar).unwrap();
+        fs::write(cache.join(format!("{hash}.narinfo")), narinfo).unwrap();
     }
 
     /// The kept prefixes under the root: two-character directories.

@@ -15,6 +15,7 @@ mod eval;
 mod flake;
 mod flakeref;
 mod http;
+mod nix_config;
 mod path_info;
 mod profile;
 mod realise;
@@ -115,7 +116,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Everything a command needs besides its own arguments.
 pub struct Context {
-    pub program: Program,
     pub globals: Globals,
     pub config: config::Config,
 }
@@ -203,7 +203,6 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
     let cli = parse(&split.words)?;
     let config = config::Config::load(&split.globals)?;
     let ctx = Context {
-        program,
         globals: split.globals,
         config,
     };

@@ -5,6 +5,7 @@
 use super::cache::Cache;
 use super::flakeref::FlakeRef;
 use super::http::{self, Http};
+use super::nix_config;
 use super::source::{self, Flake};
 use super::{Context, Error, Result, dirs};
 use mise_pkg_nix_build::{
@@ -15,6 +16,7 @@ use mise_pkg_relocate::Report;
 use mise_pkg_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -29,7 +31,10 @@ const ID_LEN: usize = 2;
 pub struct Session<'a> {
     pub ctx: &'a Context,
     pub http: Http,
-    pub client: Client,
+    pub client: RefCell<Client>,
+    pub substituters: RefCell<Vec<String>>,
+    /// Applied `nixConfig` of the last flake opened.
+    pub applied: RefCell<nix_config::Applied>,
     pub root: PathBuf,
     pub cache: Cache,
 }
@@ -50,7 +55,9 @@ impl<'a> Session<'a> {
                 offline: ctx.globals.offline,
                 connect_timeout: ctx.config.connect_timeout,
             },
-            client,
+            client: RefCell::new(client),
+            substituters: RefCell::new(ctx.config.substituters.clone()),
+            applied: RefCell::default(),
             root: dirs::root()?,
             cache: Cache::open()?,
         })
@@ -77,11 +84,46 @@ impl<'a> Session<'a> {
             return Err(Error::Unsupported("--override-input yet".into()));
         }
         let flake = source::open(self.ctx, flake)?;
+        self.apply(nix_config::decide(self.ctx, &nix_config::read(&flake))?)?;
         let mut send = self.sender();
         let inputs = flake
             .snapshot
             .fetch_with(&self.cache, |request| send(request))?;
         Ok((flake, inputs))
+    }
+
+    /// Use the trusted cache settings of a flake for this command.
+    fn apply(&self, applied: nix_config::Applied) -> Result<()> {
+        let mut substituters = applied
+            .substituters
+            .clone()
+            .unwrap_or_else(|| self.ctx.config.substituters.clone());
+        substituters.extend(applied.extra_substituters.iter().cloned());
+        let mut keys = applied
+            .trusted_public_keys
+            .clone()
+            .unwrap_or_else(|| self.ctx.config.trusted_public_keys.clone());
+        keys.extend(applied.extra_trusted_public_keys.iter().cloned());
+        // An unusable key from a flake trusts nothing; it does not fail the command.
+        let configured = &self.ctx.config.trusted_public_keys;
+        let keys: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|key| {
+                let usable =
+                    configured.iter().any(|c| c == key) || Client::with_keys(&[key]).is_ok();
+                if !usable {
+                    self.ctx
+                        .warn(&format!("ignoring invalid trusted public key '{key}'"));
+                }
+                usable
+            })
+            .collect();
+        *self.client.borrow_mut() = Client::with_keys(&keys)
+            .map_err(|err| Error::msg(format!("invalid trusted-public-keys: {err}")))?;
+        *self.substituters.borrow_mut() = substituters;
+        *self.applied.borrow_mut() = applied;
+        Ok(())
     }
 
     pub fn fetches(&self) -> LockedFetches<'_, Send> {
@@ -92,7 +134,7 @@ impl<'a> Session<'a> {
     /// narinfo that every substituter reports missing is a miss.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
         let mut last = None;
-        for base in &self.ctx.config.substituters {
+        for base in self.substituters.borrow().iter() {
             let base = base.trim_end_matches('/');
             let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://")
             {
@@ -139,9 +181,6 @@ impl<'a> Session<'a> {
             .snapshot
             .resolve_installable_with_fetches(inputs, &self.system(), installable, fetches)
             .map_err(|err| self.flake_error(flake, err))?;
-        if !resolved.ignored_nix_config.is_empty() {
-            super::flake::warn_nix_config(self.ctx, &resolved.ignored_nix_config)?;
-        }
         Ok(resolved)
     }
 }
@@ -194,9 +233,7 @@ pub fn narinfo_key(store_path: &str) -> Option<String> {
 /// A realised output: its logical store path and where it lives.
 #[derive(Clone, Debug)]
 pub struct Realised {
-    pub logical: String,
     pub path: PathBuf,
-    pub prefix: PathBuf,
 }
 
 /// The marker a kept prefix holds, for `store gc` and store-path lookups.
@@ -446,15 +483,16 @@ impl Session<'_> {
         ) = (purpose, &saved)
             && let Some(dir) = Prefix::existing(&self.root, id)
         {
-            match receipt.verify_relocated(closure, name, &self.client, &runtime.store, &dir.path())
-            {
+            match receipt.verify_relocated(
+                closure,
+                name,
+                &self.client.borrow(),
+                &runtime.store,
+                &dir.path(),
+            ) {
                 Ok(report) => {
                     let path = selected(&report, &logical)?;
-                    return Ok(Realised {
-                        logical,
-                        path,
-                        prefix: dir.path(),
-                    });
+                    return Ok(Realised { path });
                 }
                 Err(err) if self.ctx.verbose(1) => {
                     eprintln!("replaying {logical}: {err}");
@@ -470,7 +508,7 @@ impl Session<'_> {
                 saved.receipt.replay(
                     closure,
                     name,
-                    &self.client,
+                    &self.client.borrow(),
                     &runtime.store,
                     &prefix,
                     &prefix,
@@ -481,7 +519,7 @@ impl Session<'_> {
             None => ClosurePlan::substitute_recorded(
                 closure,
                 name,
-                &self.client,
+                &self.client.borrow(),
                 &runtime.store,
                 &prefix,
                 &prefix,
@@ -502,11 +540,7 @@ impl Session<'_> {
                     prefix: keep.then(|| dir.id()),
                 })?;
             }
-            return Ok(Realised {
-                logical,
-                path,
-                prefix,
-            });
+            return Ok(Realised { path });
         }
         drop(runtime);
         let report = self.build_locally(flake, resolved, name, fetches, &prefix)?;
@@ -516,11 +550,7 @@ impl Session<'_> {
         };
         // A program runs from this prefix too; keep it until `store gc`.
         dir.retain(&logical, &path)?;
-        Ok(Realised {
-            logical,
-            path,
-            prefix,
-        })
+        Ok(Realised { path })
     }
 
     fn build_locally(
@@ -566,7 +596,7 @@ impl Session<'_> {
             let package = receipt.restore_package_with_fetches(
                 &flake.snapshot,
                 (closure, name),
-                &self.client,
+                &self.client.borrow(),
                 (&store, &builds),
                 fetches,
             )?;
@@ -595,7 +625,7 @@ impl Session<'_> {
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let recorded = flake.snapshot.plan_recorded_with_fetches(
             (closure, name),
-            &self.client,
+            &self.client.borrow(),
             (&store, &builds),
             fetches,
             |key: &str| {

@@ -366,6 +366,12 @@ fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Res
         let setting = match (name.as_str(), value(binding)?) {
             ("extra-substituters", hint) if cache_hint(hint) => "extra-substituters",
             ("extra-trusted-public-keys", hint) if cache_hint(hint) => "extra-trusted-public-keys",
+            // Neither changes evaluation. A caller may offer them to the user.
+            ("substituters", hint) if cache_hint(hint) => "substituters",
+            ("trusted-public-keys", hint) if cache_hint(hint) => "trusted-public-keys",
+            ("bash-prompt", Expr::String(_)) => "bash-prompt",
+            ("bash-prompt-prefix", Expr::String(_)) => "bash-prompt-prefix",
+            ("bash-prompt-suffix", Expr::String(_)) => "bash-prompt-suffix",
             ("commit-lock-file-summary", Expr::String(_)) => "commit-lock-file-summary",
             // Native evaluation never builds a derivation to import it.
             ("allow-import-from-derivation", Expr::Var(flag, _)) if flag == "false" => {

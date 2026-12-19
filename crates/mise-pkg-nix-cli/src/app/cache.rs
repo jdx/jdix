@@ -2,7 +2,7 @@
 //! mise-pkg authenticates every entry against the lock before use.
 use mise_pkg_nix_build::SourceCache;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -89,19 +89,4 @@ impl SourceCache for Cache {
         }
         self.write(self.path("r-", key), record.as_bytes(), false)
     }
-}
-
-/// Remove nothing; exposed for `store gc` to report the cache's size.
-pub fn size() -> u64 {
-    super::dirs::cache()
-        .ok()
-        .and_then(|d| fs::read_dir(d.join("inputs")).ok())
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|e| e.metadata().ok())
-                .map(|m| m.len())
-                .sum()
-        })
-        .unwrap_or(0)
 }

@@ -74,9 +74,6 @@ fn attribute(
         .snapshot
         .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))
         .map_err(|err| session.flake_error(&flake, err))?;
-    if !evaluated.ignored_nix_config.is_empty() {
-        super::flake::warn_nix_config(ctx, &evaluated.ignored_nix_config)?;
-    }
     Ok(evaluated.value)
 }
 
