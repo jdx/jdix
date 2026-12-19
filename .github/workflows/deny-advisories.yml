@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   advisories:
-    if: github.repository == 'jdx/mise-pkg'
+    if: github.repository == 'jdx/jdix'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

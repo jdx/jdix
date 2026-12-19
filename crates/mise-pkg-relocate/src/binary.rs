@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", feature = "fuzzing", test))]
+pub(crate) mod adhoc;
 mod archive;
 pub(crate) mod python;
 pub(crate) mod zsh;
@@ -15,12 +17,13 @@ use std::path::Path;
 
 /// Rewrites one file read whole. Returns true when the changed file must
 /// be signed before publication.
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
     rewrite_file(bytes, paths, report, || Ok(None))
 }
 
-/// [rewrite], then record the relocated hash of a checked CPython cache's
-/// source, which `python_source` reads when needed.
+/// Rewrite one file read whole, then record the relocated hash of a checked
+/// CPython cache's source, which `python_source` reads when needed.
 ///
 /// A ZIP or tar archive's checksums cover the bytes a rewrite changes, so a
 /// file that is also one is refused if anything changed, whatever its
@@ -773,11 +776,23 @@ thread_local! {
 
 #[cfg(target_os = "macos")]
 fn run_codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
-    let result = std::process::Command::new("/usr/bin/codesign")
+    codesign_result(codesign_command(args, paths).output()?)
+}
+
+#[cfg(target_os = "macos")]
+fn codesign_command(args: &[&str], paths: &[impl AsRef<Path>]) -> std::process::Command {
+    #[cfg(test)]
+    CODESIGN_RUNS.with(|runs| runs.set(runs.get() + 1));
+    let mut command = std::process::Command::new("/usr/bin/codesign");
+    command
         .env_clear()
         .args(args)
-        .args(paths.iter().map(AsRef::as_ref))
-        .output()?;
+        .args(paths.iter().map(AsRef::as_ref));
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn codesign_result(result: std::process::Output) -> io::Result<()> {
     if !result.status.success() {
         return Err(io::Error::other(format!(
             "codesign failed ({}): {}",
@@ -788,13 +803,86 @@ fn run_codesign(args: &[&str], paths: &[impl AsRef<Path>]) -> io::Result<()> {
     Ok(())
 }
 
+// Tests count codesign processes, per thread.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(crate) static CODESIGN_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "macos")]
+const VERIFY: &[&str] = &["--verify", "--strict", "--all-architectures"];
+
 #[cfg(target_os = "macos")]
 pub fn verify(paths: &[std::path::PathBuf], stage: &Path) -> io::Result<()> {
-    codesign(
-        &["--verify", "--strict", "--all-architectures"],
-        paths,
-        stage,
-    )
+    codesign(VERIFY, paths, stage)
+}
+
+/// A strict verification of [verify] running while relocation continues.
+/// [Self::wait] reports its result. Dropping it unwaited stops it.
+#[cfg(target_os = "macos")]
+pub(crate) struct Verifying {
+    child: Option<std::process::Child>,
+    /// The images the child verifies together.
+    together: Vec<std::path::PathBuf>,
+    stage: std::path::PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Verifying {
+    /// Start verifying `paths`, which nothing changes until [Self::wait]
+    /// returns. Bundle executables are verified alone and at once, as by
+    /// [verify].
+    pub fn start(paths: &[std::path::PathBuf], stage: &Path) -> io::Result<Self> {
+        let (alone, together): (Vec<_>, Vec<_>) = paths
+            .iter()
+            .cloned()
+            .partition(|path| bundle_executable(path));
+        let child = if together.is_empty() {
+            None
+        } else {
+            let child = codesign_command(VERIFY, &together)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            Some(child)
+        };
+        let verifying = Self {
+            child,
+            together,
+            stage: stage.to_owned(),
+        };
+        for path in alone {
+            codesign_alone(VERIFY, &path, stage)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        }
+        Ok(verifying)
+    }
+
+    /// The result. The copy goes on while codesign runs, and an `Info.plist`
+    /// it writes beside an image can make codesign take the image for a
+    /// bundle executable and verify the whole bundle. A failed batch is
+    /// verified again as [verify] does, which checks each image for a bundle
+    /// now and verifies those alone, so only a real failure fails.
+    pub fn wait(mut self) -> io::Result<()> {
+        let Some(child) = self.child.take() else {
+            return Ok(());
+        };
+        match codesign_result(child.wait_with_output()?) {
+            Ok(()) => Ok(()),
+            Err(_) => verify(&self.together, &self.stage),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Verifying {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -852,6 +940,63 @@ fn checked_bytes(signed: Vec<u8>, path: &Path, before: &[Slice<'_>]) -> io::Resu
         )));
     }
     Ok(signed)
+}
+
+/// Sign `data`, the image at `input` as relocation changed it, in place
+/// without codesign when every slice carries a plain ad hoc signature, by
+/// hashing its code again ([adhoc]). Returns false, with `data` unchanged,
+/// for [sign] or [signed_copy] to sign it with codesign. The result depends
+/// only on `data` and the original's entitlements, so relocation and reuse
+/// make the same bytes. Strict codesign verification of the result still
+/// decides whether relocation accepts it.
+#[cfg(target_os = "macos")]
+pub(crate) fn sign_in_place(input: &Path, data: &mut [u8]) -> io::Result<bool> {
+    #[cfg(test)]
+    if NO_ADHOC.with(std::cell::Cell::get) {
+        return Ok(false);
+    }
+    // The entitlements must be the original's, as [sign_from] requires of
+    // codesign's output. Relocation may have rewritten a path in them, and
+    // their special slot cannot tell: nothing authenticates the hashes an
+    // original carries, so one may already match the rewritten blob.
+    // Relocation rewrites paths at the same length and never adds a blob,
+    // so an image without entitlements now had none before.
+    let Ok(after) = check_macho(data) else {
+        return Ok(false);
+    };
+    if after
+        .iter()
+        .any(|slice| slice.entitlements != Entitlements::default())
+    {
+        let original = crate::tree::read_file(input, crate::tree::INPUT_LIMIT)?;
+        if check_macho(&original).ok().as_ref() != Some(&after) {
+            return Ok(false);
+        }
+    }
+    Ok(adhoc::resign(data))
+}
+
+// Tests sign every image with codesign when set, per thread.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static NO_ADHOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sign every image with codesign on this thread until dropped.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct ForceCodesign(());
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn force_codesign() -> ForceCodesign {
+    NO_ADHOC.set(true);
+    ForceCodesign(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for ForceCodesign {
+    fn drop(&mut self) {
+        NO_ADHOC.set(false);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -992,4 +1137,35 @@ pub fn sign(_: &Path, _: &Path, _: &Path) -> io::Result<Vec<u8>> {
 #[cfg(not(target_os = "macos"))]
 pub fn sign_from(_: &[u8], _: &Path, _: &Path) -> io::Result<Vec<u8>> {
     sign(Path::new(""), Path::new(""), Path::new(""))
+}
+
+// A batch whose overlapped verification failed is verified again, so a
+// spurious failure, such as a sibling Info.plist written while codesign
+// ran, passes, and a real one still fails.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn verifies_a_failed_batch_again() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("main.c");
+    std::fs::write(&source, "int main(void) { return 0; }").unwrap();
+    let image = dir.path().join("image");
+    let built = Command::new("/usr/bin/cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&image)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    // The linker signs arm64 images only.
+    run_codesign(SIGN, &[&image]).unwrap();
+    let failed = |together: Vec<std::path::PathBuf>| Verifying {
+        child: Some(Command::new("/usr/bin/false").spawn().unwrap()),
+        together,
+        stage: dir.path().to_owned(),
+    };
+    failed(vec![image.clone()]).wait().unwrap();
+    let damaged = dir.path().join("damaged");
+    std::fs::write(&damaged, b"truncated").unwrap();
+    assert!(failed(vec![image, damaged]).wait().is_err());
 }

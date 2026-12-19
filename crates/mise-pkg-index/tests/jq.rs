@@ -1,10 +1,9 @@
-use ed25519_dalek::{Signer, SigningKey};
-use mise_pkg_index::{Manifest, Resolution, generate};
+use mise_pkg_index::{Index, InstallRecord, Resolution, generate_install};
 
 const JQ: &str = include_str!("../../../tests/fixtures/jq-1.8.2/resolution.json");
 
 #[test]
-fn generated_jq_resolution_roundtrips_and_is_signed() {
+fn generated_jq_resolution_roundtrips_through_the_tree() {
     let resolution: Resolution = serde_json::from_str(JQ).expect("fixture parses");
     assert_eq!(resolution.tool, "jq");
     assert_eq!(resolution.version, "1.8.2");
@@ -12,30 +11,28 @@ fn generated_jq_resolution_roundtrips_and_is_signed() {
     assert_eq!(resolution.attr, "jq");
     assert_eq!(resolution.output, "bin");
 
-    let bundle = generate(vec![resolution.clone()]).expect("index generates");
-    let signing_key = SigningKey::from_bytes(&[7; 32]);
-    let signature = signing_key.sign(&bundle.manifest).to_bytes();
-    let manifest = Manifest::verify(
-        &bundle.manifest,
-        &signature,
-        &signing_key.verifying_key().to_bytes(),
-    )
-    .expect("manifest signature verifies");
-
-    let digest = manifest
+    let record = InstallRecord {
+        resolution: resolution.clone(),
+        narinfo_sha256: "ab".repeat(32),
+        max_prefix_bytes: 50,
+    };
+    let bundle = generate_install(vec![record]).expect("index generates");
+    let index = Index::open(&bundle.root, &bundle.root_sha256()).expect("root opens");
+    let hash = index.bucket_sha256("jq");
+    let bucket = index
+        .open_bucket("jq", &bundle.buckets[hash])
+        .expect("bucket digest verifies");
+    let digest = bucket
         .digest("jq", "x86_64-linux")
+        .unwrap()
         .expect("jq shard is listed");
-    assert_eq!(
-        digest,
-        "9869ed7de3f273fa5417ecbee95e47fcdff789ed70b2dcfdce1e1c0a33ce38d1"
-    );
     let shard_bytes = bundle.shards.get(digest).expect("jq shard is present");
-    let shard = manifest
+    let shard = bucket
         .open("jq", "x86_64-linux", shard_bytes)
         .expect("shard digest verifies");
     assert_eq!(shard.lookup("jq", "1.8.2", "bin"), Some(&resolution));
 
-    assert_eq!(manifest.digest("jq", "aarch64-linux"), None);
+    assert_eq!(bucket.digest("jq", "aarch64-linux").unwrap(), None);
     assert!(shard.lookup("jq", "1.8.3", "bin").is_none());
     assert!(shard.lookup("jq", "1.8.2", "out").is_none());
     assert!(shard.lookup("jq-wasm", "1.8.2", "bin").is_none());

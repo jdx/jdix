@@ -46,7 +46,7 @@ if [[ $1 == pr && $2 == create ]]; then
   git show-ref --verify --quiet "refs/heads/$2"
   if [[ $body == - ]]; then cat > "$RUNNER_TEMP/body"; else cp "$body" "$RUNNER_TEMP/body"; fi
   printf '%s\n' "$2" > "$RUNNER_TEMP/open-pr"
-  echo https://github.com/jdx/mise-pkg/pull/2
+  echo https://github.com/jdx/jdix/pull/2
   exit 0
 fi
 if [[ $1 == pr && $2 == close ]]; then
@@ -61,7 +61,7 @@ if [[ $1 == --method ]]; then
   method=$2
   shift 2
 fi
-endpoint=${1#repos/jdx/mise-pkg/}
+endpoint=${1#repos/jdx/jdix/}
 shift
 case "$method $endpoint" in
   'GET pulls')
@@ -112,10 +112,12 @@ proposal_ref() {
   [ "$(git diff-tree --no-commit-id --name-only -r "$head")" = catalog/review.json ]
   git show "$head:catalog/review.json" | cmp "$RUNNER_TEMP/candidate/review.json" -
 
+  printf '| jq | — | [rows](https://nix.jdx.dev/rows/tools/x.json) |\n' >"$RUNNER_TEMP/changes.md"
   run -0 "${propose[@]}"
   [ "$(cat "$RUNNER_TEMP/open-pr")" = "${ref#refs/heads/}" ]
-  grep -Fq "https://nix.jdx.dev/rows/$(jq -r .sha256 catalog/review.json).json" "$RUNNER_TEMP/body"
-  grep -Fq "https://nix.jdx.dev/rows/$(jq -r .sha256 "$RUNNER_TEMP/candidate/review.json").json" "$RUNNER_TEMP/body"
+  grep -Fxq '| jq | — | [rows](https://nix.jdx.dev/rows/tools/x.json) |' "$RUNNER_TEMP/body"
+  grep -Fq "https://nix.jdx.dev/rows/roots/$(jq -r .sha256 catalog/review.json).json" "$RUNNER_TEMP/body"
+  grep -Fq "https://nix.jdx.dev/rows/roots/$(jq -r .sha256 "$RUNNER_TEMP/candidate/review.json").json" "$RUNNER_TEMP/body"
   grep -Fq "actions/runs/$GITHUB_RUN_ID" "$RUNNER_TEMP/body"
   [ "$(git rev-parse "$ref")" = "$head" ]
   [ "$(cat "$RUNNER_TEMP/commits")" = commit ]

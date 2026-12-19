@@ -1,5 +1,5 @@
 use super::{Dirs, FakeCache, Node};
-use mise_pkg_nix_build::{BuildError, LocalFlake};
+use mise_pkg_nix_build::{BuildError, LocalFlake, PlanOptions};
 use mise_pkg_nix_eval::verified::FlakeClosure;
 use mise_pkg_store::source::{LargeSource, nar_from_files};
 use std::{fs, io};
@@ -101,8 +101,8 @@ fn assert_subpaths_are_staged(package: &str) {
             &closure,
             Some("out"),
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
         .unwrap();
@@ -139,8 +139,8 @@ fn planning_uses_only_referenced_snapshot_and_filtered_sources() {
                 &closure,
                 None,
                 &cache.client(),
-                &dirs.store,
-                &dirs.builds,
+                dirs.build_dirs(),
+                PlanOptions::new(),
                 |key| cache.fetch(key),
             )
             .unwrap();
@@ -194,8 +194,8 @@ fn generated_bytes_are_reverified_without_cache_fallback() {
         &closure,
         None,
         &cache.client(),
-        &dirs.store,
-        &dirs.builds,
+        dirs.build_dirs(),
+        PlanOptions::new(),
         |key| cache.fetch(key),
     );
     assert!(matches!(plan, Err(BuildError::Invalid(m)) if m.contains(&path)));
@@ -335,8 +335,8 @@ fn whole_copies_of_the_root_under_any_name_are_staged() {
             &closure,
             None,
             &cache.client(),
-            &dirs.store,
-            &dirs.builds,
+            dirs.build_dirs(),
+            PlanOptions::new(),
             |key| cache.fetch(key),
         )
         .unwrap();

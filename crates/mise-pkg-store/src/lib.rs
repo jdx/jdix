@@ -36,6 +36,8 @@ pub mod source;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod store;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod system;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use store::{Installed, InstalledSource, VerifiedGroup, install_fixed_nar, install_source};
 
 use ed25519_dalek::VerifyingKey;

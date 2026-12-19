@@ -14,7 +14,8 @@
 mod darwin;
 
 use mise_pkg_nix_build::{
-    BuildCache, ClosurePlan, ClosureReport, FetchedSources, FlakeClosure, Origin,
+    BuildCache, BuildDirs, ClosureOptions, ClosurePlan, ClosureReport, FetchedSources,
+    FlakeClosure, Origin,
 };
 use mise_pkg_store::Client;
 use mise_pkg_store::source::{nar_from_files, nar_hash};
@@ -208,12 +209,14 @@ fn plan_in(
 ) -> ClosurePlan {
     let cache = setting("MISE_PKG_TEST_CACHE");
     let hidden = hidden.map(|path| format!("{}.narinfo", &path["/nix/store/".len()..][..32]));
+    let store = dir.join("store");
+    let builds = dir.join(builds);
     let plan = ClosurePlan::new(
         closure,
         output,
         &Client::default(),
-        &dir.join("store"),
-        &dir.join(builds),
+        BuildDirs::new(&store, &builds),
+        ClosureOptions::new(),
         |key| match hidden.as_deref() == Some(key) {
             true => Err(io::ErrorKind::NotFound.into()),
             false => mirror(&cache, key),

@@ -27,7 +27,7 @@ concurrency:
 jobs:
   scan:
     if: >-
-      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || vars.NIX_DISCOVERY_ENABLED == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45

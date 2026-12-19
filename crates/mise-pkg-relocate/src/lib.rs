@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 mod binary;
+mod fingerprint;
 mod paths;
 mod restore;
 mod terminfo;
@@ -16,6 +17,7 @@ use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+pub use fingerprint::Check;
 pub use restore::{Restored, restore_store};
 
 /// Check only the character set of a prospective relocation prefix.
@@ -95,10 +97,17 @@ pub mod fuzzing {
     pub fn zsh_instructions(bytes: &[u8]) -> io::Result<Vec<std::ops::Range<usize>>> {
         binary::zsh::instructions(bytes)
     }
+
+    /// Sign a Mach-O image's plain ad hoc signatures again in place, as
+    /// relocation does after changing it. Returns false, with nothing
+    /// changed, for any other image.
+    pub fn adhoc_resign(bytes: &mut [u8]) -> bool {
+        binary::adhoc::resign(bytes)
+    }
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 15;
+pub const TRANSFORM_VERSION: u32 = 16;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -347,6 +356,33 @@ pub fn verify_relocated(
     Ok(report)
 }
 
+/// Like [verify_relocated], reading every byte only when `check` says to,
+/// or when the prefix changed since its fingerprint was recorded. See
+/// [Check::Fingerprint] for what that does not notice.
+pub fn verify_relocated_with(
+    extracted: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+    check: Check<'_>,
+) -> io::Result<Report> {
+    fingerprint::reuse(prefix, closure, check, || {
+        verify_relocated(extracted, prefix, closure)
+    })
+}
+
+/// Like [verify_relocated_trees], reading every byte only when `check` says
+/// to, as for [verify_relocated_with].
+pub fn verify_relocated_trees_with(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+    check: Check<'_>,
+) -> io::Result<Report> {
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    fingerprint::reuse(prefix, &closure, check, || {
+        verify_relocated_trees(objects, prefix)
+    })
+}
+
 /// Like [verify_relocated], reading each object from its own tree as for
 /// [relocate_trees]. Verifies a prefix that [relocate_trees] wrote.
 pub fn verify_relocated_trees(
@@ -419,6 +455,16 @@ pub fn relocate_trees(
     prefix: &Path,
 ) -> io::Result<Report> {
     copy_trees(objects, output, prefix, tree::CopyState::default())
+}
+
+/// Record the fingerprint of `prefix` at `manifest` for a later reuse
+/// with [Check::Fingerprint], as a passing full check does. Call it only
+/// with the report of the relocation that has just written and sealed
+/// `prefix` directly (`output` and `prefix` the same), before anything else
+/// may change it. The manifest's directory must be private to the owner,
+/// outside the prefix. When this fails, the next reuse reads every byte.
+pub fn record_fingerprint(prefix: &Path, report: &Report, manifest: &Path) -> io::Result<()> {
+    fingerprint::sealed(prefix, manifest, report)
 }
 
 /// Relocate for one macOS command in a fresh, exclusively held private
@@ -572,7 +618,16 @@ fn copy_all(
             return Err(invalid(format!("reserved name for {}", source.store_path)));
         }
         let target = output.join(name);
-        let tree_sha256 = tree::copy(input, &target, paths, &source.store_path, &mut state)
+        // An existing tree's files are compared on other threads. The first
+        // mismatch in walk order is the one reported, as when comparing each
+        // in turn, before any error the walk met later.
+        if state.existing.is_some() {
+            state.checks = Some(tree::Checks::new());
+        }
+        let copied = tree::copy(input, &target, paths, &source.store_path, &mut state);
+        let checked = state.checks.take().map_or(Ok(()), tree::Checks::finish);
+        let tree_sha256 = checked
+            .and(copied)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.report.objects.push(RelocatedObject {
             source: (*source).clone(),

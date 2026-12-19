@@ -25,7 +25,7 @@ concurrency:
 jobs:
   verify:
     if: >-
-      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       github.event_name == 'workflow_dispatch' && !inputs.release_pr && !inputs.retry_sha
     runs-on: ubuntu-latest
     environment: crates-io
@@ -47,7 +47,7 @@ jobs:
   # environment restricted to main and identify the merged PR on its push.
   select:
     if: >-
-      github.repository == 'jdx/mise-pkg' && github.ref == 'refs/heads/main' &&
+      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || inputs.release_pr || inputs.retry_sha)
     runs-on: ubuntu-latest
     timeout-minutes: 5

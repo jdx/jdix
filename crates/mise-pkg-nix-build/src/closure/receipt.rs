@@ -1,7 +1,7 @@
 use super::{ClosurePlan, Transport};
 use crate::BuildError;
 use mise_pkg_nix_eval::verified::FlakeClosure;
-use mise_pkg_relocate::{Report, StoreObject, relocate};
+use mise_pkg_relocate::{Check, Report, StoreObject, relocate};
 use mise_pkg_store::{CacheSource, Client};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -75,7 +75,9 @@ impl SubstitutionReceipt {
     /// prefix without writing another copy. As in [Self::replay], supply the
     /// trusted selection and client independently. Revalidate all narinfos
     /// and verbatim objects, then compare the exact prefix contents against
-    /// their expected relocation. No saved relocation report is trusted.
+    /// their expected relocation, reading every byte. No saved relocation
+    /// report is trusted. See [Self::verify_relocated_with] to compare a
+    /// fingerprint first.
     ///
     /// Hold exclusive access to the private store and prefix, including
     /// stable ancestors and mounts. Keep the result immutable and available
@@ -93,9 +95,27 @@ impl SubstitutionReceipt {
         store: &Path,
         prefix: &Path,
     ) -> Result<Report, BuildError> {
+        self.verify_relocated_with(closure, name, client, store, prefix, Check::Full)
+    }
+
+    /// Like [Self::verify_relocated], comparing the prefix as `check` says.
+    /// [Check::Full] reads every byte and trusts no earlier result.
+    /// [Check::Fingerprint] names a manifest in a private directory outside
+    /// the prefix, which the first full comparison writes and later ones
+    /// compare before reading any bytes. Remove it with the prefix. The
+    /// signatures and verbatim objects are checked in full either way.
+    pub fn verify_relocated_with(
+        &self,
+        closure: &FlakeClosure,
+        name: &str,
+        client: &Client,
+        store: &Path,
+        prefix: &Path,
+        check: Check<'_>,
+    ) -> Result<Report, BuildError> {
         let objects = self.verified_objects(closure, name, client, store, &[prefix])?;
-        Ok(mise_pkg_relocate::verify_relocated(
-            store, prefix, &objects,
+        Ok(mise_pkg_relocate::verify_relocated_with(
+            store, prefix, &objects, check,
         )?)
     }
 

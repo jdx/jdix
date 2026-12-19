@@ -5,12 +5,16 @@ mod dangling;
 mod deep;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod existing;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fingerprint;
 mod fuzz;
 mod gnu_archive;
 #[cfg(target_os = "linux")]
 mod link;
 mod nixpkgs;
 mod sealed;
+#[cfg(target_os = "macos")]
+mod sign;
 mod stale;
 mod store;
 mod support;
@@ -866,6 +870,9 @@ fn check_signed_rpath(arch_flags: &[&str]) {
 #[test]
 fn bundle_executables_are_signed_alone_without_sealing_the_bundle() {
     use std::process::Command;
+    // What codesign does with a bundle's executable, which it signs when
+    // the image's own signature is not plain ad hoc.
+    let _codesign = binary::force_codesign();
     let plist = |name: &str| {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>

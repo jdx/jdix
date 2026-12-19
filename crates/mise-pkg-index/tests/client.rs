@@ -2,6 +2,8 @@
 
 #[path = "client/misses.rs"]
 mod misses;
+#[path = "client/tree.rs"]
+mod tree;
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder},
@@ -12,7 +14,7 @@ use std::{
 
 use ed25519_dalek::{Signer, SigningKey};
 use mise_pkg_index::{
-    Flake, InstallRecord, Manifest, Resolution, Shard,
+    Bundle, Flake, Index, InstallRecord, Resolution, Shard,
     feed::{Checkpoint, Client, encode_snapshot},
     generate_install,
 };
@@ -75,6 +77,9 @@ fn record(tool: &str, version: &str) -> InstallRecord {
 struct Feed {
     paths: BTreeMap<String, Vec<u8>>,
     checkpoint: Checkpoint,
+    prefix: String,
+    root: String,
+    demo_bucket: String,
     demo_shard: String,
 }
 
@@ -89,33 +94,49 @@ impl Feed {
     }
 
     fn with_rows(key: &SigningKey, sequence: u64, expires: u64, rows: Vec<InstallRecord>) -> Self {
-        let bundle = generate_install(rows).unwrap();
-        let snapshot = encode_snapshot(sequence, 100, expires, &bundle.manifest).unwrap();
+        Self::from_bundle(key, sequence, expires, generate_install(rows).unwrap())
+    }
+
+    // Sign any root, including a forged one, with the trusted key.
+    fn from_bundle(key: &SigningKey, sequence: u64, expires: u64, bundle: Bundle) -> Self {
+        let root_sha = bundle.root_sha256();
+        let snapshot = encode_snapshot(sequence, 100, expires, &bundle.root).unwrap();
         let snapshot_sha = sha(&snapshot);
         let checkpoint = format!("{sequence}:{snapshot_sha}").parse().unwrap();
         let public = key.verifying_key().to_bytes();
         let prefix = format!("v1/{}", sha(&public));
         let stable = format!("{prefix}/stable.json");
-        let manifest_sig = key.sign(&bundle.manifest).to_bytes();
-        let manifest = Manifest::verify(&bundle.manifest, &manifest_sig, &public).unwrap();
-        let demo_hash = manifest.digest("demo", SYSTEM).unwrap();
-        let demo_shard = format!("{prefix}/shards/{demo_hash}");
+        let index = Index::open(&bundle.root, &root_sha).unwrap();
+        let bucket_hash = index.bucket_sha256("demo");
+        let demo_bucket = format!("{prefix}/buckets/{bucket_hash}");
+        // A forged root may list a bucket that does not open.
+        let demo_shard = bundle
+            .buckets
+            .get(bucket_hash)
+            .and_then(|bytes| index.open_bucket("demo", bytes).ok())
+            .and_then(|bucket| Some(bucket.digest("demo", SYSTEM).ok()??.to_owned()))
+            .map_or_else(String::new, |hash| format!("{prefix}/shards/{hash}"));
         let pointer = serde_json::to_vec(&checkpoint).unwrap();
         let mut paths = BTreeMap::from([(stable, pointer)]);
-        for (kind, hash, bytes) in [
-            ("snapshot", snapshot_sha, snapshot),
-            ("manifest", sha(&bundle.manifest), bundle.manifest),
-        ] {
-            let base = format!("{prefix}/{kind}s/{hash}/{kind}");
-            paths.insert(format!("{base}.sig"), key.sign(&bytes).to_bytes().to_vec());
-            paths.insert(format!("{base}.json"), bytes);
-        }
-        for (hash, bytes) in bundle.shards {
-            paths.insert(format!("{prefix}/shards/{hash}"), bytes);
+        let base = format!("{prefix}/snapshots/{snapshot_sha}/snapshot");
+        paths.insert(
+            format!("{base}.sig"),
+            key.sign(&snapshot).to_bytes().to_vec(),
+        );
+        paths.insert(format!("{base}.json"), snapshot);
+        let root = format!("{prefix}/roots/{root_sha}");
+        paths.insert(root.clone(), bundle.root);
+        for (kind, objects) in [("buckets", bundle.buckets), ("shards", bundle.shards)] {
+            for (hash, bytes) in objects {
+                paths.insert(format!("{prefix}/{kind}/{hash}"), bytes);
+            }
         }
         Self {
             paths,
             checkpoint,
+            prefix,
+            root,
+            demo_bucket,
             demo_shard,
         }
     }
@@ -128,7 +149,7 @@ impl Feed {
 
 fn assert_demo(shard: &Shard, version: &str) {
     assert_eq!(
-        shard.select_install("pkgs.demo", [version], "out").unwrap(),
+        shard.select_install("pkgs.demo", [version], "out"),
         Some(&record("demo", version))
     );
 }
@@ -153,6 +174,13 @@ fn refresh_reads_one_shard_and_current_uses_the_persisted_checkpoint() {
         .unwrap();
     assert_demo(&shard, "edge");
     assert_eq!(shards, [feed.demo_shard.as_str()]);
+    let objects: Vec<_> = feed
+        .paths
+        .keys()
+        .filter(|p| !p.contains("/snapshots/"))
+        .collect();
+    assert!(objects.iter().any(|p| **p == feed.root));
+    assert!(objects.iter().any(|p| **p == feed.demo_bucket));
 
     let reopened = Client::new(&dir.0, public, minimum);
     assert_eq!(reopened.checkpoint().unwrap(), feed.checkpoint);
@@ -164,8 +192,10 @@ fn refresh_reads_one_shard_and_current_uses_the_persisted_checkpoint() {
             feed.fetch(path)
         })
         .unwrap();
-    assert_eq!(calls.len(), 1);
-    assert!(calls[0].contains("/shards/"));
+    // Another tool needs only its own bucket and shard.
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("/buckets/"));
+    assert!(calls[1].contains("/shards/"));
     assert!(other.lookup("pkgs.other", "fixed", "out").is_some());
 }
 
@@ -436,29 +466,49 @@ fn client_scale() {
         return;
     }
 
+    // Up to nixpkgs scale: 100,000 tools on each of four systems.
     for count in [12, 449, 100_000] {
-        let rows = (0..count).map(|i| record(&format!("tool-{i:06}"), "edge"));
+        let rows = (0..count).flat_map(|i| {
+            [
+                "x86_64-linux",
+                "aarch64-linux",
+                "x86_64-darwin",
+                "aarch64-darwin",
+            ]
+            .map(|system| {
+                let mut row = record(&format!("tool-{i:06}"), "edge");
+                row.resolution.system = system.into();
+                row
+            })
+        });
         let bundle = generate_install(rows.collect()).unwrap();
-        let snapshot = encode_snapshot(1, 100, 200, &bundle.manifest).unwrap();
+        let snapshot = encode_snapshot(1, 100, 200, &bundle.root).unwrap();
         let checkpoint: Checkpoint = format!("1:{}", sha(&snapshot)).parse().unwrap();
-        let sig = key.sign(&bundle.manifest).to_bytes();
-        let manifest = Manifest::verify(&bundle.manifest, &sig, &public).unwrap();
-        let hash = manifest.digest(TOOL, SYSTEM).unwrap();
-        println!("{count} shards, {} manifest bytes", bundle.manifest.len());
+        let index = Index::open(&bundle.root, &bundle.root_sha256()).unwrap();
+        let bucket_hash = index.bucket_sha256(TOOL);
+        let bucket = &bundle.buckets[bucket_hash];
+        let hash = index
+            .open_bucket(TOOL, bucket)
+            .unwrap()
+            .digest(TOOL, SYSTEM)
+            .unwrap()
+            .unwrap()
+            .to_owned();
+        let largest = bundle.buckets.values().map(Vec::len).max().unwrap();
+        println!(
+            "{count} tools: root {} bytes, largest bucket {largest} bytes",
+            bundle.root.len()
+        );
         fs::write(
             dir.0.join("stable.json"),
             serde_json::to_vec(&checkpoint).unwrap(),
         )
         .unwrap();
-        fs::write(dir.0.join(hash), &bundle.shards[hash]).unwrap();
-        for (name, bytes) in [("snapshot", snapshot), ("manifest", bundle.manifest)] {
-            fs::write(
-                dir.0.join(format!("{name}.sig")),
-                key.sign(&bytes).to_bytes(),
-            )
-            .unwrap();
-            fs::write(dir.0.join(format!("{name}.json")), bytes).unwrap();
-        }
+        fs::write(dir.0.join(&hash), &bundle.shards[&hash]).unwrap();
+        fs::write(dir.0.join(bucket_hash), bucket).unwrap();
+        fs::write(dir.0.join(bundle.root_sha256()), &bundle.root).unwrap();
+        fs::write(dir.0.join("snapshot.sig"), key.sign(&snapshot).to_bytes()).unwrap();
+        fs::write(dir.0.join("snapshot.json"), snapshot).unwrap();
         assert!(
             Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "client_scale", "--nocapture"])
