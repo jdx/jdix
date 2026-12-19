@@ -1239,7 +1239,17 @@ def _realize_locked(data, binary, row, project, rev, last_modified, out, result,
     offline = result.get("offline", {})
     if offline.get("status") == "ok" and command == "realize":
         result["smoke"] = smoke(offline, row)
+        declared = row.get("mainProgram") if row.get("kind") != "app" else None
+        if result["smoke"]["status"] == "no-program" and declared is not None:
+            result["smoke"] = missing_program(declared)
     return result
+
+
+def missing_program(name):
+    """A smoke command that could not run because the package declares a
+    program (`meta.mainProgram`) none of its outputs has, as `nix run`
+    fails: a failure, unlike a package that declares none."""
+    return {"status": "error", "error": f"declared mainProgram {name!r} is not an executable in any output's bin"}
 
 
 def darwin_smoke_profile(prefix, home, program):
@@ -1277,17 +1287,18 @@ def smoke(offline, row, args=("--version",)):
         program = str(package) + program[len(store_path):] if program.startswith(store_path) else None
     if not program and package and (package / "bin").is_dir():
         name = row.get("mainProgram")
-        if name:
+        if name is not None:
             # As `nix run`: a declared program is a path under bin, nested
             # or not, as on the Nix side; it must stay in the prefix.
-            # A declaration that is not a path names no program.
-            declared = package / "bin" / name if isinstance(name, str) else None
+            # A declaration that is not a path (false, 0, a list) names no
+            # program. `bin/` first, so `/tool` stays under bin.
+            declared = package / f"bin/{name}" if isinstance(name, str) else None
             real = Path(os.path.realpath(declared)) if declared else None
             inside = real is not None and real.is_relative_to(Path(os.path.realpath(package.parent)))
             program = str(declared) if inside and real.is_file() and os.access(real, os.X_OK) else None
         else:
             # Else a lone executable.
-            programs = sorted(p for p in (package / "bin").iterdir() if os.access(p, os.X_OK))
+            programs = sorted(p for p in (package / "bin").iterdir() if p.is_file() and os.access(p, os.X_OK))
             program = str(programs[0]) if len(programs) == 1 else None
     if not program:
         return {"status": "no-program"}
