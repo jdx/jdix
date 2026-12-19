@@ -725,21 +725,39 @@ fn the_cache_directory_is_private() {
     use std::os::unix::fs::PermissionsExt;
     let project = Project::new();
     let dir = project.cache_dir.path().join("activation");
-    fs::create_dir(&dir).unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
     ActivationCache::open(&dir).unwrap();
     assert_eq!(
         fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    // Another user could replace a cache below a parent anyone can write.
-    let shared = project.cache_dir.path().join("shared");
-    fs::create_dir(&shared).unwrap();
-    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(ActivationCache::open(&shared.join("activation")).is_err());
-    // A sticky parent, such as /tmp, prevents that.
-    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
-    ActivationCache::open(&shared.join("activation")).unwrap();
+    // Another user could have planted entries in a directory they can write.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(ActivationCache::open(&dir).is_err());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let cache = ActivationCache::open(&dir).unwrap();
+    // The cache keeps the directory it opened, wherever its path leads now,
+    // so a parent another user can write cannot redirect it.
+    let moved = project.cache_dir.path().join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let flake = project.snapshot();
+    let resolved = traced(&flake, SYSTEM, DEFAULT);
+    cache
+        .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"")
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    let entries = fs::read_dir(&moved)
+        .unwrap()
+        .filter(|item| {
+            item.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "entry")
+        })
+        .count();
+    assert_eq!(entries, 1);
 }
 
 #[test]

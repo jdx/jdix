@@ -32,7 +32,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -66,10 +66,13 @@ impl Default for ActivationLimits {
 ///
 /// Entries are written to a temporary file and renamed into place, so
 /// concurrent writers and readers never see a partial entry. Each entry
-/// ends in a SHA-256 of its contents and a damaged entry is a miss.
+/// ends in a SHA-256 of its contents and a damaged entry is a miss. Every
+/// operation is relative to the directory opened by [Self::open], so
+/// renaming a parent later cannot redirect the cache.
 #[derive(Debug)]
 pub struct ActivationCache {
     dir: PathBuf,
+    fd: OwnedFd,
     limits: ActivationLimits,
 }
 
@@ -206,9 +209,9 @@ pub enum Skipped {
 impl ActivationCache {
     /// Open or create a private cache directory, which must not be inside
     /// any source root it caches. [Self::store] refuses roots that contain it.
-    /// The directory must belong to the current user and is made private.
-    /// Each ancestor must belong to the user or root and be writable by no
-    /// other user unless it is sticky, so no one else can replace entries.
+    /// The directory must belong to the current user and be writable by no
+    /// one else, so every entry in it was written by this user. A new one
+    /// is created that way.
     pub fn open(dir: &Path) -> io::Result<Self> {
         Self::with_limits(dir, ActivationLimits::default())
     }
@@ -220,34 +223,22 @@ impl ActivationCache {
             .mode(0o700)
             .create(dir)?;
         let dir = dir.canonicalize()?;
-        let meta = fs::metadata(&dir)?;
-        if !meta.is_dir() {
-            return Err(io::Error::other("activation cache is not a directory"));
+        let fd = rustix::fs::open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        // Checked on the open directory: a parent another user can write
+        // could swap the path, but not the directory this descriptor holds.
+        let stat = rustix::fs::fstat(&fd)?;
+        if unsigned(stat.st_uid) != u64::from(rustix::process::geteuid().as_raw())
+            || unsigned(stat.st_mode) & 0o022 != 0
+        {
+            return Err(io::Error::other(
+                "activation cache must belong to the current user and be writable by no one else",
+            ));
         }
-        let user = rustix::process::geteuid().as_raw();
-        let group = rustix::process::getegid().as_raw();
-        if meta.uid() != user {
-            return Err(io::Error::other("activation cache belongs to another user"));
-        }
-        if meta.mode() & 0o077 != 0 {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        }
-        // Another user could replace the directory through a parent they
-        // can write. A sticky parent, such as /tmp, prevents that, and so
-        // does a group of the user's own.
-        for ancestor in dir.ancestors().skip(1) {
-            let meta = fs::metadata(ancestor)?;
-            let mode = meta.mode();
-            let sticky = mode & 0o1000 != 0;
-            let shared = mode & 0o002 != 0 || (mode & 0o020 != 0 && meta.gid() != group);
-            if (meta.uid() != user && meta.uid() != 0) || (shared && !sticky) {
-                return Err(io::Error::other(format!(
-                    "activation cache parent {} is writable by another user",
-                    ancestor.display()
-                )));
-            }
-        }
-        Ok(Self { dir, limits })
+        Ok(Self { dir, fd, limits })
     }
 
     /// Return a saved evaluation if nothing it depends on changed. This
@@ -256,8 +247,8 @@ impl ActivationCache {
     /// fresh evaluation first: a hit grants nothing a fresh evaluation of
     /// the same tree would not.
     pub fn lookup(&self, key: &ActivationKey<'_>, source: ActivationSource<'_>) -> Lookup {
-        let path = self.entry_path(key);
-        let (file, mut stored, result) = match read_header(&path) {
+        let name = entry_name(key);
+        let (file, mut stored, result) = match read_header(self.fd.as_fd(), &name) {
             Ok(Some(entry)) => entry,
             Ok(None) => return Lookup::Miss(Miss::Absent),
             Err(_) => return Lookup::Miss(Miss::Unreadable),
@@ -286,13 +277,13 @@ impl ActivationCache {
             // replace this same entry, never one stored since.
             use std::os::unix::fs::FileExt;
             let mut section = vec![0; result.1 as usize];
-            if let Ok(meta) = file.metadata()
+            if let Ok(stat) = rustix::fs::fstat(&file)
                 && file.read_exact_at(&mut section, result.0).is_ok()
             {
-                let _ = self.write(key, &stored, &section, Some((meta.dev(), meta.ino())));
+                let _ = self.write(key, &stored, &section, Some(file_id(&stat)));
             }
         } else {
-            touch(&path);
+            self.touch(&name);
         }
         Lookup::Hit(Box::new(Activation {
             payload: std::mem::take(&mut stored.payload),
@@ -362,11 +353,6 @@ impl ActivationCache {
         }
     }
 
-    fn entry_path(&self, key: &ActivationKey<'_>) -> PathBuf {
-        let digest = Sha256::digest(key_text(key).as_bytes());
-        self.dir.join(format!("{}.entry", hex(&digest)))
-    }
-
     // Write a header and an encoded result section in place of the entry,
     // or only in place of the file `replaces` names by device and inode.
     // Returns false if the entry does not fit or was not replaced.
@@ -384,30 +370,32 @@ impl ActivationCache {
         if total > MAX_ENTRY || total > self.limits.bytes || self.limits.entries == 0 {
             return Ok(false);
         }
-        let path = self.entry_path(key);
-        let tmp = self.dir.join(format!(
+        let name = entry_name(key);
+        let tmp = format!(
             ".tmp-{}-{}",
             std::process::id(),
             hex(&Sha256::digest(
                 format!("{:?}{:?}", std::thread::current().id(), SystemTime::now()).as_bytes()
             ))
-        ));
+        );
         let result = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let fd = rustix::fs::openat(
+                &self.fd,
+                tmp.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?;
+            let mut file = File::from(fd);
             file.write_all(&header)?;
             file.write_all(section)?;
             drop(file);
-            self.publish(&tmp, &path, replaces)
+            self.publish(&tmp, &name, replaces)
         })();
         if !matches!(result, Ok(true)) {
-            let _ = fs::remove_file(&tmp);
+            let _ = rustix::fs::unlinkat(&self.fd, tmp.as_str(), AtFlags::empty());
         }
         if result? {
-            self.collect(&path);
+            self.collect(&name);
             return Ok(true);
         }
         Ok(false)
@@ -415,90 +403,111 @@ impl ActivationCache {
 
     // Rename under the directory's lock, so a refresh can check that the
     // entry it read is still the one in place.
-    fn publish(&self, tmp: &Path, path: &Path, replaces: Option<(u64, u64)>) -> io::Result<bool> {
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-            .open(self.dir.join(".lock"))?;
+    fn publish(&self, tmp: &str, name: &str, replaces: Option<(u64, u64)>) -> io::Result<bool> {
+        let lock = rustix::fs::openat(
+            &self.fd,
+            ".lock",
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
         rustix::fs::flock(&lock, FlockOperation::LockExclusive)?;
         if let Some(id) = replaces {
-            match fs::symlink_metadata(path) {
-                Ok(meta) if (meta.dev(), meta.ino()) == id => {}
+            match rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if file_id(&stat) == id => {}
                 _ => return Ok(false),
             }
         }
-        fs::rename(tmp, path)?;
+        rustix::fs::renameat(&self.fd, tmp, &self.fd, name)?;
         Ok(true)
     }
 
     // Remove the least recently used entries beyond the limits. Errors are
     // ignored: another process may be collecting at the same time.
-    fn collect(&self, keep: &Path) {
-        let Ok(dir) = fs::read_dir(&self.dir) else {
+    fn collect(&self, keep: &str) {
+        let Ok(fd) = rustix::fs::openat(
+            &self.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
             return;
         };
+        let Ok(dir) = Dir::new(fd) else { return };
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |now| now.as_secs() as i64);
         let mut entries = Vec::new();
-        let now = SystemTime::now();
         for item in dir.flatten() {
-            let path = item.path();
-            let Ok(meta) = item.metadata() else { continue };
-            let name = item.file_name();
-            let name = name.as_bytes();
-            if name.starts_with(b".tmp-") {
+            let name = item.file_name().to_bytes();
+            let Ok(name) = std::str::from_utf8(name) else {
+                continue;
+            };
+            let Ok(stat) = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                continue;
+            };
+            let used = (signed(stat.st_mtime), signed(stat.st_mtime_nsec));
+            if name.starts_with(".tmp-") {
                 // A writer that died leaves its temporary file behind.
-                let stale = meta
-                    .modified()
-                    .ok()
-                    .and_then(|time| now.duration_since(time).ok())
-                    .is_some_and(|age| age > Duration::from_secs(3600));
-                if stale {
-                    let _ = fs::remove_file(&path);
+                if now.saturating_sub(used.0) > 3600 {
+                    let _ = rustix::fs::unlinkat(&self.fd, name, AtFlags::empty());
                 }
                 continue;
             }
-            if !name.ends_with(b".entry") || !meta.is_file() {
+            if !name.ends_with(".entry")
+                || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            {
                 continue;
             }
-            let used = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            entries.push((used, meta.len(), path));
+            entries.push((used, unsigned(stat.st_size), name.to_owned()));
         }
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         let mut count = 0;
         let mut bytes = 0u64;
-        for (_, len, path) in entries {
+        for (_, len, name) in entries {
             count += 1;
             bytes = bytes.saturating_add(len);
-            if path != keep && (count > self.limits.entries || bytes > self.limits.bytes) {
-                let _ = fs::remove_file(&path);
+            if name != keep && (count > self.limits.entries || bytes > self.limits.bytes) {
+                let _ = rustix::fs::unlinkat(&self.fd, name.as_str(), AtFlags::empty());
             }
+        }
+    }
+
+    fn touch(&self, name: &str) {
+        if let Ok(fd) = rustix::fs::openat(
+            &self.fd,
+            name,
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            let _ = File::from(fd).set_modified(SystemTime::now());
         }
     }
 }
 
-fn touch(path: &Path) {
-    if let Ok(file) = File::options().write(true).open(path) {
-        let _ = file.set_modified(SystemTime::now());
-    }
+fn entry_name(key: &ActivationKey<'_>) -> String {
+    format!("{}.entry", hex(&Sha256::digest(key_text(key).as_bytes())))
+}
+
+// A file's device and inode.
+fn file_id(stat: &Stat) -> (u64, u64) {
+    (unsigned(stat.st_dev), unsigned(stat.st_ino))
 }
 
 // An open entry, its checked header, and the offset and length of the
 // result section that follows the header.
 type OpenEntry = (File, Header, (u64, u64));
 
-fn read_header(path: &Path) -> io::Result<Option<OpenEntry>> {
+fn read_header(dir: BorrowedFd<'_>, name: &str) -> io::Result<Option<OpenEntry>> {
     use std::os::unix::fs::FileExt;
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
+    let file = match rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(err.into()),
     };
     let damaged = || io::Error::new(io::ErrorKind::InvalidData, "damaged activation entry");
     let size = file.metadata()?.len();
