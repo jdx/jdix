@@ -529,7 +529,16 @@ fn a_process_that_only_opens_a_claim_is_left_alone() {
     // every lock the builder passed down. It holds no lock through it.
     let script = r#"/usr/bin/setsid sh -c 'exec 3>&- 4>&-; exec 9<"$MARKER"; exec sleep 60' &
 echo $! > "$PIDS"
-while ! ls -l /proc/$(cat "$PIDS")/fd 2>/dev/null | grep -q claims-v1; do sleep 0.01; done
+i=0
+while ! ls -l /proc/$(cat "$PIDS")/fd 2>/dev/null | grep -q claims-v1; do
+  i=$((i + 1))
+  if [ $i -ge 500 ]; then
+    echo "the helper never opened the claim's marker" >&2
+    kill $(cat "$PIDS") 2>/dev/null
+    exit 1
+  fi
+  sleep 0.01
+done
 mkdir -p "$out""#;
     let mut plan = fixture.plan(script);
     plan.env.insert("PIDS".into(), pids.display().to_string());
@@ -654,7 +663,7 @@ fn survivors_are_counted_by_the_locks_they_share() {
             &mut line,
         )
         .unwrap();
-        let found = classify(child.id(), None, &markers);
+        let found = classify(child.id(), None, &markers, 0).unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         found
@@ -668,4 +677,40 @@ fn survivors_are_counted_by_the_locks_they_share() {
     // Open but unlocked: not the builder's.
     let none = r#"exec 3>"$1" 4>"$2"; echo ready; exec sleep 30"#;
     assert_eq!(held(none), None);
+}
+
+#[test]
+fn a_sealed_output_directory_reaches_the_audit() {
+    let fixture = Fixture::new();
+    let built = fixture
+        .build(r#"mkdir -p "$out" && echo x > "$out/x" && chmod 555 "$out""#)
+        .unwrap();
+    assert!(built.outputs["out"].object.path.join("x").exists());
+    assert_eq!(fixture.claims(), 0);
+}
+
+#[test]
+fn a_reservation_left_unpublished_is_cleared() {
+    let fixture = Fixture::new();
+    // What a build killed between locking and publishing leaves.
+    let staged = fixture.builds.join(".fixture.reserve-abc123");
+    fs::create_dir_all(staged.join("build")).unwrap();
+    fs::write(staged.join(LOCK), "").unwrap();
+    // One still held is left alone.
+    let held = fixture.builds.join(".fixture.reserve-held");
+    fs::create_dir(&held).unwrap();
+    let lock = fs::File::create(held.join(LOCK)).unwrap();
+    lock.try_lock().unwrap();
+    fixture.build(r#"mkdir -p "$out""#).unwrap();
+    assert!(!staged.exists());
+    assert!(held.exists());
+    let leftovers: Vec<_> = fs::read_dir(&fixture.builds)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().contains(".reserve-"))
+        .collect();
+    assert_eq!(
+        leftovers,
+        [std::ffi::OsString::from(".fixture.reserve-held")]
+    );
 }
