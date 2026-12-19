@@ -392,6 +392,22 @@ fn a_labeled_prefix_is_not_recorded_when_sealed() {
     assert_eq!(names.len(), 2, "{names:?}");
 }
 
+// The full check wants the prefix at exactly 0700, so a sealed relocation
+// into one with other mode bits is not recorded as reusable.
+#[test]
+fn a_prefix_with_extra_mode_bits_is_not_recorded_when_sealed() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let other = fixture.manifest.with_file_name("other");
+    let prefix = fixture.prefix.path();
+    fs::set_permissions(prefix, fs::Permissions::from_mode(0o1700)).unwrap();
+    let recorded = record_fingerprint(prefix, &fixture.report, &other);
+    fs::set_permissions(prefix, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(recorded.is_err());
+    assert!(!other.exists());
+}
+
 // On macOS an ACL entry, possibly inherited, can let another user write a
 // manifest or its directory whatever the mode bits say.
 #[cfg(target_os = "macos")]
