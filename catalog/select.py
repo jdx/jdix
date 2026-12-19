@@ -80,9 +80,17 @@ def shard(rows, index, count):
     return [row for position, row in enumerate(rows) if position in keep]
 
 
-if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "host-rows":
-        with open(sys.argv[2]) as file:
-            print(sum(row["system"] == host_system() for row in json.load(file)))
-    else:
+def main(argv):
+    if len(argv) != 2 or argv[0] != "host-rows":
         sys.exit("usage: python3 -m catalog.select host-rows ROWS")
+    host = host_system()
+    # Never report an empty part on a host the check does not support,
+    # such as Python running under Rosetta on an Apple Silicon Mac.
+    if host is None:
+        sys.exit(f"unsupported catalog check host: {platform.system()} {platform.machine()}")
+    with open(argv[1]) as file:
+        print(sum(row["system"] == host for row in json.load(file)))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

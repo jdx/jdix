@@ -84,6 +84,13 @@ class ShardTest(unittest.TestCase):
         expected = sum(r["system"] == select.host_system() for r in rows)
         self.assertEqual(int(count), expected)
 
+    def test_host_rows_fails_on_an_unsupported_host(self):
+        stderr = io.StringIO()
+        with patch("catalog.select.host_system", return_value=None), \
+                contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as exit:
+            select.main(["host-rows", "rows.json"])
+        self.assertIn("unsupported catalog check host", str(exit.exception.code))
+
 
 class CheckRowsTest(unittest.TestCase):
     head = [row(f"t{i}") for i in range(10)] + [{"preferred": row("t10")}]

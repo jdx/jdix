@@ -12,12 +12,16 @@ usage() {
     exit 2
 }
 since=
+shard=0/1
 select=()
 while (($#)); do
     (($# >= 2)) || usage
     case $1 in
         --since) since=$2 ;;
-        --shard) select+=(--shard "$2") ;;
+        --shard)
+            shard=$2
+            select+=(--shard "$2")
+            ;;
         *) usage ;;
     esac
     shift 2
@@ -48,10 +52,14 @@ fi
 checker=$(python3 -B -m catalog.build --check "$work/approved.json" ${select[@]+"${select[@]}"})
 
 # A small selection can leave one part of a split check with nothing to do.
-# build.py has already refused a catalog with no rows for this host.
-if [[ $(python3 -B -m catalog.select host-rows "$work/approved.json") == 0 ]]; then
-    echo "No approved outputs for this host in this part of the check"
-    exit 0
+# build.py has already refused a catalog with no rows for this host, and
+# host-rows fails on a host the check does not support.
+if [[ $shard != 0/1 ]]; then
+    host_rows=$(python3 -B -m catalog.select host-rows "$work/approved.json")
+    if ((host_rows == 0)); then
+        echo "No approved outputs for this host in this part of the check"
+        exit 0
+    fi
 fi
 
 # Keep the job environment out of the installer. CHECK_JOBS sets its workers.
