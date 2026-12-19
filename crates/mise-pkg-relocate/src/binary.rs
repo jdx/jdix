@@ -593,7 +593,7 @@ impl Drop for Live {
     }
 }
 
-/// Signing directories open now, and the most open at once.
+// Signing directories open now, and the most open at once.
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     pub(crate) static LIVE_SCRATCH: (std::cell::Cell<usize>, std::cell::Cell<usize>) =
