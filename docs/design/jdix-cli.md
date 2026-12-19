@@ -60,11 +60,16 @@ jdx decided the crate layout on 2026-12-19. The crate names are reserved on crat
   root certificates, blocking and HTTPS only. It never reads credentials itself: a
   caller passes request headers, and `mise-pkg-flake` adds an access token only as
   [nix.conf](#nixconf) describes. It drops `Authorization` on every redirect. It reads
-  no proxy variables either: jdix reads `https_proxy`, `HTTPS_PROXY`, `all_proxy` or
-  `ALL_PROXY` (first set wins), with `no_proxy` or `NO_PROXY`, as upstream's downloads
-  do, and passes them in. Requests tunnel through an `http://` proxy with `CONNECT`, and
-  the proxy resolves names. A proxy URL with credentials, or another scheme, is an
-  error. It is a library crate so mise can share it later.
+  no proxy variables either: jdix reads `https_proxy`, `HTTPS_PROXY`, `all_proxy` and
+  `ALL_PROXY` in that order and uses the first nonempty one, with `no_proxy` or
+  `NO_PROXY`, as upstream's downloads do, and passes them in. A bare `host:port` means
+  `http://`. The schemes are upstream's: `http://` and `https://` proxies tunnel with
+  `CONNECT`, and `socks4://`, `socks4a://`, `socks5://` and `socks5h://` are SOCKS
+  proxies. Credentials in the proxy URL go only to the proxy, as Basic authentication,
+  and are redacted from every message. Every download goes through this client, Git
+  included: `mise-pkg-nix-build` speaks Git's smart HTTP protocol over the caller's
+  transport, and jdix builds gix without network features, using it only for local
+  repositories. It is a library crate so mise can share it later.
 - The trust and grant store is the one jdx/jdix#479 specifies in its Part 3 (proposed
   crate `mise-pkg-trust`, name pending the lead's reservation). jdix and mise read and
   write the same files. jdix owns only its prompts and its `trust` command.
@@ -171,8 +176,10 @@ in what it prints and in the `result` link. `mise nix <verb>` takes the same ver
 
 jdix reads, later wins:
 
-1. `nix.conf`, for `substituters`, `extra-substituters`, `trusted-public-keys` and
-   `extra-trusted-public-keys` only, from the files the shim reads (see [nix.conf](#nixconf));
+1. `nix.conf`, for `substituters`, `extra-substituters`, `trusted-public-keys`,
+   `extra-trusted-public-keys` and `access-tokens` only, from the files the shim reads
+   (see [nix.conf](#nixconf)). Tokens follow the shim's rule exactly, so a private
+   source that works with `nix` works with `jdix` (gap 14);
 2. `$XDG_CONFIG_HOME/jdix/config.toml` (default `~/.config/jdix/config.toml`);
 3. `jdix.toml` in the project root;
 4. command-line flags.
@@ -183,8 +190,12 @@ trusted-public-keys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspc
 offline = false
 ```
 
-A project's `jdix.toml` can add substituters only through a `nix-config` grant, exactly
-as a flake's `nixConfig` can: a checkout must not trust a cache on its own.
+A project's `jdix.toml` cannot change which caches or signatures jdix trusts on its own,
+exactly as a flake's `nixConfig` cannot. Its `substituters`, `extra-substituters`,
+`trusted-public-keys` and `extra-trusted-public-keys` apply only when a `nix-config`
+grant covers every URL and key they name, and then only add to the user's settings:
+they never replace them. A file that sets only keys needs the grant too. Without one,
+jdix warns and prints the `jdix trust --allow nix-config=sha256:<digest>` command.
 
 ### Trust
 
@@ -199,9 +210,14 @@ command. Grants made by `mise trust` count for jdix and the other way round.
 
 `--deny-net`, `--deny-write` and `--deny-all` restrict the command jdix starts for `dev`,
 `x` and `run`, with mise's meanings: no network; no writes except temporary and device
-paths; and no reads, writes, network or inherited environment. Builds and dev-shell
-capture are always sandboxed, whatever the flags. Without a working sandbox
-(`jdix doctor` says why) a `--deny-*` flag fails instead of running unrestricted.
+paths; and no reads, writes, network or inherited environment. mise's allow flags open
+exceptions to them: `--allow-read <path>`, `--allow-write <path>` (both repeatable) and
+`--allow-env <NAME>` (repeatable), so a restricted command can be given exactly the
+paths and variables it needs.
+Builds and dev-shell capture are always sandboxed, whatever the flags. Without a working
+sandbox (`jdix doctor` says why) a `--deny-*` flag fails instead of running
+unrestricted. Phase 1 has no sandbox for host commands yet (gap 16), so every
+`--deny-*` flag fails for now.
 
 ## Nix shim
 
@@ -533,15 +549,16 @@ jdix develop [installable] [-c|--command cmd args...] [-i|--ignore-environment] 
 
 - Same selection and environment as `print-dev-env`.
 - With `-c`, jdix writes the `print-dev-env` script to a temporary file whose first line
-  removes the file, and runs
-  `bash --noprofile --norc -c 'jdix_command=("$@"); source "$0"; exec "${jdix_command[@]}"' <tmp> cmd args...`
-  on the host with the caller's environment. The command is saved before the script is
-  sourced, so a hook that runs `set --` cannot replace it. The shell hook runs, as upstream: the recorded
-  run printed `hook-ran` and saw `HOOKED=1`.
+  removes the file and whose last line is `exec -- 'cmd' 'args'...`, each word
+  single-quoted byte for byte, and runs `bash --noprofile --norc <tmp>` on the host with
+  the caller's environment. The command is literal text after everything the script
+  sources, so no captured variable and no hook (`set --`, an assignment, `unset`) can
+  replace it. The shell hook runs, as upstream: the recorded run printed `hook-ran` and
+  saw `HOOKED=1`.
 - Exit: the command's status. Upstream runs the command with Bash's `exec`, so a missing
   command prints Bash's `<script>: line <n>: exec: does-not-exist: not found` and exits
-  127. jdix prints `bash: line 1: exec: does-not-exist: not found` and exits 127.
-  The line text differs and the status matches.
+  127. jdix does the same from its temporary file, so only the file name and line
+  number differ.
 - Without `-c`, jdix starts an interactive `bash --rcfile <tmp>`. The rcfile removes
   itself, sources the environment, runs the hook and sets `PS1` from `bash-prompt`, `bash-prompt-prefix` and
   `bash-prompt-suffix` when set.
@@ -870,7 +887,7 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 | `system` | Default for `--system`. |
 | `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
 | `connect-timeout`, `stalled-download-timeout` | HTTP timeouts. |
-| `access-tokens` | `host=token` pairs. `mise-pkg-flake` adds `Authorization: Bearer <token>` to an HTTPS request only when the request URL's host equals the pair's host exactly, port included when the pair names one. Never sent to another host, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14. |
+| `access-tokens` | Whitespace-separated `scope=token` entries, as upstream: a scope is a host (`github.com`, port included when given) or a host and path prefix (`github.com/ORG` or `github.com/ORG/REPO`), and a host may appear more than once. For an HTTPS request, `mise-pkg-flake` uses the entry whose host equals the request URL's host exactly and whose path is the longest whole-segment prefix of the request's repository path, and adds the token as an `Authorization` header. Never sent to another host, never forwarded on a redirect, never logged and never written to a lock or a cache. Gap 14, jdx/jdix#515. |
 | `netrc-file` | Not read in phase 1. A private source fails with the server's status. Gap 14. |
 
 Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at
