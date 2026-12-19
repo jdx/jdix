@@ -32,9 +32,9 @@ for mise_dev_name in \
         mise_dev_attrs=${mise_dev_attrs%% *}
     fi
     [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aA]* ]] || continue
-    builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || exit 125
+    builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || builtin exit 125
 done
-unset mise_dev_name mise_dev_attrs
+builtin unset mise_dev_name mise_dev_attrs
 "#
     };
 }

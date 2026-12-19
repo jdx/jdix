@@ -13,51 +13,67 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
-/// Run the hook, optionally record what it exported, then replace Bash with
-/// the command. `$1` is the hook file and `$2` the record file or empty.
-/// Like `nix develop`, a hook may end the session, even with status 0, and
-/// an ordinary false command does not abort unless the hook opts in.
-const HOOK_THEN_EXEC: &str = concat!(
-    r#"
-readonly mise_dev_hook_file="$1" mise_dev_record="$2"
-shift 2
-readonly -a mise_dev_argv=("$@")
-set --
-IFS= builtin read -r -d '' shellHook < "$mise_dev_hook_file"
-export shellHook
+/// Run the hook, record its exports when asked, then set again what the
+/// layers above the shell set, so that they still win over the hook. The
+/// files sit in `$mise_dev_dir`, so no path is written into shell source.
+macro_rules! hook_body {
+    () => {
+        concat!(
+            r#"
+IFS= builtin read -r -d '' shellHook < "$mise_dev_dir/hook"
+builtin export shellHook
 builtin eval -- "$shellHook"
 if [[ -n $mise_dev_record ]]; then
     {
 "#,
-    list_exports!(),
-    r#"
-    } > "$mise_dev_record" || exit 125
+            list_exports!(),
+            r#"
+    } > "$mise_dev_dir/exports" || builtin exit 125
 fi
-exec -- "${mise_dev_argv[@]}"
+while IFS= builtin read -r -d '' mise_dev_set; do
+    if [[ $mise_dev_set == PATH=* ]]; then
+        PATH=${mise_dev_set#PATH=}${PATH:+:$PATH}
+        builtin export PATH
+    else
+        builtin export -- "$mise_dev_set"
+    fi
+done < "$mise_dev_dir/above"
+builtin unset mise_dev_set
+"#
+        )
+    };
+}
+
+/// Load stdenv's functions, run the hook, optionally record what it
+/// exported, set the layers above the shell again, then replace Bash with
+/// the command. `$1` is the launcher's directory and `$2` is `record` or
+/// empty. Like `nix develop`, a hook may end the session, even with status
+/// 0, and an ordinary false command does not abort unless the hook opts in.
+/// The functions are not exported, so the command never sees them.
+const HOOK_THEN_EXEC: &str = concat!(
+    r#"
+readonly mise_dev_dir="$1" mise_dev_record="$2"
+shift 2
+readonly -a mise_dev_argv=("$@")
+set --
+builtin source "$mise_dev_dir/functions" || builtin exit 125
+"#,
+    hook_body!(),
+    r#"
+builtin exec -- "${mise_dev_argv[@]}"
 "#
 );
 
-/// The start of an interactive Bash rcfile. The hook and record files sit
-/// next to it, so no path is written into shell source.
-const RC_HOOK: &str = r#"
+/// The rest of an interactive Bash rcfile, after the functions.
+const RC_HOOK: &str = concat!(
+    r#"
 mise_dev_dir=${BASH_SOURCE[0]%/*}
-IFS= builtin read -r -d '' shellHook < "$mise_dev_dir/hook"
-export shellHook
-builtin eval -- "$shellHook"
-"#;
-
-const RC_RECORD: &str = concat!(
-    r#"
-{
 "#,
-    list_exports!(),
-    r#"
-} > "$mise_dev_dir/exports"
-"#
+    hook_body!(),
 );
 
 const RC_END: &str = r#"
-unset mise_dev_dir
+builtin unset mise_dev_dir mise_dev_record
 "#;
 
 /// What to start after the environment and optional hook.
@@ -65,10 +81,10 @@ pub enum DevShellProgram<'a> {
     /// An executable and its arguments, such as the user's `$SHELL` or one
     /// command. Without a hook it is started directly, without Bash.
     Command(&'a [OsString]),
-    /// An interactive Bash whose rcfile loads stdenv's functions (the
-    /// captured [super::DevShellEnv::functions]) and then runs the hook.
+    /// An interactive Bash whose rcfile loads [DevShellLaunch::functions]
+    /// and then runs the hook. The functions stay defined in the session.
     /// The user's own `~/.bashrc` is not read, as with `nix develop`.
-    Bash { functions: &'a str },
+    Bash,
 }
 
 /// A development session on the host, with no sandbox: it gets the
@@ -83,6 +99,16 @@ pub struct DevShellLaunch<'a> {
     pub bash: &'a Path,
     /// The shell hook to run first, or `None` to skip it.
     pub hook: Option<&'a str>,
+    /// stdenv's functions (the captured [super::DevShellEnv::functions]),
+    /// defined before the hook so that it can call them, as in
+    /// `nix develop`. They are code: never exported, so a command or the
+    /// user's shell started after the hook does not get them.
+    pub functions: &'a str,
+    /// What the layers above the shell set in [Self::env], such as project
+    /// tools, `[env]` and a task's variables. After the hook they are set
+    /// again, so the hook cannot override them. `PATH` here holds entries
+    /// to prepend again. Unused without a hook.
+    pub above: &'a BTreeMap<OsString, OsString>,
     /// Record what the hook exported, for [Self::recorded_exports].
     pub record: bool,
     /// An empty, private (0700), user-owned directory for the launcher's
@@ -98,8 +124,12 @@ pub struct HookExports {
     pub variables: BTreeMap<String, String>,
     /// Entries the hook prepended to `PATH`, joined with `:`, if any.
     pub path_prepend: Option<String>,
+    /// Entries the hook removed from `PATH`, joined with `:`, if any. A
+    /// replay removes them only from the shell's own entries: numtide's
+    /// devshell, for example, removes stdenv's `/path-not-set`.
+    pub path_remove: Option<String>,
     /// Variables the hook changed in ways that cannot be replayed: it
-    /// removed them, or changed `PATH` other than by prepending.
+    /// removed them, or reordered or appended to `PATH`.
     pub dropped: Vec<String>,
 }
 
@@ -140,13 +170,9 @@ impl DevShellLaunch<'_> {
                 if argv.first().is_none_or(|program| program.is_empty()) {
                     return Err(BuildError::Invalid("expected a development command".into()));
                 }
-                let hook_file = self.runtime.join("hook");
-                write_private(&hook_file, hook.as_bytes())?;
-                let record = if self.record {
-                    self.runtime.join("exports").into_os_string()
-                } else {
-                    OsString::new()
-                };
+                self.write_hook(hook)?;
+                write_private(&self.runtime.join("functions"), self.functions.as_bytes())?;
+                let record = if self.record { "record" } else { "" };
                 let mut command = Command::new(self.bash);
                 command
                     .args([
@@ -156,20 +182,22 @@ impl DevShellLaunch<'_> {
                         HOOK_THEN_EXEC,
                         "mise-develop",
                     ])
-                    .arg(hook_file)
+                    .arg(self.runtime)
                     .arg(record)
                     .args(*argv);
                 command
             }
-            (DevShellProgram::Bash { functions }, hook) => {
+            (DevShellProgram::Bash, hook) => {
                 let mut rc = String::new();
-                rc.push_str(functions);
+                rc.push_str(self.functions);
                 if let Some(hook) = hook {
-                    write_private(&self.runtime.join("hook"), hook.as_bytes())?;
+                    self.write_hook(hook)?;
+                    rc.push_str(if self.record {
+                        "\nmise_dev_record=record\n"
+                    } else {
+                        "\nmise_dev_record=\n"
+                    });
                     rc.push_str(RC_HOOK);
-                    if self.record {
-                        rc.push_str(RC_RECORD);
-                    }
                     rc.push_str(RC_END);
                 }
                 let rcfile = self.runtime.join("rc");
@@ -183,8 +211,31 @@ impl DevShellLaunch<'_> {
         Ok(command)
     }
 
+    /// Write the hook and the values set again after it.
+    fn write_hook(&self, hook: &str) -> Result<(), BuildError> {
+        write_private(&self.runtime.join("hook"), hook.as_bytes())?;
+        let mut above = Vec::new();
+        for (name, value) in self.above {
+            let name = name
+                .to_str()
+                .filter(|name| is_identifier(name))
+                .ok_or_else(|| BuildError::Invalid(format!("invalid variable name {name:?}")))?;
+            let value = value.as_encoded_bytes();
+            if value.contains(&0) {
+                return Err(BuildError::Invalid(format!("{name} contains NUL")));
+            }
+            above.extend_from_slice(name.as_bytes());
+            above.push(b'=');
+            above.extend_from_slice(value);
+            above.push(0);
+        }
+        write_private(&self.runtime.join("above"), &above)?;
+        Ok(())
+    }
+
     /// After a session with [Self::record] has run its hook, read what the
-    /// hook exported compared to [Self::env]. Returns `None` if the hook
+    /// hook exported compared to [Self::env], before [Self::above] was set
+    /// again. Returns `None` if the hook
     /// never finished, for example because it ended the session.
     pub fn recorded_exports(&self) -> Result<Option<HookExports>, BuildError> {
         let bytes = match fs::read(self.runtime.join("exports")) {
@@ -209,17 +260,12 @@ fn diff(before: &BTreeMap<OsString, OsString>, after: Vec<(String, String)>) -> 
             continue;
         }
         if name == "PATH" {
-            let prefix = match old("PATH") {
-                Some("") | None => Some(value.as_str()),
-                Some(previous) => value
-                    .strip_suffix(previous)
-                    .and_then(|prefix| prefix.strip_suffix(':')),
-            };
-            match prefix {
-                Some(prefix) if !prefix.is_empty() => {
-                    exports.path_prepend = Some(prefix.to_owned());
+            match path_change(old("PATH").unwrap_or(""), value) {
+                Some((prepend, remove)) => {
+                    exports.path_prepend = (!prepend.is_empty()).then(|| prepend.join(":"));
+                    exports.path_remove = (!remove.is_empty()).then(|| remove.join(":"));
                 }
-                _ => exports.dropped.push(name.clone()),
+                None => exports.dropped.push(name.clone()),
             }
             continue;
         }
@@ -234,6 +280,35 @@ fn diff(before: &BTreeMap<OsString, OsString>, after: Vec<(String, String)>) -> 
         }
     }
     exports
+}
+
+/// Express a hook's `PATH` change as entries it prepended and entries it
+/// removed, or `None` when it reordered or appended entries.
+fn path_change<'a>(before: &'a str, after: &'a str) -> Option<(Vec<&'a str>, Vec<&'a str>)> {
+    let entries = |value: &'a str| -> Vec<&'a str> {
+        value.split(':').filter(|entry| !entry.is_empty()).collect()
+    };
+    let (before, after) = (entries(before), entries(after));
+    let mut remove = Vec::new();
+    for entry in &before {
+        if !after.contains(entry) && !remove.contains(entry) {
+            remove.push(*entry);
+        }
+    }
+    let kept: Vec<&str> = before
+        .into_iter()
+        .filter(|entry| !remove.contains(entry))
+        .collect();
+    let prefix = after.len().checked_sub(kept.len())?;
+    (after[prefix..] == kept[..]).then(|| (after[..prefix].to_vec(), remove))
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
 fn check_runtime(dir: &Path) -> Result<(), BuildError> {
@@ -271,6 +346,7 @@ mod tests {
         _temp: tempfile::TempDir,
         runtime: std::path::PathBuf,
         env: BTreeMap<OsString, OsString>,
+        above: BTreeMap<OsString, OsString>,
     }
 
     fn fixture() -> Fixture {
@@ -286,6 +362,7 @@ mod tests {
             _temp: temp,
             runtime,
             env,
+            above: BTreeMap::new(),
         }
     }
 
@@ -294,6 +371,8 @@ mod tests {
             env: &fixture.env,
             bash: Path::new("/bin/bash"),
             hook,
+            functions: "greet () \n{ \n    echo \"hello $1\"\n}\n",
+            above: &fixture.above,
             record,
             runtime: &fixture.runtime,
         }
@@ -403,18 +482,109 @@ set -- replaced
     }
 
     #[test]
-    fn a_path_change_other_than_a_prepend_is_not_replayed() {
-        let fixture = fixture();
+    fn path_changes_are_recorded_as_prepends_and_removals() {
+        let mut fixture = fixture();
+        fixture
+            .env
+            .insert("PATH".into(), "/proj/bin:/path-not-set:/usr/bin".into());
         let args = argv(&["/bin/sh", "-c", ":"]);
-        let session = launch(&fixture, Some("export PATH=/only"), true);
-        session
+        let record = |hook| {
+            let fixture = &fixture;
+            let session = launch(fixture, Some(hook), true);
+            session
+                .command(DevShellProgram::Command(&args))
+                .unwrap()
+                .status()
+                .unwrap();
+            let exports = session.recorded_exports().unwrap().unwrap();
+            fs::remove_dir_all(&fixture.runtime).unwrap();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&fixture.runtime)
+                .unwrap();
+            exports
+        };
+        // numtide's devshell removes stdenv's placeholder, then prepends.
+        let exports = record(r#"PATH=/ds/bin:${PATH//\/path-not-set:/}"#);
+        assert_eq!(exports.path_prepend.as_deref(), Some("/ds/bin"));
+        assert_eq!(exports.path_remove.as_deref(), Some("/path-not-set"));
+        assert!(exports.dropped.is_empty());
+        let exports = record("export PATH=/only");
+        assert_eq!(exports.path_prepend.as_deref(), Some("/only"));
+        assert_eq!(
+            exports.path_remove.as_deref(),
+            Some("/proj/bin:/path-not-set:/usr/bin")
+        );
+        // Appending or reordering is not replayed.
+        for hook in ["PATH=$PATH:/late", "PATH=/usr/bin:/proj/bin:/path-not-set"] {
+            let exports = record(hook);
+            assert_eq!(exports.path_prepend, None, "{hook}");
+            assert_eq!(exports.dropped, ["PATH"], "{hook}");
+        }
+    }
+
+    #[test]
+    fn the_hook_can_call_stdenv_functions_but_the_command_never_gets_them() {
+        let fixture = fixture();
+        let args = argv(&[
+            "/bin/bash",
+            "-c",
+            "type greet >/dev/null 2>&1 && echo leaked; echo command-ran",
+        ]);
+        let output = launch(&fixture, Some("greet hook"), false)
             .command(DevShellProgram::Command(&args))
             .unwrap()
-            .status()
+            .output()
             .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "hello hook\ncommand-ran\n"
+        );
+    }
+
+    #[test]
+    fn layers_above_the_shell_are_set_again_after_the_hook() {
+        let mut fixture = fixture();
+        fixture
+            .env
+            .insert("PATH".into(), "/proj/bin:/usr/bin".into());
+        fixture.env.insert("GOROOT".into(), "/proj/go".into());
+        fixture.above = BTreeMap::from([
+            ("PATH".into(), "/proj/bin".into()),
+            ("GOROOT".into(), "/proj/go".into()),
+            ("ODD".into(), "a b\nc$(x)".into()),
+        ]);
+        let args = argv(&[
+            "/bin/sh",
+            "-c",
+            r#"printf '%s|%s|%s|%s' "$PATH" "$GOROOT" "$FROM_HOOK" "$ODD""#,
+        ]);
+        let hook = "export PATH=/hook/bin:$PATH GOROOT=/hook/go FROM_HOOK=1";
+        let session = launch(&fixture, Some(hook), true);
+        let output = session
+            .command(DevShellProgram::Command(&args))
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "/proj/bin:/hook/bin:/proj/bin:/usr/bin|/proj/go|1|a b\nc$(x)"
+        );
+        // The record is what the hook itself exported.
         let exports = session.recorded_exports().unwrap().unwrap();
-        assert_eq!(exports.path_prepend, None);
-        assert!(exports.dropped.contains(&"PATH".to_owned()));
+        assert_eq!(exports.variables["GOROOT"], "/hook/go");
+        assert_eq!(exports.path_prepend.as_deref(), Some("/hook/bin"));
+        let bad = BTreeMap::from([("A-B".into(), "x".into())]);
+        let mut session = launch(&fixture, Some(":"), false);
+        session.above = &bad;
+        fs::remove_dir_all(&fixture.runtime).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&fixture.runtime)
+            .unwrap();
+        assert!(session.command(DevShellProgram::Command(&args)).is_err());
     }
 
     #[test]
@@ -422,9 +592,7 @@ set -- replaced
         let fixture = fixture();
         let session = launch(&fixture, Some("export FROM_HOOK=1; greet hook"), true);
         let mut child = session
-            .command(DevShellProgram::Bash {
-                functions: "greet () \n{ \n    echo \"hello $1\"\n}\n",
-            })
+            .command(DevShellProgram::Bash)
             .unwrap()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
