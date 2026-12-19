@@ -269,7 +269,8 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         return Ok(super::git::replaced_url(locator));
     }
     if let Some(locator) = url.strip_prefix("https://") {
-        return Ok(url.len() <= 4096 && archive_locator(locator));
+        return Ok(url.len() <= 4096
+            && (archive_locator(locator) || super::archives::flakehub_range(locator)));
     }
     let Some((forge @ ("github" | "gitlab"), locator)) = url.split_once(':') else {
         return Ok(false);
