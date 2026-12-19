@@ -154,6 +154,10 @@ impl<'a> Eval<'a> {
             Primitive::SourceFetcher("fetchTarball") if self.identities.records.is_some() => {
                 self.fetch_tarball(arg, depth)
             }
+            #[cfg(feature = "verified-sources")]
+            Primitive::SourceFetcher("fetchGit") if self.identities.records.is_some() => {
+                self.fetch_git_builtin(arg, depth)
+            }
             Primitive::SourceFetcher(name) => Err(Error::UnsupportedBuiltin(name.into())),
             // The public result carries only the primary error. Nix uses the
             // first argument solely for trace rendering. Even a failing

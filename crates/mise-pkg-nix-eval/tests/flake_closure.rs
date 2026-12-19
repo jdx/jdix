@@ -1236,7 +1236,7 @@ fn unsupported_features_name_the_builtin_and_position() {
     let lock = root_lock(&pkgs);
     let flake = ROOT.replace(
         "packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.greet;",
-        "packages.x86_64-linux.default = builtins.fetchGit { url = \"x\"; };",
+        "packages.x86_64-linux.default = builtins.fetchMercurial { url = \"x\"; };",
     );
     let error = closure(&flake, &lock, &[("nixpkgs", &pkgs)], "default").unwrap_err();
     let Error::At {
@@ -1247,12 +1247,12 @@ fn unsupported_features_name_the_builtin_and_position() {
     };
     assert!(file.ends_with("-source/flake.nix"), "{file}");
     assert_eq!(*line, 4);
-    assert_eq!(**error, Error::UnsupportedBuiltin("fetchGit".into()));
+    assert_eq!(**error, Error::UnsupportedBuiltin("fetchMercurial".into()));
     let message = closure(&flake, &lock, &[("nixpkgs", &pkgs)], "default")
         .unwrap_err()
         .to_string();
     assert!(
-        message.contains("builtins.fetchGit") && message.contains("flake.nix:4:"),
+        message.contains("builtins.fetchMercurial") && message.contains("flake.nix:4:"),
         "{message}"
     );
 }

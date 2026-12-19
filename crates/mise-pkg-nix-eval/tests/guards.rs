@@ -132,6 +132,10 @@ fn error_context_preserves_lazy_results_and_primary_errors() {
         r#"__addErrorContext (abort "unused") 42"#,
         r#"let x = x; in (builtins.addErrorContext x { n = 42; ignored = throw "later"; }).n"#,
         r#"let wrap = builtins.addErrorContext (throw "unused"); in (wrap (x: x)) 42"#,
+        // Nix 2.36 prints nothing and never forces the message unless
+        // trace-verbose is set, as in nixpkgs' module system.
+        r#"builtins.traceVerbose (throw "unused") 42"#,
+        r#"if builtins.typeOf (builtins.traceVerbose 1) == "lambda" then 42 else 0"#,
     ] {
         assert_eq!(evaluate(expr), Ok(Value::Int(42)), "{expr}");
     }
