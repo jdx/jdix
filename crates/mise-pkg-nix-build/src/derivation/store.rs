@@ -16,6 +16,8 @@ mod audit;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod mounts;
+#[cfg(target_os = "linux")]
+mod unsandboxed;
 
 pub(crate) use mounts::check_sandbox_paths;
 

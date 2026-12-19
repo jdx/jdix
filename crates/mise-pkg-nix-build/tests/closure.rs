@@ -638,6 +638,78 @@ fn mixed_cache_builds_only_what_it_cannot_substitute() {
     assert_eq!(dirs.builds.read_dir().unwrap().count(), 0);
 }
 
+#[test]
+fn a_private_store_refuses_to_build_without_a_sandbox() {
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, src()]);
+    let dirs = Dirs::new();
+    let plan = dirs.plan(&cache).unwrap();
+    assert!(plan.is_sandboxed());
+    let Err(error) = plan.without_sandbox() else {
+        panic!("a private store built without a sandbox");
+    };
+    let error = error.to_string();
+    if cfg!(target_os = "linux") {
+        assert!(
+            error.contains("needs the system store at /nix/store"),
+            "{error}"
+        );
+        assert!(error.contains("mise-pkg store system setup"), "{error}");
+    } else {
+        assert!(error.contains("only on Linux"), "{error}");
+    }
+}
+
+/// Run in a disposable container whose root set up a mise-pkg system store
+/// for the test's user, as `mise-pkg store system setup` does. Nothing here
+/// needs user namespaces, so it works under Docker's default profiles.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a mise-pkg system store at /nix/store for this user and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox; builds without any sandbox"]
+fn mixed_cache_builds_without_a_sandbox_in_the_system_store() {
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, src()]);
+    let dirs = Dirs::new();
+    let plan = ClosurePlan::new(
+        &closure(),
+        Some("out"),
+        &cache.client(),
+        Path::new("/nix/store"),
+        &dirs.builds,
+        |key| cache.fetch(key),
+    )
+    .unwrap();
+    let Ok(plan) = plan.without_sandbox() else {
+        panic!("the system store refused to build without a sandbox");
+    };
+    assert!(!plan.is_sandboxed());
+    let report = plan
+        .execute_in_system_store_trusted(&mut BuildCache::default(), no_upstream)
+        .unwrap();
+    let built: Vec<_> = report
+        .built
+        .iter()
+        .map(|b| (b.drv.as_str(), b.store_path.as_str()))
+        .collect();
+    assert_eq!(built, [(TOOL_DRV, TOOL), (ROOT_DRV, OUT)]);
+    // Every object is at its store path, and the package runs there.
+    assert_eq!(report.objects[0].path, Path::new(OUT));
+    for object in &report.objects {
+        assert_eq!(object.path, Path::new(&object.store_path));
+    }
+    let run = std::process::Command::new(Path::new(OUT).join("bin/hello"))
+        .arg("hi")
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), "tool says hi\n");
+    // No claim is left behind.
+    let claims = dirs.builds.join(".mise-pkg-unsandboxed");
+    assert_eq!(fs::read_dir(claims).unwrap().count(), 0);
+}
+
 /// The package builds with a stdenv that is a plain file, as numtide/devshell's
 /// `naked-stdenv` is: written by [STDENV], with no shell of its own. `edit`
 /// changes that file stdenv's environment.

@@ -247,6 +247,22 @@ Use `.` for the selected tree root. The directory must exist in the archive with
 
 The shell must provide Bash and a self-contained `stdenv/setup`. The shell derivation's builder and `shellHook` never run. Pass a command name on the setup PATH and literal arguments. The call captures stdout and stderr with null stdin. Check the returned status, which includes setup. If final cleanup fails, inspect the command result and remaining directory in `BuildError::DevShellCleanup` before retrying. Structured shell roots, host interpreters such as `/bin/sh`, and inputs the relocator cannot rewrite are unsupported. There is no fallback to host Nix or an unsandboxed shell.
 
+## Build without a sandbox on Linux
+
+Where no sandbox can start, as in Docker with its default seccomp profile, which refuses user namespaces, a plan in the system store at `/nix/store` can build without one. The container or machine is then the only isolation. Call `ClosurePlan::without_sandbox` explicitly; nothing turns it on by itself:
+
+```rust,ignore
+let plan = ClosurePlan::new(&closure, Some("out"), &client, Path::new("/nix/store"), &builds, fetch)?
+    .without_sandbox()?;
+let report = plan.execute_in_system_store_trusted(&mut BuildCache::default(), upstream)?;
+```
+
+A plan with a private store refuses with `BuildError::Unsupported`. A build must see its inputs at `/nix/store`, and for a private store only the sandbox can mount them there. The fix is a system store (`mise-pkg store system setup`) or a host where the sandbox starts. macOS refuses too, since Seatbelt needs no privileges.
+
+Each builder then runs on the host as the current user, with the host's files, network, users and `/bin/sh` (not the stdenv shell the sandbox would mount there), and can change anything that user can, the whole system store included. Its environment is the derivation's alone, with `/build` in the derivation's build variables replaced by a fresh private build directory, which is also its working directory. Its process group is killed when it exits. Every build prints a warning naming its outputs to stderr.
+
+Outputs go straight into `/nix/store`, so each output is claimed first: its store path must not exist, or the build is refused and the path left alone. A locked marker in `<builds>/.mise-pkg-unsandboxed/` records that this build may create the path. After the builder succeeds, each output moves to the private build directory (copied if that is on another file system) and its marker goes. The audit then runs as for a sandboxed build, and realization imports the output into the store by its NAR hash. The store path is therefore never left holding an output that was not audited and imported. A failed build removes what it wrote to the store. A killed build leaves its marker unlocked, and the next unsandboxed build with the same builds directory removes that marker's path. Until then, the partial path is an entry without a signed narinfo, so reuse fails its hash check and offline reclaim stops without deleting anything. Inputs that are local outputs not yet in the store are imported first, by their NAR hashes. A derivation with an output that is already valid is unsupported, as the builder would overwrite it. Development shells, sandboxed apps and Go vendoring still need the sandbox.
+
 ## Check the sandbox
 
 Seatbelt and Bubblewrap launches close inherited descriptors above stdin, stdout and stderr. Failure to mark the descriptors stops the launch. On macOS, avoid raising the process file descriptor limit concurrently with a launch. The guard computes its upper bound before spawning the child.

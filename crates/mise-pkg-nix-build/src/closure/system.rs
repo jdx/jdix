@@ -27,7 +27,7 @@ impl ClosurePlan {
 /// a local build or fetch, in the system store, and point it there. The
 /// objects were audited where they are, and their NAR is checked again as
 /// it is extracted into the store.
-pub(super) fn publish(closure: Vec<LocalObject>) -> Result<Vec<LocalObject>, BuildError> {
+pub(crate) fn publish(closure: Vec<LocalObject>) -> Result<Vec<LocalObject>, BuildError> {
     publish_with(closure, SystemStore::open)
 }
 

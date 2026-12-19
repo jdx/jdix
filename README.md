@@ -66,6 +66,12 @@ as their store directory.
   inputs at their original paths. macOS builds still run in a relocated
   copy of their inputs under Seatbelt, and their outputs are restored to
   their original paths before publication.
+- On Linux, `ClosurePlan::without_sandbox` builds without any sandbox,
+  straight into the system store, for a container or machine that is
+  itself the isolation, such as Docker with its default profiles, where no
+  user namespace can be created. It is never automatic, every build prints
+  a warning, and a private store refuses it. See
+  [Build without a sandbox](crates/mise-pkg-nix-build/README.md#build-without-a-sandbox-on-linux).
 - Links, leases and GC planning use the same registry as in a private store.
   Offline reclaim authenticates every store entry from its recorded signed
   narinfo, so it stops, deleting nothing, once the store holds an entry

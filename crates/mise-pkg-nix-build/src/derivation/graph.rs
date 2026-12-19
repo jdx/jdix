@@ -549,6 +549,23 @@ impl BuildGraph {
             .collect())
     }
 
+    /// Like [Self::execute_each_trusted], running each builder on the host
+    /// without a sandbox, straight into the system store: see
+    /// [crate::ClosurePlan::without_sandbox].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn execute_each_unsandboxed(
+        &self,
+        cache: &mut BuildCache,
+        fetcher: Option<&mut Fetcher<'_>>,
+    ) -> Result<Vec<Realized<'_>>, BuildError> {
+        let outputs = self.run_each(cache, fetcher, StorePlan::execute_unsandboxed)?;
+        Ok(self
+            .order()
+            .zip(outputs)
+            .map(|(name, (outputs, source))| (name, outputs, source))
+            .collect())
+    }
+
     // Only the authenticated receipt reader can reach this path. Recompute
     // each recipe with the same graph walk, with no executor or fetcher.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
