@@ -297,16 +297,20 @@ impl Client {
             path: store.display().to_string(),
             source,
         })?;
-        // Opened before any rename below, so a syncfs through it reports
-        // their writeback errors.
-        let store_dir = File::open(&store).map_err(|source| Error::Store {
+        let store_error = |source| Error::Store {
             path: store.display().to_string(),
             source,
-        })?;
-        // Objects whose rename is not durable yet, and any reported after
-        // them, in order. Verified means durable, so each waits for a sync
-        // that started after its rename: the next publication's, or the
-        // last one below.
+        };
+        let store_dir = File::open(&store).map_err(store_error)?;
+        // A batched publication leaves its rename to a later sync, here or
+        // in the installer that published it, which may still be running
+        // or may have failed. So a reused object may not be durable yet
+        // either. Every other installer synced its rename at once.
+        let batched = batched_sync(&store_dir).map_err(store_error)?;
+        // Objects that may not be durable yet, and any reported after them,
+        // in order. Verified means durable, so each waits for a sync that
+        // started after its rename: the next publication's, or the last
+        // one below.
         let mut unsynced: Vec<&Object> = Vec::new();
         // Reverse breadth-first order can visit a shared dependency too late.
         // Walk references in postorder, skipping back edges. Absolute links
@@ -355,47 +359,57 @@ impl Client {
                 || check(InstallEvent::Publishing(object)),
             )
             .map_err(local)?;
-            let (lock, wait) = match publication {
+            let mut report = |object: &Object, lock: Option<&StoreLock>| {
+                check(InstallEvent::Verified(object, lock)).map_err(|source| Error::Store {
+                    path: object.store_path.clone(),
+                    source,
+                })
+            };
+            let (lock, wait, covered) = match publication {
                 Publication::Reused => {
                     if missing.contains(name) {
                         // A concurrent writer won since preflight. Matching bytes
                         // alone cannot distinguish a case-folded path alias.
                         crate::gc::check_reuse(&store, name).map_err(local)?;
                     }
-                    (None, !unsynced.is_empty())
+                    (None, batched || !unsynced.is_empty(), Vec::new())
                 }
+                // Publishing synced the filesystem before its rename, or the
+                // store directory after it. Either covers every earlier rename
+                // into the store.
                 Publication::Published {
                     lock,
                     unsynced: own,
-                } => {
-                    // Publishing synced the filesystem before its rename, or
-                    // the store directory after it. Either covers every
-                    // earlier rename into the store.
-                    for earlier in unsynced.drain(..) {
-                        check(InstallEvent::Verified(earlier, None)).map_err(|source| {
-                            Error::Store {
-                                path: earlier.store_path.clone(),
-                                source,
-                            }
-                        })?;
-                    }
-                    (lock, own.is_some())
-                }
+                } => (lock, own.is_some(), std::mem::take(&mut unsynced)),
             };
-            if wait {
-                unsynced.push(object);
+            // A deferred report never runs under a publication lock: the
+            // registry takes that lock again to record a reused object. So
+            // an object reported with its lock goes first.
+            if lock.is_none() {
+                for earlier in covered {
+                    report(earlier, None)?;
+                }
+                if wait {
+                    unsynced.push(object);
+                } else {
+                    report(object, None)?;
+                }
             } else {
-                check(InstallEvent::Verified(object, lock.as_ref())).map_err(local)?;
+                report(object, lock.as_ref())?;
+                drop(lock);
+                for earlier in covered {
+                    report(earlier, None)?;
+                }
             }
             // A dependent's own sync precedes its rename, so it can never
             // be durable without this object.
             verified.insert(object.store_path.as_str());
         }
+        // Each object's contents were synced before its rename, so syncing
+        // the store directory, which holds every rename, covers them all.
+        // With nothing left to write back it costs next to nothing.
         if !unsynced.is_empty() {
-            sync_filesystem(&store_dir).map_err(|source| Error::Store {
-                path: store.display().to_string(),
-                source,
-            })?;
+            sync_store(&store_dir).map_err(store_error)?;
             for object in unsynced {
                 check(InstallEvent::Verified(object, None)).map_err(|source| Error::Store {
                     path: object.store_path.clone(),
@@ -732,23 +746,10 @@ fn flush_device(dir: &File, batched: bool) -> io::Result<()> {
     }
     #[cfg(test)]
     tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
-    sync_filesystem(dir)
-}
-
-/// Persist every write on `dir`'s filesystem, reporting any writeback
-/// error since `dir` was opened.
-#[cfg(target_os = "linux")]
-fn sync_filesystem(dir: &File) -> io::Result<()> {
     rustix::io::retry_on_intr(|| rustix::fs::syncfs(dir))?;
     #[cfg(test)]
     tests::SYNC_LOG.with(|log| log.borrow_mut().push("sync".to_owned()));
     Ok(())
-}
-
-// Only batched publication on Linux leaves a rename unsynced.
-#[cfg(not(target_os = "linux"))]
-fn sync_filesystem(dir: &File) -> io::Result<()> {
-    sync_store(dir)
 }
 
 /// Whether [flush_device] syncs the object staged in `dir` at once, instead

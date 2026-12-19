@@ -1068,19 +1068,23 @@ fn verified_objects_are_durable() {
         );
     }
     assert!(at(&format!("verified {dep_name}")) < at(&format!("verified {NAME}")));
+    let batched = super::batched_sync(&fs::File::open(&store).unwrap()).unwrap();
     // Batched, each object's staging sync covers the rename before it and
     // one last sync covers the root: no sync per rename.
-    #[cfg(target_os = "linux")]
-    if super::batched_sync(&fs::File::open(&store).unwrap()).unwrap() {
+    if batched {
         let syncs = log.iter().filter(|e| *e == "sync").count();
         assert_eq!(syncs, 3, "{log:?}");
     }
-    // Reuse renames and syncs nothing.
+    // Reuse renames nothing. Batched, another installer may have left a
+    // reused rename to a sync of its own, so one sync precedes the reports.
     let log = install();
-    assert_eq!(
-        log,
-        [format!("verified {dep_name}"), format!("verified {NAME}")]
-    );
+    let reports = [format!("verified {dep_name}"), format!("verified {NAME}")];
+    if batched {
+        assert_eq!(log[0], "sync");
+        assert_eq!(log[1..], reports);
+    } else {
+        assert_eq!(log, reports);
+    }
     for name in [NAME, dep_name] {
         fs::set_permissions(store.join(name), fs::Permissions::from_mode(0o700)).unwrap();
     }
