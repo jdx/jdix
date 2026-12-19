@@ -137,6 +137,7 @@ enum Check {
     FstabLine(bool),
     VolumeExists(bool),
     VolumeAtNix,
+    VolumeAtNixOrAbsent,
     VolumeOwnership,
     IndexingOff,
 }
@@ -171,6 +172,11 @@ impl Check {
             Check::VolumeAtNix => mac
                 .and_then(|m| m.volume.as_ref())
                 .is_some_and(|v| v.mount_point.as_deref() == Some("/nix")),
+            Check::VolumeAtNixOrAbsent => mac.is_some_and(|m| {
+                m.volume
+                    .as_ref()
+                    .is_none_or(|v| v.mount_point.as_deref() == Some("/nix"))
+            }),
             Check::VolumeOwnership => mac
                 .and_then(|m| m.volume.as_ref())
                 .is_some_and(|v| v.ownership),
@@ -297,19 +303,26 @@ impl Plan {
                 reason,
             };
             let host = probe().map_err(|e| failed(format!("cannot inspect the host: {e}")))?;
+            // Plan again to refuse anything that changed or became visible
+            // since, such as another user's marker on a volume just mounted.
+            plan_for(self.action, &host).map_err(|refusal| failed(refusal.to_string()))?;
             if step.check.holds(&host) {
                 continue;
             }
-            runner
-                .run(&step.command)
-                .map_err(|e| failed(format!("`{}`: {e}", step.command)))?;
+            let ran = runner.run(&step.command);
             let host = probe().map_err(|e| failed(format!("cannot inspect the host: {e}")))?;
-            if !step.check.holds(&host) {
-                let advice = step
-                    .advice
-                    .unwrap_or("the command ran but its result is missing");
-                return Err(failed(advice.to_owned()));
+            // The check decides: some tools, such as apfs.util, can exit
+            // with an error after doing their work.
+            if step.check.holds(&host) {
+                continue;
             }
+            let reason = match (ran, step.advice) {
+                (Err(e), Some(advice)) => format!("`{}`: {e}. {advice}", step.command),
+                (Err(e), None) => format!("`{}`: {e}", step.command),
+                (Ok(()), Some(advice)) => advice.to_owned(),
+                (Ok(()), None) => "the command ran but its result is missing".to_owned(),
+            };
+            return Err(failed(reason));
         }
         Ok(())
     }
@@ -621,13 +634,31 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
         });
     }
     real_nix(host)?;
-    // Never adopt someone else's marker or store.
-    // A marker with the wrong mode is fine: its own step fixes that.
-    if host.exists(MARKER) {
-        if let Err(refusal @ (Refusal::Foreign { .. } | Refusal::NotOurs { .. })) =
-            check_marker(&host.at(MARKER), host.uid)
+    // Root runs tee, chown and chmod on these, which would follow a link.
+    for (path, dir) in [(STORE, true), (MARKER, false), (NEVER_INDEX, false)] {
+        if let Ok(meta) = host.at(path).symlink_metadata()
+            && (meta.file_type().is_symlink() || meta.is_dir() != dir)
         {
-            return Err(refusal);
+            return Err(Refusal::Unsafe {
+                path: path.into(),
+                reason: format!(
+                    "expected a {}, not a link",
+                    if dir { "directory" } else { "file" }
+                ),
+            });
+        }
+    }
+    // Never adopt someone else's marker or store.
+    if host.exists(MARKER) {
+        match check_marker(&host.at(MARKER), host.uid) {
+            Ok(()) => {}
+            // Our own marker with the wrong mode, which its step fixes.
+            Err(Refusal::Unsafe { .. })
+                if host.at(MARKER).symlink_metadata().is_ok_and(|meta| {
+                    meta.is_file() && (meta.uid() == host.superuser || meta.uid() == host.uid)
+                }) && fs::read_to_string(host.at(MARKER))
+                    .is_ok_and(|text| text == marker_text(host.uid)) => {}
+            Err(refusal) => return Err(refusal),
         }
     } else if fs::read_dir(host.at(STORE)).is_ok_and(|mut entries| entries.next().is_some()) {
         return Err(Refusal::NotOurs {
@@ -715,7 +746,8 @@ fn setup(host: &Host) -> Result<Plan, Refusal> {
 }
 
 fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
-    if mac.filevault {
+    // A volume that exists already is repaired, not created.
+    if mac.filevault && mac.volume.is_none() {
         return Err(Refusal::Unsafe {
             path: "/nix".into(),
             reason: "FileVault is on. An unencrypted store volume would sit outside \
@@ -872,6 +904,13 @@ fn teardown(host: &Host) -> Result<Plan, Refusal> {
                     ),
                 });
             }
+            // Its marker, which says whose store it holds, shows only while
+            // it is mounted. Running the plan checks it again once it is.
+            plan.steps.push(Step::new(
+                format!("mount {VOLUME} at /nix to check whose store it holds"),
+                RootCommand::new(DISKUTIL, &["mount", "-mountPoint", "/nix", VOLUME]),
+                Check::VolumeAtNixOrAbsent,
+            ));
             plan.steps.push(Step::new(
                 format!("delete the APFS volume {VOLUME} and every object in it"),
                 RootCommand::new(DISKUTIL, &["apfs", "deleteVolume", VOLUME]),

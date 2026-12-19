@@ -796,6 +796,10 @@ struct FakeMac<'a> {
     host: &'a std::cell::RefCell<Host>,
     /// Whether `apfs.util -t` can create /nix without a reboot.
     stitches: bool,
+    /// Whether `apfs.util -t` exits with an error even when it worked.
+    stitch_fails: bool,
+    /// The uid whose marker the volume holds, seen once it is mounted.
+    volume_marker: Option<u32>,
 }
 
 impl Runner for FakeMac<'_> {
@@ -816,6 +820,9 @@ impl Runner for FakeMac<'_> {
             (program, ["-t"]) if program.ends_with("/apfs.util") => {
                 if self.stitches && mac.synthetic.as_deref().is_some_and(|s| s.contains("nix")) {
                     fs::DirBuilder::new().mode(0o755).create(at("/nix"))?;
+                }
+                if self.stitch_fails {
+                    return Err(io::Error::other("exit status: 253"));
                 }
             }
             (
@@ -841,6 +848,11 @@ impl Runner for FakeMac<'_> {
             ("/usr/sbin/diskutil", ["mount", "-mountPoint", "/nix", VOLUME]) => {
                 mac.volume.as_mut().unwrap().mount_point = Some("/nix".into());
                 mac.at_nix = Some(VOLUME.into());
+                if let Some(owner) = self.volume_marker {
+                    let marker = at(MARKER);
+                    fs::write(&marker, marker_text(owner))?;
+                    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644))?;
+                }
             }
             ("/usr/sbin/diskutil", ["enableOwnership", "/nix"]) => {
                 mac.volume.as_mut().unwrap().ownership = true;
@@ -908,6 +920,8 @@ fn macos_setup_and_teardown_run_to_completion() {
     let mut runner = FakeMac {
         host: &host,
         stitches: false,
+        stitch_fails: false,
+        volume_marker: None,
     };
     // Without a reboot, setup stops once synthetic.conf names /nix.
     let setup = plan_for(Action::Setup, &host.borrow()).unwrap();
@@ -917,8 +931,10 @@ fn macos_setup_and_teardown_run_to_completion() {
         panic!();
     };
     assert!(reboot);
-    // After the reboot, running it again finishes.
+    // After the reboot, running it again finishes, even though apfs.util
+    // reports an error.
     runner.stitches = true;
+    runner.stitch_fails = true;
     let setup = plan_for(Action::Setup, &host.borrow()).unwrap();
     assert!(setup.steps[1].done);
     setup.run_with(&mut runner, probe).unwrap();
@@ -975,4 +991,103 @@ fn refuses_what_teardown_cannot_attribute() {
     );
     let error = plan_for(Action::Setup, &linked).unwrap_err();
     assert!(error.to_string().contains("link"), "{error}");
+}
+
+#[test]
+fn an_unmounted_volume_is_checked_once_mounted() {
+    let root = tempfile::tempdir().unwrap();
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(root.path().join("nix"))
+        .unwrap();
+    // Another user's store, not mounted, so its marker does not show.
+    let host = std::cell::RefCell::new(mac_as(
+        root.path(),
+        uid(),
+        MacHost {
+            synthetic: Some("nix\n".into()),
+            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
+            volume: Some(Volume::default()),
+            ..clean_mac()
+        },
+    ));
+    let probe = || Ok(host.borrow().clone());
+    let mut runner = FakeMac {
+        host: &host,
+        stitches: true,
+        stitch_fails: false,
+        volume_marker: Some(uid().wrapping_add(1)),
+    };
+    for action in [Action::Teardown, Action::Setup] {
+        let plan = plan_for(action, &host.borrow()).unwrap();
+        let error = plan.run_with(&mut runner, probe).unwrap_err();
+        assert!(error.reason.contains("belongs to uid"), "{error}");
+        // The volume is still there.
+        assert!(host.borrow().macos.as_ref().unwrap().volume.is_some());
+        let mut host = host.borrow_mut();
+        host.macos.as_mut().unwrap().volume = Some(Volume::default());
+        fs::remove_file(root.path().join("nix/.mise-pkg-store")).unwrap();
+    }
+}
+
+#[test]
+fn setup_refuses_links_that_root_would_follow() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    for path in [
+        "nix/store",
+        "nix/.mise-pkg-store",
+        "nix/.metadata_never_index",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(root.path().join("nix"))
+            .unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join(path)).unwrap();
+        let error = plan_for(Action::Setup, &linux(root.path())).unwrap_err();
+        assert!(matches!(error, Refusal::Unsafe { .. }), "{path}: {error:?}");
+    }
+    // Nor a marker owned by someone else, even with this user's contents.
+    let root = store_root();
+    let mut host = linux(root.path());
+    host.superuser = uid().wrapping_add(1);
+    host.uid = uid().wrapping_add(2);
+    let marker = root.path().join("nix/.mise-pkg-store");
+    fs::write(&marker, marker_text(host.uid)).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o664)).unwrap();
+    let error = plan_for(Action::Setup, &host).unwrap_err();
+    assert!(matches!(error, Refusal::Unsafe { .. }), "{error:?}");
+}
+
+#[test]
+fn filevault_only_blocks_creating_a_volume() {
+    let root = store_root();
+    fs::write(root.path().join("nix/.metadata_never_index"), "").unwrap();
+    let host = mac_as(
+        root.path(),
+        uid(),
+        MacHost {
+            filevault: true,
+            synthetic: Some("nix\n".into()),
+            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
+            volume: Some(Volume {
+                device: "disk3s7".into(),
+                mount_point: Some("/nix".into()),
+                ownership: true,
+                indexing_off: true,
+            }),
+            at_nix: Some(VOLUME.into()),
+            ..clean_mac()
+        },
+    );
+    assert!(status_for(&host).is_healthy());
+    let clean = tempfile::tempdir().unwrap();
+    let fresh = mac(
+        clean.path(),
+        MacHost {
+            filevault: true,
+            ..clean_mac()
+        },
+    );
+    assert!(matches!(status_for(&fresh), Status::Refused(_)));
 }
