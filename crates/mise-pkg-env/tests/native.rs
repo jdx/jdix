@@ -180,9 +180,16 @@ fn pkg_config_links_a_private_library_with_its_runtime_path() {
     run(Command::new(&executable).current_dir(&work).env_clear());
     // Without the overlay, the same build has no runtime path and can't
     // find the private library.
+    // The original file sits in a pkgconfig directory, so keep a default
+    // --define-prefix from moving its libdir away from the library.
     let plain = run(tool("pkg-config")
         .env("PKG_CONFIG_LIBDIR", dev.join("lib/pkgconfig"))
-        .args(["--cflags", "--libs", "fixture-native"]));
+        .args([
+            "--dont-define-prefix",
+            "--cflags",
+            "--libs",
+            "fixture-native",
+        ]));
     let plain_executable = work.join("plain-program");
     run(tool("cc")
         .arg("main.c")
