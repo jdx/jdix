@@ -2,6 +2,9 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -61,9 +64,34 @@ class ShardTest(unittest.TestCase):
                 self.assertEqual(linux, list(range(linux[0], linux[0] + len(linux))) if linux else [])
         self.assertEqual(select.shard(rows, 0, 1), rows)
 
+    def test_parts_cover_every_chosen_row_when_jobs_choose_differently(self):
+        head = [row(f"t{i}") for i in range(10)]
+        partial = [head[2], head[3], head[4], head[8]]
+        for count in (2, 3):
+            for chosen_by in ([partial] * count, [partial, head] + [partial] * (count - 2),
+                              [head, partial] + [partial] * (count - 2)):
+                covered = [r for index, chosen in enumerate(chosen_by)
+                           for r in select.owned(head, chosen, index, count)]
+                self.assertTrue(all(r in covered for r in partial))
+
+    def test_host_rows_counts_this_hosts_rows(self):
+        rows = [row("a"), row("b", system="aarch64-darwin"), row("c", system="x86_64-darwin")]
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
+            json.dump(rows, file)
+            file.flush()
+            count = subprocess.check_output([sys.executable, "-B", "-m", "catalog.select", "host-rows",
+                                             file.name], text=True)
+        expected = sum(r["system"] == select.host_system() for r in rows)
+        self.assertEqual(int(count), expected)
+
 
 class CheckRowsTest(unittest.TestCase):
     head = [row(f"t{i}") for i in range(10)] + [{"preferred": row("t10")}]
+
+    def setUp(self):
+        host = patch("catalog.select.host_system", return_value="x86_64-linux")
+        host.start()
+        self.addCleanup(host.stop)
 
     def approved(self, base):
         def fetch(cli, review=None):
@@ -89,6 +117,14 @@ class CheckRowsTest(unittest.TestCase):
             first = build.check_rows(Path("cli"), shard=(0, 2))
             second = build.check_rows(Path("cli"), shard=(1, 2))
         self.assertEqual(first + second, [rows.resolution(r) for r in self.head])
+
+    def test_a_part_may_be_empty_but_the_host_catalog_may_not(self):
+        with self.approved(self.head[:5]), contextlib.redirect_stderr(io.StringIO()):
+            parts = [build.check_rows(Path("cli"), Path("base.json"), (i, 20)) for i in range(20)]
+        self.assertIn([], parts)
+        with patch("catalog.select.host_system", return_value="aarch64-darwin"), self.approved(None):
+            with self.assertRaisesRegex(ValueError, "no approved outputs for aarch64-darwin"):
+                build.check_rows(Path("cli"))
 
     def test_an_unreadable_base_checks_every_row(self):
         stderr = io.StringIO()

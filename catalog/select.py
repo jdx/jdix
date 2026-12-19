@@ -7,6 +7,8 @@ small fixed sample on each system, so a broken host still fails the check.
 
 from hashlib import sha256
 import json
+import platform
+import sys
 
 # Rows per system that every partial check installs.
 SAMPLE = 3
@@ -45,6 +47,23 @@ def partial(head, base):
     return [row for row in head if _key(row) in keep]
 
 
+def owned(head, chosen, index, count):
+    """The chosen rows that part `index` of `count` of head owns.
+
+    Every job assigns ownership from the same full list, so the parts still
+    cover every chosen row when jobs disagree about what to choose, as when
+    one cannot read the base rows and falls back to all of them.
+    """
+    keep = {_key(row) for row in chosen}
+    return [row for row in shard(head, index, count) if _key(row) in keep]
+
+
+def host_system():
+    """This machine's Nix system, or None where the check does not run."""
+    return {("Linux", "x86_64"): "x86_64-linux",
+            ("Darwin", "arm64"): "aarch64-darwin"}.get((platform.system(), platform.machine()))
+
+
 def shard(rows, index, count):
     """Part `index` of `count` of each system's rows, as contiguous runs.
 
@@ -59,3 +78,11 @@ def shard(rows, index, count):
         size = len(positions)
         keep.update(positions[size * index // count:size * (index + 1) // count])
     return [row for position, row in enumerate(rows) if position in keep]
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "host-rows":
+        with open(sys.argv[2]) as file:
+            print(sum(row["system"] == host_system() for row in json.load(file)))
+    else:
+        sys.exit("usage: python3 -m catalog.select host-rows ROWS")

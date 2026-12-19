@@ -37,6 +37,10 @@ def check_rows(cli, base_review=None, shard=(0, 1)):
     from catalog import rows, select
 
     head = [rows.resolution(row) for row in json.loads(rows.approved(cli))]
+    # A part of the rows may be empty on this host. The catalog may not.
+    host = select.host_system()
+    if host and not any(row["system"] == host for row in head):
+        raise ValueError(f"no approved outputs for {host}")
     chosen = head
     if base_review is not None:
         try:
@@ -47,7 +51,7 @@ def check_rows(cli, base_review=None, shard=(0, 1)):
             chosen = select.partial(head, base)
             print(f"Checking {len(select.changed(head, base))} changed and "
                   f"{len(chosen)} total of {len(head)} approved rows", file=sys.stderr)
-    return select.shard(chosen, *shard)
+    return select.owned(head, chosen, *shard)
 
 
 def _shard(value):

@@ -556,7 +556,10 @@ mod native {
         if checked != rows.len() {
             return Err(format!("checked {checked} of {} approved outputs", rows.len()).into());
         }
-        println!("{checked} approved outputs verified on {jobs} workers");
+        // A single row keeps the output discovery's native worker parses.
+        if checked > 1 {
+            println!("{checked} approved outputs verified on {jobs} workers");
+        }
         Ok(())
     }
 
