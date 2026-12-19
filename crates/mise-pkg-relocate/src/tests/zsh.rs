@@ -225,8 +225,10 @@ fn zsh_wordcode_refuses_references_it_cannot_place() {
         overlapping[other + 8..other + 8 + reference.len()].copy_from_slice(reference.as_bytes());
         cases.push(overlapping);
     }
+    // None of these is a dump whose headers parse, so each is read as any
+    // other file: a store reference in binary data is refused.
     for mut data in cases {
-        check(&mut data, ErrorKind::InvalidData);
+        check(&mut data, ErrorKind::Unsupported);
     }
     // A string table that ends inside its last store path: the rewrite would
     // see only part of the reference and leave the rest in place.
@@ -273,7 +275,7 @@ fn zsh_wordcode_keeps_instructions_checksums_and_bare_mentions() {
         let rewrite = |data: &mut Vec<u8>| binary::rewrite(data, &paths, &mut Report::default());
 
         // `one` holds a store path in its wordcode, and `two` declares a
-        // string table over all of it.
+        // string table over exactly that wordcode.
         let mut one = function("one", b"print\0");
         one.code.extend(path.as_bytes().chunks(4).map(|c| {
             let mut word = [0; 4];
@@ -283,9 +285,9 @@ fn zsh_wordcode_keeps_instructions_checksums_and_bare_mentions() {
         let mut data = zwc(&[one, function("two", b"print\0")]);
         // `one`'s header is 7 words, so `two`'s starts at word 19.
         let word = |data: &[u8], at: usize| data[at * 4..at * 4 + 4].to_vec();
-        let (start, len) = (word(&data, 12), word(&data, 13));
+        let (start, code) = (word(&data, 12), word(&data, 15));
         data[76..80].copy_from_slice(&start);
-        data[80..84].copy_from_slice(&len);
+        data[80..84].copy_from_slice(&code);
         data[88..92].copy_from_slice(&[0; 4]);
         let original = data.clone();
         let error = rewrite(&mut data).unwrap_err();
@@ -311,4 +313,91 @@ fn zsh_wordcode_keeps_instructions_checksums_and_bare_mentions() {
         assert!(!rewrite(&mut data).unwrap());
         assert_eq!(data, bare);
     }
+}
+
+/// `one` declares its string table inside `two`'s, which holds `long`,
+/// ending `cut` bytes into it: a shorter reference of its own.
+fn nested(long: &str, cut: usize) -> Vec<u8> {
+    let mut strings = b"echo\0".to_vec();
+    strings.extend(long.as_bytes());
+    strings.extend(b"/bin\0");
+    let mut data = zwc(&[function("one", b"print\0"), function("two", &strings)]);
+    // Both copies, in their byte orders.
+    let half = data.len() / 2;
+    for (base, big) in [(0, false), (half, true)] {
+        let at = |word: usize| base + word * 4..base + word * 4 + 4;
+        let word = |data: &[u8], index: usize| {
+            let bytes = data[at(index)].try_into().unwrap();
+            if big {
+                u32::from_be_bytes(bytes)
+            } else {
+                u32::from_le_bytes(bytes)
+            }
+        };
+        // `one`'s header is 7 words, so `two`'s starts at word 19. `one`'s
+        // code start also counts the headers, so it stays, and its string
+        // offset reaches `two`'s table instead.
+        let table = word(&data, 19) * 4 + word(&data, 22);
+        let strs = table - word(&data, 12) * 4;
+        let len = strs + 5 + u32::try_from(cut).unwrap();
+        for (index, value) in [(13, len), (15, strs)] {
+            let value = if big {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            };
+            data[at(index)].copy_from_slice(&value);
+        }
+    }
+    data
+}
+
+/// Each string is rewritten on its own, so two that share bytes are refused.
+/// A file with the magic whose headers don't parse is not a dump and is
+/// read literally, as any other file.
+#[test]
+fn zsh_wordcode_refuses_overlapping_strings_and_reads_other_files_literally() {
+    let objects = jq();
+    let path = &objects[0].store_path;
+    let renaming = Paths::store(Path::new("/tmp/abcde"), &objects).unwrap();
+    for paths in [paths(), renaming] {
+        let rewrite = |data: &mut Vec<u8>| binary::rewrite(data, &paths, &mut Report::default());
+        let refused = |data: &mut Vec<u8>| {
+            let original = data.clone();
+            let error = rewrite(data).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+            assert!(error.to_string().contains("strings overlap"), "{error}");
+            assert_eq!(*data, original);
+        };
+        // Two bytes into the object name.
+        refused(&mut nested(path, "/nix/store/".len() + 32 + 3));
+
+        // The magic, then a path written only with zsh's Dash tokens, in no
+        // dump. The literal scan finds no reference, so it copies unchanged.
+        let mut other = 0x0405_0607_u32.to_le_bytes().to_vec();
+        other.extend(b"\0\0\0\0x ");
+        other.extend(tokenized(&format!("{path}/bin")));
+        other.extend(b"\0\0\0");
+        let mut data = other.clone();
+        assert!(!rewrite(&mut data).unwrap());
+        assert_eq!(data, other);
+    }
+    // When renaming the store, `two` holds a case alias of a closure object,
+    // which its whole name refuses, and `one` ends at another object's name.
+    // Rewritten first, `one` would hide the alias from `two`'s check.
+    let short = crate::StoreObject {
+        store_path: path.clone(),
+        nar_hash: objects[0].nar_hash.clone(),
+    };
+    let long = crate::StoreObject {
+        store_path: format!("{path}n"),
+        nar_hash: objects[0].nar_hash.clone(),
+    };
+    let paths = Paths::store(Path::new("/tmp/abcde"), &[short, long]).unwrap();
+    let mut data = nested(&format!("{path}N"), path.len());
+    let original = data.clone();
+    let error = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("strings overlap"), "{error}");
+    assert_eq!(data, original);
 }

@@ -51,16 +51,43 @@ pub mod fuzzing {
         binary::rewrite(bytes, &paths, &mut Report::default())
     }
 
+    /// The paths for a relocation into `prefix`, or for renaming the store
+    /// directory to it when `rename`.
+    fn paths(prefix: &Path, closure: &[StoreObject], rename: bool) -> io::Result<Paths> {
+        if rename {
+            Paths::store(prefix, closure)
+        } else {
+            Paths::new(prefix, closure)
+        }
+    }
+
     /// Rewrite store references in a zsh wordcode dump (`.zwc`) in place,
     /// whatever its leading bytes, as relocation does once it recognizes
-    /// one. Returns whether any changed.
+    /// one. Returns whether any changed, or `None` if it is not a dump.
     pub fn zsh_wordcode(
         prefix: &Path,
         closure: &[StoreObject],
+        rename: bool,
         bytes: &mut [u8],
-    ) -> io::Result<bool> {
-        let paths = Paths::new(prefix, closure)?;
+    ) -> io::Result<Option<bool>> {
+        let paths = paths(prefix, closure, rename)?;
         binary::zsh::rewrite(bytes, |text| paths.rewrite(text))
+    }
+
+    /// A dump's bytes with zsh's tokens read back as text, and the same
+    /// rewritten as a whole by the plain reference scan: what a rewrite of
+    /// every reference in the dump must give.
+    pub fn zsh_detokenized(
+        prefix: &Path,
+        closure: &[StoreObject],
+        rename: bool,
+        bytes: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let paths = paths(prefix, closure, rename)?;
+        let text = binary::zsh::detokenized(bytes);
+        let mut rewritten = text.clone();
+        paths.rewrite(&mut rewritten)?;
+        Ok((text, rewritten))
     }
 
     /// The ranges of a zsh wordcode dump that no rewrite may change: its

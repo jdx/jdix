@@ -197,6 +197,11 @@ impl Sorted {
         n > 0 && self.ends[n - 1] >= range.end
     }
 
+    /// Whether any two of the ranges share a byte.
+    fn overlap(&self) -> bool {
+        (1..self.starts.len()).any(|i| self.starts[i] < self.ends[i - 1])
+    }
+
     /// Whether any range shares a byte with `range`.
     fn touches(&self, range: &Range<usize>) -> bool {
         let n = self.starts.partition_point(|&start| start < range.end);
@@ -267,10 +272,10 @@ fn reference_end(bytes: &[u8], mut at: usize) -> usize {
         return at;
     }
     at += 1;
-    while bytes.get(at).is_some_and(|&b| {
-        let b = detokenize(b);
-        b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
-    }) {
+    while bytes
+        .get(at)
+        .is_some_and(|&b| crate::paths::name_byte(detokenize(b)))
+    {
         at += 1;
     }
     at
@@ -286,30 +291,38 @@ fn detokenize(b: u8) -> u8 {
 }
 
 /// Rewrites store references in each name and string table with `rewrite`,
-/// and returns whether any changed. A replacement must be printable ASCII,
-/// which needs no metafication and reads literally. A function name must
-/// stay as it was.
+/// and returns whether any changed, or `None` if the file is not a dump
+/// whose headers parse, to be read as any other file. A replacement must be
+/// printable ASCII, which needs no metafication and reads literally. A
+/// function name must stay as it was.
 pub(crate) fn rewrite(
     bytes: &mut [u8],
     mut rewrite: impl FnMut(&mut [u8]) -> io::Result<bool>,
-) -> io::Result<bool> {
+) -> io::Result<Option<bool>> {
     let store = STORE.trim_end_matches('/');
     if memchr::memmem::find(bytes, store.as_bytes()).is_none() {
-        return Ok(false);
+        return Ok(Some(false));
     }
-    // Only a whole reference, read detokenized, can change. A file with
-    // none, such as one that only names the store directory, is left as
-    // it is, whatever its format.
-    let text: Vec<u8> = bytes.iter().map(|&b| detokenize(b)).collect();
-    if crate::paths::next_reference(&text, 0).is_none() {
-        return Ok(false);
-    }
-    let Spans {
+    let Ok(Spans {
         names,
         tables,
         code,
-    } = spans(bytes)?;
+    }) = spans(bytes)
+    else {
+        return Ok(None);
+    };
+    // Only a whole reference, read detokenized, can change. A dump with
+    // none, such as one that only names the store directory, stays as it is.
+    if crate::paths::next_reference(&detokenized(bytes), 0).is_none() {
+        return Ok(Some(false));
+    }
     let strings = Sorted::new(names.iter().map(|(r, _)| r.clone()).chain(tables.clone()));
+    // Each string is rewritten on its own. Two that share bytes could each
+    // see part of a reference the other holds whole, and one's edit would
+    // hide the reference from the other's checks.
+    if strings.overlap() {
+        return Err(unsupported("zsh wordcode strings overlap"));
+    }
     // A table that also holds instructions, its own function's or
     // another's, would let a rewrite change them.
     let code = Sorted::new(code);
@@ -323,16 +336,17 @@ pub(crate) fn rewrite(
             "zsh wordcode string table overlaps its instructions",
         ));
     }
-    let inside = |range: &Range<usize>| strings.covers(range);
     // The whole reference, through its object name, must lie in one name or
     // string table. Otherwise the rewrite would see only part of it and
     // leave the rest pointing at the store.
     for at in memchr::memmem::find_iter(bytes, store.as_bytes()) {
-        if !inside(&(at..reference_end(bytes, at + store.len()))) {
+        if !strings.covers(&(at..reference_end(bytes, at + store.len()))) {
             return Err(unsupported("store reference outside zsh wordcode strings"));
         }
     }
-    let mut changed = false;
+    // Check every string's references against the original bytes, then
+    // write. A refusal leaves the file as it was.
+    let mut edits = Vec::new();
     for (range, tail) in names
         .iter()
         .map(|(r, t)| (r, Some(*t)))
@@ -346,14 +360,9 @@ pub(crate) fn rewrite(
         if !rewrite(&mut text)? {
             continue;
         }
-        let target = &mut bytes[range.clone()];
-        for (at, (&new, &old)) in text.iter().zip(&original).enumerate() {
-            if new != old {
-                if !(new == b' ' || new.is_ascii_graphic()) {
-                    return Err(unsupported("non-ASCII store path in zsh wordcode"));
-                }
-                target[at] = new;
-                changed = true;
+        for (&new, &old) in text.iter().zip(&original) {
+            if new != old && !(new == b' ' || new.is_ascii_graphic()) {
+                return Err(unsupported("non-ASCII store path in zsh wordcode"));
             }
         }
         // zsh finds a function by the name after the last slash.
@@ -365,6 +374,21 @@ pub(crate) fn rewrite(
                 ));
             }
         }
+        edits.push((range.start, text, original));
     }
-    Ok(changed)
+    let mut changed = false;
+    for (start, text, original) in edits {
+        for (at, (&new, &old)) in text.iter().zip(&original).enumerate() {
+            if new != old {
+                bytes[start + at] = new;
+                changed = true;
+            }
+        }
+    }
+    Ok(Some(changed))
+}
+
+/// Detokenize a dump's bytes, as its references are read.
+pub(crate) fn detokenized(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().map(|&b| detokenize(b)).collect()
 }

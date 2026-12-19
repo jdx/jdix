@@ -105,7 +105,7 @@ fn compact_alias(len: usize, mut rank: usize) -> io::Result<String> {
     Ok(String::from_utf8(alias).expect("ASCII base32 digits"))
 }
 
-fn name_byte(b: u8) -> bool {
+pub(crate) fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)
 }
 
