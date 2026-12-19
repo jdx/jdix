@@ -284,6 +284,9 @@ pub enum Error {
     PureEval(String),
     /// A locked fetch during evaluation failed or did not match its hash.
     Fetch(String),
+    /// Evaluation needs a locked fetch of a source that is not a flake lock
+    /// input, and the caller gave no fetcher. Nix would fetch it.
+    FetchUnavailable(String),
     /// A lookup path such as `<nixpkgs>` with no search path configured.
     /// Pure evaluation has none, and `NIX_PATH` is never consulted.
     LookupPath(String),
@@ -341,6 +344,10 @@ impl fmt::Display for Error {
             Self::Throw(message) => f.write_str(message),
             Self::PureEval(message) => f.write_str(message),
             Self::Fetch(message) => write!(f, "fetching {message}"),
+            Self::FetchUnavailable(request) => write!(
+                f,
+                "fetching {request} during evaluation is not enabled, and the flake lock does not provide it"
+            ),
             Self::LookupPath(name) => {
                 write!(
                     f,

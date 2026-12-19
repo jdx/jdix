@@ -1,7 +1,7 @@
 //! Fetches the expression locks itself, served by an in-memory fetcher.
 //! Attribute sets, contexts and store paths follow Nix 2.36.0 fetching
 //! the same kind of request from GitHub.
-use super::super::{BTreeMap, LargeSource, SYSTEM};
+use super::super::{BTreeMap, LargeSource, SYSTEM, Value};
 use super::{
     Archive, Error, FlakeClosure, HASH, REQUEST, REV, SOURCE, archive, grammar, json, lock, node,
 };
@@ -104,6 +104,15 @@ fn resolve(
     inputs: &[(&str, &Archive)],
 ) -> Result<FlakeClosure, Error> {
     let root = archive(&[("flake.nix", flake), ("flake.lock", lock)]);
+    resolve_root(fetcher, &root, lock, inputs)
+}
+
+fn resolve_root(
+    fetcher: Option<&Fetcher>,
+    root: &Archive,
+    lock: &str,
+    inputs: &[(&str, &Archive)],
+) -> Result<FlakeClosure, Error> {
     let verified = LargeSource::verify(&root.nar, &root.hash).unwrap();
     let inputs: Vec<_> = inputs
         .iter()
@@ -506,17 +515,22 @@ fn fetches_are_lazy_and_need_a_fetcher_and_an_https_url() {
     );
     evaluate(Some(&fetcher), &unused).unwrap();
     assert_eq!(fetcher.calls(), [github(None)]);
+    // Without a fetcher, the error names the request Nix would make.
     let err = evaluate(None, &format!("builtins.fetchTree {{ {REQUEST} }}")).unwrap_err();
+    assert_eq!(
+        err.root(),
+        &Error::FetchUnavailable(format!("github:example/grammars/{REV}"))
+    );
     assert!(
-        err.to_string()
-            .contains("without a matching verified GitHub input")
+        err.to_string().contains(&format!(
+            "fetching github:example/grammars/{REV} during evaluation is not enabled"
+        )),
+        "{err}"
     );
     let tarball = format!(r#"builtins.fetchTarball {{ url = "{URL}"; sha256 = "{HASH}"; }}"#);
-    assert!(
-        evaluate(None, &tarball)
-            .unwrap_err()
-            .to_string()
-            .contains("without a fetcher")
+    assert_eq!(
+        evaluate(None, &tarball).unwrap_err().root(),
+        &Error::FetchUnavailable(URL.into())
     );
     for value in [
         tarball.replace("https://", "http://"),
@@ -678,4 +692,95 @@ fn a_lock_pin_that_cannot_serve_its_tree_still_fixes_the_fetched_hash() {
     let found = resolve(Some(&fetcher), &flake, &lock, &[("a", &files)]).unwrap();
     assert_eq!(found.sources, [SOURCE.to_owned()].into());
     assert_eq!(fetcher.calls(), [github(Some(HASH))]);
+}
+
+// A second lock read from the flake's own tree, as flake-parts partitions
+// load `dev/flake.lock` through a vendored flake-compat: each node's locked
+// attributes go to fetchTree unchanged, with `dir` removed.
+const PARTITION_FLAKE: &str = r#"{
+    inputs.a = { url = "github:example/grammars"; flake = false; };
+    outputs = { self, ... }: let
+        lock = builtins.fromJSON (builtins.readFile ./dev/flake.lock);
+        fetch = node: builtins.fetchTree (node.info or { } // removeAttrs node.locked [ "dir" ]);
+        src = fetch lock.nodes.${lock.nodes.${lock.root}.inputs.grammars};
+        version = (builtins.fromJSON (builtins.readFile "${src}/./tree-sitter.json")).metadata.version;
+    in {
+        packages.x86_64-linux.default = derivation {
+            name = "grammar-${version}+${src.shortRev}";
+            builder = "/ignore"; system = "x86_64-linux";
+            inherit src;
+            sha = src.narHash;
+            commit = src.rev;
+            modified = src.lastModifiedDate;
+        };
+    };
+}"#;
+
+fn partition(root_pin: Option<Value>) -> (Archive, String) {
+    let files = grammar();
+    let mut pin = node(&files);
+    pin["locked"]["lastModified"] = json!(MODIFIED);
+    pin["locked"]["dir"] = json!("");
+    let sub = lock(
+        json!({ "grammars": pin }),
+        json!({ "grammars": "grammars" }),
+    );
+    // Only a flake that declares the input may have it in its root lock.
+    let (flake, root_lock) = match root_pin {
+        Some(pin) => (
+            PARTITION_FLAKE.to_owned(),
+            lock(json!({ "a": pin }), json!({ "a": "a" })),
+        ),
+        None => (
+            PARTITION_FLAKE.replace(
+                r#"inputs.a = { url = "github:example/grammars"; flake = false; };"#,
+                "",
+            ),
+            lock(json!({}), json!({})),
+        ),
+    };
+    let root = archive(&[
+        ("flake.nix", &flake),
+        ("flake.lock", &root_lock),
+        ("dev/flake.lock", &sub),
+    ]);
+    (root, root_lock)
+}
+
+#[test]
+fn a_partition_lock_outside_the_root_lock_is_fetched_like_nix() {
+    // Nix 2.36.0 fetches the second lock's commit, as for a direct request.
+    let (root, lock) = partition(None);
+    let fetcher = Fetcher::new();
+    let found = resolve_root(Some(&fetcher), &root, &lock, &[]).unwrap();
+    assert_eq!(found.sources, [SOURCE.to_owned()].into());
+    assert_eq!(
+        found.drv_path,
+        "/nix/store/w15gjkyg93cwgqys1q187fxgg9akl6v8-grammar-4.2.0+86d69d5.drv"
+    );
+    assert_eq!(fetcher.calls(), [github(Some(HASH))]);
+    // Without a fetcher the error names the commit, not a lock mismatch.
+    let err = resolve_root(None, &root, &lock, &[]).unwrap_err();
+    assert_eq!(
+        err.root(),
+        &Error::FetchUnavailable(format!("github:example/grammars/{REV}"))
+    );
+}
+
+#[test]
+fn a_partition_lock_pin_the_root_lock_shares_needs_no_fetch() {
+    // The same commit and hash in the root lock serve the request, with or
+    // without a fetcher, and give the same derivation.
+    let files = grammar();
+    let (root, lock) = partition(Some(node(&files)));
+    let fetcher = Fetcher::new();
+    for fetcher in [Some(&fetcher), None] {
+        let found = resolve_root(fetcher, &root, &lock, &[("a", &files)]).unwrap();
+        assert_eq!(found.sources, [SOURCE.to_owned()].into());
+        assert_eq!(
+            found.drv_path,
+            "/nix/store/w15gjkyg93cwgqys1q187fxgg9akl6v8-grammar-4.2.0+86d69d5.drv"
+        );
+    }
+    assert!(fetcher.calls().is_empty());
 }

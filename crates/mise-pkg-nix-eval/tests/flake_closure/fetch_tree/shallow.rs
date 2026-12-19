@@ -92,7 +92,11 @@ fn git_requests_require_the_exact_authorized_identity_and_options() {
         format!(r#"{req} narHash = "wrong";"#),
     ] {
         let err = evaluate(&[tree()], &format!("fetchTree {{ {invalid} }}")).unwrap_err();
-        assert!(err.to_string().contains("fetchTree"), "{invalid}: {err}");
+        assert!(
+            err.to_string().contains("fetchTree")
+                || matches!(err.root(), Error::FetchUnavailable(_)),
+            "{invalid}: {err}"
+        );
     }
 }
 

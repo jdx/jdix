@@ -101,6 +101,11 @@ pub struct FetchedArchive<'a> {
 /// Errors are final: evaluation stops and `builtins.tryEval` cannot catch
 /// them. A fetcher must return the same bytes for the same request, and
 /// those bytes must stay borrowed for the evaluation's lifetime.
+///
+/// Evaluation runs on its own worker thread with a larger stack, so `fetch`
+/// is called from that thread, not the caller's. Thread-local state such as
+/// an async runtime context is not available there; capture what the
+/// fetcher needs when it is built.
 pub trait LockedFetcher: Sync {
     fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String>;
 }
