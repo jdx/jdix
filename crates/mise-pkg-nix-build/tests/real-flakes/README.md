@@ -210,15 +210,17 @@ seeded path, the harness verifies it with `nix-store --verify-path` and
 checks that the database's narHash still matches the one its marker
 expects. If not, the state starts afresh. A tree that cannot be seeded makes
 the row a setup error, and so does a seeded path that a build changed
-during the comparison, which the harness checks again after each kind's
-official side. Narinfo misses are not cached, since the mirror can
+during the comparison, which the harness checks after enumerating the
+outputs and after each kind's official side. Narinfo misses are not cached, since the mirror can
 fill between kinds. `--ifd` writes `results-ifd/` unless `--results` names
 another directory, so `--realize`, which evaluates without import from
 derivation, never selects its rows. It runs on Linux only and refuses
 `--fetch`, so an unsandboxed build never shares the host network, and
 `--realize`, `--develop` and `--recorded-nix`. Its rows are marked `ifd`,
 and `--realize`, `--develop` and `--recorded-nix` never select one,
-whatever `--results` says. Each invocation merges its rows into the
-results file as it stands when it finishes.
+whatever `--results` says. Their logs and graphs go in `<id>-ifd/`.
+Each invocation merges its rows into the results file as it stands when
+it finishes, keeping a row from a comparison that started later, and a
+`--recorded-nix` row replaces only the row it reran.
 
 The results from 2026-12-18 are in the pull request that added this harness.
