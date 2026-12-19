@@ -209,6 +209,13 @@ impl Derivation {
                 "__impureHostDeps"
                     if self.system.ends_with("-darwin")
                         && value.split_whitespace().all(darwin_host_dep) => {}
+                // nixpkgs' Python packages ask for the system configuration
+                // service on Darwin. Store-path builds, which audit the
+                // legacy lists too, grant that one rule.
+                "__sandboxProfile"
+                    if audits_legacy_denylists
+                        && self.system.ends_with("-darwin")
+                        && configd_profile(value) => {}
                 "requiredSystemFeatures"
                 | "exportReferencesGraph"
                 | "allowedReferences"
@@ -580,6 +587,15 @@ impl BuildPlan {
 
 /// A system file that ordinary Darwin stdenv declares in `__impureHostDeps`
 /// even for a pure build.
+/// The one non-empty `__sandboxProfile` accepted: nixpkgs' Python packages
+/// on Darwin add it, as Python looks up proxy settings through the system
+/// configuration service. Only this exact rule, surrounded by whitespace or
+/// not, maps to a fixed Seatbelt rule: profile text from a derivation never
+/// reaches the sandbox.
+pub(crate) fn configd_profile(profile: &str) -> bool {
+    profile.trim() == r#"(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))"#
+}
+
 fn darwin_host_dep(path: &str) -> bool {
     matches!(
         path,

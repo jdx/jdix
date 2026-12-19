@@ -11,7 +11,9 @@
 //! from the host is, including the libraries that Darwin derivations list
 //! in `__impureHostDeps`. The one exception is the host `/bin/sh` (and the
 //! Bash or Dash it starts), which store-path builds allow only when the
-//! derivation maps `/bin/sh` among its sandbox paths, as Darwin stdenv does.
+//! derivation maps `/bin/sh` among its sandbox paths, as Darwin stdenv does,
+//! and the system configuration service for a store-path build whose
+//! derivation asks for exactly that, as nixpkgs' Python packages do.
 
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan};
@@ -127,6 +129,11 @@ const HOST_SHELL: &str = r#"(allow process-exec file-read*
 (allow file-read* (literal "/private/var/select/sh"))
 "#;
 
+/// The system configuration service, for store-path builds whose
+/// derivation asks for it, see [crate::derivation::configd_profile].
+const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))
+"#;
+
 fn profile(read: &[PathBuf], write: &[PathBuf]) -> Profile {
     let mut profile = Profile {
         text: format!("{BASE}(allow process-exec file-read* (literal \"{ENV}\"))\n"),
@@ -152,6 +159,16 @@ fn profile(read: &[PathBuf], write: &[PathBuf]) -> Profile {
     profile
 }
 
+/// What a store-path build may use beyond its closure, each from a fixed
+/// rule.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StoreGrants {
+    /// The host `/bin/sh`, see [HOST_SHELL].
+    pub host_shell: bool,
+    /// See [CONFIGD].
+    pub configd: bool,
+}
+
 pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, BuildError> {
     isolate_command(&plan.inputs, &plan.directory, builder)
 }
@@ -168,21 +185,25 @@ pub(crate) fn isolate_command(
 /// Run a store-path build: execute and read `read`, also write `write`,
 /// starting in `cwd`. Builders name these through `store`, a path whose
 /// ancestors may be links, such as `/tmp` for `/private/tmp`. Resolving one
-/// needs its metadata. With `host_shell`, the host's `/bin/sh` works too.
+/// needs its metadata. With `host_shell`, the host's `/bin/sh` works too,
+/// and with `configd`, the system configuration service.
 pub(crate) fn isolate_store_command(
     read: &[PathBuf],
     write: &[PathBuf],
     store: &Path,
     cwd: &Path,
-    host_shell: bool,
+    grants: StoreGrants,
     builder: &Command,
 ) -> Result<Command, BuildError> {
     let mut profile = profile(read, write);
     for path in store.ancestors().skip(1).filter(|p| p.parent().is_some()) {
         profile.allow("file-read-metadata", "literal", path);
     }
-    if host_shell {
+    if grants.host_shell {
         profile.text.push_str(HOST_SHELL);
+    }
+    if grants.configd {
+        profile.text.push_str(CONFIGD);
     }
     launch(profile, cwd, builder)
 }

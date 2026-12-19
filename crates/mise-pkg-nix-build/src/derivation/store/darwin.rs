@@ -355,8 +355,15 @@ impl StorePlan {
             .map(|name| physical.join(name))
             .chain([build.to_owned()])
             .collect();
+        let grants = sandbox::StoreGrants {
+            host_shell,
+            configd: self
+                .env
+                .get("__sandboxProfile")
+                .is_some_and(|profile| crate::derivation::configd_profile(profile)),
+        };
         let mut sandboxed =
-            sandbox::isolate_store_command(&read, &write, store, build, host_shell, &command)?;
+            sandbox::isolate_store_command(&read, &write, store, build, grants, &command)?;
         // Like Nix, give the builder a pipe for its output, never this
         // process's stderr: LLVM tools fail when they cannot inspect their
         // output stream, and a log file outside the sandbox hides it.
