@@ -32,7 +32,7 @@ sudo apparmor_parser -r /etc/apparmor.d/mise-pkg-bwrap
 The profile loads again at boot from `/etc/apparmor.d`. To check it as the user who builds:
 
 ```sh
-bwrap --unshare-all --unshare-user --ro-bind / / -- true && echo ok
+/usr/bin/bwrap --unshare-all --unshare-user --ro-bind / / -- true && echo ok
 ```
 
 ## Remove
