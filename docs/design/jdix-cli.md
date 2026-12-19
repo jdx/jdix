@@ -1,0 +1,869 @@
+# jdix: a Nix-compatible flake CLI
+
+Status: proposed, phase 1. Owner: the jdix session, reporting to the integration lead.
+
+`jdix` is a standalone command that replaces `nix` for the flake commands that tools and
+scripts actually call. It runs mise-pkg's evaluator, store and sandboxed builds directly,
+with no daemon, no root and no Nix installation. An opt-in `nix` symlink pointing at
+`jdix` lets direnv, devenv and CI scripts run unchanged.
+
+This document fixes the phase-1 command surface. For each command it gives the flags jdix
+accepts and refuses, its exact output and exit codes, and the mise-pkg code it maps to.
+Where mise-pkg lacks something, the doc names the gap. The output contract comes from
+black-box runs of upstream Nix 2.36.1 (see [How the contract was recorded](#how-the-contract-was-recorded)).
+No Nix, Lix, nix-direnv or devenv source was read.
+
+## Goals and non-goals
+
+Phase 1 covers:
+
+- `jdix build`, `run`, `shell`, `develop` (with `-c`/`--command`) and `print-dev-env`;
+- `jdix flake metadata`, `show`, `lock`, `update` and `prefetch`;
+- `jdix eval` (with `--raw` and `--json`), `path-info`, `store gc` and `--version`;
+- reading `nix.conf` for substituters and trusted keys;
+- applying a flake's `nixConfig` only after an explicit trust decision;
+- running as `nix` through `argv[0]`;
+- `profile wipe-history --profile <path>` and nothing else from `nix profile`.
+  direnv's `use flake` calls it right after `print-dev-env` (see [direnv](#direnv-use-flake)).
+
+Out of scope: the rest of `nix profile`, `nix-env`, the daemon protocol, remote builders,
+`--store` URIs to remote stores, `nix copy` and `nixos-rebuild`. The legacy commands
+(`nix-shell -p`, `nix-build`, `nix-instantiate`, `nix-store`) come in phase 2.
+
+## Crate layout
+
+- `crates/mise-pkg-nix-cli` is a new crate with `publish = false`. Its binary is `jdix`.
+  It parses arguments with `usage-rs`, like `crates/mise-pkg-cli`, and owns everything that
+  is CLI-only: argument handling, output formatting, `nix.conf`, the trust prompt and the
+  `result` links.
+- Library crates take no CLI dependencies. New library behavior this doc asks for
+  (dev-shell environment capture, evaluating an attribute path, lock resolution) goes
+  into the crates that own the subsystem: `mise-pkg-nix-eval`, `mise-pkg-nix-build` and
+  `mise-pkg-store`.
+- The flake orchestration that mise already has (snapshotting a Git worktree, the input
+  transport, the source cache, substitution then local build, GC roots) lives in mise's
+  `src/backend/nix_backend/flake`. It runs to about 5,000 lines without tests, and much
+  of it depends on mise's settings, tokio and reqwest. jdix needs the same pipeline.
+  Phase 1 writes a jdix-local orchestration module in the CLI crate, organised so it can
+  later move into a library crate (`mise-pkg-flake`) that both mise and jdix use. Moving
+  it is a shared-interface change for the integration lead, so it is not part of phase 1.
+
+"Thin binary" is therefore true of the evaluator, builder and store. It is not true of
+the orchestration, and the gap table below lists what has to be written.
+
+## Invocation
+
+### Program name
+
+jdix reads the basename of `argv[0]`:
+
+| Name | Behavior |
+|---|---|
+| `jdix` | Native name. Usage errors say `Try 'jdix --help'`. |
+| `nix` | Drop-in mode. Same commands, and every message names `nix` exactly as upstream does, such as `Try 'nix --help' for more information.` |
+| `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-env`, `nix-channel`, `nix-collect-garbage`, `nix-daemon` | Refused with `error: jdix does not implement '<name>'; see https://github.com/jdx/mise-pkg/blob/main/docs/design/jdix-cli.md` and exit 1. The legacy commands are phase 2. |
+
+The symlink is opt-in. jdix never creates one by itself, never replaces an existing `nix`
+on `PATH`, and does not search `PATH` for a real Nix to fall back on. Users create it:
+
+```sh
+ln -s "$(command -v jdix)" ~/.local/bin/nix
+```
+
+### Global flags
+
+Upstream accepts global flags before or after the subcommand. jdix does the same. Flags
+not in this table are refused with upstream's usage error,
+`error: unrecognised flag '<flag>'` and `Try 'nix --help' for more information.`, exit 1.
+
+| Flag | Behavior |
+|---|---|
+| `--extra-experimental-features <list>`, `--experimental-features <list>` | Accepted and ignored. jdix always behaves as if `nix-command` and `flakes` are enabled. Upstream with them disabled exits 1 with `error: experimental Nix feature 'nix-command' is disabled; ...`. jdix never prints that. |
+| `--option <name> <value>` | Applies one setting from the [settings table](#nixconf). Unknown names warn, as below. |
+| `--accept-flake-config`, `--no-accept-flake-config` | The [nixConfig trust decision](#nixconfig-in-a-flake). |
+| `-v`, `--verbose`, `--quiet`, `--debug` | Raise or lower stderr verbosity. Never changes stdout. |
+| `-L`, `--print-build-logs` | Stream builder output, each line prefixed `<name>> `, as upstream. |
+| `--offline` | No network. A missing input or object fails. |
+| `--refresh` | Refetch unlocked inputs instead of using the cached ref resolution. |
+| `--impure` | Accepted. Only `builtins.getEnv` changes (see `eval`). Other impure builtins stay unsupported. |
+| `--system <system>` | Evaluates for this system. Building for another system fails. |
+| `--no-warn-dirty` | Suppresses the dirty Git tree warning. |
+| `--override-input <input> <ref>` | Replaces a locked input for this command. The lock file is not written, except by `flake lock`. |
+| `--keep-going`, `-k` | Continue with other installables after a failed build. |
+| `-j`, `--max-jobs <n>`, `--cores <n>` | Parallelism limits. `--max-jobs 0` is refused, since there are no remote builders. |
+| `-h`, `--help` | Prints jdix's own help to stdout, exit 0. The text is jdix's, not upstream's. |
+| `--version` | See [`--version`](#--version). |
+
+Refused everywhere, each with a sentence that says why: `--store` with any value but the
+local store, `--builders`, `--eval-store`, `--repair`, `--check`, `--rebuild`, `--json`
+on commands that do not list it, `--file`/`-f` with any command except `eval`, and
+`--expr` with any command except `eval`.
+
+### Messages and exit codes
+
+- Every error is `error: <message>` on stderr and exit 1, as upstream. Multi-line errors
+  indent continuation lines by seven spaces, as upstream does.
+- Usage errors add a second line, `Try 'nix --help' for more information.` (or `jdix`).
+- Warnings are `warning: <message>` on stderr.
+- A refused flag or unsupported case says so explicitly:
+  `error: jdix does not support <thing> yet: <reason>`, exit 1. It is never silently
+  ignored.
+- `run`, `shell -c` and `develop -c` exit with the child's status. A child killed by
+  a signal exits with 128 plus the signal number.
+- jdix never prints upstream's `warning: you don't have Internet access; disabling some
+  network-dependent features`, since it does not probe the network.
+
+### Progress output on stderr
+
+When stderr is not a terminal, upstream prints these lines in order, and so does jdix:
+
+```text
+this derivation will be built:
+  /nix/store/<hash>-<name>.drv
+these 2 paths will be fetched (7.9 MiB download, 34.2 MiB unpacked):
+  /nix/store/<hash>-<name>
+copying path '/nix/store/<hash>-<name>' from 'https://cache.nixos.org'...
+building '/nix/store/<hash>-<name>.drv'...
+```
+
+The plural headers are `these <n> derivations will be built:` and
+`these <n> paths will be fetched (...)`. Nothing is printed when everything is already
+realised. On a terminal jdix prints the same lines and no progress bar.
+
+A failed build prints:
+
+```text
+error: Cannot build '/nix/store/<hash>-broken.drv'.
+       Reason: builder failed with exit code 1.
+       Output paths:
+         /nix/store/<hash>-broken
+       Last 2 log lines:
+       > building broken
+       > oops
+       For full logs, run:
+         nix log /nix/store/<hash>-broken.drv
+```
+
+With `-L` the log lines were already streamed, so the `Last <n> log lines` and
+`For full logs` blocks are left out. `nix log` is not in phase 1, so jdix prints
+`For full logs, see:` followed by the path of the log file it kept. With `--keep-going`
+and more than one failure, upstream ends with
+`error: build of '<drv>^out', '<drv>^out' failed`. jdix does the same.
+
+## Store and paths
+
+jdix runs mise-pkg's rootless store by default: a private prefix under
+`$XDG_DATA_HOME/jdix` (or `~/.local/share/jdix`). Objects keep their logical
+`/nix/store/<hash>-<name>` identity in metadata, locks and `.drv` paths. On disk they
+are relocated into the private prefix (`mise_pkg_relocate`), because there is no
+`/nix/store` to put them in.
+
+This is the one deliberate difference from upstream that every command shows. Paths
+that the user or a tool will open on this machine are realised host paths. Paths that
+only identify something stay logical:
+
+| Field | Value |
+|---|---|
+| `build --print-out-paths`, `build --json` `outputs`, `path-info` lines, `eval` of a derivation's `outPath` | realised host path when realised; logical path otherwise |
+| `result` symlink target, `--profile` link target | realised host path |
+| `drvPath`, `«derivation ...»`, `.drv` names in messages, `flake.lock`, `flake metadata` `path` | logical `/nix/store` path |
+| `PATH` and every variable from `print-dev-env` and `develop` | realised host paths, rewritten from the logical paths |
+
+With the opt-in real `/nix/store` (mise-pkg PR #463, `mise_pkg_store::system`), the
+realised path is the logical path and jdix's output matches upstream byte for byte.
+jdix never writes into a `/nix/store` that belongs to an existing Nix installation: it
+uses `/nix/store` only when `mise_pkg_store::system::status()` reports a healthy store
+that mise-pkg set up. Otherwise it uses the private prefix.
+
+`result` links, `--profile` links and the `--out-link` target are GC roots. jdix records
+each one in its root registry (`mise_pkg_store::gc::Registry`) and checks on collection
+that the link still exists and still points into the store.
+
+## Flake references
+
+| Form | Support |
+|---|---|
+| `.`, `./sub`, `/abs/path` | Local. A Git worktree is treated as `git+file`, otherwise `path`. As upstream, only files Git tracks are in the snapshot. A dirty tree warns `warning: Git tree '<dir>' is dirty` unless `--no-warn-dirty`. |
+| `path:<dir>` | Local, every file. |
+| `git+file://<dir>[?ref=&rev=&dir=]` | Local Git. |
+| `github:<owner>/<repo>[/<ref-or-rev>][?dir=]` | Remote, through the GitHub archive endpoint. |
+| `git+https://<host>/<path>[?ref=&rev=]` | Remote Git over smart HTTP. |
+| `https://.../*.tar.gz`, `tarball+https://...` | Remote tarball, `narHash` required once locked. |
+| `nixpkgs` and other registry names | Only `nixpkgs`, built in as `github:NixOS/nixpkgs/nixpkgs-unstable`. jdix does not download the global registry. Any other name fails with `error: jdix does not support flake registry lookups yet: '<name>'`. |
+| `gitlab:`, `sourcehut:`, `hg+`, `file+`, `flake:` with a custom registry | Refused with the `does not support` error. |
+| `<ref>#<attr>`, `<ref>#<attr>^<outputs>` | Attribute paths with `^out,dev` and `^*` selectors. |
+| `/nix/store/<hash>-<name>` (an installable that is a store path) | Accepted by `build`, `path-info`, `shell` and `run` when the object is in jdix's store. |
+
+Attribute lookup follows upstream's search order, which mise-pkg already implements in
+`mise_pkg_nix_eval::verified::Installable`. A miss prints upstream's message, which names
+every path it tried, for example:
+
+```text
+error: flake 'git+file:///work/fx' does not provide attribute 'packages.x86_64-linux.nope', 'legacyPackages.x86_64-linux.nope' or 'nope'
+```
+
+The flake URL in that message is the resolved URL, not what the user typed.
+
+## Commands
+
+Each section gives the flags, the output contract and the mise-pkg mapping. "Gap" marks
+something that has to be written before the command works end to end.
+
+### `--version`
+
+- `jdix --version` prints `jdix <version> (compatible with Nix 2.36.1)` and exits 0.
+- Invoked as `nix`, `--version` prints exactly `nix (Nix) 2.36.1` and exits 0. Tools
+  match that line with a regular expression or compare the third field as a version, so
+  a suffix such as `+jdix` would break some of them. The number is the upstream release
+  whose behavior jdix's tests pin, not jdix's own version. It changes only when the
+  differential suite moves to a new release.
+
+### `build`
+
+```text
+jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-paths] [--json] [--dry-run] [-L] [--keep-going]
+```
+
+- No installable means `.`, which selects `packages.<system>.default`, then
+  `defaultPackage.<system>`.
+- Supported: `--no-link`, `-o`/`--out-link`, `--print-out-paths`, `--json`, `--dry-run`,
+  `-L`, `--keep-going`, `--offline`, `--override-input`.
+- Refused: `--rebuild`, `--check` and `--repair`, because jdix cannot compare a fresh
+  build with a substituted one yet. Also `--store` with a remote store and `--builders`.
+  Upstream rejects `--derivation` as an unknown flag, and so does jdix.
+- stdout:
+  - default: nothing;
+  - `--print-out-paths`: one realised path per line. For several outputs the order
+    is the sorted logical store paths, as upstream prints them (`^*` on `multi`
+    printed `multi-dev` before `multi`);
+  - `--json`: one line, an array with one object per installable,
+    `{"drvPath":"<logical .drv>","outputs":{"<name>":"<path>"}}`. Keys are sorted
+    with no spaces. `--dry-run --json` prints the same shape with logical paths.
+- Links: `result`, or the `--out-link` path. Without `^`, a multi-output package
+  selects only `outputName`, or `out` (`.#multi` linked only `result`). Link names for
+  extra outputs and extra installables were not recorded. The differential suite pins
+  them before jdix creates more than one link.
+- `.#multi.dev` selects the same output as `.#multi`, since `.dev` is just an attribute
+  holding the same derivation. Upstream printed `multi`, not `multi-dev`, and so does jdix.
+- stderr: the progress lines above. `--dry-run` prints only the `will be built` and
+  `will be fetched` blocks.
+- Exit: 0, or 1 on any failure.
+
+Mapping:
+
+1. Flake reference → snapshot: `LocalFlake::snapshot_at_with_gitlinks`, then
+   `with_git_revision` or `with_dirty_git_revision`, with revision metadata read through
+   gix as mise does.
+2. Inputs: `LocalFlake::fetch_with(cache, transport)`, with jdix's `SourceCache`.
+3. Evaluation: `LocalFlake::resolve_installable_with_fetches(.., Installable::Package, ..)`,
+   returning a `FlakeClosure`.
+4. Substitution: `ClosurePlan::substitute_recorded` against the configured substituters.
+5. Local build when objects are missing: `LocalFlake::plan_recorded_with_fetches`,
+   then `RecordedPlan::realize_trusted_with_downloads`.
+6. Relocation into the private prefix (`mise_pkg_relocate::relocate_linked`) and root
+   registration (`mise_pkg_store::gc::Registry`).
+
+Gaps:
+
+- `mise_pkg_store::Client` holds one trusted key, and mise hardcodes one cache URL.
+  jdix needs several substituters and several keys (see [nix.conf](#nixconf)).
+- Output selection by `^out,dev` and `^*`: `FlakeClosure` has every output, but
+  realisation selects one, `output_name`. Realising several outputs of one derivation
+  needs a planner call that takes a set of outputs.
+- Store-path installables need a lookup from a logical path to an object in the private
+  store's metadata (`mise_pkg_store::metadata`).
+- Logs: the builder's output has to be kept to a file per derivation so the failure block
+  can point at it.
+
+### `run`
+
+```text
+jdix run [installable] [-- args...]
+```
+
+- Selects `apps.<system>.<name>`, then the package search. For a package, the program
+  is `<out>/bin/<meta.mainProgram | pname | name without its version>`
+  (`hello-1.0` → `bin/hello`). `Installable::App` already reports this as
+  `ResolvedInstallable::program`.
+- Supported: `--offline`, `--override-input`, `-L`.
+- stdout and stderr: the program's own. Before that, the same build progress as `build`.
+- Exit: the program's status. A program that is missing or not executable is
+  `error: unable to execute '<path>': <strerror>`, exit 1 (upstream:
+  `... '/nix/store/<hash>-multi/bin/multi': Not a directory`).
+- The program runs on the host, not in a sandbox, with the caller's environment,
+  as upstream. jdix does not inject `IN_NIX_SHELL` or anything else.
+
+Mapping: `build` with `Installable::App`, then `AppProgram` for the path in the
+realised output, then `exec` (replacing the jdix process, so signals and the exit status
+pass straight through).
+
+### `shell`
+
+```text
+jdix shell [installable...] [-c|--command cmd args...]
+```
+
+- Builds each installable, prepends `<out>/bin` of each, in order, to `PATH`, and runs
+  `cmd`. Without `-c`, it runs `$SHELL`, or `bash` if unset.
+- Nothing else in the environment changes. The output upstream recorded shows exactly
+  `PATH=<hello>/bin:<old PATH>` and the caller's other variables.
+- Exit: the command's status. A command that is not found is
+  `error: unable to execute 'does-not-exist': No such file or directory`, exit 1.
+
+Mapping: as `run`, but with every output's `bin`.
+
+### `print-dev-env`
+
+```text
+jdix print-dev-env [installable] [--json] [--profile <path>]
+```
+
+This is the command direnv's `use flake` runs, so its output is the most important
+contract in phase 1.
+
+- The installable selects `devShells.<system>.<name>`, then `devShell.<system>`, then
+  `packages.<system>.default`, then `defaultPackage.<system>`.
+  `Installable::DevShell` implements this order. A package also works and prints its
+  build environment.
+- Upstream builds a modified copy of the derivation (`<name>-env`, with a fixed
+  environment-capture script as its builder), runs the stdenv setup, and records
+  every Bash variable and function. jdix gets the same data by running the dev shell's
+  stdenv setup in mise-pkg's sandbox, then capturing variables and functions as typed
+  records (see the gap below).
+- `--json` prints one line: `{"bashFunctions":{"<name>":"<body>"},"variables":{"<name>":{"type":"exported"|"var"|"array"|"associative","value":...}}}`.
+  `value` is a string, a list of strings for `array` or an object for `associative`.
+  Upstream's recorded output for a `mkShell` had 76 exported variables, 25 plain ones and
+  21 arrays.
+- Without `--json`, stdout is a Bash script in this order:
+  1. `unset shellHook`;
+  2. `PATH=${PATH:-}`, `nix_saved_PATH="$PATH"`, `XDG_DATA_DIRS=${XDG_DATA_DIRS:-}` and
+     `nix_saved_XDG_DATA_DIRS="$XDG_DATA_DIRS"`;
+  3. every variable in byte order of its name: `NAME='value'`, single-quoted with `'`
+     written as `'\''`, then `export NAME` for an exported one;
+     `declare -a NAME=('a' 'b' )` for an array, and `declare -A` for an associative array;
+  4. every function as `name ()` followed by its body;
+  5. `PATH="$PATH${nix_saved_PATH:+:$nix_saved_PATH}"` and the same for `XDG_DATA_DIRS`;
+  6. `export NIX_BUILD_TOP="$(mktemp -d -t nix-shell.XXXXXX)"`, then
+     `export TMP="$NIX_BUILD_TOP"` and the same for `TMPDIR`, `TEMP` and `TEMPDIR`;
+  7. `eval "${shellHook:-}"`.
+- Left out of the script but kept in `--json`: `HOME`, `NIX_BUILD_TOP`,
+  `NIX_ENFORCE_PURITY`, `NIX_LOG_FD`, `TEMP`, `TEMPDIR`, `TERM`, `TMP`, `TMPDIR` and `TZ`.
+- Every occurrence of the shell's own output path in a value is replaced with
+  `$PWD/outputs/<output>`, as upstream did (`out='/work/np/outputs/out'`,
+  `NIX_LDFLAGS='-rpath /work/np/outputs/out/lib '`). In `--json` `out` stays the logical
+  path, as upstream.
+- In the rootless store, every logical store path in values and function bodies is then
+  rewritten to its realised host path. The shell is sourced on the host, where only those
+  paths exist. With the real `/nix/store` the rewrite is the identity.
+- `IN_NIX_SHELL='impure'` is exported.
+- `--profile <path>`: makes `<path>` a link to `<path>-<n>-link`, which links to the
+  environment's store object, as upstream. The same environment keeps generation `<n>`,
+  and a changed one adds `<n+1>`. The parent directory must exist: upstream fails with
+  `error: cannot read directory "<dir>": No such file or directory`, and so does jdix.
+  In the rootless store, the target is a jdix-owned object holding the captured
+  environment. It is a GC root for the whole dev-shell closure.
+- stderr: build progress only. The shell hook does not run.
+- Exit: 0, or 1 on failure.
+
+Mapping: snapshot, fetch and evaluate as for `build` with `Installable::DevShell`; then
+`LocalFlake::dev_shell_recorded` (substitute the shell's inputs) or
+`plan_dev_shell_recorded_with_fetches` and `realize_dev_shell_trusted_with_downloads`
+(build missing inputs); then capture the environment.
+
+Gaps:
+
+- **Environment capture (mise-pkg-nix-build).** `DevShellPlan` runs a command in the
+  dev-shell sandbox but exposes no environment. It needs
+  `DevShellPlan::environment_trusted() -> DevEnvironment`, where `DevEnvironment` holds
+  variables (exported, plain, indexed array or associative array) and function bodies.
+  It runs the same `SETUP` fragment, then a fixed capture script that writes
+  NUL-separated typed records using Bash builtins only (`compgen -v`, `${name@a}`,
+  `declare -f`) to a file the host reads. It never parses `declare -p` output.
+  No hook runs.
+- **Host relocation of the dev-shell closure.** On Linux, dev-shell inputs sit
+  unrelocated in the runtime store and are mounted at `/nix/store` in the sandbox. A
+  shell on the host needs them relocated into the published prefix
+  (`mise_pkg_relocate::relocate_linked`), with the logical-to-host path map taken from
+  the relocation report. macOS already relocates for `develop` (`develop/darwin.rs`).
+- **Captured values contain sandbox paths** (`/build`, the sandbox `HOME`). jdix drops
+  the variables upstream drops and rewrites `/build/out` to `$PWD/outputs/out`.
+
+### `develop`
+
+```text
+jdix develop [installable] [-c|--command cmd args...] [-i|--ignore-environment] [--profile <path>]
+```
+
+- Same selection and environment as `print-dev-env`.
+- With `-c`, jdix writes the `print-dev-env` script to a temporary file and runs
+  `bash --norc --noprofile -c 'source "$1"; shift; exec "$@"' <tmp> cmd args...` on the
+  host with the caller's environment. The shell hook runs, as upstream: the recorded
+  run printed `hook-ran` and saw `HOOKED=1`.
+- Exit: the command's status. Upstream runs the command with Bash's `exec`, so a missing
+  command prints Bash's `<script>: line <n>: exec: does-not-exist: not found` and exits
+  127. jdix prints `bash: line 1: exec: does-not-exist: not found` and exits 127.
+  The line text differs and the status matches.
+- Without `-c`, jdix starts an interactive `bash --rcfile <tmp>`. The rcfile sources the
+  environment, runs the hook and sets `PS1` from `bash-prompt`, `bash-prompt-prefix` and
+  `bash-prompt-suffix` when set.
+- Upstream with stdin from a pipe (`echo '...' | nix develop`) ran the piped commands
+  in a shell where the hook had **not** run and `FOO` was empty. jdix does the same:
+  without a terminal and without `-c`, it reads commands from stdin in a plain
+  `bash --norc` with no environment loaded. This matches upstream's recorded behavior,
+  and the test pins it.
+- `-i`, `--ignore-environment`: starts from an empty environment and keeps only what the
+  script sets, plus `--keep <name>` variables.
+- Refused: `--phase`, `--unpack`, `--configure`, `--build`, `--check`, `--install`,
+  `--installcheck` and `--redirect`. They are rarely called and need the phase machinery.
+- `--profile` as in `print-dev-env`.
+
+Difference from mise: `mise develop` runs commands inside the dev-shell sandbox
+(`DevShellPlan::status_trusted_in`, no network, no inherited environment). `nix develop`
+does not, and tools rely on that, for example to reach `~/.cargo` or the network. jdix
+follows upstream: the build-time setup runs in the sandbox, and the user's command runs
+on the host.
+
+### `profile wipe-history`
+
+Only `jdix profile wipe-history --profile <path>`, which direnv runs after
+`print-dev-env`. It removes every `<path>-<n>-link` except the one `<path>` points to,
+prints nothing and exits 0. A missing profile fails as upstream:
+`error: opening lock file "<path>.lock": No such file or directory`, exit 1. Every other
+`profile` subcommand, and `wipe-history` without `--profile`, is refused.
+
+### `eval`
+
+```text
+jdix eval [installable] [--expr <expr>] [-f|--file <file>] [--raw|--json] [--apply <fn>] [--impure]
+```
+
+- With no installable, `.` selects `packages.<system>.default` and prints
+  `«derivation /nix/store/<hash>-<name>.drv»`.
+- An attribute path is searched like `build`: `packages.<system>.<path>`,
+  `legacyPackages.<system>.<path>`, then `<path>`. A miss prints upstream's message.
+- Default output: the value in Nix syntax, then a newline. Recorded forms:
+  - integers `42`; floats in C's `%g` (`0.333333`, `1e+08`, `1e-07`, `2`);
+    `true`, `false` and `null`;
+  - strings in double quotes, escaping `"`, `\`, `${`, `\n`, `\r` and `\t`
+    (`"a\"b\\c\${x}"`, `"line1\nline2"`);
+  - paths unquoted (`/tmp/x`);
+  - sets `{ a = 1; b = [ true null "x" ]; }` with names in byte order, `{ }` when empty;
+  - lists `[ 1 "a" [ ] { } ]`;
+  - derivations `«derivation /nix/store/<hash>-<name>.drv»`;
+  - functions `«lambda @ «string»:1:1»`, or `«lambda <name> @ <file>:<line>:<col>»`
+    when bound to a name;
+  - a set or list already printed earlier in the same value is `«repeated»`.
+- `--json`: one line. Derivations become their `outPath` string. Floats print with at
+  least one decimal (`[1.5,100000000.0,1e-07,2.0,0.1]`). Functions fail with
+  `error: cannot convert a function to JSON`.
+- `--raw`: the string with no quotes and no trailing newline. Derivations print their
+  `outPath`. Other types fail with
+  `error:` / `… while generating the eval command output` / `error: cannot coerce an integer to a string: 42`.
+- `--apply <fn>` applies a function to the value first.
+- `--expr` and `-f <file> [attr]` evaluate outside a flake. An `--expr` in pure mode
+  sees `builtins.getEnv` return `""`. With `--impure` it reads the process environment.
+- Exit: 0, or 1 on any evaluation error. Errors print upstream's frame format
+  (`error:` / `… while calling the 'throw' builtin` / position / `error: boom`) as far as
+  mise-pkg knows the frames. Frame text that mise-pkg cannot produce is left out, and the
+  last line, the error itself, always matches.
+
+Mapping and gaps:
+
+- **Attribute evaluation (mise-pkg-nix-eval).** The public API resolves installables to
+  derivation closures (`resolve_installable_at_with_sources`) and evaluates plain
+  expressions (`evaluate`, `evaluate_output`), but cannot evaluate an arbitrary attribute
+  of a locked flake with its full input graph. jdix needs
+  `verified::evaluate_attribute(lock, root, root_dir, inputs, system, attr_path, apply, options) -> Printed`.
+  It walks the search order, forces the value to the depth printing needs, and returns a
+  tree that keeps what `Value` throws away: floats, paths, derivations (as `.drv` and
+  `outPath`), functions with their position, and the shared-value marker for
+  `«repeated»`. The internal evaluator has floats (`eval.rs`). The public `Value` has
+  none, so `Value` gains `Float` and `Path`.
+- `--expr` and `-f` map to `evaluate` with `CompatibilityTarget::Nix2_36`, extended with
+  an `impure_env` option for `--impure`.
+- Error frames: `Error::At` carries the innermost position. Upstream's `…` trace lines
+  need the evaluator to keep a frame stack. Until it does, jdix prints only the final
+  line and the position it knows.
+
+### `flake metadata`
+
+```text
+jdix flake metadata [flake-ref] [--json]
+```
+
+Recorded text output for a clean Git flake:
+
+```text
+Resolved URL:  git+file:///work/fx
+Locked URL:    git+file:///work/fx?ref=refs/heads/main&rev=<rev>
+Description:   jdix observation fixture
+Path:          /nix/store/<hash>-source
+Revision:      <rev>
+Revisions:     2
+Last modified: 2026-12-19 19:14:45
+Fingerprint:   <64 hex>
+Inputs:
+└───dep: git+file:///work/dep?ref=refs/heads/main&rev=<rev> (2026-12-19 19:14:45)
+```
+
+- Labels are padded to 15 columns. `Description`, `Revision` and `Revisions` are left out
+  when not known (a `path:` flake has none). `Last modified` is `%Y-%m-%d %H:%M:%S`.
+  The container ran in UTC, so whether upstream uses local time is not settled. jdix
+  uses local time, and the suite runs both with `TZ` set to check. Nested inputs draw a tree with `├───`, `└───` and `│   `, and a
+  `follows` input prints `follows input '<path>'`.
+- A dirty tree prints neither `Revision` nor `Revisions`, and `--json` has
+  `dirtyRevision` and `dirtyShortRev` (`<rev>-dirty`, `<short>-dirty`).
+- `--json` keys, sorted: `description`, `dirtyRevision`, `fingerprint`, `lastModified`,
+  `locked` (with `"__final":true`), `locks` (the whole lock file), `original`,
+  `originalUrl`, `path`, `resolved`, `resolvedUrl`, `revCount`, `revision`, `url`.
+- **Fingerprint.** Upstream's fingerprint is a SHA-256 whose input is not documented and
+  cannot be derived from black-box runs. jdix prints its own: SHA-256 over the locked
+  root's `narHash` and the lock file bytes. It is stable for the same inputs, but it
+  never equals upstream's. Tools that compare fingerprints across jdix and Nix will see
+  a difference. This is listed as an unsupported case.
+- `Path` is the logical source path, computed from the NAR hash with
+  `LargeSource::source_path`. Nothing is written to a store.
+
+Mapping: snapshot and Git metadata as for `build`, then the root and lock JSON. No
+evaluation besides reading `description`, a literal in `flake.nix`. Gap: reading
+`description` needs a small accessor next to `requests_submodules` in
+`mise_pkg_nix_eval::verified`, which already parses the manifest literally.
+
+### `flake show`
+
+```text
+jdix flake show [flake-ref] [--json] [--all-systems] [--legacy]
+```
+
+Recorded tree (first line is the locked URL):
+
+```text
+git+file:///work/show?ref=refs/heads/main&rev=<rev>
+├───apps
+│   └───x86_64-linux
+│       └───x: app: app desc
+├───checks
+│   └───x86_64-linux
+│       └───c: derivation 'c'
+├───formatter
+│   └───x86_64-linux: package 'fmt'
+├───hydraJobs
+├───legacyPackages
+│   └───x86_64-linux omitted (use '--legacy' to show)
+├───nixosModules
+│   └───default: NixOS module
+├───other: unknown
+├───overlays
+│   └───default: Nixpkgs overlay
+├───packages
+│   ├───aarch64-darwin
+│   │   └───a omitted (use '--all-systems' to show)
+│   └───x86_64-linux
+│       └───a: package 'a-1'
+└───templates
+    └───default: template: a template
+```
+
+- Kinds: `package '<name>'` (packages, formatter), `development environment '<name>'`
+  (devShells), `derivation '<name>'` (checks), `app: <description>` or
+  `app: no description`, `NixOS module`, `Nixpkgs overlay`, `template: <description>`,
+  `unknown` for anything else.
+- Other systems print `<attr> omitted (use '--all-systems' to show)`. `legacyPackages`
+  prints `<system> omitted (use '--legacy' to show)`.
+- `--json` is one line: derivations are
+  `{"description":"<meta.description or empty>","name":"<name>","type":"derivation"}`,
+  apps `{"description"?,"type":"app"}`, modules `{"type":"nixos-module"}`, overlays
+  `{"type":"nixpkgs-overlay"}`, templates `{"description","type":"template"}`, and
+  others `{"type":"unknown"}`. Omitted items are `{}`. Each omission is also a warning
+  on stderr, such as `warning: packages.aarch64-darwin.a omitted (use '--all-systems' to show)`.
+
+Mapping and gap: `flake show` needs to walk the outputs without building anything and
+without forcing whole package sets. It uses the same `evaluate_attribute` entry point
+with a jdix-supplied classifier expression, which is fixed text in jdix that only uses
+`builtins.attrNames`, `isAttrs`, `isFunction` and `x.type or null`. It forces
+`name` and `meta.description` only for the selected system, so other systems and
+`legacyPackages` are never evaluated.
+
+### `flake lock` and `flake update`
+
+```text
+jdix flake lock [flake-ref] [--override-input <input> <ref>]
+jdix flake update [input...] [--flake <flake-ref>]
+```
+
+- `lock` adds missing inputs and keeps the existing ones. `update` re-resolves all inputs,
+  or only the named ones.
+- Lock file format: version 7; `nodes` with `root`; each input node has `locked`,
+  `original`, and `inputs` when it has its own; `flake: false` for non-flake inputs;
+  `follows` as a list path. Written with 2-space indentation, keys sorted, and a
+  trailing newline, byte for byte as upstream writes it. The recorded files are the test
+  oracle.
+- stderr on creation:
+
+  ```text
+  warning: creating lock file "/work/fx/flake.lock":
+  • Added input 'dep':
+      'git+file:///work/dep?ref=refs/heads/main&rev=<rev>' (2026-12-19)
+  ```
+
+  On update: `warning: updating lock file "<path>":`, then
+  `• Updated input 'dep':`, the old URL, and `  → '<new url>' (<date>)`. A trailing
+  space follows `":` on the first line when creating, and not when updating, as
+  upstream prints them. Other change kinds (removed inputs, `follows`) were not
+  recorded. The differential suite pins them.
+- No change: nothing printed, file untouched.
+- `update <name>` for an unknown input: `warning: '<name>' does not match any input of this flake`, exit 0.
+- `--override-input` with `lock` writes the override into the file. The recording
+  only overrode an input with its own URL, which changed nothing, so the suite pins the
+  real case.
+- A dirty Git tree prints the dirty warning first.
+- jdix never fetches the global registry (see [Flake references](#flake-references)).
+  Upstream's `flake prefetch` did, and failed offline even for a `git+file` reference.
+
+Mapping and gaps: mise-pkg has no lock resolution. mise only consumes locks
+(`LocalFlake::fetch_with`), and `locked_inputs::reconcile` only checks a lock against
+declarations. Phase 1 adds a lock resolver, either in `mise-pkg-nix-eval`'s
+`locked_inputs` or a new `mise-pkg-nix-build` module:
+
+- Parse declarations from `flake.nix` with the existing literal reader
+  (`check_declarations`, `locked_inputs::reconcile`). That includes `url`, attribute-set
+  forms, `flake = false` and `follows`.
+- Resolve each reference through a caller-supplied transport:
+  - `github:` via smart HTTP `info/refs` to get the commit for a branch or tag, and
+    the commit's committer time for `lastModified`;
+  - `git+file` and `git+https` via gix, giving `rev`, `revCount`, `lastModified` and
+    `ref`;
+  - `path:` from the directory, giving `lastModified` from the newest mtime;
+  - tarballs by download.
+- Compute `narHash` from the fetched tree with `mise_pkg_store::source::nar_from_directory`
+  or the archive NAR the source cache already makes.
+- Recurse into input flakes' own locks, as upstream does.
+- Diff old and new locks for the messages above.
+
+### `flake prefetch`
+
+```text
+jdix flake prefetch <flake-ref> [--json]
+```
+
+- stderr without `--json`:
+  `Downloaded '<locked url>' to '/nix/store/<hash>-source' (hash 'sha256-...').`
+- `--json` on stdout: `{"hash":"sha256-...","locked":{...},"original":{...},"storePath":"/nix/store/<hash>-source"}`.
+- The store path is logical. jdix keeps the tree in its source cache, keyed by the NAR
+  hash, and does not put it in the object store.
+
+Mapping: the lock resolver's fetch step for one reference, then `source_path`.
+
+### `path-info`
+
+```text
+jdix path-info [installable...] [-r|--recursive] [-s|--size] [-S|--closure-size] [-h|--human-readable] [--json [--json-format 1|2]]
+```
+
+- Plain: one path per line. An installable that is not built still prints its output
+  path; upstream printed the path of the unbuilt `.#fail`. A store path that is not in
+  the store fails: `don't know how to build these paths:` / the path, then
+  `error: path '<path>' is not valid`, exit 1.
+- `-r`: the closure in reference order, dependencies first.
+- `-s`/`-S`: tab, then the NAR size or closure size right-aligned in 11 columns
+  (`\t     279592`, `\t   38515520`). With `-h`, `%6.1f <unit>` with KiB, MiB or GiB
+  (`\t 197.5 KiB`). With `-r`, paths are padded to the longest.
+- `--json` without `--json-format` warns
+  `warning: '--json' without '--json-format' is deprecated; please specify '--json-format 1' or '--json-format 2'. This will become an error in a future release.`
+  and prints format 1.
+- Format 1: `{"<path>":{"ca":null,"deriver":"<drv>","narHash":"sha256-...","narSize":<n>,"references":[...],"registrationTime":<s>,"signatures":[...],"storeDir":"/nix/store","ultimate":<bool>,"version":1}}`.
+- Format 2: `{"info":{"<hash>-<name>":{... paths as base names ...,"version":2}},"storeDir":"/nix/store","version":2}`.
+- `ultimate` is true for locally built objects, false for substituted ones. `signatures`
+  are the narinfo signatures jdix verified.
+
+Mapping: jdix's store metadata (`mise_pkg_store::metadata`), which records the
+authenticated narinfo fields, plus the relocation receipt for host paths. Paths in the
+output are logical `/nix/store` paths, since `path-info` reports identities.
+`registrationTime` is when jdix installed the object.
+
+Gap: the metadata records must keep `deriver`, `signatures` and `registrationTime`. Today
+`mise_pkg_store::Object` keeps the path, NAR hash, size and references.
+
+### `store gc`
+
+```text
+jdix store gc [--dry-run] [--max <bytes>]
+```
+
+- stdout: `<n> store paths deleted, <size> freed`, or with `--dry-run`
+  `<n> store paths would be deleted`. Sizes use the `-h` format.
+- stderr: `finding garbage collector roots...`, then `deleting garbage...` and one
+  `deleting '<path>'` per object, then `deleting unused links...`. `--max <n>` stops once
+  at least `n` bytes are freed, after printing `deleted more than <n> bytes; stopping`.
+- Upstream rejects extra arguments (`error: unexpected argument '<arg>'`) and `--json`.
+  jdix does the same.
+- Paths printed are the logical paths of the objects removed.
+
+Mapping: `mise_pkg_store::gc::Registry`: `plan` over jdix's roots (result links,
+profiles and the registry's own leases), then reclaim. Roots whose link no longer exists
+or no longer points into the store are dropped first.
+
+## `nix.conf`
+
+jdix reads, in order (later wins, as upstream), and never writes:
+
+1. `$NIX_CONF_DIR/nix.conf`, default `/etc/nix/nix.conf`;
+2. `nix/nix.conf` under each `$XDG_CONFIG_DIRS` entry (default `/etc/xdg`), lowest
+   priority first;
+3. `$XDG_CONFIG_HOME/nix/nix.conf` (default `~/.config/nix/nix.conf`);
+4. `$NIX_USER_CONF_FILES`, a colon-separated list that replaces 2 and 3 when set;
+5. `$NIX_CONFIG`, as file contents;
+6. `--option` and the dedicated flags.
+
+Syntax: `name = value`, `#` comments, `include <path>` and `!include <path>` (the latter
+ignores a missing file), and the `extra-` prefix, which appends instead of replacing.
+
+| Setting | Use |
+|---|---|
+| `substituters`, `extra-substituters` | Binary caches in order. `https://` and `file://` URLs. Other schemes warn and are skipped. |
+| `trusted-public-keys`, `extra-trusted-public-keys` | Ed25519 keys `name:base64`. A narinfo is accepted only with a valid signature from one of these. |
+| `require-sigs` | `true` only. `false` is refused with an error, since every object in jdix's store must be authenticated. |
+| `accept-flake-config` | The nixConfig trust decision. |
+| `experimental-features`, `extra-experimental-features` | Ignored. |
+| `max-jobs`, `cores` | Parallelism. |
+| `warn-dirty` | `false` suppresses the dirty warning. |
+| `system` | Default for `--system`. |
+| `bash-prompt`, `bash-prompt-prefix`, `bash-prompt-suffix` | Interactive `develop`. |
+| `connect-timeout`, `stalled-download-timeout` | HTTP timeouts. |
+| `netrc-file`, `access-tokens` | Read only to authenticate requests to the matching host. Never logged, never written to a lock or to jdix's cache. |
+
+Any other setting is ignored, with `warning: jdix ignores the setting '<name>'` at
+`-v` and above, so a shared `nix.conf` does not spam every command.
+
+Single-user note: upstream ignores substituters that are not in `trusted-substituters`
+for a client that is not a trusted user of a multi-user daemon. jdix has no daemon. The
+store is the user's own, so the user's configuration is applied as written. With the
+shared real `/nix/store` (PR #463), only the system `nix.conf` is read for substituters
+and keys, because a shared store needs the trust of every user of it.
+
+Gaps:
+
+- `mise_pkg_store::Client` is "a single named Ed25519 trust anchor". It has to accept a
+  set of keys and report which one verified a narinfo (for `path-info --json`).
+- mise's substitution transport fetches one origin (`cache.nixos.org`). jdix needs an
+  ordered list with fallthrough on a narinfo 404, and `file://` caches, which the CI
+  fixtures use.
+
+## nixConfig in a flake
+
+A flake's `nixConfig` is never applied without an explicit trust decision. Upstream's
+recorded behavior without one, for each setting it does not consider safe:
+
+```text
+warning: ignoring untrusted flake configuration setting 'extra-substituters'.
+Pass '--accept-flake-config' to trust it
+```
+
+The second line has no `warning:` prefix. In the same run, `bash-prompt` produced no
+warning, so upstream treats some settings as safe and applies them without asking.
+jdix treats `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix` as safe, since
+they only change an interactive prompt.
+
+jdix's decision:
+
+- `--accept-flake-config` or `accept-flake-config = true`: apply.
+- Otherwise, when stdin and stderr are both terminals: ask once per setting and value,
+  `allow flake setting '<name>' = '<value>'? [y/N/always]`. The prompt was not recorded
+  (the recordings had no terminal), so the wording is jdix's own. An `always` answer
+  is stored in `$XDG_DATA_HOME/jdix/trusted-settings.json`, keyed by setting and
+  value. That is jdix's own file; jdix never reads or writes Nix's.
+- Otherwise: warn as upstream and ignore.
+
+Only the settings in the nix.conf table can be applied. Others warn
+`warning: jdix ignores the flake configuration setting '<name>'`. Applied substituter
+keys extend `trusted-public-keys` only for this command.
+
+Gap: `mise_pkg_nix_eval` accepts only a fixed set of `nixConfig` names and fails the
+evaluation on any other ("unsupported"). `ResolvedInstallable::ignored_nix_config` reports
+names only. jdix needs every root `nixConfig` entry with its value, and unknown names must
+not fail evaluation. The accessor reads the literal attribute set, as
+`requests_submodules` does, before any evaluation.
+
+## direnv `use flake`
+
+direnv 2.37's stdlib (MIT) runs exactly:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" print-dev-env --profile "$(direnv_layout_dir)/flake-profile" "$@"
+nix --extra-experimental-features "nix-command flakes" profile wipe-history --profile "$(direnv_layout_dir)/flake-profile"
+```
+
+and `eval`s the first command's stdout. With the `nix` symlink, jdix must accept the
+global flag before the subcommand, `print-dev-env --profile`, and
+`profile wipe-history --profile`. The demo in PR 2 runs this with no Nix on the machine.
+
+## How the contract was recorded
+
+Every output above came from upstream Nix 2.36.1 in the `nixos/nix` container on bamboo,
+as the `jdx` user, with no credentials:
+
+- offline (`--network none`): a fixture flake with a `git+file` input, packages
+  (including multi-output, failing and exit-3 programs), apps, a dev shell and `lib`
+  values; 104 cases covering build, run, shell, eval, metadata, show, lock, update,
+  prefetch, path-info and gc;
+- online: a flake pinned to nixpkgs `dd3cfcaf` with `hello` and a `mkShell`; 41 cases
+  covering substitution, `print-dev-env` and `--json`, `develop`, prefetch of `github:`,
+  `git+file` and `path:`, nixConfig trust, and registry `nixpkgs#hello`;
+- a third run of 38 cases: the direnv sequence, `flake show` for every output kind,
+  eval printing edge cases and path-info sizes.
+
+PR 2 checks in the recording script and the fixtures under
+`crates/mise-pkg-nix-cli/tests/differential/`. It runs the same cases against upstream
+and jdix and compares stdout, stderr and exit status after normalising store hashes,
+dates, temp paths and the rootless prefix. Each mismatch becomes a regression case or a
+documented unsupported case.
+
+## Testing
+
+- **CI (Buildkite, synthetic, offline).** A fixture flake, and a `file://` binary cache
+  built at test time and signed with a test key listed in a test `nix.conf`. The tests
+  run every phase-1 command end to end against the built `jdix` binary, invoked both as
+  `jdix` and through a `nix` symlink, with an isolated `HOME` and XDG directories. Builds
+  and dev shells need a shell inside the store. The cache fixture provides one when the
+  agent has a static shell (`MISE_PKG_TEST_STATIC_SH`, as the existing build tests use).
+  Without one, those cases are skipped with a printed reason, never silently passed.
+- **Differential (bamboo, not CI).** The recording harness above, run against upstream in
+  the container and against jdix on the host. Untrusted test runs use the `e2e` user.
+- **direnv demo.** A clean container or user with no Nix, `jdix` on `PATH` as `nix`, a
+  nixpkgs `mkShell` flake and an `.envrc` with `use flake`. `direnv exec . hello` must
+  run the dev shell's `hello`.
+
+## Gap summary
+
+| # | Gap | Where | Needed by |
+|---|---|---|---|
+| 1 | Orchestration (snapshot plus Git metadata, input transport, source cache, substitute-then-build, relocation, roots) exists only in mise | new jdix module; later `mise-pkg-flake` | all |
+| 2 | HTTP transport for a standalone binary | jdix | all network |
+| 3 | Several substituters and trusted keys, `file://` caches | `mise-pkg-store::Client` | build, run, shell, develop |
+| 4 | Dev-shell environment capture | `mise-pkg-nix-build::DevShellPlan` | print-dev-env, develop |
+| 5 | Host relocation of the dev-shell closure and the path map | `mise-pkg-nix-build`, `mise-pkg-relocate` | print-dev-env, develop |
+| 6 | Evaluate an attribute path with printable values (floats, paths, functions, derivations, `«repeated»`) | `mise-pkg-nix-eval` | eval, flake show |
+| 7 | Error frame trace | `mise-pkg-nix-eval` | eval errors |
+| 8 | Lock resolution and lock diff | `mise-pkg-nix-eval` or `mise-pkg-nix-build` | flake lock, update, prefetch |
+| 9 | `nixConfig` with values; unknown names must not fail | `mise-pkg-nix-eval` | nixConfig |
+| 10 | Several outputs per installable (`^out,dev`, `^*`) | `mise-pkg-nix-build` | build |
+| 11 | `deriver`, `signatures` and `registrationTime` in store metadata | `mise-pkg-store` | path-info |
+| 12 | Upstream's flake fingerprint | none | flake metadata (unsupported) |
+| 13 | Global flake registry | none, by design | registry refs other than `nixpkgs` |
+
+## Open questions for jdx
+
+1. **TLS for the HTTP client.** rustls needs `ring` or `aws-lc-rs`, and both carry ISC
+   (and OpenSSL for aws-lc) licenses, which `deny.toml` does not allow. CLAUDE.md
+   forbids loosening the license checks for a dependency. Phase 1 therefore uses the
+   system `curl` through `std::process::Command`, with argv only and no shell. Every
+   download is checked afterwards against a narinfo signature or a `narHash`, except
+   lock-time ref resolution, which upstream also trusts on first use. The alternative is
+   `native-tls` (OpenSSL on Linux, Security.framework on macOS), which needs OpenSSL
+   headers on the Linux CI agents. Is curl acceptable for phase 1, and is ISC acceptable
+   later?
+2. **Extracting the orchestration.** Should the shared pipeline become `mise-pkg-flake`
+   now, with mise switching to it, or after jdix's version settles? This doc assumes after.
+3. **`nix --version`.** Printing exactly `nix (Nix) 2.36.1` maximises compatibility but
+   hides that jdix is running. `jdix --version` and `readlink $(command -v nix)` still
+   identify it. Is that acceptable?
