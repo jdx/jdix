@@ -140,22 +140,22 @@ pub(super) fn matched(store: &Path, objects: &[(&OsStr, u64, &str)]) -> Vec<bool
     let mut budget = BUDGET.get();
     let mut manifests: Vec<Option<Vec<u8>>> = Vec::with_capacity(objects.len());
     for &(name, nar_size, nar_hash) in objects {
-        let manifest = read(&directory, &directory.join(name))
-            .ok()
-            .and_then(|mut recorded| {
-                let binding = binding(name, nar_size, nar_hash);
-                recorded.starts_with(&binding).then(|| {
-                    recorded.drain(..binding.len());
-                    recorded
-                })
-            });
-        let size = manifest
-            .as_ref()
-            .map_or(0, |manifest| manifest.len() as u64);
-        let Some(left) = budget.checked_sub(size) else {
-            return vec![false; objects.len()];
+        // Nothing larger than what is left is read, or allocated for.
+        let recorded = match read_within(&directory, &directory.join(name), budget) {
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                return vec![false; objects.len()];
+            }
+            recorded => recorded.ok(),
         };
-        budget = left;
+        let manifest = recorded.and_then(|mut recorded| {
+            let binding = binding(name, nar_size, nar_hash);
+            recorded.starts_with(&binding).then(|| {
+                // Draining the binding keeps the whole buffer: charge it.
+                budget = budget.saturating_sub(recorded.capacity() as u64);
+                recorded.drain(..binding.len());
+                recorded
+            })
+        });
         manifests.push(manifest);
     }
     #[cfg(test)]
@@ -763,6 +763,12 @@ fn has_acl(path: &Path) -> bool {
 // Only a private manifest in a private directory, both owned by this user,
 // can vouch for an object.
 fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
+    read_within(directory, manifest, LIMIT)
+}
+
+/// Like [read], failing with [io::ErrorKind::FileTooLarge] before reading
+/// a manifest larger than `limit`.
+fn read_within(directory: &Path, manifest: &Path, limit: u64) -> io::Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags};
 
     open(directory)?;
@@ -778,8 +784,16 @@ fn read(directory: &Path, manifest: &Path) -> io::Result<Vec<u8>> {
     {
         return Err(invalid("untrusted store fingerprint"));
     }
+    let too_large = || io::Error::from(io::ErrorKind::FileTooLarge);
+    if meta.len() > limit {
+        return Err(too_large());
+    }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    // It grew while being read.
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
     Ok(bytes)
 }
 
