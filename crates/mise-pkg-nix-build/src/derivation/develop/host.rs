@@ -1109,12 +1109,11 @@ set -- replaced
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"echo \"X=$X\"\n")
-            .unwrap();
+        // The session can end before it reads the command at all.
+        match child.stdin.take().unwrap().write_all(b"echo \"X=$X\"\n") {
+            Err(err) if err.kind() != io::ErrorKind::BrokenPipe => panic!("{err}"),
+            _ => {}
+        }
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(125), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
