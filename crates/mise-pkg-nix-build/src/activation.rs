@@ -18,6 +18,7 @@
 //! Evaluations that read derivation outputs (import from derivation) or
 //! fetched sources at evaluation time are not cached. Any mismatch, unreadable entry or error is a miss, so the
 //! caller evaluates again; a lookup never returns a stale result.
+use crate::flock::Held;
 use crate::{
     BuildError, ClosureProfile, Installable, LocalFlake, ResolvedInstallable, TracedResolution,
 };
@@ -418,7 +419,7 @@ impl ActivationCache {
 
     // The directory's lock, which publication and collection hold. Without
     // `wait`, try briefly and return None if another process holds it.
-    fn lock(&self, wait: bool) -> io::Result<Option<OwnedFd>> {
+    fn lock(&self, wait: bool) -> io::Result<Option<Held<OwnedFd>>> {
         let lock = rustix::fs::openat(
             &self.fd,
             ".lock",
@@ -427,11 +428,11 @@ impl ActivationCache {
         )?;
         if wait {
             rustix::fs::flock(&lock, FlockOperation::LockExclusive)?;
-            return Ok(Some(lock));
+            return Ok(Some(Held::new(lock)));
         }
         for _ in 0..5 {
             match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(Some(lock)),
+                Ok(()) => return Ok(Some(Held::new(lock))),
                 Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
                     std::thread::sleep(Duration::from_millis(2));
                 }
