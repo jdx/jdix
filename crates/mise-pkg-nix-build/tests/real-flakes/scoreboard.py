@@ -1265,12 +1265,14 @@ def cold_cache(ctx, pid, prime_dirs, out):
         result = cache, public, dict(summary, status="ok")
     except (RuntimeError, OSError, ValueError) as error:
         result = None, None, dict(summary, status="error", stage="cache", error=str(error))
-    # The signing key goes whatever happened; if it cannot, the cache is
-    # not used.
-    try:
-        h.clear(keys)
-    except OSError as error:
-        result = None, None, dict(summary, status="error", stage="cache", error=f"removing the prime key: {error}")
+    finally:
+        # The signing key goes whatever happened, an interrupt included; if
+        # it cannot, the cache is not used.
+        try:
+            h.clear(keys)
+        except OSError as error:
+            result = None, None, dict(summary, status="error", stage="cache",
+                                      error=f"removing the prime key: {error}")
     return result
 
 
@@ -1355,7 +1357,8 @@ def main_program(store_nix, out_paths, row):
             continue
         programs = sorted(n for n in names if store_executable(store_nix, f"{out_path}/bin/{n}"))
         if name:
-            if name in programs:
+            # Any path under bin, as `nix run` takes it, not only an entry.
+            if store_executable(store_nix, f"{out_path}/bin/{name}"):
                 return f"{out_path}/bin/{name}"
         elif len(programs) == 1:
             return f"{out_path}/bin/{programs[0]}"
@@ -1505,6 +1508,10 @@ def stage_nix(ctx, ids):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(f"another nix stage is running on {ctx.results}")
+    # A prime key left by an earlier run that was killed, whichever
+    # projects or cold mode this run has.
+    for keys in (ctx.results / "work" / "nix").glob("*/keys"):
+        h.clear(keys)
     compared = load(ctx.results / "compare.json")
     if not ctx.redo:
         ctx.done = set(current(ctx, load(ctx.results / "nix.json"), compared, "nix"))
@@ -1790,23 +1797,37 @@ def nix_stop(nix):
 
 
 def timeouts(row, native, nix):
-    """(side, phase, limit in minutes) for each phase of a selection that
+    """(side, phase, limit in seconds) for each phase of a selection that
     ran out of time. Medians leave these out, so the report lists them."""
     found = []
     for side in ("native", "nix"):
         if row and str((row.get(side) or {}).get("exit")) == "124":
-            found.append((side, "eval", h.TIMEOUT // 60))
+            found.append((side, "eval", h.TIMEOUT))
+    native, nix = native or {}, nix or {}
     for mode in ("online", "offline"):
-        value = (native or {}).get(mode) or {}
+        value = native.get(mode) or {}
         if value.get("stage") == "timeout" or value.get("exit") == 124:
-            found.append(("native", f"realize {mode}", PHASE_TIMEOUT // 60))
+            found.append(("native", f"realize {mode}", PHASE_TIMEOUT))
+    if (native.get("smoke") or {}).get("exit") == 124:
+        found.append(("native", "smoke", h.SMOKE_TIMEOUT))
+    cold = nix.get("cold") or {}
+    # The prime's networked fetch of fixed outputs, which the cold run
+    # records whether or not the prime went on.
+    if 124 in ((nix.get("prime") or {}).get("fetch_exit"), cold.get("fetch_exit")):
+        found.append(("nix", "prime fetch", PHASE_TIMEOUT))
     for phase in ("cold", "warm"):
-        value = (nix or {}).get(phase) or {}
+        value = nix.get(phase) or {}
         if value.get("stage") == "timeout" or value.get("exit") == 124:
             # A prime or cache that ran out of time stopped the cold run.
             stage = value.get("stage")
-            found.append(("nix", stage if stage in ("prime", "cache", "seed") else phase, PHASE_TIMEOUT // 60))
+            found.append(("nix", stage if stage in ("prime", "cache", "seed") else phase, PHASE_TIMEOUT))
+    if (nix.get("smoke") or {}).get("exit") == 124:
+        found.append(("nix", "smoke", SMOKE_TIMEOUT))
     return found
+
+
+def limit_text(seconds):
+    return f"{seconds // 60} min" if seconds % 60 == 0 else f"{seconds} s"
 
 
 def median(values):
@@ -2151,7 +2172,7 @@ def timing_rows(timed, coverage=None, no_nix=False):
     out = coverage.get("timed_out", [])
 
     def count(side):
-        phases = collections.Counter(f"{phase} ({limit} min)" for _, _, s, phase, limit in out if s == side)
+        phases = collections.Counter(f"{phase} ({limit_text(limit)})" for _, _, s, phase, limit in out if s == side)
         return ", ".join(f"{n} {phase}" for phase, n in sorted(phases.items())) or "none"
 
     def nix(cell):
@@ -2175,7 +2196,7 @@ def timeout_section(ctx, timed_out):
              "Phases that ran out of time. They have no time, so the medians above leave them out.", "",
              "| Project | Selection | Side | Phase | Limit |", "|---|---|---|---|---|"]
     for pid, selection, side, phase, limit in timed_out:
-        lines.append(f"| {ctx.slug(pid)} | `{selection.command()}` | {side} | {phase} | {limit} min |")
+        lines.append(f"| {ctx.slug(pid)} | `{selection.command()}` | {side} | {phase} | {limit_text(limit)} |")
     return lines
 
 
