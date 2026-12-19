@@ -706,7 +706,7 @@ fn mixed_cache_builds_without_a_sandbox_in_the_system_store() {
     assert!(run.status.success(), "{run:?}");
     assert_eq!(String::from_utf8(run.stdout).unwrap(), "tool says hi\n");
     // No claim is left behind.
-    let claims = dirs.builds.join(".mise-pkg-unsandboxed");
+    let claims = Path::new("/nix/.mise-pkg-state-store/claims-v1");
     assert_eq!(fs::read_dir(claims).unwrap().count(), 0);
 }
 
