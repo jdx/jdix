@@ -1,6 +1,7 @@
 //! Explicit reclamation under one exclusive activity lock. The same-parent
 //! rename commits a single removal. Never replay a list of intended removals.
 use super::{Client, Registry, Root, history, invalid, inventory, metadata, store, sync_directory};
+use crate::gc::Plan;
 use journal::Journal;
 use rustix::fs::{RenameFlags, renameat_with};
 use std::collections::HashSet;
@@ -113,16 +114,21 @@ impl Registry {
         // from the ones covered by our lock and recovery.
         check_directory(store, &self.store)?;
         check_directory(&parent, &registry)?;
-        observation.with_plan(client, now, grace, &roots, |mut plan| {
+        // Only the selected objects are hashed, so the cost follows the
+        // limit rather than the size of the store. They are hashed before
+        // the grace checkpoint is saved.
+        let verify = |plan: &Plan<'_>| {
+            let mut batch = plan.candidate_order().ordered;
+            batch.truncate(limit);
+            observation.verify_candidates(batch)
+        };
+        observation.with_plan(client, now, grace, &roots, verify, |mut plan| {
             let mut result = Reclaimed::default();
             let mut batch = plan.candidate_order().ordered;
             batch.truncate(limit);
             if batch.is_empty() {
                 return Ok(result);
             }
-            // Only the selected objects are hashed, so the cost follows the
-            // limit rather than the size of the store.
-            observation.verify_candidates(batch.iter().copied())?;
             // A prior publication or retirement might have stopped before
             // syncing its destination. Recovery needs the signed proof even
             // if a crash follows the first rename.

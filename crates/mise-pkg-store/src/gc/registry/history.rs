@@ -100,18 +100,21 @@ impl Registry {
             ));
         }
         let observation = self.observation()?;
-        let plan = observation.observe(inventory, now, grace)?;
-        observation.verify_candidates(super::candidates(&plan))?;
-        Ok(plan)
+        observation.observe(inventory, now, grace, |plan| {
+            observation.verify_candidates(super::candidates(plan))
+        })
     }
 }
 
 impl Observation<'_> {
+    /// `verify` checks the plan's candidates before the checkpoint is saved,
+    /// so a failed check never advances grace history.
     pub(super) fn observe<'a>(
         &self,
         inventory: &Inventory<'a>,
         now: u64,
         grace: u64,
+        verify: impl FnOnce(&Plan<'_>) -> io::Result<()>,
     ) -> io::Result<Plan<'a>> {
         let (mut graph, roots) = self.snapshot(inventory, now)?;
         let registry = self.registry.store.join(super::DIRECTORY);
@@ -125,6 +128,7 @@ impl Observation<'_> {
         sync_directory(&store::open_private(&registry)?)?;
         let touched = restore(&history, &mut graph, now)?;
         let plan = decide(graph, &roots, now, grace).map_err(invalid)?;
+        verify(&plan)?;
         save(&history, &plan, now)?;
         // Never consume any marker before the new checkpoint is durable.
         // A crash can then only cause an extra reset on the next observation.

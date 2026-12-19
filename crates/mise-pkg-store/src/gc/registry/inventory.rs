@@ -106,6 +106,7 @@ impl Observation<'_> {
         now: u64,
         grace: u64,
         roots: &[Root<'_>],
+        verify: impl FnOnce(&Plan<'_>) -> io::Result<()>,
         inspect: impl FnOnce(Plan<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let objects = self.objects(client)?;
@@ -121,7 +122,7 @@ impl Observation<'_> {
             entries: &entries,
             roots,
         };
-        let plan = self.observe(&inventory, now, grace)?;
+        let plan = self.observe(&inventory, now, grace, verify)?;
         inspect(plan)
     }
 
