@@ -117,6 +117,8 @@ fn typed_ancestors_join_lexically_as_in_nix_2_36() {
             && builtins.isPath (store + "/unverified")
             && store + ("/" + baseNameOf ./.) == ./.
             && (builtins.readDir (store + ("/" + baseNameOf ./.))).dev == "directory"
+            && toString (store + "/" + baseNameOf ./.) == "/nix/store" + baseNameOf ./.
+            && (builtins.readDir (root + "/store" + ("/" + baseNameOf ./.))).dev == "directory"
           then "joined" else throw "incorrect join";"#,
     );
     let result = plan(&flake, NESTED).unwrap();

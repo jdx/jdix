@@ -156,13 +156,15 @@ impl<'a> Eval<'a> {
                     return Err(Error::InvalidSourcePath);
                 }
                 let joined = crate::parse::canonical_absolute(&format!("{base}{suffix}"));
-                if let Some(path) = origin {
+                // Keep the origin through intermediate joins, such as
+                // dirOf ./. + "/" + baseNameOf ./., which pass through /nix/store.
+                if let Some(path) = &origin {
                     let (tree, relative) = path.target();
                     if relative.is_empty() && self.archive(tree)?.1 == joined {
-                        return Ok(Head::Path(path));
+                        return Ok(Head::Path(path.clone()));
                     }
                 }
-                Head::LexicalPath(joined.into(), None)
+                Head::LexicalPath(joined.into(), origin)
             }
             (Arithmetic::Add, Head::Path(_), _) | (Arithmetic::Add, _, Head::Path(_)) => {
                 return Err(Error::Unsupported("path addition"));
