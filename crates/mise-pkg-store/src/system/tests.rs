@@ -192,6 +192,8 @@ struct FakeRoot {
     ran: Vec<String>,
     /// Fail the first command whose text starts with this.
     fail: Option<&'static str>,
+    /// Report failure for commands starting with this after doing their work.
+    fail_after: Option<&'static str>,
 }
 
 impl FakeRoot {
@@ -212,7 +214,10 @@ impl Runner for FakeRoot {
         self.ran.push(text.clone());
         let at = |path: &str| self.root.join(path.trim_start_matches('/'));
         let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
-        match (command.program.as_str(), args.as_slice()) {
+        let fail_after = self
+            .fail_after
+            .is_some_and(|prefix| text.starts_with(prefix));
+        let done = match (command.program.as_str(), args.as_slice()) {
             ("/bin/mkdir", ["-p", path]) => fs::create_dir_all(at(path)),
             // Every file already belongs to the test user.
             ("/bin/chown", [_, _]) => Ok(()),
@@ -225,7 +230,12 @@ impl Runner for FakeRoot {
             ("/bin/rm", ["-f", path]) => fs::remove_file(at(path)),
             ("/bin/rmdir", [path]) => fs::remove_dir(at(path)),
             _ => panic!("unexpected command {text}"),
+        };
+        if fail_after {
+            done?;
+            return Err(io::Error::other("exit status: 253"));
         }
+        done
     }
 }
 
@@ -1090,4 +1100,44 @@ fn filevault_only_blocks_creating_a_volume() {
         },
     );
     assert!(matches!(status_for(&fresh), Status::Refused(_)));
+}
+
+#[test]
+fn a_step_that_reports_failure_after_its_work_counts_as_done() {
+    let root = tempfile::tempdir().unwrap();
+    let host = linux(root.path());
+    let plan = plan_for(Action::Setup, &host).unwrap();
+    let mut runner = FakeRoot::new(root.path());
+    runner.fail_after = Some("/bin/mkdir");
+    plan.run_with(&mut runner, || Ok(host.clone())).unwrap();
+    assert!(status_for(&host).is_healthy());
+}
+
+#[test]
+fn steps_after_a_pending_mount_are_pending() {
+    // The volume exists but is not mounted: /nix is the empty mount point,
+    // whose owner and mode say nothing about the volume's root.
+    let root = tempfile::tempdir().unwrap();
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(root.path().join("nix"))
+        .unwrap();
+    let host = mac_as(
+        root.path(),
+        uid(),
+        MacHost {
+            synthetic: Some("nix\n".into()),
+            fstab: Some("LABEL=mise-pkg-nix /nix apfs rw,nobrowse\n".into()),
+            volume: Some(Volume::default()),
+            ..clean_mac()
+        },
+    );
+    let plan = plan_for(Action::Setup, &host).unwrap();
+    let done: Vec<bool> = plan.steps.iter().map(|step| step.done).collect();
+    assert_eq!(done[..4], [true; 4]);
+    assert!(done[4..].iter().all(|done| !done), "{done:?}");
+    let Status::Partial { pending, .. } = status_for(&host) else {
+        panic!();
+    };
+    assert!(pending.iter().any(|step| step == "give /nix to root"));
 }

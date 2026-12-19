@@ -199,6 +199,9 @@ pub struct Step {
     /// Why the step's result can be missing even though the command
     /// succeeded, and what to do about it.
     advice: Option<&'static str>,
+    /// Running it changes what `/nix` is, so later checks made before it
+    /// say nothing about the result.
+    remounts: bool,
 }
 
 impl Step {
@@ -209,7 +212,13 @@ impl Step {
             done: false,
             check,
             advice: None,
+            remounts: false,
         }
+    }
+
+    fn remounting(mut self) -> Self {
+        self.remounts = true;
+        self
     }
 }
 
@@ -311,9 +320,17 @@ impl Plan {
             }
             let ran = runner.run(&step.command);
             let host = probe().map_err(|e| failed(format!("cannot inspect the host: {e}")))?;
-            // The check decides: some tools, such as apfs.util, can exit
-            // with an error after doing their work.
+            // The check decides: some tools, such as apfs.util and mdutil,
+            // can exit with an error after doing their work.
             if step.check.holds(&host) {
+                if let Err(e) = &ran {
+                    log::debug!(
+                        "step {} ({}): `{}` failed ({e}), but its result is there",
+                        index + 1,
+                        step.summary,
+                        step.command
+                    );
+                }
                 continue;
             }
             let reason = match (ran, step.advice) {
@@ -597,6 +614,14 @@ pub fn plan_for(action: Action, host: &Host) -> Result<Plan, Refusal> {
     for step in &mut plan.steps {
         step.done = step.check.holds(host);
     }
+    // A step that mounts something at /nix replaces what later checks saw,
+    // such as the empty mount point under the volume, so everything after
+    // a pending one is pending too. Running the plan checks each step again.
+    if let Some(first) = plan.steps.iter().position(|s| s.remounts && !s.done) {
+        for step in &mut plan.steps[first + 1..] {
+            step.done = false;
+        }
+    }
     Ok(plan)
 }
 
@@ -795,6 +820,7 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
         "macOS did not create /nix without a reboot. Reboot, then run setup again \
          to finish",
     );
+    stitch.remounts = true;
     plan.steps.extend([
         // First, so that it attributes every later change to mise-pkg.
         Step::new(
@@ -827,12 +853,14 @@ fn mac_setup(plan: &mut Plan, mac: &MacHost) -> Result<(), Refusal> {
                 ],
             ),
             Check::VolumeExists(true),
-        ),
+        )
+        .remounting(),
         Step::new(
             format!("mount {VOLUME} at /nix"),
             RootCommand::new(DISKUTIL, &["mount", "-mountPoint", "/nix", VOLUME]),
             Check::VolumeAtNix,
-        ),
+        )
+        .remounting(),
         Step::new(
             "honor file ownership on the volume",
             RootCommand::new(DISKUTIL, &["enableOwnership", "/nix"]),
