@@ -851,3 +851,45 @@ fn a_claimed_output_moves_to_another_file_system() {
     fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(out.join("lib/sealed"), fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[test]
+fn a_failed_copy_out_leaves_the_output_as_the_build_left_it() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    let mut claim = store.claim(BUILT).unwrap();
+    let path = claim.path();
+    sealed_output(&path);
+    // Something no copy takes, deep in a directory no one may read, so the
+    // copy fails after opening up the rest.
+    let closed = path.join("closed");
+    let open_closed =
+        |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    open_closed(0o700);
+    let status = std::process::Command::new("mkfifo")
+        .arg(closed.join("fifo"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    open_closed(0o000);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
+    crate::store::FORCE_COPY.set(true);
+    let out = root.path().join("out");
+    let error = claim.move_out(&out).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(!out.exists());
+    // Every mode is as the build left it.
+    assert_eq!(mode(&path), 0o555);
+    assert_eq!(mode(&path.join("lib/sealed")), 0o555);
+    assert_eq!(mode(&closed), 0o000);
+    assert_eq!(mode(&path.join("unreadable")), 0o000);
+    // Without it, a retry copies those modes.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    open_closed(0o700);
+    fs::remove_file(closed.join("fifo")).unwrap();
+    open_closed(0o000);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
+    claim.move_out(&out).unwrap();
+    crate::store::FORCE_COPY.set(false);
+    check_sealed_output(&out);
+}
