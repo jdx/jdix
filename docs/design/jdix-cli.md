@@ -391,9 +391,10 @@ jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-path
     `{"drvPath":"<logical .drv>","outputs":{"<name>":"<path>"}}`. Keys are sorted
     with no spaces. `--dry-run --json` prints the same shape with logical paths.
 - Links: `result`, or the `--out-link` path. Without `^`, a multi-output package
-  selects only `outputName`, or `out` (`.#multi` linked only `result`). Link names for
-  extra outputs and extra installables were not recorded. The differential suite pins
-  them before jdix creates more than one link.
+  selects only `outputName`, or `out` (`.#multi` linked only `result`). Link names follow
+  the `nix build` manual: `result[-<N>][-<output>]`, where `<N>` is the installable's
+  index (omitted for the first) and `-<output>` is omitted only for `out`, so `.#multi^dev`
+  links `result-dev` and `.#multi^out,dev` links `result` and `result-dev`.
 - `.#multi.dev` selects the same output as `.#multi`, since `.dev` is just an attribute
   holding the same derivation. Upstream printed `multi`, not `multi-dev`, and so does jdix.
 - stderr: the progress lines above. `--dry-run` prints only the `will be built` and
@@ -860,8 +861,14 @@ jdix store gc [--dry-run] [--max <bytes>]
 - Paths printed are the logical paths of the objects removed.
 
 Mapping: `mise_pkg_store::gc::Registry`: `plan` over jdix's roots (result links,
-profiles and the registry's own leases), then reclaim. Roots whose link no longer exists
-or no longer points into the store are dropped first.
+profiles and the registry's own leases), then reclaim. A root whose link no longer exists,
+is not a symlink, or no longer points into the store is retired: its record is dropped at
+the end of a real collection, never by `--dry-run`, which changes nothing. A root link
+that cannot be read for another reason (such as permission) stops collection with an
+error rather than counting as retired. Registering a root takes the store-wide lock
+shared and requires its target to exist; each deletion takes that lock exclusively and
+reads the roots again first, so a root registered after the scan still protects its
+prefix.
 
 A prefix in use is never collected, root or not. Every jdix process holds a shared
 `flock` on each prefix it creates or uses until it exits. Before it execs a program
@@ -896,8 +903,8 @@ ignores a missing file), and the `extra-` prefix, which appends instead of repla
 
 | Setting | Use |
 |---|---|
-| `substituters`, `extra-substituters` | Binary caches in order. `https://` and `file://` URLs. Other schemes warn and are skipped. |
-| `trusted-public-keys`, `extra-trusted-public-keys` | Ed25519 keys `name:base64`. A narinfo is accepted only with a valid signature from one of these. |
+| `substituters`, `extra-substituters` | Binary caches in order. `https://` and `file://` URLs. Other schemes warn and are skipped. An empty list makes every lookup a miss, so everything is built locally. A cache that fails (network or server error) passes to the next; its error is reported only if no later cache supplies the object. A signature or verification failure stops at once. A fixed-output root is never substituted: it is fetched by its pinned hash. |
+| `trusted-public-keys`, `extra-trusted-public-keys` | Ed25519 keys `name:base64`. A narinfo is accepted only with a valid signature from one of these. An empty list trusts nothing: every signature is refused. |
 | `require-sigs` | `true` only. `false` is refused with an error, since every object in jdix's store must be authenticated. |
 | `accept-flake-config` | The nixConfig trust decision. |
 | `experimental-features`, `extra-experimental-features` | Ignored. |
