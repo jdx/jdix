@@ -1083,11 +1083,18 @@ fn lock_commands_warn_about_a_dirty_tree() {
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("flake.nix"), "{ outputs = { self }: { }; }\n").unwrap();
     let git = |args: &[&str]| {
+        // Nothing from the caller's Git setup: no inherited config
+        // (`GIT_CONFIG_PARAMETERS`, `GIT_DIR` and the like) and no signing.
         let out = std::process::Command::new("git")
             .current_dir(&dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &fx.base)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
             .output()
             .unwrap();
         assert!(

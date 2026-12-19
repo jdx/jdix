@@ -2,8 +2,8 @@
 # Differential test: run the same commands with upstream Nix and with jdix,
 # each in its own run-untrusted container over identical /work fixtures, and
 # compare stdout, stderr and exit status. Upstream Nix and nixpkgs are
-# third-party code: run this as e2e on elm-e2e or dogwood-e2e only (see
-# README.md). Only results leave those hosts.
+# third-party code: run this as e2e on elm-e2e only (see README.md). Only
+# results leave that host.
 #
 #   run.sh <linux jdix binary> [case-name-regex]
 #
@@ -16,18 +16,21 @@ jdix=$(realpath "${1:?usage: run.sh <jdix binary> [regex]}")
 filter=${2:-}
 nix_image=${NIX_IMAGE:-docker.io/nixos/nix:2.36.1}
 command -v run-untrusted >/dev/null \
-  || { echo "run.sh needs run-untrusted: run it as e2e on elm-e2e or dogwood-e2e" >&2; exit 2; }
+  || { echo "run.sh needs run-untrusted: run it as e2e on elm-e2e" >&2; exit 2; }
+[ "$(uname -m)" = x86_64 ] \
+  || { echo "the fixtures are x86_64-linux only: run this on elm-e2e" >&2; exit 2; }
 out=${OUT:-$(mktemp -d -t jdix-differential.XXXXXX)}
 mkdir -p "$out"
 # run-untrusted copies inputs into /work, which upstream's image lacks.
-upstream=localhost/jdix-differential-nix:${nix_image##*:}
+# Name the wrapper by the whole image reference, not just its tag.
+upstream=localhost/jdix-differential-nix:$(printf %s "$nix_image" | sha256sum | cut -c1-16)
 podman image exists "$upstream" || printf 'FROM %s\nRUN mkdir -p /work /out\n' "$nix_image" \
   | podman build -q --network none -t "$upstream" -f - >/dev/null
 
 # Fixed identities and dates, so both sides see the same revisions.
 pristine=$out/pristine
 rm -rf "$pristine"; mkdir -p "$pristine"
-cp -r "$here/fixtures/." "$pristine/"
+cp -R "$here/fixtures/." "$pristine/"
 export GIT_AUTHOR_DATE=2026-12-19T19:14:45Z GIT_COMMITTER_DATE=2026-12-19T19:14:45Z
 for d in "$pristine"/*/; do
   (cd "$d" && git init -q -b main && git add -A \
@@ -52,22 +55,34 @@ run-untrusted "${common[@]}" --env SIDE=jdix --in "$out/bin/jdix" --in "$out/nix
   || { echo "the jdix side failed:"; tail -20 "$out/jdix/output.log"; exit 2; }
 
 # Compare. Only jdix's private store paths are rewritten; everything else
-# must match byte for byte, or be listed in expected.txt with a reason.
+# must match byte for byte. expected.txt lists, per case, the only files
+# that may differ and why. A missing result file is always a difference.
 normalize() { sed -E 's#/root/\.jdix/[^ "'\'':]*#<jdix-store>#g' "$1"; }
 report=$out/report.txt; : > "$report"
 unexpected=0 same=0 expected=0
-for dir in "$out/nix/out/results"/*/; do
+shopt -s nullglob
+cases=("$out/nix/out/results"/*/)
+[ "${#cases[@]}" -gt 0 ] || { echo "no cases ran${filter:+ for $filter}" >&2; exit 2; }
+for dir in "${cases[@]}"; do
   name=$(basename "$dir")
   other=$out/jdix/out/results/$name
   differs=
   for f in stdout stderr exit; do
-    if ! diff -q <(normalize "$dir/$f") <(normalize "$other/$f") >/dev/null 2>&1; then
+    if ! [ -r "$dir/$f" ] || ! [ -r "$other/$f" ] \
+      || ! diff -q <(normalize "$dir/$f") <(normalize "$other/$f") >/dev/null 2>&1; then
       differs="$differs $f"
     fi
   done
   if [ -z "$differs" ]; then same=$((same+1)); continue; fi
-  reason=$(awk -v n="${name#*-}" -F': ' '$1==n {sub(/^[^:]*: /,""); print; exit}' "$here/expected.txt")
-  if [ -n "$reason" ]; then
+  # "<case> <file>[,<file>...]: <reason>"
+  line=$(awk -v n="${name#*-}" '$1==n {print; exit}' "$here/expected.txt")
+  allowed=$(printf '%s' "$line" | awk '{sub(/:.*/, "", $2); print $2}')
+  reason=${line#*: }
+  outside=
+  for f in $differs; do
+    case ",$allowed," in *",$f,"*) ;; *) outside="$outside $f" ;; esac
+  done
+  if [ -n "$line" ] && [ -z "$outside" ]; then
     expected=$((expected+1)); echo "expected  $name:$differs  ($reason)" >> "$report"
   else
     unexpected=$((unexpected+1)); echo "UNEXPECTED $name:$differs" >> "$report"
