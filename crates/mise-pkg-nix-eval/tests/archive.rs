@@ -279,6 +279,8 @@ fn absolute_literals_are_inert_until_demanded() {
         ("/. + /nix", "/nix"),
         (r#"dirOf /a/b + "/c""#, "/a/c"),
         (r#"/a + "/../b""#, "/b"),
+        (r#"/a + "/.." + "/b""#, "/b"),
+        (r#"/. + "x""#, "/x"),
     ] {
         assert_eq!(
             eval(&format!("toString ({expr})")),
