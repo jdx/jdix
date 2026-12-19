@@ -862,11 +862,17 @@ impl ClosurePlan {
     /// Unsandboxed builds have their own recipe IDs, so a sandboxed plan
     /// never reuses their outputs.
     /// Development shells, sandboxed apps and Go vendoring still need the
-    /// sandbox.
+    /// sandbox: a [Self::for_dev_shell] plan refuses, so its input builders
+    /// always run in the sandbox.
     pub fn without_sandbox(mut self) -> Result<Self, BuildError> {
         if !cfg!(target_os = "linux") {
             return Err(Unsupported(
                 "building without a sandbox is supported only on Linux".into(),
+            ));
+        }
+        if self.shell_inputs.is_some() {
+            return Err(Unsupported(
+                "a development shell's inputs always build in the sandbox".into(),
             ));
         }
         if !self.system {
