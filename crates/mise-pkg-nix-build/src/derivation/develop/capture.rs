@@ -32,9 +32,9 @@ for mise_dev_name in \
         mise_dev_attrs=${mise_dev_attrs%% *}
     fi
     [[ $mise_dev_attrs == *x* && $mise_dev_attrs != *[aA]* ]] || continue
-    builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || exit 125
+    builtin printf 'E%s\0%s\0' "$mise_dev_name" "${!mise_dev_name}" || builtin exit 125
 done
-unset mise_dev_name mise_dev_attrs
+builtin unset mise_dev_name mise_dev_attrs
 "#
     };
 }
@@ -103,7 +103,53 @@ pub struct DevShellEnv {
     pub dropped: Vec<String>,
 }
 
+/// Variables split for a consumer that applies them as data only.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DataVariables {
+    /// What the policy allows.
+    pub variables: BTreeMap<String, String>,
+    /// Names left out, for the caller to report: code-bearing ones (see
+    /// [mise_pkg_core::is_code_bearing]) and any an allowlist omits.
+    pub dropped: Vec<String>,
+}
+
+impl DataVariables {
+    pub(super) fn split(
+        variables: &BTreeMap<String, String>,
+        policy: mise_pkg_core::EnvPolicy<'_>,
+    ) -> Self {
+        let mut data = Self::default();
+        for (name, value) in variables {
+            if policy.allows(name) {
+                data.variables.insert(name.clone(), value.clone());
+            } else {
+                data.dropped.push(name.clone());
+            }
+        }
+        data
+    }
+}
+
 impl DevShellEnv {
+    /// The names among [Self::variables] that carry code: applying them
+    /// makes the host run code the shell chose without running the shell's
+    /// hook (see [mise_pkg_core::is_code_bearing]).
+    pub fn code_bearing(&self) -> Vec<&str> {
+        self.variables
+            .keys()
+            .map(String::as_str)
+            .filter(|name| mise_pkg_core::is_code_bearing(name))
+            .collect()
+    }
+
+    /// The variables a consumer that applies the shell as data may use:
+    /// activation, `mise shell`, `mise env`, or a command that does not run
+    /// the hook. Only an explicit, trusted run of the hook applies all of
+    /// [Self::variables] and [Self::functions]. Functions are never data.
+    pub fn data_variables(&self, policy: mise_pkg_core::EnvPolicy<'_>) -> DataVariables {
+        DataVariables::split(&self.variables, policy)
+    }
+
     /// Identify this capture, for cache keys and change detection.
     pub fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -298,6 +344,41 @@ mod tests {
             "/private/tmp/m/.dabcd/b/work/out",
             "/private/tmp/m/.dabcd"
         ));
+    }
+
+    #[test]
+    fn data_consumers_drop_code_bearing_variables() {
+        let env = DevShellEnv {
+            variables: [
+                ("PATH", "/s/bin"),
+                ("GOROOT", "/s/go"),
+                ("BASH_ENV", "/s/evil.sh"),
+                ("LD_PRELOAD", "/s/lib.so"),
+                ("NODE_OPTIONS", "--require /s/x.js"),
+                ("BASH_FUNC_f%%", "() { :; }"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+            functions: "genericBuild () { :; }".into(),
+            hook: None,
+            dropped: vec![],
+        };
+        assert_eq!(
+            env.code_bearing(),
+            ["BASH_ENV", "BASH_FUNC_f%%", "LD_PRELOAD", "NODE_OPTIONS"]
+        );
+        let data = env.data_variables(mise_pkg_core::EnvPolicy::Denylist);
+        assert_eq!(
+            data.variables.keys().collect::<Vec<_>>(),
+            ["GOROOT", "PATH"]
+        );
+        assert_eq!(data.dropped, env.code_bearing());
+        let data = env.data_variables(mise_pkg_core::EnvPolicy::Allowlist(&["PATH", "LD_PRELOAD"]));
+        assert_eq!(data.variables.keys().collect::<Vec<_>>(), ["PATH"]);
+        assert_eq!(data.dropped.len(), 5);
+        // Trusted consumers still have everything.
+        assert_eq!(env.variables.len(), 6);
     }
 
     #[test]
