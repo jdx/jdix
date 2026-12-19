@@ -4,9 +4,8 @@
 //! realised path. A root record in `<root>/roots` names a link the user owns,
 //! such as `result` or a `--profile` generation. Collection keeps every prefix a
 //! live link points into and removes the rest.
-use super::args::StoreGc;
-use super::realise::{self, MARKER, Marker, Realised};
-use super::{Context, Error, Result, dirs};
+use crate::realise::{self, MARKER, Marker, Realised};
+use crate::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
@@ -16,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 fn roots_dir(root: &Path) -> Result<PathBuf> {
     let dir = root.join("roots");
-    dirs::private_dir(&dir)?;
+    crate::fs::private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -188,57 +187,35 @@ pub fn human(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-pub fn gc(_ctx: &Context, cmd: StoreGc) -> Result<()> {
-    let max = match &cmd.max {
-        Some(text) => Some(
-            text.parse::<u64>()
-                .map_err(|_| Error::Usage(format!("invalid integer '{text}'")))?,
-        ),
-        None => None,
-    };
-    let root = dirs::root()?;
-    eprintln!("finding garbage collector roots...");
-    let live = live_prefixes(&root)?;
-    let dead: Vec<_> = prefixes(&root)?
+/// A kept prefix no live root points into.
+#[derive(Debug)]
+pub struct Garbage {
+    pub dir: PathBuf,
+    /// The logical store path it held, if its marker is readable.
+    pub logical: Option<String>,
+}
+
+/// Every prefix no live root points into, in order.
+pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
+    let live = live_prefixes(root)?;
+    Ok(prefixes(root)?
         .into_iter()
         .filter(|(dir, _)| !live.contains(dir))
-        .collect();
-    if cmd.dry_run {
-        for (_, marker) in &dead {
-            if let Some(m) = marker {
-                println!("{}", m.logical);
-            }
-        }
-        println!("{} store paths would be deleted", dead.len());
-        return Ok(());
+        .map(|(dir, marker)| Garbage {
+            dir,
+            logical: marker.map(|m| m.logical),
+        })
+        .collect())
+}
+
+/// Delete one prefix and return the bytes it held. Already gone is 0.
+pub fn delete(garbage: &Garbage) -> Result<u64> {
+    let size = tree_size(&garbage.dir);
+    match realise::remove_tree(&garbage.dir) {
+        Ok(()) => Ok(size),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err.into()),
     }
-    eprintln!("deleting garbage...");
-    let mut freed = 0u64;
-    let mut count = 0usize;
-    for (dir, marker) in dead {
-        if let Some(max) = max
-            && freed >= max
-        {
-            eprintln!("deleted more than {max} bytes; stopping");
-            break;
-        }
-        let name = marker
-            .map(|m| m.logical)
-            .unwrap_or_else(|| dir.display().to_string());
-        eprintln!("deleting '{name}'");
-        let size = tree_size(&dir);
-        match realise::remove_tree(&dir) {
-            Ok(()) => {
-                freed += size;
-                count += 1;
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    eprintln!("deleting unused links...");
-    println!("{count} store paths deleted, {} freed", human(freed));
-    Ok(())
 }
 
 #[cfg(test)]

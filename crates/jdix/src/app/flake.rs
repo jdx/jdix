@@ -1,7 +1,7 @@
 //! `jdix flake ...`.
 use super::args::{FlakeLock, FlakeMetadata, FlakePrefetch, FlakeShow, FlakeUpdate};
 use super::flakeref;
-use super::realise::Session;
+
 use super::source::{self, Flake};
 use super::{Context, Error, Result};
 use mise_pkg_nix_eval::verified::{Attribute, AttributeRequest};
@@ -13,7 +13,7 @@ use std::io::Write;
 
 fn open_local(ctx: &Context, text: Option<&str>) -> Result<Flake> {
     let flake = flakeref::parse_flake(text.unwrap_or("."))?;
-    source::open(ctx, &flake)
+    Ok(source::open(&ctx.report(), ctx.config.warn_dirty, &flake)?)
 }
 
 /// The flake's top-level `description`, if it is a string.
@@ -383,7 +383,7 @@ impl Show {
 }
 
 pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
-    let session = Session::new(ctx)?;
+    let session = ctx.session()?;
     let flake = flakeref::parse_flake(cmd.flake.as_deref().unwrap_or("."))?;
     let (flake, inputs) = session.open(&flake)?;
     let fetches = session.fetches();

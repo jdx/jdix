@@ -2,12 +2,12 @@
 //! sandboxed local build, each relocated into a private prefix under the
 //! jdix root. Identity paths stay `/nix/store/...`; the paths a user opens
 //! are the relocated ones.
-use super::cache::Cache;
-use super::flakeref::FlakeRef;
-use super::http::{self, Http};
-use super::nix_config;
-use super::source::{self, Flake};
-use super::{Context, Error, Result, dirs};
+use crate::cache::Cache;
+use crate::flakeref::FlakeRef;
+use crate::http::{self, Http};
+use crate::nix_config;
+use crate::source::{self, Flake};
+use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use mise_pkg_nix_build::{
     AppProgram, ClosurePlan, FetchedSources, Installable, LocalBuildReceipt, LockedFetchPolicy,
     LockedFetches, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
@@ -28,8 +28,10 @@ const MAX_RECEIPT: u64 = 32 << 20;
 const ID_LEN: usize = 2;
 
 /// Everything a command needs to evaluate and realise.
-pub struct Session<'a> {
-    pub ctx: &'a Context,
+pub struct Session {
+    pub settings: Settings,
+    pub report: Box<dyn Reporter>,
+    trust: Box<dyn TrustPolicy>,
     pub http: Http,
     pub client: RefCell<Client>,
     pub substituters: RefCell<Vec<String>>,
@@ -39,45 +41,47 @@ pub struct Session<'a> {
     pub cache: Cache,
 }
 
-impl<'a> Session<'a> {
-    pub fn new(ctx: &'a Context) -> Result<Self> {
-        let keys: Vec<&str> = ctx
-            .config
+impl Session {
+    /// `settings.root` must already be a private directory.
+    pub fn new(
+        settings: Settings,
+        report: Box<dyn Reporter>,
+        trust: Box<dyn TrustPolicy>,
+    ) -> Result<Self> {
+        let keys: Vec<&str> = settings
             .trusted_public_keys
             .iter()
             .map(String::as_str)
             .collect();
         let client = Client::with_keys(&keys)
             .map_err(|err| Error::msg(format!("invalid trusted-public-keys: {err}")))?;
+        crate::fs::private_dir(&settings.root)?;
         Ok(Self {
-            ctx,
             http: Http {
-                offline: ctx.globals.offline,
-                connect_timeout: ctx.config.connect_timeout,
+                offline: settings.offline,
+                connect_timeout: settings.connect_timeout,
             },
             client: RefCell::new(client),
-            substituters: RefCell::new(ctx.config.substituters.clone()),
+            substituters: RefCell::new(settings.substituters.clone()),
             applied: RefCell::default(),
-            root: dirs::root()?,
-            cache: Cache::open()?,
+            root: settings.root.clone(),
+            cache: Cache::open(&settings.cache_dir)?,
+            settings,
+            report,
+            trust,
         })
     }
 
     pub fn system(&self) -> String {
-        self.ctx
-            .globals
-            .system
-            .clone()
-            .or_else(|| self.ctx.config.system.clone())
-            .unwrap_or_else(host_system)
+        self.settings.system.clone().unwrap_or_else(host_system)
     }
 
     /// Parse an installable. jdix's own realised paths name their outputs.
-    pub fn installable(&self, text: &str) -> Result<super::flakeref::Installable> {
-        if let Some(logical) = super::store::logical_for(&self.root, text) {
-            return Ok(super::flakeref::Installable::StorePath(logical));
+    pub fn installable(&self, text: &str) -> Result<crate::flakeref::Installable> {
+        if let Some(logical) = crate::store::logical_for(&self.root, text) {
+            return Ok(crate::flakeref::Installable::StorePath(logical));
         }
-        super::flakeref::parse_installable(text)
+        crate::flakeref::parse_installable(text)
     }
 
     /// A transport for locked inputs and the sources evaluation fetches.
@@ -88,11 +92,8 @@ impl<'a> Session<'a> {
 
     /// Snapshot a local flake and fetch its locked inputs.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        if !self.ctx.globals.overrides.is_empty() {
-            return Err(Error::Unsupported("--override-input yet".into()));
-        }
-        let flake = source::open(self.ctx, flake)?;
-        self.apply(nix_config::decide(self.ctx, &nix_config::read(&flake))?)?;
+        let flake = source::open(&*self.report, self.settings.warn_dirty, flake)?;
+        self.apply(self.trust.decide(&nix_config::read(&flake))?)?;
         let mut send = self.sender();
         let inputs = flake
             .snapshot
@@ -105,16 +106,16 @@ impl<'a> Session<'a> {
         let mut substituters = applied
             .substituters
             .clone()
-            .unwrap_or_else(|| self.ctx.config.substituters.clone());
+            .unwrap_or_else(|| self.settings.substituters.clone());
         substituters.extend(applied.extra_substituters.iter().cloned());
         let mut keys = applied
             .trusted_public_keys
             .clone()
-            .unwrap_or_else(|| self.ctx.config.trusted_public_keys.clone());
+            .unwrap_or_else(|| self.settings.trusted_public_keys.clone());
         keys.extend(applied.extra_trusted_public_keys.iter().cloned());
         // An unusable key from a flake trusts nothing and, as upstream, fails
         // nothing either.
-        let configured = &self.ctx.config.trusted_public_keys;
+        let configured = &self.settings.trusted_public_keys;
         let keys: Vec<&str> = keys
             .iter()
             .map(String::as_str)
@@ -274,14 +275,14 @@ pub struct Runtime {
 impl Runtime {
     pub fn open(root: &Path, identity: &str) -> Result<Self> {
         let dir = root.join("runtime");
-        dirs::private_dir(&dir)?;
+        crate::fs::private_dir(&dir)?;
         let guard = File::options()
             .read(true)
             .custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32)
             .open(&dir)?;
         guard.lock()?;
         let store = dir.join("store");
-        dirs::private_dir(&store)?;
+        crate::fs::private_dir(&store)?;
         let key = hex::encode(Sha256::digest(identity));
         Ok(Self {
             _guard: guard,
@@ -367,7 +368,7 @@ impl Prefix {
             .tempdir_in(root)?
             .keep();
         let prefix = Self { dir, keep: false };
-        dirs::private_dir(&prefix.path())?;
+        crate::fs::private_dir(&prefix.path())?;
         Ok(prefix)
     }
 
@@ -451,7 +452,7 @@ pub enum Purpose<'a> {
     Run(&'a AppProgram<'a>),
 }
 
-impl Session<'_> {
+impl Session {
     /// Realise `name` of a resolved package.
     pub fn realise(
         &self,
@@ -495,10 +496,7 @@ impl Session<'_> {
                     let path = selected(&report, &logical)?;
                     return Ok(Realised { path });
                 }
-                Err(err) if self.ctx.verbose(1) => {
-                    eprintln!("replaying {logical}: {err}");
-                }
-                Err(_) => {}
+                Err(err) => self.report.debug(&format!("replaying {logical}: {err}")),
             }
         }
 
@@ -603,7 +601,7 @@ impl Session<'_> {
             )?;
             return relocate(package);
         }
-        if self.ctx.globals.offline {
+        if self.settings.offline {
             return Err(Error::msg(format!(
                 "cannot build '{}' in offline mode",
                 closure.drv_path
@@ -620,9 +618,9 @@ impl Session<'_> {
         }
         // Fresh state: an earlier failed attempt leaves nothing to trust.
         remove_tree(&work)?;
-        dirs::private_dir(&work)?;
-        dirs::private_dir(&store)?;
-        dirs::private_dir(&builds)?;
+        crate::fs::private_dir(&work)?;
+        crate::fs::private_dir(&store)?;
+        crate::fs::private_dir(&builds)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let recorded = flake.snapshot.plan_recorded_with_fetches(
             (closure, name),
@@ -636,7 +634,7 @@ impl Session<'_> {
                 self.substitute(key)
             },
         )?;
-        announce(recorded.plan());
+        announce(&*self.report, recorded.plan());
         let http = self.http.clone();
         let (package, receipt) =
             recorded.realize_trusted_with_downloads(|url: &str| http.get(url))?;
@@ -651,25 +649,60 @@ impl Session<'_> {
 }
 
 /// Say what will be downloaded and built, as upstream does before building.
-pub fn announce(plan: &ClosurePlan) {
+pub fn announce(report: &dyn Reporter, plan: &ClosurePlan) {
     let (fetches, builds) = (plan.fetches(), plan.builds());
     if !builds.is_empty() {
         if builds.len() == 1 {
-            eprintln!("this derivation will be built:");
+            report.progress("this derivation will be built:");
         } else {
-            eprintln!("these {} derivations will be built:", builds.len());
+            report.progress(&format!(
+                "these {} derivations will be built:",
+                builds.len()
+            ));
         }
         for drv in builds {
-            eprintln!("  {drv}");
+            report.progress(&format!("  {drv}"));
         }
     }
     if !fetches.is_empty() {
-        eprintln!(
+        report.progress(&format!(
             "these {} paths will be fetched by pinned hash:",
             fetches.len()
-        );
+        ));
         for drv in fetches {
-            eprintln!("  {drv}");
+            report.progress(&format!("  {drv}"));
         }
     }
+}
+
+/// The outputs an installable selects, sorted by logical store path when
+/// there are several, as upstream prints them.
+pub fn select_outputs(
+    closure: &mise_pkg_nix_build::FlakeClosure,
+    outputs: &crate::flakeref::Outputs,
+) -> Result<Vec<String>> {
+    let all = closure.outputs();
+    let mut names: Vec<String> = match outputs {
+        crate::flakeref::Outputs::Default => {
+            vec![closure.output_name.clone().ok_or_else(|| {
+                Error::msg(format!(
+                    "derivation '{}' has no usable 'outputName'; select an output with '^'",
+                    closure.drv_path
+                ))
+            })?]
+        }
+        crate::flakeref::Outputs::All => all.keys().cloned().collect(),
+        crate::flakeref::Outputs::Names(names) => names.clone(),
+    };
+    for name in &names {
+        if !all.contains_key(name) {
+            return Err(Error::msg(format!(
+                "derivation '{}' does not have wanted outputs '{name}'",
+                closure.drv_path
+            )));
+        }
+    }
+    names.sort_by(|a, b| all[a].cmp(&all[b]));
+    names.dedup();
+    Ok(names)
 }

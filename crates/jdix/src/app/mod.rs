@@ -7,21 +7,18 @@ use std::process::ExitCode;
 
 mod args;
 mod build;
-mod cache;
 mod config;
-mod devenv;
 mod dirs;
 mod eval;
 mod flake;
-mod flakeref;
-mod http;
+mod gc;
 mod nix_config;
 mod path_info;
 mod profile;
-mod realise;
 mod shell;
-mod source;
-mod store;
+
+// The orchestration lives in mise-pkg-flake; jdix formats its results.
+use mise_pkg_flake::{devenv, flakeref, realise, source, store};
 
 use args::{Command, FlakeCommand, Globals, JdixCli, ProfileCommand, StoreCommand};
 
@@ -104,6 +101,15 @@ macro_rules! from_display {
         }
     )*};
 }
+impl From<mise_pkg_flake::Error> for Error {
+    fn from(err: mise_pkg_flake::Error) -> Self {
+        match err {
+            mise_pkg_flake::Error::Msg(m) => Self::Msg(m),
+            mise_pkg_flake::Error::Unsupported(m) => Self::Unsupported(m),
+        }
+    }
+}
+
 from_display!(
     io::Error,
     serde_json::Error,
@@ -125,14 +131,68 @@ impl Context {
         warn(message);
     }
 
-    /// Whether `-v` was given at least `level` times.
-    pub fn verbose(&self, level: i32) -> bool {
-        self.globals.verbosity >= level
+    /// Where mise-pkg-flake's warnings and progress go.
+    pub fn report(&self) -> Report {
+        Report {
+            verbosity: self.globals.verbosity,
+        }
+    }
+
+    /// A session over jdix's store, caches and settings.
+    pub fn session(&self) -> Result<realise::Session> {
+        if !self.globals.overrides.is_empty() {
+            return Err(Error::Unsupported("--override-input yet".into()));
+        }
+        let settings = mise_pkg_flake::Settings {
+            root: dirs::root()?,
+            cache_dir: dirs::cache()?,
+            substituters: self.config.substituters.clone(),
+            trusted_public_keys: self.config.trusted_public_keys.clone(),
+            offline: self.globals.offline,
+            connect_timeout: self.config.connect_timeout,
+            system: self
+                .globals
+                .system
+                .clone()
+                .or_else(|| self.config.system.clone()),
+            warn_dirty: self.config.warn_dirty,
+        };
+        let report = self.report();
+        let trust = nix_config::Trust {
+            accept: self.config.accept_flake_config,
+            refuse: self.config.refuse_flake_config,
+        };
+        Ok(realise::Session::new(
+            settings,
+            Box::new(report),
+            Box::new(trust),
+        )?)
     }
 }
 
 pub fn warn(message: &str) {
     let _ = writeln!(io::stderr(), "warning: {message}");
+}
+
+/// Warnings and progress on stderr, detail with `-v`.
+pub struct Report {
+    verbosity: i32,
+}
+
+impl mise_pkg_flake::Reporter for Report {
+    fn warn(&self, message: &str) {
+        warn(message);
+    }
+
+    fn progress(&self, message: &str) {
+        let _ = writeln!(io::stderr(), "{message}");
+    }
+
+    fn debug(&self, message: &str) {
+        if self.verbosity >= 1 {
+            let _ = writeln!(io::stderr(), "{message}");
+        }
+    }
 }
 
 pub fn main() -> ExitCode {
@@ -223,7 +283,7 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
             FlakeCommand::Prefetch(cmd) => flake::prefetch(&ctx, cmd),
         },
         Command::Store(store) => match store.command {
-            StoreCommand::Gc(cmd) => store::gc(&ctx, cmd),
+            StoreCommand::Gc(cmd) => gc::gc(&ctx, cmd),
         },
         Command::Profile(profile) => match profile.command {
             ProfileCommand::WipeHistory(cmd) => profile::wipe_history(&ctx, cmd),

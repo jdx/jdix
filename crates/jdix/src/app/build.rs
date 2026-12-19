@@ -1,9 +1,10 @@
 //! `jdix build`.
 use super::args::Build;
-use super::flakeref::{Installable, Outputs};
+use super::flakeref::Installable;
+use super::realise::select_outputs;
 use super::realise::{self, Purpose, Realised, Session};
 use super::{Context, Error, Result, store};
-use mise_pkg_nix_build::{FlakeClosure, Installable as Select};
+use mise_pkg_nix_build::Installable as Select;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ pub struct Built {
 }
 
 pub fn build(ctx: &Context, cmd: Build) -> Result<()> {
-    let session = Session::new(ctx)?;
+    let session = ctx.session()?;
     let texts = if cmd.installables.is_empty() {
         vec![".".to_owned()]
     } else {
@@ -89,34 +90,7 @@ fn json(b: &Built) -> serde_json::Value {
     serde_json::json!({ "drvPath": b.drv_path, "outputs": outputs })
 }
 
-/// The outputs an installable selects, sorted by logical store path when
-/// there are several, as upstream prints them.
-pub fn select_outputs(closure: &FlakeClosure, outputs: &Outputs) -> Result<Vec<String>> {
-    let all = closure.outputs();
-    let mut names: Vec<String> = match outputs {
-        Outputs::Default => vec![closure.output_name.clone().ok_or_else(|| {
-            Error::msg(format!(
-                "derivation '{}' has no usable 'outputName'; select an output with '^'",
-                closure.drv_path
-            ))
-        })?],
-        Outputs::All => all.keys().cloned().collect(),
-        Outputs::Names(names) => names.clone(),
-    };
-    for name in &names {
-        if !all.contains_key(name) {
-            return Err(Error::msg(format!(
-                "derivation '{}' does not have wanted outputs '{name}'",
-                closure.drv_path
-            )));
-        }
-    }
-    names.sort_by(|a, b| all[a].cmp(&all[b]));
-    names.dedup();
-    Ok(names)
-}
-
-fn build_one(session: &Session<'_>, text: &str) -> Result<Built> {
+fn build_one(session: &Session, text: &str) -> Result<Built> {
     let (flake, attr, outputs) = match session.installable(text)? {
         Installable::Flake {
             flake,
@@ -141,7 +115,7 @@ fn build_one(session: &Session<'_>, text: &str) -> Result<Built> {
 }
 
 // A store path installable names an object jdix already realised.
-fn built_store_path(session: &Session<'_>, path: &str) -> Result<Built> {
+fn built_store_path(session: &Session, path: &str) -> Result<Built> {
     let found = store::find_realised(&session.root, path)?.ok_or_else(|| {
         Error::msg(format!(
             "path '{path}' is not valid in jdix's store; build it from its flake first"
@@ -153,7 +127,7 @@ fn built_store_path(session: &Session<'_>, path: &str) -> Result<Built> {
     })
 }
 
-fn dry_run(session: &Session<'_>, texts: &[String], json: bool) -> Result<()> {
+fn dry_run(session: &Session, texts: &[String], json: bool) -> Result<()> {
     let mut entries = Vec::new();
     let mut to_build = Vec::new();
     for text in texts {

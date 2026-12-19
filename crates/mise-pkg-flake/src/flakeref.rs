@@ -1,5 +1,5 @@
 //! Flake references and installables, as typed on the command line.
-use super::{Error, Result};
+use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 

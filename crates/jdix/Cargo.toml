@@ -15,6 +15,7 @@ gix = { version = "0.89", default-features = false, features = ["sha1", "index",
 base64 = "0.23"
 hex = "0.4"
 jiff = "0.2"
+mise-pkg-flake = { version = "=0.0.3", path = "../mise-pkg-flake" }
 mise-pkg-nix-build = { version = "=0.0.3", path = "../mise-pkg-nix-build" }
 mise-pkg-nix-eval = { version = "=0.0.3", path = "../mise-pkg-nix-eval", features = ["verified-sources"] }
 mise-pkg-relocate = { version = "=0.0.3", path = "../mise-pkg-relocate" }

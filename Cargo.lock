@@ -1858,6 +1858,7 @@ dependencies = [
  "gix",
  "hex",
  "jiff 0.2.46",
+ "mise-pkg-flake",
  "mise-pkg-nix-build",
  "mise-pkg-nix-eval",
  "mise-pkg-relocate",
@@ -2232,6 +2233,24 @@ name = "mise-pkg-env"
 version = "0.0.3"
 dependencies = [
  "mise-pkg-core",
+ "tempfile",
+]
+
+[[package]]
+name = "mise-pkg-flake"
+version = "0.0.3"
+dependencies = [
+ "base64",
+ "gix",
+ "hex",
+ "mise-pkg-nix-build",
+ "mise-pkg-nix-eval",
+ "mise-pkg-relocate",
+ "mise-pkg-store",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 

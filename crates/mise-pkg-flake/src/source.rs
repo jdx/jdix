@@ -2,8 +2,8 @@
 //! index, as upstream does, and the snapshot is bound to HEAD only when its
 //! tree matches HEAD's tree exactly. The index is read with gix in isolated
 //! mode: no Git configuration, filters, hooks or `git` executable.
-use super::flakeref::FlakeRef;
-use super::{Context, Error, Result};
+use crate::flakeref::FlakeRef;
+use crate::{Error, Reporter, Result};
 use gix::objs::{
     Kind, Tree, WriteTo, compute_hash,
     tree::{Entry as GitEntry, EntryKind},
@@ -155,7 +155,8 @@ impl Flake {
 }
 
 /// Find and snapshot a local flake.
-pub fn open(ctx: &Context, flake: &FlakeRef) -> Result<Flake> {
+/// Snapshot a local flake. `warn_dirty` reports a dirty Git tree.
+pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result<Flake> {
     let (path, git) = match flake {
         FlakeRef::Local { path, git } => (path, *git),
         FlakeRef::Indirect { id, .. } => {
@@ -206,7 +207,7 @@ pub fn open(ctx: &Context, flake: &FlakeRef) -> Result<Flake> {
                 dir.display()
             ))
         })?;
-        open_git(ctx, &root, &dir)
+        open_git(report, warn_dirty, &root, &dir)
     } else {
         let snapshot = LocalFlake::snapshot(&dir, |_| true)?;
         let last_modified = newest_mtime(&dir);
@@ -262,7 +263,7 @@ fn newest_mtime(dir: &Path) -> u64 {
     newest
 }
 
-fn open_git(ctx: &Context, root: &Path, dir: &Path) -> Result<Flake> {
+fn open_git(report: &dyn Reporter, warn_dirty: bool, root: &Path, dir: &Path) -> Result<Flake> {
     let repo = gix::open_opts(root, gix::open::Options::isolated())
         .map_err(|err| Error::msg(format!("opening Git repository {}: {err}", root.display())))?;
     let index = repo
@@ -325,8 +326,8 @@ fn open_git(ctx: &Context, root: &Path, dir: &Path) -> Result<Flake> {
     if head.is_unborn() {
         // No commit yet: the tree is necessarily dirty, with no revision.
         let last_modified = 0;
-        if ctx.config.warn_dirty {
-            ctx.warn(&format!("Git tree '{}' is dirty", root.display()));
+        if warn_dirty {
+            report.warn(&format!("Git tree '{}' is dirty", root.display()));
         }
         return Ok(Flake {
             snapshot,
@@ -377,8 +378,8 @@ fn open_git(ctx: &Context, root: &Path, dir: &Path) -> Result<Flake> {
             },
         )
     } else {
-        if ctx.config.warn_dirty {
-            ctx.warn(&format!("Git tree '{}' is dirty", root.display()));
+        if warn_dirty {
+            report.warn(&format!("Git tree '{}' is dirty", root.display()));
         }
         (
             snapshot.with_dirty_git_revision(&rev, last_modified)?,

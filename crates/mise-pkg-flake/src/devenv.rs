@@ -5,9 +5,9 @@
 //! JSON form `print-dev-env --json` prints, beside the relocated inputs.
 //! Later calls reuse that record, so shell activation (direnv) never runs
 //! package code.
-use super::flakeref::Installable;
-use super::realise::{Prefix, Runtime, Session};
-use super::{Error, Result, store};
+use crate::flakeref::Installable;
+use crate::realise::{Prefix, Runtime, Session};
+use crate::{Error, Result, store};
 use mise_pkg_nix_build::{
     DevShellPlan, DevShellReceipt, Installable as Select, ShellVariable, check_sandbox,
 };
@@ -161,7 +161,7 @@ fn function_body(declared: &str) -> String {
 }
 
 /// Evaluate and capture the development environment of an installable.
-pub fn capture(session: &Session<'_>, text: Option<&str>) -> Result<Captured> {
+pub fn capture(session: &Session, text: Option<&str>) -> Result<Captured> {
     let text = text.unwrap_or(".");
     let Installable::Flake { flake, attr, .. } = session.installable(text)? else {
         return Err(Error::Unsupported(
@@ -187,11 +187,11 @@ pub fn capture(session: &Session<'_>, text: Option<&str>) -> Result<Captured> {
 }
 
 fn dev_shell_plan(
-    session: &Session<'_>,
+    session: &Session,
     snapshot: &mise_pkg_nix_build::LocalFlake,
     closure: &mise_pkg_nix_build::FlakeClosure,
     runtime: &Runtime,
-    fetches: &mise_pkg_nix_build::LockedFetches<'_, super::realise::Send>,
+    fetches: &mise_pkg_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
     #[derive(Serialize, Deserialize)]
     struct Saved {
@@ -214,22 +214,22 @@ fn dev_shell_plan(
             Ok(plan)
         }
         Err(substitution) => {
-            if session.ctx.globals.offline {
+            if session.settings.offline {
                 return Err(substitution.into());
             }
-            if session.ctx.verbose(1) {
-                eprintln!("building the development shell's inputs: {substitution}");
-            }
+            session.report.debug(&format!(
+                "building the development shell's inputs: {substitution}"
+            ));
             local_plan(session, snapshot, closure, fetches)
         }
     }
 }
 
 fn local_plan(
-    session: &Session<'_>,
+    session: &Session,
     snapshot: &mise_pkg_nix_build::LocalFlake,
     closure: &mise_pkg_nix_build::FlakeClosure,
-    fetches: &mise_pkg_nix_build::LockedFetches<'_, super::realise::Send>,
+    fetches: &mise_pkg_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
     match check_sandbox() {
         Ok(mise_pkg_nix_build::SandboxCheck::Verified) => {}
@@ -242,10 +242,10 @@ fn local_plan(
     }
     let key = hex::encode(Sha256::digest(closure.drv_path.as_bytes()));
     let work = session.root.join("local").join(format!("shell-{key}"));
-    super::realise::remove_tree(&work)?;
+    crate::realise::remove_tree(&work)?;
     let (store, builds) = (work.join("store"), work.join("builds"));
-    super::dirs::private_dir(&store)?;
-    super::dirs::private_dir(&builds)?;
+    crate::fs::private_dir(&store)?;
+    crate::fs::private_dir(&builds)?;
     let recorded = snapshot.plan_dev_shell_recorded_with_fetches(
         closure,
         &session.client.borrow(),
@@ -253,7 +253,7 @@ fn local_plan(
         fetches,
         |key: &str| session.substitute(key),
     )?;
-    super::realise::announce(recorded.plan());
+    crate::realise::announce(&*session.report, recorded.plan());
     let http = session.http.clone();
     let (plan, _receipt) =
         recorded.realize_dev_shell_trusted_with_downloads(closure, |url: &str| http.get(url))?;
@@ -262,7 +262,7 @@ fn local_plan(
 
 #[cfg(target_os = "linux")]
 fn capture_plan(
-    session: &Session<'_>,
+    session: &Session,
     plan: &DevShellPlan,
     drv_path: &str,
     runtime: &Runtime,
@@ -348,7 +348,7 @@ fn capture_plan(
 
 #[cfg(not(target_os = "linux"))]
 fn capture_plan(
-    _session: &Session<'_>,
+    _session: &Session,
     _plan: &DevShellPlan,
     _drv_path: &str,
     _runtime: &Runtime,

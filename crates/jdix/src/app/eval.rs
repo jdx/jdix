@@ -1,7 +1,7 @@
 //! `jdix eval`.
 use super::args::Eval;
 use super::flakeref::{self, Installable};
-use super::realise::Session;
+
 use super::{Context, Error, Result};
 use mise_pkg_nix_eval::verified::{Attribute, AttributeRequest};
 use mise_pkg_nix_eval::{CompatibilityTarget, Expression, Printed};
@@ -64,7 +64,7 @@ fn attribute(
             "store paths as 'eval' installables".into(),
         ));
     };
-    let session = Session::new(ctx)?;
+    let session = ctx.session()?;
     let (flake, inputs) = session.open(&flake)?;
     let fetches = session.fetches();
     let mut request = AttributeRequest::new(Attribute::Fragment(&attr));
