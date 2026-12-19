@@ -1,5 +1,5 @@
 use super::LocalInputs;
-use super::{Cache, Derivations, STORE, Transport, base, object_name, private_dir};
+use super::{Cache, Derivations, STORE, Transport, base, object_name, store_dir};
 use super::{CachedOutput, ClosurePlan, FetchedOutput, FixedOutputNars, Goal, LocalBuild};
 use crate::{BuildCache, BuildError, LocalFlake, LocalObject, PublicGoProxy};
 use BuildError::{Invalid, Unsupported};
@@ -220,7 +220,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
     sources: &BTreeMap<String, &[u8]>,
     fetch: F,
 ) -> Result<Cache<'a, F>, BuildError> {
-    private_dir(store)?;
+    store_dir(store)?;
     let root = closure.drv_path.as_str();
     let graph = Derivations::new(closure)?;
     let edges = &graph.edges[root];
