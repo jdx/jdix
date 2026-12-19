@@ -120,8 +120,25 @@ jobs:
       - name: Verify both cache captures with a disposable signing key
         run: '"$CATALOG_CLI" catalog rehearse'
 
+  verify-macos:
+    # Verify every approved Apple Silicon row (including Mach-O relocation and
+    # codesign --verify) before publishing, rather than on every Buildkite build.
+    if: >-
+      github.repository == 'jdx/jdix' &&
+      (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    runs-on: xcode-27
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify approved Apple Silicon outputs without executing them
+        run: bash catalog/check-platform.sh
+
   publish:
-    needs: rehearse
+    needs: [rehearse, verify-macos]
     if: >-
       github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       vars.NIX_INDEX_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.publish)
