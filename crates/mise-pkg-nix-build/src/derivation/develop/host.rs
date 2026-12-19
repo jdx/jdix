@@ -44,8 +44,13 @@ IFS= builtin read -r -d '' shellHook < "$mise_dev_dir/hook" || builtin true
 builtin export shellHook
 builtin source "$mise_dev_dir/hook"
 # Unset directly, not checked in a subshell, which a redirection failure
-# would let pass. Neither changes `$-`.
-builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv || {
+# would let pass, and with `-n` so that a nameref is cleared rather than
+# the variable it names. Neither changes `$-`.
+if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
+    builtin unset -n mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv
+else
+    builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv
+fi || {
     builtin printf 'the shell hook made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
 }

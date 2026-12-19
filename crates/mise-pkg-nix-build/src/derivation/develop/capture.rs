@@ -32,11 +32,28 @@ macro_rules! list_exports {
     };
     (@start) => {
         r#"
+# Exports of the list's own names are listed first, so that they are
+# reported as dropped, using positional parameters rather than a variable
+# setup or a hook could have set. `declare -p` describes a nameref itself,
+# not the variable it names.
+builtin set -- mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
+while (( $# )); do
+    if [[ $(builtin declare -p "$1" 2>/dev/null) =~ ^declare\ -[a-zA-Z]*x ]]; then
+        builtin printf 'E%s\0\0' "$1" || builtin exit 125
+    fi
+    builtin shift
+done
 # Setup or a hook cannot make the list's own variables read-only: the loop
 # would then skip variables, or all of them, and report an empty list.
 # They are unset here directly: a check in a subshell with its own
-# redirection passes when no descriptor is left for it.
-builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value || {
+# redirection passes when no descriptor is left for it. `unset -n` clears a
+# nameref itself rather than the variable it names; Bash before 4.3 has
+# neither.
+if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
+    builtin unset -n mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
+else
+    builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value
+fi || {
     builtin printf 'setup made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
 }
@@ -103,7 +120,7 @@ pub(super) use list_exports;
 /// Run after setup instead of a command: list the exported variables, then
 /// the shell functions after an `F`, NUL-terminated.
 pub(super) const CAPTURE: &str = concat!(
-    "\ntrap - EXIT\nset +eu\n",
+    "\ntrap - EXIT\nset +eux\n",
     list_exports!(pass_as_file),
     r#"
 builtin printf 'F' || exit 125
@@ -473,11 +490,8 @@ mod tests {
         assert_eq!(env.variables["kept"], "own");
         assert_eq!(env.variables["PLAIN"], "1");
         assert_eq!(env.variables["local"], "from file");
-        for name in ["textPath", "keptPath"] {
-            assert!(env.dropped.contains(&name.to_owned()), "{name}");
-        }
-        // The script's own names are unset before the listing.
         for name in ["textPath", "keptPath", "mise_dev_name", "mise_dev_attrs"] {
+            assert!(env.dropped.contains(&name.to_owned()), "{name}");
             assert!(!env.variables.contains_key(name), "{name}");
         }
     }
@@ -488,6 +502,23 @@ mod tests {
             .env_clear()
             .output()
             .unwrap()
+    }
+
+    #[test]
+    fn a_reserved_nameref_and_tracing_leave_the_capture_intact() {
+        let top = tempfile::tempdir().unwrap();
+        let top_str = top.path().to_str().unwrap();
+        std::fs::write(top.path().join(".attr-0"), "text").unwrap();
+        // Clearing the script's names never unsets what a nameref names
+        // (Bash 4.3 has namerefs), and setup's traces are not read errors.
+        let setup = format!(
+            "export PLAIN=original NIX_BUILD_TOP=\"$1\" textPath=\"$1/.attr-0\"\n\
+             if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403)); then \
+             declare -nx mise_dev_value=PLAIN; fi\nset -x\n{CAPTURE}"
+        );
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        assert_eq!(env.variables["PLAIN"], "original");
+        assert_eq!(env.variables["text"], "text");
     }
 
     #[test]
