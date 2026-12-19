@@ -108,7 +108,7 @@ fn store_relocation_keeps_names_and_restores_outputs() {
     crate::tree::DEVICE_FLUSHES.with(|n| n.set(0));
     #[cfg(target_os = "linux")]
     crate::tree::sync::SYNCS.with(|n| n.set(0));
-    let restored = restore_store(&built, &target, dir).unwrap();
+    let restored = restore_store(&built, &target, dir, &[]).unwrap();
     // Three files, each only handed to the device, then one cache flush.
     #[cfg(target_os = "macos")]
     assert_eq!(crate::tree::DEVICE_FLUSHES.with(|n| n.get()), 1);
@@ -144,7 +144,7 @@ fn store_relocation_keeps_names_and_restores_outputs() {
     assert_eq!(fs::read(target.join("plain")).unwrap(), b"no references");
     // Never over an existing target.
     assert_eq!(
-        restore_store(&built, &target, dir).unwrap_err().kind(),
+        restore_store(&built, &target, dir, &[]).unwrap_err().kind(),
         ErrorKind::AlreadyExists
     );
 }
@@ -184,7 +184,7 @@ fn store_directories_must_be_private_short_and_empty() {
     assert_eq!(invalid(&link.0), ErrorKind::InvalidData);
     let short = Path::new("/tmp/x");
     assert_eq!(
-        restore_store(short, short, short).unwrap_err().kind(),
+        restore_store(short, short, short, &[]).unwrap_err().kind(),
         ErrorKind::InvalidData
     );
 }
@@ -233,7 +233,7 @@ fn restore_never_follows_entries_swapped_for_links() {
     let mut restored = 0;
     for round in 0..500 {
         let target = targets.path().join(round.to_string());
-        if restore_store(&built, &target, store.path()).is_ok() {
+        if restore_store(&built, &target, store.path(), &[]).is_ok() {
             restored += 1;
             let mut found = Vec::new();
             contents(&target, &mut found);
@@ -259,7 +259,7 @@ fn restore_takes_the_owner_execute_bit() {
     }
     let targets = tempfile::tempdir().unwrap();
     let target = targets.path().join("out");
-    restore_store(&built, &target, store.path()).unwrap();
+    restore_store(&built, &target, store.path(), &[]).unwrap();
     let mode = |name: &str| {
         fs::metadata(target.join(name))
             .unwrap()
@@ -313,7 +313,7 @@ fn store_relocation_moves_mentions_outside_the_closure() {
     fs::create_dir_all(&built).unwrap();
     fs::write(built.join("log"), format!("{}/bin/sh\n", local(BOOTSTRAP))).unwrap();
     let target = source.path().join("restored");
-    restore_store(&built, &target, dir).unwrap();
+    restore_store(&built, &target, dir, &[]).unwrap();
     assert_eq!(
         fs::read_to_string(target.join("log")).unwrap(),
         format!("{BOOTSTRAP}/bin/sh\n")
@@ -583,7 +583,7 @@ fn store_relocation_renames_java_classes() {
     fs::create_dir(&built).unwrap();
     fs::write(built.join("Out.class"), class(&local(&format!("{OUT}/x")))).unwrap();
     let target = source.path().join("restored");
-    let restored = restore_store(&built, &target, dir).unwrap();
+    let restored = restore_store(&built, &target, dir, &[]).unwrap();
     assert_eq!(restored.files_changed, 1);
     assert_eq!(restored.macho_files_signed, 0);
     assert_eq!(
@@ -699,6 +699,40 @@ fn store_renaming_reads_python_strings_whole() {
     let mut data = pyc(1, &[LIB, &format!("{LIB}N")]);
     let error = crate::binary::rewrite(&mut data, &paths, &mut report).unwrap_err();
     assert!(error.to_string().contains("lib-1.0N"), "{error}");
+}
+
+/// A macOS build restores a reference spelled through `/private` as slashes
+/// and the store directory (`restore_store`). Relocating and renaming read
+/// the reference after the slashes like any other, in text, in a Mach-O
+/// string table (Zig's STABS) and in a Python marshal string.
+#[test]
+fn references_restored_from_the_canonical_spelling_relocate_and_rename() {
+    let objects = [object(LIB)];
+    let alias = |path: &str| format!("////////{path}");
+    let image = |dylib: &str, rpath: &str, stab: &str| {
+        let mut image = support::macho(dylib, rpath);
+        image.extend(format!("\0{stab}/lib\0").as_bytes());
+        image
+    };
+    let prefix = crate::paths::Paths::new(Path::new("/Users/test/.p"), &objects).unwrap();
+    let store = crate::paths::Paths::store(Path::new("/tmp/abcde"), &objects).unwrap();
+    for paths in [prefix, store] {
+        let local = paths.by_source[LIB].to_str().unwrap().to_owned();
+        let mut report = crate::Report::default();
+
+        let mut text = format!("home = {}/bin\n", alias(LIB)).into_bytes();
+        crate::binary::rewrite(&mut text, &paths, &mut report).unwrap();
+        assert_eq!(text, format!("home = {}/bin\n", alias(&local)).into_bytes());
+
+        let mut data = image(LIB, &alias(LIB), &alias(LIB));
+        crate::binary::rewrite(&mut data, &paths, &mut report).unwrap();
+        assert_eq!(data, image(&local, &alias(&local), &alias(&local)));
+
+        let mut data = pyc(1, &[&alias(LIB)]);
+        crate::binary::rewrite(&mut data, &paths, &mut report).unwrap();
+        assert_eq!(data, pyc(1, &[&alias(&local)]));
+        assert_eq!(report.python_bytecode_changed, 1);
+    }
 }
 
 /// The archive check finds a ZIP64 whose locator is just outside the
