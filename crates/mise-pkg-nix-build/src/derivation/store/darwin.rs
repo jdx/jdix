@@ -163,7 +163,7 @@ impl StorePlan {
                         .parent()
                         .ok_or_else(|| Invalid("private store directory at the root".into()))?
                         .join(self.build_name()?);
-                    if stale(&physical, &build, uid)? {
+                    if stale(&store, &physical, &build, uid)? {
                         remove_tree(&build)?;
                         remove_tree(&physical)?;
                         continue;
@@ -440,8 +440,10 @@ fn alive(physical: &Path) -> io::Result<fs::File> {
 /// process keeps the builder's standard input, and the process group in
 /// [BUILDER] is empty. A process that left the group and closed its
 /// standard input survives both, as it survives a build that finished; see
-/// the crate's README. Anything inconclusive leaves both in place.
-fn stale(physical: &Path, build: &Path, uid: u32) -> Result<bool, BuildError> {
+/// the crate's README. To catch the common case of such a daemon, no
+/// process of this user may mention either directory in its arguments.
+/// Anything inconclusive leaves both in place.
+fn stale(store: &Path, physical: &Path, build: &Path, uid: u32) -> Result<bool, BuildError> {
     use rustix::fs::{AtFlags, FileType, Mode, fstat, openat, statat};
     let mut version = [0; 8];
     match rustix::fs::lgetxattr(physical, MARKER, &mut version) {
@@ -475,13 +477,14 @@ fn stale(physical: &Path, build: &Path, uid: u32) -> Result<bool, BuildError> {
             else {
                 return Ok(false);
             };
-            // Only an empty group reports ESRCH. A group reused since, or
-            // one this user cannot signal, counts as running.
-            if rustix::process::test_kill_process_group(group) != Err(rustix::io::Errno::SRCH) {
+            if !group_gone(rustix::process::test_kill_process_group(group)) {
                 return Ok(false);
             }
         }
         _ => return Ok(false),
+    }
+    if mentioned(&[store, build], uid)? {
+        return Ok(false);
     }
     let name = build
         .file_name()
@@ -499,6 +502,42 @@ fn stale(physical: &Path, build: &Path, uid: u32) -> Result<bool, BuildError> {
     let dir = openat(&parent, name, DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
     let stat = fstat(&dir).map_err(io::Error::from)?;
     Ok(stat.st_uid == uid && stat.st_mode as u32 & 0o077 == 0)
+}
+
+/// Whether signal 0 to a process group showed it empty. Only `ESRCH` does:
+/// success, `EPERM` for a group another user's processes reuse, or any
+/// other error counts as running.
+fn group_gone(signalled: rustix::io::Result<()>) -> bool {
+    signalled == Err(rustix::io::Errno::SRCH)
+}
+
+/// Whether a process of `uid` mentions one of `paths` in its arguments,
+/// as a daemon a builder started usually does. `pgrep` failing counts as
+/// a match.
+fn mentioned(paths: &[&Path], uid: u32) -> io::Result<bool> {
+    let mut pattern = String::new();
+    for path in paths {
+        let text = path
+            .to_str()
+            .filter(|text| {
+                text.bytes()
+                    .all(|b| b"/_-".contains(&b) || b.is_ascii_alphanumeric())
+            })
+            .ok_or_else(|| io::Error::other(format!("unexpected path {}", path.display())))?;
+        if !pattern.is_empty() {
+            pattern.push('|');
+        }
+        pattern.push_str(text);
+    }
+    let status = Command::new("/usr/bin/pgrep")
+        .env_clear()
+        .args(["-U", &uid.to_string(), "-f", &pattern])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    // 1: no process matched.
+    Ok(status.code() != Some(1))
 }
 
 /// The error for a private store directory a build left behind that

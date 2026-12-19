@@ -554,6 +554,14 @@ fn processes_left_running_are_stopped_or_left_behind() {
 "$probe/bin/probe" -sleep 5"#,
     ));
     assert_eq!(build_multi(&second).unwrap(), "two");
+    // Stop the process that left the group, which would otherwise keep a
+    // later test from recovering a left store directory for 30 seconds.
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let pattern = format!("^{MULTI_STORE}/.*probe -linger");
+    Command::new("/usr/bin/pkill")
+        .args(["-KILL", "-U", &uid, "-f", &pattern])
+        .status()
+        .unwrap();
 }
 
 /// The build directory is created, never adopted, and only where nobody
@@ -680,9 +688,58 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
     build_multi(&json).unwrap();
     assert!(!store.exists() && !Path::new(&top).exists());
 
+    // A detached daemon left the group and closed its standard input, but
+    // its arguments still mention the store directory.
+    leave();
+    drop(super::alive(store).unwrap());
+    group(gone.id());
+    let mut daemon = Command::new("/bin/sh")
+        .args(["-c", "sleep 60; :", &format!("{MULTI_STORE}/daemon")])
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    refused(build_multi(&json));
+    let _ = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(&daemon),
+        rustix::process::Signal::KILL,
+    );
+    daemon.wait().unwrap();
+    build_multi(&json).unwrap();
+    assert!(!store.exists());
+
     // Unreadable process group: left as it is.
     leave();
     drop(super::alive(store).unwrap());
     fs::write(store.join(super::BUILDER), "?\n").unwrap();
     refused(build_multi(&json));
+}
+
+/// Only an empty process group counts as gone.
+#[test]
+fn only_esrch_shows_a_process_group_gone() {
+    use rustix::io::Errno;
+    assert!(super::group_gone(Err(Errno::SRCH)));
+    assert!(!super::group_gone(Ok(())));
+    assert!(!super::group_gone(Err(Errno::PERM)));
+    assert!(!super::group_gone(Err(Errno::INVAL)));
+    // A process group of root's: EPERM, so it counts as running. Not group
+    // 1, as signalling -1 means every process.
+    let listed = Command::new("/bin/ps")
+        .args(["-axo", "pgid=,uid="])
+        .output()
+        .unwrap();
+    let root = String::from_utf8(listed.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?.parse::<i32>().ok()?, fields.next()?))
+        })
+        .find(|&(group, uid)| group > 1 && uid == "0")
+        .and_then(|(group, _)| rustix::process::Pid::from_raw(group))
+        .expect("a process group of root");
+    let signalled = rustix::process::test_kill_process_group(root);
+    assert_eq!(signalled, Err(Errno::PERM));
+    assert!(!super::group_gone(signalled));
 }
