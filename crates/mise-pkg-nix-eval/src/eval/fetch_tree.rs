@@ -16,8 +16,6 @@ use std::rc::Rc;
 
 const REQUEST: Error =
     Error::Unsupported("builtins.fetchTree expects a pinned GitHub or shallow Git request");
-const MISSING: Error =
-    Error::Unsupported("builtins.fetchTree without a matching verified GitHub input");
 const TARBALL: Error = Error::Unsupported("builtins.fetchTarball expects an HTTPS URL");
 // Nix reads an empty hash as SHA-256 zero, fetches and then reports the
 // actual hash in the mismatch.
@@ -187,20 +185,18 @@ impl<'a> Eval<'a> {
         // Only a missing tree may be fetched. Ambiguous pins and exhausted
         // budgets stay errors.
         // A pin the lock has but cannot serve still fixes the content.
-        let fetcher = self.fetched.fetcher;
-        let (pinned, tree) = match self.github_tree(&owner, &repo, &rev) {
-            Ok((expected, tree)) => {
+        let (pinned, tree) = match self.github_tree(&owner, &repo, &rev)? {
+            Some((expected, tree)) => {
                 if hash.as_deref().is_some_and(|given| given != expected) {
                     return Err(Error::Unsupported("builtins.fetchTree narHash mismatch"));
                 }
                 (Some(expected.to_owned()), tree)
             }
-            Err(err) if fetcher.is_none() || err != MISSING => return Err(err),
-            Err(_) => (None, None),
+            None => (None, None),
         };
         let id = match tree {
             Some(id) => id,
-            None if fetcher.is_none() => return Err(MISSING),
+            // Without a fetcher this reports the request it would make.
             None => {
                 let request = LockedFetch::GitHub {
                     owner,
@@ -464,9 +460,7 @@ impl<'a> Eval<'a> {
             Some(index) => index,
             None => {
                 let Some(fetcher) = self.fetched.fetcher else {
-                    return Err(Error::Unsupported(
-                        "a locked fetch during evaluation without a fetcher",
-                    ));
+                    return Err(Error::FetchUnavailable(request.to_string()));
                 };
                 let fetched = fetcher.fetch(&request).map_err(fail)?;
                 if request
@@ -542,8 +536,13 @@ impl<'a> Eval<'a> {
     }
 
     // The locked NAR hash of a matching pin, with its tree when the pin's
-    // metadata lets the lock serve it.
-    fn github_tree(&mut self, owner: &str, repo: &str, rev: &str) -> Result<(&str, Option<Id>)> {
+    // metadata lets the lock serve it. None when the lock has no such pin.
+    fn github_tree(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+    ) -> Result<Option<(&str, Option<Id>)>> {
         // The graph has at most 512 nodes. Charge for all comparisons even
         // when the first candidate matches. Never select by label order.
         let cost = 128 + owner.len() + repo.len() + rev.len();
@@ -553,7 +552,7 @@ impl<'a> Eval<'a> {
             .iter()
             .filter(|(pin, _)| pin.owner == owner && pin.repo == repo && pin.rev == rev);
         let Some((pin, id)) = matching.next() else {
-            return Err(MISSING);
+            return Ok(None);
         };
         if matching.any(|(other, _)| {
             other.nar_hash != pin.nar_hash
@@ -568,9 +567,9 @@ impl<'a> Eval<'a> {
                 .is_none_or(|time| i64::try_from(time).is_err())
             || pin.rev_count.is_some()
         {
-            return Ok((&pin.nar_hash, None));
+            return Ok(Some((&pin.nar_hash, None)));
         }
-        Ok((&pin.nar_hash, Some(*id)))
+        Ok(Some((&pin.nar_hash, Some(*id))))
     }
 }
 

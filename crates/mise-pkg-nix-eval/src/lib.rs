@@ -70,7 +70,8 @@
 //! (ranges, negation and POSIX named classes), greedy `*`, `+`, `?`, positive
 //! exact counts `{n}` and bounded counts `{min,max}` on single bytes, with a
 //! positive maximum. Nonempty alternatives use declaration order. Anchors
-//! `^` and `$` may appear at branch boundaries. Captures nest up to 16 levels
+//! `^` and `$` are assertions anywhere in a branch, as in Nix: `a$$` matches
+//! `a`, and `a$b` matches nothing. They take no quantifier. Captures nest up to 16 levels
 //! and support `?`, `*` and `+`. A repeated body must consume at least one
 //! byte. Each capture returns its last participating match, including the
 //! empty string, or null when skipped throughout.
@@ -283,6 +284,9 @@ pub enum Error {
     PureEval(String),
     /// A locked fetch during evaluation failed or did not match its hash.
     Fetch(String),
+    /// Evaluation needs a locked fetch of a source that is not a flake lock
+    /// input, and the caller gave no fetcher. Nix would fetch it.
+    FetchUnavailable(String),
     /// A lookup path such as `<nixpkgs>` with no search path configured.
     /// Pure evaluation has none, and `NIX_PATH` is never consulted.
     LookupPath(String),
@@ -340,6 +344,10 @@ impl fmt::Display for Error {
             Self::Throw(message) => f.write_str(message),
             Self::PureEval(message) => f.write_str(message),
             Self::Fetch(message) => write!(f, "fetching {message}"),
+            Self::FetchUnavailable(request) => write!(
+                f,
+                "fetching {request} during evaluation is not enabled, and the flake lock does not provide it"
+            ),
             Self::LookupPath(name) => {
                 write!(
                     f,
