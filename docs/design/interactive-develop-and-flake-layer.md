@@ -612,13 +612,16 @@ it fails with today's message when Bubblewrap is missing.
   - **No selector of its own.** A flake-only project, or develop's ad hoc
     `mise flake develop [FLAKE]`, sets no key, `MISE_FLAKE` or `--flake`.
     Inside the marker's project, the develop selection then is the active
-    one: `hook-env` and `mise x` keep the layer while the cwd's flake
-    project, found as develop finds it (the nearest `flake.nix`, bounded by
-    its Git worktree), is still the marker's, and the cached drv path still
-    matches. A directory under the root that has its own `flake.nix`, or is
-    its own Git worktree, is another project, so the marker is stale there.
-    A nested `mise.toml` without a flake key does not make another project.
-    An explicit different selection or `--no-flake` still wins.
+    one. The project is the marker's anchor, the same one as for
+    precedence: the Git worktree that holds the selected flake, or the
+    flake's own directory outside Git. It does not depend on which
+    `flake.nix` is nearest, so `mise flake develop ./nix#ci` keeps its layer
+    anywhere in the worktree. `hook-env` and `mise x` keep the layer while
+    the cwd is under that anchor, not inside a nested Git worktree, and the
+    cached drv path still matches. A nested `flake.nix` ends it only when
+    something selects it (a key, or `flake.activate` in a flake-only
+    directory). That is an explicit selection, and so is `--no-flake`; both
+    still win.
   - Otherwise the marker is stale: after `cd` out of the marker's root or
     into another project, a nested `mise x` for another project,
     `--flake=REF` naming another shell, or `--no-flake`. mise reverts `__MISE_FLAKE_DIFF` from the base, removes
