@@ -436,6 +436,9 @@ impl DevShellLaunch<'_> {
                 .into_iter()
                 .map(|(name, value)| {
                     let name = std::str::from_utf8(name).map_err(|_| malformed())?;
+                    // Only the sandbox's capture reports a file it could not
+                    // read as a value.
+                    let value = value.ok_or_else(malformed)?;
                     Ok((name.to_owned(), OsString::from_vec(value.to_vec())))
                 })
                 .collect()

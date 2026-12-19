@@ -104,12 +104,19 @@ for mise_dev_name in \
         # A file that cannot be opened or read fails the capture. `read`
         # returns 1 both at the end of a file without a NUL and on a read
         # error, which it reports only on stderr: anything written there
-        # fails the capture rather than truncating the value.
+        # fails the capture rather than truncating the value. It returns 0
+        # only when it stops at a NUL, which no variable can hold, so the
+        # value is reported as dropped rather than cut short.
         mise_dev_value=
-        { IFS= builtin read -r -d '' mise_dev_value; builtin true; } < "${!mise_dev_name}" \
-            2> "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
+        mise_dev_attrs=whole
+        { IFS= builtin read -r -d '' mise_dev_value && mise_dev_attrs=nul; builtin true; } \
+            < "${!mise_dev_name}" 2> "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
         [[ ! -s $NIX_BUILD_TOP/.mise-dev-read ]] || builtin exit 125
-        builtin printf 'E%s\0%s\0' "$mise_dev_base" "$mise_dev_value" || builtin exit 125
+        if [[ $mise_dev_attrs == nul ]]; then
+            builtin printf 'D%s\0' "$mise_dev_base" || builtin exit 125
+        else
+            builtin printf 'E%s\0%s\0' "$mise_dev_base" "$mise_dev_value" || builtin exit 125
+        fi
     fi
 "#
     };
@@ -165,6 +172,13 @@ pub(super) const SANDBOX_ONLY: [&str; 21] = [
 /// The prefix of the capture and launcher scripts' own variables. A captured
 /// variable with this prefix may hold the script's value, so it is dropped.
 pub(super) const RESERVED: &str = "mise_dev_";
+
+/// Linux refuses to start a program when one environment entry,
+/// `name=value` and its terminating NUL, is longer than this
+/// (`MAX_ARG_STRLEN`). Setup's shell can hold such a variable, typically a
+/// large `passAsFile` attribute, but no command launched with it could
+/// start, so it is dropped.
+const ENTRY_LIMIT: usize = 128 * 1024;
 
 /// stdenv points TLS at a file that does not exist, so a pure build cannot
 /// reach the network by accident. That must not leak into a host shell.
@@ -270,11 +284,19 @@ impl DevShellEnv {
         let mut variables = BTreeMap::new();
         let mut dropped = Vec::new();
         for (name, value) in records {
+            // A file's contents that no variable can hold.
+            let Some(value) = value else {
+                if !dropped.contains(&name) {
+                    dropped.push(name);
+                }
+                continue;
+            };
             let sandbox_only = SANDBOX_ONLY.contains(&name.as_str())
                 || name.starts_with(RESERVED)
                 || (matches!(name.as_str(), "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE")
                     && value == NO_CERT_FILE)
-                || mentions(&value, private);
+                || mentions(&value, private)
+                || name.len() + value.len() + 2 > ENTRY_LIMIT;
             if sandbox_only {
                 if !dropped.contains(&name) {
                     dropped.push(name);
@@ -292,7 +314,7 @@ impl DevShellEnv {
     }
 }
 
-fn split(stdout: &[u8]) -> Result<(Vec<(String, String)>, String), BuildError> {
+fn split(stdout: &[u8]) -> Result<(Vec<(String, Option<String>)>, String), BuildError> {
     match records(stdout)? {
         (records, Some(functions)) => Ok((records, functions)),
         (_, None) => Err(malformed()),
@@ -309,21 +331,22 @@ fn text(bytes: &[u8]) -> Result<String, BuildError> {
 }
 
 /// Exported variables in order, and the functions if the stream has them.
-pub(super) type Records = (Vec<(String, String)>, Option<String>);
+/// A variable has no value when its `passAsFile` contents hold a NUL.
+pub(super) type Records = (Vec<(String, Option<String>)>, Option<String>);
 
-/// Parse `E` records up to the end, or up to an `F` and its
+/// Parse `E` and `D` records up to the end, or up to an `F` and its
 /// NUL-terminated functions.
 pub(super) fn records(stdout: &[u8]) -> Result<Records, BuildError> {
     let (raw, functions) = raw_records(stdout)?;
     let records = raw
         .into_iter()
-        .map(|(name, value)| Ok((text(name)?, text(value)?)))
+        .map(|(name, value)| Ok((text(name)?, value.map(text).transpose()?)))
         .collect::<Result<_, BuildError>>()?;
     Ok((records, functions.map(text).transpose()?))
 }
 
 /// [records] as bytes, for a listing whose values need not be UTF-8.
-pub(super) type RawRecords<'a> = (Vec<(&'a [u8], &'a [u8])>, Option<&'a [u8]>);
+pub(super) type RawRecords<'a> = (Vec<(&'a [u8], Option<&'a [u8]>)>, Option<&'a [u8]>);
 
 /// Split a listing into its records and the functions, if any, without
 /// decoding them.
@@ -337,7 +360,13 @@ pub(super) fn raw_records(stdout: &[u8]) -> Result<RawRecords<'_>, BuildError> {
                 let name = fields.next().ok_or_else(malformed)?;
                 let value = fields.next().ok_or_else(malformed)?;
                 rest = fields.next().ok_or_else(malformed)?;
-                records.push((name, value));
+                records.push((name, Some(value)));
+            }
+            Some((b'D', tail)) => {
+                let mut fields = tail.splitn(2, |&b| b == 0);
+                let name = fields.next().ok_or_else(malformed)?;
+                rest = fields.next().ok_or_else(malformed)?;
+                records.push((name, None));
             }
             Some((b'F', tail)) => {
                 let functions = tail.strip_suffix(b"\0").ok_or_else(malformed)?;
@@ -404,6 +433,22 @@ mod tests {
             stdout: stdout.to_vec(),
             stderr: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_entry_too_long_to_launch_with_is_dropped() {
+        let entry = |value_len: usize| {
+            let mut out = b"EBIG\0".to_vec();
+            out.resize(out.len() + value_len, b'x');
+            out.extend_from_slice(b"\0F\0");
+            DevShellEnv::parse(output(&out), None, "/build").unwrap()
+        };
+        // `BIG=` plus the value plus the NUL, at the limit and one past it.
+        let env = entry(ENTRY_LIMIT - 5);
+        assert_eq!(env.variables["BIG"].len(), ENTRY_LIMIT - 5);
+        let env = entry(ENTRY_LIMIT - 4);
+        assert!(env.variables.is_empty());
+        assert_eq!(env.dropped, ["BIG"]);
     }
 
     #[test]
@@ -497,6 +542,19 @@ mod tests {
         assert_eq!(env.variables["local"], "from file");
         for name in ["textPath", "keptPath", "mise_dev_name", "mise_dev_attrs"] {
             assert!(env.dropped.contains(&name.to_owned()), "{name}");
+            assert!(!env.variables.contains_key(name), "{name}");
+        }
+        // Contents with a NUL, even ones setup rewrote, are dropped rather
+        // than cut at the NUL.
+        std::fs::write(top.join(".attr-3"), b"before\0after").unwrap();
+        let setup = format!(
+            "export NIX_BUILD_TOP=\"$1\" binPath=\"$1/.attr-3\" textPath=\"$1/.attr-0\"\n\
+             printf 'x\\0' >> \"$textPath\"\nexport PLAIN=1\n{CAPTURE}"
+        );
+        let env = DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).unwrap();
+        assert_eq!(env.variables["PLAIN"], "1");
+        for name in ["bin", "text", "binPath", "textPath"] {
+            assert!(env.dropped.contains(&name.to_owned()), "{name}: {env:?}");
             assert!(!env.variables.contains_key(name), "{name}");
         }
     }
