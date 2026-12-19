@@ -579,6 +579,7 @@ def obtain(ctx, dirs, project, targets, out, label, build=True, timeout=None):
             # could build a regular derivation: only fixed-output builders
             # may get the network.
             summary["deps_exit"] = rc
+            summary["deps_limit"] = 600
             summary["error"] = ("listing fixed-output prerequisites offline failed: "
                                 + tail(out / f"{label}.fdry.err", 1500))
             summary["fod_outputs"] = sorted(fod_outputs)
@@ -961,8 +962,8 @@ def native_selection(ctx, selection, row, work_root):
             args = selection.smoke_args()
             result["smoke"] = h.smoke(value, row, args) if args is not None else {"status": "skipped"}
             declared = row.get("mainProgram") if selection.kind != "app" else None
-            if result["smoke"]["status"] == "no-program" and declared:
-                result["smoke"] = missing_program(declared)
+            if result["smoke"]["status"] == "no-program" and declared is not None:
+                result["smoke"] = h.missing_program(declared)
         h.clear(work)
         if value.get("status") != "ok":
             break
@@ -1026,7 +1027,9 @@ def realized(ctx, pid, compared, side):
             continue
         # `nix run` builds what `nix build` of the same derivation does, but
         # an app may run another program from it.
-        program = (row["nix"].get("program"), row.get("mainProgram"))
+        # Serialized: a declaration may be a list or a set, which no tuple
+        # can hash.
+        program = json.dumps([row["nix"].get("program"), row.get("mainProgram")], sort_keys=True)
         identity = (selection.kind == "shell", row["nix"].get("drv_path"), selection.smoke, program)
         if identity in seen:
             continue
@@ -1187,7 +1190,8 @@ def nix_prime(ctx, pid, chosen, out):
     summary = {"status": "ok", **obtain(ctx, dirs, project, targets, out, "prime", build=False)}
     if summary.get("deps_exit"):
         # The exit status too, so a prime that ran out of time is listed.
-        summary.update(status="error", stage="prime", exit=summary["deps_exit"])
+        summary.update(status="error", stage="prime", exit=summary["deps_exit"],
+                       limit=summary.get("deps_limit", PHASE_TIMEOUT))
     summary["seconds"] = round(time.monotonic() - start, 2)
     return dirs, summary
 
@@ -1276,13 +1280,6 @@ def cold_cache(ctx, pid, prime_dirs, out):
     return result
 
 
-def missing_program(name):
-    """A smoke command that could not run because the package declares a
-    program (`meta.mainProgram`) none of its outputs has, as `nix run`
-    fails: a failure, unlike a package that declares none."""
-    return {"status": "error", "error": f"declared mainProgram {name!r} is not an executable in any output's bin"}
-
-
 def nix_smoke(store_nix, program, args):
     """Run a program from a Nix store, mounted read-only at /nix: no
     network, empty home, no credentials."""
@@ -1356,9 +1353,10 @@ def main_program(store_nix, out_paths, row):
         except OSError:
             continue
         programs = sorted(n for n in names if store_executable(store_nix, f"{out_path}/bin/{n}"))
-        if name:
+        if name is not None:
             # Any path under bin, as `nix run` takes it, not only an entry.
-            # A declaration that is not a path names no program.
+            # A declaration that is not a path (false, 0, a list) names no
+            # program.
             if isinstance(name, str) and store_executable(store_nix, f"{out_path}/bin/{name}"):
                 return f"{out_path}/bin/{name}"
         elif len(programs) == 1:
@@ -1451,8 +1449,8 @@ def nix_selection(ctx, selection, row, prime_dirs, prime, out, cache=None):
                 main_program(dirs.nix, paths, row))
             result["smoke"] = nix_smoke(dirs.nix, program, selection.smoke_args())
             declared = row.get("mainProgram") if selection.kind != "app" else None
-            if result["smoke"]["status"] == "no-program" and declared:
-                result["smoke"] = missing_program(declared)
+            if result["smoke"]["status"] == "no-program" and declared is not None:
+                result["smoke"] = h.missing_program(declared)
     h.clear(base)
     return result
 
@@ -1515,7 +1513,11 @@ def stage_nix(ctx, ids):
         h.clear(keys)
     compared = load(ctx.results / "compare.json")
     if not ctx.redo:
-        ctx.done = set(current(ctx, load(ctx.results / "nix.json"), compared, "nix"))
+        # Except where turning the prime into the cold run's binary cache
+        # failed: the recorded error stays until the retry replaces it.
+        recorded = load(ctx.results / "nix.json")
+        ctx.done = {key for key in current(ctx, recorded, compared, "nix")
+                    if ((recorded.get(key) or {}).get("cold") or {}).get("stage") != "cache"}
     for pid, results in pool_map(ctx.jobs, lambda p: nix_project(ctx, p, compared), ids):
         for key, result in results.items():
             print(f"{key:40} cold={result.get('cold', {}).get('status')}/{result.get('cold', {}).get('seconds')}s "
@@ -1798,7 +1800,7 @@ def nix_stop(nix):
 
 
 # Nix phases run once for the whole project, before its selections.
-PROJECT_PHASES = ("prime fetch", "prime", "cache", "seed")
+PROJECT_PHASES = ("prime substitute", "prime fetch", "prime", "cache", "seed")
 
 
 def timeouts(row, native, nix):
@@ -1818,14 +1820,19 @@ def timeouts(row, native, nix):
     cold = nix.get("cold") or {}
     # The prime's networked fetch of fixed outputs, which the cold run
     # records whether or not the prime went on.
-    if 124 in ((nix.get("prime") or {}).get("fetch_exit"), cold.get("fetch_exit")):
-        found.append(("nix", "prime fetch", PHASE_TIMEOUT))
+    prime = nix.get("prime") or {}
+    for step in ("substitute", "fetch"):
+        if 124 in (prime.get(f"{step}_exit"), cold.get(f"{step}_exit")):
+            found.append(("nix", f"prime {step}", PHASE_TIMEOUT))
     for phase in ("cold", "warm"):
         value = nix.get(phase) or {}
         if value.get("stage") == "timeout" or value.get("exit") == 124:
             # A prime or cache that ran out of time stopped the cold run.
             stage = value.get("stage")
-            found.append(("nix", stage if stage in ("prime", "cache", "seed") else phase, PHASE_TIMEOUT))
+            # The limit the command that ran out had: listing a prime's
+            # prerequisites has 10 minutes.
+            found.append(("nix", stage if stage in ("prime", "cache", "seed") else phase,
+                          value.get("limit", PHASE_TIMEOUT)))
     if (nix.get("smoke") or {}).get("exit") == 124:
         found.append(("nix", "smoke", SMOKE_TIMEOUT))
     return found
