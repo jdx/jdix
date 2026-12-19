@@ -448,10 +448,13 @@ classifies them in `mise_pkg_core::is_code_bearing` (`crates/mise-pkg-core/src/e
 | Prompts | `PROMPT_COMMAND`, `PS0`–`PS4`, `PROMPT`, `PROMPT2`–`PROMPT4`, `RPROMPT`, `RPROMPT2`, `RPS1`, `RPS2` | evaluated by the user's interactive shell (prompt expansion runs `$(…)`) |
 | Exported functions | `BASH_FUNC_*`, any name containing `%%` | bash imports them as functions |
 | Dynamic loader | `LD_*`, `DYLD_*`, `NIX_LD`, `NIX_LD_*` | preloads, audit modules, library search paths and nix-ld's loader reach every dynamically linked host program |
-| Commands run for the user | `EDITOR`, `VISUAL`, `SUDO_EDITOR`, `PAGER`, `MANPAGER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`, `SUDO_ASKPASS`, `SSH_ASKPASS`, `RSYNC_RSH`, `CVS_RSH`, `VIMINIT`, `GVIMINIT`, `EXINIT` | other programs run the value |
-| Git | `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_EXTERNAL_DIFF`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_CONFIG`, `GIT_CONFIG_*` | git runs or loads them, `GIT_DIR` picks a repository whose config can run commands, and `GIT_CONFIG_*` can set any config |
-| Runtimes | `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5DB`, `RUBYOPT`, `NODE_OPTIONS`, `NODE_REPL_EXTERNAL_MODULE`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `DOTNET_STARTUP_HOOKS`, `DOTNET_PROFILER*`, `CORECLR_*`, `LUA_INIT`, `LUA_INIT_*`, `R_PROFILE`, `R_PROFILE_USER`, `R_ENVIRON`, `R_ENVIRON_USER`, `PHPRC`, `PHP_INI_SCAN_DIR`, `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS` | startup code, profiles or options naming code, loaded into every run; CPython imports `sitecustomize` from `PYTHONPATH` at every start |
-| Libraries | `GCONV_PATH`, `GTK_MODULES`, `GTK3_MODULES`, `GTK_PATH`, `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, `OPENSSL_MODULES`, `OPENSSL_ENGINES` | modules or providers loaded into unrelated programs |
+| Commands run for the user | `EDITOR`, `VISUAL`, `SUDO_EDITOR`, `PAGER`, `MANPAGER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`, `SUDO_ASKPASS`, `SSH_ASKPASS`, `RSYNC_RSH`, `CVS_RSH`, `SVN_SSH`, `RIPGREP_CONFIG_PATH`, `VIMINIT`, `GVIMINIT`, `EXINIT`, `VIMRUNTIME`, `EMACSLOADPATH` | other programs run the value, read arguments that name commands from it, or load startup scripts from it |
+| Version control | `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_EXTERNAL_DIFF`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_CONFIG`, `GIT_CONFIG_*`, `HGRCPATH` | git and hg run or load them; `GIT_DIR` picks a repository whose config can run commands, and `GIT_CONFIG_*` or an hgrc can set any config |
+| Runtimes | `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONSTARTUP`, `PERL5LIB`, `PERLLIB`, `PERL5OPT`, `PERL5DB`, `RUBYLIB`, `RUBYOPT`, `GEM_HOME`, `GEM_PATH`, `NODE_OPTIONS`, `NODE_REPL_EXTERNAL_MODULE`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `DOTNET_STARTUP_HOOKS`, `DOTNET_ROOT`, `DOTNET_ROOT_*`, `DOTNET_ROOT(x86)`, `DOTNET_PROFILER*`, `CORECLR_*`, `COR_*`, `MONO_ENV_OPTIONS`, `LUA_INIT`, `LUA_INIT_*`, `R_PROFILE`, `R_PROFILE_USER`, `R_ENVIRON`, `R_ENVIRON_USER`, `R_LIBS`, `R_LIBS_USER`, `R_LIBS_SITE`, `R_DEFAULT_PACKAGES`, `PHPRC`, `PHP_INI_SCAN_DIR`, `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS` | startup code, the standard library or runtime it is loaded from, profilers, or options naming code, loaded into every run; CPython imports `encodings` from `PYTHONHOME` and `sitecustomize` from `PYTHONPATH`, and Perl programs load `strict` from `PERL5LIB`, at every start |
+| Libraries and plugins | `GCONV_PATH`, `GTK_MODULES`, `GTK3_MODULES`, `GTK_PATH`, `GTK_EXE_PREFIX`, `GTK_IM_MODULE`, `GTK_IM_MODULE_FILE`, `GDK_PIXBUF_MODULE_FILE`, `GDK_PIXBUF_MODULEDIR`, `GIO_EXTRA_MODULES`, `GIO_MODULE_DIR`, `QT_PLUGIN_PATH`, `QT_QPA_PLATFORM_PLUGIN_PATH`, `GST_PLUGIN_*`, `VK_*`, `LIBGL_DRIVERS_PATH`, `__EGL_VENDOR_LIBRARY_DIRS`, `__EGL_VENDOR_LIBRARY_FILENAMES`, `OPENSSL_CONF`, `OPENSSL_CONF_INCLUDE`, `OPENSSL_MODULES`, `OPENSSL_ENGINES` | modules, plugins, drivers or providers loaded into unrelated programs |
+
+The list is best-effort: programs keep adding variables like these. A
+consumer that must not miss one uses the allowlist mode below.
 
 Names compare without ASCII case. Two names a prefix catches are data:
 `GIT_CONFIG_NOSYSTEM` (it only skips the system config) and `LD_DYLD_PATH`
@@ -460,7 +463,8 @@ shell).
 
 Search paths such as `PATH`, `PKG_CONFIG_PATH` or `NODE_PATH` stay data:
 like `PATH`, they choose what runs only when the user starts that program.
-`PYTHONPATH` is the exception above, because of `sitecustomize`.
+The Python, Perl and Ruby paths above are the exception, because every run
+of the interpreter loads startup code from them.
 
 - **Data-only consumers** drop the code-bearing variables and report them:
   activation, `mise shell`, `mise env`, `mise x`/`mise run` without `--hook`,
@@ -703,11 +707,13 @@ Where this goes in the code:
 - **Layers that read the hook's exports.** Setting saved values again is
   exact only when layers 3–6 do not read layer 2. `[env]` templates
   (`{{env.PKG_CONFIG_PATH}}`) and `tools = true` directives do. When the
-  composition has any of them, the launcher records the hook's exports and,
-  instead of starting the command, `exec`s mise's internal
-  `mise flake __compose --exports=<file> -- COMMAND`. That recomposes layers
-  3–6 over layer 2 plus the recorded exports, as data, and starts the
-  command. The hook runs once. Whenever the hook runs live (develop,
+  composition has any of them, the launcher records the hook's exports and
+  runs mise's internal `mise flake __compose --exports=<file>`. That
+  recomposes layers 3–6 over layer 2 plus the recorded exports, as data,
+  and prints the changed variables NUL-separated. The launcher applies them
+  in the same Bash, as it applies `above` today. For a command it then
+  `exec`s the command; for `--bash` the interactive shell stays, with
+  stdenv's functions. The hook runs once. Whenever the hook runs live (develop,
   `--hook`), this step applies, even with a recorded capture: the live
   exports can differ from the record, and the record leaves out code-bearing
   variables and `PATH` changes it cannot replay. Only runs that do not run
