@@ -158,12 +158,9 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
         Hook::Check => super::trust::hook_allowed(&captured)?,
     };
     let cwd = std::env::current_dir()?;
-    let mut script = captured.script_with(&cwd, hook);
-    script += &format!(
-        "export NIX_GCROOT={}\n",
-        devenv::quote(&captured.dir(&session.root).display().to_string())
-    );
-    script += &prompt(ctx, &session.applied.borrow());
+    let script = captured.script_with(&cwd, hook);
+    let gcroot = captured.dir(&session.root).display().to_string();
+    let prompt = prompt(ctx, &session.applied.borrow());
     let user_shell = std::env::var_os("SHELL")
         .filter(|shell| !shell.is_empty())
         .filter(|shell| std::path::Path::new(shell).file_name() != Some(OsStr::new("bash")));
@@ -185,10 +182,8 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
         devenv::quote(&rcfile.path().display().to_string())
     );
     std::io::Write::write_all(&mut rcfile, remove.as_bytes())?;
-    std::io::Write::write_all(&mut rcfile, script.as_bytes())?;
-    if let Some(words) = &tail {
-        std::io::Write::write_all(&mut rcfile, &exec_line(words))?;
-    }
+    let body = rc_body(&gcroot, &script, &prompt, tail.as_deref());
+    std::io::Write::write_all(&mut rcfile, &body)?;
     let (_, rcfile) = rcfile.keep().map_err(|e| Error::from(e.error))?;
     let bash = captured.bash().unwrap_or_else(|| PathBuf::from("bash"));
     let mut command = Command::new(&bash);
@@ -209,6 +204,24 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     // Bash never started, so nothing else removes the file.
     let _ = std::fs::remove_file(&rcfile);
     failed
+}
+
+/// The rc file after its removal line. The environment can define functions
+/// named like any command, so nothing after it looks one up: `NIX_GCROOT`
+/// is exported before it and assigned again after it, the prompt lines are
+/// assignments, and the command runs from [exec_line].
+fn rc_body(gcroot: &str, script: &str, prompt: &str, tail: Option<&[OsString]>) -> Vec<u8> {
+    let gcroot = devenv::quote(gcroot);
+    let mut body = format!("export NIX_GCROOT={gcroot}\n{script}");
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body += &format!("NIX_GCROOT={gcroot}\n{prompt}");
+    let mut body = body.into_bytes();
+    if let Some(words) = tail {
+        body.extend(exec_line(words));
+    }
+    body
 }
 
 /// `\exec -- 'word'...`, each word single-quoted byte for byte. The line
@@ -346,5 +359,29 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout), "it's|-n|$HOME `id`|");
+    }
+
+    #[test]
+    fn captured_functions_cannot_replace_what_jdix_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join("rc.sh");
+        let script = "NIX_GCROOT=wrong\n\
+                      export() { echo hijacked; }; exec() { echo hijacked; }\n\
+                      builtin() { echo hijacked; }; command() { echo hijacked; }";
+        let tail = [OsString::from("printenv"), OsString::from("NIX_GCROOT")];
+        let body = rc_body("/gc/it's", script, "PS1='> '\n", Some(&tail));
+        std::fs::write(&rc, body).unwrap();
+        let out = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc"])
+            .arg(&rc)
+            .env_remove("NIX_GCROOT")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/gc/it's\n");
     }
 }

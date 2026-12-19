@@ -1,7 +1,9 @@
 //! Force a value for display as `nix eval` does: deeply, except into
 //! derivations, numbering shared sets and lists so a second use is marked.
+//! `--json` and `--raw` force only what their result needs.
 use super::{Eval, Head, Thunk};
-use crate::print::Printed;
+use crate::parse::Expr;
+use crate::print::{Output, Printed};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -35,6 +37,7 @@ impl<'a> Eval<'a> {
         &mut self,
         value: Head<'a>,
         apply: Option<&'a crate::parse::Expr>,
+        output: Output,
     ) -> Result<Printed> {
         let value = match apply {
             Some(expr) => {
@@ -45,7 +48,7 @@ impl<'a> Eval<'a> {
             }
             None => value,
         };
-        self.printed(value, &mut Seen::default(), 0)
+        self.printed(value, &mut Seen::default(), 0, output)
     }
 
     pub(super) fn printed(
@@ -53,6 +56,7 @@ impl<'a> Eval<'a> {
         value: Head<'a>,
         seen: &mut Seen<'a>,
         depth: usize,
+        output: Output,
     ) -> Result<Printed> {
         if depth >= self.depth_limit {
             return Err(Error::Limit);
@@ -79,6 +83,9 @@ impl<'a> Eval<'a> {
                 )?;
                 Printed::Path(text.text)
             }
+            Head::List(items) if output == Output::Raw => {
+                return self.unforced(Head::List(items), seen, depth);
+            }
             Head::List(items) => {
                 if !items.is_empty() {
                     let address = Rc::as_ptr(&items).cast::<u8>() as usize;
@@ -89,11 +96,19 @@ impl<'a> Eval<'a> {
                 let mut list = Vec::with_capacity(items.len());
                 for &id in items.iter() {
                     let item = self.force(id, depth)?;
-                    list.push(self.printed(item, seen, depth + 1)?);
+                    list.push(self.printed(item, seen, depth + 1, output)?);
                 }
                 Printed::List(list)
             }
             Head::Set(fields) => {
+                if output != Output::Display {
+                    if let Some(coerced) = self.coerced(&fields, seen, depth, output)? {
+                        return Ok(coerced);
+                    }
+                    if output == Output::Raw {
+                        return self.unforced(Head::Set(fields), seen, depth);
+                    }
+                }
                 if let Some(derivation) = self.printed_derivation(&fields, depth)? {
                     return Ok(derivation);
                 }
@@ -107,7 +122,10 @@ impl<'a> Eval<'a> {
                 for (name, id) in fields.iter() {
                     self.charge(128 + name.len())?;
                     let item = self.force(*id, depth)?;
-                    attrs.insert(name.to_string(), self.printed(item, seen, depth + 1)?);
+                    attrs.insert(
+                        name.to_string(),
+                        self.printed(item, seen, depth + 1, output)?,
+                    );
                 }
                 Printed::Attrs(attrs)
             }
@@ -127,6 +145,90 @@ impl<'a> Eval<'a> {
             Head::Recipe(_) => return Err(Error::Unsupported("printing a planned derivation")),
             _ => return Err(Error::Unsupported("printing a source input")),
         })
+    }
+
+    // For JSON and raw output a set with `__toString` is the string that
+    // function returns, and otherwise one with `outPath` is that value.
+    // Neither forces the set's other fields.
+    fn coerced(
+        &mut self,
+        fields: &Rc<super::Fields<'a>>,
+        seen: &mut Seen<'a>,
+        depth: usize,
+        output: Output,
+    ) -> Result<Option<Printed>> {
+        if let Some(hook) = self.lookup(fields, "__toString")? {
+            let function = self.force(hook, depth)?;
+            let this = self.push(Thunk::Done(Head::Set(fields.clone())));
+            let result = self.apply(function, this, depth)?;
+            return match self.printed(result, seen, depth + 1, Output::Raw)? {
+                text @ Printed::String(_) => Ok(Some(text)),
+                _ => Err(Error::Type("a string from __toString")),
+            };
+        }
+        let Some(path) = self.lookup(fields, "outPath")? else {
+            return Ok(None);
+        };
+        let value = self.force(path, depth)?;
+        self.printed(value, seen, depth + 1, output).map(Some)
+    }
+
+    // Describe a value that raw output cannot coerce, for the error, without
+    // forcing anything more: a value not computed yet is `«thunk»`, except a
+    // literal number or string, which cannot fail.
+    fn unforced(&mut self, value: Head<'a>, seen: &mut Seen<'a>, depth: usize) -> Result<Printed> {
+        if depth >= self.depth_limit {
+            return Err(Error::Limit);
+        }
+        self.charge(128)?;
+        Ok(match value {
+            Head::List(items) => {
+                if !items.is_empty() {
+                    let address = Rc::as_ptr(&items).cast::<u8>() as usize;
+                    if let Some(number) = seen.visit(address, &Head::List(items.clone())) {
+                        return Ok(Printed::Repeated(number));
+                    }
+                }
+                let mut list = Vec::with_capacity(items.len());
+                for &id in items.iter() {
+                    list.push(self.unforced_item(id, seen, depth + 1)?);
+                }
+                Printed::List(list)
+            }
+            Head::Set(fields) => {
+                if !fields.is_empty() {
+                    let address = Rc::as_ptr(&fields).cast::<u8>() as usize;
+                    if let Some(number) = seen.visit(address, &Head::Set(fields.clone())) {
+                        return Ok(Printed::Repeated(number));
+                    }
+                }
+                let mut attrs = BTreeMap::new();
+                for (name, id) in fields.iter() {
+                    self.charge(128 + name.len())?;
+                    let item = self.unforced_item(*id, seen, depth + 1)?;
+                    attrs.insert(name.to_string(), item);
+                }
+                Printed::Attrs(attrs)
+            }
+            other => self.printed(other, seen, depth, Output::Raw)?,
+        })
+    }
+
+    fn unforced_item(
+        &mut self,
+        id: super::Id,
+        seen: &mut Seen<'a>,
+        depth: usize,
+    ) -> Result<Printed> {
+        let id = self.identity(id);
+        let value = match &self.heap[id] {
+            Thunk::Done(value) => value.clone(),
+            Thunk::Pending(Expr::Int(_) | Expr::Float(_) | Expr::String(_), _) => {
+                self.force(id, depth)?
+            }
+            _ => return Ok(Printed::Thunk),
+        };
+        self.unforced(value, seen, depth)
     }
 
     // A set whose type is "derivation" prints its paths and nothing else.

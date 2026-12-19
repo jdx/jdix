@@ -28,6 +28,9 @@ pub struct Expression<'a> {
     /// the default, keeps evaluation pure: every name reads as `""`. The
     /// evaluator never reads the process environment itself.
     pub environment: Option<&'a BTreeMap<String, String>>,
+    /// What the value is forced for. [crate::Output::Display], the
+    /// default, forces it deeply except into derivations.
+    pub output: crate::Output,
     /// A verified archive for relative paths, imports and file reads, as in
     /// [CompatibilityTarget::evaluate_archive]. `None` grants no source
     /// tree: relative paths fail when used.
@@ -45,6 +48,7 @@ impl<'a> Expression<'a> {
             attribute: "",
             apply: None,
             environment: None,
+            output: crate::Output::Display,
             root: None,
             profile: ArchiveProfile::Standard,
         }
@@ -55,7 +59,8 @@ impl CompatibilityTarget {
     /// Evaluate an expression and force it for display, as `nix eval
     /// --expr` does. Printing forces every attribute and list item, except
     /// inside a set whose `type` is `"derivation"`, where only `drvPath` and
-    /// `outPath` are forced. Derivations, `builtins.toFile`, `builtins.path`
+    /// `outPath` are forced. [Expression::output] selects the lighter
+    /// forcing of `--json` or `--raw` instead. Derivations, `builtins.toFile`, `builtins.path`
     /// and the other archive features work as in [Self::evaluate_archive],
     /// computing logical store paths without writing to any store or
     /// running a builder.
@@ -85,6 +90,7 @@ impl CompatibilityTarget {
                 attribute: &attribute,
                 apply: apply.as_ref(),
                 environment: expression.environment,
+                output: expression.output,
             };
             eval::print(&root, &bundle, request, self, &limits)
         })

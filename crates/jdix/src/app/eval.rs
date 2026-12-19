@@ -4,7 +4,7 @@ use super::flakeref::{self, Installable};
 
 use super::{Context, Error, Result};
 use mise_pkg_nix_eval::verified::{Attribute, AttributeRequest};
-use mise_pkg_nix_eval::{CompatibilityTarget, Expression, Printed};
+use mise_pkg_nix_eval::{CompatibilityTarget, Expression, Output, Printed};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
@@ -58,6 +58,7 @@ fn expression(cmd: &Eval, environment: Option<&BTreeMap<String, String>>) -> Res
     expression.attribute = cmd.installable.as_deref().unwrap_or("");
     expression.apply = cmd.apply.as_deref();
     expression.environment = environment;
+    expression.output = output(cmd);
     match CompatibilityTarget::Nix2_36.evaluate_printed(&expression) {
         // The evaluator gets the file's text, not its directory.
         Err(err)
@@ -92,11 +93,23 @@ fn attribute(
     let mut request = AttributeRequest::new(Attribute::Fragment(&attr));
     request.apply = cmd.apply.as_deref();
     request.environment = environment;
+    request.output = output(cmd);
     let evaluated = flake
         .snapshot
         .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))
         .map_err(|err| session.flake_error(&flake, err))?;
     Ok(evaluated.value)
+}
+
+/// `--json` and `--raw` force only what their output needs.
+fn output(cmd: &Eval) -> Output {
+    if cmd.json {
+        Output::Json
+    } else if cmd.raw {
+        Output::Raw
+    } else {
+        Output::Display
+    }
 }
 
 fn print(value: &Printed, raw: bool, json: bool) -> Result<()> {

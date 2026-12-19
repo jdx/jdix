@@ -114,6 +114,7 @@ pub(crate) struct Printing<'r, 'a> {
     pub attribute: Attribute<'r>,
     pub apply: Option<&'a crate::parse::Expr>,
     pub environment: Option<&'a BTreeMap<String, String>>,
+    pub output: crate::Output,
 }
 
 /// Print an attribute of a locked flake, as `nix eval` does.
@@ -140,6 +141,7 @@ pub(crate) fn print<'a>(
         system,
         request.attribute,
         request.apply,
+        request.output,
     )
     .map_err(|error| eval.located(error))
 }
@@ -196,6 +198,7 @@ impl<'a> Eval<'a> {
         system: &str,
         attribute: Attribute<'_>,
         apply: Option<&'a crate::parse::Expr>,
+        output: crate::Output,
     ) -> Result<(Option<String>, Printed)> {
         let flake = self.locked_root(nodes, root)?;
         // Search the actual outputs, excluding the call-flake metadata.
@@ -210,7 +213,7 @@ impl<'a> Eval<'a> {
                 (Some(path), value)
             }
         };
-        Ok((attribute, self.print_value(value, apply)?))
+        Ok((attribute, self.print_value(value, apply, output)?))
     }
 
     /// The package's `outputName`, the output `nix build` selects when

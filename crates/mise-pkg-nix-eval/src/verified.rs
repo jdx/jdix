@@ -663,6 +663,7 @@ fn run_locked(
                     attribute: request.attribute,
                     apply: apply.as_ref(),
                     environment: request.environment,
+                    output: request.output,
                 };
                 let (attribute, value) =
                     closure::print(&bundle, &expr, closure_inputs, system, printing, &limits)?;
