@@ -19,7 +19,7 @@ mod owner;
 mod replay;
 
 pub use claim::Claim;
-pub(crate) use claim::{claimed, take as claim};
+pub(crate) use claim::{refuse_claimed, take as claim};
 pub use replay::VerifiedGroup;
 
 const STAGE_PREFIX: &str = ".mise-pkg-stage-";

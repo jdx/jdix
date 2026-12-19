@@ -33,9 +33,17 @@
 //! or a [Claim] was dropped while it could not take the store lock. Each
 //! claim first sweeps them, under the exclusive store lock:
 //!
-//! - A confirmed stale marker: remove whatever is at the name, sync the
-//!   store directory, then remove the marker. A crash in between leaves the
-//!   confirmed marker, and the next sweep removes it.
+//! - A confirmed stale marker: remove whatever is at the name and sync the
+//!   store directory. Then empty the marker, sync it, and only then remove
+//!   it. A crash before the emptying leaves the confirmed marker for the
+//!   next sweep. A removal that a crash undoes brings back only an empty,
+//!   unconfirmed marker, never a confirmed one over a name that something
+//!   was published at since. Releasing a claim and failing to confirm one
+//!   retire their marker the same way.
+//! - A confirmed stale marker whose name cannot be removed, such as a tree
+//!   too deep to walk, stays: the name stays refused, and the error is
+//!   reported to the claim that asks for that name. Claims on other names
+//!   go ahead.
 //! - An unconfirmed stale marker: remove the marker only. Its holder stopped
 //!   before step 4, so the name may hold a valid object that the claim was
 //!   about to be refused for. That object is never touched.
@@ -46,11 +54,23 @@
 //! ignores an unconfirmed marker, which can only be stale while it holds the
 //! store lock.
 //!
+//! Store names are ASCII, and a store may fold case, so a claim covers every
+//! spelling of its name that differs only in ASCII case.
+//!
+//! The holder must make sure nothing writes at the name once the holder's
+//! own process is gone, since its lock goes with it and the next sweep then
+//! removes the name. A builder in another process must die with the holder,
+//! or hold the claim's lock itself: the marker's descriptor, from
+//! [Claim::as_fd], can be duplicated into it, which keeps the claim live
+//! until that process exits too.
+//!
 //! Every process that writes into the store must honor claims. An earlier
-//! release of mise-pkg does not, and could publish over a claimed name.
+//! release of mise-pkg does not, and could publish over a claimed name, so
+//! stop or upgrade every such writer before the first claim.
 use super::{StoreLock, invalid, open_private};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -80,19 +100,31 @@ fn claims_directory(store: &Path) -> io::Result<PathBuf> {
 /// Open the claims directory of `store`, creating it, and the state
 /// directory where this user can, private to this user. For the system
 /// store, setup creates the state directory, since only root can.
+/// Each directory and its entry in its parent are synced, so a crash cannot
+/// lose the claims written in them.
 fn open_claims(store: &Path) -> io::Result<(PathBuf, File)> {
     let state = state_directory(store)?;
-    let create = |path: &Path| match fs::DirBuilder::new().mode(0o700).create(path) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(io::Error::new(
-            error.kind(),
-            format!("cannot create {}: {error}", path.display()),
-        )),
-        _ => Ok(()),
+    // Sync the parent whenever the entry may be new: an earlier claim that
+    // created it may have stopped before its sync.
+    let create = |path: &Path, parent: &Path| {
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("cannot create {}: {error}", path.display()),
+                ));
+            }
+            _ => {}
+        }
+        File::open(parent)?.sync_all()
     };
-    create(&state)?;
+    let parent = state
+        .parent()
+        .ok_or_else(|| invalid("expected a named store directory"))?;
+    create(&state, parent)?;
     open_private(&state)?;
     let claims = state.join(CLAIMS);
-    create(&claims)?;
+    create(&claims, &state)?;
     let dir = open_private(&claims)?;
     Ok((claims, dir))
 }
@@ -101,11 +133,21 @@ fn nofollow() -> i32 {
     rustix::fs::OFlags::NOFOLLOW.bits() as i32
 }
 
-fn open_marker(path: &Path) -> io::Result<File> {
+fn open_marker(path: &Path, write: bool) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
+        .write(write)
         .custom_flags(nofollow())
         .open(path)
+}
+
+/// Remove a marker so that a crash can only bring it back unconfirmed:
+/// empty it and sync it first.
+fn retire(marker: &File, path: &Path, claims: &File) -> io::Result<()> {
+    marker.set_len(0)?;
+    marker.sync_all()?;
+    fs::remove_file(path)?;
+    claims.sync_all()
 }
 
 fn is_confirmed(marker: &File) -> io::Result<bool> {
@@ -129,16 +171,42 @@ fn busy(store: &Path, name: &str) -> io::Error {
     )
 }
 
-/// Whether a claim covers `name` in `store`. Call only while holding the
-/// store directory's lock, shared or exclusive: then no claim is being
-/// taken, so only a confirmed marker counts.
+/// Whether a claim covers `name`, in any ASCII case, in `store`. Call only
+/// while holding the store directory's lock, shared or exclusive: then no
+/// claim is being taken, so only a confirmed marker counts.
 pub(crate) fn claimed(store: &Path, name: &str) -> io::Result<bool> {
-    let marker = claims_directory(store)?.join(name);
-    match open_marker(&marker) {
-        Ok(file) => is_confirmed(&file),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+    let claims = claims_directory(store)?;
+    let entries = match fs::read_dir(&claims) {
+        Ok(entries) => entries,
+        // No claims directory, or a state path that is no directory at
+        // all, as beside a private store that never had claims.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(name.as_bytes())
+        {
+            continue;
+        }
+        match open_marker(&entry.path(), false) {
+            Ok(file) if is_confirmed(&file)? => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
+    Ok(false)
 }
 
 /// Refuse to publish or reuse `name` in `store` while it is claimed. The
@@ -210,7 +278,29 @@ pub(crate) fn take(
     }
     let (claims, claims_dir) = open_claims(store)?;
     let _store_lock = exclusive(store, check, true)?;
-    sweep_locked(store, &claims)?;
+    // A stale claim that could not be finished keeps only its own name.
+    for (stale, error) in sweep_locked(store, &claims, &claims_dir)? {
+        if stale.eq_ignore_ascii_case(name) {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "a crashed build's claim on {} cannot be finished: {error}",
+                    store.join(&stale).display()
+                ),
+            ));
+        }
+    }
+    // Every marker left is a live claim, perhaps on another spelling of
+    // the same name.
+    for entry in fs::read_dir(&claims)? {
+        if entry?
+            .file_name()
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(name.as_bytes())
+        {
+            return Err(busy(store, name));
+        }
+    }
     let marker = claims.join(name);
     let file = match OpenOptions::new()
         .read(true)
@@ -246,7 +336,9 @@ pub(crate) fn take(
         claims_dir.sync_all()
     };
     if let Err(error) = confirm() {
-        let _ = fs::remove_file(&marker);
+        // The marker may be confirmed already. Retire it so that no crash
+        // can bring it back confirmed over something published later.
+        let _ = retire(&lock.0, &marker, &claims_dir);
         return Err(error);
     }
     Ok(Claim {
@@ -259,9 +351,13 @@ pub(crate) fn take(
 }
 
 /// Finish every stale claim in `store`. The caller holds the exclusive
-/// store lock.
-fn sweep_locked(store: &Path, claims: &Path) -> io::Result<()> {
-    let mut removed = false;
+/// store lock. Returns each stale claim it could not finish, which stays.
+fn sweep_locked(
+    store: &Path,
+    claims: &Path,
+    claims_dir: &File,
+) -> io::Result<Vec<(String, io::Error)>> {
+    let mut stuck = Vec::new();
     for entry in fs::read_dir(claims)? {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -271,7 +367,7 @@ fn sweep_locked(store: &Path, claims: &Path) -> io::Result<()> {
             continue;
         }
         let marker = entry.path();
-        let file = match open_marker(&marker) {
+        let file = match open_marker(&marker, true) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
@@ -287,16 +383,16 @@ fn sweep_locked(store: &Path, claims: &Path) -> io::Result<()> {
             continue;
         }
         if is_confirmed(&lock.0)? {
-            remove_tree(&store.join(&name))?;
-            File::open(store)?.sync_all()?;
+            let removed =
+                remove_tree(&store.join(&name)).and_then(|()| File::open(store)?.sync_all());
+            if let Err(error) = removed {
+                stuck.push((name, error));
+                continue;
+            }
         }
-        fs::remove_file(&marker)?;
-        removed = true;
+        retire(&lock.0, &marker, claims_dir)?;
     }
-    if removed {
-        File::open(claims)?.sync_all()?;
-    }
-    Ok(())
+    Ok(stuck)
 }
 
 /// Remove whatever is at `path`, making directories writable first, as a
@@ -332,7 +428,9 @@ impl Claim {
     /// Release the claim: remove anything left at its path, then the
     /// marker. This waits for installations into the store to finish, so
     /// never call it while this process holds a lock on the same store.
-    /// Move a finished output out of the store before releasing it.
+    /// Move a finished output out of the store before releasing it, and
+    /// make sure nothing still writes at its path. On an error the claim
+    /// stays, refusing its name, until a later claim's sweep finishes it.
     pub fn release(mut self) -> io::Result<()> {
         self.finish(true)
     }
@@ -343,15 +441,35 @@ impl Claim {
             return Ok(());
         };
         let _store_lock = exclusive(&self.store, || Ok(()), wait)?;
+        // Touch nothing unless this claim's marker is still the one in
+        // place, as it is unless the store was torn down and set up again.
+        match same_file(&_marker.0, &self.marker) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
         remove_tree(&self.path())?;
         File::open(&self.store)?.sync_all()?;
-        fs::remove_file(&self.marker)?;
-        File::open(&self.claims)?.sync_all()
+        // The store lock is held until the marker's removal is durable.
+        retire(&_marker.0, &self.marker, &open_private(&self.claims)?)
     }
 
     #[cfg(test)]
     pub(crate) fn marker(&self) -> &File {
         &self.lock.as_ref().unwrap().0
+    }
+}
+
+/// The marker's descriptor, whose lock is the claim. A duplicate held by a
+/// builder keeps the claim live until that builder exits too.
+impl AsFd for Claim {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.lock
+            .as_ref()
+            .expect("a claim holds its marker until released")
+            .0
+            .as_fd()
     }
 }
 

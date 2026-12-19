@@ -93,6 +93,13 @@ next claim finishes its stale claim: it removes what the build left only if
 the claim was confirmed, which happens only after the path was found empty.
 So a crash while a claim was being taken never costs an existing object.
 
+Every process that writes into the store must honor claims: stop or upgrade
+any older mise-pkg that writes to it before the first in-place build. The
+claim's holder must also make sure nothing writes at the path once its own
+process is gone, since the next claim then removes that path. Run the
+builder so that it dies with the holder, or let it hold the claim's lock
+through a duplicate of `Claim::as_fd()`.
+
 Setup needs root once. `mise_pkg_store::system::plan(Action::Setup)` and
 `plan(Action::Teardown)` only inspect the host and return an ordered list of
 steps. Each step is one root command, a program with literal arguments and

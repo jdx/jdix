@@ -141,10 +141,12 @@ impl Observation<'_> {
             if !kind.is_dir() && !kind.is_file() {
                 return Err(invalid("unexpected store object type"));
             }
+            let name = name.to_str().ok_or_else(|| invalid("invalid store name"))?;
+            // A build writing this name in place has no proof to load yet.
+            store::refuse_claimed(&self.registry.store, name)?;
             if objects.is_empty() {
                 store::open_private(&directory)?;
             }
-            let name = name.to_str().ok_or_else(|| invalid("invalid store name"))?;
             let path = format!("{}{name}", metadata::PREFIX);
             objects.push(authenticated(&directory, client, &path)?);
         }
