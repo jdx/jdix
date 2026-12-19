@@ -78,7 +78,13 @@ impl Registry {
     ///
     /// Pass these objects as entries with no timestamps to [Self::observe],
     /// accounting separately for all external roots. That step rechecks the
-    /// store membership, immutable trees, reference graph and live registry.
+    /// store membership, reference graph and live registry, and the root
+    /// metadata of every installed tree. It hashes the full contents only of
+    /// objects nothing retains, the ones a caller may remove. A retained
+    /// tree is hashed when a durable root is registered for it and on warm
+    /// reuse, so damage inside it never blocks unrelated reclamation. A warm
+    /// [Self::install] checks one retained tree. [Self::pin] checks it too,
+    /// but then retains it and its dependencies permanently.
     /// This list alone does not authorize use or deletion.
     ///
     /// Returns WouldBlock during publication. An interrupted install, a
@@ -100,6 +106,7 @@ impl Observation<'_> {
         now: u64,
         grace: u64,
         roots: &[Root<'_>],
+        verify: impl FnOnce(&Plan<'_>) -> io::Result<()>,
         inspect: impl FnOnce(Plan<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let objects = self.objects(client)?;
@@ -115,7 +122,7 @@ impl Observation<'_> {
             entries: &entries,
             roots,
         };
-        let plan = self.observe(&inventory, now, grace)?;
+        let plan = self.observe(&inventory, now, grace, verify)?;
         inspect(plan)
     }
 
@@ -193,6 +200,7 @@ impl Registry {
                     self.check_roots(|path, _| Ok(objects.get(path).copied()))?;
                     for object in objects.into_values() {
                         has_proof(&directory, client, object)?;
+                        super::links::recorded(&self.store, object)?;
                     }
                     Ok(())
                 }
@@ -218,6 +226,10 @@ impl Registry {
                     if publication.is_none() {
                         self.check_object(object)?;
                     }
+                    // A link record is a commitment too. Both are written
+                    // under this registry lock, so neither can contradict
+                    // the other.
+                    super::links::recorded(&self.store, object)?;
                     let name = key(&object.store_path)?;
                     let bytes = infos
                         .borrow_mut()
@@ -251,7 +263,7 @@ impl Registry {
         Ok(installed)
     }
 
-    fn check_object(&self, object: &Object) -> io::Result<()> {
+    pub(super) fn check_object(&self, object: &Object) -> io::Result<()> {
         self.check_roots(|path, _| Ok((path == object.store_path).then_some(object)))
     }
 }

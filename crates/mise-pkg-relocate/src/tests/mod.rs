@@ -1,10 +1,13 @@
 mod archive;
+mod clone;
 mod compact;
 mod dangling;
 #[cfg(target_os = "linux")]
 mod existing;
 mod fuzz;
 mod gnu_archive;
+#[cfg(target_os = "linux")]
+mod link;
 mod nixpkgs;
 mod sealed;
 mod store;

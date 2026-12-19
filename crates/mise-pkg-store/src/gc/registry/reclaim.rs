@@ -1,6 +1,7 @@
 //! Explicit reclamation under one exclusive activity lock. The same-parent
 //! rename commits a single removal. Never replay a list of intended removals.
 use super::{Client, Registry, Root, history, invalid, inventory, metadata, store, sync_directory};
+use crate::gc::Plan;
 use journal::Journal;
 use rustix::fs::{RenameFlags, renameat_with};
 use std::collections::HashSet;
@@ -38,8 +39,13 @@ fn check_directory(directory: &File, path: &Path) -> io::Result<()> {
 
 impl Registry {
     /// Reclaim at most `limit` objects from one dedicated regular signed store.
-    /// Zero only finishes interrupted cleanup and observes grace. Like
-    /// [Self::with_candidates], authenticates everything again under one lock.
+    /// Zero only finishes interrupted cleanup and observes grace. Under one
+    /// lock it authenticates the journal of any interrupted cleanup, then
+    /// rechecks the signed metadata, reference graph and root metadata of
+    /// every installed tree, as [Self::observe] does. It hashes the full
+    /// contents of only the batch it selects, before saving grace history
+    /// or removing anything. Success is no integrity check of retained
+    /// trees: see [Self::objects].
     /// No saved plan or caller-selected paths are accepted. Multi-object cycles
     /// and their dependencies are deferred. Signed proofs survive reclamation.
     ///
@@ -54,7 +60,8 @@ impl Registry {
     /// the registry from the callback. A grace interval cannot replace a lease.
     ///
     /// On Linux this requires openat2 with RESOLVE_NO_XDEV. The lock spans
-    /// whole-store verification and cleanup. Bound the batch for busy stores.
+    /// the inventory checks, hashing of the batch and cleanup. Bound the
+    /// batch for busy stores.
     /// Returns WouldBlock if the store is busy. Errors may follow a committed
     /// prefix. Retry with fresh roots, even after a crash. An interrupted
     /// cleanup may block ordinary observations until recovered. Never remove
@@ -86,8 +93,9 @@ impl Registry {
     ///    then the store directory before releasing the lock.
     /// 3. With users still stopped, run this method with limit zero and
     ///    accurate roots. It authenticates the journal, confirms the detached
-    ///    name is absent and retires the journal. Verify inventory before
-    ///    resuming use. Keep the preserved tree for independent inspection
+    ///    name is absent and retires the journal. Verify the contents of the
+    ///    inventory before resuming use, for example with a warm
+    ///    [Self::install] of each root. Keep the preserved tree for independent inspection
     ///    and leave reclamation disabled on this filesystem.
     pub fn reclaim<'a>(
         &self,
@@ -113,7 +121,15 @@ impl Registry {
         // from the ones covered by our lock and recovery.
         check_directory(store, &self.store)?;
         check_directory(&parent, &registry)?;
-        observation.with_plan(client, now, grace, &roots, |mut plan| {
+        // Only the selected objects are hashed, so the cost follows the
+        // limit rather than the size of the store. They are hashed before
+        // the grace checkpoint is saved.
+        let verify = |plan: &Plan<'_>| {
+            let mut batch = plan.candidate_order().ordered;
+            batch.truncate(limit);
+            observation.verify_candidates(batch)
+        };
+        observation.with_plan(client, now, grace, &roots, verify, |mut plan| {
             let mut result = Reclaimed::default();
             let mut batch = plan.candidate_order().ordered;
             batch.truncate(limit);

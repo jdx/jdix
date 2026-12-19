@@ -18,7 +18,7 @@ mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{Lease, LeasedInstall, Reclaimed, Registry};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use registry::{check_reuse, lock_publication, preflight};
+pub(crate) use registry::{check_reuse, linked, lock_publication, preflight};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{ApplicationLease, ClaimError};
@@ -42,9 +42,13 @@ pub enum RootKind {
     Receipt,
     Pin,
     Lease,
+    /// A store object whose files a managed prefix still hard-links.
+    /// Removing it would free nothing, and the link shows it is in use.
+    Linked,
 }
 
-/// A live install receipt, explicit offline pin or currently held lease.
+/// A live install receipt, explicit offline pin, currently held lease or
+/// hard-linked object.
 /// Use the original identity, never a relocated path or a shortened hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Root<'a> {
@@ -70,7 +74,7 @@ pub enum Reason<'a> {
     Grace,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision<'a> {
     pub object: &'a Object,
     /// Empty only for a candidate. Identical roots share one attribution.

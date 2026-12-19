@@ -104,7 +104,12 @@ fn store_relocation_keeps_names_and_restores_outputs() {
     fs::write(built.join("plain"), "no references").unwrap();
 
     let target = source.path().join("restored");
+    #[cfg(target_os = "macos")]
+    crate::tree::DEVICE_FLUSHES.with(|n| n.set(0));
     let restored = restore_store(&built, &target, dir).unwrap();
+    // Three files, each only handed to the device, then one cache flush.
+    #[cfg(target_os = "macos")]
+    assert_eq!(crate::tree::DEVICE_FLUSHES.with(|n| n.get()), 1);
     assert_eq!(
         restored,
         Restored {

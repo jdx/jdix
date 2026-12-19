@@ -67,6 +67,13 @@ pub fn restore_store(source: &Path, target: &Path, store: &Path) -> io::Result<R
     for batch in state.signed.chunks(32) {
         binary::verify(batch)?;
     }
+    // Every file was handed to the device. Persist its cache once.
+    #[cfg(target_os = "macos")]
+    crate::tree::flush_device(
+        target
+            .parent()
+            .ok_or_else(|| invalid("expected a parent"))?,
+    )?;
     Ok(state.restored)
 }
 
@@ -162,7 +169,7 @@ fn restore_node(
                 } else {
                     0o644
                 }))?;
-                writer.sync_all()?;
+                sync_file(&writer)?;
                 result
             };
             if changed {
@@ -193,6 +200,18 @@ fn restore_node(
             input.path.display()
         ))),
     }
+}
+
+// On macOS sync_all requests F_FULLFSYNC, a flush of the whole device
+// cache. [restore_store] flushes it once after every file is synced.
+#[cfg(target_os = "macos")]
+fn sync_file(file: &File) -> io::Result<()> {
+    Ok(rustix::io::retry_on_intr(|| rfs::fsync(file))?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
 }
 
 struct Rewriter<'a> {

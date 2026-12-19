@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 
 mod history;
 mod install;
+mod links;
 mod locked;
 mod reclaim;
 
