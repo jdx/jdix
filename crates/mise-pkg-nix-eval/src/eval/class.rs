@@ -1,29 +1,38 @@
 use std::iter::Peekable;
 use std::str::Bytes;
 
-// Only ASCII bytes occur in the pattern. Negation complements the result
-// for every input byte, including bytes above 127.
+// Bracket expressions hold only ASCII bytes. Negation complements the
+// result for every input byte, including bytes above 127. A literal
+// outside brackets can be any other byte of a UTF-8 pattern.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Class {
     mask: u128,
+    high: Option<u8>,
     negated: bool,
 }
 
 impl Class {
     pub(super) const ANY: Self = Self {
         mask: 0,
+        high: None,
         negated: true,
     };
 
     pub(super) fn literal(byte: u8) -> Self {
         Self {
-            mask: 1 << byte,
+            mask: if byte.is_ascii() { 1 << byte } else { 0 },
+            high: (!byte.is_ascii()).then_some(byte),
             negated: false,
         }
     }
 
     pub(super) fn contains(&self, byte: u8) -> bool {
-        self.negated != (byte.is_ascii() && self.mask & (1 << byte) != 0)
+        let member = if byte.is_ascii() {
+            self.mask & (1 << byte) != 0
+        } else {
+            self.high == Some(byte)
+        };
+        self.negated != member
     }
 
     // The opening bracket was consumed by the caller. Refuse collating
@@ -32,10 +41,10 @@ impl Class {
     pub(super) fn parse(bytes: &mut Peekable<Bytes<'_>>) -> Option<Self> {
         let mut class = Self {
             negated: bytes.next_if_eq(&b'^').is_some(),
-            mask: 0,
+            ..Self::default()
         };
         loop {
-            let first = bytes.next()?;
+            let first = bytes.next().filter(u8::is_ascii)?;
             match first {
                 b']' if class.mask != 0 => return Some(class),
                 b'[' if bytes.peek() == Some(&b':') => {
@@ -54,7 +63,7 @@ impl Class {
                         return Some(class);
                     }
                     b'[' if matches!(bytes.peek(), Some(b':' | b'.' | b'=')) => return None,
-                    end if end >= first => end,
+                    end if end >= first && end.is_ascii() => end,
                     _ => return None,
                 }
             } else {
