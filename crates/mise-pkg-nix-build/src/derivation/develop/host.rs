@@ -26,8 +26,12 @@ use std::process::Command;
 /// The hook starts with Bash's default options, as in the sandbox:
 /// [STARTUP] keeps inherited options out of Bash's environment. It is
 /// sourced, not evaluated, so that a `return` ends only the hook and the
-/// rest still runs. Options the hook sets are put aside while the launcher
-/// records and restores, then set again for an interactive session.
+/// rest still runs; a hook that turned on `set -e` and returns a failure
+/// ends the session, as any failed command would then. The options that
+/// change how the launcher's own commands behave (`-e`, `-u`, `-a`, `-x`,
+/// `-C`) are put aside while it records and sets values again, so no value
+/// is traced or exported by accident, and an interactive session gets them
+/// back at the end of its rcfile; a command never runs with them.
 ///
 /// The record is complete only once `complete` exists, so a failed write
 /// never leaves a snapshot to read. `set_again!` describes how values are
@@ -38,12 +42,16 @@ macro_rules! hook_body {
             r#"
 builtin set +eu
 if [[ -n $mise_dev_record ]]; then
+    # Created only if absent: a second run of the same command stops here
+    # rather than leave the first run's record to be read as its own.
+    builtin set -C
     builtin printf '%s' "${PATH-}" > "$mise_dev_dir/path0" || builtin exit 125
     {
 "#,
             list_exports!(),
             r#"
     } > "$mise_dev_dir/exports0" || builtin exit 125
+    builtin set +C
 fi
 IFS= builtin read -r -d '' shellHook < "$mise_dev_dir/hook" || builtin true
 builtin export shellHook
@@ -62,7 +70,7 @@ fi || {
     builtin exit 125
 }
 mise_dev_opts=$-
-builtin set +eu
+builtin set +euaxC
 if [[ -n $mise_dev_record ]]; then
     {
 "#,
@@ -73,11 +81,6 @@ if [[ -n $mise_dev_record ]]; then
 fi
 "#,
             set_again!("above"),
-            r#"
-[[ $mise_dev_opts != *e* ]] || builtin set -e
-[[ $mise_dev_opts != *u* ]] || builtin set -u
-builtin unset mise_dev_set mise_dev_opts mise_dev_name mise_dev_value
-"#
         )
     };
 }
@@ -98,7 +101,7 @@ while IFS= builtin read -r -d '' mise_dev_set || builtin test -n "$mise_dev_set"
     mise_dev_name=${mise_dev_set%%=*}
     mise_dev_value=${mise_dev_set#*=}
     if builtin test "$mise_dev_name" = PATH; then
-        mise_dev_value=$mise_dev_value${PATH:+:$PATH}
+        mise_dev_value=$mise_dev_value${PATH+:$PATH}
     fi
     if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then
         builtin unset -n "$mise_dev_name" && builtin unset -v "$mise_dev_name"
@@ -165,6 +168,7 @@ mise_dev_argv=()
 while IFS= builtin read -r -d '' mise_dev_arg; do
     mise_dev_argv+=("$mise_dev_arg")
 done < "$mise_dev_dir/argv" || builtin exit 125
+builtin unset mise_dev_arg mise_dev_opts
 builtin exec -- "${mise_dev_argv[@]}"
 "#
 );
@@ -177,10 +181,23 @@ mise_dev_dir=${BASH_SOURCE[0]%/*}
 /// The hook, in an interactive Bash rcfile.
 const RC_HOOK: &str = hook_body!();
 
+/// The end of an interactive rcfile: the options the hook set come back
+/// last, `-x` after everything else, so the launcher's own work is never
+/// traced.
 const RC_END: &str = concat!(
     restore!(),
     r#"
 builtin unset mise_dev_dir mise_dev_record
+[[ $mise_dev_opts != *e* ]] || builtin set -e
+[[ $mise_dev_opts != *u* ]] || builtin set -u
+[[ $mise_dev_opts != *a* ]] || builtin set -a
+[[ $mise_dev_opts != *C* ]] || builtin set -C
+if [[ $mise_dev_opts == *x* ]]; then
+    builtin unset mise_dev_opts
+    builtin set -x
+else
+    builtin unset mise_dev_opts
+fi
 "#
 );
 
@@ -296,7 +313,10 @@ impl DevShellLaunch<'_> {
                 "{name:?} uses the launcher's reserved prefix {RESERVED}"
             )));
         }
+        // Everything is checked and serialized before any file is written,
+        // so a refused launch leaves the directory empty for a retry.
         let mut env = self.env.clone();
+        let mut files: Vec<(&str, Vec<u8>)> = Vec::new();
         if !matches!((&program, self.hook), (DevShellProgram::Command(_), None)) {
             let mut restore = Vec::new();
             for name in STARTUP {
@@ -312,7 +332,13 @@ impl DevShellLaunch<'_> {
                     restore.push(0);
                 }
             }
-            write_private(&runtime.join("restore"), &restore)?;
+            files.push(("restore", restore));
+            // A captured function replaces an inherited one of the same
+            // name, but Bash would keep the inherited one's export, and so
+            // pass the captured code to every command.
+            for name in function_names(self.functions) {
+                env.remove(OsStr::new(&format!("BASH_FUNC_{name}%%")));
+            }
         }
         let mut command = match (&program, self.hook) {
             (DevShellProgram::Command(argv), None) => {
@@ -328,8 +354,6 @@ impl DevShellLaunch<'_> {
                 if argv.first().is_none_or(|program| program.is_empty()) {
                     return Err(BuildError::Invalid("expected a development command".into()));
                 }
-                self.write_hook(runtime, hook)?;
-                write_private(&runtime.join("functions"), self.functions.as_bytes())?;
                 let mut args = Vec::new();
                 for arg in *argv {
                     if arg.as_bytes().contains(&0) {
@@ -338,7 +362,10 @@ impl DevShellLaunch<'_> {
                     args.extend_from_slice(arg.as_bytes());
                     args.push(0);
                 }
-                write_private(&runtime.join("argv"), &args)?;
+                files.push(("hook", hook.as_bytes().to_vec()));
+                files.push(("above", self.above_file()?));
+                files.push(("functions", self.functions.as_bytes().to_vec()));
+                files.push(("argv", args));
                 let record = if self.record { "record" } else { "" };
                 let mut bash_env = OsString::new();
                 if let Some(value) = env.remove(OsStr::new("BASH_ENV")) {
@@ -364,7 +391,8 @@ impl DevShellLaunch<'_> {
                 rc.push_str(self.functions);
                 rc.push_str(RC_START);
                 if let Some(hook) = hook {
-                    self.write_hook(runtime, hook)?;
+                    files.push(("hook", hook.as_bytes().to_vec()));
+                    files.push(("above", self.above_file()?));
                     rc.push_str(if self.record {
                         "\nmise_dev_record=record\n"
                     } else {
@@ -373,20 +401,21 @@ impl DevShellLaunch<'_> {
                     rc.push_str(RC_HOOK);
                 }
                 rc.push_str(RC_END);
-                let rcfile = runtime.join("rc");
-                write_private(&rcfile, rc.as_bytes())?;
+                files.push(("rc", rc.into_bytes()));
                 let mut command = Command::new(self.bash);
-                command.arg("--rcfile").arg(rcfile).arg("-i");
+                command.arg("--rcfile").arg(runtime.join("rc")).arg("-i");
                 command
             }
         };
+        for (name, bytes) in files {
+            write_private(&runtime.join(name), &bytes)?;
+        }
         command.env_clear().envs(env);
         Ok(command)
     }
 
-    /// Write the hook and the values set again after it.
-    fn write_hook(&self, runtime: &Path, hook: &str) -> Result<(), BuildError> {
-        write_private(&runtime.join("hook"), hook.as_bytes())?;
+    /// The values set again after the hook, as `name=value` records.
+    fn above_file(&self) -> Result<Vec<u8>, BuildError> {
         let mut above = Vec::new();
         for (name, value) in self.above {
             let name = name
@@ -407,8 +436,7 @@ impl DevShellLaunch<'_> {
             above.extend_from_slice(value);
             above.push(0);
         }
-        write_private(&runtime.join("above"), &above)?;
-        Ok(())
+        Ok(above)
     }
 
     /// After a session with [Self::record] has run its hook, read what the
@@ -552,6 +580,16 @@ fn path_change<'a>(
     let prepend = &after[..prefix];
     (after[prefix..] == kept[..] && !prepend.contains(&"") && !remove.contains(&""))
         .then(|| (prepend.to_vec(), remove))
+}
+
+/// The functions `declare -f` defines in `functions`: each starts with a
+/// line `name () ` at the start of a line. A here-document line of that
+/// form also counts, which only drops an inherited export of that name.
+fn function_names(functions: &str) -> impl Iterator<Item = &str> {
+    functions
+        .lines()
+        .filter_map(|line| line.strip_suffix(" () "))
+        .filter(|name| !name.is_empty() && !name.starts_with(char::is_whitespace))
 }
 
 fn is_identifier(name: &str) -> bool {
@@ -1234,6 +1272,113 @@ set -- replaced
         let exports = run_recorded(&fixture, "export GOOD=1 RAW2=$'c\\xff'");
         assert_eq!(exports.variables.keys().collect::<Vec<_>>(), ["GOOD"]);
         assert_eq!(exports.dropped, ["RAW2"]);
+    }
+
+    #[test]
+    fn options_the_hook_sets_never_reach_the_launchers_own_work() {
+        let mut fixture = fixture();
+        fixture.env.insert("SECRET".into(), "s3cret".into());
+        fixture.above = BTreeMap::from([("X".into(), "above-value".into())]);
+        // Tracing would print every recorded export and every value set
+        // again, and `set -a` would export the launcher's own variables.
+        let args = argv(&["/usr/bin/env"]);
+        let output = launch(&fixture, Some("set -xa; Y=hook"), true)
+            .command(DevShellProgram::Command(&args))
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("s3cret"), "{stderr}");
+        assert!(!stderr.contains("above-value"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.lines().any(|line| line == "Y=hook"), "{stdout}");
+        assert!(!stdout.contains(RESERVED), "{stdout}");
+        // An interactive session gets the options back at the end.
+        fresh(&fixture);
+        let mut child = launch(&fixture, Some("set -x"), true)
+            .command(DevShellProgram::Bash)
+            .unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"case $- in *x*) echo traced;; esac\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.stdout, b"traced\n", "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("s3cret"));
+    }
+
+    #[test]
+    fn a_second_run_of_the_same_command_never_reads_the_first_record() {
+        let fixture = fixture();
+        let args = argv(&["/bin/sh", "-c", "true"]);
+        let launcher = launch(&fixture, Some("export SEEN=$((SEEN + 1))"), true);
+        let mut command = launcher.command(DevShellProgram::Command(&args)).unwrap();
+        assert!(command.status().unwrap().success());
+        assert_eq!(command.status().unwrap().code(), Some(125));
+        assert_eq!(
+            launcher.recorded_exports().unwrap().unwrap().variables["SEEN"],
+            "1"
+        );
+    }
+
+    #[test]
+    fn an_empty_path_from_the_hook_is_kept_after_the_prefix() {
+        let mut fixture = fixture();
+        fixture.above = BTreeMap::from([("PATH".into(), "/123".into())]);
+        let args = argv(&["/bin/sh", "-c", "printf %s \"$PATH\""]);
+        let output = launch(&fixture, Some("PATH="), false)
+            .command(DevShellProgram::Command(&args))
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, b"/123:", "{output:?}");
+    }
+
+    #[test]
+    fn an_inherited_export_of_a_captured_function_is_not_passed_on() {
+        let mut fixture = fixture();
+        fixture
+            .env
+            .insert("BASH_FUNC_greet%%".into(), "() {  echo caller\n}".into());
+        fixture
+            .env
+            .insert("BASH_FUNC_other%%".into(), "() {  echo other\n}".into());
+        let args = argv(&[
+            "/bin/bash",
+            "-c",
+            "type greet >/dev/null 2>&1 && echo greet; other",
+        ]);
+        let output = launch(&fixture, Some(":"), false)
+            .command(DevShellProgram::Command(&args))
+            .unwrap()
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, b"other\n", "{output:?}");
+    }
+
+    #[test]
+    fn a_refused_launch_leaves_the_runtime_empty() {
+        let mut fixture = fixture();
+        fixture.above = BTreeMap::from([("not a name".into(), "x".into())]);
+        let args = argv(&["/bin/sh", "-c", "true"]);
+        for program in [DevShellProgram::Command(&args), DevShellProgram::Bash] {
+            assert!(launch(&fixture, Some(":"), true).command(program).is_err());
+            assert_eq!(fixture.runtime.read_dir().unwrap().count(), 0);
+        }
+        assert!(
+            launch(&fixture, Some(":"), true)
+                .command(DevShellProgram::Command(&[OsString::new()]))
+                .is_err()
+        );
+        assert_eq!(fixture.runtime.read_dir().unwrap().count(), 0);
     }
 
     #[test]
