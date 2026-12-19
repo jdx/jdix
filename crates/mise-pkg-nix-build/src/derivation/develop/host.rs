@@ -43,10 +43,12 @@ fi
 IFS= builtin read -r -d '' shellHook < "$mise_dev_dir/hook" || builtin true
 builtin export shellHook
 builtin source "$mise_dev_dir/hook"
-if ! ( builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv ) 2>/dev/null; then
+# Unset directly, not checked in a subshell, which a redirection failure
+# would let pass. Neither changes `$-`.
+builtin unset mise_dev_opts mise_dev_set mise_dev_name mise_dev_value mise_dev_arg mise_dev_argv || {
     builtin printf 'the shell hook made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
-fi
+}
 mise_dev_opts=$-
 builtin set +eu
 if [[ -n $mise_dev_record ]]; then
@@ -946,6 +948,8 @@ set -- replaced
             "if ((BASH_VERSINFO[0] >= 4)); then declare -u X; else declare -i X; fi",
             "declare -i X",
             "readonly mise_dev_set=",
+            "readonly mise_dev_opts=",
+            "readonly mise_dev_set=; ulimit -n 3",
             "readonly mise_dev_argv",
         ] {
             fresh(&fixture);
@@ -994,18 +998,23 @@ set -- replaced
         fixture.env.insert("SHELLOPTS".into(), "noexec".into());
         fixture.env.insert("BASHOPTS".into(), "nullglob".into());
         fixture.env.insert("POSIXLY_CORRECT".into(), "1".into());
-        let args = argv(&[
-            "/bin/sh",
-            "-c",
-            r#"printf '%s|%s|%s' "$FROM_HOOK" "${SHELLOPTS-unset}" "$POSIXLY_CORRECT""#,
-        ]);
+        // `env`, not a shell: macOS's /bin/sh rewrites both variables.
+        let args = argv(&["/usr/bin/env"]);
         let hook = "[[ $- != *n* ]] && ! shopt -q nullglob && export FROM_HOOK=1";
         let output = launch(&fixture, Some(hook), false)
             .command(DevShellProgram::Command(&args))
             .unwrap()
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), "1|unset|1");
+        let env = String::from_utf8(output.stdout).unwrap();
+        let env: Vec<&str> = env.lines().collect();
+        assert!(env.contains(&"FROM_HOOK=1"), "{env:?}");
+        assert!(env.contains(&"POSIXLY_CORRECT=1"), "{env:?}");
+        assert!(
+            !env.iter()
+                .any(|line| line.starts_with("SHELLOPTS=") || line.starts_with("BASHOPTS=")),
+            "{env:?}"
+        );
         // An interactive Bash reads its rcfile, not $ENV.
         let mut fixture = self::fixture();
         fixture.env.insert("SHELLOPTS".into(), "posix".into());

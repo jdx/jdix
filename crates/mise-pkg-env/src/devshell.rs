@@ -130,7 +130,14 @@ pub fn dev_shell_layer<'a>(
         if PREPENDED.contains(&name) {
             continue;
         }
-        overrides.insert(OsString::from(name), OsString::from(value));
+        // On Windows the inherited spelling is the key that replaces the
+        // inherited value, as for `Path` below.
+        let key = inherited
+            .keys()
+            .find(|key| same_name(key, name))
+            .cloned()
+            .unwrap_or_else(|| OsString::from(name));
+        overrides.insert(key, OsString::from(value));
     }
     let split = |value: Option<&str>| -> Vec<PathBuf> {
         value
@@ -562,8 +569,10 @@ mod windows_tests {
             hook_removed: &removed,
             policy: None,
         };
-        let overrides = dev_shell_layer(layer, &BTreeMap::new()).unwrap();
+        let inherited: BTreeMap<OsString, OsString> = [("MODE".into(), "old".into())].into();
+        let overrides = dev_shell_layer(layer, &inherited).unwrap();
         assert_eq!(overrides.variables.len(), 1, "{overrides:?}");
-        assert_eq!(overrides.variables[OsStr::new("Mode")], "hook");
+        // The inherited spelling, so that the override replaces it.
+        assert_eq!(overrides.variables[OsStr::new("MODE")], "hook");
     }
 }

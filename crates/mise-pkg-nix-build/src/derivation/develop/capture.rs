@@ -34,10 +34,12 @@ macro_rules! list_exports {
         r#"
 # Setup or a hook cannot make the list's own variables read-only: the loop
 # would then skip variables, or all of them, and report an empty list.
-if ! ( builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value ) 2>/dev/null; then
+# They are unset here directly: a check in a subshell with its own
+# redirection passes when no descriptor is left for it.
+builtin unset mise_dev_name mise_dev_attrs mise_dev_base mise_dev_value || {
     builtin printf 'setup made a mise_dev_ variable read-only\n' >&2
     builtin exit 125
-fi
+}
 for mise_dev_name in \
     "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" "${!H@}" \
     "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" "${!O@}" "${!P@}" \
@@ -52,6 +54,9 @@ for mise_dev_name in \
         mise_dev_attrs=${!mise_dev_name@a}
     else
         mise_dev_attrs=$(builtin declare -p "$mise_dev_name" 2>/dev/null)
+        # The loop just listed this name, so no attributes means the
+        # command substitution failed, for example with no descriptor left.
+        [[ -n $mise_dev_attrs ]] || builtin exit 125
         mise_dev_attrs=${mise_dev_attrs#declare -}
         mise_dev_attrs=${mise_dev_attrs%% *}
     fi
@@ -74,11 +79,14 @@ for mise_dev_name in \
             mise_dev_attrs=${mise_dev_attrs%% *}
         fi
         [[ $mise_dev_attrs != *x* ]] || continue
-        # A file that cannot be opened fails the list. `read` returns 1 at
-        # the end of a file without a NUL, and a hook may have set errexit,
-        # so only the redirection is checked.
+        # A file that cannot be opened or read fails the capture. `read`
+        # returns 1 both at the end of a file without a NUL and on a read
+        # error, which it reports only on stderr: anything written there
+        # fails the capture rather than truncating the value.
         mise_dev_value=
-        { IFS= builtin read -r -d '' mise_dev_value; builtin true; } < "${!mise_dev_name}" || builtin exit 125
+        { IFS= builtin read -r -d '' mise_dev_value; builtin true; } < "${!mise_dev_name}" \
+            2> "$NIX_BUILD_TOP/.mise-dev-read" || builtin exit 125
+        [[ ! -s $NIX_BUILD_TOP/.mise-dev-read ]] || builtin exit 125
         builtin printf 'E%s\0%s\0' "$mise_dev_base" "$mise_dev_value" || builtin exit 125
     fi
 "#
@@ -465,8 +473,11 @@ mod tests {
         assert_eq!(env.variables["kept"], "own");
         assert_eq!(env.variables["PLAIN"], "1");
         assert_eq!(env.variables["local"], "from file");
-        for name in ["textPath", "keptPath", "mise_dev_name", "mise_dev_attrs"] {
+        for name in ["textPath", "keptPath"] {
             assert!(env.dropped.contains(&name.to_owned()), "{name}");
+        }
+        // The script's own names are unset before the listing.
+        for name in ["textPath", "keptPath", "mise_dev_name", "mise_dev_attrs"] {
             assert!(!env.variables.contains_key(name), "{name}");
         }
     }
@@ -493,6 +504,17 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("read-only"), "{prefix}: {error}");
+        }
+        // A read-only reserved variable when no descriptor is left either.
+        let setup = format!("export PLAIN=1\nreadonly mise_dev_name=x\nulimit -n 3\n{CAPTURE}");
+        assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err());
+        // A passAsFile file that opens but cannot be read.
+        #[cfg(target_os = "linux")]
+        {
+            let link = top.path().join(".attr-1");
+            std::os::unix::fs::symlink("/proc/self/mem", &link).unwrap();
+            let setup = format!("export NIX_BUILD_TOP=\"$1\" memPath=\"$1/.attr-1\"\n{CAPTURE}");
+            assert!(DevShellEnv::parse(run_capture(&setup, top_str), None, top_str).is_err());
         }
         // A passAsFile file that cannot be opened: no descriptor is left.
         std::fs::write(top.path().join(".attr-0"), "text").unwrap();
