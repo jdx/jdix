@@ -30,7 +30,9 @@ pub use program::{
 pub use receipt::DevShellReceipt;
 pub use receipt::SubstitutionReceipt;
 #[cfg(target_os = "linux")]
-pub use replay::{GoVendorPackage, LocalBuildReceipt, LocalPackage, RecordedPlan};
+pub use replay::{
+    DerivationImports, GoVendorPackage, LocalBuildReceipt, LocalPackage, RecordedPlan,
+};
 
 fn local_object(entry: mise_pkg_store::Installed) -> LocalObject {
     LocalObject {
