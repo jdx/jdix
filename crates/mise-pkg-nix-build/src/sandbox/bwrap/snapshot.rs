@@ -9,12 +9,14 @@ pub(super) use overlay::{Lower, overlay};
 
 const MAX_ARGS: usize = 1 << 20;
 
+/// Returns whether the arguments, passed through `--args`, use `--perms`,
+/// which the caller checks against the host's Bubblewrap.
 pub(super) fn mount(
     source: &LargeSource<'_>,
     build_files: usize,
     sandbox: &mut Command,
     mappings: &mut Vec<FdMapping>,
-) -> Result<(), BuildError> {
+) -> Result<bool, BuildError> {
     // Descriptor 3 replaces the read-only checkout. Reserve 4 for the
     // hook and 5 onward for passAsFile, then allocate snapshot bodies.
     let mut fd = i32::try_from(build_files)
@@ -22,6 +24,7 @@ pub(super) fn mount(
         .and_then(|n| n.checked_add(5))
         .ok_or_else(|| BuildError::Unsupported("too many development files".into()))?;
     let mut args = b"--tmpfs\0/workspace\0".to_vec();
+    let mut perms = false;
     // LargeSource contains canonical relative NAR paths in parent
     // order. Links are leaves, never parents of later destinations.
     for (path, entry) in source.entries().skip(1) {
@@ -36,6 +39,7 @@ pub(super) fn mount(
                 contents,
                 executable,
             } => {
+                perms = true;
                 let mode = if executable { "0700" } else { "0600" };
                 args.extend_from_slice(format!("--perms\0{mode}\0--file\0{fd}\0").as_bytes());
                 mappings.push(dev_file(fd, contents.bytes()?, false)?);
@@ -55,7 +59,7 @@ pub(super) fn mount(
     }
     mappings.push(dev_file(3, &args, false)?);
     sandbox.args(["--args", "3"]);
-    Ok(())
+    Ok(perms)
 }
 
 #[cfg(test)]
@@ -72,7 +76,7 @@ mod tests {
         let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
         let mut command = Command::new("unused");
         let mut mappings = Vec::new();
-        mount(&source, 2, &mut command, &mut mappings).unwrap();
+        assert!(mount(&source, 2, &mut command, &mut mappings).unwrap());
         assert!(command.get_args().eq(["--args", "3"]));
         assert_eq!(mappings.len(), 2);
         let args = mappings.pop().unwrap();
