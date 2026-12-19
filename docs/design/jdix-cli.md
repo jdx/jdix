@@ -75,8 +75,8 @@ jdx decided the crate layout on 2026-12-19. The crate names are reserved on crat
 ### `mise-pkg-flake` for mise
 
 mise's own flake pipeline (`src/backend/nix_backend/flake`, about 5,000 lines, built on
-mise's settings, tokio and reqwest) moves onto `mise-pkg-flake` later, and `mise nix
-<verb>` mirrors `jdix <verb>` one to one. The API is shaped for that move:
+mise's settings, tokio and reqwest) moves onto `mise-pkg-flake` later, and
+`mise nix <verb>` mirrors `jdix <verb>` one to one. The API is shaped for that move:
 
 - Settings arrive as a plain struct: store root, cache directory, substituters, trusted
   keys, offline, system. The crate never reads `nix.conf`, `jdix.toml`, environment
