@@ -90,6 +90,7 @@ impl Mirror {
                 .arg(url)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
+                .envs(super::proxy_env())
                 .output()?;
             let code = String::from_utf8_lossy(&status.stdout).to_string();
             let transient = code == "000" || code.starts_with('5') || !status.status.success();

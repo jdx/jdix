@@ -24,13 +24,20 @@ if [[ ! -f $archive ]]; then
 fi
 # Same release and digests as mise-pkg-nix-runtime's provisioning.
 echo "$digest  $archive" | sha256sum -c - >&2
-binary=$(bash "$here/build.sh")
+# REAL_FLAKES_BINARY: a tool built elsewhere, for a host with no Rust
+# toolchain (a sandboxed test box).
+binary=${REAL_FLAKES_BINARY:-$(bash "$here/build.sh")}
 mkdir -p "$data/git" "$data/nars" "$data/fetch"
 # Git runs without the operator's environment, global or system config,
 # so no credential helper, configured header or prompt can apply.
 home=$(mktemp -d)
 trap 'rm -rf -- "$home"' EXIT
-git=(env -i "PATH=$PATH" "HOME=$home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+# An HTTP proxy is kept: on a sandboxed test box it is the only way out.
+proxy=()
+for name in http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY; do
+    [[ -n ${!name:-} ]] && proxy+=("$name=${!name}")
+done
+git=(env -i "PATH=$PATH" "HOME=$home" "${proxy[@]}" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
      GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c protocol.version=2
      -c advice.detachedHead=false -c credential.helper= -c init.defaultBranch=main)
 while IFS=$'\t' read -r id slug commit _; do

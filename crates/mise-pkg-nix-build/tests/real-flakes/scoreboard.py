@@ -1531,7 +1531,7 @@ def stage_nix(ctx, ids):
 
 def git_env():
     return {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", **h.proxy_env()}
 
 
 def check_project(ctx, pid):
