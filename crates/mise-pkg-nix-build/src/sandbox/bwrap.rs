@@ -38,6 +38,15 @@ const ISOLATION: [&str; 16] = [
 ];
 
 impl SandboxHint {
+    /// The hint for a setup failure: its own message first, then the host.
+    fn for_failure(message: &str) -> Self {
+        if message.contains("Can't set hostname") {
+            Self::Hostname
+        } else {
+            Self::detect()
+        }
+    }
+
     fn detect() -> Self {
         Self::classify(
             |path| Path::new(path).exists(),
@@ -96,8 +105,8 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     match setup_failure(output.status.code(), &stderr) {
         Some(message) => Err(SandboxError::Setup {
+            hint: SandboxHint::for_failure(&message),
             message,
-            hint: SandboxHint::detect(),
         }),
         None => Ok(SandboxCheck::Unverified),
     }
@@ -727,11 +736,24 @@ mod tests {
         ] {
             assert!(text.contains(flag), "{text}");
         }
+        let hostname = SandboxError::Setup {
+            message: "bwrap: Can't set hostname to localhost: Operation not permitted".into(),
+            hint: SandboxHint::for_failure(
+                "bwrap: Can't set hostname to localhost: Operation not permitted",
+            ),
+        };
+        let text = hostname.to_string();
+        assert!(
+            text.contains("seccomp filter here refuses sethostname"),
+            "{text}"
+        );
+        assert!(text.contains("must allow sethostname"), "{text}");
         for hint in [
             SandboxHint::Docker,
             SandboxHint::Container,
             SandboxHint::AppArmor,
             SandboxHint::UserNamespacesDisabled,
+            SandboxHint::Hostname,
         ] {
             let text = hint.to_string();
             assert!(
