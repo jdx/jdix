@@ -205,7 +205,11 @@ pub(super) fn matched(store: &Path, objects: &[(&OsStr, u64, &str)]) -> Vec<bool
             .collect();
         work();
         // A helper that panicked leaves its jobs unchecked: match nothing.
-        if helpers.into_iter().any(|helper| helper.join().is_err()) {
+        // Every helper is joined, so that none's panic outlives the scope.
+        let panicked = helpers
+            .into_iter()
+            .fold(false, |panicked, helper| helper.join().is_err() | panicked);
+        if panicked {
             for failed in &failed {
                 failed.store(true, Ordering::Relaxed);
             }
