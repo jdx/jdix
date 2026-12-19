@@ -139,6 +139,10 @@ fn install_recursive_nar(
 /// times included, and hash it in full otherwise. This removes those
 /// records. Use it to check for corruption the metadata cannot show, such
 /// as bit rot on the device.
+///
+/// It waits for the installs into `store` that are running, so that none
+/// records a fingerprint after it returns. Do not call it from an install's
+/// callback: that install waits for the callback.
 pub fn forget_verbatim_fingerprints(store: &Path) -> io::Result<()> {
     fingerprint::forget_all(store)
 }

@@ -72,8 +72,14 @@ pub(crate) fn reuse(
     let Check::Fingerprint(manifest) = check else {
         return full();
     };
+    // Nothing vouches for a prefix that failed.
+    let discard = || {
+        if private_parent(manifest).is_ok() {
+            let _ = fs::remove_file(manifest);
+        }
+    };
     // The owner and permission checks of the full check.
-    crate::tree::check_prefix(prefix)?;
+    crate::tree::check_prefix(prefix).inspect_err(|_| discard())?;
     let binding = binding(prefix, closure);
     let before = walk(prefix, false);
     if let Ok(before) = &before
@@ -87,12 +93,7 @@ pub(crate) fn reuse(
         Ok(before) => private_parent(manifest).and_then(|parent| settle(&parent, before)),
         Err(_) => Err(unsupported("the prefix could not be walked")),
     };
-    let report = full().inspect_err(|_| {
-        // Nothing vouches for a prefix that failed.
-        if private_parent(manifest).is_ok() {
-            let _ = fs::remove_file(manifest);
-        }
-    })?;
+    let report = full().inspect_err(|_| discard())?;
     // Record only what was there throughout the check.
     if let (Ok(before), Ok(())) = (&before, settled)
         && snapshot(prefix).is_ok_and(|after| after == before.bytes)
@@ -322,8 +323,10 @@ fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::R
         flags,
         Mode::from_raw_mode(0o600),
     )?);
-    let written = file
-        .write_all(&bytes)
+    // The umask may have left it unreadable.
+    let written = rustix::fs::fchmod(&file, Mode::from_raw_mode(0o600))
+        .map_err(io::Error::from)
+        .and_then(|()| file.write_all(&bytes))
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::rename(&temporary, path));
     if written.is_err() {

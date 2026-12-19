@@ -438,6 +438,28 @@ fn forgetting_normalizes_the_store_path() {
     forget_verbatim_fingerprints(&fixture.store.join(".")).unwrap();
     assert!(!fixture.manifest().exists());
     assert_eq!(fixture.reuse().unwrap(), 1);
+    // A spelling that ends in `..` names the same store.
+    assert!(fixture.manifest().exists());
+    forget_verbatim_fingerprints(&fixture.object().join("..")).unwrap();
+    assert!(!fixture.manifest().exists());
+    assert_eq!(fixture.reuse().unwrap(), 1);
+}
+
+// Forgetting waits for the installs that hold the store, so that none
+// records after it returns.
+#[test]
+fn forgetting_waits_for_running_installs() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.reuse().unwrap(), 1);
+    let install = StoreLock::shared(File::open(&fixture.store).unwrap()).unwrap();
+    let store = fixture.store.clone();
+    let forget = std::thread::spawn(move || forget_verbatim_fingerprints(&store));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!forget.is_finished());
+    assert!(fixture.manifest().exists());
+    drop(install);
+    forget.join().unwrap().unwrap();
+    assert!(!fixture.manifest().exists());
 }
 
 // On macOS an ACL entry, possibly inherited, can let another user write a
