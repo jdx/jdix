@@ -291,8 +291,14 @@ fn activate(args: &[String]) -> Value {
         Ok(selection) => selection,
         Err(err) => return error_json("snapshot", &err),
     };
-    let revision =
-        LocalGitRevision::clean(rev, last_modified.parse().expect("lastModified"), None).unwrap();
+    let revision = match last_modified
+        .parse()
+        .map_err(|err: std::num::ParseIntError| err.to_string())
+        .and_then(|time| LocalGitRevision::clean(rev, time, None).map_err(|err| err.to_string()))
+    {
+        Ok(revision) => revision,
+        Err(err) => return error_json("snapshot", &err),
+    };
     let mut includes = |p: &Path| include.contains(p);
     let lookup = activations.lookup(
         &key,
@@ -306,26 +312,31 @@ fn activate(args: &[String]) -> Value {
     let miss = match lookup {
         Lookup::Hit(hit) => {
             // A shell activation needs only the payload. Building or
-            // entering the shell also decodes the derivation graph.
+            // entering the shell also decodes the derivation graph. A
+            // damaged result is a miss: evaluate and replace the entry.
             let decode = Instant::now();
-            let derivations = hit.resolved().map(|r| r.closure.derivations.len());
-            return json!({
-                "status": "ok",
-                "hit": true,
-                "drv_path": hit.drv_path(),
-                "derivations": derivations.map_err(|err| err.to_string()),
-                "timing": {
-                    "check_us": check_us,
-                    "decode_us": decode.elapsed().as_micros(),
-                    "total_us": start.elapsed().as_micros(),
-                },
-            });
+            match hit.resolved() {
+                Ok(resolved) => {
+                    return json!({
+                        "status": "ok",
+                        "hit": true,
+                        "drv_path": hit.drv_path(),
+                        "derivations": resolved.closure.derivations.len(),
+                        "timing": {
+                            "check_us": check_us,
+                            "decode_us": decode.elapsed().as_micros(),
+                            "total_us": start.elapsed().as_micros(),
+                        },
+                    });
+                }
+                Err(err) => format!("Damaged({err})"),
+            }
         }
         Lookup::Miss(miss) => format!("{miss:?}"),
     };
     let cache = DirCache(cache.into());
     let root = match git_snapshot(git) {
-        Ok(root) => root.with_read_trace(),
+        Ok(root) => root,
         Err(err) => return error_json("snapshot", &err),
     };
     let snapshot_us = start.elapsed().as_micros() - check_us;
@@ -336,20 +347,20 @@ fn activate(args: &[String]) -> Value {
     let inputs_us = start.elapsed().as_micros() - check_us - snapshot_us;
     let eval_start = Instant::now();
     let fetches = LockedFetches::new(&cache, LockedFetchPolicy::default(), offline);
-    let resolved = match root.resolve_installable_with_fetches(&inputs, system, selected, &fetches) {
+    let resolved = match root.resolve_installable_traced(&inputs, system, selected, Some(&fetches)) {
         Ok(resolved) => resolved,
         Err(err) => return error_json("eval", &err),
     };
     let eval_us = eval_start.elapsed().as_micros();
     let store_start = Instant::now();
     let stored = activations.store(&key, &root, &resolved, b"");
-    let reads = root.read_trace().unwrap_or_default();
+    let reads = resolved.reads();
     json!({
         "status": "ok",
         "hit": false,
         "miss": miss,
         "stored": format!("{stored:?}"),
-        "drv_path": resolved.closure.drv_path,
+        "drv_path": resolved.resolved().closure.drv_path,
         "reads": {
             "entries": reads.entries.len(),
             "listings": reads.listings.len(),

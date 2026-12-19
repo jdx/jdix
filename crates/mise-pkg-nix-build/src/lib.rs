@@ -80,7 +80,7 @@ pub use closure::SubstitutionReceipt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use closure::{DerivationImports, LocalBuildReceipt, LocalPackage, RecordedPlan};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use local::LocalFlake;
+pub use local::{LocalFlake, TracedResolution};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::ShallowGitSources;
 

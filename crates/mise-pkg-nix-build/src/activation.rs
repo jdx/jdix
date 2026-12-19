@@ -1,10 +1,11 @@
 //! Reuse an earlier evaluation of a local flake when nothing it read changed.
 //!
-//! A traced evaluation ([LocalFlake::with_read_trace]) records every path of
-//! the snapshot it looked up, listed or copied, whether it exposed the
-//! identity of the whole snapshot (its store path or `narHash`), which
-//! depends on every tracked file, and whether it forced Git metadata. [ActivationCache::store] saves that trace with the result and
-//! a stat fingerprint and SHA-256 for each file it read.
+//! A traced evaluation ([LocalFlake::resolve_installable_traced]) records
+//! every path of the snapshot it looked up, listed or copied, whether it
+//! exposed the identity of the whole snapshot (its store path or
+//! `narHash`), which depends on every tracked file, and whether it forced
+//! Git metadata. [ActivationCache::store] saves that trace with the result
+//! and a stat fingerprint and SHA-256 for each file it read.
 //! [ActivationCache::lookup] compares the host tree with the trace without
 //! taking a snapshot, fetching inputs or starting the evaluator. It
 //! rehashes only the files whose fingerprint changed.
@@ -14,21 +15,24 @@
 //! So the result depends only on the snapshot, its lock (and through it the
 //! locked inputs), the selection, the system, the closure profile, the
 //! Git metadata and the evaluator build, which the cache compares.
-//! Evaluations that read derivation outputs (import from derivation) are
-//! not cached. Any mismatch, unreadable entry or error is a miss, so the
+//! Evaluations that read derivation outputs (import from derivation) or
+//! fetched sources at evaluation time are not cached. Any mismatch, unreadable entry or error is a miss, so the
 //! caller evaluates again; a lookup never returns a stale result.
-use crate::{BuildError, ClosureProfile, Installable, LocalFlake, ResolvedInstallable};
+use crate::{
+    BuildError, ClosureProfile, Installable, LocalFlake, ResolvedInstallable, TracedResolution,
+};
 use mise_pkg_nix_eval::verified::{ClosureDerivation, FlakeClosure, LocalGitRevision};
 use mise_pkg_store::source::{Entry, LargeSource, SourceReads};
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -180,17 +184,18 @@ pub enum Miss {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Skipped {
-    /// The snapshot was not traced with [LocalFlake::with_read_trace].
-    Untraced,
     /// The evaluation read derivation outputs.
     Imports,
+    /// Evaluated code fetched a source, whose metadata comes from the
+    /// fetcher rather than the snapshot.
+    Fetches,
     /// The snapshot includes expanded Git submodules.
     Submodules,
-    /// The key does not describe this snapshot.
+    /// The key or the evaluation does not describe this snapshot.
     Key,
     /// A file the evaluation read changed after the snapshot was taken.
     Changed(String),
-    /// The entry would exceed 64 MiB.
+    /// The entry would exceed 64 MiB or the cache's limits.
     Size,
     /// The running executable could not be identified.
     Evaluator,
@@ -201,6 +206,9 @@ pub enum Skipped {
 impl ActivationCache {
     /// Open or create a private cache directory, which must not be inside
     /// any source root it caches. [Self::store] refuses roots that contain it.
+    /// The directory must belong to the current user and is made private.
+    /// Each ancestor must belong to the user or root and be writable by no
+    /// other user unless it is sticky, so no one else can replace entries.
     pub fn open(dir: &Path) -> io::Result<Self> {
         Self::with_limits(dir, ActivationLimits::default())
     }
@@ -212,8 +220,32 @@ impl ActivationCache {
             .mode(0o700)
             .create(dir)?;
         let dir = dir.canonicalize()?;
-        if !fs::metadata(&dir)?.is_dir() {
+        let meta = fs::metadata(&dir)?;
+        if !meta.is_dir() {
             return Err(io::Error::other("activation cache is not a directory"));
+        }
+        let user = rustix::process::geteuid().as_raw();
+        let group = rustix::process::getegid().as_raw();
+        if meta.uid() != user {
+            return Err(io::Error::other("activation cache belongs to another user"));
+        }
+        if meta.mode() & 0o077 != 0 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+        // Another user could replace the directory through a parent they
+        // can write. A sticky parent, such as /tmp, prevents that, and so
+        // does a group of the user's own.
+        for ancestor in dir.ancestors().skip(1) {
+            let meta = fs::metadata(ancestor)?;
+            let mode = meta.mode();
+            let sticky = mode & 0o1000 != 0;
+            let shared = mode & 0o002 != 0 || (mode & 0o020 != 0 && meta.gid() != group);
+            if (meta.uid() != user && meta.uid() != 0) || (shared && !sticky) {
+                return Err(io::Error::other(format!(
+                    "activation cache parent {} is writable by another user",
+                    ancestor.display()
+                )));
+            }
         }
         Ok(Self { dir, limits })
     }
@@ -240,18 +272,24 @@ impl ActivationCache {
         if !git_matches(&stored.git, source.git, stored.metadata) {
             return Lookup::Miss(Miss::Git);
         }
-        let mut host = Host::new(key.root, source.include, source.gitlinks);
+        let mut host = match Host::new(key.root, source.include, source.gitlinks) {
+            Ok(host) => host,
+            Err(miss) => return Lookup::Miss(miss),
+        };
         let refreshed = match host.check(&mut stored.facts) {
             Ok(refreshed) => refreshed,
             Err(miss) => return Lookup::Miss(miss),
         };
         if refreshed {
             // Save the fingerprints of files that were touched but kept
-            // their contents, so the next lookup need not hash them.
+            // their contents, so the next lookup need not hash them. Only
+            // replace this same entry, never one stored since.
             use std::os::unix::fs::FileExt;
             let mut section = vec![0; result.1 as usize];
-            if file.read_exact_at(&mut section, result.0).is_ok() {
-                let _ = self.write(key, &stored, &section);
+            if let Ok(meta) = file.metadata()
+                && file.read_exact_at(&mut section, result.0).is_ok()
+            {
+                let _ = self.write(key, &stored, &section, Some((meta.dev(), meta.ino())));
             }
         } else {
             touch(&path);
@@ -264,23 +302,25 @@ impl ActivationCache {
         }))
     }
 
-    /// Save a traced evaluation of `flake` and the caller's `payload`.
-    /// `resolved` must be the result of evaluating `flake` for `key`.
-    /// Returns `Ok(Err(_))` when the result cannot be cached; the caller
-    /// can still use it. Files the evaluation read are hashed again from
-    /// the host to bind their fingerprints to the snapshot's contents.
+    /// Save a traced evaluation of `flake` for `key` and the caller's
+    /// `payload`. Returns `Ok(Err(_))` when the result cannot be cached;
+    /// the caller can still use it. Files the evaluation read are hashed
+    /// again from the host to bind their fingerprints to the snapshot's
+    /// contents.
     pub fn store(
         &self,
         key: &ActivationKey<'_>,
         flake: &LocalFlake,
-        resolved: &ResolvedInstallable,
+        traced: &TracedResolution,
         payload: &[u8],
     ) -> Result<Result<(), Skipped>, BuildError> {
-        let Some(reads) = flake.read_trace() else {
-            return Ok(Err(Skipped::Untraced));
-        };
+        let resolved = traced.resolved();
+        let reads = traced.reads();
         if !resolved.closure.imported_outputs.is_empty() {
             return Ok(Err(Skipped::Imports));
+        }
+        if traced.fetched() {
+            return Ok(Err(Skipped::Fetches));
         }
         if flake.git().is_some_and(LocalGitRevision::has_submodules) {
             return Ok(Err(Skipped::Submodules));
@@ -295,7 +335,10 @@ impl ActivationCache {
             return Ok(Err(Skipped::Evaluator));
         };
         let source = flake.source()?;
-        let facts = match record(&source, &reads, key.root)? {
+        if source.nar_hash() != traced.snapshot() {
+            return Ok(Err(Skipped::Key));
+        }
+        let facts = match record(&source, reads, key.root)? {
             Ok(facts) => facts,
             Err(skipped) => return Ok(Err(skipped)),
         };
@@ -313,7 +356,7 @@ impl ActivationCache {
         let Some(section) = encode_result(resolved) else {
             return Ok(Err(Skipped::Size));
         };
-        match self.write(key, &stored, &section)? {
+        match self.write(key, &stored, &section, None)? {
             true => Ok(Ok(())),
             false => Ok(Err(Skipped::Size)),
         }
@@ -324,12 +367,21 @@ impl ActivationCache {
         self.dir.join(format!("{}.entry", hex(&digest)))
     }
 
-    // Write a header and an encoded result section in place of the entry.
-    fn write(&self, key: &ActivationKey<'_>, stored: &Header, section: &[u8]) -> io::Result<bool> {
+    // Write a header and an encoded result section in place of the entry,
+    // or only in place of the file `replaces` names by device and inode.
+    // Returns false if the entry does not fit or was not replaced.
+    fn write(
+        &self,
+        key: &ActivationKey<'_>,
+        stored: &Header,
+        section: &[u8],
+        replaces: Option<(u64, u64)>,
+    ) -> io::Result<bool> {
         let Some(header) = encode_header(stored) else {
             return Ok(false);
         };
-        if (header.len() + section.len()) as u64 > MAX_ENTRY {
+        let total = (header.len() + section.len()) as u64;
+        if total > MAX_ENTRY || total > self.limits.bytes || self.limits.entries == 0 {
             return Ok(false);
         }
         let path = self.entry_path(key);
@@ -349,13 +401,37 @@ impl ActivationCache {
             file.write_all(&header)?;
             file.write_all(section)?;
             drop(file);
-            fs::rename(&tmp, &path)
+            self.publish(&tmp, &path, replaces)
         })();
-        if result.is_err() {
+        if !matches!(result, Ok(true)) {
             let _ = fs::remove_file(&tmp);
         }
-        result?;
-        self.collect(&path);
+        if result? {
+            self.collect(&path);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    // Rename under the directory's lock, so a refresh can check that the
+    // entry it read is still the one in place.
+    fn publish(&self, tmp: &Path, path: &Path, replaces: Option<(u64, u64)>) -> io::Result<bool> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(self.dir.join(".lock"))?;
+        rustix::fs::flock(&lock, FlockOperation::LockExclusive)?;
+        if let Some(id) = replaces {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == id => {}
+                _ => return Ok(false),
+            }
+        }
+        fs::rename(tmp, path)?;
         Ok(true)
     }
 
@@ -417,7 +493,7 @@ fn read_header(path: &Path) -> io::Result<Option<OpenEntry>> {
     use std::os::unix::fs::FileExt;
     let file = match fs::OpenOptions::new()
         .read(true)
-        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
         .open(path)
     {
         Ok(file) => file,
@@ -564,15 +640,24 @@ struct Fingerprint {
     ctime: (i64, i64),
 }
 
+// Stat field types differ between platforms and architectures.
+fn unsigned<T: TryInto<u64>>(value: T) -> u64 {
+    value.try_into().unwrap_or(u64::MAX)
+}
+
+fn signed<T: TryInto<i64>>(value: T) -> i64 {
+    value.try_into().unwrap_or(i64::MIN)
+}
+
 impl Fingerprint {
-    fn of(meta: &fs::Metadata) -> Self {
+    fn of(stat: &Stat) -> Self {
         Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.size(),
-            mode: meta.mode(),
-            mtime: (meta.mtime(), meta.mtime_nsec()),
-            ctime: (meta.ctime(), meta.ctime_nsec()),
+            dev: unsigned(stat.st_dev),
+            ino: unsigned(stat.st_ino),
+            size: unsigned(stat.st_size),
+            mode: unsigned(stat.st_mode) as u32,
+            mtime: (signed(stat.st_mtime), signed(stat.st_mtime_nsec)),
+            ctime: (signed(stat.st_ctime), signed(stat.st_ctime_nsec)),
         }
     }
 
@@ -595,6 +680,16 @@ enum Kind {
     Symlink,
 }
 
+impl Kind {
+    fn of(entry: &Entry<'_>) -> Self {
+        match entry {
+            Entry::Directory => Self::Directory,
+            Entry::Regular { .. } => Self::File,
+            Entry::Symlink { .. } => Self::Symlink,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 struct Facts {
     nodes: BTreeMap<String, Node>,
@@ -602,82 +697,107 @@ struct Facts {
 }
 
 // Expand the trace against the snapshot the evaluation read. A file whose
-// host contents differ from the snapshot returns its path.
+// host contents differ from the snapshot skips the store.
 fn record(
     source: &LargeSource<'_>,
     reads: &SourceReads,
     root: &Path,
 ) -> Result<Result<Facts, Skipped>, BuildError> {
-    let mut nodes: BTreeSet<Vec<u8>> = reads.entries.clone();
-    let mut listings: BTreeSet<Vec<u8>> = reads.listings.clone();
-    let mut subtrees = reads.subtrees.clone();
-    if reads.identity {
-        subtrees.insert(Vec::new());
+    // Take nodes from the index itself rather than resolving each path
+    // again: the index can hold names that resolution rejects.
+    let index: BTreeMap<&[u8], Entry<'_>> = source.entries().collect();
+    let mut nodes: BTreeMap<&[u8], Option<Entry<'_>>> = BTreeMap::new();
+    for path in &reads.entries {
+        nodes.insert(path, index.get(path.as_slice()).copied());
     }
-    if !subtrees.is_empty() {
-        for (path, entry) in source.entries() {
-            if subtrees.iter().any(|tree| within(path, tree)) {
-                nodes.insert(path.to_vec());
+    let mut listings: BTreeSet<&[u8]> = reads.listings.iter().map(Vec::as_slice).collect();
+    let mut subtrees: BTreeSet<&[u8]> = reads.subtrees.iter().map(Vec::as_slice).collect();
+    if reads.identity {
+        subtrees.insert(b"");
+    }
+    // Expand each outermost subtree once. Its nodes are the contiguous run
+    // of indexed paths that start with it, less siblings such as `src-old`
+    // for `src`.
+    for tree in subtrees.iter().copied() {
+        let nested = !tree.is_empty()
+            && (subtrees.contains(b"".as_slice())
+                || tree
+                    .iter()
+                    .enumerate()
+                    .any(|(at, byte)| *byte == b'/' && subtrees.contains(&tree[..at])));
+        if nested {
+            continue;
+        }
+        for (path, entry) in index.range::<&[u8], _>(tree..) {
+            if !path.starts_with(tree) {
+                break;
+            }
+            if within(path, tree) {
+                nodes.insert(path, Some(*entry));
                 if matches!(entry, Entry::Directory) {
-                    listings.insert(path.to_vec());
+                    listings.insert(path);
                 }
             }
         }
     }
+    let mut host = Tree::open(root)?;
     let mut facts = Facts::default();
-    for path in nodes {
-        let Ok(text) = std::str::from_utf8(&path) else {
+    for (path, entry) in nodes {
+        let Ok(text) = std::str::from_utf8(path) else {
             return Ok(Err(Skipped::Path));
         };
-        let node = match source.resolve_metered(text, false, |_| Ok(())) {
-            Ok((resolved, _)) if resolved != text => {
-                return Err(BuildError::Invalid(format!(
-                    "traced path {text} is not canonical"
-                )));
-            }
-            Ok((_, Entry::Directory)) => Node::Directory,
-            Ok((_, Entry::Symlink { target })) => Node::Symlink(target.to_vec()),
-            Ok((
-                _,
-                Entry::Regular {
-                    contents,
-                    executable,
-                },
-            )) => {
+        let node = match entry {
+            None => Node::Absent,
+            Some(Entry::Directory) => Node::Directory,
+            Some(Entry::Symlink { target }) => Node::Symlink(target.to_vec()),
+            Some(Entry::Regular {
+                contents,
+                executable,
+            }) => {
                 let bytes = contents.bytes()?;
+                let size = bytes.len() as u64;
                 let sha256 = hex(&Sha256::digest(bytes));
-                match fingerprint(&root.join(OsStr::from_bytes(&path)), executable, &sha256)? {
+                match fingerprint(&mut host, path, executable, size, &sha256)? {
                     Some(stat) => Node::File {
                         executable,
-                        size: bytes.len() as u64,
+                        size,
                         sha256,
                         stat: (!stat.racy()).then_some(stat),
                     },
                     None => return Ok(Err(Skipped::Changed(text.to_owned()))),
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Node::Absent,
-            Err(err) => return Err(err.into()),
         };
         facts.nodes.insert(text.to_owned(), node);
     }
-    for path in listings {
-        let Ok(text) = std::str::from_utf8(&path) else {
-            return Ok(Err(Skipped::Path));
-        };
-        let mut children = Vec::new();
-        for (name, entry) in source.read_dir(text)? {
-            let kind = match entry {
-                Entry::Directory => Kind::Directory,
-                Entry::Regular { .. } => Kind::File,
-                Entry::Symlink { .. } => Kind::Symlink,
-            };
-            let Ok(name) = std::str::from_utf8(name) else {
+    if !listings.is_empty() {
+        let mut children: HashMap<&[u8], Vec<(&[u8], Kind)>> = HashMap::new();
+        for (path, entry) in &index {
+            if path.is_empty() {
+                continue;
+            }
+            let (parent, name) = split(path);
+            children
+                .entry(parent)
+                .or_default()
+                .push((name, Kind::of(entry)));
+        }
+        for path in listings {
+            let Ok(text) = std::str::from_utf8(path) else {
                 return Ok(Err(Skipped::Path));
             };
-            children.push((name.to_owned(), kind));
+            if !path.is_empty() && !matches!(index.get(path), Some(Entry::Directory)) {
+                return Ok(Err(Skipped::Path));
+            }
+            let mut listing = Vec::new();
+            for (name, kind) in children.get(path).into_iter().flatten() {
+                let Ok(name) = std::str::from_utf8(name) else {
+                    return Ok(Err(Skipped::Path));
+                };
+                listing.push((name.to_owned(), *kind));
+            }
+            facts.listings.insert(text.to_owned(), listing);
         }
-        facts.listings.insert(text.to_owned(), children);
     }
     Ok(Ok(facts))
 }
@@ -688,55 +808,138 @@ fn within(path: &[u8], tree: &[u8]) -> bool {
         || (path.starts_with(tree) && path.get(tree.len()) == Some(&b'/'))
 }
 
+// A path's parent directory and last component. The root's parent is "".
+fn split(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) => (&path[..slash], &path[slash + 1..]),
+        None => (b"", path),
+    }
+}
+
 // Hash the host file and return its stat if it still holds the bytes the
 // snapshot captured and did not change while being read.
-fn fingerprint(path: &Path, executable: bool, sha256: &str) -> io::Result<Option<Fingerprint>> {
-    let Some((before, digest)) = hash_file(path)? else {
+fn fingerprint(
+    host: &mut Tree,
+    path: &[u8],
+    executable: bool,
+    size: u64,
+    sha256: &str,
+) -> io::Result<Option<Fingerprint>> {
+    let (parent, name) = split(path);
+    let Some(dir) = host.dir(parent)? else {
         return Ok(None);
     };
-    let after = match fs::symlink_metadata(path) {
-        Ok(meta) => Fingerprint::of(&meta),
+    let Some((before, digest)) = hash_file(dir, name, size)? else {
+        return Ok(None);
+    };
+    let after = match rustix::fs::statat(dir, OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Fingerprint::of(&stat),
         Err(_) => return Ok(None),
     };
     let same = before == after && digest == sha256 && (before.mode & 0o100 != 0) == executable;
     Ok(same.then_some(before))
 }
 
-// Open without following links or blocking on a FIFO, then hash. Returns
-// None if the path is not a regular file.
-fn hash_file(path: &Path) -> io::Result<Option<(Fingerprint, String)>> {
-    let fd = match open(
-        path,
+// Open `name` in `dir` without following links or blocking on a FIFO and
+// hash it, reading at most `size` bytes and one more. Returns None unless
+// it is a regular file of exactly that size.
+fn hash_file(
+    dir: BorrowedFd<'_>,
+    name: &[u8],
+    size: u64,
+) -> io::Result<Option<(Fingerprint, String)>> {
+    use rustix::io::Errno;
+    let fd = match rustix::fs::openat(
+        dir,
+        OsStr::from_bytes(name),
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-            return Ok(None);
-        }
+        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::NXIO) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let mut file = File::from(fd);
-    let meta = file.metadata()?;
-    if !meta.is_file() {
+    let stat = rustix::fs::fstat(&fd)?;
+    let fingerprint = Fingerprint::of(&stat);
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || fingerprint.size != size {
         return Ok(None);
     }
+    let mut file = File::from(fd).take(size.saturating_add(1));
     let mut hash = Sha256::new();
     let mut buf = vec![0; 64 << 10];
+    let mut total = 0u64;
     loop {
         let read = file.read(&mut buf)?;
         if read == 0 {
             break;
         }
+        total += read as u64;
         hash.update(&buf[..read]);
     }
-    Ok(Some((Fingerprint::of(&meta), hex(&hash.finalize()))))
+    if total != size {
+        return Ok(None);
+    }
+    Ok(Some((fingerprint, hex(&hash.finalize()))))
+}
+
+// Directories of the host tree, each opened relative to its parent without
+// following links, so no later step can resolve outside the root.
+struct Tree {
+    dirs: HashMap<Vec<u8>, OwnedFd>,
+}
+
+impl Tree {
+    fn open(root: &Path) -> io::Result<Self> {
+        let fd = rustix::fs::open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(Self {
+            dirs: HashMap::from([(Vec::new(), fd)]),
+        })
+    }
+
+    // The directory at `path`, or None if a component is not one.
+    fn dir(&mut self, path: &[u8]) -> io::Result<Option<BorrowedFd<'_>>> {
+        Ok(if self.ensure(path)? {
+            self.dirs.get(path).map(AsFd::as_fd)
+        } else {
+            None
+        })
+    }
+
+    fn ensure(&mut self, path: &[u8]) -> io::Result<bool> {
+        use rustix::io::Errno;
+        if self.dirs.contains_key(path) {
+            return Ok(true);
+        }
+        if path.is_empty() {
+            return Ok(false);
+        }
+        let (parent, name) = split(path);
+        if !self.ensure(parent)? {
+            return Ok(false);
+        }
+        let fd = match rustix::fs::openat(
+            &self.dirs[parent],
+            OsStr::from_bytes(name),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        self.dirs.insert(path.to_vec(), fd);
+        Ok(true)
+    }
 }
 
 // The host tree seen through the caller's selection, as a snapshot would
 // capture it now. Views are memoized for one lookup.
 struct Host<'a> {
-    root: &'a Path,
+    tree: Tree,
     include: &'a mut dyn FnMut(&Path) -> bool,
     gitlinks: &'a BTreeSet<PathBuf>,
     views: HashMap<Vec<u8>, View>,
@@ -746,23 +949,27 @@ struct Host<'a> {
 enum View {
     Absent,
     Directory,
-    File(fs::Metadata),
+    File(Fingerprint),
     Symlink(Vec<u8>),
     Unsupported,
 }
 
+fn host_error(err: impl std::fmt::Display) -> Miss {
+    Miss::Error(err.to_string())
+}
+
 impl<'a> Host<'a> {
     fn new(
-        root: &'a Path,
+        root: &Path,
         include: &'a mut dyn FnMut(&Path) -> bool,
         gitlinks: &'a BTreeSet<PathBuf>,
-    ) -> Self {
-        Self {
-            root,
+    ) -> Result<Self, Miss> {
+        Ok(Self {
+            tree: Tree::open(root).map_err(host_error)?,
             include,
             gitlinks,
             views: HashMap::new(),
-        }
+        })
     }
 
     // Returns whether any fingerprint was refreshed.
@@ -783,7 +990,6 @@ impl<'a> Host<'a> {
                     },
                     View::File(current),
                 ) => {
-                    let current = Fingerprint::of(&current);
                     if (current.mode & 0o100 != 0) != *executable || current.size != *size {
                         return Err(changed());
                     }
@@ -791,8 +997,11 @@ impl<'a> Host<'a> {
                         continue;
                     }
                     // Touched, replaced or recently written: compare contents.
-                    let host = self.root.join(path);
-                    match hash_file(&host) {
+                    let (parent, name) = split(path.as_bytes());
+                    let Some(dir) = self.tree.dir(parent).map_err(host_error)? else {
+                        return Err(changed());
+                    };
+                    match hash_file(dir, name, *size) {
                         Ok(Some((now, digest))) if now == current && digest == *sha256 => {
                             if !now.racy() {
                                 *stat = Some(now);
@@ -800,7 +1009,7 @@ impl<'a> Host<'a> {
                             }
                         }
                         Ok(_) => return Err(changed()),
-                        Err(err) => return Err(Miss::Error(err.to_string())),
+                        Err(err) => return Err(host_error(err)),
                     }
                 }
                 _ => return Err(changed()),
@@ -824,19 +1033,13 @@ impl<'a> Host<'a> {
     }
 
     fn compute(&mut self, path: &[u8]) -> Result<View, Miss> {
-        let host = self.root.join(OsStr::from_bytes(path));
+        use rustix::io::Errno;
+        // The root was opened as a directory without following a link.
         if path.is_empty() {
-            return match fs::symlink_metadata(&host) {
-                Ok(meta) if meta.is_dir() => Ok(View::Directory),
-                Ok(_) => Ok(View::Unsupported),
-                Err(err) => Err(Miss::Error(err.to_string())),
-            };
+            return Ok(View::Directory);
         }
         let relative = Path::new(OsStr::from_bytes(path));
-        let parent = match path.iter().rposition(|&b| b == b'/') {
-            Some(slash) => &path[..slash],
-            None => b"",
-        };
+        let (parent, name) = split(path);
         // A gitlink is captured as an empty directory.
         if !matches!(self.view(parent)?, View::Directory)
             || self.gitlinks.contains(Path::new(OsStr::from_bytes(parent)))
@@ -844,31 +1047,27 @@ impl<'a> Host<'a> {
         {
             return Ok(View::Absent);
         }
-        let meta = match fs::symlink_metadata(&host) {
-            Ok(meta) => meta,
-            Err(err)
-                if err.kind() == io::ErrorKind::NotFound
-                    || err.kind() == io::ErrorKind::NotADirectory =>
-            {
-                return Ok(View::Absent);
-            }
-            Err(err) => return Err(Miss::Error(err.to_string())),
+        let is_gitlink = self.gitlinks.contains(relative);
+        let Some(dir) = self.tree.dir(parent).map_err(host_error)? else {
+            return Ok(View::Absent);
         };
-        if self.gitlinks.contains(relative) {
+        let name = OsStr::from_bytes(name);
+        let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT | Errno::NOTDIR) => return Ok(View::Absent),
+            Err(err) => return Err(host_error(err)),
+        };
+        if is_gitlink {
             return Ok(View::Directory);
         }
-        let kind = meta.file_type();
-        Ok(if kind.is_dir() {
-            View::Directory
-        } else if kind.is_file() {
-            View::File(meta)
-        } else if kind.is_symlink() {
-            match fs::read_link(&host) {
-                Ok(target) => View::Symlink(target.into_os_string().into_vec()),
-                Err(err) => return Err(Miss::Error(err.to_string())),
-            }
-        } else {
-            View::Unsupported
+        Ok(match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => View::Directory,
+            FileType::RegularFile => View::File(Fingerprint::of(&stat)),
+            FileType::Symlink => match rustix::fs::readlinkat(dir, name, Vec::new()) {
+                Ok(target) => View::Symlink(target.into_bytes()),
+                Err(err) => return Err(host_error(err)),
+            },
+            _ => View::Unsupported,
         })
     }
 
@@ -880,12 +1079,24 @@ impl<'a> Host<'a> {
         if !path.is_empty() && self.gitlinks.contains(Path::new(path)) {
             return Ok(Vec::new());
         }
-        let host = self.root.join(path);
-        let dir = fs::read_dir(&host).map_err(|err| Miss::Error(err.to_string()))?;
+        let Some(dir) = self.tree.dir(path.as_bytes()).map_err(host_error)? else {
+            return Err(changed());
+        };
+        // A fresh descriptor, so the listing starts at the beginning.
+        let fd = rustix::fs::openat(
+            dir,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(host_error)?;
         let mut names = Vec::new();
-        for item in dir {
-            let item = item.map_err(|err| Miss::Error(err.to_string()))?;
-            names.push(item.file_name().as_bytes().to_vec());
+        for item in Dir::new(fd).map_err(host_error)? {
+            let item = item.map_err(host_error)?;
+            let name = item.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(name.to_vec());
+            }
         }
         names.sort_unstable();
         let mut children = Vec::new();

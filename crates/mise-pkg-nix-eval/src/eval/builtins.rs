@@ -620,6 +620,8 @@ impl<'a> Eval<'a> {
         else {
             return Ok(None);
         };
+        // Only a plain string: a string with context, such as a nested
+        // flake's outPath, is forced so its result keeps that context.
         let Thunk::Done(Head::String(plain)) = &self.heap[value] else {
             return Ok(None);
         };

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod imports;
 
@@ -21,7 +21,6 @@ pub struct LocalFlake {
     git: Option<LocalGitRevision>,
     profile: ClosureProfile,
     omitted_gitlinks: bool,
-    trace: Option<Arc<SourceTrace>>,
 }
 
 impl LocalFlake {
@@ -97,7 +96,6 @@ impl LocalFlake {
             git: None,
             omitted_gitlinks: !gitlinks.is_empty(),
             profile: ClosureProfile::default(),
-            trace: None,
         })
     }
 
@@ -125,22 +123,6 @@ impl LocalFlake {
     pub fn with_closure_profile(mut self, profile: ClosureProfile) -> Self {
         self.profile = profile;
         self
-    }
-
-    /// Record which parts of the snapshot every later evaluation of it reads,
-    /// for [crate::activation::ActivationCache::store]. Reads made directly
-    /// through [Self::source] are not recorded. Recording costs a little
-    /// memory per distinct path and grants nothing.
-    #[must_use]
-    pub fn with_read_trace(mut self) -> Self {
-        self.trace = Some(Arc::new(SourceTrace::new()));
-        self
-    }
-
-    /// What evaluations of this snapshot have read so far, or `None` without
-    /// [Self::with_read_trace].
-    pub fn read_trace(&self) -> Option<SourceReads> {
-        self.trace.as_ref().map(|trace| trace.reads())
     }
 
     pub(crate) fn flake_dir(&self) -> &str {
@@ -372,16 +354,104 @@ impl LocalFlake {
         )
     }
 
+    /// Like [Self::resolve_installable_with_fetches], recording which parts
+    /// of the snapshot this evaluation reads, for
+    /// [crate::activation::ActivationCache::store]. Recording costs a little
+    /// memory per distinct path and grants nothing.
+    pub fn resolve_installable_traced(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        fetcher: Option<&dyn crate::LockedFetcher>,
+    ) -> Result<TracedResolution, BuildError> {
+        let trace = SourceTrace::new();
+        let root = self.bound_source(inputs)?.traced(&trace);
+        let snapshot = root.nar_hash().to_owned();
+        let counted = fetcher.map(|inner| Counted {
+            inner,
+            used: AtomicBool::new(false),
+        });
+        let resolved = inputs.resolve_installable_at(
+            &root,
+            &self.flake_dir,
+            system,
+            installable,
+            SourceOptions {
+                fetcher: counted
+                    .as_ref()
+                    .map(|fetcher| fetcher as &dyn crate::LockedFetcher),
+                ..self.source_options()
+            },
+        )?;
+        Ok(TracedResolution {
+            resolved,
+            reads: trace.reads(),
+            snapshot,
+            fetched: counted.is_some_and(|fetcher| fetcher.used.into_inner()),
+        })
+    }
+
     fn bound_source(&self, inputs: &FetchedSources) -> Result<LargeSource<'_>, BuildError> {
         if self.lock != inputs.lock() {
             return Err(BuildError::Invalid(
                 "local flake lock does not match fetched inputs".into(),
             ));
         }
-        let source = self.source()?;
-        Ok(match &self.trace {
-            Some(trace) => source.traced(trace),
-            None => source,
-        })
+        Ok(self.source()?)
+    }
+}
+
+/// An evaluation result and the parts of the snapshot that evaluation
+/// read, from [LocalFlake::resolve_installable_traced].
+#[derive(Debug)]
+pub struct TracedResolution {
+    resolved: ResolvedInstallable,
+    reads: SourceReads,
+    snapshot: String,
+    fetched: bool,
+}
+
+impl TracedResolution {
+    /// The evaluation result.
+    pub fn resolved(&self) -> &ResolvedInstallable {
+        &self.resolved
+    }
+
+    /// Take the evaluation result.
+    pub fn into_resolved(self) -> ResolvedInstallable {
+        self.resolved
+    }
+
+    /// What the evaluation read from the snapshot.
+    pub fn reads(&self) -> &SourceReads {
+        &self.reads
+    }
+
+    // The NAR hash of the snapshot that was evaluated.
+    pub(crate) fn snapshot(&self) -> &str {
+        &self.snapshot
+    }
+
+    // Whether evaluated code fetched a locked source, whose metadata
+    // (such as a tarball's lastModified) comes from the fetcher.
+    pub(crate) fn fetched(&self) -> bool {
+        self.fetched
+    }
+}
+
+// Notes whether evaluated code fetched anything.
+struct Counted<'a> {
+    inner: &'a dyn crate::LockedFetcher,
+    used: AtomicBool,
+}
+
+impl crate::LockedFetcher for Counted<'_> {
+    fn fetch(
+        &self,
+        request: &crate::LockedFetch,
+    ) -> Result<mise_pkg_nix_eval::verified::FetchedArchive<'_>, String> {
+        self.used.store(true, Ordering::Relaxed);
+        self.inner.fetch(request)
     }
 }

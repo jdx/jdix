@@ -3,7 +3,8 @@ use mise_pkg_nix_build::activation::{
     ActivationCache, ActivationKey, ActivationLimits, ActivationSource, Lookup, Miss, Skipped,
 };
 use mise_pkg_nix_build::{
-    ClosureProfile, Installable, LocalFlake, LocalGitRevision, ResolvedInstallable,
+    ClosureProfile, FetchedArchive, Installable, LocalFlake, LocalGitRevision, LockedFetch,
+    LockedFetcher, ResolvedInstallable, TracedResolution,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -125,8 +126,7 @@ impl Project {
             |path| !untracked.contains(path),
             &self.gitlinks,
         )
-        .unwrap()
-        .with_read_trace();
+        .unwrap();
         match &self.git {
             Some(git) if git.is_dirty() => flake
                 .with_dirty_git_revision(git.revision(), git.last_modified())
@@ -140,20 +140,12 @@ impl Project {
 
     fn evaluate(&self, installable: Installable<'_>, system: &str) -> ResolvedInstallable {
         let flake = self.snapshot();
-        let inputs = flake.fetch(no_network).unwrap();
-        let resolved = flake
-            .resolve_installable(&inputs, system, installable)
-            .unwrap();
+        let traced = traced(&flake, system, installable);
         self.cache()
-            .store(
-                &self.key(installable, system),
-                &flake,
-                &resolved,
-                b"payload",
-            )
+            .store(&self.key(installable, system), &flake, &traced, b"payload")
             .unwrap()
             .unwrap();
-        resolved
+        traced.into_resolved()
     }
 
     fn lookup(&self, installable: Installable<'_>, system: &str) -> Lookup {
@@ -190,6 +182,13 @@ impl Project {
 }
 
 const DEFAULT: Installable<'static> = Installable::Package("");
+
+fn traced(flake: &LocalFlake, system: &str, installable: Installable<'_>) -> TracedResolution {
+    let inputs = flake.fetch(no_network).unwrap();
+    flake
+        .resolve_installable_traced(&inputs, system, installable, None)
+        .unwrap()
+}
 
 fn changed(path: &str) -> Miss {
     Miss::Changed(path.into())
@@ -401,15 +400,15 @@ fn a_damaged_entry_is_a_miss_and_is_replaced() {
 fn concurrent_writers_and_readers_see_whole_entries() {
     let project = Project::new();
     let flake = project.snapshot();
-    let inputs = flake.fetch(no_network).unwrap();
-    let resolved = flake.resolve_installable(&inputs, SYSTEM, DEFAULT).unwrap();
+    let traced = traced(&flake, SYSTEM, DEFAULT);
+    let resolved = traced.resolved();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 let cache = project.cache();
                 for _ in 0..20 {
                     cache
-                        .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"payload")
+                        .store(&project.key(DEFAULT, SYSTEM), &flake, &traced, b"payload")
                         .unwrap()
                         .unwrap();
                 }
@@ -417,45 +416,42 @@ fn concurrent_writers_and_readers_see_whole_entries() {
             scope.spawn(|| {
                 for _ in 0..40 {
                     match project.lookup(DEFAULT, SYSTEM) {
-                        Lookup::Hit(hit) => assert_eq!(hit.resolved().unwrap(), resolved),
+                        Lookup::Hit(hit) => assert_eq!(&hit.resolved().unwrap(), resolved),
                         Lookup::Miss(miss) => assert_eq!(miss, Miss::Absent),
                     }
                 }
             });
         }
     });
-    assert_eq!(project.hit(DEFAULT), resolved);
+    assert_eq!(&project.hit(DEFAULT), resolved);
     let leftovers = fs::read_dir(project.cache_dir.path().join("activation"))
         .unwrap()
         .filter(|item| {
-            !item
-                .as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".entry")
+            let name = item.as_ref().unwrap().file_name();
+            let name = name.to_string_lossy();
+            !name.ends_with(".entry") && name != ".lock"
         })
         .count();
     assert_eq!(leftovers, 0);
 }
 
 #[test]
-fn store_refuses_untraced_snapshots_and_keys_for_other_snapshots() {
+fn store_refuses_results_and_keys_for_other_snapshots() {
     let project = Project::new();
-    let flake = LocalFlake::snapshot(&project.root, |_| true).unwrap();
-    let inputs = flake.fetch(no_network).unwrap();
-    let resolved = flake.resolve_installable(&inputs, SYSTEM, DEFAULT).unwrap();
+    let flake = project.snapshot();
+    let resolved = traced(&flake, SYSTEM, DEFAULT);
     let cache = project.cache();
+    // A result traced from another snapshot cannot be bound to this one.
+    project.write("extra.txt", "not in the evaluated snapshot");
+    let other = project.snapshot();
+    fs::remove_file(project.root.join("extra.txt")).unwrap();
     assert_eq!(
         cache
-            .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"")
+            .store(&project.key(DEFAULT, SYSTEM), &other, &resolved, b"")
             .unwrap(),
-        Err(Skipped::Untraced)
+        Err(Skipped::Key)
     );
-    let traced = project.snapshot();
-    traced
-        .resolve_installable(&inputs, SYSTEM, DEFAULT)
-        .unwrap();
+    let traced = flake;
     let mut key = project.key(DEFAULT, SYSTEM);
     key.flake_dir = "sub";
     assert_eq!(
@@ -484,8 +480,7 @@ fn store_refuses_untraced_snapshots_and_keys_for_other_snapshots() {
 fn the_oldest_entries_are_collected() {
     let project = Project::new();
     let flake = project.snapshot();
-    let inputs = flake.fetch(no_network).unwrap();
-    let resolved = flake.resolve_installable(&inputs, SYSTEM, DEFAULT).unwrap();
+    let resolved = traced(&flake, SYSTEM, DEFAULT);
     let cache = ActivationCache::with_limits(
         &project.cache_dir.path().join("activation"),
         ActivationLimits {
@@ -502,6 +497,7 @@ fn the_oldest_entries_are_collected() {
     }
     let entries = fs::read_dir(project.cache_dir.path().join("activation"))
         .unwrap()
+        .filter(|item| item.as_ref().unwrap().file_name() != ".lock")
         .count();
     assert_eq!(entries, 2);
 }
@@ -666,15 +662,14 @@ fn nested_flakes_and_gitlinks_follow_the_snapshot_rules() {
     }
     let flake =
         LocalFlake::snapshot_at_with_gitlinks(&project.root, "sub", |_| true, &project.gitlinks)
-            .unwrap()
-            .with_read_trace();
-    let inputs = flake.fetch(no_network).unwrap();
-    let resolved = flake.resolve_installable(&inputs, SYSTEM, DEFAULT).unwrap();
+            .unwrap();
+    let traced = traced(&flake, SYSTEM, DEFAULT);
     let cache = project.cache();
     cache
-        .store(&key(&project), &flake, &resolved, b"")
+        .store(&key(&project), &flake, &traced, b"")
         .unwrap()
         .unwrap();
+    let resolved = traced.into_resolved();
     let lookup = |p: &Project| {
         let mut include = |_: &Path| true;
         cache.lookup(
@@ -695,4 +690,153 @@ fn nested_flakes_and_gitlinks_follow_the_snapshot_rules() {
     project.write("data.txt", "data");
     project.gitlinks.clear();
     assert_eq!(lookup(&project).miss(), Some(changed("vendor/lib")));
+}
+
+#[test]
+fn entries_that_cannot_fit_the_limits_are_not_kept() {
+    let project = Project::new();
+    let flake = project.snapshot();
+    let resolved = traced(&flake, SYSTEM, DEFAULT);
+    let dir = project.cache_dir.path().join("activation");
+    for limits in [
+        ActivationLimits {
+            entries: 0,
+            bytes: u64::MAX,
+        },
+        ActivationLimits {
+            entries: 8,
+            bytes: 16,
+        },
+    ] {
+        let cache = ActivationCache::with_limits(&dir, limits).unwrap();
+        assert_eq!(
+            cache
+                .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"")
+                .unwrap(),
+            Err(Skipped::Size),
+            "{limits:?}"
+        );
+        assert!(matches!(project.miss(DEFAULT), Miss::Absent));
+    }
+}
+
+#[test]
+fn the_cache_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new();
+    let dir = project.cache_dir.path().join("activation");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    ActivationCache::open(&dir).unwrap();
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    // Another user could replace a cache below a parent anyone can write.
+    let shared = project.cache_dir.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(ActivationCache::open(&shared.join("activation")).is_err());
+    // A sticky parent, such as /tmp, prevents that.
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    ActivationCache::open(&shared.join("activation")).unwrap();
+}
+
+#[test]
+fn an_entry_that_is_not_a_regular_file_is_a_miss() {
+    let project = Project::new();
+    project.evaluate(DEFAULT, SYSTEM);
+    let dir = project.cache_dir.path().join("activation");
+    let entry = fs::read_dir(&dir)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "entry"))
+        .unwrap();
+    fs::remove_file(&entry).unwrap();
+    // A FIFO without a writer must not block the lookup.
+    let status = std::process::Command::new("mkfifo")
+        .arg(&entry)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(project.miss(DEFAULT), Miss::Unreadable);
+}
+
+#[test]
+fn names_that_path_resolution_rejects_are_recorded_from_the_index() {
+    let project = Project::new();
+    project.write("note:old", "kept");
+    project.write(
+        "flake.nix",
+        r#"{
+  outputs = { self }: {
+    packages.x86_64-linux.default = builtins.derivation {
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ self.narHash ];
+    };
+  };
+}
+"#,
+    );
+    let resolved = project.evaluate(DEFAULT, SYSTEM);
+    assert_eq!(project.hit(DEFAULT), resolved);
+    project.write("note:old", "edited");
+    assert_eq!(project.miss(DEFAULT), changed("note:old"));
+}
+
+#[test]
+fn evaluations_that_fetch_are_not_cached() {
+    // The fetcher supplies metadata, such as a tarball's lastModified,
+    // that no traced file covers.
+    const URL: &str = "https://example.com/tree-sitter.json";
+    const HASH: &str = "sha256-QMeo4s//veIq3I4siKqBWPU617n+nsMXGUwDX6LNG28=";
+    struct File(Vec<u8>);
+    impl LockedFetcher for File {
+        fn fetch(&self, _: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+            Ok(FetchedArchive {
+                nar: &self.0,
+                nar_hash: HASH,
+                last_modified: 0,
+            })
+        }
+    }
+    let fetcher = File(
+        mise_pkg_store::source::TarballLimits::default()
+            .pin_file(br#"{"metadata":{"version":"4.2.0"}}"#, HASH)
+            .unwrap()
+            .resident_nar()
+            .unwrap()
+            .to_vec(),
+    );
+    let project = Project::new();
+    project.write(
+        "flake.nix",
+        &format!(
+            r#"{{
+  outputs = {{ self }}: {{
+    packages.x86_64-linux.default = builtins.derivation {{
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "${{builtins.fetchTree {{ type = "file"; url = "{URL}"; narHash = "{HASH}"; }}}}" ];
+    }};
+  }};
+}}
+"#
+        ),
+    );
+    let flake = project.snapshot();
+    let inputs = flake.fetch(no_network).unwrap();
+    let resolved = flake
+        .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, Some(&fetcher))
+        .unwrap();
+    assert_eq!(
+        project
+            .cache()
+            .store(&project.key(DEFAULT, SYSTEM), &flake, &resolved, b"")
+            .unwrap(),
+        Err(Skipped::Fetches)
+    );
 }

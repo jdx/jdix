@@ -474,14 +474,15 @@ a derivation. Nix reports the latter from the `--apply` probe as a missing
 ## Warm activation
 
 `activate` measures the activation cache (`mise_pkg_nix_build::activation`).
-It takes the arguments of `eval` with an activation directory in place of
-`<out.json>` before the system: `activate <nars> <dir> <system> <kind>
-<name> <project> <tracked> <rev> <lastModified>`. It looks up the
-selection in `<dir>`. On a miss it snapshots with a read trace, verifies
-the inputs offline from `<nars>`, evaluates without import from
-derivation and stores the result. It prints whether it hit, which source
-reads the evaluation made and the time of each step. On a hit,
-`check_us` covers comparing the traced files with the checkout and
-`decode_us` reading the saved derivation graph. Run it twice against
-the same directory to compare a warm evaluation with a cache hit, then
-touch or edit tracked files to see what invalidates the entry.
+It takes the arguments of `eval` without `<out.json>` and with an
+activation directory right after `<nars>`: `activate <nars> <dir> <system>
+<kind> <name> <project> <tracked> <rev> <lastModified>`. It looks up the
+selection in `<dir>`. On a miss, or when a hit's saved result is damaged,
+it snapshots, verifies the inputs offline from `<nars>`, evaluates with a
+read trace and without import from derivation and stores the result. It
+prints whether it hit, which source reads the evaluation made and the time
+of each step. On a hit, `check_us` covers comparing the traced files with
+the checkout and `decode_us` reading the saved derivation graph. Start
+with an empty `<dir>` and run it twice to compare a warm evaluation with a
+cache hit, then touch or edit tracked files to see what invalidates the
+entry.
