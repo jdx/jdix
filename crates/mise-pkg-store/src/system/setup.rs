@@ -856,7 +856,10 @@ pub fn status_for(host: &Host) -> Status {
             Err(refusal) => Status::Broken(refusal),
         };
     }
-    if done == 0 {
+    // On macOS an empty /nix mount point outlives a teardown until the next
+    // reboot. On its own it is nothing set up.
+    let leftover = |step: &Step| host.macos.is_some() && step.check == Check::Exists("/nix");
+    if plan.steps.iter().all(|step| !step.done || leftover(step)) {
         return Status::Absent;
     }
     let reboot = host
