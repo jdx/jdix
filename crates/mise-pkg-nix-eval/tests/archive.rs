@@ -331,6 +331,25 @@ fn appended_names_over_255_bytes_stay_lexical_as_in_nix_2_36() {
         ),
         Ok(Value::Bool(true))
     );
+    // Non-canonical joins stay refused, even where .. removes the long name.
+    for refused in [r#"./lib + "/${l}/../n""#, r#"./lib + "/./${l}""#] {
+        assert_eq!(eval(refused), Err(Error::InvalidSourcePath), "{refused}");
+    }
+    // A short suffix can extend the base's own name past 255 bytes.
+    assert_eq!(
+        eval(
+            r#"let short = builtins.substring 0 254 l; in
+            builtins.stringLength (baseNameOf (./lib + short)) == 257"#
+        ),
+        Ok(Value::Bool(true))
+    );
+    // /. + text is limited by its canonical result, not by its input.
+    assert_eq!(
+        eval(
+            r#"builtins.stringLength (toString (/. + ("/" + l + "/" + builtins.substring 0 210 l))) == 512"#
+        ),
+        Ok(Value::Bool(true))
+    );
     for read in [
         "builtins.readFile long",
         "import long",

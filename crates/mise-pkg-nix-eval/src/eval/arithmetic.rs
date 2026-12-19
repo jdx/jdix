@@ -152,10 +152,7 @@ impl<'a> Eval<'a> {
                     _ => unreachable!("matched above"),
                 };
                 self.charge(128 + base.len() + suffix.len())?;
-                if suffix.contains('\0') || base.len() + suffix.len() > crate::bundle::MAX_PATH {
-                    return Err(Error::InvalidSourcePath);
-                }
-                let joined = crate::parse::canonical_absolute(&format!("{base}{suffix}"));
+                let joined = lexical_join(&format!("{base}{suffix}"))?;
                 // Keep the origin through intermediate joins, such as
                 // dirOf ./. + "/" + baseNameOf ./., which pass through /nix/store.
                 if let Some(path) = &origin {
@@ -184,35 +181,56 @@ impl<'a> Eval<'a> {
 #[cfg(feature = "verified-sources")]
 impl<'a> Eval<'a> {
     /// `path + text` in an archive. Nix joins lexically and checks names
-    /// only when it reads. No file has a component over 255 bytes, so such
-    /// a join is an inert lexical path with the same text, as `toString`
-    /// shows it. Anything else that is not a valid store name still fails.
+    /// only when it reads. No file has a component over 255 bytes, so a
+    /// join whose only fault is such a component, possibly the base's own
+    /// name extended by the text, is an inert lexical path with the text
+    /// `toString` shows. Non-canonical joins (`.`, `..`, `//`) and other
+    /// invalid names still fail, as for short names.
     fn append_to_path(
         &mut self,
         base: Rc<crate::bundle::SourcePath>,
         suffix: &str,
     ) -> Result<Head<'a>> {
-        match base.append_archive_path(suffix) {
-            Ok(path) => Ok(Head::Path(Rc::new(path))),
-            Err(Error::InvalidSourcePath)
-                if !suffix.contains('\0') && suffix.split('/').any(|part| part.len() > 255) =>
-            {
-                let (tree, relative) = base.target();
-                let (_, root) = self.archive(tree)?;
-                let text = if relative.is_empty() {
-                    format!("{root}{suffix}")
-                } else {
-                    format!("{root}/{relative}{suffix}")
-                };
-                if text.len() > crate::bundle::MAX_PATH {
-                    return Err(Error::InvalidSourcePath);
-                }
-                Ok(Head::LexicalPath(
-                    crate::parse::canonical_absolute(&text).into(),
-                    None,
-                ))
+        let error = match base.append_archive_path(suffix) {
+            Ok(path) => return Ok(Head::Path(Rc::new(path))),
+            Err(error @ Error::InvalidSourcePath) => error,
+            Err(error) => return Err(error),
+        };
+        let (tree, relative) = base.target();
+        let joined = if relative.is_empty() {
+            match suffix.strip_prefix('/') {
+                Some(rest) => rest.to_owned(),
+                None => return Err(error),
             }
-            Err(error) => Err(error),
+        } else {
+            format!("{relative}{suffix}")
+        };
+        let ordinary = !joined.contains(['\0', '\\', ':'])
+            && joined
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."));
+        if !ordinary || !joined.split('/').any(|part| part.len() > 255) {
+            return Err(error);
         }
+        let (_, root) = self.archive(tree)?;
+        let text = format!("{root}/{joined}");
+        if text.len() > crate::bundle::MAX_PATH {
+            return Err(error);
+        }
+        Ok(Head::LexicalPath(text.into(), None))
     }
+}
+
+/// The canonical text of a lexical join. Its input is bounded by the work
+/// already charged, and its result by the longest path an archive allows.
+#[cfg(feature = "verified-sources")]
+fn lexical_join(text: &str) -> Result<String> {
+    if text.contains('\0') || text.len() > 2 * crate::bundle::MAX_PATH {
+        return Err(Error::InvalidSourcePath);
+    }
+    let joined = crate::parse::canonical_absolute(text);
+    if joined.len() > crate::bundle::MAX_PATH {
+        return Err(Error::InvalidSourcePath);
+    }
+    Ok(joined)
 }
