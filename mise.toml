@@ -72,6 +72,8 @@ run = [
   "cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings",
   "mise x cargo-deny -- cargo-deny --manifest-path fuzz/Cargo.toml --config deny.toml --workspace --locked check -D warnings bans licenses sources",
   "arbitre",
+  # Catch release packaging failures on PRs rather than mid-release.
+  "bash scripts/package-publishable.sh",
 ]
 
 [tasks.lint-fix]
