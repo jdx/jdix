@@ -590,6 +590,8 @@ fn install_archive<R: Read>(
             nar::normalize_mtime(dir)?;
             fsync(File::open(dir)?).map_err(io::Error::from)
         })
+        // Persist the device cache before the rename can publish the object.
+        .and_then(|()| flush_device(&store_dir))
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
         .and_then(|()| verify(&tree))
@@ -618,6 +620,24 @@ fn install_archive<R: Read>(
     }
     fsync(&store_dir)?;
     Ok(Publication::Published(publication))
+}
+
+/// On macOS, fsync leaves data in the device's volatile write cache, and
+/// F_FULLFSYNC on any descriptor flushes all of it. Extraction syncs each
+/// file and directory, so one request covers the whole staged object.
+/// Elsewhere those syncs already reach stable storage.
+#[cfg(target_os = "macos")]
+fn flush_device(dir: &File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
+    Ok(rustix::io::retry_on_intr(|| {
+        rustix::fs::fcntl_fullfsync(dir)
+    })?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn flush_device(_: &File) -> io::Result<()> {
+    Ok(())
 }
 
 // The registry validates all paths and matches the exact installed name

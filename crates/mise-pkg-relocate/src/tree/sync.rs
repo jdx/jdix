@@ -116,7 +116,9 @@ mod tests {
                 };
                 state.writes.sync(file)
             });
-            let error = result.and_then(|_| state.finish()).unwrap_err();
+            let error = result
+                .and_then(|_| state.finish(std::path::Path::new("/")))
+                .unwrap_err();
             assert_eq!(error.raw_os_error(), expected);
         }
     }

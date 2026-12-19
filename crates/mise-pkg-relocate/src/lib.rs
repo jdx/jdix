@@ -427,7 +427,7 @@ fn copy_all(
         });
     }
     state.report.dangling = paths.dangling();
-    let report = state.finish()?;
+    let report = state.finish(output)?;
     if sealing {
         for object in &report.objects {
             tree::seal(&output.join(object.path.file_name().unwrap()))?;
