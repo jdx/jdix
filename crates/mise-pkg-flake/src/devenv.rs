@@ -248,19 +248,41 @@ fn bare_function_name(name: &str) -> bool {
 
 /// Replace `from` with `to` in Bash code, so that it reads as the literal
 /// text `to` wherever it lands: unquoted, in single quotes, in double
-/// quotes or in `$'…'`. A comment is copied unchanged, since a quote inside
-/// it opens nothing. Inside `case` … `esac`, a `)` with no open
-/// parenthesis ends a pattern, not the enclosing `$(…)`, as Bash prints
-/// patterns without a leading `(`. Here-documents are not tracked.
+/// quotes or in `$'…'`. The input is a body as `declare -f` prints it. A
+/// comment is copied unchanged, since a quote inside it opens nothing.
+/// `case` … `esac` is followed through its parts, since a pattern's `)` has
+/// no `(` in Bash's output: the subject up to `in`, patterns up to their
+/// `)`, and each arm's commands up to `;;`, `;&`, `;;&` or `esac`.
+/// Arithmetic (`$((…))`, `((…))`) has no reserved words. Here-documents are
+/// not tracked.
 fn place(code: &str, from: &str, to: &str) -> String {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Case {
+        /// After `case`, until `in`.
+        Subject,
+        /// A pattern list, until its `)`.
+        Pattern,
+        /// An arm's commands.
+        Arm,
+    }
+    #[derive(Clone)]
     enum Context {
-        /// Unquoted, with the depth of open parentheses and of open `case`s.
-        Code(u32, u32),
+        /// Unquoted: open parentheses, whether this is arithmetic, and the
+        /// open `case`s, innermost last.
+        Code {
+            depth: u32,
+            arith: bool,
+            cases: Vec<Case>,
+        },
         Single,
         Double,
         Ansi,
     }
+    let code_frame = |arith| Context::Code {
+        depth: 0,
+        arith,
+        cases: Vec::new(),
+    };
     let escaped = |special: &[char]| {
         let mut text = String::new();
         for c in to.chars() {
@@ -271,8 +293,8 @@ fn place(code: &str, from: &str, to: &str) -> String {
         }
         text
     };
-    // Whether text after `out` is in command position, where `case` and
-    // `esac` are reserved words.
+    // Whether the next word would start a command, where reserved words
+    // are recognized.
     let command_position = |out: &str| {
         let text = out.trim_end_matches([' ', '\t']);
         match text.chars().next_back() {
@@ -281,9 +303,24 @@ fn place(code: &str, from: &str, to: &str) -> String {
             Some(_) => matches!(
                 text.rsplit(|c: char| c.is_whitespace() || ";&|(){}".contains(c))
                     .next(),
-                Some("do" | "then" | "else" | "!")
+                Some("do" | "then" | "else" | "elif" | "if" | "while" | "until" | "time" | "!")
             ),
         }
+    };
+    // Whether the next word starts a pattern list: right after `in` or an
+    // arm's terminator, not after `|`.
+    let list_start = |out: &str| {
+        let text = out.trim_end();
+        text.ends_with(";;")
+            || text.ends_with(";&")
+            || text
+                .strip_suffix("in")
+                .is_some_and(|before| before.chars().next_back().is_none_or(char::is_whitespace))
+    };
+    let word_start = |out: &str| {
+        out.chars()
+            .next_back()
+            .is_none_or(|p| p.is_whitespace() || ";&|()<>".contains(p))
     };
     let keyword = |rest: &str, word: &str| {
         rest.strip_prefix(word).is_some_and(|after| {
@@ -293,28 +330,66 @@ fn place(code: &str, from: &str, to: &str) -> String {
                 .is_none_or(|c| c.is_whitespace() || ";&|)".contains(c))
         })
     };
-    let mut stack = vec![Context::Code(0, 0)];
+    let mut stack = vec![code_frame(false)];
     let mut out = String::with_capacity(code.len());
     let mut rest = code;
     while let Some(c) = rest.chars().next() {
         let at = stack.len() - 1;
-        let context = stack[at];
-        // `#` starting a word, unquoted, comments out the rest of the line.
-        if matches!(context, Context::Code(..))
-            && c == '#'
-            && out
-                .chars()
-                .next_back()
-                .is_none_or(|p| p.is_whitespace() || ";&|()<>".contains(p))
+        let next = rest[c.len_utf8()..].chars().next();
+        let mut word = None;
+        if let Context::Code {
+            arith: false,
+            cases,
+            ..
+        } = &mut stack[at]
+            && word_start(&out)
         {
-            let end = rest.find('\n').unwrap_or(rest.len());
-            out += &rest[..end];
-            rest = &rest[end..];
+            // `#` starting a word comments out the rest of the line.
+            if c == '#' {
+                let end = rest.find('\n').unwrap_or(rest.len());
+                out += &rest[..end];
+                rest = &rest[end..];
+                continue;
+            }
+            match cases.last().copied() {
+                Some(Case::Subject) => {
+                    if keyword(rest, "in") {
+                        *cases.last_mut().unwrap() = Case::Pattern;
+                        word = Some("in");
+                    }
+                }
+                Some(Case::Pattern) => {
+                    if list_start(&out) && keyword(rest, "esac") {
+                        cases.pop();
+                        word = Some("esac");
+                    }
+                }
+                Some(Case::Arm) | None => {
+                    if command_position(&out) {
+                        if keyword(rest, "case") {
+                            cases.push(Case::Subject);
+                            word = Some("case");
+                        } else if !cases.is_empty() && keyword(rest, "esac") {
+                            cases.pop();
+                            word = Some("esac");
+                        } else if rest.starts_with("((") {
+                            word = Some("((");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(word) = word {
+            if word == "((" {
+                stack.push(code_frame(true));
+            }
+            out += word;
+            rest = &rest[word.len()..];
             continue;
         }
         if !from.is_empty() && rest.starts_with(from) {
-            out += &match context {
-                Context::Code(..) => quote(to),
+            out += &match stack[at] {
+                Context::Code { .. } => quote(to),
                 // Close the quotes around a quoted word.
                 Context::Single => format!("'{}'", quote(to)),
                 Context::Double => escaped(&['\\', '"', '$', '`']),
@@ -323,46 +398,70 @@ fn place(code: &str, from: &str, to: &str) -> String {
             rest = &rest[from.len()..];
             continue;
         }
-        if let Context::Code(depth, cases) = context
-            && command_position(&out)
-        {
-            if keyword(rest, "case") {
-                stack[at] = Context::Code(depth, cases + 1);
-                out += "case";
-                rest = &rest[4..];
-                continue;
-            }
-            if keyword(rest, "esac") {
-                stack[at] = Context::Code(depth, cases.saturating_sub(1));
-                out += "esac";
-                rest = &rest[4..];
-                continue;
-            }
-        }
-        let next = rest[c.len_utf8()..].chars().next();
         let mut take = c.len_utf8();
-        match (context, c) {
-            (Context::Code(..) | Context::Double | Context::Ansi, '\\') => {
+        match (&mut stack[at], c) {
+            (Context::Code { .. } | Context::Double | Context::Ansi, '\\') => {
                 take += next.map_or(0, char::len_utf8);
             }
-            (Context::Code(..) | Context::Double, '$') if next == Some('(') => {
-                take += 1;
-                stack.push(Context::Code(0, 0));
+            (Context::Code { .. } | Context::Double, '$') if rest[1..].starts_with("((") => {
+                take += 2;
+                stack.push(code_frame(true));
             }
-            (Context::Code(..), '$') if next == Some('\'') => {
+            (Context::Code { .. } | Context::Double, '$') if next == Some('(') => {
+                take += 1;
+                stack.push(code_frame(false));
+            }
+            (Context::Code { .. }, '$') if next == Some('\'') => {
                 take += 1;
                 stack.push(Context::Ansi);
             }
-            (Context::Code(..), '\'') => stack.push(Context::Single),
-            (Context::Code(..), '"') => stack.push(Context::Double),
-            (Context::Code(depth, cases), '(') => stack[at] = Context::Code(depth + 1, cases),
-            // The end of a `case` pattern.
-            (Context::Code(0, 1..), ')') => {}
-            (Context::Code(0, 0), ')') if at > 0 => {
-                stack.pop();
+            (Context::Code { .. }, '\'') => stack.push(Context::Single),
+            (Context::Code { .. }, '"') => stack.push(Context::Double),
+            (
+                Context::Code {
+                    depth: 0,
+                    arith: false,
+                    cases,
+                },
+                ';',
+            ) if cases.last() == Some(&Case::Arm) => {
+                let end = [";;&", ";;", ";&"]
+                    .into_iter()
+                    .find(|t| rest.starts_with(t));
+                if let Some(end) = end {
+                    *cases.last_mut().unwrap() = Case::Pattern;
+                    take = end.len();
+                }
             }
-            (Context::Code(depth, cases), ')') => {
-                stack[at] = Context::Code(depth.saturating_sub(1), cases);
+            (Context::Code { depth, cases, .. }, '(') => {
+                // A pattern list may open with `(`, which its `)` closes.
+                if !(cases.last() == Some(&Case::Pattern) && list_start(&out)) {
+                    *depth += 1;
+                }
+            }
+            (
+                Context::Code {
+                    depth,
+                    arith,
+                    cases,
+                },
+                ')',
+            ) => {
+                if *depth > 0 {
+                    *depth -= 1;
+                } else if *arith {
+                    // `))` closes arithmetic.
+                    if next == Some(')') {
+                        take += 1;
+                    }
+                    if at > 0 {
+                        stack.pop();
+                    }
+                } else if cases.last() == Some(&Case::Pattern) {
+                    *cases.last_mut().unwrap() = Case::Arm;
+                } else if at > 0 {
+                    stack.pop();
+                }
             }
             (Context::Single | Context::Ansi, '\'') | (Context::Double, '"') => {
                 stack.pop();
@@ -905,6 +1004,31 @@ eval \"${shellHook:-}\"
             place("$(echo case in; echo /s) /s", "/s", to),
             format!("$(echo case in; echo {quoted}) {quoted}")
         );
+        // As `declare -f` prints them. Each runs inside `"$(…)"`, so the
+        // substitution must end exactly at its `)` for the last path to land
+        // in double quotes and the others unquoted.
+        let snippets = [
+            // `case` after `if` and `while`.
+            "if case $1 in a)\n        true\n    ;;\nesac; then\n    echo /s/1;\nfi; echo /s/2",
+            "while case $1 in q)\n        false\n    ;;\nesac; do\n    :;\ndone; echo /s/7",
+            // `case` and `esac` as names in arithmetic.
+            "y=$(( case + esac )); echo /s",
+            // Bash prints `$( ((`, with a space, for arithmetic first in a
+            // substitution.
+            " (( case > 1 )) && echo /s/8",
+            // Pattern words: `esac` after `|`, `case`, and extglob.
+            "case $1 in a | esac)\n        echo /s/3\n    ;;\n    case)\n        echo /s/4\n    ;;\n    \
+             @(b|c))\n        echo /s/5\n    ;;\nesac; echo /s/6",
+            // A pattern list opened with `(`, and an arm ended by `esac`.
+            "case x in (a) echo /s;; (b) echo /s; esac; echo /s",
+        ];
+        for snippet in snippets {
+            assert_eq!(
+                place(&format!("echo \"$({snippet}) /s\""), "/s", to),
+                format!("echo \"$({}) {to}\"", snippet.replace("/s", quoted)),
+                "{snippet}"
+            );
+        }
         assert_eq!(place("echo \"$\"/s", "/s", "$"), "echo \"$\"'$'");
         assert_eq!(place("echo \"/s\"", "/s", "$x\"`"), r#"echo "\$x\"\`""#);
     }
