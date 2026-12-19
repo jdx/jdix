@@ -110,16 +110,15 @@ fn install_recursive_nar(
         dependencies: HashSet::new(),
         verbatim: false,
     };
-    if let Publication::Reused = install_archive(
-        &path,
-        &links,
-        nar.len() as u64,
-        &nar_hash,
-        false,
-        || Ok(()),
-        || Ok(nar),
-    )? {
+    let expected = (nar.len() as u64, nar_hash.as_str());
+    let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
+    if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
+        // A batched installation may have left this rename to a later sync.
+        let dir = File::open(store)?;
+        if batched_sync(&dir)? {
+            sync_store(&dir)?;
+        }
     }
     Ok(InstalledSource { path, nar_hash })
 }
@@ -292,6 +291,24 @@ impl Client {
             path: store.display().to_string(),
             source,
         })?;
+        let store_error = |source| Error::Store {
+            path: store.display().to_string(),
+            source,
+        };
+        // Opened before any rename below, so a sync through it reports the
+        // writeback errors of every one: each publication's staging syncfs
+        // and the closing fsync both use it.
+        let store_dir = File::open(&store).map_err(store_error)?;
+        // A batched publication leaves its rename to a later sync, here or
+        // in the installer that published it, which may still be running
+        // or may have failed. So a reused object may not be durable yet
+        // either. Every other installer synced its rename at once.
+        let batched = batched_sync(&store_dir).map_err(store_error)?;
+        // Objects that may not be durable yet, and any reported after them,
+        // in order. Verified means durable, so each waits for a sync that
+        // started after its rename: the next publication's, or the last
+        // one below.
+        let mut unsynced: Vec<&Object> = Vec::new();
         // Reverse breadth-first order can visit a shared dependency too late.
         // Walk references in postorder, skipping back edges. Absolute links
         // across a back edge fail closed even with a populated local cache.
@@ -336,22 +353,67 @@ impl Client {
                 &links,
                 &mut caches[record.cache_index].fetch,
                 &mut transfer_budget,
+                Some(&store_dir),
                 || check(InstallEvent::Publishing(object)),
             )
             .map_err(local)?;
-            let lock = match publication {
+            let mut report = |object: &Object, lock: Option<&StoreLock>| {
+                check(InstallEvent::Verified(object, lock)).map_err(|source| Error::Store {
+                    path: object.store_path.clone(),
+                    source,
+                })
+            };
+            let (lock, wait, covered) = match publication {
                 Publication::Reused => {
                     if missing.contains(name) {
                         // A concurrent writer won since preflight. Matching bytes
                         // alone cannot distinguish a case-folded path alias.
                         crate::gc::check_reuse(&store, name).map_err(local)?;
                     }
-                    None
+                    (None, batched || !unsynced.is_empty(), Vec::new())
                 }
-                Publication::Published(lock) => lock,
+                // Publishing synced the filesystem before its rename, or the
+                // store directory after it. Either covers every earlier rename
+                // into the store.
+                Publication::Published {
+                    lock,
+                    unsynced: own,
+                } => (lock, own, std::mem::take(&mut unsynced)),
             };
-            check(InstallEvent::Verified(object, lock.as_ref())).map_err(local)?;
+            // A deferred report never runs under a publication lock: the
+            // registry takes that lock again to record a reused object. So
+            // an object reported with its lock goes first.
+            if lock.is_none() {
+                for earlier in covered {
+                    report(earlier, None)?;
+                }
+                if wait {
+                    unsynced.push(object);
+                } else {
+                    report(object, None)?;
+                }
+            } else {
+                report(object, lock.as_ref())?;
+                drop(lock);
+                for earlier in covered {
+                    report(earlier, None)?;
+                }
+            }
+            // A dependent's own sync precedes its rename, so it can never
+            // be durable without this object.
             verified.insert(object.store_path.as_str());
+        }
+        // Each object's contents were synced before its rename, so syncing
+        // the store directory, which holds every rename, covers them all.
+        // With nothing left to write back it costs next to nothing.
+        if !unsynced.is_empty() {
+            sync_store(&store_dir).map_err(store_error)?;
+            for object in unsynced {
+                check(InstallEvent::Verified(object, None)).map_err(|source| Error::Store {
+                    path: object.store_path.clone(),
+                    source,
+                })?;
+            }
         }
         let installed = objects
             .into_iter()
@@ -513,7 +575,12 @@ impl Stage {
 
 enum Publication {
     Reused,
-    Published(Option<StoreLock>),
+    /// With `unsynced`, the rename is not durable yet: sync the store
+    /// directory before reporting the object as installed.
+    Published {
+        lock: Option<StoreLock>,
+        unsynced: bool,
+    },
 }
 
 fn install_one<R: Read>(
@@ -522,6 +589,7 @@ fn install_one<R: Read>(
     links: &nar::Links,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
     budget: &mut u64,
+    store_dir: Option<&File>,
     admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Publication> {
     // FileHash and FileSize are outside the signature, and a cache may
@@ -560,23 +628,20 @@ fn install_one<R: Read>(
     };
     // Only a regular store records objects that managed prefixes link.
     let shared = !links.verbatim && crate::gc::linked(links.store, object)?;
-    install_archive(
-        path,
-        links,
-        object.nar_size,
-        &object.nar_hash,
-        shared,
-        admit,
-        open,
-    )
+    let expected = (object.nar_size, object.nar_hash.as_str());
+    install_archive(path, links, expected, shared, store_dir, admit, open)
 }
 
+/// Verify the object at `path`, or extract, verify and publish it.
+/// `expected` is the signed NAR size and hash. Pass `store_dir` to leave a
+/// batched rename to the caller's next sync through that descriptor, which
+/// must have been opened before any rename it is to cover.
 fn install_archive<R: Read>(
     path: &Path,
     links: &nar::Links,
-    nar_size: u64,
-    nar_hash: &str,
+    (nar_size, nar_hash): (u64, &str),
     shared: bool,
+    store_dir: Option<&File>,
     admit: impl FnOnce() -> io::Result<()>,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<Publication> {
@@ -595,9 +660,17 @@ fn install_archive<R: Read>(
         Err(e) => return Err(e),
     }
     // Open before extraction: on Linux, syncing through this descriptor
-    // reports any writeback error on the filesystem since this point.
-    let store_dir = File::open(links.store)?;
-    let batched = batched_sync(&store_dir)?;
+    // reports any writeback error on the filesystem since this point. The
+    // caller's descriptor also predates every rename it leaves unsynced.
+    let opened;
+    let (store_dir, defer) = match store_dir {
+        Some(dir) => (dir, true),
+        None => {
+            opened = File::open(links.store)?;
+            (&opened, false)
+        }
+    };
+    let batched = batched_sync(store_dir)?;
     let mut directories = Vec::new();
     let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories, batched)?;
     let mut publication = None;
@@ -611,7 +684,7 @@ fn install_archive<R: Read>(
             sync_directory(dir, batched)
         })
         // Make the whole object durable before the rename can publish it.
-        .and_then(|()| flush_device(&store_dir, batched))
+        .and_then(|()| flush_device(store_dir, batched))
         // Check what the filesystem retained, including filename bytes on
         // filesystems that normalize Unicode, before exposing the final path.
         .and_then(|()| verify(&tree))
@@ -638,8 +711,27 @@ fn install_archive<R: Read>(
         // A regular-file root leaves the empty staging directory behind.
         drop(stage);
     }
-    fsync(&store_dir)?;
-    Ok(Publication::Published(publication))
+    #[cfg(test)]
+    tests::SYNC_LOG.with(|log| log.borrow_mut().push(format!("rename {basename}")));
+    // A batched rename can be left to the caller's next sync. A registry
+    // lock is held through the caller's report, so it cannot wait for the
+    // next object's publication: sync the rename now.
+    let unsynced = defer && batched && publication.is_none();
+    if !unsynced {
+        sync_store(store_dir)?;
+    }
+    Ok(Publication::Published {
+        lock: publication,
+        unsynced,
+    })
+}
+
+/// Persist the entries of the store directory, renames included.
+fn sync_store(dir: &File) -> io::Result<()> {
+    fsync(dir)?;
+    #[cfg(test)]
+    tests::SYNC_LOG.with(|log| log.borrow_mut().push("sync".to_owned()));
+    Ok(())
 }
 
 /// With `batched`, one syncfs persists every file and directory of the
@@ -655,7 +747,10 @@ fn flush_device(dir: &File, batched: bool) -> io::Result<()> {
     }
     #[cfg(test)]
     tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
-    Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(dir))?)
+    rustix::io::retry_on_intr(|| rustix::fs::syncfs(dir))?;
+    #[cfg(test)]
+    tests::SYNC_LOG.with(|log| log.borrow_mut().push("sync".to_owned()));
+    Ok(())
 }
 
 /// Whether [flush_device] syncs the object staged in `dir` at once, instead

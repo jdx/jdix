@@ -154,6 +154,10 @@ impl<'a> Eval<'a> {
             Primitive::SourceFetcher("fetchTarball") if self.identities.records.is_some() => {
                 self.fetch_tarball(arg, depth)
             }
+            #[cfg(feature = "verified-sources")]
+            Primitive::SourceFetcher("fetchGit") if self.identities.records.is_some() => {
+                self.fetch_git_builtin(arg, depth)
+            }
             Primitive::SourceFetcher(name) => Err(Error::UnsupportedBuiltin(name.into())),
             // The public result carries only the primary error. Nix uses the
             // first argument solely for trace rendering. Even a failing
@@ -287,6 +291,46 @@ impl<'a> Eval<'a> {
             | Primitive::DiscardOutputDependency
             | Primitive::AddDrvOutputDependencies => {
                 let value = self.force(arg, depth)?;
+                // The text of a granted copy, or of an imported output this
+                // evaluation already read, still names the same verified
+                // tree, as in crane's `unsafeDiscardStringContext
+                // (toString src + "/${name}")` over a `builtins.path` copy
+                // or a generated source. Nix 2.36 refuses an output it has
+                // not realized yet, so that stays plain text.
+                let copied = match &value {
+                    Head::ContextString(_, context)
+                        if matches!(op, Primitive::DiscardStringContext)
+                            && context.len() == 1
+                            && context.first_key_value().is_some_and(|(drv, deps)| {
+                                if deps.path {
+                                    deps.archive_copy.is_some()
+                                } else {
+                                    !deps.all_outputs
+                                        && deps.outputs.len() == 1
+                                        && deps.outputs.first().is_some_and(|output| {
+                                            self.imports.as_ref().is_some_and(|imports| {
+                                                imports.bundle.output_was_read(drv, output)
+                                            })
+                                        })
+                                }
+                            }) =>
+                    {
+                        // The origin is the copy's root: a read resolves the
+                        // whole text against it again. Work-budget and
+                        // archive-capacity limits share one error, so both
+                        // stop the evaluation rather than hide the budget.
+                        match self.archive_string_path(value.clone(), depth) {
+                            Ok(origin) => origin.and_then(|path| {
+                                crate::bundle::SourcePath::archive_entry(path.target().0, "")
+                                    .ok()
+                                    .map(std::rc::Rc::new)
+                            }),
+                            Err(Error::Limit) => return Err(Error::Limit),
+                            Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                };
                 let mut text = StringBuffer::default();
                 self.stringify(
                     value,
@@ -295,12 +339,23 @@ impl<'a> Eval<'a> {
                     depth + 1,
                     Coercion::StringOnly,
                 )?;
+                if copied.is_some() {
+                    text.origin = copied;
+                }
                 match op {
                     Primitive::AddDrvOutputDependencies => {
                         self.identities.add_output_dependencies(&mut text.context)?
                     }
                     Primitive::DiscardOutputDependency => text.context.discard_output_dependency(),
-                    _ => return Ok(Head::String(text.text.into())),
+                    // A lexical path string keeps its origin: the text and
+                    // its verified tree are unchanged, as crane's
+                    // `findCargoFiles` relies on for `readDir`.
+                    _ => {
+                        return Ok(Head::String(super::Plain {
+                            text: text.text.into(),
+                            origin: text.origin,
+                        }));
+                    }
                 }
                 Ok(text.finish())
             }
@@ -423,6 +478,26 @@ impl<'a> Eval<'a> {
                         Head::LexicalPath(path, origin) => {
                             self.charge(128 + path.len())?;
                             return Ok(Head::LexicalPath(dir_of(path).into(), origin.clone()));
+                        }
+                        // As for a path, a string from `toString` keeps its
+                        // read access in the parent directory. nix-filter
+                        // lists the parent of each path it is given.
+                        Head::String(plain) if plain.origin.is_some() => {
+                            self.charge(128 + plain.len())?;
+                            let mut parent = super::Plain::from(dir_of(&plain.text));
+                            parent.origin = plain.origin.clone();
+                            // Ascend within the tree until the origin is an
+                            // ancestor of the result. Above the root, drop it.
+                            while let Some(origin) = parent.origin.clone() {
+                                match self.lexical_source_path(&parent) {
+                                    Ok(_) => break,
+                                    Err(Error::Limit) => return Err(Error::Limit),
+                                    Err(_) => {
+                                        parent.origin = origin.archive_parent().map(Into::into)
+                                    }
+                                }
+                            }
+                            return Ok(Head::String(parent));
                         }
                         _ => {}
                     }

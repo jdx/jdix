@@ -5,7 +5,7 @@ use mise_pkg_nix_eval::verified::FetchTree;
 
 const URL: &str = "https://gitlab.com/example/grammars";
 
-fn pin(url: &str) -> FetchPin {
+pub(super) fn pin(url: &str) -> FetchPin {
     FetchPin {
         nar_hash: HASH.into(),
         location: Location::Git {

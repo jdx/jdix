@@ -84,10 +84,15 @@ fn only_an_exact_ancestor_in_the_selected_snapshot_is_authorized() {
         NESTED.replace("path:../..", "path:.."),
         NESTED.replace("/hello", "/../hello"),
         NESTED.replace("/hello", "/../etc/passwd"),
-        NESTED.replace("/hello", "/bad/../hello"),
     ] {
         assert!(selected(&project(LOCK, &flake)).is_err(), "{flake}");
     }
+    // Like Nix, path addition resolves `..` lexically within the tree.
+    // Only the flake's own text, and so the root NAR, differs.
+    assert_eq!(
+        selected(&project(LOCK, &NESTED.replace("/hello", "/bad/../hello"))).unwrap(),
+        "/nix/store/q360maiw446a1vqrrpb10vfaqv05g978-probe.drv"
+    );
 }
 
 fn checkout(flake: &str) -> tempfile::TempDir {

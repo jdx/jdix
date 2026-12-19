@@ -111,7 +111,21 @@ impl<'a> Eval<'a> {
                 if let Some(tree) = bundle.copy_tree(origin, root, false) {
                     Some(tree)
                 } else {
-                    bundle.register_directory_copy(origin, &relative, root, |bytes| {
+                    let name = relative.rsplit('/').next().unwrap_or_default();
+                    bundle.register_directory_copy(origin, &relative, name, root, |bytes| {
+                        self.charge(bytes + 32)
+                            .map_err(|_| ErrorKind::QuotaExceeded.into())
+                    })?;
+                    bundle.copy_tree(origin, root, false)
+                }
+            }
+            Some(ArchiveCopy::Named(path, name)) => {
+                self.charge(512 + path.target_len() + name.len())?;
+                let (origin, relative) = path.target();
+                if let Some(tree) = bundle.copy_tree(origin, root, false) {
+                    Some(tree)
+                } else {
+                    bundle.register_directory_copy(origin, &relative, name, root, |bytes| {
                         self.charge(bytes + 32)
                             .map_err(|_| ErrorKind::QuotaExceeded.into())
                     })?;
@@ -163,21 +177,15 @@ impl<'a> Eval<'a> {
         } else {
             rest
         };
-        // Nix's canonPath drops `.` components, as in naersk's
-        // `readDir "${root}/."`. `..` and empty components stay invalid,
-        // so `./` must not collapse to the root. The result is never
-        // longer than `rest`, whose size the archive check then bounds.
-        if rest.split('/').any(|component| component == ".") {
-            if rest.split('/').any(str::is_empty) {
+        // Nix 2.36 resolves `.`, `..` and empty components of a store
+        // path string lexically, as in naersk's `readDir "${root}/."` and
+        // blueprint's `"${self}/nix/" + "/packages"`. `..` never leaves the
+        // copy. The result is never longer than `rest`, whose size the
+        // archive check then bounds.
+        if crate::bundle::needs_lexical_join(rest) {
+            let Some(kept) = crate::bundle::lexical_join(String::new(), rest) else {
                 return Ok(None);
-            }
-            let mut kept = String::with_capacity(rest.len());
-            for component in rest.split('/').filter(|c| *c != ".") {
-                if !kept.is_empty() {
-                    kept.push('/');
-                }
-                kept.push_str(component);
-            }
+            };
             return Ok(SourcePath::archive_entry(tree, &kept).ok().map(Rc::new));
         }
         Ok(SourcePath::archive_entry(tree, rest).ok().map(Rc::new))
@@ -199,9 +207,15 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         let literal = match self.force(arg, depth)? {
             Head::Path(literal) => literal,
-            Head::String(text) if matches!(op, Primitive::PathExists) && text.origin.is_some() => {
-                self.lexical_source_path(&text)?
+            // An inert path, such as repeated dirOf above a source tree.
+            // poetry2nix walks up to / looking for .gitignore files.
+            Head::LexicalPath(text, _) if matches!(op, Primitive::PathExists) => {
+                return self.absent_outside_store(&text);
             }
+            // Nix 2.36 reads directories and file types through the same
+            // lexical `toString ./path` strings, as numtide/devshell's
+            // `importTree` does.
+            Head::String(text) if text.origin.is_some() => self.lexical_source_path(&text)?,
             value => match self.archive_string_path(value.clone(), depth)? {
                 Some(literal) => literal,
                 None => match value {
@@ -283,13 +297,25 @@ impl<'a> Eval<'a> {
                 _ => parts.push(part),
             }
         }
-        if parts
-            .iter()
-            .zip(["nix", "store"])
-            .all(|(part, store)| *part == store)
-        {
-            return Err(Error::Unsupported("pathExists on a store path string"));
-        }
-        Ok(Head::Bool(false))
+        // Pure evaluation in Nix 2.36 reports the root and the store
+        // directory, but no other path outside the store. Whether another
+        // store path exists depends on the machine.
+        Ok(Head::Bool(match parts.as_slice() {
+            [] | ["nix", "store"] => true,
+            ["nix", "store", name, ..] if store_hash_prefix(name) => {
+                return Err(Error::Unsupported("pathExists on a store path string"));
+            }
+            _ => false,
+        }))
     }
+}
+
+// The 32 nix-base32 characters and dash that begin a store path name.
+fn store_hash_prefix(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 33
+        && bytes[32] == b'-'
+        && bytes[..32]
+            .iter()
+            .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(b))
 }

@@ -126,6 +126,9 @@ impl<'a> Eval<'a> {
                     return Ok(Some(Head::String("2.36.0".into())));
                 }
                 "addErrorContext" => Primitive::AddErrorContext,
+                // Without trace-verbose, Nix never forces the message and
+                // returns the second argument, just as addErrorContext does.
+                "traceVerbose" => Primitive::AddErrorContext,
                 "seq" => Primitive::Seq(None),
                 "deepSeq" => Primitive::DeepSeq(None),
                 "abort" => Primitive::Abort,

@@ -285,11 +285,15 @@ fn raw_imports_and_reads_share_the_verified_selected_directory() {
         package(&check(&root).unwrap())["args"],
         json!(["root", "via-library", r#""library""#])
     );
+    // As above, Nix resolves ../ lexically to the input's own top level.
     root.insert(
         "flake.nix".into(),
         source.replace("/name.nix\"", "/../name.nix\""),
     );
-    assert!(check(&root).is_err());
+    assert_eq!(
+        package(&check(&root).unwrap())["args"],
+        json!(["root", "via-library", r#""outside""#])
+    );
 }
 
 #[path = "declarations/hashes.rs"]

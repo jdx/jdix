@@ -42,28 +42,43 @@ impl<'a> Bundle<'a> {
     }
 
     /// Interpolating a subdirectory changes its store identity and lexical
-    /// root. Materialize only the index on first access, never its file bodies.
+    /// root, as does `builtins.path` with any `name`. Materialize only the
+    /// index on first access, never its file bodies. `root` must be the
+    /// store path of the directory at `path` copied as `name`.
     pub(crate) fn register_directory_copy(
         &self,
         tree: TreeId,
         path: &str,
+        name: &str,
         root: &str,
         mut charge: impl FnMut(usize) -> std::io::Result<()>,
     ) -> Result<()> {
         let archives = self.archive.as_ref().ok_or(Error::InvalidSourcePath)?;
         let original = archives.tree(tree)?;
         let source = original.storage.source();
-        let mut remaining = archives.copy_index.get();
-        let result = source.copied_directory_metered(path, &mut remaining, &mut charge);
-        archives.copy_index.set(remaining);
         let invalid = |error: std::io::Error| match error.kind() {
             ErrorKind::QuotaExceeded => Error::Limit,
             _ => Error::InvalidSourcePath,
         };
+        if path.is_empty() {
+            // A whole tree under another name shares its storage. A
+            // filtered view is never copied this way.
+            if original.filtered.is_some()
+                || source
+                    .named_path_metered("", name, &mut charge)
+                    .map_err(invalid)?
+                    != root
+            {
+                return Err(Error::InvalidSourcePath);
+            }
+            return archives.mount(original.source, original.storage.clone(), root, None);
+        }
+        let mut remaining = archives.copy_index.get();
+        let result = source.copied_directory_metered(path, &mut remaining, &mut charge);
+        archives.copy_index.set(remaining);
         let Some(directory) = result.map_err(invalid)? else {
             return Ok(());
         };
-        let name = path.rsplit('/').next().unwrap_or_default();
         if directory
             .named_path_metered("", name, charge)
             .map_err(invalid)?
@@ -162,7 +177,8 @@ fn copied_directories_verify_identity_and_refuse_an_exhausted_shared_index() {
     let source = LargeSource::verify(&bytes, &nar_hash(&bytes)).unwrap();
     let path = source.copied_path("sub").unwrap();
     let (bundle, _) = Bundle::from_archives("1", &[&source], &Limits::verified_closure()).unwrap();
-    let register = |root: &str| bundle.register_directory_copy(TreeId(0), "sub", root, |_| Ok(()));
+    let register =
+        |root: &str| bundle.register_directory_copy(TreeId(0), "sub", "sub", root, |_| Ok(()));
     assert_eq!(
         register(&source.source_path().unwrap()),
         Err(Error::InvalidSourcePath)
@@ -185,7 +201,7 @@ fn identical_directory_copies_remain_local_to_their_input() {
     for origin in [TreeId(0), TreeId(1)] {
         assert!(bundle.copy_tree(origin, &path, false).is_none());
         bundle
-            .register_directory_copy(origin, "sub", &path, |_| Ok(()))
+            .register_directory_copy(origin, "sub", "sub", &path, |_| Ok(()))
             .unwrap();
         let tree = bundle.copy_tree(origin, &path, false).unwrap();
         let (dir, _) = bundle.archive(tree).unwrap();
@@ -236,7 +252,7 @@ fn filtered_views_and_ordinary_copies_keep_separate_mounts() {
     assert!(bundle.filtered_copy(view).is_some());
     assert!(bundle.copy_tree(TreeId(0), &path, false).is_none());
     bundle
-        .register_directory_copy(TreeId(0), "sub", &path, |_| Ok(()))
+        .register_directory_copy(TreeId(0), "sub", "sub", &path, |_| Ok(()))
         .unwrap();
     let ordinary = bundle.copy_tree(TreeId(0), &path, false).unwrap();
     assert!(view != ordinary);

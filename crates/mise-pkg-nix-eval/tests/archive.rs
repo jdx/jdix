@@ -327,14 +327,15 @@ fn appended_names_over_255_bytes_stay_lexical_as_in_nix_2_36() {
             && dirOf long == ./.
             && builtins.stringLength (toString (long + "/b")) - builtins.stringLength (toString ./.) == 303
             && toString (./lib + (/. + "/${l}")) == toString ./lib + "/" + l
-            && builtins.isPath (./lib + ("/x" + l))"#
+            && builtins.isPath (./lib + ("/x" + l))
+            && ./lib + "/${l}/../n" == ./lib/n
+            && toString (./lib + "/./${l}") == toString ./lib + "/" + l"#
         ),
         Ok(Value::Bool(true))
     );
-    // Non-canonical joins stay refused, even where .. removes the long name.
-    for refused in [r#"./lib + "/${l}/../n""#, r#"./lib + "/./${l}""#] {
-        assert_eq!(eval(refused), Err(Error::InvalidSourcePath), "{refused}");
-    }
+    // A parent component still never leaves the tree.
+    let refused = r#"./. + "/${l}/../..""#;
+    assert_eq!(eval(refused), Err(Error::InvalidSourcePath), "{refused}");
     // A short suffix can extend the base's own name past 255 bytes.
     assert_eq!(
         eval(
@@ -424,8 +425,21 @@ fn joins_remain_paths_inside_the_verified_tree() {
         eval(r#"builtins.readFile (./. + "/lib/version")"#),
         Ok(Value::String("test".into()))
     );
-    for suffix in ["/../secret", "/./n", "/dir//n", "/", "/escape", "/../lib/n"] {
-        assert!(eval(&format!(r#"import (./lib + "{suffix}")"#)).is_err());
+    // Nix 2.36 resolves `.`, `..` and empty components lexically.
+    for suffix in ["/./n", "/../lib/n", "//n", "/./../lib/./n"] {
+        assert_eq!(
+            eval(&format!(r#"import (./lib + "{suffix}")"#)),
+            Ok(Value::Int(42)),
+            "{suffix}"
+        );
+    }
+    // A trailing slash is dropped, so this is ./lib itself.
+    assert_eq!(eval(r#"import (./lib + "/")"#), eval("import ./lib"));
+    for suffix in ["/../secret", "/../..", "/escape", "/../../lib/n"] {
+        assert!(
+            eval(&format!(r#"import (./lib + "{suffix}")"#)).is_err(),
+            "{suffix}"
+        );
     }
     let long = "x".repeat(510);
     assert_eq!(
@@ -493,7 +507,6 @@ fn archive_ancestors_cannot_grant_source_access() {
         "import p",
         "builtins.readFile p",
         "builtins.readDir p",
-        "builtins.pathExists p",
         r#"builtins.readFile (p + "lib/n")"#,
         r#"import (p + toString ./.)"#,
         r#"import (p + ("/" + baseNameOf ./.) + "/lib/n")"#,
@@ -505,6 +518,16 @@ fn archive_ancestors_cannot_grant_source_access() {
             let expr = format!("let p = {parent}; in {op}");
             assert!(Nix2_36.evaluate_archive(&expr, &source).is_err(), "{expr}");
         }
+    }
+    // Nix 2.36 reports that the store directory and the root exist. The
+    // answer grants nothing.
+    for parent in ["dirOf ./.", "/."] {
+        let expr = format!("builtins.pathExists ({parent})");
+        assert_eq!(
+            Nix2_36.evaluate_archive(&expr, &source),
+            Ok(Value::Bool(true)),
+            "{expr}"
+        );
     }
     // Joining text to an ancestor is lexical in Nix 2.36 and yields the same
     // inert text that toString ./. already gives, never a readable path.

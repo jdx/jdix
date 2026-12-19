@@ -34,8 +34,9 @@ pub enum LockedFetch {
     /// HTTPS and the hash a SHA-256 SRI of a NAR holding the downloaded
     /// bytes as one non-executable regular file, never unpacked.
     File { url: String, nar_hash: String },
-    /// `builtins.fetchTree { type = "git"; url; rev; ref = "HEAD"; shallow = true; }`
-    /// for an HTTPS repository on GitLab.com, Codeberg.org or git.sr.ht.
+    /// `builtins.fetchTree { type = "git"; url; rev; ref = "HEAD"; shallow = true; }`,
+    /// or `builtins.fetchGit` of a full `rev`, for an HTTPS repository on
+    /// GitHub.com, GitLab.com, Codeberg.org or git.sr.ht.
     /// Fetch only `rev`, without submodules or LFS. Its commit ID
     /// authenticates the tree. `last_modified` is the committer time.
     Git {

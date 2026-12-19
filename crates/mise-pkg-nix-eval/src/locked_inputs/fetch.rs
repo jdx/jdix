@@ -79,7 +79,7 @@ impl FetchPin {
         let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
         let (owner, repo) = path.split_once('/')?;
         let owner = match host {
-            "gitlab.com" | "codeberg.org" => owner,
+            "github.com" | "gitlab.com" | "codeberg.org" => owner,
             "git.sr.ht" => owner.strip_prefix('~')?,
             _ => return None,
         };

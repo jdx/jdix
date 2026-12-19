@@ -82,3 +82,24 @@ fn explicit_inputs_override_lazy_output_defaults() {
         Ok(Value::String("custom".into()))
     );
 }
+
+#[test]
+fn split_and_match_refuse_the_same_nul_patterns() {
+    // Nix source cannot spell a NUL, but an input string can carry one.
+    let source = r#"{ outputs = { pattern, ... }: {
+        split = builtins.split pattern "a b";
+        match = builtins.match pattern "a";
+    }; }"#;
+    for pattern in ["[\0]", "[a\0]+", "(\0)", "\0+"] {
+        let inputs = [("pattern".into(), Value::String(pattern.into()))].into();
+        for output in ["split", "match"] {
+            assert!(
+                matches!(
+                    evaluate_output(source, &inputs, &[output]),
+                    Err(Error::Unsupported(_))
+                ),
+                "{output} {pattern:?}"
+            );
+        }
+    }
+}

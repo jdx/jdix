@@ -269,7 +269,8 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
         return Ok(super::git::replaced_url(locator));
     }
     if let Some(locator) = url.strip_prefix("https://") {
-        return Ok(url.len() <= 4096 && archive_locator(locator));
+        return Ok(url.len() <= 4096
+            && (archive_locator(locator) || super::archives::flakehub_range(locator)));
     }
     let Some((forge @ ("github" | "gitlab"), locator)) = url.split_once(':') else {
         return Ok(false);
@@ -280,11 +281,13 @@ fn replaced_url(declaration: &Fields) -> Result<bool, Error> {
             let Some((owner, repo)) = path.split_once('/') else {
                 return Ok(false);
             };
+            // poetry2nix and nix-overlays pin nixpkgs with ?rev=FULL_REV.
             return Ok(component(owner)
                 && component(repo)
-                && query
+                && (query
                     .strip_prefix("ref=")
-                    .is_some_and(|reference| github_archive_ref(reference, None)));
+                    .is_some_and(|reference| github_archive_ref(reference, None))
+                    || query.strip_prefix("rev=").is_some_and(revision)));
         }
         Some(_) => return Ok(false),
         None => locator,
@@ -625,14 +628,19 @@ fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String,
     Ok(url)
 }
 
-// Dotted numbers are literal refs, never compared as versions. Keep
-// symbolic names like HEAD and even abbreviated hexadecimal IDs out.
+// Dotted numbers are literal refs, never compared as versions, and so are
+// maintenance branches such as `2.36-maintenance`. Keep symbolic names
+// like HEAD and even abbreviated hexadecimal IDs out.
 pub(super) fn github_ref(name: &str) -> bool {
     name.len() <= 255
         && (name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
             || name
                 .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            || name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && name
+                    .bytes()
+                    .any(|b| b.is_ascii_lowercase() && !b.is_ascii_hexdigit()))
         && component(name)
         && !name.contains("..")
         && !name.ends_with('.')

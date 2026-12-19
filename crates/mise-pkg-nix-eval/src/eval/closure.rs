@@ -219,7 +219,7 @@ impl<'a> Eval<'a> {
         let source_info: Fields<'a> = info.clone().into_iter().collect();
         let source_info = self.push(Thunk::Done(Head::Set(Rc::new(source_info))));
         if let Some(pin) = pin {
-            self.register_tree(pin, source_info)?;
+            self.register_tree(pin, tree, source_info)?;
         }
         let mut overlay = info;
         overlay.insert(FieldName::from("outPath"), out_path);
@@ -468,7 +468,7 @@ fn only_closure_planning_gets_the_larger_work_budget() {
         (ArchiveProfile::Standard.limits(), 1),
         (ArchiveProfile::Nixpkgs.limits(), 144),
         (ClosureProfile::Standard.limits(), 512),
-        (ClosureProfile::Nixpkgs.limits(), 1536),
+        (ClosureProfile::Nixpkgs.limits(), 3072),
     ] {
         let (mut eval, _) = Eval::new_archive(
             bundle.root().unwrap(),

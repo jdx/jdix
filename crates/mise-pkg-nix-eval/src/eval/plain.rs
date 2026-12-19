@@ -72,6 +72,6 @@ impl super::Eval<'_> {
         if !suffix.starts_with('/') {
             return Err(Error::InvalidSourcePath);
         }
-        Ok(Rc::new(origin.append_archive_path(suffix)?))
+        Ok(Rc::new(origin.join_lexical(suffix)?))
     }
 }

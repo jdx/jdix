@@ -138,6 +138,7 @@ impl<'a> Eval<'a> {
             }
         };
         let mut filtered = None;
+        let mut named = None;
         let copied = if let Some(filter) = filter {
             let (resolved, entry) = source
                 .resolve_metered(&path, true, charge)
@@ -218,31 +219,40 @@ impl<'a> Eval<'a> {
                     });
                     self.identities.record_copy(&copied, tree, resolved, locked);
                 }
-            } else if self.identities.records.is_some()
-                && self.imports.as_ref().is_some_and(|i| {
-                    i.bundle.is_import_tree(tree) || i.bundle.is_locked_input_tree(tree)
-                })
-            {
+            } else if self.identities.records.is_some() {
                 // builtins.path copies the target of a final link. Retain
                 // that exact node until the reachable sources are known.
-                let (resolved, _) = source
+                let (resolved, entry) = source
                     .resolve_metered(&path, true, |bytes| {
                         self.charge(bytes + 32)
                             .map_err(|_| ErrorKind::QuotaExceeded.into())
                     })
                     .map_err(source_error)?;
-                self.charge(128 + resolved.len())?;
-                let locked = self.imports.as_ref().is_some_and(|i| {
-                    i.bundle.is_locked_input_tree(tree) && !i.bundle.is_import_tree(tree)
-                });
-                self.identities.record_copy(&copied, tree, resolved, locked);
+                self.charge(128 + resolved.len() + name.len())?;
+                if self.imports.as_ref().is_some_and(|i| {
+                    i.bundle.is_import_tree(tree) || i.bundle.is_locked_input_tree(tree)
+                }) {
+                    let locked = self.imports.as_ref().is_some_and(|i| {
+                        i.bundle.is_locked_input_tree(tree) && !i.bundle.is_import_tree(tree)
+                    });
+                    self.identities
+                        .record_copy(&copied, tree, resolved.clone(), locked);
+                }
+                // Nix reads a directory through the copy, as crane does with
+                // `cleanCargoSource (craneLib.path ./.) + "/Cargo.lock"`.
+                if matches!(entry, Entry::Directory) {
+                    named = Some(ArchiveCopy::Named(
+                        Rc::new(SourcePath::archive_entry(tree, &resolved)?),
+                        name.into(),
+                    ));
+                }
             }
             copied
         };
         let mut output = StringBuffer::default();
         let deps = output.context.dependencies(copied.as_str().into());
         deps.path = true;
-        deps.archive_copy = filtered.map(ArchiveCopy::Filtered);
+        deps.archive_copy = filtered.map(ArchiveCopy::Filtered).or(named);
         output.text = copied;
         Ok(output.finish())
     }
