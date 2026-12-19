@@ -59,15 +59,17 @@ pub enum SandboxHint {
     Docker,
     /// Another container runtime, such as Podman.
     Container,
-    /// `kernel.apparmor_restrict_unprivileged_userns` is enabled and
-    /// `/usr/bin/bwrap` has no AppArmor profile that allows user namespaces,
-    /// as on Ubuntu 24.04.
+    /// `kernel.apparmor_restrict_unprivileged_userns` is enabled, so
+    /// `/usr/bin/bwrap` needs an AppArmor profile that allows user namespaces.
+    /// Ubuntu 24.04 ships none. Whether a profile is loaded can't be read
+    /// without root, so the hint names both cases.
     AppArmor,
     /// This process already runs in a user namespace that AppArmor restricts,
     /// such as inside another Bubblewrap sandbox on Ubuntu, which cannot
     /// create another.
     Nested,
-    /// Unprivileged user namespaces are disabled by a sysctl, or a parent
+    /// A namespace limit is zero: unprivileged user namespaces are disabled
+    /// by a sysctl, another `user.max_*_namespaces` limit is zero, or a parent
     /// sandbox allows no more of them.
     UserNamespacesDisabled,
     Unknown,
@@ -89,10 +91,11 @@ impl fmt::Display for SandboxHint {
             }
             Self::AppArmor => {
                 "This kernel restricts unprivileged user namespaces through AppArmor \
-                 (kernel.apparmor_restrict_unprivileged_userns = 1), and \
-                 /usr/bin/bwrap has no AppArmor profile that allows them. Ubuntu 25.04 \
+                 (kernel.apparmor_restrict_unprivileged_userns = 1), so \
+                 /usr/bin/bwrap needs an AppArmor profile that allows them. Ubuntu 25.04 \
                  and later ship one (bwrap-userns-restrict); on Ubuntu 24.04 an \
-                 administrator can install an equivalent profile"
+                 administrator can install an equivalent profile. If such a profile \
+                 is loaded, the message above names another cause"
             }
             Self::Nested => {
                 "This process already runs in a user namespace that AppArmor \
@@ -100,9 +103,11 @@ impl fmt::Display for SandboxHint {
                  create another. Run outside that sandbox"
             }
             Self::UserNamespacesDisabled => {
-                "Unprivileged user namespaces are disabled here \
-                 (kernel.unprivileged_userns_clone or user.max_user_namespaces, or the \
-                 limit of a parent sandbox), and no container setting changes that"
+                "A namespace limit is zero here: unprivileged user namespaces are \
+                 disabled (kernel.unprivileged_userns_clone or user.max_user_namespaces), \
+                 another user.max_*_namespaces limit such as max_net_namespaces is zero, \
+                 or a parent sandbox allows no more namespaces. No container setting \
+                 changes that"
             }
             Self::Unknown => return Ok(()),
         };

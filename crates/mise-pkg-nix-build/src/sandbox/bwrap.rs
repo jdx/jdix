@@ -59,9 +59,10 @@ impl SandboxHint {
         // Ubuntu: "unprivileged_userns" or "bwrap//&unpriv_bwrap".
         let nested = sysctl("/proc/self/attr/apparmor/current")
             .is_some_and(|label| label.contains("unpriv"));
-        // Bubblewrap reports ENOSPC from clone(2) this way: the namespace limit
-        // is zero here, or a parent sandbox (bwrap --disable-userns, a nested
-        // container) set it so.
+        // Bubblewrap reports ENOSPC from clone(2) this way: one of the
+        // namespace limits it needs (user, mount, pid, net, ipc, uts or
+        // cgroup) is zero here, or a parent sandbox (bwrap --disable-userns,
+        // a nested container) set it so.
         let exhausted = stderr.contains("max_*_namespaces exceeded");
         // A disabled namespace sysctl blocks Bubblewrap whatever the container
         // allows, so it takes precedence over container markers.
